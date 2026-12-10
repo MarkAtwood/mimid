@@ -70,7 +70,12 @@ CREATE TABLE IF NOT EXISTS edits (id INTEGER PRIMARY KEY AUTOINCREMENT,
 /// A name here is matched in a statement's text, so the list is of whole
 /// table names and the match is advisory. OpenMLS's tables are matched
 /// by their prefix instead, since the crate names them.
-pub const INVARIANTS: [(&str, &str); 7] = [
+pub const INVARIANTS: [(&str, &str); 8] = [
+    (
+        "users",
+        "each row is a user of this agent: every per-user row of every other table names \
+         it, and its live-stream token is the one the user's stream connects with",
+    ),
     (
         "outbox",
         "each row is a message, Commit, set of proposals or external Commit that has not \
@@ -85,7 +90,7 @@ pub const INVARIANTS: [(&str, &str); 7] = [
     ),
     (
         "agent_state",
-        "one row: the sync position, every room's status and out-of-sync mark, the \
+        "one row per user: the sync position, every room's status and out-of-sync mark, the \
          published KeyPackages and the pinned SCIDs; a wrong one skips or replays what the \
          provider holds",
     ),
@@ -173,6 +178,10 @@ pub enum EditError {
     /// There is no `agent_state` row to amend.
     #[error("no agent_state row: this database has never run an agent")]
     NoState,
+    /// The database holds more than one user's `agent_state`, and the
+    /// command names none (bead mimid-vc8m.7 will).
+    #[error("the database holds more than one user's agent_state row")]
+    ManyUsers,
     /// A blob id that is a path, which would reach outside the store.
     #[error("{0} is not a blob id")]
     NotABlob(String),
@@ -436,21 +445,27 @@ fn out_of_sync(
         source,
     };
     let tx = connection.transaction().map_err(sqlite)?;
-    let record_json: String = tx
-        .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
-        .map_err(|error| match error {
-            rusqlite::Error::QueryReturnedNoRows => EditError::NoState,
-            other => EditError::Sqlite {
-                path: path.to_owned(),
-                source: other,
-            },
-        })?;
-    let amended = mimid_agent_core::mark_out_of_sync(&record_json, room, epoch, reason)
+    // The database's one user's (bead mimid-vc8m.3; naming one of several
+    // is bead mimid-vc8m.7's).
+    let rows: Vec<(i64, String)> = tx
+        .prepare("SELECT user_id, record FROM agent_state ORDER BY user_id LIMIT 2")
+        .and_then(|mut select| {
+            select
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .map_err(sqlite)?;
+    let (user, record_json) = match rows.as_slice() {
+        [] => return Err(EditError::NoState),
+        [(user, record)] => (*user, record),
+        _ => return Err(EditError::ManyUsers),
+    };
+    let amended = mimid_agent_core::mark_out_of_sync(record_json, room, epoch, reason)
         .map_err(|_| EditError::NotState)?;
     let rows = tx
         .execute(
-            "UPDATE agent_state SET record = ?1",
-            rusqlite::params![amended],
+            "UPDATE agent_state SET record = ?1 WHERE user_id = ?2",
+            rusqlite::params![amended, user],
         )
         .map_err(sqlite)?;
     let warned = vec![format!(

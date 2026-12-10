@@ -140,6 +140,8 @@ pub(crate) fn lock(published: &Mutex<Published>) -> std::sync::MutexGuard<'_, Pu
 pub struct BacklogReader {
     pub(crate) path: PathBuf,
     pub(crate) user: String,
+    /// The user's row in `users`.
+    pub(crate) user_id: crate::UserId,
     pub(crate) published: Arc<Mutex<Published>>,
 }
 
@@ -164,13 +166,15 @@ impl BacklogReader {
             .busy_timeout(READ_TIMEOUT)
             .map_err(|e| database("configuring", e))?;
         let state =
-            crate::state::read(&connection, &self.user).map_err(|detail| AgentError::State {
-                path: self.path.clone(),
-                detail,
-                source: None,
+            crate::state::read(&connection, self.user_id, &self.user).map_err(|detail| {
+                AgentError::State {
+                    path: self.path.clone(),
+                    detail,
+                    source: None,
+                }
             })?;
-        let entries =
-            outbox::summary(&connection).map_err(|e| database("reading the outbox", e))?;
+        let entries = outbox::summary(&connection, self.user_id)
+            .map_err(|e| database("reading the outbox", e))?;
         Ok(build(&entries, &state, &lock(&self.published)))
     }
 }

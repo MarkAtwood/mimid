@@ -22,7 +22,11 @@ const BOB: &str = "mimi://a.example/u/bob";
 fn agent(dir: &Path) -> PathBuf {
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
-    let mut database = Database::open(&state.join("mimid.sqlite")).unwrap();
+    let path = state.join("mimid.sqlite");
+    let user =
+        mimid_agent_core::users::ensure(&rusqlite::Connection::open(&path).unwrap(), BOB, "token")
+            .unwrap();
+    let mut database = Database::open(&path, user).unwrap();
     database.save(&State::new(BOB)).unwrap();
     state
 }
@@ -143,7 +147,7 @@ fn a_statement_runs_and_its_rows_and_its_command_are_recorded() {
         &state,
         &[
             "sql",
-            "INSERT INTO rooms (key, uri, record) VALUES ('R1', 'mimi://a.example/r/one', '{}')",
+            "INSERT INTO rooms (user_id, key, uri, record) VALUES (1, 'R1', 'mimi://a.example/r/one', '{}')",
         ],
     );
     assert_eq!(said[0], "1 row(s) changed", "{said:#?}");

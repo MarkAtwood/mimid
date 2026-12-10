@@ -502,9 +502,14 @@ async fn web_push_lives_in_irc_sqlite() {
     assert_eq!(Msg::parse(&line).command, "MARKREAD", "{line}");
     drop(desk);
     program.stop().await;
+    let agent_user = alice.store.user_id();
     alice.stop().await;
 
-    let kept = PushSubscriptions::open(&state_dir(dir.path(), "p").join(DATABASE_FILE)).unwrap();
+    let kept = PushSubscriptions::open(
+        &state_dir(dir.path(), "p").join(DATABASE_FILE),
+        mimid_agent_store::push::FRONT_END_FILE_USER,
+    )
+    .unwrap();
     let endpoints: Vec<String> = kept
         .list("irc")
         .unwrap()
@@ -513,8 +518,11 @@ async fn web_push_lives_in_irc_sqlite() {
         .collect();
     assert_eq!(endpoints, [endpoint]);
     assert!(kept.key("irc-vapid", || Err("none".to_owned())).is_ok());
-    let agents =
-        PushSubscriptions::open(&config.state_dir.join(mimid_agent::DATABASE_FILE)).unwrap();
+    let agents = PushSubscriptions::open(
+        &config.state_dir.join(mimid_agent::DATABASE_FILE),
+        agent_user,
+    )
+    .unwrap();
     assert!(
         agents.list("irc").unwrap().is_empty(),
         "nothing in the agent's"

@@ -6,7 +6,16 @@
 //! key, RFC 8292). They live in the agent's database, `mimid.sqlite`,
 //! in tables of their own with their own row in `schema_version`
 //! (`push`, [`SCHEMA_VERSION`]), as the credential table does
-//! ([`crate::credentials`]); the store's records do not change.
+//! ([`crate::credentials`]); the store's records do not change. Both
+//! tables are per user (`user_id` first in their keys; bead
+//! mimid-vc8m.3), and a [`PushSubscriptions`] is one user's.
+//!
+//! The same tables are also kept in an out-of-process front end's own
+//! file (the IRC process's `irc.sqlite`; decision mimid-1wgh.290), which
+//! serves one user and has no `users` table
+//! (docs/design/multi-user-agent.md §5). So `user_id` here declares no
+//! foreign key, unlike the agent's other per-user tables, and such a
+//! file keeps its rows under [`FRONT_END_FILE_USER`].
 //!
 //! What a subscription holds is secret enough to send to the client's
 //! device through its push service: [`Subscription`]'s `Debug` leaves the
@@ -14,8 +23,12 @@
 //!
 //! # Limitations
 //!
-//! - At most [`MAX_SUBSCRIPTIONS`] subscriptions per front end; a
-//!   registration past it is refused, not one dropped for it.
+//! - At most [`MAX_SUBSCRIPTIONS`] subscriptions per front end of a
+//!   user's; a registration past it is refused, not one dropped for it.
+//! - A front end's key is per user too, as docs/design/multi-user-agent.md
+//!   §2.2 lists it; the IRC front end's VAPID key is one it advertises
+//!   before a login picks the user, so serving several users may want it
+//!   shared (bead mimid-vc8m.6).
 //! - A subscription is kept until its client unregisters it or its push
 //!   service says it is gone; one whose device is lost stays until then.
 //! - Every call reads or writes the database at once, under one lock;
@@ -32,11 +45,19 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::db::BUSY_TIMEOUT;
 
-/// This part's schema. Version 1: subscriptions and keys.
-pub const SCHEMA_VERSION: i64 = 1;
+/// This part's schema. Version 2 is the multi-user schema (bead
+/// mimid-vc8m.3): `user_id` first in every key. Version 1, the
+/// single-user one, is refused, not converted ([`PushError::OldSchema`]).
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// This part's row in `schema_version`.
 const SCHEMA_PART: &str = "push";
+
+/// The user an out-of-process front end's own file keeps its rows under:
+/// the file serves one user, and has no `users` table to name it by. No
+/// row of the agent's `users` has it, since SQLite numbers those from 1.
+/// INVENTED, NOT FROM SPEC (bead mimid-vc8m.3).
+pub const FRONT_END_FILE_USER: mimid_agent_core::UserId = mimid_agent_core::UserId::new(0);
 
 /// The most subscriptions one front end keeps. INVENTED, NOT FROM SPEC.
 pub const MAX_SUBSCRIPTIONS: usize = 64;
@@ -52,10 +73,14 @@ CREATE TABLE IF NOT EXISTS schema_version (part TEXT PRIMARY KEY NOT NULL,
 
 /// The schema of this part.
 const SCHEMA: &str = "
-CREATE TABLE push_subscriptions (endpoint TEXT PRIMARY KEY NOT NULL,
+CREATE TABLE push_subscriptions (user_id INTEGER NOT NULL,
+                                 endpoint TEXT NOT NULL,
                                  front_end TEXT NOT NULL,
-                                 record TEXT NOT NULL);
-CREATE TABLE push_keys (name TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);
+                                 record TEXT NOT NULL,
+                                 PRIMARY KEY (user_id, endpoint));
+CREATE TABLE push_keys (user_id INTEGER NOT NULL,
+                        name TEXT NOT NULL, value BLOB NOT NULL,
+                        PRIMARY KEY (user_id, name));
 ";
 
 /// Why the subscriptions could not be read or written.
@@ -83,6 +108,16 @@ pub enum PushError {
     /// The tables are of another schema version, or a row is malformed.
     #[error("the push subscriptions are malformed: {0}")]
     Malformed(String),
+    /// The database is of the single-user layout, which this version does
+    /// not read or convert (bead mimid-vc8m.3). Nothing in it was changed.
+    #[error("the push subscriptions in {path}")]
+    OldSchema {
+        /// The database file.
+        path: PathBuf,
+        /// The push tables' version in it, and the one read.
+        #[source]
+        old: mimid_agent_core::OldSchema,
+    },
     /// The front end has [`MAX_SUBSCRIPTIONS`] already.
     #[error("too many push subscriptions (at most {MAX_SUBSCRIPTIONS})")]
     TooMany,
@@ -142,9 +177,12 @@ impl std::fmt::Debug for Subscription {
     }
 }
 
-/// The push subscriptions and keys in the agent's database.
+/// One user's push subscriptions and keys in the agent's database.
 pub struct PushSubscriptions {
     path: PathBuf,
+    /// Whose rows these are: every query names it. The one place this
+    /// keeps it, so that bead mimid-vc8m.4's `Tenant` replaces it here.
+    user: mimid_agent_core::UserId,
     connection: Mutex<Connection>,
     /// Notified after each row added or dropped, for a front end that
     /// follows its subscriptions rather than asking for them.
@@ -155,20 +193,26 @@ impl std::fmt::Debug for PushSubscriptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PushSubscriptions")
             .field("path", &self.path)
+            .field("user", &self.user)
             .finish_non_exhaustive()
     }
 }
 
 impl PushSubscriptions {
-    /// Opens the push tables in the database at `path` (the agent's
-    /// `mimid.sqlite`), making the file (mode 0600, its directory 0700 if
-    /// missing) and the tables if they do not exist.
+    /// Opens `user`'s rows of the push tables in the database at `path`
+    /// (the agent's `mimid.sqlite`), making the file (mode 0600, its
+    /// directory 0700 if missing) and the tables if they do not exist.
+    /// `user` is a row of the agent database's `users`
+    /// (`mimid_agent_core::users`), or [`FRONT_END_FILE_USER`] in a front
+    /// end's own file.
     ///
     /// # Errors
     ///
-    /// [`PushError::Io`], [`PushError::Database`], and
-    /// [`PushError::Malformed`] for another schema version.
-    pub fn open(path: &Path) -> Result<Self, PushError> {
+    /// [`PushError::Io`], [`PushError::Database`],
+    /// [`PushError::OldSchema`] for a database of the single-user layout,
+    /// which is left as it was, and [`PushError::Malformed`] for a later
+    /// schema version.
+    pub fn open(path: &Path, user: mimid_agent_core::UserId) -> Result<Self, PushError> {
         let io = |source| PushError::Io {
             path: path.to_owned(),
             source,
@@ -195,10 +239,25 @@ impl PushSubscriptions {
             source,
         };
         let mut connection = Connection::open(path).map_err(database)?;
+        connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
+        // Read before anything is written, so a database refused here is
+        // left as it was (bead mimid-vc8m.3).
+        if let Some(found) = mimid_agent_core::users::schema_version(&connection, SCHEMA_PART)
+            .map_err(database)?
+            .filter(|found| *found < SCHEMA_VERSION)
+        {
+            return Err(PushError::OldSchema {
+                path: path.to_owned(),
+                old: mimid_agent_core::OldSchema {
+                    part: SCHEMA_PART.to_owned(),
+                    found,
+                    required: SCHEMA_VERSION,
+                },
+            });
+        }
         connection
             .pragma_update(None, "secure_delete", true)
             .map_err(database)?;
-        connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
         // A write-ahead log, as the other connections on this file set it
         // (decision mimid-1wgh.134); [`crate::db::Database::open`] says
         // why each of them sets a mode that belongs to the database.
@@ -246,6 +305,7 @@ impl PushSubscriptions {
         tx.commit().map_err(database)?;
         Ok(Self {
             path: path.to_owned(),
+            user,
             connection: Mutex::new(connection),
             changed: Arc::new(tokio::sync::Notify::new()),
         })
@@ -279,8 +339,8 @@ impl PushSubscriptions {
         let connection = self.connection();
         let kept: Option<Vec<u8>> = connection
             .query_row(
-                "SELECT value FROM push_keys WHERE name = ?1",
-                [name],
+                "SELECT value FROM push_keys WHERE user_id = ?1 AND name = ?2",
+                params![self.user, name],
                 |row| row.get(0),
             )
             .optional()
@@ -291,8 +351,8 @@ impl PushSubscriptions {
         let made = make().map_err(PushError::Malformed)?;
         connection
             .execute(
-                "INSERT INTO push_keys (name, value) VALUES (?1, ?2)",
-                params![name, &made],
+                "INSERT INTO push_keys (user_id, name, value) VALUES (?1, ?2, ?3)",
+                params![self.user, name, &made],
             )
             .map_err(|e| self.database(e))?;
         Ok(made)
@@ -317,8 +377,9 @@ impl PushSubscriptions {
             .map_err(|e| self.database(e))?;
         let others: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM push_subscriptions WHERE front_end = ?1 AND endpoint != ?2",
-                params![subscription.front_end, subscription.endpoint],
+                "SELECT COUNT(*) FROM push_subscriptions
+                 WHERE user_id = ?1 AND front_end = ?2 AND endpoint != ?3",
+                params![self.user, subscription.front_end, subscription.endpoint],
                 |row| row.get(0),
             )
             .map_err(|e| self.database(e))?;
@@ -326,8 +387,14 @@ impl PushSubscriptions {
             return Err(PushError::TooMany);
         }
         tx.execute(
-            "INSERT OR REPLACE INTO push_subscriptions (endpoint, front_end, record) VALUES (?1, ?2, ?3)",
-            params![subscription.endpoint, subscription.front_end, record],
+            "INSERT OR REPLACE INTO push_subscriptions (user_id, endpoint, front_end, record)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                self.user,
+                subscription.endpoint,
+                subscription.front_end,
+                record
+            ],
         )
         .map_err(|e| self.database(e))?;
         tx.commit().map_err(|e| self.database(e))?;
@@ -345,8 +412,9 @@ impl PushSubscriptions {
         let removed = self
             .connection()
             .execute(
-                "DELETE FROM push_subscriptions WHERE front_end = ?1 AND endpoint = ?2",
-                params![front_end, endpoint],
+                "DELETE FROM push_subscriptions
+                 WHERE user_id = ?1 AND front_end = ?2 AND endpoint = ?3",
+                params![self.user, front_end, endpoint],
             )
             .map_err(|e| self.database(e))?;
         if removed > 0 {
@@ -377,10 +445,13 @@ impl PushSubscriptions {
     pub fn list(&self, front_end: &str) -> Result<Vec<Subscription>, PushError> {
         let connection = self.connection();
         let mut statement = connection
-            .prepare("SELECT record FROM push_subscriptions WHERE front_end = ?1 ORDER BY endpoint")
+            .prepare(
+                "SELECT record FROM push_subscriptions
+                 WHERE user_id = ?1 AND front_end = ?2 ORDER BY endpoint",
+            )
             .map_err(|e| self.database(e))?;
         let rows = statement
-            .query_map([front_end], |row| row.get::<_, String>(0))
+            .query_map(params![self.user, front_end], |row| row.get::<_, String>(0))
             .map_err(|e| self.database(e))?;
         let mut subscriptions = Vec::new();
         for row in rows {
@@ -410,7 +481,7 @@ mod tests {
     #[test]
     fn the_connection_does_not_flush_on_every_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let opened = PushSubscriptions::open(&dir.path().join("x.sqlite")).unwrap();
+        let opened = open_at(&dir.path().join("x.sqlite"));
         let synchronous: i64 = opened
             .connection
             .lock()
@@ -421,6 +492,11 @@ mod tests {
     }
 
     use super::*;
+
+    /// The push rows of the file at `path`, a front end's own.
+    fn open_at(path: &Path) -> PushSubscriptions {
+        PushSubscriptions::open(path, FRONT_END_FILE_USER).unwrap()
+    }
 
     fn subscription(endpoint: &str) -> Subscription {
         Subscription::new(
@@ -439,7 +515,7 @@ mod tests {
     fn subscriptions_are_kept_by_endpoint_across_opens() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
-        let push = PushSubscriptions::open(&path).unwrap();
+        let push = open_at(&path);
         push.register(&subscription("https://push.example/a"))
             .unwrap();
         let mut again = subscription("https://push.example/a");
@@ -448,7 +524,7 @@ mod tests {
         push.register(&subscription("https://push.example/b"))
             .unwrap();
         drop(push);
-        let push = PushSubscriptions::open(&path).unwrap();
+        let push = open_at(&path);
         let listed = push.list("irc").unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0], again);
@@ -462,11 +538,11 @@ mod tests {
     fn a_key_is_made_once_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
-        let push = PushSubscriptions::open(&path).unwrap();
+        let push = open_at(&path);
         assert!(push.key("vapid", || Err("no".to_owned())).is_err());
         assert_eq!(push.key("vapid", || Ok(vec![1, 2, 3])).unwrap(), [1, 2, 3]);
         drop(push);
-        let push = PushSubscriptions::open(&path).unwrap();
+        let push = open_at(&path);
         assert_eq!(push.key("vapid", || Ok(vec![9])).unwrap(), [1, 2, 3]);
     }
 
@@ -475,7 +551,7 @@ mod tests {
     #[test]
     fn limits_are_enforced() {
         let dir = tempfile::tempdir().unwrap();
-        let push = PushSubscriptions::open(&dir.path().join("mimid.sqlite")).unwrap();
+        let push = open_at(&dir.path().join("mimid.sqlite"));
         for i in 0..MAX_SUBSCRIPTIONS {
             push.register(&subscription(&format!("https://push.example/{i}")))
                 .unwrap();
@@ -508,17 +584,28 @@ mod tests {
     fn another_schema_version_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
-        drop(PushSubscriptions::open(&path).unwrap());
-        Connection::open(&path)
-            .unwrap()
+        drop(open_at(&path));
+        let connection = Connection::open(&path).unwrap();
+        connection
             .execute(
-                "UPDATE schema_version SET version = 2 WHERE part = 'push'",
+                "UPDATE schema_version SET version = 3 WHERE part = 'push'",
+                [],
+            )
+            .unwrap();
+        let user = mimid_agent_core::UserId::new(1);
+        assert!(matches!(
+            PushSubscriptions::open(&path, user),
+            Err(PushError::Malformed(_))
+        ));
+        connection
+            .execute(
+                "UPDATE schema_version SET version = 1 WHERE part = 'push'",
                 [],
             )
             .unwrap();
         assert!(matches!(
-            PushSubscriptions::open(&path),
-            Err(PushError::Malformed(_))
+            PushSubscriptions::open(&path, user),
+            Err(PushError::OldSchema { .. })
         ));
     }
 }

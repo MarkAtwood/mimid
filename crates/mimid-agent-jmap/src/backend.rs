@@ -258,8 +258,10 @@ impl AgentChat {
     /// attachments ([`Store::referenced_blobs`]), and the value of any
     /// property named `blobId` or ending in `BlobId`, at any depth, of what
     /// the records keep for JMAP alone (`ext["jmap"]`: an attachment's
-    /// thumbnail, a Chat's avatar), and whatever other front ends name. A destroyed Message is no longer stored and a
-    /// retracted one has no attachments, so theirs do not count.
+    /// thumbnail, a Chat's avatar), and whatever other front ends name,
+    /// and every blob another user of the agent's database names. A
+    /// destroyed Message is no longer stored and a retracted one has no
+    /// attachments, so theirs do not count.
     /// Attachments waiting for another fetch ([`crate::retry`]) name a
     /// URL, not a blob here, so they add nothing; a blob a retry stores is
     /// named by its Message in the same sync and is younger than
@@ -267,11 +269,14 @@ impl AgentChat {
     ///
     /// # Errors
     ///
-    /// None now; the [`crate::PersistError`] is kept for callers.
+    /// [`crate::PersistError::Store`] if another user's blobs cannot be
+    /// read; the caller then deletes nothing.
     pub async fn referenced_blobs(
         &self,
     ) -> Result<std::collections::BTreeSet<String>, crate::PersistError> {
-        Ok(self.store.blobs_in_use())
+        self.store
+            .blobs_in_use()
+            .map_err(|e| crate::PersistError::Store(e.to_string()))
     }
 
     /// The blob store, if there is one: the daemon serves uploads and

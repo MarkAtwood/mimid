@@ -247,6 +247,7 @@ mod server_tls;
 mod state;
 mod stream;
 pub mod uri;
+pub mod users;
 pub mod x509;
 
 #[cfg(feature = "fail-points")]
@@ -281,3 +282,4 @@ pub use state::{DATABASE_FILE, SCHEMA_VERSION, describe_state, mark_out_of_sync}
 #[doc(hidden)]
 pub use stream::{HeldRequest, Reconnection};
 pub use stream::{Notice, RETRY_MAX, RETRY_MIN};
+pub use users::{OldSchema, UserId};

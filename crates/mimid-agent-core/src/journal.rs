@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{Event, ReceivedMessage};
 use crate::binding::SenderBinding;
 use crate::frank::VerifiedFrank;
+use crate::users::UserId;
 
 /// One journaled [`Event`]. Binary fields are hex: a received message's
 /// content is its `application_data` as received (mimi-content CBOR), its
@@ -429,26 +430,35 @@ pub struct Receipt {
     pub(crate) through: i64,
 }
 
-/// Appends `entries` to the journal, in order.
-pub(crate) fn append(connection: &Connection, entries: &[Journaled]) -> rusqlite::Result<()> {
+/// Appends `entries` to `user`'s journal, in order.
+pub(crate) fn append(
+    connection: &Connection,
+    user: UserId,
+    entries: &[Journaled],
+) -> rusqlite::Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    let mut insert = connection.prepare_cached("INSERT INTO journal (entry) VALUES (?1)")?;
+    let mut insert =
+        connection.prepare_cached("INSERT INTO journal (user_id, entry) VALUES (?1, ?2)")?;
     for entry in entries {
         let text = serde_json::to_string(entry)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        insert.execute([text])?;
+        insert.execute(rusqlite::params![user, text])?;
     }
     Ok(())
 }
 
-/// Every event in the journal, oldest first, and the receipt for them. An
-/// entry that no longer parses (a hand-edited database) is an
+/// Every event in `user`'s journal, oldest first, and the receipt for
+/// them. An entry that no longer parses (a hand-edited database) is an
 /// [`Event::Problem`].
-pub(crate) fn read(connection: &Connection) -> rusqlite::Result<(Vec<Event>, Receipt)> {
-    let mut select = connection.prepare("SELECT seq, entry FROM journal ORDER BY seq")?;
-    let rows = select.query_map([], |row| {
+pub(crate) fn read(
+    connection: &Connection,
+    user: UserId,
+) -> rusqlite::Result<(Vec<Event>, Receipt)> {
+    let mut select =
+        connection.prepare("SELECT seq, entry FROM journal WHERE user_id = ?1 ORDER BY seq")?;
+    let rows = select.query_map([user], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
     })?;
     let mut events = Vec::new();
@@ -467,10 +477,17 @@ pub(crate) fn read(connection: &Connection) -> rusqlite::Result<(Vec<Event>, Rec
     Ok((events, Receipt { through }))
 }
 
-/// Removes the entries `receipt` names.
-pub(crate) fn remove(connection: &Connection, receipt: &Receipt) -> rusqlite::Result<()> {
+/// Removes the entries of `user`'s journal that `receipt` names.
+pub(crate) fn remove(
+    connection: &Connection,
+    user: UserId,
+    receipt: &Receipt,
+) -> rusqlite::Result<()> {
     if receipt.through > 0 {
-        connection.execute("DELETE FROM journal WHERE seq <= ?1", [receipt.through])?;
+        connection.execute(
+            "DELETE FROM journal WHERE user_id = ?1 AND seq <= ?2",
+            rusqlite::params![user, receipt.through],
+        )?;
     }
     Ok(())
 }

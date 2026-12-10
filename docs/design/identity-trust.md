@@ -565,7 +565,8 @@ read the same cached leaves, and could upsert only the moved rooms'.
   a conversion from version 12, the first since version 3: it only adds
   the empty table, so existing agents keep their store, and their first
   sync records every device as first seen, with no notice. Any older
-  version is still refused.
+  version is still refused. The multi-user schema (version 16, bead
+  mimid-vc8m.3) removed the conversion: every older database is refused.
 - The verification records are local to this device, like blocks and
   display names (record.rs:742-748): verifying on the laptop does not
   verify on the phone. That is mimid-7n7n.23's question, not this one's.

@@ -90,6 +90,11 @@ pub struct Store {
     pub(crate) sync_lock: AsyncMutex<()>,
     pub(crate) agent: Arc<AsyncMutex<Agent>>,
     pub(crate) user: String,
+    /// The user's row in the database's `users` table (the agent's,
+    /// `Agent::user_id`), which every per-user row of the store's is kept
+    /// under (bead mimid-vc8m.3). The one place the store keeps it, so
+    /// that bead mimid-vc8m.4's `Tenant` replaces it here.
+    user_id: mimid_agent_core::UserId,
     /// Which pending invites a sync joins: the `invites` setting, which
     /// the daemon's configuration reload may change while it runs
     /// (docs/design/agent-frontends.md §7.38).
@@ -214,6 +219,7 @@ impl Store {
     #[must_use]
     pub fn new(agent: Agent, invites: InvitePolicy) -> Self {
         let user = agent.user().to_owned();
+        let user_id = agent.user_id();
         let database = agent.database_path().to_owned();
         let state_lock = agent.state_lock();
         let stream_wake = agent.stream_wake();
@@ -253,6 +259,7 @@ impl Store {
             state: Mutex::new(State::new(user.clone())),
             self_state: Mutex::new(crate::self_state::merge::SelfStateTable::new()),
             user,
+            user_id,
             invites: Mutex::new(invites),
             blobs: OnceLock::new(),
             did_epochs: Mutex::new(BTreeMap::new()),
@@ -323,7 +330,7 @@ impl Store {
     /// The [`FileError`] of [`Database::open`] and [`Database::load`]. The
     /// database is then not used, and nothing is written.
     pub fn open_database(&self) -> Result<(), FileError> {
-        let mut database = Database::open(&self.database)?;
+        let mut database = Database::open(&self.database, self.user_id)?;
         if let Some(state) = database.load(&self.user)? {
             self.restore(state);
         }
@@ -337,6 +344,14 @@ impl Store {
     #[must_use]
     pub fn database_path(&self) -> &Path {
         &self.database
+    }
+
+    /// The user's row in the database's `users` table, which the store's
+    /// rows, and those of the credentials and push tables beside them,
+    /// are kept under (`Agent::user_id`).
+    #[must_use]
+    pub fn user_id(&self) -> mimid_agent_core::UserId {
+        self.user_id
     }
 
     /// Whether the records are kept in a database.
@@ -408,7 +423,14 @@ impl Store {
         }
         if result.is_ok() {
             let state = self.has_database().then(|| self.state().clone());
+            // Taken before the file's lock: the front ends' part reads the
+            // state (Frontend::named_blobs).
+            let own_blobs = self.has_database().then(|| self.own_blobs());
             let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            if let (Some(file), Some(own_blobs)) = (file.as_mut(), own_blobs) {
+                file.set_blob_refs(own_blobs);
+            }
+            let user = self.user_id;
             // The self-state registers a delivery changed commit with its
             // records and its acknowledgement, or none of them do and the
             // delivery comes again, to merge again (self_state::receive).
@@ -416,7 +438,7 @@ impl Store {
             result = match (file.as_mut(), state, delivered) {
                 (Some(file), Some(state), Some((agent, receipt))) => file
                     .save_with(&state, |tx| {
-                        crate::db::write_self_state(tx, &self_state)?;
+                        crate::db::write_self_state(tx, user, &self_state)?;
                         agent
                             .acknowledge_in(receipt, tx)
                             .map_err(FileError::Acknowledge)
@@ -424,7 +446,7 @@ impl Store {
                     .map(|_| self_state.written()),
                 (Some(file), Some(state), None) => file
                     .save_with(&state, |tx| {
-                        crate::db::write_self_state(tx, &self_state).map(|_| ())
+                        crate::db::write_self_state(tx, user, &self_state).map(|_| ())
                     })
                     .map(|_| self_state.written()),
                 (_, _, Some((agent, receipt))) => {
@@ -472,7 +494,18 @@ impl Store {
         let Some(blobs) = self.blobs.get().filter(|_| !expired.is_empty()) else {
             return;
         };
-        let in_use = self.blobs_in_use();
+        let in_use = match self.blobs_in_use() {
+            Ok(in_use) => in_use,
+            Err(error) => {
+                tracing::error!(
+                    name: "agent_expired_blob_not_deleted",
+                    error = &error as &dyn std::error::Error,
+                    "the attachments of expired messages were not deleted: what is in use \
+                     could not be read"
+                );
+                return;
+            }
+        };
         for (ids, at) in &expired {
             for id in ids {
                 if let Err(error) = blobs.delete_if_unreferenced(id, &in_use, *at) {
@@ -498,7 +531,18 @@ impl Store {
         if forgotten.is_empty() {
             return;
         }
-        let in_use = self.blobs_in_use();
+        let in_use = match self.blobs_in_use() {
+            Ok(in_use) => in_use,
+            Err(error) => {
+                tracing::error!(
+                    name: "agent_chat_blobs_not_deleted",
+                    error = &error as &dyn std::error::Error,
+                    "deleted chats' attachments were not deleted: what is in use could not \
+                     be read"
+                );
+                return;
+            }
+        };
         for room in &forgotten {
             if let Err(error) = self.delete_blobs(room, &in_use) {
                 tracing::error!(
@@ -631,11 +675,35 @@ impl Store {
         *self.invites.lock().unwrap_or_else(PoisonError::into_inner) = policy;
     }
 
-    /// Every blob id the store and its front ends name: the blobs the blob
-    /// store's quota must keep ([`Store::referenced_blobs`], and each
-    /// [`Frontend::named_blobs`]).
-    #[must_use]
-    pub fn blobs_in_use(&self) -> BTreeSet<String> {
+    /// Every blob id the store and its front ends name, and every one
+    /// another user of the database names: the blobs the blob store must
+    /// keep, which its files are shared by (docs/design/multi-user-agent.md
+    /// §2.3). This user's are [`Store::referenced_blobs`] and each
+    /// [`Frontend::named_blobs`]; another user's are its rows of the
+    /// database's `blob_refs` as of its last save
+    /// ([`Database::blobs_of_others`]).
+    ///
+    /// # Errors
+    ///
+    /// The [`FileError`] of reading another user's rows: the caller then
+    /// deletes nothing, since it cannot tell what is in use.
+    pub fn blobs_in_use(&self) -> Result<BTreeSet<String>, FileError> {
+        let mut ids = self.own_blobs();
+        let others = self
+            .file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Database::blobs_of_others)
+            .transpose()?;
+        ids.extend(others.into_iter().flatten());
+        Ok(ids)
+    }
+
+    /// Every blob id the store and its front ends name
+    /// ([`Store::referenced_blobs`], and each [`Frontend::named_blobs`]):
+    /// this user's `blob_refs` rows.
+    fn own_blobs(&self) -> BTreeSet<String> {
         let mut ids = self.referenced_blobs();
         let frontends = self
             .frontends

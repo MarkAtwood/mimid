@@ -247,6 +247,17 @@ pub enum AgentError {
         #[source]
         source: Option<std::io::Error>,
     },
+    /// The database is of the single-user layout, which this agent does
+    /// not read or convert (docs/design/multi-user-agent.md §2; bead
+    /// mimid-vc8m.3). Nothing in it was changed.
+    #[error("{}", .path.display())]
+    OldSchema {
+        /// The database file.
+        path: PathBuf,
+        /// Which part is old, and its version and the one read.
+        #[source]
+        old: crate::OldSchema,
+    },
 }
 
 /// What a failed request says about whether the server applied it

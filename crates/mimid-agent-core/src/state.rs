@@ -4,7 +4,11 @@
 //! - OpenMLS's state, through [`mimi_mls::Store`]: the identity's private
 //!   keys, KeyPackage private keys and the groups (OpenMLS's own tables
 //!   and migration history);
-//! - `agent_state`: one row, the user and the public bookkeeping
+//! - `users`: one row per user of the database ([`crate::users`];
+//!   docs/design/multi-user-agent.md §2.2), whose `id` is the `user_id`
+//!   first in the key of every per-user table, and the `owner` of the
+//!   user's rows in OpenMLS's tables ([`crate::UserId::mls_owner`]);
+//! - `agent_state`: one row per user, the user and the public bookkeeping
 //!   ([`State`]) as JSON;
 //! - `journal`: the delivery journal ([`crate::journal`]);
 //! - `outbox`: what this agent is sending, until the provider's answer is
@@ -25,7 +29,9 @@
 //! or file that others can reach is refused unless the caller allows it,
 //! and one its group can reach is opened with a warning
 //! ([`crate::file_mode`]); so is a
-//! database of another schema version (nothing is converted), and a
+//! database of another schema version (nothing is converted: one of the
+//! single-user layout, before version 5, is refused with
+//! [`AgentError::OldSchema`] and left as it is), and a
 //! directory holding the files of a layout before this one
 //! (`state.json`, `mls.sqlite`, `chat.sqlite`, or the database under its
 //! earlier name `agent.sqlite`), which this agent does not read.
@@ -45,6 +51,7 @@ use crate::AgentError;
 use crate::file_mode::WorldAccess;
 use crate::journal::Journaled;
 use crate::provider::MAX_SENT;
+use crate::users::UserId;
 
 /// The database in the state directory.
 /// It was `agent.sqlite` until Mark's decision of 2026-11-21
@@ -52,15 +59,20 @@ use crate::provider::MAX_SENT;
 /// that name is refused, not converted.
 pub const DATABASE_FILE: &str = "mimid.sqlite";
 
-/// The schema of this crate's tables. Version 1 (bead mimid-1vul.10) is
-/// the first in SQLite; the state was `state.json` before. Version 2 adds
-/// the outbox (docs/design/agent-frontends.md §3 step 10), version 3
-/// its proposals and external Commits (§7.19), and version 4 whether a
-/// message goes `silent` (docs/design/binary-live-stream.md §8.6).
-pub const SCHEMA_VERSION: i64 = 4;
+/// The schema of this crate's tables. Version 5 is the multi-user schema
+/// (docs/design/multi-user-agent.md §2.2; bead mimid-vc8m.3): the `users`
+/// table, and `user_id` first in the key of `agent_state`, `journal` and
+/// `outbox`. It is a fresh schema: a database of an earlier version, the
+/// single-user layout, is refused ([`AgentError::OldSchema`]), not
+/// converted (Mark, 2026-12-10). Of the single-user versions, 1 (bead
+/// mimid-1vul.10) was the first in SQLite, 2 added the outbox
+/// (docs/design/agent-frontends.md §3 step 10), 3 its proposals and
+/// external Commits (§7.19), and 4 whether a message goes `silent`
+/// (docs/design/binary-live-stream.md §8.6).
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// This crate's row in `schema_version`.
-const SCHEMA_PART: &str = "agent";
+pub(crate) const SCHEMA_PART: &str = "agent";
 
 /// The files of the layouts before [`DATABASE_FILE`], which are not read:
 /// the JSON state with the MLS and chat databases beside it, and the one
@@ -75,12 +87,20 @@ const OLD_DATABASE_FILE: &str = "agent.sqlite";
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// This crate's tables. `schema_version` is shared with whoever else keeps
-/// tables in the database, so it is created only if missing.
+/// tables in the database, so it is created only if missing; so is
+/// `users` ([`crate::users::SCHEMA`]). A journal entry's `seq` is
+/// numbered across users and never reused (`AUTOINCREMENT`), since a
+/// [`crate::Receipt`] names entries up to one; `user_id` comes first in a
+/// unique index beside it.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS schema_version (part TEXT PRIMARY KEY NOT NULL,
                                            version INTEGER NOT NULL);
-CREATE TABLE agent_state (user TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
-CREATE TABLE journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT NOT NULL);
+CREATE TABLE agent_state (user_id INTEGER PRIMARY KEY NOT NULL REFERENCES users(id),
+                          record TEXT NOT NULL);
+CREATE TABLE journal (seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                      user_id INTEGER NOT NULL REFERENCES users(id),
+                      entry TEXT NOT NULL);
+CREATE UNIQUE INDEX journal_user_seq ON journal (user_id, seq);
 ";
 
 /// Where a room stands for this user.
@@ -528,48 +548,143 @@ impl StateDir {
 
     /// Reloads the identity and state for `user_uri`, or makes the
     /// database and mints a new identity if the directory holds none.
-    /// With `did_webvh.support`, a BasicCredential identity supports
+    /// The database serves one user ([`crate::users::single_user`]):
+    /// `user_uri`'s row is made on a fresh database with `live_token`, and
+    /// a database of another user, or of several, is refused. With
+    /// `did_webvh.support`, a BasicCredential identity supports
     /// `did_webvh` (decision mimid-1wgh.4.81.23); a stored `did_webvh`
     /// credential is reloaded under `did_webvh.code_points`.
     pub fn load_or_create(
         &self,
         user_uri: &str,
+        live_token: &str,
         did_webvh: &crate::DidWebvhConfig,
-    ) -> Result<(Identity, State), AgentError> {
-        let (mut identity, state) = self.load_or_create_identity(user_uri, did_webvh)?;
+    ) -> Result<(Identity, State, UserId), AgentError> {
+        let (mut identity, state, user) =
+            self.load_or_create_identity(user_uri, live_token, did_webvh)?;
         if did_webvh.support {
             identity.support_did_webvh(did_webvh.code_points);
         }
-        Ok((identity, state))
+        Ok((identity, state, user))
     }
 
     fn load_or_create_identity(
         &self,
         user_uri: &str,
+        live_token: &str,
         did_webvh: &crate::DidWebvhConfig,
-    ) -> Result<(Identity, State), AgentError> {
-        let store = self.mls_store()?;
-        let version: Option<i64> = schema_version(store.connection(), SCHEMA_PART)
+    ) -> Result<(Identity, State, UserId), AgentError> {
+        let connection = self.connection()?;
+        // Read before anything is written, so a database refused here is
+        // left as it was (bead mimid-vc8m.3).
+        let version = crate::users::schema_version(&connection, SCHEMA_PART)
             .map_err(|e| self.database_error("reading the schema version", e))?;
         match version {
-            None => self.create(user_uri, store),
-            Some(SCHEMA_VERSION) => self.load(user_uri, did_webvh, store),
-            Some(other) => Err(self.refused(format!(
-                "has schema version {other}; this agent reads only version \
-                 {SCHEMA_VERSION} and converts none"
-            ))),
+            None | Some(SCHEMA_VERSION) => {}
+            Some(found) if found < SCHEMA_VERSION => {
+                return Err(AgentError::OldSchema {
+                    path: self.path.clone(),
+                    old: crate::OldSchema {
+                        part: SCHEMA_PART.to_owned(),
+                        found,
+                        required: SCHEMA_VERSION,
+                    },
+                });
+            }
+            Some(other) => {
+                return Err(self.refused(format!(
+                    "has schema version {other}; this agent reads only version \
+                     {SCHEMA_VERSION} and converts none"
+                )));
+            }
+        }
+        // Configured before OpenMLS's migrations run, not after. An
+        // unconfigured connection does them under SQLite's defaults: a
+        // rollback journal at synchronous FULL, created, written, flushed
+        // and deleted on every open, for a journal this database is
+        // configured not to use, with the directory flushed for making it
+        // (bead mimid-y2rs).
+        configure(&connection).map_err(|e| self.database_error("configuring", e))?;
+        let user = self.tables_and_user(&connection, version.is_none(), user_uri, live_token)?;
+        let store = mimi_mls::Store::from_connection_for(connection, user.mls_owner())
+            .map_err(|e| AgentError::mls(format!("opening {DATABASE_FILE}"), e))?;
+        let held: bool = store
+            .connection()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM agent_state WHERE user_id = ?1)",
+                [user],
+                |row| row.get(0),
+            )
+            .map_err(|e| self.database_error("reading the state", e))?;
+        let (identity, state) = if held {
+            self.load(user_uri, user, did_webvh, store)?
+        } else {
+            self.create(user_uri, user, store)?
+        };
+        Ok((identity, state, user))
+    }
+
+    /// Makes this crate's tables if `fresh`, and the database's one user
+    /// ([`crate::users::single_user`]), in one transaction.
+    fn tables_and_user(
+        &self,
+        connection: &Connection,
+        fresh: bool,
+        user_uri: &str,
+        live_token: &str,
+    ) -> Result<UserId, AgentError> {
+        let schema = |e| self.database_error("creating the tables", e);
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(schema)?;
+        let made = (|| {
+            if fresh {
+                connection
+                    .execute_batch(crate::users::SCHEMA)
+                    .map_err(schema)?;
+                connection.execute_batch(SCHEMA).map_err(schema)?;
+                connection
+                    .execute_batch(crate::outbox::SCHEMA)
+                    .map_err(schema)?;
+                connection
+                    .execute(
+                        "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
+                        params![SCHEMA_PART, SCHEMA_VERSION],
+                    )
+                    .map_err(schema)?;
+            }
+            crate::users::single_user(connection, user_uri, live_token).map_err(|e| match e {
+                crate::users::SingleUserError::Refused(why) => self.refused(why),
+                crate::users::SingleUserError::Database(e) => {
+                    self.database_error("reading the users table", e)
+                }
+                other => self.refused(other.to_string()),
+            })
+        })();
+        match made {
+            Ok(user) => {
+                connection
+                    .execute_batch("COMMIT")
+                    .map_err(|e| self.database_error("committing the tables", e))?;
+                Ok(user)
+            }
+            Err(error) => {
+                let _ = connection.execute_batch("ROLLBACK");
+                Err(error)
+            }
         }
     }
 
-    /// Reads `user_uri`'s state from the database of `store`, and the
+    /// Reads `user`'s state from the database of `store`, and the
     /// identity it names.
     fn load(
         &self,
         user_uri: &str,
+        user: UserId,
         did_webvh: &crate::DidWebvhConfig,
         store: mimi_mls::Store,
     ) -> Result<(Identity, State), AgentError> {
-        let state = read(store.connection(), user_uri).map_err(|e| self.refused(e))?;
+        let state = read(store.connection(), user, user_uri).map_err(|e| self.refused(e))?;
         let public_key = hex::decode(&state.signature_public_key)
             .map_err(|_| self.refused("signature_public_key is not hex"))?;
         let identity = match &state.did_webvh_credential {
@@ -591,31 +706,19 @@ impl StateDir {
         Ok((identity, state))
     }
 
-    /// Makes this crate's tables and a new identity for `user_uri` in one
+    /// Makes a new identity for `user_uri` and its `agent_state` row in one
     /// transaction: a crash leaves no half-made agent, and the next start
     /// makes it again.
     fn create(
         &self,
         user_uri: &str,
+        user: UserId,
         store: mimi_mls::Store,
     ) -> Result<(Identity, State), AgentError> {
-        let schema = |e| self.database_error("creating the tables", e);
         store
             .connection()
             .execute_batch("BEGIN IMMEDIATE")
-            .map_err(schema)?;
-        store.connection().execute_batch(SCHEMA).map_err(schema)?;
-        store
-            .connection()
-            .execute_batch(crate::outbox::SCHEMA)
-            .map_err(schema)?;
-        store
-            .connection()
-            .execute(
-                "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
-                params![SCHEMA_PART, SCHEMA_VERSION],
-            )
-            .map_err(schema)?;
+            .map_err(|e| self.database_error("starting the new state", e))?;
         // Dropping the store on an error closes the connection, which
         // rolls the transaction back.
         let identity = Identity::generate(user_uri.as_bytes(), store)
@@ -655,8 +758,8 @@ impl StateDir {
         let record = record_of(&state).map_err(|e| self.refused(e))?;
         connection
             .execute(
-                "INSERT INTO agent_state (user, record) VALUES (?1, ?2)",
-                params![user_uri, record],
+                "INSERT INTO agent_state (user_id, record) VALUES (?1, ?2)",
+                params![user, record],
             )
             .map_err(|e| self.database_error("writing the new state", e))?;
         connection
@@ -668,8 +771,8 @@ impl StateDir {
     /// The provider's hello saved in `user_uri`'s state
     /// ([`State::provider_hello`]), read without creating or changing
     /// anything: `None` when the directory holds no database yet, or one
-    /// with no state of this crate's schema version, as before a first
-    /// start finished.
+    /// with no state of this crate's schema version or of this user, as
+    /// before a first start finished.
     ///
     /// # Errors
     ///
@@ -689,20 +792,25 @@ impl StateDir {
         connection
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| self.database_error("configuring", e))?;
-        let version = schema_version(&connection, SCHEMA_PART)
+        let version = crate::users::schema_version(&connection, SCHEMA_PART)
             .map_err(|e| self.database_error("reading the schema version", e))?;
         if version != Some(SCHEMA_VERSION) {
             return Ok(None);
         }
-        let state = read(&connection, user_uri).map_err(|e| self.refused(e))?;
+        let Some(user) = crate::users::find(&connection, user_uri)
+            .map_err(|e| self.database_error("reading the users table", e))?
+        else {
+            return Ok(None);
+        };
+        let state = read(&connection, user, user_uri).map_err(|e| self.refused(e))?;
         Ok(state.provider_hello)
     }
 
-    /// Opens the database through mimi-mls, which applies OpenMLS's
-    /// migrations. A new file is created with mode 0600 first, so SQLite
-    /// never creates it with the umask's mode, after checking that the
-    /// directory holds no files of the older layout.
-    fn mls_store(&self) -> Result<mimi_mls::Store, AgentError> {
+    /// A connection to the database file, made with mode 0600 first if
+    /// missing, so SQLite never creates it with the umask's mode, after
+    /// checking that the directory holds no files of the older layout.
+    /// Nothing is written to the database.
+    fn connection(&self) -> Result<Connection, AgentError> {
         if !self.path.exists() {
             for old in OLD_FILES {
                 let path = self.dir.join(old);
@@ -740,16 +848,10 @@ impl StateDir {
         private_file(&self.path, self.world_access)?;
         let connection =
             Connection::open(&self.path).map_err(|e| self.database_error("opening", e))?;
-        // Configured before the store's migrations run, not after. An
-        // unconfigured connection does them under SQLite's defaults: a
-        // rollback journal at synchronous FULL, created, written, flushed
-        // and deleted on every open, for a journal this database is
-        // configured not to use, with the directory flushed for making it
-        // (bead mimid-y2rs).
-        configure(&connection).map_err(|e| self.database_error("configuring", e))?;
-        let store = mimi_mls::Store::from_connection(connection)
-            .map_err(|e| AgentError::mls(format!("opening {DATABASE_FILE}"), e))?;
-        Ok(store)
+        connection
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| self.database_error("configuring", e))?;
+        Ok(connection)
     }
 
     /// A database failure.
@@ -804,43 +906,24 @@ fn configure(connection: &Connection) -> rusqlite::Result<()> {
     connection.pragma_update(None, "secure_delete", true)
 }
 
-/// The version `part` of the database has, if it has any.
-fn schema_version(connection: &Connection, part: &str) -> rusqlite::Result<Option<i64>> {
-    let exists: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Ok(None);
-    }
-    connection
-        .query_row(
-            "SELECT version FROM schema_version WHERE part = ?1",
-            [part],
-            |row| row.get(0),
-        )
-        .optional()
-}
-
 fn record_of(state: &State) -> Result<String, String> {
     serde_json::to_string(state).map_err(|e| format!("the state does not serialize: {e}"))
 }
 
-/// `user_uri`'s state, read from the database; why not, as text.
-pub(crate) fn read(connection: &Connection, user_uri: &str) -> Result<State, String> {
-    let row: Option<(String, String)> = connection
-        .query_row("SELECT user, record FROM agent_state", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+/// `user`'s state, read from the database, which must be `user_uri`'s;
+/// why not, as text.
+pub(crate) fn read(connection: &Connection, user: UserId, user_uri: &str) -> Result<State, String> {
+    let record: Option<String> = connection
+        .query_row(
+            "SELECT record FROM agent_state WHERE user_id = ?1",
+            [user],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(|e| format!("cannot read the agent state: {e}"))?;
-    let Some((user, record)) = row else {
+    let Some(record) = record else {
         return Err("holds no agent state".to_owned());
     };
-    if user != user_uri {
-        return Err(format!("is for {user}, not {user_uri}"));
-    }
     let state: State = serde_json::from_str(&record)
         .map_err(|e| format!("the agent state does not parse: {e}"))?;
     if state.user_uri != user_uri {
@@ -852,19 +935,19 @@ pub(crate) fn read(connection: &Connection, user_uri: &str) -> Result<State, Str
     Ok(state)
 }
 
-/// Whether the `agent_state` row already holds what [`save`] would
+/// Whether `user`'s `agent_state` row already holds what [`save`] would
 /// write for `state`: the same serialisation, compared as the text the
 /// row holds, so a difference is a difference of state and never of
 /// formatting. A row that cannot be read, or is not there, answers
 /// `false` and the caller writes.
-pub(crate) fn is_saved(connection: &Connection, state: &State) -> bool {
+pub(crate) fn is_saved(connection: &Connection, user: UserId, state: &State) -> bool {
     let Ok(record) = record_of(state) else {
         return false;
     };
     let stored: Option<String> = connection
         .query_row(
-            "SELECT record FROM agent_state WHERE user = ?1",
-            params![state.user_uri],
+            "SELECT record FROM agent_state WHERE user_id = ?1",
+            params![user],
             |row| row.get(0),
         )
         .optional()
@@ -872,11 +955,12 @@ pub(crate) fn is_saved(connection: &Connection, state: &State) -> bool {
     stored.as_deref() == Some(record.as_str())
 }
 
-/// Writes `state` and appends `undelivered` to the journal, both or
-/// neither: inside a transaction the caller has open, or in one of its
+/// Writes `user`'s `state` and appends `undelivered` to its journal, both
+/// or neither: inside a transaction the caller has open, or in one of its
 /// own.
 pub(crate) fn save(
     connection: &Connection,
+    user: UserId,
     state: &State,
     undelivered: &[Journaled],
 ) -> rusqlite::Result<()> {
@@ -884,8 +968,8 @@ pub(crate) fn save(
     connection.execute_batch("SAVEPOINT agent_save")?;
     let written = connection
         .execute(
-            "UPDATE agent_state SET record = ?1 WHERE user = ?2",
-            params![record, state.user_uri],
+            "UPDATE agent_state SET record = ?1 WHERE user_id = ?2",
+            params![record, user],
         )
         .and_then(|rows| {
             if rows == 1 {
@@ -894,7 +978,7 @@ pub(crate) fn save(
                 Err(rusqlite::Error::QueryReturnedNoRows)
             }
         })
-        .and_then(|()| crate::journal::append(connection, undelivered));
+        .and_then(|()| crate::journal::append(connection, user, undelivered));
     match written {
         Ok(()) => connection.execute_batch("RELEASE agent_save"),
         Err(error) => {
@@ -1078,7 +1162,11 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o775)).unwrap();
         let err = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap_err();
         assert!(
             matches!(&err, AgentError::State { path: p, detail, .. }
@@ -1091,8 +1179,12 @@ mod tests {
     fn invite_numbers_stay_put_when_an_earlier_invite_is_joined() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (_, mut s) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (_, mut s, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         assert_eq!(s.push_invite("w1".into(), None, None), 1);
         assert_eq!(s.push_invite("w2".into(), None, None), 2);
@@ -1109,8 +1201,12 @@ mod tests {
     fn the_described_row_names_every_broken_room_and_counts_the_long_lists() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (_, mut state) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (_, mut state, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         let behind = "mimi://a.example/r/behind";
         let lost = "mimi://a.example/r/lost";
@@ -1196,28 +1292,36 @@ mod tests {
     fn a_state_counts_as_saved_only_while_it_matches_the_row() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (identity, mut state) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (identity, mut state, user) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         let connection = identity.store().connection();
-        assert!(is_saved(connection, &state), "as written at first use");
+        assert!(
+            is_saved(connection, user, &state),
+            "as written at first use"
+        );
 
         state
             .pinned_scids
             .insert("mimi://a.example/u/alice".to_owned(), "scid".to_owned());
-        assert!(!is_saved(connection, &state), "one field changed");
-        save(connection, &state, &[]).unwrap();
-        assert!(is_saved(connection, &state), "saved again");
+        assert!(!is_saved(connection, user, &state), "one field changed");
+        save(connection, user, &state, &[]).unwrap();
+        assert!(is_saved(connection, user, &state), "saved again");
 
         // Another state's row is not this one's.
         let other = StateDir::open(&dir.path().join("o")).unwrap();
-        let (_, mine) = other
+        let (_, mine, _) = other
             .load_or_create(
                 "mimi://a.example/u/carol",
+                "token",
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
-        assert!(!is_saved(connection, &mine));
+        assert!(!is_saved(connection, user, &mine));
     }
 
     /// [`State::presented_scids`] keeps one SCID per contact, the
@@ -1227,8 +1331,12 @@ mod tests {
     fn presented_scids_keep_the_latest_per_contact_and_the_newest_contacts() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (_, mut state) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (_, mut state, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         let user = |n: usize| format!("mimi://a.example/u/c{n}");
         state.record_presented_scid(&user(0), "first");
@@ -1253,22 +1361,32 @@ mod tests {
     fn state_reloads_and_refuses_another_user() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s");
-        let (identity, _) = StateDir::open(&path)
+        let (identity, _, _) = StateDir::open(&path)
             .unwrap()
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         let public = identity.signature_public_key().to_vec();
         drop(identity);
-        let (again, _) = StateDir::open(&path)
+        let (again, _, _) = StateDir::open(&path)
             .unwrap()
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         assert_eq!(again.signature_public_key(), public);
         drop(again);
         assert!(matches!(
-            StateDir::open(&path)
-                .unwrap()
-                .load_or_create("mimi://a.example/u/eve", &crate::DidWebvhConfig::default()),
+            StateDir::open(&path).unwrap().load_or_create(
+                "mimi://a.example/u/eve",
+                "token",
+                &crate::DidWebvhConfig::default()
+            ),
             Err(AgentError::State { .. })
         ));
     }
@@ -1308,7 +1426,11 @@ mod tests {
         drop(
             StateDir::open(&path)
                 .unwrap()
-                .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+                .load_or_create(
+                    "mimi://a.example/u/bob",
+                    "token",
+                    &crate::DidWebvhConfig::default(),
+                )
                 .unwrap(),
         );
         let connection = Connection::open(path.join(DATABASE_FILE)).unwrap();
@@ -1330,8 +1452,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
         let state_dir = StateDir::open(&live).unwrap();
-        let (identity, _) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &config)
+        let (identity, _, _) = state_dir
+            .load_or_create("mimi://a.example/u/bob", "token", &config)
             .unwrap();
         let public = identity.signature_public_key().to_vec();
 
@@ -1351,9 +1473,9 @@ mod tests {
         drop(identity);
         drop(state_dir);
 
-        let (again, _) = StateDir::open(&killed)
+        let (again, _, _) = StateDir::open(&killed)
             .unwrap()
-            .load_or_create("mimi://a.example/u/bob", &config)
+            .load_or_create("mimi://a.example/u/bob", "token", &config)
             .unwrap();
         assert_eq!(again.signature_public_key(), public);
         drop(again);
@@ -1367,7 +1489,8 @@ mod tests {
     }
 
     /// The database is made 0600 with this crate's schema version, and a
-    /// database of another version is refused, not converted.
+    /// database of another version is refused, not converted: an older
+    /// one, of the single-user layout, with [`AgentError::OldSchema`].
     #[test]
     fn the_database_is_private_and_another_schema_version_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1376,7 +1499,7 @@ mod tests {
         drop(
             StateDir::open(&path)
                 .unwrap()
-                .load_or_create("mimi://a.example/u/bob", &config)
+                .load_or_create("mimi://a.example/u/bob", "token", &config)
                 .unwrap(),
         );
         let file = path.join(DATABASE_FILE);
@@ -1399,19 +1522,98 @@ mod tests {
                     [other],
                 )
                 .unwrap();
-            match StateDir::open(&path)
-                .unwrap()
-                .load_or_create("mimi://a.example/u/bob", &config)
-            {
-                Err(AgentError::State { detail, .. }) => {
+            match StateDir::open(&path).unwrap().load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &config,
+            ) {
+                Err(AgentError::OldSchema { old, .. }) if other < SCHEMA_VERSION => {
+                    assert_eq!(
+                        old,
+                        crate::OldSchema {
+                            part: "agent".to_owned(),
+                            found: other,
+                            required: SCHEMA_VERSION,
+                        }
+                    );
+                }
+                Err(AgentError::State { detail, .. }) if other > SCHEMA_VERSION => {
                     assert!(
                         detail.contains(&format!("schema version {other}")),
                         "{detail}"
                     );
                 }
-                other => panic!("not refused: {:?}", other.map(|_| ())),
+                other => panic!("not refused as it should be: {:?}", other.map(|_| ())),
             }
         }
+    }
+
+    /// A database of the single-user layout (agent schema version 4, as
+    /// that agent wrote it, its `agent_state` keyed by the user's URI) is
+    /// refused with [`AgentError::OldSchema`], which names the version
+    /// found and the one read and says a fresh database is needed, and is
+    /// left byte for byte as it was (bead mimid-vc8m.3; Mark, 2026-12-10:
+    /// no migration).
+    #[test]
+    fn a_single_user_database_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let file = path.join(DATABASE_FILE);
+        {
+            let old = Connection::open(&file).unwrap();
+            old.pragma_update(None, "journal_mode", "WAL").unwrap();
+            old.execute_batch(
+                "CREATE TABLE schema_version (part TEXT PRIMARY KEY NOT NULL,
+                                              version INTEGER NOT NULL);
+                 CREATE TABLE agent_state (user TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
+                 CREATE TABLE journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT NOT NULL);
+                 INSERT INTO schema_version VALUES ('agent', 4), ('store', 15);
+                 INSERT INTO agent_state VALUES ('mimi://a.example/u/bob', '{}');",
+            )
+            .unwrap();
+            // Checkpointed, so the bytes compared are all in the file.
+            old.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::read(&file).unwrap();
+
+        let err = StateDir::open(&path)
+            .unwrap()
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
+            .map(|_| ())
+            .unwrap_err();
+        match &err {
+            AgentError::OldSchema { path: refused, old } => {
+                assert_eq!(*refused, file);
+                assert_eq!((old.found, old.required), (4, SCHEMA_VERSION));
+            }
+            other => panic!("not refused as old: {other:?}"),
+        }
+        let said = std::error::Error::source(&err).unwrap().to_string();
+        assert!(said.contains("version 4"), "{said}");
+        assert!(
+            said.contains(&format!("version {SCHEMA_VERSION}")),
+            "{said}"
+        );
+        assert!(said.contains("fresh database"), "{said}");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "the database changed"
+        );
+        assert!(
+            !path.join(format!("{DATABASE_FILE}-wal")).exists()
+                || std::fs::metadata(path.join(format!("{DATABASE_FILE}-wal")))
+                    .unwrap()
+                    .len()
+                    == 0,
+            "something was written to a log"
+        );
     }
 
     /// A directory holding a file of a layout before `mimid.sqlite`,
@@ -1424,9 +1626,11 @@ mod tests {
             let path = dir.path().join("s");
             let state_dir = StateDir::open(&path).unwrap();
             std::fs::write(path.join(old), b"{}").unwrap();
-            match state_dir
-                .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
-            {
+            match state_dir.load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            ) {
                 Err(AgentError::State {
                     path: refused,
                     detail,
@@ -1454,8 +1658,12 @@ mod tests {
     fn a_message_is_handled_in_its_own_chat_only() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (_, mut state) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (_, mut state, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         state.mark_handled("C1", "M1");
         assert!(state.was_handled("C1", "M1"));
@@ -1470,8 +1678,12 @@ mod tests {
     fn a_state_with_handled_ids_of_no_chat_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (_, mut state) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (_, mut state, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         state.mark_handled("C1", "M1");
         let mut record: serde_json::Value =
@@ -1496,8 +1708,12 @@ mod tests {
     fn an_own_message_id_is_own_in_its_room_only() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (_, mut state) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (_, mut state, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         state.remember_own_ids("R1", &["M1".to_owned()]);
         assert!(state.is_own_id(Some("R1"), "M1"));
@@ -1514,8 +1730,12 @@ mod tests {
     fn own_message_ids_keep_the_newest() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (_, mut state) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (_, mut state, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         let ids: Vec<String> = (0..=MAX_SENT).map(|i| format!("M{i}")).collect();
         state.remember_own_ids("R1", &ids);
@@ -1531,8 +1751,12 @@ mod tests {
     fn a_state_with_own_ids_of_no_room_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
-        let (_, mut state) = state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+        let (_, mut state, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         state.remember_own_ids("R1", &["M1".to_owned()]);
         let mut record: serde_json::Value =
@@ -1576,7 +1800,11 @@ mod tests {
         {
             let state_dir = StateDir::open(&path).unwrap();
             state_dir
-                .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+                .load_or_create(
+                    "mimi://a.example/u/bob",
+                    "token",
+                    &crate::DidWebvhConfig::default(),
+                )
                 .unwrap();
         }
         let database = path.join(DATABASE_FILE);
@@ -1585,7 +1813,11 @@ mod tests {
         let captured = mimid_telemetry::logging::testing::lines(|| {
             let state_dir = StateDir::open(&path).unwrap();
             state_dir
-                .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+                .load_or_create(
+                    "mimi://a.example/u/bob",
+                    "token",
+                    &crate::DidWebvhConfig::default(),
+                )
                 .unwrap();
         });
         let warned: Vec<_> = captured
@@ -1617,7 +1849,11 @@ mod tests {
         {
             let state_dir = StateDir::open(&path).unwrap();
             state_dir
-                .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+                .load_or_create(
+                    "mimi://a.example/u/bob",
+                    "token",
+                    &crate::DidWebvhConfig::default(),
+                )
                 .unwrap();
         }
         let database = path.join(DATABASE_FILE);
@@ -1625,14 +1861,22 @@ mod tests {
         std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644)).unwrap();
         let state_dir = StateDir::open_with_access(&path, WorldAccess::Allow).unwrap();
         state_dir
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .unwrap();
         drop(state_dir);
         // Without it the database is refused too, with its own path.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let refused = StateDir::open(&path)
             .unwrap()
-            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                "token",
+                &crate::DidWebvhConfig::default(),
+            )
             .err()
             .unwrap();
         assert!(

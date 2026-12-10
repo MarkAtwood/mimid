@@ -228,12 +228,17 @@ async fn the_self_room_is_hidden_and_takes_self_state_ops_only_there() {
     let channels = irc_channels(&running).await;
     assert_eq!(channels, ["#ordinary"], "only the ordinary room");
 
+    let user = running.store.user_id();
     running.stop().await;
     let rooms = dumped_rooms(&config).await;
     assert!(rooms.contains(&ordinary), "{rooms}");
     assert!(!rooms.contains(&self_room), "{rooms}");
     // What the sync's transaction wrote.
-    let database = Database::open(&config.state_dir.join(mimid_agent_core::DATABASE_FILE)).unwrap();
+    let database = Database::open(
+        &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
+        user,
+    )
+    .unwrap();
     let table = database.load_self_state().unwrap();
     assert_eq!(table.len(), 1);
 }

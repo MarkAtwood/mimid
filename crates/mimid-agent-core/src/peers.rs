@@ -16,9 +16,10 @@
 //! is discarded in every mode ([`crate::frank`]).
 //!
 //! The observations and pins are the `peer_observation` table of the
-//! agent's database, its own `schema_version` part (`peers`,
-//! [`SCHEMA_VERSION`]), created when missing, so a database made before
-//! it is neither converted nor refused. It lives in this crate, beside
+//! agent's database, one user's rows by its `user_id` (bead
+//! mimid-vc8m.3), its own `schema_version` part (`peers`,
+//! [`SCHEMA_VERSION`]), created when missing. One of the single-user
+//! version 1 is refused, not converted. It lives in this crate, beside
 //! the frank check, rather than in mimid-agent-store's records: the
 //! decision is made inside `Agent::receive`, under the agent's lock, and
 //! a pin commits in the transaction of the message that set it (plan of
@@ -51,7 +52,9 @@ use mimid_telemetry::peer_deviation::{Class, Deviations, Kind, PeerLabel};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
-/// The most domains the table holds. INVENTED VALUE, NOT FROM SPEC
+use crate::users::UserId;
+
+/// The most domains one user's rows hold. INVENTED VALUE, NOT FROM SPEC
 /// (docs/design/peer-posture.md §5.4): a sender's domain is chosen by
 /// whoever is in a room, so the table is bounded.
 pub const MAX_OBSERVED_DOMAINS: usize = 1024;
@@ -64,7 +67,9 @@ pub const PIN_KIND: &str = "franks";
 pub const PIN_CLASS: &str = "pin";
 
 /// The schema of the table, the `peers` part of `schema_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+/// Version 2 is the multi-user schema (bead mimid-vc8m.3): `user_id`
+/// first in the key. Version 1, the single-user one, is refused.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The table's row in `schema_version`.
 const SCHEMA_PART: &str = "peers";
@@ -72,13 +77,14 @@ const SCHEMA_PART: &str = "peers";
 /// The table (docs/design/peer-posture.md §5.4).
 const SCHEMA: &str = "
 CREATE TABLE peer_observation (
+    user_id INTEGER NOT NULL REFERENCES users(id),
     peer TEXT NOT NULL,
     kind TEXT NOT NULL,
     class TEXT NOT NULL CHECK (class IN ('surprising', 'wrong', 'downgrade', 'pin')),
     first_seen_ms INTEGER NOT NULL CHECK (first_seen_ms >= 0),
     last_seen_ms INTEGER NOT NULL CHECK (last_seen_ms >= first_seen_ms),
     count INTEGER NOT NULL CHECK (count >= 1),
-    PRIMARY KEY (peer, kind)
+    PRIMARY KEY (user_id, peer, kind)
 ) STRICT;
 ";
 
@@ -157,18 +163,21 @@ pub(crate) struct Unfranked {
     pub class: Class,
 }
 
-/// The posture's state: the modes, the pins as last read or written, and
-/// the windows of the log.
+/// The posture's state for one user: the modes, the pins as last read or
+/// written, and the windows of the log.
 #[derive(Debug)]
 pub(crate) struct Peers {
+    /// Whose rows these are.
+    user: UserId,
     settings: FrankingSettings,
     pins: BTreeSet<String>,
     deviations: Deviations,
 }
 
-impl Default for Peers {
-    fn default() -> Self {
+impl Peers {
+    fn new(user: UserId) -> Self {
         Self {
+            user,
             settings: FrankingSettings::default(),
             pins: BTreeSet::new(),
             deviations: Deviations::new(
@@ -180,9 +189,9 @@ impl Default for Peers {
 }
 
 impl Peers {
-    /// Makes the table when the database has none, and reads the pins.
-    /// A table of another schema version is refused.
-    pub(crate) fn open(connection: &Connection) -> Result<Self, String> {
+    /// Makes the table when the database has none, and reads `user`'s
+    /// pins. A table of another schema version is refused.
+    pub(crate) fn open(connection: &Connection, user: UserId) -> Result<Self, String> {
         let version: Option<i64> = connection
             .query_row(
                 "SELECT version FROM schema_version WHERE part = ?1",
@@ -195,9 +204,10 @@ impl Peers {
             Some(SCHEMA_VERSION) => {}
             None => connection
                 .execute_batch(&format!(
-                    "BEGIN IMMEDIATE; {SCHEMA} \
+                    "BEGIN IMMEDIATE; {} {SCHEMA} \
                      INSERT INTO schema_version (part, version) VALUES ('{SCHEMA_PART}', {SCHEMA_VERSION}); \
-                     COMMIT;"
+                     COMMIT;",
+                    crate::users::SCHEMA
                 ))
                 .map_err(|e| {
                     let _ = connection.execute_batch("ROLLBACK");
@@ -210,7 +220,7 @@ impl Peers {
                 ));
             }
         }
-        let mut peers = Self::default();
+        let mut peers = Self::new(user);
         peers.reload(connection);
         Ok(peers)
     }
@@ -218,7 +228,7 @@ impl Peers {
     /// Reads the pins again from the table: after a rollback undid a
     /// pin written in the transaction.
     pub(crate) fn reload(&mut self, connection: &Connection) {
-        match pins(connection) {
+        match pins(connection, self.user) {
             Ok(pins) => self.pins = pins,
             Err(error) => tracing::warn!(
                 name: "peer_pins_unread",
@@ -273,7 +283,15 @@ impl Peers {
         if self.pins.contains(&domain) {
             return;
         }
-        match record(connection, &domain, PIN_KIND, PIN_CLASS, now_ms(), 1) {
+        match record(
+            connection,
+            self.user,
+            &domain,
+            PIN_KIND,
+            PIN_CLASS,
+            now_ms(),
+            1,
+        ) {
             Ok(Some(_)) => {
                 tracing::info!(
                     name: "peer_pinned",
@@ -317,6 +335,7 @@ impl Peers {
         };
         let recorded = match record(
             connection,
+            self.user,
             &domain,
             kind.name(),
             class.as_str(),
@@ -359,12 +378,13 @@ impl Peers {
         let domain = domain.to_ascii_lowercase();
         let removed = match kind {
             Some(kind) => connection.execute(
-                "DELETE FROM peer_observation WHERE peer = ?1 AND kind = ?2",
-                params![domain, kind],
+                "DELETE FROM peer_observation WHERE user_id = ?1 AND peer = ?2 AND kind = ?3",
+                params![self.user, domain, kind],
             )?,
-            None => {
-                connection.execute("DELETE FROM peer_observation WHERE peer = ?1", [&domain])?
-            }
+            None => connection.execute(
+                "DELETE FROM peer_observation WHERE user_id = ?1 AND peer = ?2",
+                params![self.user, domain],
+            )?,
         };
         if kind.is_none_or(|kind| kind == PIN_KIND) {
             self.pins.remove(&domain);
@@ -377,7 +397,7 @@ impl Peers {
     /// Every domain with a row, a configured mode or a pin.
     pub(crate) fn view(&self, connection: &Connection) -> rusqlite::Result<Vec<PeerView>> {
         let mut by_peer: BTreeMap<String, Vec<PeerObservation>> = BTreeMap::new();
-        for row in rows(connection)? {
+        for row in rows(connection, self.user)? {
             by_peer.entry(row.peer.clone()).or_default().push(row);
         }
         for peer in self.settings.peers.keys().chain(self.pins.iter()) {
@@ -408,20 +428,24 @@ fn sql_int(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// The pinned domains.
-fn pins(connection: &Connection) -> rusqlite::Result<BTreeSet<String>> {
-    let mut select = connection.prepare("SELECT peer FROM peer_observation WHERE kind = ?1")?;
-    let rows = select.query_map([PIN_KIND], |row| row.get(0))?;
+/// `user`'s pinned domains.
+fn pins(connection: &Connection, user: UserId) -> rusqlite::Result<BTreeSet<String>> {
+    let mut select =
+        connection.prepare("SELECT peer FROM peer_observation WHERE user_id = ?1 AND kind = ?2")?;
+    let rows = select.query_map(params![user, PIN_KIND], |row| row.get(0))?;
     rows.collect()
 }
 
-/// Every row, by peer and kind.
-pub(crate) fn rows(connection: &Connection) -> rusqlite::Result<Vec<PeerObservation>> {
+/// Every row of `user`'s, by peer and kind.
+pub(crate) fn rows(
+    connection: &Connection,
+    user: UserId,
+) -> rusqlite::Result<Vec<PeerObservation>> {
     let mut select = connection.prepare(
         "SELECT peer, kind, class, first_seen_ms, last_seen_ms, count \
-         FROM peer_observation ORDER BY peer, kind",
+         FROM peer_observation WHERE user_id = ?1 ORDER BY peer, kind",
     )?;
-    let rows = select.query_map([], |row| {
+    let rows = select.query_map([user], |row| {
         let int = |i: usize| -> rusqlite::Result<u64> {
             let value: i64 = row.get(i)?;
             Ok(u64::try_from(value).unwrap_or(0))
@@ -438,11 +462,13 @@ pub(crate) fn rows(connection: &Connection) -> rusqlite::Result<Vec<PeerObservat
     rows.collect()
 }
 
-/// Adds `n` observations to `peer`'s row of `kind`, making room for a new
-/// domain past [`MAX_OBSERVED_DOMAINS`]. `Some((new, count))`, or `None`
-/// when the table is full of pinned domains.
+/// Adds `n` observations to `peer`'s row of `kind` of `user`'s, making
+/// room for a new domain past [`MAX_OBSERVED_DOMAINS`] of the user's.
+/// `Some((new, count))`, or `None` when the user's rows are all of
+/// pinned domains.
 fn record(
     connection: &Connection,
+    user: UserId,
     peer: &str,
     kind: &str,
     class: &str,
@@ -451,23 +477,24 @@ fn record(
 ) -> rusqlite::Result<Option<(bool, u64)>> {
     let existing: Option<i64> = connection
         .query_row(
-            "SELECT count FROM peer_observation WHERE peer = ?1 AND kind = ?2",
-            params![peer, kind],
+            "SELECT count FROM peer_observation WHERE user_id = ?1 AND peer = ?2 AND kind = ?3",
+            params![user, peer, kind],
             |row| row.get(0),
         )
         .optional()?;
-    if existing.is_none() && !make_room(connection, peer)? {
+    if existing.is_none() && !make_room(connection, user, peer)? {
         return Ok(None);
     }
     let count: i64 = connection.query_row(
-        "INSERT INTO peer_observation (peer, kind, class, first_seen_ms, last_seen_ms, count) \
-         VALUES (?1, ?2, ?3, ?4, ?4, ?5) \
-         ON CONFLICT (peer, kind) DO UPDATE SET \
+        "INSERT INTO peer_observation \
+         (user_id, peer, kind, class, first_seen_ms, last_seen_ms, count) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) \
+         ON CONFLICT (user_id, peer, kind) DO UPDATE SET \
          class = excluded.class, \
          last_seen_ms = max(last_seen_ms, excluded.last_seen_ms), \
          count = count + excluded.count \
          RETURNING count",
-        params![peer, kind, class, sql_int(at_ms), sql_int(n.max(1))],
+        params![user, peer, kind, class, sql_int(at_ms), sql_int(n.max(1))],
         |row| row.get(0),
     )?;
     Ok(Some((
@@ -476,14 +503,15 @@ fn record(
     )))
 }
 
-/// Whether `peer` may have a row: it has one already, the table holds
-/// fewer than [`MAX_OBSERVED_DOMAINS`] domains, or the least recently
-/// seen domain that is not pinned was evicted for it.
-fn make_room(connection: &Connection, peer: &str) -> rusqlite::Result<bool> {
+/// Whether `peer` may have a row of `user`'s: it has one already, the
+/// user's rows name fewer than [`MAX_OBSERVED_DOMAINS`] domains, or the
+/// least recently seen domain of the user's that is not pinned was
+/// evicted for it.
+fn make_room(connection: &Connection, user: UserId, peer: &str) -> rusqlite::Result<bool> {
     let (known, domains): (bool, i64) = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM peer_observation WHERE peer = ?1), \
-         (SELECT count(DISTINCT peer) FROM peer_observation)",
-        [peer],
+        "SELECT EXISTS (SELECT 1 FROM peer_observation WHERE user_id = ?1 AND peer = ?2), \
+         (SELECT count(DISTINCT peer) FROM peer_observation WHERE user_id = ?1)",
+        params![user, peer],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if known || usize::try_from(domains).unwrap_or(usize::MAX) < MAX_OBSERVED_DOMAINS {
@@ -492,16 +520,20 @@ fn make_room(connection: &Connection, peer: &str) -> rusqlite::Result<bool> {
     let oldest: Option<String> = connection
         .query_row(
             "SELECT peer FROM peer_observation \
-             WHERE peer NOT IN (SELECT peer FROM peer_observation WHERE kind = ?1) \
+             WHERE user_id = ?1 \
+             AND peer NOT IN (SELECT peer FROM peer_observation WHERE user_id = ?1 AND kind = ?2) \
              GROUP BY peer ORDER BY max(last_seen_ms), peer LIMIT 1",
-            [PIN_KIND],
+            params![user, PIN_KIND],
             |row| row.get(0),
         )
         .optional()?;
     let Some(oldest) = oldest else {
         return Ok(false);
     };
-    connection.execute("DELETE FROM peer_observation WHERE peer = ?1", [&oldest])?;
+    connection.execute(
+        "DELETE FROM peer_observation WHERE user_id = ?1 AND peer = ?2",
+        params![user, oldest],
+    )?;
     Ok(true)
 }
 
@@ -549,6 +581,8 @@ fn log_deviation(
 mod tests {
     use super::*;
 
+    const USER: UserId = UserId::new(1);
+
     fn database() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection
@@ -557,6 +591,9 @@ mod tests {
                  version INTEGER NOT NULL);",
             )
             .unwrap();
+        for name in ["one", "two", "three"] {
+            crate::users::add(&connection, &format!("mimi://a.example/u/{name}"), "t").unwrap();
+        }
         connection
     }
 
@@ -571,7 +608,7 @@ mod tests {
     #[test]
     fn the_modes_follow_the_table() {
         let connection = database();
-        let mut peers = Peers::open(&connection).unwrap();
+        let mut peers = Peers::open(&connection, USER).unwrap();
         peers.set_settings(settings(
             FrankingMode::Learn,
             &[
@@ -597,10 +634,10 @@ mod tests {
     #[test]
     fn a_pin_survives_a_reopen_and_forget_clears_it() {
         let connection = database();
-        Peers::open(&connection)
+        Peers::open(&connection, USER)
             .unwrap()
             .pin(&connection, "b.example");
-        let mut peers = Peers::open(&connection).unwrap();
+        let mut peers = Peers::open(&connection, USER).unwrap();
         assert!(peers.is_pinned("b.example"));
         assert_eq!(
             peers
@@ -609,21 +646,54 @@ mod tests {
             1
         );
         assert!(!peers.is_pinned("b.example"));
-        assert!(!Peers::open(&connection).unwrap().is_pinned("b.example"));
+        assert!(
+            !Peers::open(&connection, USER)
+                .unwrap()
+                .is_pinned("b.example")
+        );
     }
 
     /// Another schema version of the table is refused, not converted.
     #[test]
     fn another_schema_version_is_refused() {
         let connection = database();
-        Peers::open(&connection).unwrap();
+        Peers::open(&connection, USER).unwrap();
         connection
             .execute(
-                "UPDATE schema_version SET version = 2 WHERE part = 'peers'",
+                "UPDATE schema_version SET version = 3 WHERE part = 'peers'",
                 [],
             )
             .unwrap();
-        assert!(Peers::open(&connection).is_err());
+        assert!(Peers::open(&connection, USER).is_err());
+    }
+
+    /// Two users' rows of one domain are apart: a pin of one is not the
+    /// other's, and forgetting the domain for one leaves the other's.
+    #[test]
+    fn two_users_rows_are_apart() {
+        let connection = database();
+        let other = UserId::new(2);
+        let mut mine = Peers::open(&connection, USER).unwrap();
+        let mut theirs = Peers::open(&connection, other).unwrap();
+        mine.pin(&connection, "b.example");
+        theirs.pin(&connection, "b.example");
+        assert!(
+            !Peers::open(&connection, UserId::new(3))
+                .unwrap()
+                .is_pinned("b.example")
+        );
+        mine.forget(&connection, "b.example", None).unwrap();
+        assert!(
+            !Peers::open(&connection, USER)
+                .unwrap()
+                .is_pinned("b.example")
+        );
+        assert!(
+            Peers::open(&connection, other)
+                .unwrap()
+                .is_pinned("b.example")
+        );
+        assert_eq!(rows(&connection, other).unwrap().len(), 1);
     }
 
     /// Past [`MAX_OBSERVED_DOMAINS`] the least recently seen domain that
@@ -632,10 +702,20 @@ mod tests {
     #[test]
     fn the_bound_evicts_the_least_recently_seen_and_never_a_pin() {
         let connection = database();
-        Peers::open(&connection).unwrap();
-        record(&connection, "pinned.example", PIN_KIND, PIN_CLASS, 0, 1).unwrap();
+        Peers::open(&connection, USER).unwrap();
         record(
             &connection,
+            USER,
+            "pinned.example",
+            PIN_KIND,
+            PIN_CLASS,
+            0,
+            1,
+        )
+        .unwrap();
+        record(
+            &connection,
+            USER,
             "pinned.example",
             "unfranked_in_franked_room",
             "wrong",
@@ -647,6 +727,7 @@ mod tests {
             let at = u64::try_from(i).unwrap();
             record(
                 &connection,
+                USER,
                 &format!("d{i}.example"),
                 "unfranked_in_franked_room",
                 "wrong",
@@ -658,6 +739,7 @@ mod tests {
         }
         record(
             &connection,
+            USER,
             "new.example",
             "unfranked_in_franked_room",
             "wrong",
@@ -666,7 +748,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let peers: BTreeSet<String> = rows(&connection)
+        let peers: BTreeSet<String> = rows(&connection, USER)
             .unwrap()
             .into_iter()
             .map(|r| r.peer)
@@ -682,6 +764,7 @@ mod tests {
         for i in 0..MAX_OBSERVED_DOMAINS {
             record(
                 &connection,
+                USER,
                 &format!("p{i}.example"),
                 PIN_KIND,
                 PIN_CLASS,
@@ -692,7 +775,7 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            record(&connection, "late.example", PIN_KIND, PIN_CLASS, 1, 1).unwrap(),
+            record(&connection, USER, "late.example", PIN_KIND, PIN_CLASS, 1, 1).unwrap(),
             None
         );
     }
@@ -702,7 +785,7 @@ mod tests {
     #[test]
     fn ten_thousand_are_one_row_and_a_downgrade_is_logged_at_once() {
         let connection = database();
-        let mut peers = Peers::open(&connection).unwrap();
+        let mut peers = Peers::open(&connection, USER).unwrap();
         let captured = mimid_telemetry::logging::testing::lines(|| {
             for _ in 0..10_000 {
                 peers.observe(
@@ -732,7 +815,7 @@ mod tests {
         assert_eq!(lines[1]["level"], "WARN");
         assert_eq!(lines[1]["fields"]["class"], "downgrade");
         assert_eq!(lines[1]["fields"]["new"], false);
-        let rows = rows(&connection).unwrap();
+        let rows = rows(&connection, USER).unwrap();
         assert_eq!(rows.len(), 2, "one observation row and one pin");
     }
 }

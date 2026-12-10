@@ -225,7 +225,10 @@ impl DbNames {
                 "schema version {version}; this front end reads versions 1 to {SCHEMA_VERSION}"
             )),
         })?;
-        let push = Arc::new(PushSubscriptions::open(path)?);
+        let push = Arc::new(PushSubscriptions::open(
+            path,
+            mimid_agent_store::push::FRONT_END_FILE_USER,
+        )?);
         let mut names = Self {
             path: path.to_owned(),
             connection,

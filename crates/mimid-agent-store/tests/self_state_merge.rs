@@ -20,6 +20,15 @@ use mimid_agent_store::self_state::merge::{Key, MAX_SELF_STATE_ENTRIES, SelfStat
 
 const BOB: &str = "mimi://a.example/u/bob";
 
+/// Bob's rows of the database at `path`, his `users` row made first if
+/// missing, as the agent makes it before the store opens.
+fn open(path: &std::path::Path) -> Database {
+    let user =
+        mimid_agent_core::users::ensure(&rusqlite::Connection::open(path).unwrap(), BOB, "token")
+            .unwrap();
+    Database::open(path, user).unwrap()
+}
+
 fn v(accepted_at: u64, n: u8) -> Version {
     Version {
         accepted_at,
@@ -79,16 +88,16 @@ fn the_table_reads_back_as_written() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let mut table = small_table();
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     assert_eq!(db.save_self_state(&mut table).unwrap(), 4);
     assert!(table.changes().0.is_empty());
     drop(db);
-    let back = Database::open(&path).unwrap().load_self_state().unwrap();
+    let back = open(&path).load_self_state().unwrap();
     assert_eq!(contents(&back), contents(&table));
     assert_eq!(back, table, "nothing is marked changed after a load");
 
     // A forget overwrites the row; nothing else is written.
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     let _ = table.apply_ops(
         v(u64::MAX, 2),
         &[Op::Contact(Contact {
@@ -122,11 +131,11 @@ fn the_watermark_survives_a_restart() {
     );
     assert_eq!(merged.evicted, 1);
     let watermark = table.watermark().expect("one tombstone evicted");
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     db.save_self_state(&mut table).unwrap();
     drop(db);
 
-    let mut back = Database::open(&path).unwrap().load_self_state().unwrap();
+    let mut back = open(&path).load_self_state().unwrap();
     assert_eq!(back.watermark(), Some(watermark));
     assert_eq!(back.len(), MAX_SELF_STATE_ENTRIES);
     let evicted = (0..MAX_SELF_STATE_ENTRIES)
@@ -144,7 +153,7 @@ fn the_watermark_survives_a_restart() {
 
     let discarded = back.discard_before_horizon(u64::MAX, Some(1));
     assert_eq!(discarded, MAX_SELF_STATE_ENTRIES);
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     db.save_self_state(&mut back).unwrap();
     let empty = db.load_self_state().unwrap();
     assert!(empty.is_empty());
@@ -157,11 +166,12 @@ fn the_watermark_survives_a_restart() {
 fn a_write_goes_in_the_callers_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
+    let db_user = db.user();
     let state = State::new(BOB);
     let table = small_table();
     let failed = db.save_with(&state, |tx| {
-        write_self_state(tx, &table)?;
+        write_self_state(tx, db_user, &table)?;
         Err(FileError::Malformed("the caller's own failure".to_owned()))
     });
     assert!(matches!(failed, Err(FileError::Malformed(_))));
@@ -169,8 +179,10 @@ fn a_write_goes_in_the_callers_transaction() {
     assert_eq!(table.changes().0.len(), 4);
 
     let mut table = table;
-    db.save_with(&state, |tx| write_self_state(tx, &table).map(|_| ()))
-        .unwrap();
+    db.save_with(&state, |tx| {
+        write_self_state(tx, db_user, &table).map(|_| ())
+    })
+    .unwrap();
     table.written();
     assert_eq!(contents(&db.load_self_state().unwrap()), contents(&table));
 }
@@ -182,10 +194,7 @@ fn a_damaged_row_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let mut table = small_table();
-    Database::open(&path)
-        .unwrap()
-        .save_self_state(&mut table)
-        .unwrap();
+    open(&path).save_self_state(&mut table).unwrap();
     let damage = [
         "UPDATE self_state SET key = x'00' WHERE kind = 0",
         "UPDATE self_state SET accepted_at = 1 WHERE kind = 0",
@@ -197,7 +206,7 @@ fn a_damaged_row_is_refused() {
         let connection = rusqlite::Connection::open(&copy).unwrap();
         connection.execute(sql, []).unwrap();
         drop(connection);
-        match Database::open(&copy).unwrap().load_self_state() {
+        match open(&copy).load_self_state() {
             Err(FileError::Malformed(why)) => assert!(why.contains("self_state"), "{sql}: {why}"),
             other => panic!("{sql}: not refused: {other:?}"),
         }
