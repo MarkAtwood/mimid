@@ -650,9 +650,18 @@ impl StateDir {
         // configured not to use, with the directory flushed for making it
         // (bead mimid-y2rs).
         configure(&connection).map_err(|e| self.database_error("configuring", e))?;
+        // Every write of this connection's is made under the file's write
+        // gate from here on (bead mimid-vc8m.9).
+        self.gate()
+            .watch(&connection)
+            .map_err(|e| self.database_error("configuring", e))?;
         let user = self.tables_and_user(&connection, version.is_none(), user_uri, whose)?;
-        let store = mimi_mls::Store::from_connection_for(connection, user.user_id().mls_owner())
-            .map_err(|e| AgentError::mls(format!("opening {DATABASE_FILE}"), e))?;
+        // OpenMLS's migrations write, each statement a transaction.
+        let store = {
+            let _turn = self.gate().enter();
+            mimi_mls::Store::from_connection_for(connection, user.user_id().mls_owner())
+        }
+        .map_err(|e| AgentError::mls(format!("opening {DATABASE_FILE}"), e))?;
         let held: bool = store
             .connection()
             .query_row(
@@ -679,6 +688,7 @@ impl StateDir {
         whose: Whose<'_>,
     ) -> Result<Tenant, AgentError> {
         let schema = |e| self.database_error("creating the tables", e);
+        let _turn = self.gate().enter();
         connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(schema)?;
@@ -786,6 +796,7 @@ impl StateDir {
         user: &Tenant,
         store: mimi_mls::Store,
     ) -> Result<(Identity, State), AgentError> {
+        let _turn = self.gate().enter();
         store
             .connection()
             .execute_batch("BEGIN IMMEDIATE")
@@ -926,6 +937,13 @@ impl StateDir {
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| self.database_error("configuring", e))?;
         Ok(connection)
+    }
+
+    /// The write gate of the database file (bead mimid-vc8m.9): every
+    /// connection the agent keeps on it is watched, and every write it
+    /// makes is under a turn.
+    pub(crate) fn gate(&self) -> std::sync::Arc<crate::write_gate::WriteGate> {
+        crate::write_gate::WriteGate::of(&self.path)
     }
 
     /// A database failure.
@@ -1394,7 +1412,10 @@ mod tests {
             .pinned_scids
             .insert("mimi://a.example/u/alice".to_owned(), "scid".to_owned());
         assert!(!is_saved(user.on(connection), &state), "one field changed");
-        save(user.on(connection), &state, &[]).unwrap();
+        {
+            let _turn = state_dir.gate().enter();
+            save(user.on(connection), &state, &[]).unwrap();
+        }
         assert!(is_saved(user.on(connection), &state), "saved again");
 
         // Another state's row is not this one's.

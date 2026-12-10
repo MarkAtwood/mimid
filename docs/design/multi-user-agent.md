@@ -283,8 +283,8 @@ users is tens of task sets; nothing is put to sleep (Mark: tens, not
 thousands).
 
 One SQLite file has one writer. With WAL, tens of users' syncs, sends
-and top-ups queue on it without a visible cost; it is the first thing
-to measure if N grows.
+and top-ups queue on it, in the order they came, at the write gate
+(§5.1); it is the first thing to measure if N grows (bead mimid-q13m).
 
 The IRC front end gives each connection the `Store` view of its user;
 its nicks and channel names (in `ext["irc"]`) are per user with the
@@ -339,15 +339,10 @@ As built (bead mimid-vc8m.6):
 - **The front-end socket** stays one user's: with several users running
   it answers every hello with `Refused`, naming the count and bead
   mimid-g7qi, before the credential is read.
-- **Writes.** Every connection to the one file is in WAL with a busy
-  timeout of 10 s, and the agent's and store's write transactions begin
-  `IMMEDIATE`, so concurrent users' writes wait for each other rather
-  than fail; a test sends as two users at once with both sync loops
-  running. A fair queue in front of the file, so one user's burst cannot
-  hold the others behind it for long, is bead mimid-vc8m.9 (MU6b); a cap
-  on one user's connections is bead mimid-vc8m.10 (MU6c). Each write
-  is one transaction opened in one place per kind (`Database::save_with`,
-  the agent's `Db`), which is where such a gate would go.
+- **Writes.** Every connection to the one file is in WAL, and the
+  agent's and store's write transactions begin `IMMEDIATE`. In front of
+  them is the write gate below; a cap on one user's connections is bead
+  mimid-vc8m.10 (MU6c).
 - **Web Push.** One VAPID key for the process (decision for Mark to
   confirm): the key is in the global table `push_server_keys`, made once
   and shared by every user, because a push service sees only the
@@ -363,6 +358,103 @@ As built (bead mimid-vc8m.6):
   `app-password` needs a configured user; `rotate-token` works either
   way. Telemetry's `service.instance.id` is the state directory when no
   user is configured.
+
+### 5.1 The write gate
+
+As built (bead mimid-vc8m.9; `mimid_agent_core::write_gate`). SQLite's
+busy handler makes a writer wait by polling with sleeps and serves no
+one in order, so a user whose sync commits again the moment it commits
+could keep another user's send waiting for a whole backlog. The gate
+is one first-come, first-served queue per database file in the
+process (`WriteGate::of`, by the file's canonical path): a writer takes
+a `Turn`, waiting behind every turn taken before it, writes, and lets
+it go.
+
+- **Where it is taken.** Where write transactions open, so a caller
+  does not choose it: `WriteGate::begin` (an `IMMEDIATE` transaction
+  under a turn) in the store's `Database` (`open`, `save_with`,
+  `save_self_state`), the credential table's `Logins` (`open`,
+  `set_operator_token`) and the push table's (`open`, `register`); a turn
+  around the single-statement writes of `Logins::writing` (purging
+  revoked rows, `last_used_at`, adding and revoking app passwords) and
+  of the push table (`key`, `server_key`, `unregister`); and in the
+  agent, `Agent::in_transaction`, `Agent::save` (a turn within the
+  transaction's when inside one), `Agent::acknowledge`, the batches of
+  `Agent::receive`, KeyPackage minting, the media-secret export (it
+  punctures the secret tree), `Agent::forget_peer`, and at open the
+  schema and user row, OpenMLS's migrations, a new identity and the
+  peer table. `Agent::acknowledge_in` writes in the store's transaction,
+  under the store's turn. `users::single_user_at` (start of a
+  configured user, the CLI) takes a turn.
+- **Why it cannot be skipped.** Every connection the daemon keeps on
+  the file (each user's agent connection, store `Database`, `Logins`,
+  `PushSubscriptions`) is watched (`WriteGate::watch`): SQLite's commit
+  hook rolls back any write transaction that commits on it while the
+  thread does not hold the turn, and logs `agent_write_outside_gate`.
+  A write path that forgets the gate fails, in its tests first, rather
+  than racing. A turn is reentrant on its thread. Lock order: a
+  connection's own mutex first, the turn last; nothing taken under a
+  turn waits for anything a waiter at the gate holds.
+- **No await but the database's under a turn.** `Turn` is neither
+  `Send` nor `Sync`, so a spawned future cannot hold one across an
+  `.await`; every turn is taken and dropped in synchronous code. The
+  code already kept transactions out of awaits: `in_transaction`'s
+  step is synchronous; the outbox writes its entry under one turn,
+  lets it go, sends, and takes another to record the answer
+  (agent-frontends.md §3 step 10, unchanged); the store's save awaits
+  its front ends' `before_save` before it takes the file and the turn;
+  the sync fetches attachments between its two phases with no
+  transaction open. The one new holder across several steps, the
+  receive batch, is a synchronous function that returns before every
+  await (a leave Commit, `maybe_commit_waiting`).
+- **Batching.** `Agent::receive` hands the Messages it fetched to
+  `Agent::handle_fetched`, which applies them in batches: one turn, one
+  transaction, each Message a whole delivery in a savepoint of its own.
+  A batch commits at `MAX_BATCH_DELIVERIES` (64) deliveries or
+  `MAX_BATCH_OCTETS` (1 MiB) of bodies, when another writer waits
+  (`WriteGate::others_waiting`, read after each whole delivery, so only
+  whole deliveries commit and the next batch queues behind the waiter),
+  and before anything that awaits. Why these caps: a commit in WAL at
+  `synchronous = NORMAL` costs no flush, so what batching saves is the
+  per-transaction work around it (the agent's state row is written
+  before and after each transaction), which is spent after a few dozen;
+  the caps bound what a rollback or a crash redoes and how far the log
+  grows before a checkpoint may copy it back, the octet cap because a
+  count does not bound that for large deliveries. A delivery that fails
+  rolls back to its savepoint alone and the ones before it commit, as
+  when each was a transaction of its own. The store's save of a round
+  (records, self-state and the acknowledgement) was already one
+  transaction for the whole round and stays one: splitting it would
+  split a delivery's records from its acknowledgement.
+- **Crash safety, unchanged.** The journal entries of a batch's
+  deliveries and their MLS state commit together or not at all, so a
+  crash mid-batch leaves the position before the batch and every
+  delivery of it is handled again from the same OpenMLS state; nothing
+  is journaled twice, since what was journaled is committed with the
+  `handled` marks that skip it. The store still acknowledges in the
+  transaction that writes the records. The outbox still sends again the
+  bytes it stored and never encrypts again.
+- **busy_timeout.** Kept at 10 s (`write_gate::BUSY_TIMEOUT`, on watched
+  connections through a busy handler that counts its waits,
+  `write_gate::busy_waits`) as the backstop for what is outside the
+  gate: `dump`, `danger` and any other process on the file. Two of this
+  process's writers no longer meet in it.
+- **Tests.** The gate itself (`write_gate` unit tests: order of
+  service, reentrancy, a write outside a turn refused);
+  `crates/mimid-agent-store/tests/write_gate.rs` (a backlog applied in
+  fewer transactions than deliveries, counted by the commit hook;
+  another user's write queued mid-backlog commits before the batching
+  user applies another delivery; a crash mid-batch and a failed delivery
+  mid-batch neither lose nor repeat a delivery);
+  `crates/mimid-agent/tests/write_gate.rs` (two users sending at once
+  through the daemon with both sync loops running: no busy wait, no
+  write refused).
+- **Limitations.** A writer waits for its turn by blocking its thread,
+  as a SQLite call in the busy handler did; with every runtime worker
+  waiting, other tasks wait too, bounded by the transactions ahead.
+  The gate is per process. The store's round save is not split, so a
+  large round holds the turn for its whole write. Measuring it under
+  load is bead mimid-q13m.
 
 ## 6. Enrolment
 
@@ -449,7 +541,7 @@ Settled with Mark, 2026-12-09:
 - Running N users (§5, bead mimid-vc8m.6): one VAPID key per process,
   subscriptions per user, flagged for Mark to confirm; the write gate
   and the connection cap split off as beads mimid-vc8m.9 and
-  mimid-vc8m.10.
+  mimid-vc8m.10. The write gate is built (§5.1).
 
 - Removing a user: leave every room properly, remove own clients from
   fixed-membership rooms, close rooms the user is last in, resumable;

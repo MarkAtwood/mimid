@@ -39,8 +39,9 @@ rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_r
 webpki-roots = "=1.0.12"
 tokio = { workspace = true }
 # The agent's database: the rusqlite openmls_sqlite_storage (mimi-mls's MLS
-# store) uses, since the agent's tables share its connection.
-rusqlite = "=0.37.0"
+# store) uses, since the agent's tables share its connection. `hooks` for
+# the write gate's commit hook (src/write_gate.rs; bead mimid-vc8m.9).
+rusqlite = { version = "=0.37.0", features = ["hooks"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

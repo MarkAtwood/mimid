@@ -55,6 +55,7 @@ use crate::provider::{
 };
 use crate::state::{Held, Room, RoomStatus, State, StateDir};
 use crate::uri::{normalized_uri, user_uri_domain};
+use crate::write_gate;
 use mimi_protocol::components::apply_commit_op;
 use tracing::Instrument;
 
@@ -1114,6 +1115,9 @@ pub struct Agent {
     identity: Identity,
     state: State,
     dir: StateDir,
+    /// The database file's write gate (crate::write_gate; bead
+    /// mimid-vc8m.9): every write of the agent's is made under a turn.
+    gate: std::sync::Arc<crate::write_gate::WriteGate>,
     /// The provider client.
     provider: Provider,
     members: BTreeMap<String, Member>,
@@ -1165,6 +1169,13 @@ pub struct Agent {
     /// [`Agent::fail_next`].
     #[cfg(feature = "fail-points")]
     fail_point: Option<FailPoint>,
+    /// Test only: called after each whole delivery [`Agent::receive`]
+    /// applies, with the turn held ([`Agent::after_each_delivery`]).
+    #[cfg(feature = "fail-points")]
+    delivery_hook: Option<DeliveryHook>,
+    /// Test only: the whole deliveries [`Agent::receive`] has applied.
+    #[cfg(feature = "fail-points")]
+    deliveries: usize,
     /// Test only: building a credential-update Commit fails, to exercise
     /// the fallback of [`Agent::use_did_webvh_credential`] through a real
     /// hub.
@@ -1238,6 +1249,28 @@ pub enum FailPoint {
     /// In [`Agent::set_room_access`], the user's role is not checked: as
     /// an agent that does not check, so that the hub's refusal is seen.
     RoleCheck,
+    /// In [`Agent::receive`], after this many whole deliveries of a batch
+    /// are applied and before the next: the batch's transaction is
+    /// rolled back whole and the call fails, as the process dying with
+    /// the batch uncommitted (bead mimid-vc8m.9).
+    BatchCrash(usize),
+    /// In [`Agent::receive`], the delivery after this many whole
+    /// deliveries of a batch fails before it is journaled: it is rolled
+    /// back alone, and the ones before it commit (bead mimid-vc8m.9).
+    BatchFailure(usize),
+}
+
+/// Test only: what [`Agent::after_each_delivery`] calls.
+#[cfg(feature = "fail-points")]
+#[doc(hidden)]
+pub type DeliveryHook = Box<dyn FnMut(usize) + Send>;
+
+/// A batch of deliveries ([`Agent::receive`]): the write gate's turn,
+/// held while its one transaction is open, and what it has applied.
+struct Batch {
+    _turn: write_gate::Turn,
+    deliveries: usize,
+    octets: usize,
 }
 
 impl std::fmt::Debug for Agent {
@@ -1381,10 +1414,15 @@ impl Agent {
         };
         let (identity, state, tenant) =
             dir.load_or_create(&config.user_uri, whose, &config.did_webvh)?;
-        let peers = crate::peers::Peers::open(tenant.on(identity.store().connection()))
-            .map_err(|e| dir.refused(e))?;
+        let gate = dir.gate();
+        let peers = {
+            let _turn = gate.enter();
+            crate::peers::Peers::open(tenant.on(identity.store().connection()))
+        }
+        .map_err(|e| dir.refused(e))?;
         provider.restore_sent(&state.sent);
         let mut agent = Self {
+            gate,
             me: config.user_uri,
             tenant,
             server_url: config.server_url.clone(),
@@ -1412,6 +1450,10 @@ impl Agent {
             messages_fetched: 0,
             #[cfg(feature = "fail-points")]
             fail_point: None,
+            #[cfg(feature = "fail-points")]
+            delivery_hook: None,
+            #[cfg(feature = "fail-points")]
+            deliveries: 0,
             #[cfg(test)]
             fail_credential_commits: false,
             x509_checked_at: 0,
@@ -2748,6 +2790,8 @@ impl Agent {
             self.require_provider("publishing KeyPackages")?;
             self.check_credential_type()?;
         }
+        // OpenMLS writes each KeyPackage's keys, a statement at a time.
+        let _turn = self.gate.enter();
         (0..n)
             .map(|_| {
                 self.identity
@@ -5939,6 +5983,7 @@ impl Agent {
     ///
     /// [`AgentError::Database`] if the table cannot be written.
     pub fn forget_peer(&mut self, domain: &str, kind: Option<&str>) -> Result<u64, AgentError> {
+        let _turn = self.gate.enter();
         let connection = self.identity.store().connection();
         let removed = self
             .peers
@@ -6477,55 +6522,21 @@ impl Agent {
         {
             self.read_chat_rooms(&messages).await?;
         }
+        // The Messages are handled in batches under the write gate
+        // (`Agent::handle_fetched`), which stops before anything that
+        // awaits: a leave Commit goes to the server between two
+        // transactions, never inside one, and under no turn.
         let mut deferred = false;
-        for Fetched { id, chat, body } in &messages {
-            // Scoped to the transaction below and not held across the
-            // awaits after it: a span entered across an await attaches
-            // to whatever else the thread runs meanwhile.
-            let handling = tracing::debug_span!("handle_message", message = %id);
-            // Handled already: in this round, or in a Chat whose Messages
-            // up to a later id are (Message ids sort in the order they
-            // were stored, findings log F2), as when Messages come again
-            // after cannotCalculateChanges (F12).
-            if self.state.was_handled(chat, id)
-                || self
-                    .state
-                    .last_handled
-                    .get(chat)
-                    .is_some_and(|last| id <= last)
-            {
-                continue;
-            }
-            // The room of an outbox entry that could not be sent: its
-            // Messages may need the epoch that entry's Commit makes, so
-            // they wait for it, and this call's position is not kept, so
-            // that a later call reads them again (decision
-            // mimid-1wgh.349).
-            if self
-                .chat_rooms
-                .get(chat)
-                .and_then(Option::as_deref)
-                .is_some_and(|room| held.contains(room))
-            {
-                deferred = true;
-                continue;
-            }
-            let mut from = match &self.state.in_progress {
-                Some((message, handled)) if message == id => *handled,
-                _ => 0,
-            };
-            // A leave Commit goes to the server between two transactions,
-            // never inside one.
-            while let Some((room, handled)) = handling.in_scope(|| {
-                let _timed = crate::latency::MLS_HANDLE.start();
-                self.in_transaction(|agent| agent.handle_message(id, chat, body, from))
-            })? {
-                let mut events = Vec::new();
-                self.maybe_commit_waiting(&room, &mut events).await;
-                self.deliver(events);
-                self.save()?;
-                from = handled;
-            }
+        let mut next = 0;
+        let mut resume = None;
+        while let Some((room, handled)) =
+            self.handle_fetched(&messages, &mut next, resume.take(), &held, &mut deferred)?
+        {
+            let mut events = Vec::new();
+            self.maybe_commit_waiting(&room, &mut events).await;
+            self.deliver(events);
+            self.save()?;
+            resume = Some(handled);
         }
         // A leave stored outside a proposal bundle (a join's replay).
         if let Some(room) = self.deferred_commit.take() {
@@ -6568,6 +6579,200 @@ impl Agent {
             self.chat_rooms.entry(message.chat.clone()).or_insert(None);
         }
         Ok(())
+    }
+
+    /// Handles `messages` from `*next` on, the first of them from its
+    /// FanoutMessage number `resume` if given, each one whole delivery,
+    /// several to a transaction (module `write_gate`; bead mimid-vc8m.9).
+    /// A batch holds the write gate's turn and one transaction; it is
+    /// committed when [`write_gate::MAX_BATCH_DELIVERIES`] or
+    /// [`write_gate::MAX_BATCH_OCTETS`] is reached, when another writer
+    /// waits for the gate (after the delivery under way, so only whole
+    /// deliveries commit; the next batch then queues behind that writer),
+    /// and when this stops. It stops, the batch committed, at the end of
+    /// `messages`, and where a Message's proposals may make this agent
+    /// commit them: it returns that room and how many FanoutMessages of
+    /// `messages[*next]` are handled, for the caller to commit them, with
+    /// no turn held and no transaction open, then call again.
+    ///
+    /// Each delivery is a savepoint within the batch: one that fails is
+    /// rolled back alone, as a transaction of its own was before batches,
+    /// the ones before it commit, and the error is returned. The
+    /// Messages of a room in `held` are skipped, and `*deferred` set
+    /// (decision mimid-1wgh.349).
+    fn handle_fetched(
+        &mut self,
+        messages: &[Fetched],
+        next: &mut usize,
+        mut resume: Option<usize>,
+        held: &std::collections::BTreeSet<String>,
+        deferred: &mut bool,
+    ) -> Result<Option<(String, usize)>, AgentError> {
+        let mut batch: Option<Batch> = None;
+        while let Some(Fetched { id, chat, body }) = messages.get(*next) {
+            let from = resume.take();
+            // Handled already: in this round, or in a Chat whose Messages
+            // up to a later id are (Message ids sort in the order they
+            // were stored, findings log F2), as when Messages come again
+            // after cannotCalculateChanges (F12).
+            if from.is_none()
+                && (self.state.was_handled(chat, id)
+                    || self
+                        .state
+                        .last_handled
+                        .get(chat)
+                        .is_some_and(|last| id <= last))
+            {
+                *next += 1;
+                continue;
+            }
+            // The room of an outbox entry that could not be sent: its
+            // Messages may need the epoch that entry's Commit makes, so
+            // they wait for it, and this call's position is not kept, so
+            // that a later call reads them again (decision
+            // mimid-1wgh.349).
+            if self
+                .chat_rooms
+                .get(chat)
+                .and_then(Option::as_deref)
+                .is_some_and(|room| held.contains(room))
+            {
+                *deferred = true;
+                *next += 1;
+                continue;
+            }
+            let from = from.unwrap_or(match &self.state.in_progress {
+                Some((message, handled)) if message == id => *handled,
+                _ => 0,
+            });
+            let mut open = match batch.take() {
+                Some(open) => open,
+                None => self.begin_batch()?,
+            };
+            #[cfg(feature = "fail-points")]
+            if self.fail_point == Some(FailPoint::BatchCrash(open.deliveries)) {
+                self.fail_point = None;
+                // Nothing of the batch commits, as when the process dies.
+                self.roll_back();
+                return Err(AgentError::Invalid(format!(
+                    "fail point: a crash after {} deliveries of a batch",
+                    open.deliveries
+                )));
+            }
+            // Scoped to the delivery, not the batch: a span entered across
+            // the next delivery would time both.
+            let handling = tracing::debug_span!("handle_message", message = %id);
+            let handled = handling.in_scope(|| {
+                let _timed = crate::latency::MLS_HANDLE.start();
+                self.batch_step(|agent| {
+                    #[cfg(feature = "fail-points")]
+                    if agent.fail_point == Some(FailPoint::BatchFailure(open.deliveries)) {
+                        agent.fail_point = None;
+                        return Err(AgentError::Invalid(format!(
+                            "fail point: delivery {} of a batch",
+                            open.deliveries + 1
+                        )));
+                    }
+                    agent.handle_message(id, chat, body, from)
+                })
+            });
+            match handled {
+                Err(error) => {
+                    // The deliveries before this one stand.
+                    self.end_batch(open)?;
+                    return Err(error);
+                }
+                Ok(Some(paused)) => {
+                    self.end_batch(open)?;
+                    return Ok(Some(paused));
+                }
+                Ok(None) => {
+                    *next += 1;
+                    open.deliveries += 1;
+                    open.octets = open.octets.saturating_add(body.len());
+                    #[cfg(feature = "fail-points")]
+                    {
+                        self.deliveries += 1;
+                        if let Some(hook) = self.delivery_hook.as_mut() {
+                            hook(self.deliveries);
+                        }
+                    }
+                    if open.deliveries >= write_gate::MAX_BATCH_DELIVERIES
+                        || open.octets >= write_gate::MAX_BATCH_OCTETS
+                        || self.gate.others_waiting()
+                    {
+                        self.end_batch(open)?;
+                    } else {
+                        batch = Some(open);
+                    }
+                }
+            }
+        }
+        if let Some(open) = batch {
+            self.end_batch(open)?;
+        }
+        Ok(None)
+    }
+
+    /// Takes the write gate's turn and opens a batch's transaction, as
+    /// [`Agent::in_transaction`] opens one, its pre-save included.
+    fn begin_batch(&mut self) -> Result<Batch, AgentError> {
+        let turn = self.gate.enter();
+        if !self.undelivered.is_empty() || !crate::state::is_saved(self.db(), &self.state) {
+            self.save()?;
+        }
+        if !self.connection().is_autocommit() {
+            // Left open by a step that panicked.
+            self.roll_back();
+        }
+        self.connection()
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| self.dir.database_error("beginning a transaction", e))?;
+        Ok(Batch {
+            _turn: turn,
+            deliveries: 0,
+            octets: 0,
+        })
+    }
+
+    /// Runs one delivery's `step` in a savepoint of the open batch, with
+    /// a save after it. On an error the savepoint is rolled back and the
+    /// state and groups are read again, as of the delivery before.
+    fn batch_step<R>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> Result<R, AgentError>,
+    ) -> Result<R, AgentError> {
+        self.connection()
+            .execute_batch("SAVEPOINT delivery")
+            .map_err(|e| self.dir.database_error("beginning a delivery", e))?;
+        let done = step(self).and_then(|value| {
+            self.save()?;
+            self.connection()
+                .execute_batch("RELEASE delivery")
+                .map_err(|e| self.dir.database_error("ending a delivery", e))?;
+            Ok(value)
+        });
+        if done.is_err() {
+            let _ = self
+                .connection()
+                .execute_batch("ROLLBACK TO delivery; RELEASE delivery");
+            self.reread();
+        }
+        done
+    }
+
+    /// Commits a batch's transaction, then lets the turn go; on a failure
+    /// everything is rolled back and read again.
+    fn end_batch(&mut self, batch: Batch) -> Result<(), AgentError> {
+        let committed = self
+            .connection()
+            .execute_batch("COMMIT")
+            .map_err(|e| self.dir.database_error("committing", e));
+        if committed.is_err() {
+            self.roll_back();
+        }
+        drop(batch);
+        committed
     }
 
     /// Handles server Message `id` (`body`) from its FanoutMessage number
@@ -6645,6 +6850,7 @@ impl Agent {
     /// [`AgentError::Database`] if the journal cannot be written; the
     /// events then come again.
     pub fn acknowledge(&mut self, receipt: Receipt) -> Result<(), AgentError> {
+        let _turn = self.gate.enter();
         journal::remove(self.db(), &receipt)
             .map_err(|e| self.dir.database_error("acknowledging", e))
     }
@@ -6704,6 +6910,17 @@ impl Agent {
     #[doc(hidden)]
     pub fn fail_next(&mut self, point: FailPoint) {
         self.fail_point = Some(point);
+    }
+
+    /// Test only: `hook` is called after each whole delivery
+    /// [`Agent::receive`] applies from now on, in its batch, with the
+    /// write gate's turn held, and given how many this agent has applied
+    /// (feature `fail-points`; bead mimid-vc8m.9). For a test that starts
+    /// another writer at a known point of a backlog.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn after_each_delivery(&mut self, hook: Option<DeliveryHook>) {
+        self.delivery_hook = hook;
     }
 
     /// Test only: moves the clock the outbox's not-before times are read
@@ -6801,6 +7018,8 @@ impl Agent {
         {
             return Ok(held.clone());
         }
+        // The export punctures the epoch's secret tree in the database.
+        let _turn = self.gate.enter();
         let secret = member
             .safe_export_secret(&self.identity, MEDIA_KEYS)
             .map_err(|e| match e {
@@ -6872,6 +7091,9 @@ impl Agent {
     /// save to the journal: both, or neither and the events wait for the
     /// next save. Inside [`Agent::in_transaction`] they commit with it.
     fn save(&mut self) -> Result<(), AgentError> {
+        // Within a transaction the turn is already this thread's, and
+        // this is a turn within it.
+        let _turn = self.gate.enter();
         crate::state::save(self.db(), &self.state, &self.undelivered)
             .map_err(|e| self.dir.database_error("writing the state", e))?;
         self.undelivered.clear();
@@ -6918,6 +7140,9 @@ impl Agent {
         &mut self,
         step: impl FnOnce(&mut Self) -> Result<R, AgentError>,
     ) -> Result<R, AgentError> {
+        // The turn first, and held to the commit or the rollback: the
+        // pre-save, the step and the save after it are all writes.
+        let _turn = self.gate.enter();
         // What was delivered before is saved on its own first, unless
         // the row already holds it: `roll_back` replaces `self.state`
         // from the `agent_state` row, so when the record equals that row
@@ -6953,6 +7178,12 @@ impl Agent {
     /// again from the database.
     fn roll_back(&mut self) {
         let _ = self.connection().execute_batch("ROLLBACK");
+        self.reread();
+    }
+
+    /// Reads the state and groups again from the database, after a
+    /// rollback of the transaction or of a savepoint in it.
+    fn reread(&mut self) {
         // A pin written in the transaction is gone with it.
         self.peers.reload(self.identity.store().connection());
         self.undelivered.clear();

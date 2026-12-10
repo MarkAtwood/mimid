@@ -116,7 +116,7 @@ The listeners are shared, and the login picks the user:
 - `app-password` needs `user_uri`: with several users, each manages their own app passwords from their client (`*mimid` or the system Chat). `rotate-token` works either way.
 - `dump state`, `dump <table>` and `danger out-of-sync` take `--user <name>`. With several users `dump state` and `danger out-of-sync` need it; `dump <table> --user <name>` writes only that user's rows of a table keyed by user. `dump users` lists the users without their live-stream tokens or salts.
 
-The users' writes go to the one SQLite file, which takes one writer at a time: each waits for the others (up to 10 seconds) rather than failing. A fair queue in front of the file, so one user's burst of sends cannot hold the others behind it, is bead mimid-vc8m.9; a cap on one user's connections is bead mimid-vc8m.10. Neither is built.
+The users' writes go to the one SQLite file, which takes one writer at a time. They wait for each other in one queue, in the order they came (the write gate, [multi-user-agent.md §5.1](design/multi-user-agent.md#51-the-write-gate)): a user catching up a backlog applies it in batches and lets a waiting user's write go after the message under way, so one user's burst cannot hold the others behind it. A cap on one user's connections is bead mimid-vc8m.10, not built.
 
 Adding users from the command line (`users add`, bead mimid-vc8m.7) is not built yet.
 

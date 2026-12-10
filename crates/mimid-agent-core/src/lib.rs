@@ -248,8 +248,11 @@ mod state;
 mod stream;
 pub mod uri;
 pub mod users;
+pub mod write_gate;
 pub mod x509;
 
+#[cfg(feature = "fail-points")]
+pub use agent::DeliveryHook;
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]
 pub use agent::FailPoint;

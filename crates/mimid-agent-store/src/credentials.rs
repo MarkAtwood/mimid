@@ -102,8 +102,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hmac::{Hmac, KeyInit, Mac};
 use mimid_agent_core::users::Account;
+use mimid_agent_core::write_gate::{Turn, WriteGate};
 use mimid_agent_core::{Tenant, UserId};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
@@ -665,6 +666,10 @@ impl std::fmt::Debug for ServerSecret {
 pub struct Logins {
     path: PathBuf,
     connection: Mutex<Connection>,
+    /// The file's write gate (`mimid_agent_core::write_gate`; bead
+    /// mimid-vc8m.9): `connection` is watched, and every write takes a
+    /// turn ([`Logins::writing`]).
+    gate: Arc<WriteGate>,
     /// The key of the fake salts.
     server_secret: ServerSecret,
     loaded: Mutex<Loaded>,
@@ -727,6 +732,15 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; KEY_LEN] {
 }
 
 impl Logins {
+    /// The connection with the write gate's turn, for a write: the
+    /// connection's lock first, then the turn, the order every writer of
+    /// the file keeps (`mimid_agent_core::write_gate`).
+    fn writing(&self) -> (MutexGuard<'_, Connection>, Turn) {
+        let connection = lock(&self.connection);
+        let turn = self.gate.enter();
+        (connection, turn)
+    }
+
     /// Opens the credential checks of the database at `path` (the agent's
     /// `mimid.sqlite`), making the file (mode 0600, its directory 0700 if
     /// missing), the tables and the server secret if they do not exist.
@@ -799,9 +813,11 @@ impl Logins {
         connection
             .pragma_update(None, "synchronous", "NORMAL")
             .map_err(database)?;
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database)?;
+        // Watched after the pragmas: putting the file in WAL is a write
+        // of its own, made before any turn.
+        let gate = WriteGate::of(path);
+        gate.watch(&connection).map_err(database)?;
+        let tx = gate.begin(&mut connection).map_err(database)?;
         tx.execute_batch(SCHEMA_VERSIONS).map_err(database)?;
         let version: Option<i64> = tx
             .query_row(
@@ -856,6 +872,7 @@ impl Logins {
         let logins = Self {
             path: path.to_owned(),
             connection: Mutex::new(connection),
+            gate,
             server_secret: ServerSecret(server_secret),
             loaded: Mutex::new(Loaded::default()),
             cache: Mutex::new(HashMap::new()),
@@ -882,7 +899,9 @@ impl Logins {
             return Err(CredentialError::NoUser);
         }
         let cutoff = now_ms().saturating_sub(REVOKED_KEPT_MS);
-        let purged = lock(&self.connection)
+        let purged = self
+            .writing()
+            .0
             .execute(
                 "DELETE FROM credentials
                  WHERE user_id = ?1 AND revoked_at IS NOT NULL AND revoked_at < ?2",
@@ -1134,8 +1153,9 @@ impl Logins {
         let digest: [u8; 32] = Sha256::digest(token).into();
         let id = {
             let mut connection = lock(&self.connection);
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+            let tx = self
+                .gate
+                .begin(&mut connection)
                 .map_err(self.database_error())?;
             tx.execute("DELETE FROM operator_token", [])
                 .map_err(self.database_error())?;
@@ -1421,7 +1441,7 @@ impl Logins {
             }
             written.insert(id, now);
         }
-        let result = lock(&self.connection).execute(
+        let result = self.writing().0.execute(
             "UPDATE credentials SET last_used_at = ?1, last_used_by = ?2 WHERE id = ?3",
             params![to_i64(now), by, id.0],
         );
@@ -1595,7 +1615,7 @@ impl Credentials {
         verifier: &Verifier,
         created_by: &str,
     ) -> Result<CredentialId, CredentialError> {
-        let connection = lock(&self.logins.connection);
+        let (connection, _turn) = self.logins.writing();
         let result = connection.execute(
             "INSERT INTO credentials (user_id, name, kind, salt, iterations, stored_key,
                                       server_key, created_at, created_by)
@@ -1639,7 +1659,9 @@ impl Credentials {
             .find(|r| r.user == user && r.info.revoked_at.is_none() && r.info.name == name)
             .map(|r| r.info.clone())
             .ok_or_else(|| CredentialError::NoSuch(name.to_owned()))?;
-        lock(&self.logins.connection)
+        self.logins
+            .writing()
+            .0
             .execute(
                 "UPDATE credentials SET revoked_at = ?1
                  WHERE user_id = ?2 AND id = ?3 AND revoked_at IS NULL",

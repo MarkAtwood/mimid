@@ -78,19 +78,23 @@
 //!   back, so the overwrite is prompt in the log and eventual in the
 //!   database file. Nothing checkpoints on the delete path. What the file
 //!   system keeps of a deleted file is out of reach here.
-//! - Two connections write the file, the agent's and the store's; one
-//!   waits for the other's transaction up to [`BUSY_TIMEOUT`], then the
-//!   save fails and the next one writes what it would have.
+//! - Several connections write the file, each user's agent's and
+//!   store's among them; they wait for each other at the file's write
+//!   gate (`mimid_agent_core::write_gate`; bead mimid-vc8m.9), which
+//!   every transaction here begins under. A writer of another process
+//!   is waited for up to [`BUSY_TIMEOUT`], then the save fails and the
+//!   next one writes what it would have.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-
+use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use mimid_agent_core::write_gate::WriteGate;
 use mimid_agent_core::{Tenant, UserId};
 
 use crate::catalogue::Catalogue;
@@ -450,6 +454,10 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
 pub struct Database {
     path: PathBuf,
     connection: Connection,
+    /// The file's write gate (`mimid_agent_core::write_gate`; bead
+    /// mimid-vc8m.9): `connection` is watched, and every transaction here
+    /// begins under a turn ([`WriteGate::begin`]).
+    gate: Arc<WriteGate>,
     /// Whose rows these are: every query names it. Taken from the
     /// [`Tenant`] the database was opened for, so that no `Database` is
     /// had without one (docs/design/multi-user-agent.md §3).
@@ -559,9 +567,11 @@ impl Database {
         connection
             .pragma_update(None, "synchronous", "NORMAL")
             .map_err(database)?;
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database)?;
+        // Watched after the pragmas: putting the file in WAL is a write
+        // of its own, made before any turn.
+        let gate = WriteGate::of(path);
+        gate.watch(&connection).map_err(database)?;
+        let tx = gate.begin(&mut connection).map_err(database)?;
         tx.execute_batch(SCHEMA_VERSIONS).map_err(database)?;
         let version: Option<i64> = tx
             .query_row(
@@ -595,6 +605,7 @@ impl Database {
         Ok(Self {
             path: path.to_owned(),
             connection,
+            gate,
             user,
             saved: Rows::new(),
             saved_catalogue: Catalogue::default(),
@@ -775,10 +786,7 @@ impl Database {
             path: path.clone(),
             source,
         };
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database)?;
+        let tx = self.gate.begin(&mut self.connection).map_err(database)?;
         let mut written = 0;
         for (table, columns) in TABLES {
             let now = rows.get(table).unwrap_or(&empty);
@@ -1016,10 +1024,7 @@ impl Database {
             path: path.clone(),
             source,
         };
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database)?;
+        let tx = self.gate.begin(&mut self.connection).map_err(database)?;
         let written = write_self_state(&tx, self.user, table)?;
         tx.commit().map_err(database)?;
         table.written();

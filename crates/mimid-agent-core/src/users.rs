@@ -499,6 +499,9 @@ pub fn single_user_at(
             },
         });
     }
+    // Under the file's write gate, as every write of this process's
+    // (crate::write_gate; bead mimid-vc8m.9).
+    let _turn = crate::write_gate::WriteGate::of(path).enter();
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| database("starting a transaction", e))?;
