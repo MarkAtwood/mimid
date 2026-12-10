@@ -2,7 +2,7 @@
   "id": "mimid-mv92",
   "title": "fanout: delivery can lag a peer's recovery by one backoff step (up to the 5 min cap)",
   "description": "Interop 2026-12-09 test 5: Haven's hub was down 18:10:53-18:12:53Z. Our 7th probe at 18:12:53.36Z missed its return by under a second; the 8th, 47 s later, delivered (18:13:44Z). With MAX_BACKOFF_MS = 5 min (crates/mimid-server/src/hub/fanout.rs) a long outage can leave a recovered peer unserved for up to 5 min. Options to weigh, not decided: a lower cap for the paused destination's probe; a cheap reachability check (TCP/TLS connect or directory GET) between probes; or nothing, since catch-up covers it. Cost of each: more requests against a peer that is down. Jason (Haven) noted it; not a fault.",
-  "notes": "Mark 2026-12-09: do both — (1) a lower cap for a paused destination's probe, (2) a cheap reachability check between probes that sends the probe at once on success. Values INVENTED; decision bead to be filed with the work.",
+  "notes": "Mark 2026-12-09: do both — (1) a lower cap for a paused destination's probe, (2) a cheap reachability check between probes that sends the probe at once on success. Values INVENTED; decision bead to be filed with the work.\nDeployed to dokr 2026-12-10 01:59Z (mimid e56ad38d…, mimid-agent 022f1e3a…, main 5c739df1; rollback *.pre-20261210a and mimid.sqlite.pre-20261210a).",
   "status": "closed",
   "priority": 4,
   "issue_type": "task",
@@ -10,7 +10,7 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-09T18:15:29.599804605Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-10T00:14:00.693652361Z",
+  "updated_at": "2026-12-10T01:59:46.324896554Z",
   "started_at": "2026-12-09T23:44:19.624505528Z",
   "closed_at": "2026-12-10T00:14:00.693652361Z",
   "close_reason": "Paused probe backoff capped at 30 s and a 10 s directory-GET reachability check that brings the probe forward once a peer is seen back (61305642; decision mimid-1wgh.372)."

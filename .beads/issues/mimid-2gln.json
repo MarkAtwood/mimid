@@ -2,7 +2,7 @@
   "id": "mimid-2gln",
   "title": "dokr: the follower probes its own hub for five rooms every 15 min and is refused",
   "description": "Seen 2026-12-09 while watching dokr's mimid log: every 15 minutes, all day (20-25 lines an hour, back at least to 05:00 UTC), mimid_server::follower::notify logs WARN 'could not probe this room's hub; the next probe tries again' error='the room's hub refused or failed a request' for the same five rooms, all on mimi.reviewcommit.com itself: r/7khn3fh6snbnwfckoazbonb37m, r/fqhur3hwdtsimj7wabuiac26fa, r/soqg6udmmmakc6fusgwvvz4az4, r/vkh44pc6mirh6jp5oebhled3ym, r/yr52hfq4rjp3yfgfjzylqakhdm. follower_room has them with hub_domain mimi.reviewcommit.com, gone=0, gap_from 0 (7khn3f: first_seen 1796668046607, highest_fanout_seq 3). Find out what the hub answers the probe and why (room no longer on the hub? the follower probing its own domain over the peer path?), then either stop probing or mark the room gone. Not urgent: no user-visible effect found.",
-  "notes": "Investigated 2026-12-09 23:5xZ: now 16 rooms, every room hosted by our own hub (incl. today's haven rooms), failing within microseconds with no network call. Cause: Follower fill and probe both call PeerClient::catch_up(own domain), which has no entry for our own domain. Not only noise: a fill after the hub sheds own-domain fanout would fail the same way, so a shed loss would be permanent. Fix in progress: route own-hub catch-up in-process through the follower's Relay (Arc\u003cHub\u003e), as other own-hub requests already go.",
+  "notes": "Investigated 2026-12-09 23:5xZ: now 16 rooms, every room hosted by our own hub (incl. today's haven rooms), failing within microseconds with no network call. Cause: Follower fill and probe both call PeerClient::catch_up(own domain), which has no entry for our own domain. Not only noise: a fill after the hub sheds own-domain fanout would fail the same way, so a shed loss would be permanent. Fix in progress: route own-hub catch-up in-process through the follower's Relay (Arc\u003cHub\u003e), as other own-hub requests already go.\nDeployed to dokr 2026-12-10 01:59Z (mimid e56ad38d…, mimid-agent 022f1e3a…, main 5c739df1; rollback *.pre-20261210a and mimid.sqlite.pre-20261210a).\nLive check after deploy: 0 'could not probe' lines at start, against 16 at the previous start (23:38Z).",
   "status": "closed",
   "priority": 3,
   "issue_type": "bug",
@@ -10,7 +10,7 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-09T16:45:23.274955782Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-10T00:13:39.056143072Z",
+  "updated_at": "2026-12-10T01:59:50.575490068Z",
   "started_at": "2026-12-09T23:45:36.087902999Z",
   "closed_at": "2026-12-10T00:13:39.056143072Z",
   "close_reason": "Fixed in 0660ac41: the follower asks its own hub for catch-up in process through the relay (decision mimid-1wgh.373); own-hub probes no longer fail with UnknownPeer, and own-hub fanout lost from the outbox is recovered. Tests: crates/mimid-server/tests/own_hub_catchup.rs."
