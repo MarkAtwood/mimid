@@ -78,7 +78,7 @@ pub fn open_credentials(config: &Config) -> Result<Credentials, CliError> {
     let live_token = crate::daemon::read_server_token(&config.token_file)
         .map_err(|e| CliError::Agent(mimid_agent_core::AgentError::Invalid(e.to_string())))?;
     let user = mimid_agent_core::users::single_user_at(&path, &config.user_uri, &live_token)?;
-    Ok(Credentials::open(&path, user)?)
+    Ok(Credentials::open(&path, &user)?)
 }
 
 /// Runs `app-password <args>` for `config`, writing to `out`.

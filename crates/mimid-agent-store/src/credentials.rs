@@ -65,6 +65,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use mimid_agent_core::Tenant;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -205,14 +206,17 @@ pub struct CredentialInfo {
     pub revoked_at: Option<u64>,
 }
 
-/// A successful login: which credential.
+/// A successful login: which credential, and whose.
 ///
 /// Made in two places only: by this module's checks, against the table
-/// this process holds; and by [`Login::from_agent`], from the agent's
-/// answer to a front end outside its process, which holds no table
-/// (decision mimid-1wgh.284). Only the first can mint a WebSocket ticket
-/// ([`Credentials::mint_ticket`]): a ticket stays this process's check
-/// carried one request further, never a front end's word.
+/// this process holds, which carry the [`Tenant`] of the user whose
+/// credential matched ([`Login::tenant`]; docs/design/multi-user-agent.md
+/// §3); and by [`Login::from_agent`], from the agent's answer to a front
+/// end outside its process, which holds no table (decision
+/// mimid-1wgh.284) and no user's rows, and so has no `Tenant`. Only the
+/// first can mint a WebSocket ticket ([`Credentials::mint_ticket`]): a
+/// ticket stays this process's check carried one request further, never a
+/// front end's word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Login {
@@ -223,16 +227,30 @@ pub struct Login {
     /// Whether the agent checked it over the front-end socket, rather
     /// than this process against its own table.
     from_agent: bool,
+    /// The user whose credential matched, for a login this process
+    /// checked.
+    tenant: Option<Tenant>,
 }
 
 impl Login {
-    /// A login the table in this process checked.
-    pub(crate) fn checked(id: CredentialId, name: String) -> Self {
+    /// A login the table in this process checked, of `tenant`'s
+    /// credential.
+    pub(crate) fn checked(id: CredentialId, name: String, tenant: Tenant) -> Self {
         Self {
             id,
             name,
             from_agent: false,
+            tenant: Some(tenant),
         }
+    }
+
+    /// The user whose credential this login matched: the only way a front
+    /// end in this process comes to a [`Tenant`] for a connection
+    /// (docs/design/multi-user-agent.md §3). `None` for
+    /// [`Login::from_agent`], whose front end holds no user's rows.
+    #[must_use]
+    pub fn tenant(&self) -> Option<&Tenant> {
+        self.tenant.as_ref()
     }
 
     /// The login the agent answered a front end's `Login` or
@@ -247,6 +265,7 @@ impl Login {
             id,
             name,
             from_agent: true,
+            tenant: None,
         }
     }
 
@@ -441,9 +460,10 @@ impl Loaded {
 /// documentation.
 pub struct Credentials {
     path: PathBuf,
-    /// Whose credentials these are: every query names it. The one place
-    /// this keeps it, so that bead mimid-vc8m.4's `Tenant` replaces it
-    /// here.
+    /// Whose credentials these are, as opened; a login of one of them is
+    /// this user's ([`Login::tenant`]).
+    tenant: Tenant,
+    /// `tenant`'s id, which every query names.
     user: mimid_agent_core::UserId,
     connection: Mutex<Connection>,
     loaded: Mutex<Loaded>,
@@ -482,11 +502,11 @@ fn to_i64(value: u64) -> i64 {
 }
 
 impl Credentials {
-    /// Opens `user`'s credentials in the database at `path` (the agent's
+    /// Opens `tenant`'s credentials in the database at `path` (the agent's
     /// `mimid.sqlite`), making the file (mode 0600, its directory 0700 if
     /// missing), the table and the user's SCRAM salt if they do not
     /// exist, and deletes the user's rows revoked more than
-    /// [`REVOKED_KEPT_MS`] ago. `user` must have its row in the database's
+    /// [`REVOKED_KEPT_MS`] ago. `tenant` must have its row in the database's
     /// `users` (`mimid_agent_core::users`).
     ///
     /// # Errors
@@ -496,7 +516,8 @@ impl Credentials {
     /// database of the single-user layout, which is left as it was,
     /// [`CredentialError::Malformed`] for a later schema version or a bad
     /// row, and [`CredentialError::Random`].
-    pub fn open(path: &Path, user: mimid_agent_core::UserId) -> Result<Self, CredentialError> {
+    pub fn open(path: &Path, tenant: &Tenant) -> Result<Self, CredentialError> {
+        let user = tenant.user_id();
         let io = |source| CredentialError::Io {
             path: path.to_owned(),
             source,
@@ -614,6 +635,7 @@ impl Credentials {
         tx.commit().map_err(database)?;
         let credentials = Self {
             path: path.to_owned(),
+            tenant: tenant.clone(),
             user,
             connection: Mutex::new(connection),
             loaded: Mutex::new(Loaded::default()),
@@ -1014,7 +1036,11 @@ impl Credentials {
                 && row.verifier.has_stored_key(derived.stored_key())
                 && found.is_none()
             {
-                found = Some(Login::checked(row.info.id, row.info.name.clone()));
+                found = Some(Login::checked(
+                    row.info.id,
+                    row.info.name.clone(),
+                    self.tenant.clone(),
+                ));
             }
         }
         found
@@ -1082,7 +1108,7 @@ impl Credentials {
             client_final,
             loaded.active().map(|row| {
                 (
-                    Login::checked(row.info.id, row.info.name.clone()),
+                    Login::checked(row.info.id, row.info.name.clone(), self.tenant.clone()),
                     &row.verifier,
                 )
             }),
@@ -1202,7 +1228,7 @@ mod tests {
 
     /// The user of the database at `path`, made with its row if missing,
     /// as the daemon's agent makes it before the credentials are opened.
-    fn user_at(path: &Path) -> mimid_agent_core::UserId {
+    fn user_at(path: &Path) -> Tenant {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let connection = Connection::open(path).unwrap();
         mimid_agent_core::users::ensure(&connection, "mimi://a.example/u/bob", "t").unwrap()
@@ -1210,7 +1236,7 @@ mod tests {
 
     /// The credentials of the database at `path`'s user ([`user_at`]).
     fn open_at(path: &Path) -> Credentials {
-        Credentials::open(path, user_at(path)).unwrap()
+        Credentials::open(path, &user_at(path)).unwrap()
     }
 
     fn open() -> (tempfile::TempDir, Credentials) {
@@ -1538,8 +1564,9 @@ mod tests {
         let path = dir.path().join("state/mimid.sqlite");
         // The file and its directory are made private before anything
         // else, even when the user has no row and the open is refused.
+        let elsewhere = user_at(&dir.path().join("elsewhere/mimid.sqlite"));
         assert!(matches!(
-            Credentials::open(&path, mimid_agent_core::UserId::new(7)),
+            Credentials::open(&path, &elsewhere),
             Err(CredentialError::Database { .. })
         ));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -1551,7 +1578,7 @@ mod tests {
             & 0o777;
         assert_eq!(dir_mode, 0o700);
         let user = user_at(&path);
-        drop(Credentials::open(&path, user).unwrap());
+        drop(Credentials::open(&path, &user).unwrap());
         let connection = Connection::open(&path).unwrap();
         connection
             .execute(
@@ -1560,7 +1587,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            Credentials::open(&path, user),
+            Credentials::open(&path, &user),
             Err(CredentialError::Malformed(_))
         ));
         connection
@@ -1569,7 +1596,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        match Credentials::open(&path, user) {
+        match Credentials::open(&path, &user) {
             Err(CredentialError::OldSchema { old, .. }) => {
                 assert_eq!((old.found, old.required), (1, SCHEMA_VERSION));
             }

@@ -450,7 +450,7 @@ async fn the_socket_service_makes_an_app_password() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
     let store = Arc::new(open(&server, dir.path(), "alice").await);
-    let credentials = Arc::new(Credentials::open(store.database_path(), store.user_id()).unwrap());
+    let credentials = Arc::new(Credentials::open(store.database_path(), store.tenant()).unwrap());
     let lines = mimid_agent_store::service::run_for_socket(
         Arc::clone(&store),
         Some(Arc::clone(&credentials)),
@@ -496,7 +496,7 @@ async fn the_traits_answer_as_the_store_and_the_table() {
         Err(mimid_agent_store::api::BlobAccessError::NoBlobStore)
     ));
 
-    let credentials = Arc::new(Credentials::open(store.database_path(), store.user_id()).unwrap());
+    let credentials = Arc::new(Credentials::open(store.database_path(), store.tenant()).unwrap());
     credentials.set_agent_token(b"the-agent-token").unwrap();
     let auth: Arc<dyn Authenticator> = credentials.clone();
     let login = auth.check_plain(b"the-agent-token").await.unwrap();
@@ -616,8 +616,10 @@ fn the_traits_cover_what_irc_calls() {
     }
     // In-process only, on the `Store` itself: registering the front end
     // whose part of a save names in `ext` (plan step 5a). Outside the
-    // agent's process the client's `ChangeHook` is that part.
-    let in_process: BTreeSet<&str> = ["add_frontend"].into_iter().collect();
+    // agent's process the client's `ChangeHook` is that part. And the
+    // store's `Tenant`, which a login in process must match (bead
+    // mimid-vc8m.4); outside it no `Tenant` crosses the socket.
+    let in_process: BTreeSet<&str> = ["add_frontend", "tenant"].into_iter().collect();
     let missing: Vec<_> = store_calls
         .iter()
         .filter(|c| !store_api.contains(*c) && !in_process.contains(c.as_str()))

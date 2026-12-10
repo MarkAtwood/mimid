@@ -216,7 +216,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn login(id: i64) -> Login {
-        Login::checked(CredentialId(id), format!("c{id}"))
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let tenant =
+            mimid_agent_core::users::ensure(&connection, "mimi://a.example/u/bob", "t").unwrap();
+        Login::checked(CredentialId(id), format!("c{id}"), tenant)
     }
 
     /// Tickets on a clock the test moves, in seconds after now.

@@ -1,8 +1,9 @@
 //! The self-state table in the store's database (docs/design/self-room.md
 //! §5.4, §5.5; bead mimid-7n7n.23.4): what the merge holds reads back as
 //! it was, the eviction watermark included (decision mimid-1wgh.239); a
-//! write goes in the caller's transaction and is undone with it; a row not
-//! under its own key is refused.
+//! row not under its own key is refused. That a write goes in the caller's
+//! transaction is a unit test of `db`'s, since the transaction is not
+//! handed outside the crate (bead mimid-vc8m.4).
 //!
 //! Oracle: the table written. The rows are the store's own format, with
 //! no outside source; what they must do is give back what they were given.
@@ -11,8 +12,7 @@
 
 use mimi_content::MessageId;
 use mimid_agent_store::FileError;
-use mimid_agent_store::State;
-use mimid_agent_store::db::{Database, write_self_state};
+use mimid_agent_store::db::Database;
 use mimid_agent_store::self_state::codec::{
     Block, Contact, Op, Read, Snapshot, UnknownOp, Version, VersionedEntry,
 };
@@ -26,7 +26,7 @@ fn open(path: &std::path::Path) -> Database {
     let user =
         mimid_agent_core::users::ensure(&rusqlite::Connection::open(path).unwrap(), BOB, "token")
             .unwrap();
-    Database::open(path, user).unwrap()
+    Database::open(path, &user).unwrap()
 }
 
 fn v(accepted_at: u64, n: u8) -> Version {
@@ -158,33 +158,6 @@ fn the_watermark_survives_a_restart() {
     let empty = db.load_self_state().unwrap();
     assert!(empty.is_empty());
     assert_eq!(empty.watermark(), None);
-}
-
-/// A write in the caller's transaction commits with it and is undone with
-/// it, leaving the table's changes to write again.
-#[test]
-fn a_write_goes_in_the_callers_transaction() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mimid.sqlite");
-    let mut db = open(&path);
-    let db_user = db.user();
-    let state = State::new(BOB);
-    let table = small_table();
-    let failed = db.save_with(&state, |tx| {
-        write_self_state(tx, db_user, &table)?;
-        Err(FileError::Malformed("the caller's own failure".to_owned()))
-    });
-    assert!(matches!(failed, Err(FileError::Malformed(_))));
-    assert!(db.load_self_state().unwrap().is_empty());
-    assert_eq!(table.changes().0.len(), 4);
-
-    let mut table = table;
-    db.save_with(&state, |tx| {
-        write_self_state(tx, db_user, &table).map(|_| ())
-    })
-    .unwrap();
-    table.written();
-    assert_eq!(contents(&db.load_self_state().unwrap()), contents(&table));
 }
 
 /// A row whose key or version is not its entry's is refused, as is one

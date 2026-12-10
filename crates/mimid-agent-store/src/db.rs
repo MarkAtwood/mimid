@@ -24,7 +24,7 @@
 //!
 //! [`Database::save`] writes what changed since the last save or load, and
 //! nothing else, in one transaction, so a crash leaves the database as
-//! the last save left it. [`Database::save_with`] runs more in that
+//! the last save left it. `Database::save_with` runs more in that
 //! transaction: [`crate::Store::sync`] acknowledges there what the agent
 //! delivered (`Agent::acknowledge_in`), so the records of a delivery and
 //! its acknowledgement commit together. A store starts from an empty
@@ -36,7 +36,7 @@
 //! too.
 //!
 //! The blobs a user's records and front ends name are that user's rows of
-//! `blob_refs`, by the blob's SHA-256 in hex ([`Database::save_with`]):
+//! `blob_refs`, by the blob's SHA-256 in hex (`Database::save_with`):
 //! the blob files are shared by every user, and one is deleted only when
 //! no user names it (note §2.3; [`Database::blobs_of_others`]).
 //!
@@ -48,7 +48,7 @@
 //! `entry`, encoded as a one-entry self-state Snapshot (§6.2) so that
 //! loading decodes it as strictly as a received one. `self_state_watermark`
 //! holds the eviction watermark in the user's one row, or no row (decision
-//! mimid-1wgh.239). [`write_self_state`] writes the registers that changed
+//! mimid-1wgh.239). `write_self_state` writes the registers that changed
 //! in the caller's transaction. Times and kinds are `u64` and SQLite
 //! integers are `i64`: the columns hold the same 64 bits, so one past
 //! `i64::MAX` reads as negative by hand; the entry is authoritative.
@@ -91,7 +91,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use mimid_agent_core::UserId;
+use mimid_agent_core::{Tenant, UserId};
 
 use crate::catalogue::Catalogue;
 use crate::record::{
@@ -450,9 +450,9 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
 pub struct Database {
     path: PathBuf,
     connection: Connection,
-    /// Whose rows these are: every query names it. The one place a
-    /// database keeps it, so that bead mimid-vc8m.4's `Tenant` replaces it
-    /// here.
+    /// Whose rows these are: every query names it. Taken from the
+    /// [`Tenant`] the database was opened for, so that no `Database` is
+    /// had without one (docs/design/multi-user-agent.md §3).
     user: UserId,
     /// The rows as last read or written.
     saved: Rows,
@@ -475,12 +475,12 @@ impl std::fmt::Debug for Database {
 }
 
 impl Database {
-    /// Opens `user`'s rows of the database at `path`, creating the file
-    /// 0600 if it does not exist, and the store's tables in it if it has
-    /// none: the agent's database ([`crate::Store::open_database`]), or any
-    /// file of its own. `user` is a row of mimid-agent-core's `users`
-    /// (`mimid_agent_core::users`), which a save needs and the open does
-    /// not.
+    /// Opens `tenant`'s rows of the database at `path`, creating the
+    /// file 0600 if it does not exist, and the store's tables in it if it
+    /// has none: the agent's database ([`crate::Store::open_database`]), or
+    /// any file of its own. `tenant` is a row of mimid-agent-core's
+    /// `users` (`mimid_agent_core::users`), which a save needs and the
+    /// open does not.
     ///
     /// # Errors
     ///
@@ -489,7 +489,8 @@ impl Database {
     /// [`FileError::OldSchema`] for a database of the single-user layout,
     /// which is left as it was, and [`FileError::Malformed`] for a later
     /// schema.
-    pub fn open(path: &Path, user: UserId) -> Result<Self, FileError> {
+    pub fn open(path: &Path, tenant: &Tenant) -> Result<Self, FileError> {
+        let user = tenant.user_id();
         // Created 0600 first, so SQLite never makes it with wider
         // permissions; its `-wal` and `-shm` files take the file's.
         let mut options = std::fs::OpenOptions::new();
@@ -754,13 +755,15 @@ impl Database {
 
     /// [`Database::save`], with `also` run in the same transaction after
     /// the rows are written and before the commit (the agent's
-    /// acknowledgement, `Agent::acknowledge_in`).
+    /// acknowledgement, `Agent::acknowledge_in`). Crate-private: `also` is
+    /// handed the transaction, a connection to every user's rows
+    /// (docs/design/multi-user-agent.md §3).
     ///
     /// # Errors
     ///
     /// Those of [`Database::save`], and the error of `also`. Nothing is
     /// then written.
-    pub fn save_with(
+    pub(crate) fn save_with(
         &mut self,
         state: &State,
         also: impl FnOnce(&Transaction<'_>) -> Result<(), FileError>,
@@ -1005,7 +1008,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Those of [`write_self_state`]; nothing is then written, and
+    /// Those of `write_self_state`; nothing is then written, and
     /// `table` still holds its changes.
     pub fn save_self_state(&mut self, table: &mut SelfStateTable) -> Result<usize, FileError> {
         let path = self.path.clone();
@@ -1026,7 +1029,7 @@ impl Database {
 
 /// Writes the registers and watermark that changed in `user`'s `table` in
 /// `tx`, the caller's transaction (a sync's, with
-/// [`Database::save_with`]), and returns how many rows it wrote or
+/// `Database::save_with`), and returns how many rows it wrote or
 /// deleted. The caller calls [`SelfStateTable::written`] once `tx` has
 /// committed.
 ///
@@ -1034,7 +1037,7 @@ impl Database {
 ///
 /// [`FileError::Malformed`] if SQLite fails or an entry cannot be
 /// encoded; the transaction should then be dropped.
-pub fn write_self_state(
+pub(crate) fn write_self_state(
     tx: &Transaction<'_>,
     user: UserId,
     table: &SelfStateTable,
@@ -1371,10 +1374,63 @@ mod tests {
     ///
     /// Per connection, unlike `journal_mode`, so each of the four the
     /// process opens sets it and each is asserted where it is set.
+    /// A self-state write in the caller's transaction (`Database::save_with`)
+    /// commits with it and is undone with it, leaving the table's changes
+    /// to write again. Moved from tests/self_state_merge.rs when the
+    /// transaction stopped being handed outside the crate (bead
+    /// mimid-vc8m.4).
+    #[test]
+    fn a_write_goes_in_the_callers_transaction() {
+        use crate::self_state::codec::{Block, Op, Version};
+        use crate::self_state::merge::SelfStateTable;
+        const BOB: &str = "mimi://a.example/u/bob";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        let tenant =
+            mimid_agent_core::users::ensure(&Connection::open(&path).unwrap(), BOB, "t").unwrap();
+        let mut db = Database::open(&path, &tenant).unwrap();
+        let user = db.user();
+        let state = State::new(BOB);
+        let mut table = SelfStateTable::new();
+        let _ = table.apply_ops(
+            Version {
+                accepted_at: 7,
+                message_id: mimi_content::MessageId([1; 32]),
+            },
+            &[Op::Block(Block {
+                user: "mimi://a.example/u/carol".to_owned(),
+                blocked: true,
+                base: None,
+            })],
+        );
+        let failed = db.save_with(&state, |tx| {
+            write_self_state(tx, user, &table)?;
+            Err(FileError::Malformed("the caller's own failure".to_owned()))
+        });
+        assert!(matches!(failed, Err(FileError::Malformed(_))));
+        assert!(db.load_self_state().unwrap().is_empty());
+        assert_eq!(table.changes().0.len(), 1);
+        db.save_with(&state, |tx| write_self_state(tx, user, &table).map(|_| ()))
+            .unwrap();
+        table.written();
+        let back = db.load_self_state().unwrap();
+        assert_eq!(
+            back.entries().collect::<Vec<_>>(),
+            table.entries().collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn the_connection_does_not_flush_on_every_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let database = Database::open(&dir.path().join("x.sqlite"), UserId::new(1)).unwrap();
+        let path = dir.path().join("x.sqlite");
+        let tenant = mimid_agent_core::users::ensure(
+            &Connection::open(&path).unwrap(),
+            "mimi://a.example/u/bob",
+            "t",
+        )
+        .unwrap();
+        let database = Database::open(&path, &tenant).unwrap();
         let synchronous: i64 = database
             .connection
             .query_row("PRAGMA synchronous", [], |row| row.get(0))

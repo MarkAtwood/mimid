@@ -131,10 +131,13 @@ impl Session {
                     .scram_finish(&exchange, &payload)
                     .await
                 {
-                    Ok((login, last)) => {
-                        self.sasl = Sasl::ScramDone(login, String::new());
-                        self.send_payload(last.as_bytes());
-                    }
+                    Ok((login, last)) => match self.shared.bound(login) {
+                        Some(login) => {
+                            self.sasl = Sasl::ScramDone(login, String::new());
+                            self.send_payload(last.as_bytes());
+                        }
+                        None => self.sasl_failed("bad-proof").await,
+                    },
                     Err(_) => self.sasl_failed("bad-proof").await,
                 }
             }
@@ -161,7 +164,7 @@ impl Session {
             self.sasl_failed("authzid").await;
             return;
         }
-        match self.shared.credentials.check_plain(password).await {
+        match self.shared.check_password(password).await {
             Some(login) => self.sasl_succeeded(login, "PLAIN"),
             // docs/design/frontend-auth.md §4.6: from a matched tailnet
             // node, "any PASS or SASL PLAIN succeeds". The client is told

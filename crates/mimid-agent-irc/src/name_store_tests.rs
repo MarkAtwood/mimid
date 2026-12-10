@@ -39,7 +39,7 @@ const AGENT_FILE: &str = "mimid.sqlite";
 /// Which store.
 /// The row of the user of the agent database at `path`, made if missing,
 /// as the agent makes it before the store opens.
-fn user_at(path: &Path) -> mimid_agent_core::UserId {
+fn user_at(path: &Path) -> mimid_agent_core::Tenant {
     let connection = rusqlite::Connection::open(path).unwrap();
     mimid_agent_core::users::ensure(&connection, "mimi://a.example/u/bob", "token").unwrap()
 }
@@ -57,7 +57,7 @@ impl Kind {
     fn open(self, dir: &Path) -> Box<dyn NameStore> {
         match self {
             Self::Ext => Box::new(ExtNames::new(Some(Arc::new(
-                PushSubscriptions::open(&dir.join(AGENT_FILE), user_at(&dir.join(AGENT_FILE)))
+                PushSubscriptions::open(&dir.join(AGENT_FILE), &user_at(&dir.join(AGENT_FILE)))
                     .unwrap(),
             )))),
             Self::Db => Box::new(DbNames::open(&dir.join(DATABASE_FILE)).unwrap()),
@@ -70,11 +70,11 @@ impl Kind {
             Self::Ext => {
                 let path = dir.join(AGENT_FILE);
                 // Loaded first, so the save also drops what is gone.
-                let mut database = Database::open(&path, user_at(&path)).unwrap();
+                let mut database = Database::open(&path, &user_at(&path)).unwrap();
                 database.load(&state.user).unwrap();
                 database.save(state).unwrap();
                 drop(database);
-                Database::open(&path, user_at(&path))
+                Database::open(&path, &user_at(&path))
                     .unwrap()
                     .load(&state.user)
                     .unwrap()

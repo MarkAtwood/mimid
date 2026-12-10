@@ -25,10 +25,15 @@
 //!   default: a per-user row needs its user's row first, and a user's row
 //!   cannot be deleted while any row of theirs is left (bead mimid-vc8m.7
 //!   deletes those first).
-//! - Until bead mimid-vc8m.4's `Tenant`, a [`UserId`] is a plain number
-//!   anyone can make: nothing yet proves that a caller may act for it.
+//! - A [`Tenant`] proves only that a row was read or made, or that a
+//!   credential matched (see [`tenant`]); whoever holds a connection to
+//!   the file can still read any user's rows with SQL of its own.
 
 use rusqlite::{Connection, OptionalExtension, params};
+
+pub mod tenant;
+
+pub use tenant::Tenant;
 
 use crate::uri::{normalized_uri, user_uri_domain};
 
@@ -53,15 +58,22 @@ pub const SCRAM_SALT_LEN: usize = 16;
 
 /// The `id` of a row of `users`: whose a per-user row is.
 ///
-/// Until bead mimid-vc8m.4 a plain number; that bead's `Tenant`, which only
-/// a credential check or the daemon makes, is what will carry one.
+/// A value, not a permission: nothing outside this crate makes one, and
+/// nothing opens a user's rows with one. A [`Tenant`] carries it
+/// ([`Tenant::user_id`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UserId(i64);
+
+/// The user of the rows a front end outside the agent's process keeps in
+/// a file of its own (the IRC process's `irc.sqlite`, whose push
+/// subscriptions are mimid-agent-store's table; bead mimid-vc8m.3). Never a
+/// row of the agent's `users` ([`add`] numbers from 1).
+pub const FRONT_END_FILE_USER: UserId = UserId(0);
 
 impl UserId {
     /// The user whose `users.id` is `id`.
     #[must_use]
-    pub const fn new(id: i64) -> Self {
+    pub(crate) const fn new(id: i64) -> Self {
         Self(id)
     }
 
@@ -152,7 +164,7 @@ pub fn single_user(
     connection: &Connection,
     user_uri: &str,
     live_token: &str,
-) -> Result<UserId, SingleUserError> {
+) -> Result<Tenant, SingleUserError> {
     if name_of(user_uri).is_none() {
         return Err(SingleUserError::Refused(format!(
             "{user_uri} is not a mimi://<domain>/u/<name> user URI"
@@ -170,7 +182,7 @@ pub fn single_user(
                 "UPDATE users SET live_token = ?1 WHERE id = ?2 AND live_token IS NOT ?1",
                 params![live_token, id],
             )?;
-            Ok(UserId(*id))
+            Ok(Tenant::of_row(UserId(*id)))
         }
         [(_, uri)] => Err(SingleUserError::Refused(format!(
             "is for {uri}, not {user_uri}"
@@ -197,7 +209,7 @@ pub fn single_user_at(
     path: &std::path::Path,
     user_uri: &str,
     live_token: &str,
-) -> Result<UserId, crate::AgentError> {
+) -> Result<Tenant, crate::AgentError> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let state = |detail: String, source: Option<std::io::Error>| crate::AgentError::State {
         path: path.to_owned(),
@@ -276,7 +288,7 @@ pub fn add(
     connection: &Connection,
     user_uri: &str,
     live_token: &str,
-) -> Result<UserId, SingleUserError> {
+) -> Result<Tenant, SingleUserError> {
     let name = name_of(user_uri).ok_or_else(|| {
         SingleUserError::Refused(format!(
             "{user_uri} is not a mimi://<domain>/u/<name> user URI"
@@ -290,21 +302,21 @@ pub fn add(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![name, user_uri, live_token, &salt[..], now_ms()],
     )?;
-    Ok(UserId(connection.last_insert_rowid()))
+    Ok(Tenant::of_row(UserId(connection.last_insert_rowid())))
 }
 
-/// The user of the row whose `user_uri` is `user_uri` ([`find`]), or a
+/// The user of the row whose `user_uri` is `user_uri` (by its normalized URI), or a
 /// new row for it ([`add`]) if there is none. Run in the caller's
 /// transaction.
 ///
 /// # Errors
 ///
-/// Those of [`find`] and [`add`].
+/// SQLite's, and those of [`add`].
 pub fn ensure(
     connection: &Connection,
     user_uri: &str,
     live_token: &str,
-) -> Result<UserId, SingleUserError> {
+) -> Result<Tenant, SingleUserError> {
     connection.execute_batch(SCHEMA)?;
     match find(connection, user_uri)? {
         Some(user) => Ok(user),
@@ -313,12 +325,14 @@ pub fn ensure(
 }
 
 /// The user of the row whose `user_uri` is `user_uri`, compared
-/// normalized, if there is one. Reads only.
+/// normalized, if there is one. Reads only. Crate-private: a lookup by
+/// URI proves nothing, and is a `Tenant` only for this crate's own read
+/// of the configured user's saved hello before the agent opens.
 ///
 /// # Errors
 ///
 /// SQLite's.
-pub fn find(connection: &Connection, user_uri: &str) -> rusqlite::Result<Option<UserId>> {
+pub(crate) fn find(connection: &Connection, user_uri: &str) -> rusqlite::Result<Option<Tenant>> {
     let wanted = normalized_uri(user_uri).into_owned();
     let mut select = connection.prepare("SELECT id, user_uri FROM users ORDER BY id")?;
     let rows = select.query_map([], |row| {
@@ -327,7 +341,7 @@ pub fn find(connection: &Connection, user_uri: &str) -> rusqlite::Result<Option<
     for row in rows {
         let (id, uri) = row?;
         if normalized_uri(&uri) == wanted {
-            return Ok(Some(UserId(id)));
+            return Ok(Some(Tenant::of_row(UserId(id))));
         }
     }
     Ok(None)
@@ -341,7 +355,7 @@ pub fn find(connection: &Connection, user_uri: &str) -> rusqlite::Result<Option<
 ///
 /// [`SingleUserError::Refused`] if it holds more than one, and
 /// [`SingleUserError::Database`].
-pub fn only_user(connection: &Connection) -> Result<Option<(UserId, String)>, SingleUserError> {
+pub fn only_user(connection: &Connection) -> Result<Option<(Tenant, String)>, SingleUserError> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')",
         [],
@@ -356,7 +370,7 @@ pub fn only_user(connection: &Connection) -> Result<Option<(UserId, String)>, Si
         .collect::<Result<_, _>>()?;
     match rows.as_slice() {
         [] => Ok(None),
-        [(id, uri)] => Ok(Some((UserId(*id), uri.clone()))),
+        [(id, uri)] => Ok(Some((Tenant::of_row(UserId(*id)), uri.clone()))),
         _ => Err(SingleUserError::Refused(
             "holds more than one user; name the user (bead mimid-vc8m.7)".to_owned(),
         )),
@@ -433,7 +447,7 @@ mod tests {
         let (name, token, salt): (String, String, Vec<u8>) = connection
             .query_row(
                 "SELECT name, live_token, scram_salt FROM users WHERE id = ?1",
-                [alice],
+                [alice.user_id()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();

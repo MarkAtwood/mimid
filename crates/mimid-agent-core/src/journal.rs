@@ -36,13 +36,13 @@
 use mimi_content::{MessageId, MimiContent};
 use mimi_mls::tls_codec::{Deserialize as _, Serialize as _};
 use mimi_protocol::{Frank, ServerFrankingContext};
-use rusqlite::Connection;
+
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Event, ReceivedMessage};
 use crate::binding::SenderBinding;
 use crate::frank::VerifiedFrank;
-use crate::users::UserId;
+use crate::users::tenant::Db;
 
 /// One journaled [`Event`]. Binary fields are hex: a received message's
 /// content is its `application_data` as received (mimi-content CBOR), its
@@ -431,11 +431,8 @@ pub struct Receipt {
 }
 
 /// Appends `entries` to `user`'s journal, in order.
-pub(crate) fn append(
-    connection: &Connection,
-    user: UserId,
-    entries: &[Journaled],
-) -> rusqlite::Result<()> {
+pub(crate) fn append(db: Db<'_>, entries: &[Journaled]) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
     if entries.is_empty() {
         return Ok(());
     }
@@ -452,10 +449,8 @@ pub(crate) fn append(
 /// Every event in `user`'s journal, oldest first, and the receipt for
 /// them. An entry that no longer parses (a hand-edited database) is an
 /// [`Event::Problem`].
-pub(crate) fn read(
-    connection: &Connection,
-    user: UserId,
-) -> rusqlite::Result<(Vec<Event>, Receipt)> {
+pub(crate) fn read(db: Db<'_>) -> rusqlite::Result<(Vec<Event>, Receipt)> {
+    let (connection, user) = (db.connection(), db.user());
     let mut select =
         connection.prepare("SELECT seq, entry FROM journal WHERE user_id = ?1 ORDER BY seq")?;
     let rows = select.query_map([user], |row| {
@@ -478,11 +473,8 @@ pub(crate) fn read(
 }
 
 /// Removes the entries of `user`'s journal that `receipt` names.
-pub(crate) fn remove(
-    connection: &Connection,
-    user: UserId,
-    receipt: &Receipt,
-) -> rusqlite::Result<()> {
+pub(crate) fn remove(db: Db<'_>, receipt: &Receipt) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
     if receipt.through > 0 {
         connection.execute(
             "DELETE FROM journal WHERE user_id = ?1 AND seq <= ?2",

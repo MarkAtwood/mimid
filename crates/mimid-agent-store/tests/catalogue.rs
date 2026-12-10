@@ -33,7 +33,7 @@ fn open(path: &std::path::Path) -> Database {
     let user =
         mimid_agent_core::users::ensure(&rusqlite::Connection::open(path).unwrap(), BOB, "token")
             .unwrap();
-    Database::open(path, user).unwrap()
+    Database::open(path, &user).unwrap()
 }
 const ALICE: &str = "mimi://a.example/u/alice";
 
