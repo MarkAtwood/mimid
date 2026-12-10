@@ -326,11 +326,21 @@ As built (bead mimid-vc8m.6):
   several users) is 401. The Session therefore lists that user's one
   account, and a request naming another account is `accountNotFound`,
   since the dispatcher knows only its own. For IRC, a connection starts
-  on a lobby (the first user's, for what registration needs before
-  anyone is logged in) and is bound at login to its user's `Shared`
-  (`conn::Routes::route`, from PASS, SASL PLAIN or SCRAM), never moved
-  again; the `mimid` service nick and the system Chat then speak for that
-  user. A tailnet node names no user, so it logs in only while the
+  in the lobby (`lobby::Lobby`), which holds what registration needs
+  and no user's store: the server name, the credential checks across
+  users (behind `Authenticator`, which reads no record), the keepalive,
+  tailnet identity, whether Web Push is on with the process's VAPID key,
+  and outside the agent's process whether the agent is up. The
+  connection is a `register::Unregistered` until registration ends,
+  and that type has no `Shared` to name until a login binds one
+  (`lobby::Routes::route`, from PASS, SASL PLAIN or SCRAM; bead
+  mimid-vc8m.11), so code that runs before a login cannot read a user's
+  records. Registration hands the bound `Shared` to the `Session` that
+  serves the connection for its life; the `mimid` service nick and the
+  system Chat then speak for that user. A test sends every
+  pre-registration command, and each registered command, to a daemon of
+  two users and finds none of either user's markers in the answers
+  (`crates/mimid-agent/tests/irc_lobby.rs`). A tailnet node names no user, so it logs in only while the
   front end serves one.
 - **One store per user, however many connections.** Every connection of
   a user, IRC or JMAP, is served by that user's one `Store`: a message

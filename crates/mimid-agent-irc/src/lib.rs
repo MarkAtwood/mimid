@@ -310,6 +310,7 @@ mod history;
 mod identity;
 pub mod line;
 mod listen;
+mod lobby;
 mod locks;
 mod markread;
 mod monitor;

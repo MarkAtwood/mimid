@@ -67,7 +67,7 @@
 use std::sync::Arc;
 
 use crate::command::Who;
-use crate::conn::{Agent, Session, VERSION, one_line};
+use crate::conn::{Agent, Session, VERSION, Wire, one_line};
 use crate::line::Out;
 use crate::locks::Locks;
 use mimid_agent_store::Store;

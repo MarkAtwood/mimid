@@ -54,7 +54,7 @@ use mimid_agent_store::record::{Message, Reply, RoomStatus, Sender};
 use serde_json::json;
 use tokio::sync::{broadcast, watch};
 
-use crate::conn::{Session, Shared, stopped};
+use crate::conn::{Session, Shared, Wire, stopped};
 use crate::line::{Line, Out, unescape_tag_value};
 use crate::render::{data, server_time};
 use mimid_agent_store::push_crypto::{self, ClientKeys, SecretKey};

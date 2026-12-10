@@ -78,7 +78,7 @@ use mimid_agent_store::action::{ActionError, MemberChanges, Outcome, Role, SendO
 use mimid_agent_store::convert::MessageRef;
 use mimid_agent_store::record::Key;
 
-use crate::conn::{Session, VERSION, one_line};
+use crate::conn::{Session, VERSION, Wire, one_line};
 use crate::line::{Line, Out, echoed};
 use crate::names::{
     Held, SERVICE_NICK, SERVICE_USER, fold, is_channel_name, is_service_nick, parse_user_address,
@@ -613,7 +613,7 @@ impl Session {
     )]
     pub(crate) async fn command(&mut self, line: &Line) {
         match line.verb().as_str() {
-            "CAP" => self.cap(line),
+            "CAP" => crate::register::cap(self, line),
             // Through the agent, not from the socket: a PONG says the
             // user's next message could have been taken, which is what
             // a keepalive is asked. Every other command here waits for
@@ -627,7 +627,7 @@ impl Session {
             // users stay connected (decision mimid-1wgh.267, D7).
             "PING" => {
                 self.shared.store.ping().await;
-                self.ping(line);
+                crate::register::ping(self, line);
             }
             "PONG" => {}
             "PASS" | "USER" => self.numeric("462", &["You may not reregister"]),

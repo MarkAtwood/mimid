@@ -15,8 +15,13 @@
 //!   Then the client is shown every room the user is in, and the pending
 //!   invites.
 
-use crate::conn::{Session, VERSION, one_line};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use crate::conn::{Caps, Session, Shared, VERSION, Wire, one_line};
 use crate::line::{Line, MAX_LINE, Out, pack_words};
+use crate::lobby::{Lobby, Routes};
 use crate::monitor::MAX_MONITOR;
 use crate::names::{CHANNELLEN, NICKLEN};
 use mimid_agent_store::credentials::Login;
@@ -60,7 +65,7 @@ use mimid_agent_store::credentials::Login;
 /// `utf8only` is not a capability and so is not here:
 /// ircv3-utf8-only.md defines an ISUPPORT token, which [`isupport`]
 /// sends. What that document gives this front end is the `INVALID_UTF8`
-/// reply code (`Session::on_line`).
+/// reply code (`conn::checked_line`).
 pub const CAPS: [&str; 17] = [
     "account-tag",
     "batch",
@@ -162,9 +167,218 @@ pub fn cap_ls_lines(caps: &[String], overhead: usize, multiline: bool) -> Vec<(b
         .collect()
 }
 
-impl Session {
+/// The most distinct verbs a connection's `STATS m` counts are kept for
+/// before it has a user to count them for ([`Unregistered::count`]):
+/// the verbs registration reads are eight, and a client that sends more
+/// kinds than this before logging in is not a client whose counts
+/// matter. INVENTED, NOT FROM SPEC.
+pub(crate) const MAX_UNREGISTERED_VERBS: usize = 16;
+
+/// What a registration hands the [`Session`] it begins: the user's
+/// [`Shared`] the login chose, and what the connection said and was
+/// given before.
+pub(crate) struct Registration {
+    /// The user's, from [`crate::lobby::Routes`].
+    pub(crate) shared: Arc<Shared>,
+    /// The credential, or `None` for a tailnet node let in with none.
+    pub(crate) login: Option<Login>,
+    /// Whether the node, not a credential, let it in.
+    pub(crate) by_tailnet: bool,
+    /// Who the daemon said the peer is.
+    pub(crate) tailnet: Option<crate::PeerName>,
+    /// The capabilities turned on.
+    pub(crate) caps: Caps,
+    /// The nick the client asked for, which the burst changes to the
+    /// user's.
+    pub(crate) client_nick: Option<String>,
+}
+
+/// A connection before registration ends, in the [`Lobby`]: it holds no
+/// user's store until a login binds it to one (`user`, set only by
+/// [`Unregistered::attach`] and [`Unregistered::attach_only`] from
+/// [`crate::lobby::Routes`]), so nothing a client sends before logging
+/// in can read a user's records (bead mimid-vc8m.11).
+pub(crate) struct Unregistered {
+    routes: Arc<Routes>,
+    lobby: Arc<Lobby>,
+    /// The user a login bound the connection to, from a SASL success
+    /// until registration ends; `None` before any.
+    user: Option<Arc<Shared>>,
+    peer: SocketAddr,
+    /// What is to be written after this turn.
+    out: Vec<u8>,
+    caps: Caps,
+    /// The client is past `CAP LS` or `CAP REQ` and has not sent `CAP
+    /// END`.
+    cap_negotiating: bool,
+    /// What the last PASS logged in as: `None` before any, `Some(None)`
+    /// for a wrong one.
+    pass: Option<Option<Login>>,
+    /// Who the daemon said this peer is, asked once when the connection
+    /// arrived (docs/design/frontend-auth.md §4.6). `Some` means the
+    /// connection may register with no credential, and that any
+    /// credential it does send succeeds.
+    pub(crate) tailnet: Option<crate::PeerName>,
+    /// Where an AUTHENTICATE exchange stands.
+    pub(crate) sasl: crate::sasl::Sasl,
+    /// What SASL logged in as, before registration ends.
+    pub(crate) sasl_login: Option<Login>,
+    /// Whether a SASL exchange failed: then PASS is not looked at.
+    pub(crate) sasl_failures: bool,
+    /// The user the last login attempt named (the `<name>` of its app
+    /// password, PLAIN's authcid, SCRAM's username), for the limiter's
+    /// count per name (docs/design/multi-user-agent.md §4). Never logged.
+    pub(crate) login_name: Option<String>,
+    /// The connection's place under the caps on connections not logged
+    /// in; dropped at login.
+    unauthenticated: Option<mimid_agent_store::credentials::limits::Unauthenticated>,
+    /// The nick the client asked for.
+    client_nick: Option<String>,
+    got_user: bool,
+    /// Close after writing what is queued.
+    pub(crate) closing: bool,
+    seen_first_line: bool,
+    /// The commands counted for `STATS m` before there was a user to
+    /// count them for, by verb, with their count and bytes: added to
+    /// the user's when a login binds the connection.
+    counts: BTreeMap<String, (u64, u64)>,
+    /// Set once registration ended: what the session begins with.
+    pub(crate) registration: Option<Registration>,
+}
+
+impl Wire for Unregistered {
+    fn server(&self) -> &str {
+        &self.lobby.server
+    }
+
+    fn target(&self) -> String {
+        "*".to_owned()
+    }
+
+    fn caps(&self) -> &Caps {
+        &self.caps
+    }
+
+    fn out(&mut self) -> &mut Vec<u8> {
+        &mut self.out
+    }
+
+    fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
+    fn set_closing(&mut self) {
+        self.closing = true;
+    }
+}
+
+impl Negotiate for Unregistered {
+    fn begin_negotiating(&mut self) {
+        self.cap_negotiating = true;
+    }
+
+    fn end_negotiating(&mut self) {
+        self.cap_negotiating = false;
+    }
+
+    fn web_push(&self) -> bool {
+        self.lobby.web_push()
+    }
+
+    fn tailnet_matched(&self) -> bool {
+        self.tailnet.is_some()
+    }
+
+    fn caps_mut(&mut self) -> &mut Caps {
+        &mut self.caps
+    }
+}
+
+impl Unregistered {
+    /// A connection from `peer`, admitted under the caps on connections
+    /// not logged in (`unauthenticated`).
+    pub(crate) fn new(
+        routes: Arc<Routes>,
+        peer: SocketAddr,
+        unauthenticated: mimid_agent_store::credentials::limits::Unauthenticated,
+    ) -> Self {
+        let lobby = Arc::clone(routes.lobby());
+        Self {
+            routes,
+            lobby,
+            user: None,
+            peer,
+            out: Vec::new(),
+            caps: Caps::default(),
+            cap_negotiating: false,
+            pass: None,
+            tailnet: None,
+            sasl: crate::sasl::Sasl::Idle,
+            sasl_login: None,
+            sasl_failures: false,
+            login_name: None,
+            unauthenticated: Some(unauthenticated),
+            client_nick: None,
+            got_user: false,
+            closing: false,
+            seen_first_line: false,
+            counts: BTreeMap::new(),
+            registration: None,
+        }
+    }
+
+    /// The lobby: what registration needs, and no store of any user's.
+    pub(crate) fn lobby(&self) -> &Lobby {
+        &self.lobby
+    }
+
+    /// The routes, for a login to pick its user.
+    pub(crate) fn routes(&self) -> &Routes {
+        &self.routes
+    }
+
+    /// The user a login bound the connection to, if one has.
+    pub(crate) fn user(&self) -> Option<&Arc<Shared>> {
+        self.user.as_ref()
+    }
+
+    /// Handles one line's octets: a first line that looks like HTTP
+    /// closes the connection; otherwise as a registered connection's
+    /// ([`crate::conn::checked_line`]).
+    pub(crate) async fn on_line(&mut self, bytes: &[u8]) {
+        if !self.seen_first_line {
+            self.seen_first_line = true;
+            if crate::conn::looks_like_http(bytes) {
+                self.closing = true;
+                return;
+            }
+        }
+        let Some((line, len)) = crate::conn::checked_line(self, bytes) else {
+            return;
+        };
+        tracing::trace!(command = %line.verb(), "IRC command");
+        self.count(&line.verb(), len as u64);
+        self.unregistered(&line).await;
+    }
+
+    /// Counts one parsed command for `STATS m`: on the user's `Shared`
+    /// once a login bound the connection, else kept until one does, for
+    /// at most [`MAX_UNREGISTERED_VERBS`] verbs.
+    fn count(&mut self, verb: &str, bytes: u64) {
+        if let Some(user) = &self.user {
+            user.count_command(verb, bytes);
+            return;
+        }
+        if self.counts.len() >= MAX_UNREGISTERED_VERBS && !self.counts.contains_key(verb) {
+            return;
+        }
+        let entry = self.counts.entry(verb.to_owned()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry.1.saturating_add(bytes);
+    }
+
     /// A line before registration: only CAP, AUTHENTICATE, PASS, NICK,
-    /// USER, PING, PONG and QUIT are read.
+    /// USER, PING, PONG and QUIT are read; anything else is 451.
     /// The verb alone, for the reason [`Session::command`] gives: this arm
     /// is where `PASS` and the SASL exchange arrive, so a parameter
     /// recorded here would be a credential.
@@ -176,7 +390,7 @@ impl Session {
     )]
     pub(crate) async fn unregistered(&mut self, line: &Line) {
         match line.verb().as_str() {
-            "CAP" => self.cap(line),
+            "CAP" => cap(self, line),
             "AUTHENTICATE" => self.authenticate(line.param(0)).await,
             "PASS" => match line.param(0) {
                 Some(pass) => {
@@ -185,8 +399,9 @@ impl Session {
                     // The nick is the username, checked when registration
                     // ends (`try_register`), since it may come after.
                     let login = self
-                        .shared
-                        .check_password(pass.as_bytes(), None)
+                        .lobby
+                        .credentials
+                        .check_plain(pass.as_bytes(), None)
                         .await
                         .filter(|login| self.routes.route(login).is_some());
                     self.pass = Some(login);
@@ -204,7 +419,7 @@ impl Session {
                     self.got_user = true;
                 }
             }
-            "PING" => self.ping(line),
+            "PING" => ping(self, line),
             "PONG" => {}
             "QUIT" => self.close("Quit"),
             _ => self.numeric("451", &["You have not registered"]),
@@ -230,7 +445,7 @@ impl Session {
                 "IRC login"
             );
         }
-        self.shared
+        self.lobby
             .credentials
             .note_used(login.id, &format!("irc {}", self.peer));
     }
@@ -239,7 +454,7 @@ impl Session {
     /// answer (§7.1); logs it (§7.2).
     pub(crate) async fn login_failed(&mut self, mechanism: &str, reason: &str) {
         let failure = self
-            .shared
+            .lobby
             .credentials
             .limiter()
             .failed(self.peer.ip(), self.login_name.as_deref());
@@ -271,7 +486,7 @@ impl Session {
         // the one sent, and the user is told so (decision
         // mimid-1wgh.301). It still counts above: an absent agent opens
         // no way past the slowdown.
-        if self.shared.agent.is_down() {
+        if self.lobby.agent_is_down() {
             self.server_notice(&format!(
                 "mimid: your credential could not be checked: {}",
                 mimid_agent_store::api::AGENT_DOWN
@@ -279,20 +494,356 @@ impl Session {
         }
     }
 
-    /// `PING <token>`: `:server PONG server :token` (docs/irc-lessons.md
-    /// "Keepalive").
-    pub(crate) fn ping(&mut self, line: &Line) {
-        match line.param(0) {
-            Some(token) => {
-                // The token as trailing, which irssi matches.
-                let server = &self.shared.server;
-                let wire = format!(":{server} PONG {server} :{}\r\n", one_line(token));
-                self.send_raw(&wire);
-            }
-            None => self.numeric("409", &["No origin specified"]),
+    /// Ends registration if it can: NICK and USER came, CAP is not being
+    /// negotiated and no SASL exchange is under way. The login is SASL's
+    /// if it succeeded; else, unless a SASL exchange failed, the PASS's
+    /// (§4.1: SASL decides). Without one: 464, or `FAIL * ACCOUNT_REQUIRED`
+    /// to a client that turned `sasl` on and sent no credential at all;
+    /// then `ERROR` and close.
+    /// No fields: what this decides is whether a credential checked
+    /// out, and the outcome is already an event of its own
+    /// ([`Unregistered::log_login`], [`Unregistered::login_failed`]).
+    #[tracing::instrument(level = "debug", name = "irc_register", skip_all)]
+    async fn try_register(&mut self) {
+        if self.registration.is_some()
+            || self.client_nick.is_none()
+            || !self.got_user
+            || self.cap_negotiating
+            || !matches!(self.sasl, crate::sasl::Sasl::Idle)
+        {
+            return;
         }
+        let login = match (
+            self.sasl_login.clone(),
+            self.sasl_failures,
+            self.pass.clone(),
+        ) {
+            (Some(login), _, _) => Some(login),
+            // docs/design/multi-user-agent.md §4: the nick that comes
+            // with PASS is a username, and with an app password must be
+            // its user's name. The agent token names no user.
+            (None, false, Some(Some(login)))
+                if self.routes.route(&login).is_some_and(|user| {
+                    login.is_operator()
+                        || self
+                            .client_nick
+                            .as_deref()
+                            .is_some_and(|nick| user.nick_is_user(nick))
+                }) =>
+            {
+                self.lobby.credentials.limiter().succeeded(self.peer.ip());
+                self.log_login(&login, "PASS");
+                Some(login)
+            }
+            _ => None,
+        };
+        let Some(login) = login else {
+            // docs/design/frontend-auth.md §4.6: a matched tailnet node
+            // registers with no credential, and any credential it did
+            // send is not held against it (the user may have left an old
+            // password in the client). The node, not a credential, is
+            // what authorized it, so the connection closes when the node
+            // stops matching rather than when a credential is revoked.
+            // It names no user, so it is taken only while this front
+            // end serves one (docs/design/multi-user-agent.md §5).
+            if let Some(matched) = self.tailnet.clone()
+                && self.attach_only()
+            {
+                self.lobby.credentials.limiter().succeeded(self.peer.ip());
+                tracing::info!(
+                    name: "agent_login",
+                    front_end = "irc",
+                    peer = %self.peer,
+                    mechanism = "tailnet",
+                    node = %matched.node,
+                    matched = %matched.matched,
+                    "IRC login by tailnet identity"
+                );
+                self.registered(None, true);
+                return;
+            }
+            let nothing = self.pass.is_none() && !self.sasl_failures;
+            if self.pass.is_some() && !self.sasl_failures {
+                self.login_failed("PASS", "no-such-credential").await;
+            }
+            if nothing && self.caps.sasl {
+                self.send_raw(
+                    "FAIL * ACCOUNT_REQUIRED :An account is required to use this server\r\n",
+                );
+            } else {
+                self.numeric("464", &["Password incorrect"]);
+            }
+            self.close("Bad password");
+            return;
+        };
+        if !self.attach(&login) {
+            // Checked when the login was taken; a user no longer served
+            // since is refused as a wrong password is.
+            self.numeric("464", &["Password incorrect"]);
+            self.close("Bad password");
+            return;
+        }
+        self.registered(Some(login), false);
     }
 
+    /// Ends registration as `login`, or by the tailnet node if
+    /// `by_tailnet`, on the user [`Unregistered::attach`] bound: the
+    /// connection leaves the caps on connections not logged in, and the
+    /// run loop begins its [`Session`].
+    fn registered(&mut self, login: Option<Login>, by_tailnet: bool) {
+        let Some(shared) = self.user.clone() else {
+            return;
+        };
+        self.unauthenticated = None;
+        self.registration = Some(Registration {
+            shared,
+            login,
+            by_tailnet,
+            tailnet: self.tailnet.clone(),
+            caps: self.caps,
+            client_nick: self.client_nick.clone(),
+        });
+    }
+
+    /// Binds the connection to `login`'s user for its life: from now on
+    /// it is served by that user's store ([`crate::lobby::Routes::route`];
+    /// docs/design/multi-user-agent.md §5). False if this front end does
+    /// not serve that user.
+    pub(crate) fn attach(&mut self, login: &Login) -> bool {
+        let user = self.routes.route(login);
+        self.bind(user)
+    }
+
+    /// Binds the connection to the one user this front end serves, for a
+    /// matched tailnet node, which names none; false when there is no
+    /// match or it serves several.
+    pub(crate) fn attach_only(&mut self) -> bool {
+        let user = self
+            .tailnet
+            .as_ref()
+            .and_then(|matched| self.routes.only(matched));
+        self.bind(user)
+    }
+
+    /// Binds the connection to `user`, and adds what was counted before
+    /// to that user's `STATS m`.
+    fn bind(&mut self, user: Option<Arc<Shared>>) -> bool {
+        let Some(user) = user else {
+            return false;
+        };
+        for (verb, (count, bytes)) in std::mem::take(&mut self.counts) {
+            user.add_command_counts(&verb, count, bytes);
+        }
+        self.user = Some(user);
+        true
+    }
+}
+
+/// What `CAP` needs of a connection beyond its [`Wire`], before
+/// registration and after.
+pub(crate) trait Negotiate: Wire {
+    /// `CAP LS` or `CAP REQ` arrived: registration waits for `CAP END`
+    /// (nothing once registered).
+    fn begin_negotiating(&mut self);
+    /// `CAP END` arrived.
+    fn end_negotiating(&mut self);
+    /// Whether Web Push is on, so `soju.im/webpush` is offered.
+    fn web_push(&self) -> bool;
+    /// Whether the peer is a matched tailnet node, which is not offered
+    /// `soju.im/account-required`.
+    fn tailnet_matched(&self) -> bool;
+    /// The capabilities, to turn on and off.
+    fn caps_mut(&mut self) -> &mut Caps;
+}
+
+impl Negotiate for Session {
+    fn begin_negotiating(&mut self) {}
+
+    fn end_negotiating(&mut self) {}
+
+    fn web_push(&self) -> bool {
+        self.shared.web_push().is_some()
+    }
+
+    fn tailnet_matched(&self) -> bool {
+        self.tailnet.is_some()
+    }
+
+    fn caps_mut(&mut self) -> &mut Caps {
+        &mut self.caps
+    }
+}
+
+/// `PING <token>`: `:server PONG server :token` (docs/irc-lessons.md
+/// "Keepalive").
+pub(crate) fn ping(conn: &mut impl Wire, line: &Line) {
+    match line.param(0) {
+        Some(token) => {
+            // The token as trailing, which irssi matches.
+            let server = conn.server();
+            let wire = format!(":{server} PONG {server} :{}\r\n", one_line(token));
+            conn.send_raw(&wire);
+        }
+        None => conn.numeric("409", &["No origin specified"]),
+    }
+}
+
+/// `CAP`, before or after registration.
+pub(crate) fn cap(conn: &mut impl Negotiate, line: &Line) {
+    let sub = line.param(0).unwrap_or_default().to_ascii_uppercase();
+    let target = conn.target();
+    let server = conn.server().to_owned();
+    match sub.as_str() {
+        "LS" => {
+            conn.begin_negotiating();
+            let multiline = line
+                .param(1)
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|v| v >= 302);
+            // CAP 302 shows values (IRCv3 Capability Negotiation).
+            let push = conn.web_push();
+            // docs/design/frontend-auth.md §4.6: a matched tailnet
+            // node needs no credential, so `account-required` is not
+            // offered to it; Goguma then labels its password field
+            // "Password (optional)" instead of demanding one.
+            let account_required = !conn.tailnet_matched();
+            let caps: Vec<String> = CAPS
+                .iter()
+                .filter(|c| push || **c != "soju.im/webpush")
+                .filter(|c| account_required || **c != "soju.im/account-required")
+                .map(|c| match *c {
+                    "sasl" if multiline => format!("sasl={}", crate::sasl::MECHANISMS),
+                    // `max-keys=0` says what SET's refusal says, so
+                    // a client need not offer to set one; this
+                    // server names no `before-connect`, so a client
+                    // waits until it has registered.
+                    "draft/metadata-2" if multiline => format!(
+                        "draft/metadata-2=max-subs={},max-keys=0",
+                        crate::command::MAX_METADATA_SUBS
+                    ),
+                    _ => (*c).to_owned(),
+                })
+                .collect();
+            let overhead = format!(":{server} CAP {target} LS * :\r\n").len();
+            for (more, list) in cap_ls_lines(&caps, overhead, multiline) {
+                let mut params = vec![target.clone(), "LS".to_owned()];
+                if more {
+                    params.push("*".to_owned());
+                }
+                params.push(list);
+                send_trailing(conn, &server, "CAP", params);
+            }
+        }
+        "LIST" => {
+            let mut on = Vec::new();
+            for (cap, enabled) in [
+                ("account-tag", conn.caps().account_tag),
+                ("batch", conn.caps().batch),
+                ("draft/chathistory", conn.caps().chathistory),
+                ("draft/event-playback", conn.caps().event_playback),
+                ("draft/message-redaction", conn.caps().message_redaction),
+                ("draft/metadata-2", conn.caps().metadata),
+                ("draft/read-marker", conn.caps().read_marker),
+                ("soju.im/webpush", conn.caps().webpush),
+                ("echo-message", conn.caps().echo_message),
+                ("extended-join", conn.caps().extended_join),
+                ("message-tags", conn.caps().message_tags),
+                ("multi-prefix", conn.caps().multi_prefix),
+                ("sasl", conn.caps().sasl),
+                ("server-time", conn.caps().server_time),
+                ("standard-replies", conn.caps().standard_replies),
+                ("userhost-in-names", conn.caps().userhost_in_names),
+            ] {
+                if enabled {
+                    on.push(cap);
+                }
+            }
+            send_trailing(
+                conn,
+                &server,
+                "CAP",
+                vec![target, "LIST".into(), on.join(" ")],
+            );
+        }
+        "REQ" => {
+            conn.begin_negotiating();
+            let asked = line.param(1).unwrap_or_default().to_owned();
+            let mut caps = *conn.caps();
+            let mut known = true;
+            for item in asked.split(' ').filter(|i| !i.is_empty()) {
+                let (on, name) = match item.strip_prefix('-') {
+                    Some(name) => (false, name),
+                    None => (true, item),
+                };
+                match name {
+                    "echo-message" => caps.echo_message = on,
+                    "batch" => caps.batch = on,
+                    "draft/chathistory" => caps.chathistory = on,
+                    "draft/event-playback" => caps.event_playback = on,
+                    "draft/message-redaction" => caps.message_redaction = on,
+                    // ircv3-metadata.md "Relation with other
+                    // specifications": `batch` MUST be negotiated to
+                    // use this, and the order "MUST NOT be enforced",
+                    // so a request that omits `batch` is answered
+                    // here and the batches go unsent.
+                    "draft/metadata-2" => caps.metadata = on,
+                    // One prefix is all a member has (`@`), so every
+                    // NAMES and WHO already lists them all.
+                    "multi-prefix" => caps.multi_prefix = on,
+                    "draft/read-marker" => caps.read_marker = on,
+                    "soju.im/webpush" if conn.web_push() => {
+                        caps.webpush = on;
+                    }
+                    "sasl" => caps.sasl = on,
+                    "soju.im/account-required" => {}
+                    "message-tags" => caps.message_tags = on,
+                    "server-time" => caps.server_time = on,
+                    // The `account` tag goes to this client whether
+                    // or not it also asked for message-tags
+                    // ([`crate::conn::Caps::takes_tag`]).
+                    "account-tag" => caps.account_tag = on,
+                    "extended-join" => caps.extended_join = on,
+                    "standard-replies" => caps.standard_replies = on,
+                    // ircv3-userhost-in-names.md: 353 carries each
+                    // member's full mask (bead mimid-1wgh.140.12).
+                    "userhost-in-names" => caps.userhost_in_names = on,
+                    _ => known = false,
+                }
+            }
+            // As a whole: all or nothing (docs/irc-lessons.md "CAP").
+            let answer = if known {
+                *conn.caps_mut() = caps;
+                "ACK"
+            } else {
+                "NAK"
+            };
+            send_trailing(conn, &server, "CAP", vec![target, answer.into(), asked]);
+        }
+        "END" => conn.end_negotiating(),
+        _ => {
+            let sub = line.param(0).unwrap_or_default().to_owned();
+            conn.numeric("410", &[&sub, "Invalid CAP command"]);
+        }
+    }
+}
+
+/// Queues `params` from `source`, the last always as trailing (CAP
+/// lists may be one word or none).
+fn send_trailing(conn: &mut impl Wire, source: &str, command: &str, params: Vec<String>) {
+    let mut wire = format!(":{source} {command}");
+    let last = params.len().saturating_sub(1);
+    for (i, param) in params.iter().enumerate() {
+        wire.push(' ');
+        if i == last {
+            wire.push(':');
+        }
+        wire.push_str(param);
+    }
+    wire.push_str("\r\n");
+    conn.send_raw(&wire);
+}
+
+impl Session {
     /// The `RPL_ISUPPORT` replies: at the end of registration, and
     /// again for every `VERSION`, which Modern says a server SHOULD
     /// answer with one 351 and one or more of these (bead
@@ -321,286 +872,10 @@ impl Session {
         }
     }
 
-    /// `CAP`, before or after registration.
-    pub(crate) fn cap(&mut self, line: &Line) {
-        let sub = line.param(0).unwrap_or_default().to_ascii_uppercase();
-        let target = self.target();
-        let server = self.shared.server.clone();
-        match sub.as_str() {
-            "LS" => {
-                if self.me.is_none() {
-                    self.cap_negotiating = true;
-                }
-                let multiline = line
-                    .param(1)
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .is_some_and(|v| v >= 302);
-                // CAP 302 shows values (IRCv3 Capability Negotiation).
-                let push = self.shared.web_push().is_some();
-                // docs/design/frontend-auth.md §4.6: a matched tailnet
-                // node needs no credential, so `account-required` is not
-                // offered to it; Goguma then labels its password field
-                // "Password (optional)" instead of demanding one.
-                let account_required = self.tailnet.is_none();
-                let caps: Vec<String> = CAPS
-                    .iter()
-                    .filter(|c| push || **c != "soju.im/webpush")
-                    .filter(|c| account_required || **c != "soju.im/account-required")
-                    .map(|c| match *c {
-                        "sasl" if multiline => format!("sasl={}", crate::sasl::MECHANISMS),
-                        // `max-keys=0` says what SET's refusal says, so
-                        // a client need not offer to set one; this
-                        // server names no `before-connect`, so a client
-                        // waits until it has registered.
-                        "draft/metadata-2" if multiline => format!(
-                            "draft/metadata-2=max-subs={},max-keys=0",
-                            crate::command::MAX_METADATA_SUBS
-                        ),
-                        _ => (*c).to_owned(),
-                    })
-                    .collect();
-                let overhead = format!(":{server} CAP {target} LS * :\r\n").len();
-                for (more, list) in cap_ls_lines(&caps, overhead, multiline) {
-                    let mut params = vec![target.clone(), "LS".to_owned()];
-                    if more {
-                        params.push("*".to_owned());
-                    }
-                    params.push(list);
-                    self.send_trailing(&server, "CAP", params);
-                }
-            }
-            "LIST" => {
-                let mut on = Vec::new();
-                for (cap, enabled) in [
-                    ("account-tag", self.caps.account_tag),
-                    ("batch", self.caps.batch),
-                    ("draft/chathistory", self.caps.chathistory),
-                    ("draft/event-playback", self.caps.event_playback),
-                    ("draft/message-redaction", self.caps.message_redaction),
-                    ("draft/metadata-2", self.caps.metadata),
-                    ("draft/read-marker", self.caps.read_marker),
-                    ("soju.im/webpush", self.caps.webpush),
-                    ("echo-message", self.caps.echo_message),
-                    ("extended-join", self.caps.extended_join),
-                    ("message-tags", self.caps.message_tags),
-                    ("multi-prefix", self.caps.multi_prefix),
-                    ("sasl", self.caps.sasl),
-                    ("server-time", self.caps.server_time),
-                    ("standard-replies", self.caps.standard_replies),
-                    ("userhost-in-names", self.caps.userhost_in_names),
-                ] {
-                    if enabled {
-                        on.push(cap);
-                    }
-                }
-                self.send_trailing(&server, "CAP", vec![target, "LIST".into(), on.join(" ")]);
-            }
-            "REQ" => {
-                if self.me.is_none() {
-                    self.cap_negotiating = true;
-                }
-                let asked = line.param(1).unwrap_or_default().to_owned();
-                let mut caps = self.caps;
-                let mut known = true;
-                for item in asked.split(' ').filter(|i| !i.is_empty()) {
-                    let (on, name) = match item.strip_prefix('-') {
-                        Some(name) => (false, name),
-                        None => (true, item),
-                    };
-                    match name {
-                        "echo-message" => caps.echo_message = on,
-                        "batch" => caps.batch = on,
-                        "draft/chathistory" => caps.chathistory = on,
-                        "draft/event-playback" => caps.event_playback = on,
-                        "draft/message-redaction" => caps.message_redaction = on,
-                        // ircv3-metadata.md "Relation with other
-                        // specifications": `batch` MUST be negotiated to
-                        // use this, and the order "MUST NOT be enforced",
-                        // so a request that omits `batch` is answered
-                        // here and the batches go unsent.
-                        "draft/metadata-2" => caps.metadata = on,
-                        // One prefix is all a member has (`@`), so every
-                        // NAMES and WHO already lists them all.
-                        "multi-prefix" => caps.multi_prefix = on,
-                        "draft/read-marker" => caps.read_marker = on,
-                        "soju.im/webpush" if self.shared.web_push().is_some() => {
-                            caps.webpush = on;
-                        }
-                        "sasl" => caps.sasl = on,
-                        "soju.im/account-required" => {}
-                        "message-tags" => caps.message_tags = on,
-                        "server-time" => caps.server_time = on,
-                        // The `account` tag goes to this client whether
-                        // or not it also asked for message-tags
-                        // ([`crate::conn::Caps::takes_tag`]).
-                        "account-tag" => caps.account_tag = on,
-                        "extended-join" => caps.extended_join = on,
-                        "standard-replies" => caps.standard_replies = on,
-                        // ircv3-userhost-in-names.md: 353 carries each
-                        // member's full mask (bead mimid-1wgh.140.12).
-                        "userhost-in-names" => caps.userhost_in_names = on,
-                        _ => known = false,
-                    }
-                }
-                // As a whole: all or nothing (docs/irc-lessons.md "CAP").
-                let answer = if known {
-                    self.caps = caps;
-                    "ACK"
-                } else {
-                    "NAK"
-                };
-                self.send_trailing(&server, "CAP", vec![target, answer.into(), asked]);
-            }
-            "END" => self.cap_negotiating = false,
-            _ => {
-                let sub = line.param(0).unwrap_or_default().to_owned();
-                self.numeric("410", &[&sub, "Invalid CAP command"]);
-            }
-        }
-    }
-
-    /// Queues `params` from `source`, the last always as trailing (CAP
-    /// lists may be one word or none).
-    fn send_trailing(&mut self, source: &str, command: &str, params: Vec<String>) {
-        let mut wire = format!(":{source} {command}");
-        let last = params.len().saturating_sub(1);
-        for (i, param) in params.iter().enumerate() {
-            wire.push(' ');
-            if i == last {
-                wire.push(':');
-            }
-            wire.push_str(param);
-        }
-        wire.push_str("\r\n");
-        self.send_raw(&wire);
-    }
-
-    /// Ends registration if it can: NICK and USER came, CAP is not being
-    /// negotiated and no SASL exchange is under way. The login is SASL's
-    /// if it succeeded; else, unless a SASL exchange failed, the PASS's
-    /// (§4.1: SASL decides). Without one: 464, or `FAIL * ACCOUNT_REQUIRED`
-    /// to a client that turned `sasl` on and sent no credential at all;
-    /// then `ERROR` and close.
-    /// No fields: what this decides is whether a credential checked
-    /// out, and the outcome is already an event of its own
-    /// ([`Session::log_login`], [`Session::login_failed`]).
-    #[tracing::instrument(level = "debug", name = "irc_register", skip_all)]
-    async fn try_register(&mut self) {
-        if self.me.is_some()
-            || self.client_nick.is_none()
-            || !self.got_user
-            || self.cap_negotiating
-            || !matches!(self.sasl, crate::sasl::Sasl::Idle)
-        {
-            return;
-        }
-        let login = match (
-            self.sasl_login.clone(),
-            self.sasl_failures,
-            self.pass.clone(),
-        ) {
-            (Some(login), _, _) => Some(login),
-            // docs/design/multi-user-agent.md §4: the nick that comes
-            // with PASS is a username, and with an app password must be
-            // its user's name. The agent token names no user.
-            (None, false, Some(Some(login)))
-                if self.routes.route(&login).is_some_and(|user| {
-                    login.is_operator()
-                        || self
-                            .client_nick
-                            .as_deref()
-                            .is_some_and(|nick| user.nick_is_user(nick))
-                }) =>
-            {
-                self.shared.credentials.limiter().succeeded(self.peer.ip());
-                self.log_login(&login, "PASS");
-                Some(login)
-            }
-            _ => None,
-        };
-        let Some(login) = login else {
-            // docs/design/frontend-auth.md §4.6: a matched tailnet node
-            // registers with no credential, and any credential it did
-            // send is not held against it (the user may have left an old
-            // password in the client). The node, not a credential, is
-            // what authorized it, so the connection closes when the node
-            // stops matching rather than when a credential is revoked.
-            // It names no user, so it is taken only while this front
-            // end serves one (docs/design/multi-user-agent.md §5).
-            if let Some(matched) = self.tailnet.clone()
-                && self.attach_only()
-            {
-                self.shared.credentials.limiter().succeeded(self.peer.ip());
-                tracing::info!(
-                    name: "agent_login",
-                    front_end = "irc",
-                    peer = %self.peer,
-                    mechanism = "tailnet",
-                    node = %matched.node,
-                    matched = %matched.matched,
-                    "IRC login by tailnet identity"
-                );
-                self.by_tailnet = true;
-                self.unauthenticated = None;
-                self.burst();
-                return;
-            }
-            let nothing = self.pass.is_none() && !self.sasl_failures;
-            if self.pass.is_some() && !self.sasl_failures {
-                self.login_failed("PASS", "no-such-credential").await;
-            }
-            if nothing && self.caps.sasl {
-                self.send_raw(
-                    "FAIL * ACCOUNT_REQUIRED :An account is required to use this server\r\n",
-                );
-            } else {
-                self.numeric("464", &["Password incorrect"]);
-            }
-            self.close("Bad password");
-            return;
-        };
-        if !self.attach(&login) {
-            // Checked when the login was taken; a user no longer served
-            // since is refused as a wrong password is.
-            self.numeric("464", &["Password incorrect"]);
-            self.close("Bad password");
-            return;
-        }
-        self.login = Some(login);
-        self.unauthenticated = None;
-        self.burst();
-    }
-
-    /// Binds the connection to `login`'s user for its life: from now on
-    /// it is served by that user's store ([`crate::conn::Routes::route`];
-    /// docs/design/multi-user-agent.md §5). False if this front end does
-    /// not serve that user.
-    pub(crate) fn attach(&mut self, login: &Login) -> bool {
-        match self.routes.route(login) {
-            Some(user) => {
-                self.shared = user;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Binds the connection to the one user this front end serves, for a
-    /// login that names none (a matched tailnet node); false when it
-    /// serves several.
-    pub(crate) fn attach_only(&mut self) -> bool {
-        match self.routes.only() {
-            Some(user) => {
-                self.shared = user;
-                true
-            }
-            None => false,
-        }
-    }
-
     /// 001 to 005, 900, 422, then the rooms and the invites, then the
-    /// system Chat's notices this login has not been shown.
-    fn burst(&mut self) {
+    /// system Chat's notices this login has not been shown. `asked` is
+    /// the nick the client asked for, which is changed to the user's.
+    pub(crate) fn burst(&mut self, asked: Option<String>) {
         let me = self.shared.names().own().clone();
         self.me = Some(me.clone());
         self.connected_at = crate::render::now_ms();
@@ -619,7 +894,7 @@ impl Session {
             "001",
             &[&format!("Welcome to the mimid IRC Network {}", me.mask())],
         );
-        if let Some(asked) = self.client_nick.clone()
+        if let Some(asked) = asked
             && asked != me.nick
         {
             let mut out = Out::new(
@@ -643,16 +918,6 @@ impl Session {
             "004",
             &[&server, VERSION, "i", CHANNEL_MODES, PARAMETER_MODES],
         );
-        let mut tokens = isupport();
-        // §4.6: the ISUPPORT token says the same as the capability, so it
-        // goes too for a matched tailnet node.
-        if self.tailnet.is_some() {
-            tokens.retain(|token| token != "draft/ACCOUNTREQUIRED");
-        }
-        // soju.im/webpush: the VAPID public key, which never changes.
-        if let Some(push) = self.shared.web_push() {
-            tokens.push(format!("VAPID={}", push.vapid_public));
-        }
         self.send_isupport();
         self.numeric(
             "900",

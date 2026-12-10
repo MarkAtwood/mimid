@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::conn::Session;
+use crate::conn::{Session, Wire};
 use crate::line::{Line, MAX_LINE, Out, echoed, pack};
 use crate::names::{fold, is_service_nick, is_target_nick};
 

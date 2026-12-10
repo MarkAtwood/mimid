@@ -35,7 +35,7 @@
 
 use mimid_agent_store::record::Message;
 
-use crate::conn::Session;
+use crate::conn::{Session, Wire};
 
 impl Session {
     /// The source of the service's lines: `*mimid!mimid@<server>`

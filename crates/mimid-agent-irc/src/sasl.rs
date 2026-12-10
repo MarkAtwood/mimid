@@ -27,7 +27,8 @@ use base64::engine::general_purpose::STANDARD;
 use mimid_agent_store::api::ScramExchange;
 use mimid_agent_store::credentials::Login;
 
-use crate::conn::Session;
+use crate::conn::Wire;
+use crate::register::Unregistered;
 
 /// The mechanisms offered, as `sasl=` and 908 list them.
 pub const MECHANISMS: &str = "PLAIN,SCRAM-SHA-256";
@@ -68,14 +69,14 @@ impl Sasl {
     }
 }
 
-impl Session {
+impl Unregistered {
     /// `AUTHENTICATE <mechanism | chunk | + | *>`.
     pub(crate) async fn authenticate(&mut self, argument: Option<&str>) {
         let Some(argument) = argument else {
             self.numeric("461", &["AUTHENTICATE", "Not enough parameters"]);
             return;
         };
-        if self.me.is_some() || self.sasl_login.is_some() {
+        if self.sasl_login.is_some() {
             self.numeric("907", &["You have already authenticated using SASL"]);
             return;
         }
@@ -129,13 +130,13 @@ impl Session {
             }
             Sasl::ScramFinal(exchange, _) => {
                 match self
-                    .shared
+                    .lobby()
                     .credentials
                     .scram_finish(&exchange, &payload)
                     .await
                 {
                     Ok((login, last)) => {
-                        match Some(login).filter(|login| self.routes.route(login).is_some()) {
+                        match Some(login).filter(|login| self.routes().route(login).is_some()) {
                             Some(login) => {
                                 self.sasl = Sasl::ScramDone(login, String::new());
                                 self.send_payload(last.as_bytes());
@@ -148,7 +149,7 @@ impl Session {
             }
             Sasl::ScramDone(login, _) => {
                 if payload.is_empty() {
-                    self.sasl_succeeded(login, "SCRAM-SHA-256");
+                    self.sasl_succeeded(login, "SCRAM-SHA-256").await;
                 } else {
                     self.sasl_failed("malformed").await;
                 }
@@ -158,7 +159,7 @@ impl Session {
 
     /// The SCRAM client-first message: the server-first, or 904.
     async fn scram_first(&mut self, payload: &[u8]) {
-        match self.shared.credentials.scram_start(payload).await {
+        match self.lobby().credentials.scram_start(payload).await {
             Ok(exchange) => {
                 let message = exchange.message().as_bytes().to_vec();
                 self.sasl = Sasl::ScramFinal(Box::new(exchange), String::new());
@@ -186,19 +187,20 @@ impl Session {
         }
         let username = (!authcid.is_empty()).then_some(authcid);
         let login = self
-            .shared
-            .check_password(password, username)
+            .lobby()
+            .credentials
+            .check_plain(password, username)
             .await
-            .filter(|login| self.routes.route(login).is_some());
+            .filter(|login| self.routes().route(login).is_some());
         match login {
-            Some(login) => self.sasl_succeeded(login, "PLAIN"),
+            Some(login) => self.sasl_succeeded(login, "PLAIN").await,
             // docs/design/frontend-auth.md §4.6: from a matched tailnet
             // node, "any PASS or SASL PLAIN succeeds". The client is told
             // 900 and 903 so that it finishes SASL and registers; what
             // it put in the field, right or wrong, decides nothing, and
             // the node is what authorized the connection
-            // (`Session::by_tailnet`, set when registration ends).
-            None if self.tailnet.is_some() && self.routes.only().is_some() => {
+            // (`Registration::by_tailnet`, set when registration ends).
+            None if self.tailnet.is_some() && self.routes().serves_one() => {
                 self.tailnet_succeeded("PLAIN");
             }
             None => self.sasl_failed("no-such-credential").await,
@@ -217,14 +219,19 @@ impl Session {
         if !self.attach_only() {
             return;
         }
-        self.shared.credentials.limiter().succeeded(self.peer.ip());
+        self.lobby()
+            .credentials
+            .limiter()
+            .succeeded(self.peer().ip());
         tracing::debug!(
-            peer = %self.peer,
+            peer = %self.peer(),
             mechanism,
             node = %matched.node,
             "SASL from a tailnet node succeeded without a credential"
         );
-        let me = self.shared.names().own().clone();
+        let Some(me) = self.user().map(|user| user.names().own().clone()) else {
+            return;
+        };
         self.numeric(
             "900",
             &[
@@ -254,13 +261,22 @@ impl Session {
         }
     }
 
-    fn sasl_succeeded(&mut self, login: Login, mechanism: &str) {
+    async fn sasl_succeeded(&mut self, login: Login, mechanism: &str) {
         // The user is the login's from here on, so the 900 below names
-        // them (docs/design/multi-user-agent.md §5).
-        let _ = self.attach(&login);
-        self.shared.credentials.limiter().succeeded(self.peer.ip());
+        // them (docs/design/multi-user-agent.md §5). The login was routed
+        // when it was checked; one whose user is not served is refused.
+        if !self.attach(&login) {
+            self.sasl_failed("no-such-credential").await;
+            return;
+        }
+        self.lobby()
+            .credentials
+            .limiter()
+            .succeeded(self.peer().ip());
         self.log_login(&login, mechanism);
-        let me = self.shared.names().own().clone();
+        let Some(me) = self.user().map(|user| user.names().own().clone()) else {
+            return;
+        };
         self.numeric(
             "900",
             &[
