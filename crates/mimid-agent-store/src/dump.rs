@@ -46,14 +46,15 @@ use serde_json::{Map, Value, json};
 /// Message text and a journal entry are in it. On one's own agent they
 /// are not secrets but the point: the user's own words, already in their
 /// own file. What is not in it is key material -- `credentials` and its
-/// SCRAM verifiers, `push_keys` and the signing key RFC 8291 rests on,
+/// SCRAM verifiers, `credential_secrets` and the key of the fake SCRAM
+/// salts, `operator_token`, `push_keys` and the signing key RFC 8291 rests on,
 /// `push_subscriptions` and a subscription's auth secret, and every
 /// table of OpenMLS's, which hold the private keys and the epoch
 /// secrets. `agent_state` is in it because its row is documented to
 /// hold no private key. The room catalogue's tables are in it: room URIs,
 /// who showed them and when. `users` is not, since each row holds that
 /// user's live-stream token.
-pub const PLAIN: [&str; 18] = [
+pub const PLAIN: [&str; 17] = [
     "agent_state",
     "bans",
     "blob_refs",
@@ -61,7 +62,6 @@ pub const PLAIN: [&str; 18] = [
     "catalogue_rooms",
     "catalogue_sightings",
     "clients",
-    "credential_meta",
     "journal",
     "messages",
     "meta",

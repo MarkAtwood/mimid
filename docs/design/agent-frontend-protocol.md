@@ -690,7 +690,7 @@ limit and one set of instance names (decision mimid-1wgh.334 item 4).
 2. at most `MAX_CONNECTIONS` (8) are open; one more is answered
    `rateLimited` and closed;
 3. the first frame is `FrontEndHello`, within `HELLO_TIMEOUT` (10 s);
-4. its `credential` passes `Credentials::check_bearer`; a wrong,
+4. its `credential` passes `Credentials::check_bearer` (as built since bead mimid-vc8m.5, `Logins::check_hello`); a wrong,
    empty or missing one is `unauthorized`, after the delay the
    per-source limiter gives, the Unix socket counting as the loopback
    source 127.0.0.1 (decision mimid-1wgh.274) and any other transport

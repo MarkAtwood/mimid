@@ -241,7 +241,7 @@ async fn a_ticket_upgrade_is_refused_unless_everything_holds() {
         Some(401)
     );
     assert!(
-        !alice.credentials.limiter().failed(loopback).first,
+        !alice.credentials.limiter().failed(loopback, None).first,
         "a wrong ticket must count as a failed login"
     );
 

@@ -250,7 +250,8 @@ impl Daemon {
             &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
             &tenant,
         )?);
-        credentials.set_agent_token(token.as_bytes())?;
+        // The operator's, no user's (docs/design/multi-user-agent.md §4).
+        credentials.logins().set_operator_token(token.as_bytes())?;
         // docs/design/frontend-auth.md §5; decision A6 is checked here
         // for the tailscale source.
         let tls = match &config.tls {

@@ -298,18 +298,23 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
 
     let alice = fill(&server, dir.path(), ALICE, alice).await;
     let bob = fill(&server, dir.path(), BOB, bob).await;
-    // Bob's credential is bob's login, and alice's is none in his table.
-    // Before the snapshot: an open of a user's table purges that user's
-    // old revoked rows.
+    // Bob's credential is bob's login, and alice's is alice's: the check
+    // is across users, and the token names its user (bead
+    // mimid-vc8m.5). Before the snapshot: an open of a user's table
+    // purges that user's old revoked rows.
     let bobs_credentials = Arc::new(Credentials::open(&path, &bob.tenant).unwrap());
-    assert!(
+    assert_eq!(
         bobs_credentials
-            .check_plain(alice.secret.as_bytes())
-            .is_none()
+            .logins()
+            .check_plain(alice.secret.as_bytes(), None)
+            .unwrap()
+            .tenant(),
+        Some(&alice.tenant)
     );
     assert_eq!(
         bobs_credentials
-            .check_plain(bob.secret.as_bytes())
+            .logins()
+            .check_plain(bob.secret.as_bytes(), None)
             .unwrap()
             .tenant(),
         Some(&bob.tenant)
@@ -349,11 +354,27 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     // A credential is its own user's only.
     let credentials = Arc::new(Credentials::open(&path, store.tenant()).unwrap());
     let login = credentials
-        .check_plain(alice.secret.as_bytes())
+        .logins()
+        .check_plain(alice.secret.as_bytes(), None)
         .expect("alice's password is alice's login");
     assert_eq!(login.tenant(), Some(&alice.tenant));
-    assert!(credentials.check_plain(bob.secret.as_bytes()).is_none());
-    assert!(credentials.check_bearer(bob.secret.as_bytes()).is_none());
+    for name in ["alice", "bob"] {
+        let username = Some(name.as_bytes());
+        let logins = credentials.logins();
+        assert_eq!(
+            logins
+                .check_plain(bob.secret.as_bytes(), username)
+                .map(|l| l.tenant().cloned()),
+            (name == "bob").then(|| Some(bob.tenant.clone())),
+            "bob's password is bob's login only, under bob's name only"
+        );
+        assert_eq!(
+            logins
+                .check_bearer(bob.secret.as_bytes(), username)
+                .map(|l| l.tenant().cloned()),
+            (name == "bob").then(|| Some(bob.tenant.clone()))
+        );
+    }
     let listed = format!("{:?}", credentials.list());
     only_mine("the credential list", &listed, &[mine[3]], &bob);
 

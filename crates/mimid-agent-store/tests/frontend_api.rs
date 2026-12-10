@@ -461,7 +461,11 @@ async fn the_socket_service_makes_an_app_password() {
     .await;
     assert_eq!(lines.len(), 1, "{lines:?}");
     let shown = lines[0].rsplit(' ').next().unwrap();
-    let login = credentials.check_plain(shown.as_bytes()).unwrap();
+    assert!(shown.starts_with("alice."), "names its user: {shown}");
+    let login = credentials
+        .logins()
+        .check_plain(shown.as_bytes(), Some(b"alice"))
+        .unwrap();
     assert_eq!(login.name, "phone");
     let info = credentials
         .list()
@@ -471,7 +475,7 @@ async fn the_socket_service_makes_an_app_password() {
     assert_eq!(info.created_by, "frontend irc (agent-token)");
 }
 
-/// `Store` and `Credentials` as the traits, through `dyn`, answer as the
+/// `Store` and `Logins` as the traits, through `dyn`, answer as the
 /// inherent methods do.
 #[tokio::test]
 async fn the_traits_answer_as_the_store_and_the_table() {
@@ -497,11 +501,21 @@ async fn the_traits_answer_as_the_store_and_the_table() {
     ));
 
     let credentials = Arc::new(Credentials::open(store.database_path(), store.tenant()).unwrap());
-    credentials.set_agent_token(b"the-agent-token").unwrap();
-    let auth: Arc<dyn Authenticator> = credentials.clone();
-    let login = auth.check_plain(b"the-agent-token").await.unwrap();
+    credentials
+        .logins()
+        .set_operator_token(b"the-agent-token")
+        .unwrap();
+    let auth: Arc<dyn Authenticator> = credentials.logins().clone();
+    let login = auth.check_plain(b"the-agent-token", None).await.unwrap();
     assert!(auth.is_active(login.id));
-    assert!(auth.check_plain(b"wrong").await.is_none());
+    assert!(auth.check_plain(b"wrong", None).await.is_none());
+    // The agent token names no user: a username with it is not compared
+    // (bead mimid-vc8m.5).
+    assert!(
+        auth.check_plain(b"the-agent-token", Some(b"bob"))
+            .await
+            .is_some()
+    );
     // SCRAM through the trait: the first step's message carries the
     // client's nonce, and a finish with a bad proof is refused.
     let exchange = auth

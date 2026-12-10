@@ -87,7 +87,8 @@ fn every_table_is_listed_with_its_rows_and_whether_it_needs_a_file() {
         "tombstones",
         "schema_version",
         "credentials",
-        "credential_meta",
+        "operator_token",
+        "credential_secrets",
     ] {
         let _ = named(name);
     }
@@ -101,12 +102,17 @@ fn every_table_is_listed_with_its_rows_and_whether_it_needs_a_file() {
 
     // And which of them a terminal may see.
     assert_eq!(named("messages")["needs_to_file"], false);
-    assert_eq!(named("credential_meta")["needs_to_file"], false);
     assert_eq!(
         named("credentials")["needs_to_file"],
         true,
         "the verifiers are key material"
     );
+    assert_eq!(
+        named("credential_secrets")["needs_to_file"],
+        true,
+        "the key of the fake salts is a secret"
+    );
+    assert_eq!(named("operator_token")["needs_to_file"], true);
 }
 
 #[test]
@@ -122,14 +128,18 @@ fn a_rows_text_comes_back_as_text_and_its_blob_tagged() {
         .unwrap_or_else(|| panic!("{rows:#?}"));
     assert!(user["record"].as_str().unwrap().contains(BOB), "{user:#?}");
 
-    // And a blob column, which is the SCRAM salt: tagged, so that a
-    // dump says which of a text column and a blob column it read.
-    let rows = ran(&path, &["credential_meta"]);
-    let salt = rows
-        .iter()
-        .find(|row| row["key"] == "scram_salt")
-        .unwrap_or_else(|| panic!("{rows:#?}"));
-    let hex = salt["value"]["blob"]
+    // And a blob column, which is the app password's SCRAM salt (to a
+    // file, since its table holds key material): tagged, so that a dump
+    // says which of a text column and a blob column it read.
+    let to = dir.path().join("credentials.jsonl");
+    let _ = ran(&path, &["credentials", "--to", &to.display().to_string()]);
+    let rows: Vec<Value> = std::fs::read_to_string(&to)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let salt = &rows[0];
+    let hex = salt["salt"]["blob"]
         .as_str()
         .unwrap_or_else(|| panic!("{salt:#?}"));
     assert!(

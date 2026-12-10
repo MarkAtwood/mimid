@@ -19,8 +19,11 @@
 //! - No SASLprep (RFC 4013) of the password: the agent's secrets are
 //!   ASCII, so SASLprep leaves them unchanged; a client that sends a
 //!   non-ASCII password fails, as it would with any wrong password.
-//! - The username and the authorization identity are checked for form
-//!   only; the agent serves one user (docs/design/frontend-auth.md §3.5).
+//! - The username and the authorization identity are only read here
+//!   ([`ClientFirst::username`], [`ClientFirst::authzid`]); the
+//!   credential table picks the user and the salt by the username
+//!   (docs/design/multi-user-agent.md §4). No SASLprep of either: they
+//!   are compared octet for octet.
 //! - Extensions (other than the reserved `m=`, which fails) are ignored.
 
 use base64::Engine;
@@ -218,6 +221,8 @@ pub enum ScramError {
 pub struct ServerFirst {
     gs2_header: String,
     client_first_bare: String,
+    username: String,
+    authzid: Option<String>,
     nonce: String,
     server_first: String,
     salt: Vec<u8>,
@@ -258,22 +263,40 @@ fn is_nonce(value: &str) -> bool {
             .all(|b| (0x21..=0x7e).contains(&b) && b != b',')
 }
 
-impl ServerFirst {
-    /// Reads the client's first message and makes the server's, with
-    /// `salt`, `iterations` and `server_nonce` (printable ASCII but `,`,
-    /// appended to the client's nonce).
+/// The client's first message, read (RFC 5802 §7 `client-first-message`):
+/// what picks the user and so the salt the server answers with
+/// (docs/design/multi-user-agent.md §4; bead mimid-vc8m.5). Its `Debug`
+/// output names nothing: people paste passwords into username fields.
+#[derive(Clone)]
+pub struct ClientFirst {
+    gs2_header: String,
+    bare: String,
+    username: String,
+    authzid: Option<String>,
+    client_nonce: String,
+}
+
+impl std::fmt::Debug for ClientFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientFirst").finish_non_exhaustive()
+    }
+}
+
+/// `value`, a `saslname` ([`is_saslname`]), with `=2C` and `=3D` turned
+/// back into `,` and `=` (RFC 5802 §5.1).
+fn decode_saslname(value: &str) -> String {
+    value.replace("=2C", ",").replace("=3D", "=")
+}
+
+impl ClientFirst {
+    /// Reads the client's first message.
     ///
     /// # Errors
     ///
     /// [`ScramError::Malformed`], [`ScramError::ChannelBinding`] for a
     /// `p=` flag, and [`ScramError::Extension`] for `m=`.
-    pub fn start(
-        client_first: &[u8],
-        salt: &[u8],
-        iterations: u32,
-        server_nonce: &str,
-    ) -> Result<Self, ScramError> {
-        if client_first.len() > MAX_MESSAGE || !is_nonce(server_nonce) {
+    pub fn parse(client_first: &[u8]) -> Result<Self, ScramError> {
+        if client_first.len() > MAX_MESSAGE {
             return Err(ScramError::Malformed);
         }
         let text = std::str::from_utf8(client_first).map_err(|_| ScramError::Malformed)?;
@@ -285,12 +308,15 @@ impl ServerFirst {
             _ => return Err(ScramError::Malformed),
         }
         let (authzid, bare) = rest.split_once(',').ok_or(ScramError::Malformed)?;
-        if !authzid.is_empty() {
+        let authzid = if authzid.is_empty() {
+            None
+        } else {
             let name = authzid.strip_prefix("a=").ok_or(ScramError::Malformed)?;
             if name.is_empty() || !is_saslname(name) {
                 return Err(ScramError::Malformed);
             }
-        }
+            Some(decode_saslname(name))
+        };
         let gs2_header = text[..text.len() - bare.len()].to_owned();
         let mut attributes = bare.split(',');
         let first = attributes.next().ok_or(ScramError::Malformed)?;
@@ -313,16 +339,99 @@ impl ServerFirst {
         }) {
             return Err(ScramError::Malformed);
         }
-        let nonce = format!("{client_nonce}{server_nonce}");
-        let server_first = format!("r={nonce},s={},i={iterations}", STANDARD.encode(salt));
         Ok(Self {
             gs2_header,
-            client_first_bare: bare.to_owned(),
+            bare: bare.to_owned(),
+            username: decode_saslname(username),
+            authzid,
+            client_nonce: client_nonce.to_owned(),
+        })
+    }
+
+    /// The username (`n=`), decoded: the user whose salt the server
+    /// answers with.
+    #[must_use]
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// The authorization identity (`a=`), decoded, if the client sent one.
+    #[must_use]
+    pub fn authzid(&self) -> Option<&str> {
+        self.authzid.as_deref()
+    }
+}
+
+impl ServerFirst {
+    /// Reads the client's first message and makes the server's, with
+    /// `salt`, `iterations` and `server_nonce` (printable ASCII but `,`,
+    /// appended to the client's nonce): [`ClientFirst::parse`], then
+    /// [`ServerFirst::answer`].
+    ///
+    /// # Errors
+    ///
+    /// [`ScramError::Malformed`], [`ScramError::ChannelBinding`] for a
+    /// `p=` flag, and [`ScramError::Extension`] for `m=`.
+    pub fn start(
+        client_first: &[u8],
+        salt: &[u8],
+        iterations: u32,
+        server_nonce: &str,
+    ) -> Result<Self, ScramError> {
+        Self::answer(
+            ClientFirst::parse(client_first)?,
+            salt,
+            iterations,
+            server_nonce,
+        )
+    }
+
+    /// The server's first message to `client`, with `salt`, `iterations`
+    /// and `server_nonce`.
+    ///
+    /// # Errors
+    ///
+    /// [`ScramError::Malformed`] if `server_nonce` is not printable ASCII
+    /// without `,`.
+    pub fn answer(
+        client: ClientFirst,
+        salt: &[u8],
+        iterations: u32,
+        server_nonce: &str,
+    ) -> Result<Self, ScramError> {
+        if !is_nonce(server_nonce) {
+            return Err(ScramError::Malformed);
+        }
+        let nonce = format!("{}{server_nonce}", client.client_nonce);
+        let server_first = format!("r={nonce},s={},i={iterations}", STANDARD.encode(salt));
+        Ok(Self {
+            gs2_header: client.gs2_header,
+            client_first_bare: client.bare,
+            username: client.username,
+            authzid: client.authzid,
             nonce,
             server_first,
             salt: salt.to_vec(),
             iterations,
         })
+    }
+
+    /// The client's username, decoded ([`ClientFirst::username`]).
+    #[must_use]
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// The client's authorization identity, decoded, if it sent one.
+    #[must_use]
+    pub fn authzid(&self) -> Option<&str> {
+        self.authzid.as_deref()
+    }
+
+    /// The salt this exchange sent.
+    #[must_use]
+    pub fn salt(&self) -> &[u8] {
+        &self.salt
     }
 
     /// The server's first message.

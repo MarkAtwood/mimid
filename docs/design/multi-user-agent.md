@@ -222,6 +222,52 @@ password cannot be guessed faster by spreading the source.
 The operator's agent token, used by the front-end socket, is no user's:
 it stays as today and means the operator.
 
+As built (bead mimid-vc8m.5):
+
+- **Salt.** The salt is `users.scram_salt` only, made with the user's
+  row; the per-user `credential_meta` row that held one before is gone,
+  and the credential schema moved to version 3 (versions 1 and 2 are
+  refused, not converted). Each verifier is of the whole token in its
+  shown form, `<name>.<secret>`, so a SCRAM password is the whole token.
+- **Server secret.** Not in `meta`, which became per user in bead
+  mimid-vc8m.3: in a global table of its own, `credential_secrets`
+  (row `fake_salt_key`, 32 octets), listed with its reason in the
+  schema test's global tables.
+- **The check across users** is `credentials::Logins`, one per
+  database, opened by path and tied to no user; the daemon gets it from
+  its `Credentials` (`Credentials::logins`), and bead mimid-vc8m.6 makes
+  one `Logins` with a `Credentials` per user (`Logins::credentials`).
+  `check_plain(token, username)`, `check_bearer(token, username)`,
+  `check_hello(token)`, `scram_start(client_first)` and
+  `scram_finish` answer a `Login` carrying the matched user's `Tenant`.
+  `Credentials`, one user's, keeps the listing, adding and revoking.
+  Every front end checks through `Logins`: the in-process JMAP endpoint
+  and IRC front end, the front-end socket's hello, `Login`, `ScramStart`
+  and `ScramFinish`; the binding of bead mimid-vc8m.4 stays (a login of
+  a user other than the store's is none), and the front-end socket's
+  hello, `Login` and SCRAM now keep it too.
+- **Usernames.** A front end outside the agent's process checks the
+  username itself before it sends `Login`, which carries none
+  (`credentials::username_may_present`, against the app password's
+  name): no change to the front-end protocol. The IRC nick sent with
+  `PASS` is compared under the IRC casemapping.
+- **Limits.** `users::MAX_NAME_LEN` is 64 octets (and no control
+  characters), refused by `users::add` and read no further by a check;
+  a presented token is at most `MAX_PRESENTED_LEN` (64 + 1 + 64)
+  octets. Per name: `NAME_FAILURES_BEFORE_SLOWING` = 10 in the same
+  10-minute window, the same doubling delay, at most `MAX_NAMES` = 4,096
+  names; a success does not forget a name's count.
+- **The operator's agent token** is no row of `credentials`: its
+  SHA-256 is in the global table `operator_token`, written by the daemon
+  at start and by `rotate-token`. At the front-end socket's hello it
+  admits the front end as the operator's, with no `Tenant`. As a user's
+  login on JMAP and IRC it is taken only while the database has exactly
+  one user, enabled, and is then that user's (so N = 1 works as
+  before); with several users it is refused as a wrong password is. It
+  names no user, so a username that comes with it is not compared (the
+  rule "a username must equal the token's name" is applied to app
+  passwords, which have a name). It is not a SCRAM credential.
+
 ## 5. Running N users
 
 The daemon reads `users` at start and runs, per enabled user: the
@@ -321,7 +367,9 @@ Settled with Mark, 2026-12-09:
 
 - The live-stream token: plaintext in the user's row (§2.2).
 - App passwords and salts: one salt per user, `<name>.<secret>` tokens,
-  a username must match, a fake salt for an unknown name (§4).
+  a username must match, a fake salt for an unknown name (§4; built in
+  bead mimid-vc8m.5, the server secret in a global table rather than
+  `meta`).
 - OpenMLS: `with_owner` and a defaulted `owner` column in the fork
   (§2.1); the upstream offer is drafted in a bead, not sent.
 - Limits: none enforced at first, usage shown, a blob quota next (§7).

@@ -101,11 +101,24 @@ impl Client {
     /// user came from, which the agent counts failures against (decision
     /// mimid-1wgh.274). `None` while the agent is down, as for a wrong
     /// secret; the log says which.
+    ///
+    /// A `username` is checked here, before the agent is asked, since
+    /// `Login` carries none (docs/design/agent-frontend-protocol.md §4.4):
+    /// with an app password it must be its `<name>`
+    /// (`mimid_agent_store::credentials::username_may_present`;
+    /// docs/design/multi-user-agent.md §4). A mismatch is `None` without a
+    /// request, as a wrong secret is `None` after one: it says nothing of
+    /// the secret.
     pub async fn check_plain_from(
         &self,
         presented: &[u8],
+        username: Option<&[u8]>,
         source: Option<IpAddr>,
     ) -> Option<Login> {
+        if !mimid_agent_store::credentials::username_may_present(username, presented) {
+            tracing::debug!("a login's username is not its credential's user");
+            return None;
+        }
         let op = Op::Login {
             secret: Secret::new(presented.to_vec()),
             source: source.map(|ip| ip.to_string()),
@@ -924,8 +937,12 @@ impl StoreApi for Client {
 }
 
 impl Authenticator for Client {
-    fn check_plain<'a>(&'a self, presented: &'a [u8]) -> ApiFuture<'a, Option<Login>> {
-        Box::pin(self.check_plain_from(presented, None))
+    fn check_plain<'a>(
+        &'a self,
+        presented: &'a [u8],
+        username: Option<&'a [u8]>,
+    ) -> ApiFuture<'a, Option<Login>> {
+        Box::pin(self.check_plain_from(presented, username, None))
     }
 
     fn scram_start<'a>(

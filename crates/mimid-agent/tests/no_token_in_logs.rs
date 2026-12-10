@@ -5,10 +5,13 @@
 //! stream to the server opened, lost, refused and opened again (its hello
 //! carries the server token), and shutdown,
 //! contains neither the local token nor the user's token at the server,
-//! nor an app password in any spelling it was used in (as PASS and as a
-//! bearer token) or any SCRAM value, nor a WebSocket ticket used and
-//! then refused as spent, and has the start event with both listen
-//! addresses.
+//! nor an app password `<name>.<secret>` in any spelling it was used in
+//! (as PASS and as a bearer token), nor its secret alone, nor any SCRAM
+//! value, nor the server secret the fake SCRAM salts are made with or a
+//! fake salt (an unknown name's SCRAM exchange and PLAIN login, and a
+//! valid password under another username, are among the logins; bead
+//! mimid-vc8m.5), nor a WebSocket ticket used and then refused as spent,
+//! and has the start event with both listen addresses.
 
 #![forbid(unsafe_code)]
 
@@ -115,7 +118,11 @@ async fn no_token_reaches_the_log() {
     let (_, password) = alice.store_credentials().add("canary", "cli").unwrap();
     let password = password.shown().to_owned();
     let mut scram_parts: Vec<String> = Vec::new();
-    let loud = password.to_ascii_uppercase();
+    let secret = password
+        .strip_prefix("alice.")
+        .expect("an app password names its user")
+        .to_owned();
+    let loud = format!("alice.{}", secret.to_ascii_uppercase());
     let bearer = reqwest::Client::new()
         .get(format!("{}/.well-known/jmap", alice.base()))
         .bearer_auth(&password)
@@ -283,7 +290,64 @@ async fn no_token_reaches_the_log() {
             .any(|m| m.body == "after the stream reopened")
     })
     .await;
+    // Bead mimid-vc8m.5: a name no user has, by SCRAM (whose salt is a
+    // fake one, made with the server secret) and by PLAIN, and the valid
+    // password under another username.
+    let mut unknown = Irc::connect(irc_addr).await;
+    unknown.send("AUTHENTICATE SCRAM-SHA-256").await;
+    unknown.until_command("AUTHENTICATE").await;
+    let unknown_bare = "n=carol,r=canaryunknownnonce";
+    unknown
+        .send(&format!(
+            "AUTHENTICATE {}",
+            b64(format!("n,,{unknown_bare}").as_bytes())
+        ))
+        .await;
+    let fake_first = {
+        use base64::Engine;
+        let text = unknown
+            .until_command("AUTHENTICATE")
+            .await
+            .text()
+            .to_owned();
+        scram_parts.push(text.clone());
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let fake_salt = fake_first
+        .split(',')
+        .find_map(|f| f.strip_prefix("s="))
+        .unwrap()
+        .to_owned();
+    let fake_nonce = fake_first.split(',').next().unwrap().to_owned();
+    let fake_without_proof = format!("c=biws,{fake_nonce}");
+    let carol = format!("carol.{secret}");
+    let (fake_proof, _) = scram_client(&carol, unknown_bare, &fake_first, &fake_without_proof);
+    unknown
+        .send(&format!(
+            "AUTHENTICATE {}",
+            b64(format!("{fake_without_proof},p={fake_proof}").as_bytes())
+        ))
+        .await;
+    unknown.until_command("904").await;
+    for (authcid, presented) in [("carol", carol.as_str()), ("bob", password.as_str())] {
+        let mut plain = Irc::connect(irc_addr).await;
+        plain.send("AUTHENTICATE PLAIN").await;
+        plain.until_command("AUTHENTICATE").await;
+        plain
+            .send(&format!(
+                "AUTHENTICATE {}",
+                b64(format!("\0{authcid}\0{presented}").as_bytes())
+            ))
+            .await;
+        plain.until_command("904").await;
+    }
     let addr = alice.addr;
+    let database = alice_config.state_dir.join(mimid_agent_core::DATABASE_FILE);
     alice.stop().await;
 
     let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
@@ -305,6 +369,9 @@ async fn no_token_reaches_the_log() {
         &loud,
         &password.replace('-', ""),
         &loud.replace('-', ""),
+        &secret,
+        &secret.replace('-', ""),
+        &carol,
     ] {
         assert!(
             !log.contains(spelling.as_str()),
@@ -312,6 +379,29 @@ async fn no_token_reaches_the_log() {
         );
     }
     assert!(!log.contains("PBKDF2"), "{log}");
+    let server_secret: Vec<u8> = rusqlite::Connection::open(&database)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM credential_secrets WHERE key = 'fake_salt_key'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(server_secret.len(), 32);
+    {
+        use base64::Engine;
+        let hex: String = server_secret.iter().map(|b| format!("{b:02x}")).collect();
+        for form in [
+            hex.clone(),
+            hex.to_uppercase(),
+            base64::engine::general_purpose::STANDARD.encode(&server_secret),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&server_secret),
+            format!("{server_secret:?}"),
+        ] {
+            assert!(!log.contains(&form), "the server secret is in the log");
+        }
+    }
+    assert!(!log.contains(&fake_salt), "a fake salt is in the log");
     for part in &scram_parts {
         assert!(
             !log.contains(part.as_str()),

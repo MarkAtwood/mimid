@@ -71,7 +71,7 @@
 //!    [`flow::HELLO_TIMEOUT`]; a later version is answered
 //!    `unsupportedVersion`;
 //! 4. the hello's `credential`, the agent token or an app password, is
-//!    checked by the credential table ([`Credentials::check_bearer`]),
+//!    checked by the credential table ([`Logins::check_hello`](mimid_agent_store::credentials::Logins::check_hello)),
 //!    the one check every other listener of the agent makes. A missing,
 //!    empty or wrong one is answered `unauthorized` after the delay the
 //!    per-source limiter gives: the Unix socket counts as one loopback

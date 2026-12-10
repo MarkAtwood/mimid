@@ -134,7 +134,7 @@ pub const MAX_FRONT_END_LEN: usize = 64;
 
 /// The most octets of a presented secret: the hello's `credential` and
 /// `Login`'s `secret`. The credential table refuses a longer one
-/// unchecked (mimid-agent-store `Credentials::check_plain`), so this
+/// unchecked (mimid-agent-store `Logins::check_plain`), so this
 /// refuses it before it reaches the table.
 pub const MAX_SECRET_LEN: usize = 256;
 

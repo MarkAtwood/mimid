@@ -67,9 +67,9 @@ today.
 
 ## Summary
 
-- **One credential model** (§3): a named app password per device, 16
-  lowercase letters in four groups, good on every front end, with the
-  agent token as one more credential.
+- **One credential model** (§3): a named app password per device,
+  `<name>.<secret>` with the secret 16 lowercase letters in four groups,
+  good on every front end; the agent token is the operator's (§3.4).
 - **Stored as SCRAM-SHA-256 verifiers** (§3.3), because XMPP clients
   want SCRAM and SCRAM needs salted keys; plain logins check against the
   same verifier.
@@ -302,14 +302,18 @@ A row in a new table in `mimid.sqlite` (INVENTED names):
 |---|---|
 | `id` | Integer, never reused. |
 | `name` | What the user called it: `phone`, `laptop-weechat`. 1 to 32 characters of `[a-z0-9-]`, unique among unrevoked credentials. |
-| `kind` | `app-password` or `agent-token`. |
-| `scram` | SCRAM-SHA-256 (RFC 7677): salt, iteration count, StoredKey, ServerKey (RFC 5802 §3). No SCRAM-SHA-1 (decision A2). The salt is the agent's one SCRAM salt (§3.3). |
+| `kind` | `app-password`. (Designed with `agent-token` as a second kind; as built since bead mimid-vc8m.5 the agent token is no row of this table, §3.4.) |
+| `scram` | SCRAM-SHA-256 (RFC 7677): salt, iteration count, StoredKey, ServerKey (RFC 5802 §3). No SCRAM-SHA-1 (decision A2). The salt is the user's one SCRAM salt (§3.3). |
 | `created_at`, `created_by` | When, and from where (`cli`, `irc`, `jmap`, and the credential that asked). |
 | `last_used_at`, `last_used_by` | The last successful login: time, front end, peer address. Written at most once a minute per credential (INVENTED) so busy HTTP clients do not churn the database. |
 | `revoked_at` | Null until revoked. A revoked row is kept 30 days (INVENTED) so the listing can say "revoked", then deleted. |
 
-At most 64 unrevoked credentials (INVENTED). That bounds the cost of a login
-that has to try each one (§3.3).
+At most 64 unrevoked credentials per user (INVENTED). That bounds the
+cost of a SCRAM proof checked against each of the user's (§3.3).
+
+As built, the rows are per user (`user_id` first in their keys;
+docs/design/multi-user-agent.md §2.2), and each is checked only for the
+user its token names (§3.2).
 
 Things that hang off a credential and die with it:
 
@@ -322,12 +326,22 @@ Things that hang off a credential and die with it:
 **App password.** 16 letters from `a` to `z`, drawn from the OS RNG,
 shown as four groups of four joined by `-`: `kqzv-trwm-hpaf-dnye`.
 
+As built (bead mimid-vc8m.5; docs/design/multi-user-agent.md §4, Mark's
+decision of 2026-12-09, INVENTED, NOT FROM SPEC), an app password names
+its user: it is `<name>.<secret>`, `<name>` the user's name and
+`<secret>` the 16 letters, shown `alice.kqzv-trwm-hpaf-dnye`. It is
+split at the **last** dot, so a name with dots parses. The name is
+1 to 64 octets of UTF-8 without control characters (the users table's
+limit, `users::MAX_NAME_LEN`), compared octet for octet; what follows
+below about spellings is about the secret. The bare 16 letters, the form
+before that, are refused: there were no accounts to keep.
+
 - Entropy: 26^16 is about 2^75.2.
 - Lowercase letters only, so a phone stays on its first keyboard
   layer: no shift, no digits, no symbols. The hyphens are display only.
 - Before checking, the agent lowercases what it was given and drops
   spaces and hyphens. `KQZV TRWM HPAF DNYE`, `kqzvtrwmhpafdnye` and the
-  shown form all work. Google shows its app passwords in four groups of
+  shown form all work (after `alice.`, as built). Google shows its app passwords in four groups of
   four with spaces, Apple with hyphens, so users have seen both.
 - The secret is shown once, when it is made. The agent does not keep
   it.
@@ -380,6 +394,32 @@ The agent stores SCRAM verifiers, not a password hash:
   the database can test one guess against every credential at once,
   which matters nothing against 75-bit generated secrets.
 
+  **As built, one salt per user** (bead mimid-vc8m.5;
+  docs/design/multi-user-agent.md §4). With several users in one
+  database the username does pick the user, so each user has one salt,
+  16 random octets in the user's row (`users.scram_salt`), made with the
+  row; it is the only copy (the per-user `credential_meta` row that held
+  it before is gone). Each verifier is of the whole `<name>.<secret>` in
+  its shown form, so a SCRAM client's password is that whole string. A
+  plain login splits the token at its last dot, finds the user by name,
+  and runs one PBKDF2 derivation with that user's salt, compared with
+  that user's verifiers only. The SCRAM exchange sends the salt of the
+  user its username names.
+
+  **An unknown name gets a fake salt**, so that neither path says
+  whether a user exists: HMAC-SHA-256 of the name under a server secret,
+  truncated to 16 octets, the same on every attempt. The server secret
+  is 32 random octets in the global table `credential_secrets`, made
+  with the tables (not `meta`, which became per user in bead
+  mimid-vc8m.3). A plain login with an unknown name runs the same
+  derivation with the fake salt and matches nothing; a SCRAM exchange
+  for one proceeds and fails at the proof, checked against one verifier
+  that cannot match, with the same `invalid-proof` a wrong password
+  gets. A disabled user keeps its own salt and its credentials match
+  nothing, so it is refused the same way. What differs, as far as is
+  practical: a known user's proof is checked against each of the user's
+  credentials (an HMAC each), an unknown one's against one.
+
 **Why not argon2id as well** (decision A2: no argon2id). An argon2id
 hash beside the SCRAM verifier would not make the stored data harder
 to attack, since an attacker with the database tries the cheapest
@@ -394,7 +434,13 @@ verifier leaks no password used anywhere else.
 successful check the agent keeps, in memory only, SHA-256 of the
 presented secret mapped to the credential id. A later request with the
 same secret is one hash and one map lookup. The map is cleared for a
-credential when it is revoked. Nothing in it is written to disk.
+credential when it is revoked. Nothing in it is written to disk. As
+built (bead mimid-vc8m.5), the key is the SHA-256 of the whole token as
+presented, `<name>.<secret>`, and the entry is the login: the
+credential and its user. An entry goes when its credential is revoked,
+its user is disabled, or, for the agent token, the database stops
+having exactly one user; a `Basic` username is compared with the
+entry's user on every hit.
 
 ### 3.4 The agent token
 
@@ -411,6 +457,30 @@ credential when it is revoked. Nothing in it is written to disk.
   `mimid-agent <config> app-password rotate-token` writes a new file and
   closes every session that used the old one.
 
+**As built since bead mimid-vc8m.5** (docs/design/multi-user-agent.md
+§4: "it stays as today and means the operator"), the agent token is no
+user's credential and no row of `credentials`:
+
+- It is kept as its SHA-256 in the global table `operator_token`, one
+  row, whose id is never reused; the daemon writes it at each start from
+  the file, `rotate-token` at once. A token is random and 256 bits, so a
+  plain hash is enough, as for the derived tokens of §3.8. A login with
+  it carries the negated row id as its credential id, so it never equals
+  an app password's, and a replaced token's sessions close as a revoked
+  app password's do.
+- At the front-end socket's `FrontEndHello` it admits the front end as
+  the operator's, with no user (`Logins::check_hello`).
+- As a user's login (JMAP Bearer or Basic, IRC PASS or SASL PLAIN) it
+  is taken only while the database has exactly one user, enabled, and is
+  then that user's login, whatever username comes with it (it names no
+  user, so there is nothing to compare). So a single-user agent works as
+  before. With several users
+  it is refused as a wrong password is.
+- It is not a SCRAM credential: SCRAM's verifier would have to be made
+  under the one user's salt, and the token is no user's. A SCRAM client
+  uses an app password.
+- It is not listed with a user's app passwords and keeps no last use.
+
 ### 3.5 The username
 
 The agent serves one user, so the password picks the credential and the
@@ -421,6 +491,15 @@ protocol has rules about what comes back:
   HTTP Basic, Matrix password login and IMAP LOGIN. It logs at DEBUG
   whether the name was one it would have suggested, and never logs the
   text: users paste passwords into username fields.
+- **As built since bead mimid-vc8m.5** (docs/design/multi-user-agent.md
+  §4), a username that comes with an app password must be the name of
+  the user the password names, octet for octet, or the login is refused as a wrong
+  password is, so a valid password cannot be presented as another
+  account: the SASL PLAIN authcid (unless empty), the SCRAM username
+  (and its authzid, if sent, must equal it), the IRC nick sent with
+  `PASS` (under the IRC casemapping), and the HTTP `Basic` username
+  (unless empty). With the agent token, which names no user, a username
+  is not compared (§3.4). The username text is still never logged.
 - What it suggests, and prints in setup output, is the local part of
   the user's MIMI URI: `alice` for `mimi://a.example/u/alice`. That is
   already the IRC nick (agent-frontends.md §4, "Names").
@@ -433,7 +512,9 @@ protocol has rules about what comes back:
   `username`.
 
 soju takes `username/network@client` in its usernames (§2.1); the
-agent accepts those like any other name and ignores the suffixes.
+agent accepts those like any other name and ignores the suffixes. (Not
+as built: since bead mimid-vc8m.5 such a username does not equal the
+user's name and is refused.)
 
 ### 3.6 Managing credentials
 
@@ -458,7 +539,8 @@ Three places, one set of operations (all INVENTED, NOT FROM SPEC):
   warns that the line may be in the client's log.
 - Any authenticated session may list, add and revoke, including revoking
   the credential it is using. There is one user; every device is equal,
-  as on a Google or Apple account.
+  as on a Google or Apple account. (As built with several users, bead
+  mimid-vc8m.5: a session lists, adds and revokes its own user's only.)
 - **The CLI and a running daemon.** The CLI opens `mimid.sqlite` itself,
   so it works whether or not the daemon runs. The daemon reads SQLite's
   `PRAGMA data_version` before each login and every 2 seconds
@@ -503,8 +585,8 @@ way and in memory only (§4.2).
 
 | Front end | Offered | Username | After login |
 |---|---|---|---|
-| IRC | SASL PLAIN, SASL SCRAM-SHA-256; PASS | any; Goguma sends the nick | the connection carries the credential id |
-| JMAP (and purple-mimi) | `Authorization: Bearer <secret>`; `Basic` | any | each request checked (cache, §3.3) |
+| IRC | SASL PLAIN, SASL SCRAM-SHA-256; PASS | the user's name, as built (§3.5); Goguma sends the nick | the connection carries the credential id |
+| JMAP (and purple-mimi) | `Authorization: Bearer <name>.<secret>`; `Basic` | the user's name or empty, as built (§3.5) | each request checked (cache, §3.3) |
 | Matrix | `m.login.password` | any `m.id.user` or full user id (`@alice:a.example`) | a per-device access token |
 | XMPP | SCRAM-SHA-256, PLAIN (TLS only), over SASL1 and SASL2; FAST; later -PLUS | the local part | FAST token per client instance |
 | IMAP (not planned) | LOGIN, AUTHENTICATE PLAIN | any | the connection |
@@ -524,7 +606,7 @@ credential on the wire, and SASL SCRAM-SHA-256 is what avoids that.
   and with PLAIN in the list shows its password field) and
   `soju.im/account-required`; ISUPPORT carries `draft/ACCOUNTREQUIRED`.
 - AUTHENTICATE PLAIN: authzid empty or equal to authcid, authcid any
-  (§3.5), password a credential. 903 and 900 on success; 904 on a
+  (§3.5; as built, empty or the user's name), password a credential. 903 and 900 on success; 904 on a
   wrong secret, after the §7 delay if the source is being slowed; 905
   for an over-long payload; 906 on abort; 907 for a second attempt
   after success; 908 lists `PLAIN,SCRAM-SHA-256` when another mechanism
@@ -533,11 +615,16 @@ credential on the wire, and SASL SCRAM-SHA-256 is what avoids that.
   the stored verifier: no channel binding (`n,,` only; a client asking
   for it is refused), username any (§3.5). The salt sent is the
   agent's one SCRAM salt (§3.3), and the client's proof is checked
-  against each unrevoked credential's StoredKey.
+  against each unrevoked credential's StoredKey. As built (bead
+  mimid-vc8m.5): the username picks the user, the salt sent is that
+  user's (a fake one for a name no user has, §3.3), and the proof is
+  checked against that user's credentials only; the password is the
+  whole `<name>.<secret>` as shown.
 - The agent accepts AUTHENTICATE sent before its CAP LS reply has gone
   out (Goguma pipelines it).
 - PASS stays, checked against the same credentials, for HexChat's
-  default and for every desktop client's "server password". If both
+  default and for every desktop client's "server password". As built,
+  the nick sent with it must be the user's name (§3.5). If both
   PASS and SASL arrive, SASL decides and PASS is ignored, as soju does;
   a wrong PASS with a good SASL is not an error, since irc-framework
   sends the same secret twice.
@@ -555,10 +642,14 @@ credential on the wire, and SASL SCRAM-SHA-256 is what avoids that.
 - `Authorization: Bearer <secret>`, where the secret is any credential
   (the agent token, as today, or an app password in any of its
   spellings with the spaces removed; a Bearer value cannot contain a
-  space, so clients get the hyphenated form).
+  space, so clients get the hyphenated form). As built, an app password
+  is `<name>.<secret>`, and the agent token only while the agent has one
+  user (§3.4).
 - `Authorization: Basic`, with any username and the secret as the
   password. Pidgin-style "username and password" clients and
-  purple-mimi want this; crate-jmapchat-client already has it.
+  purple-mimi want this; crate-jmapchat-client already has it. As built
+  (bead mimid-vc8m.5), the username, unless empty, must be the user's
+  name (§3.5).
 - A 401 carries `WWW-Authenticate: Bearer`, as today, and adds
   `Basic realm="mimid"` (INVENTED realm) only when the request used
   Basic. Sending `Basic` to a browser that did not use it makes the
@@ -1172,6 +1263,17 @@ no rate the agent allows makes online guessing work. So:
   counted per /64 (INVENTED). Loopback is counted like any other
   address, with a higher threshold of 20 (INVENTED), so a local script
   in a loop does not slow the user's own clients for long.
+- **Per name, as well** (as built, bead mimid-vc8m.5;
+  docs/design/multi-user-agent.md §4): after 10 failed logins naming
+  one user in 10 minutes, from any sources (INVENTED,
+  `NAME_FAILURES_BEFORE_SLOWING`), each further failure naming it waits
+  the same doubling delay, so spreading the sources does not guess one
+  account faster. A failure waits the longer of its source's delay and
+  its name's. The name is the one the login named, known user or not
+  (the `<name>` of the token, else the SASL or `Basic` username, or the
+  SCRAM username), counted by its first 64 octets, at most 4,096 names
+  (`MAX_NAMES`). A success does not forget a name's failures, since the
+  user's own clients log in on every request. The name is never logged.
 - **The slowdown is for log noise and CPU, not for guessing:** each
   failed plain login runs one SCRAM-SHA-256 derivation, 4,096 PBKDF2
   iterations, however many credentials there are, and then one
@@ -1204,6 +1306,7 @@ Following AGENTS.md's "secrets never reach logs":
 | A JMAP request authenticated from the cache | TRACE | credential name |
 | Login failed | INFO for the first failure from a source in 10 minutes, then DEBUG | front end, mechanism, peer address, reason (`no-such-credential`, `bad-proof`, `username-mismatch` for XMPP, `revoked`) |
 | A source starts being slowed | WARN | peer address, failures counted |
+| A name starts being slowed (as built, bead mimid-vc8m.5) | WARN | none: the name is a username, never logged |
 | Credential added, revoked, token replaced | INFO | name, by which credential and front end |
 | Session closed because its credential was revoked | INFO | front end, credential name, peer |
 | Certificate renewed | INFO | names, not-after |
@@ -1323,7 +1426,10 @@ the note first recommended, the item says so.
 - **A1. The credential model: as proposed.** One named app password per
   device, 16 lowercase letters shown in four groups of four, made by the
   agent, shown once, good on every front end. The agent token is kept
-  as one more credential.
+  as one more credential. (Revised for several users by Mark's decisions
+  of 2026-12-09, docs/design/multi-user-agent.md §4, as built in bead
+  mimid-vc8m.5: the password is `<name>.<secret>`, the salt per user,
+  and the agent token the operator's, §3.2 to §3.5.)
 - **A2. SCRAM-SHA-256 verifiers only.** No SCRAM-SHA-1 verifier and no
   argon2id hash. This differs from the recommendation, which also kept
   SCRAM-SHA-1. Dino, which knows only SCRAM-SHA-1 and PLAIN, logs in

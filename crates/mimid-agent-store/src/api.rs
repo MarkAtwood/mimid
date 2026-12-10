@@ -1,7 +1,7 @@
 //! What a front end asks of the store and of the credential table, as two
 //! traits ([`StoreApi`], [`Authenticator`]), so that one front end's code
-//! can serve from the agent's process, over a [`Store`] and its
-//! [`Credentials`], or from a process of its own, over the front-end
+//! can serve from the agent's process, over a [`Store`] and the
+//! database's [`Logins`], or from a process of its own, over the front-end
 //! socket (docs/design/agent-frontend-protocol.md §3, §5; bead
 //! mimid-wmdj.1, step 2).
 //!
@@ -23,9 +23,9 @@
 //! `attachment_link` and `did_of` (the user's own DID is no record) are
 //! async here though they are not on `Store`.
 //!
-//! [`Authenticator`] is what mimid-agent-irc asks of [`Credentials`]: the
+//! [`Authenticator`] is what mimid-agent-irc asks of [`Logins`]: the
 //! plain check, the two SCRAM steps, the revocation watch, the note of a
-//! use and the per-source limits. Making, listing and revoking app
+//! use and the per-source and per-name limits. Making, listing and revoking app
 //! passwords are not in it: those are `*mimid` service commands, which
 //! over the socket run at the agent (decision mimid-1wgh.265, D5;
 //! [`crate::service::run_for_socket`]).
@@ -36,7 +36,7 @@
 //!   the table (step 5b), but two things in process: it registers its
 //!   [`crate::Frontend`] on the `Store`, and its `*mimid` service runs
 //!   [`crate::service::run`], whose `Caller` hands out the `Store` and
-//!   `Credentials` themselves (outside the process those commands go to
+//!   user's `Credentials` themselves (outside the process those commands go to
 //!   the agent as `Service`). A test lists IRC's calls and requires each
 //!   to be here (tests/frontend_api.rs). Six methods IRC called until the
 //!   shared service took its room commands (bead mimid-1wgh.138.14) stay
@@ -44,7 +44,7 @@
 //!   `send_call`, `send_with` and `set_message_expiry`.
 //! - An [`Authenticator`] over the socket makes its [`Login`] from the
 //!   agent's answer ([`Login::from_agent`]), which
-//!   [`Credentials::mint_ticket`] refuses, so a WebSocket ticket still
+//!   [`Logins::mint_ticket`] refuses, so a WebSocket ticket still
 //!   follows only a check of the agent's own table (decision
 //!   mimid-1wgh.284).
 //! - Over the socket a write can fail in ways a [`Store`] cannot:
@@ -70,7 +70,7 @@ use crate::blobs::{BlobError, BlobInfo};
 use crate::change::Change;
 use crate::credentials::limits::Limiter;
 use crate::credentials::scram::{ScramError, ServerFirst};
-use crate::credentials::{CredentialId, Credentials, Login};
+use crate::credentials::{CredentialId, Login, Logins};
 use crate::db::FileError;
 use crate::feed::TooOld;
 use crate::history::{Direction, Page, Point};
@@ -734,13 +734,19 @@ impl ScramExchange {
 }
 
 /// The credential checks a front end makes of its own users
-/// (docs/design/frontend-auth.md §3, §4.1): what mimid-agent-irc asks of
-/// [`Credentials`], which implements it.
+/// (docs/design/frontend-auth.md §3, §4.1; across users,
+/// docs/design/multi-user-agent.md §4): what mimid-agent-irc asks of
+/// [`Logins`], which implements it.
 pub trait Authenticator: Send + Sync {
-    /// [`Credentials::check_plain`]: the unrevoked credential whose
-    /// secret `presented` is.
-    fn check_plain<'a>(&'a self, presented: &'a [u8]) -> ApiFuture<'a, Option<Login>>;
-    /// [`Credentials::scram_start`].
+    /// [`Logins::check_plain`]: the active credential whose token
+    /// `presented` is, refused if `username` (SASL PLAIN's authcid, when
+    /// the client sent one) is not its user's name.
+    fn check_plain<'a>(
+        &'a self,
+        presented: &'a [u8],
+        username: Option<&'a [u8]>,
+    ) -> ApiFuture<'a, Option<Login>>;
+    /// [`Logins::scram_start`].
     ///
     /// # Errors
     ///
@@ -750,7 +756,7 @@ pub trait Authenticator: Send + Sync {
         &'a self,
         client_first: &'a [u8],
     ) -> ApiFuture<'a, Result<ScramExchange, ScramError>>;
-    /// [`Credentials::scram_finish`]: the credential the proof matches,
+    /// [`Logins::scram_finish`]: the credential the proof matches,
     /// and the server's final message.
     ///
     /// # Errors
@@ -762,23 +768,27 @@ pub trait Authenticator: Send + Sync {
         exchange: &'a ScramExchange,
         client_final: &'a [u8],
     ) -> ApiFuture<'a, Result<(Login, String), ScramError>>;
-    /// [`Credentials::changes`]: ticks when the set of unrevoked
-    /// credentials changes; a session then asks
-    /// [`Authenticator::is_active`] about its own.
+    /// [`Logins::changes`]: ticks when the set of active credentials
+    /// changes; a session then asks [`Authenticator::is_active`] about its
+    /// own.
     fn changes(&self) -> watch::Receiver<u64>;
-    /// [`Credentials::is_active`].
+    /// [`Logins::is_active`].
     fn is_active(&self, id: CredentialId) -> bool;
-    /// [`Credentials::note_used`].
+    /// [`Logins::note_used`].
     fn note_used(&self, id: CredentialId, by: &str);
-    /// [`Credentials::limiter`]: the failed-login slowdown and the cap on
-    /// connections not logged in, per source.
+    /// [`Logins::limiter`]: the failed-login slowdown and the cap on
+    /// connections not logged in, per source and per name.
     fn limiter(&self) -> &Arc<Limiter>;
 }
 
-impl Authenticator for Credentials {
-    fn check_plain<'a>(&'a self, presented: &'a [u8]) -> ApiFuture<'a, Option<Login>> {
-        Box::pin(std::future::ready(Credentials::check_plain(
-            self, presented,
+impl Authenticator for Logins {
+    fn check_plain<'a>(
+        &'a self,
+        presented: &'a [u8],
+        username: Option<&'a [u8]>,
+    ) -> ApiFuture<'a, Option<Login>> {
+        Box::pin(std::future::ready(Logins::check_plain(
+            self, presented, username,
         )))
     }
 
@@ -787,7 +797,7 @@ impl Authenticator for Credentials {
         client_first: &'a [u8],
     ) -> ApiFuture<'a, Result<ScramExchange, ScramError>> {
         Box::pin(std::future::ready(
-            Credentials::scram_start(self, client_first)
+            Logins::scram_start(self, client_first)
                 .map(|first| ScramExchange::new(first.message().to_owned(), first)),
         ))
     }
@@ -798,24 +808,24 @@ impl Authenticator for Credentials {
         client_final: &'a [u8],
     ) -> ApiFuture<'a, Result<(Login, String), ScramError>> {
         Box::pin(std::future::ready(match exchange.state::<ServerFirst>() {
-            Some(first) => Credentials::scram_finish(self, first, client_final),
+            Some(first) => Logins::scram_finish(self, first, client_final),
             None => Err(ScramError::Malformed),
         }))
     }
 
     fn changes(&self) -> watch::Receiver<u64> {
-        Credentials::changes(self)
+        Logins::changes(self)
     }
 
     fn is_active(&self, id: CredentialId) -> bool {
-        Credentials::is_active(self, id)
+        Logins::is_active(self, id)
     }
 
     fn note_used(&self, id: CredentialId, by: &str) {
-        Credentials::note_used(self, id, by);
+        Logins::note_used(self, id, by);
     }
 
     fn limiter(&self) -> &Arc<Limiter> {
-        Credentials::limiter(self)
+        Logins::limiter(self)
     }
 }

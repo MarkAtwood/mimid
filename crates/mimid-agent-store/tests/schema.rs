@@ -57,6 +57,18 @@ const GLOBAL: &[(&str, &str)] = &[
          (mimid-agent-store `edit`), not any user's action",
     ),
     (
+        "operator_token",
+        "the operator's agent token (its SHA-256), which admits a front end \
+         as no user's and is no user's credential (docs/design/multi-user-agent.md \
+         §4; bead mimid-vc8m.5)",
+    ),
+    (
+        "credential_secrets",
+        "the server secret the fake SCRAM salt of a name no user has is made \
+         with: one for the database, since the name it answers for is no \
+         user's (docs/design/multi-user-agent.md §4; bead mimid-vc8m.5)",
+    ),
+    (
         "sqlite_sequence",
         "SQLite's own counter for AUTOINCREMENT columns",
     ),
@@ -273,7 +285,8 @@ async fn every_table_is_keyed_by_its_user_or_said_to_be_global() {
         "messages",
         "blob_refs",
         "credentials",
-        "credential_meta",
+        "operator_token",
+        "credential_secrets",
         "push_subscriptions",
         "push_keys",
         "openmls_signature_keys",

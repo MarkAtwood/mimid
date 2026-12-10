@@ -498,7 +498,7 @@ async fn agent_stopped_reads_answer_writes_are_refused_and_nothing_is_queued() {
             Err(BlobAccessError::Remote(RemoteError::AgentDown)) => {}
             other => panic!("{other:?}"),
         }
-        assert!(client.check_plain(token.as_bytes()).await.is_none());
+        assert!(client.check_plain(token.as_bytes(), None).await.is_none());
         assert!(matches!(
             client.scram_start(b"n,,n=user,r=abcdefghijklmnop").await,
             Err(ScramError::Unavailable)
@@ -642,18 +642,22 @@ async fn the_authenticator_checks_at_the_agent() {
     let (user, password) = alice.credentials.add("user", "test").unwrap();
     let password = password.shown().to_owned();
 
-    let login = client.check_plain(password.as_bytes()).await.unwrap();
+    let login = client.check_plain(password.as_bytes(), None).await.unwrap();
     assert_eq!((login.id, login.name.as_str()), (user.id, "user"));
     assert!(login.is_from_agent());
     assert!(client.is_active(login.id));
-    assert!(client.check_plain(b"wrong-password").await.is_none());
+    assert!(client.check_plain(b"wrong-password", None).await.is_none());
     assert!(matches!(
         alice.credentials.mint_ticket(&login),
         Err(TicketError::NotChecked)
     ));
 
     // SCRAM, once right and once with a wrong proof.
-    let bare = "n=user,r=rOprNGfwEbeRWgbNEkqO";
+    // The SCRAM username is the password's user's name (bead
+    // mimid-vc8m.5): the salt is picked by it.
+    let user_name = password.split_once('.').unwrap().0.to_owned();
+    let bare = format!("n={user_name},r=rOprNGfwEbeRWgbNEkqO");
+    let bare = bare.as_str();
     let exchange = client
         .scram_start(format!("n,,{bare}").as_bytes())
         .await

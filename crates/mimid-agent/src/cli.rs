@@ -95,7 +95,7 @@ pub fn app_password(config: &Config, args: &[String], out: &mut dyn Write) -> Re
             if listed.is_empty() {
                 writeln!(
                     out,
-                    "no credentials yet; the agent token is added at the agent's first start"
+                    "no app passwords yet; the agent token, the operator's, is no user's and not listed"
                 )?;
             }
             for info in listed {
@@ -127,7 +127,7 @@ pub fn app_password(config: &Config, args: &[String], out: &mut dyn Write) -> Re
         ["rotate-token"] => {
             let credentials = open_credentials(config)?;
             let token = LocalToken::replace(&config.state_dir)?;
-            credentials.set_agent_token(token.as_bytes())?;
+            credentials.logins().set_operator_token(token.as_bytes())?;
             writeln!(
                 out,
                 "Wrote a new {}; a running agent closes the old token's sessions within a few seconds.",
