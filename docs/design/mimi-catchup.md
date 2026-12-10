@@ -373,7 +373,11 @@ Follower side:
 - persist the highest sequence held per room;
 - notice a gap, both from a sequence jump in live fanout and at startup
   after downtime;
-- ask, apply in order, and stop when caught up;
+- ask, apply in order, and stop when caught up; for a room this
+  provider's own hub hosts, ask that hub in process rather than over
+  HTTP, since its own domain is a fanout destination like any other and
+  its outbox can shed or lose that fanout too (decision
+  mimid-1wgh.373);
 - when the hub says the gap cannot be filled, record it against the room
   and surface it, so the agent and its front ends can tell the user
   rather than showing a conversation with a silent hole.

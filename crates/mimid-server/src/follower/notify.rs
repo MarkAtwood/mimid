@@ -20,12 +20,14 @@ use mimi_protocol::{
 use mimid_telemetry::refusals::Refusal;
 use sha2::{Digest, Sha256};
 
+use super::relay::Relay;
 use super::{Follower, FollowerError};
 use crate::config::Domain;
 use crate::fanout_sequence::Sequences;
 use crate::http::MAX_BODY_LEN;
 use crate::hub::fanout::LocalDelivery;
 use crate::hub::room_uri_domain;
+use crate::peer::PeerClient;
 use crate::store::{FanoutKind, NewFanout};
 
 /// RFC 9420 §6: the MLSMessage header of a Welcome, `version` mls10
@@ -146,7 +148,54 @@ pub(super) fn room_hub(room_id: &str) -> Result<Domain, FollowerError> {
     room_uri_domain(room_id).ok_or(FollowerError::InvalidRoomId)
 }
 
+/// How a catch-up fill or probe reaches a room's hub. Both take it from
+/// [`Follower::catch_up_route`], so they cannot route differently.
+enum CatchUpRoute<'a> {
+    /// The room is this provider's own: its hub answers in process
+    /// (decision mimid-1wgh.373).
+    Own(&'a Relay),
+    /// The room is another provider's, asked over HTTP.
+    Peer(&'a PeerClient),
+}
+
+impl CatchUpRoute<'_> {
+    /// Sends `request`, an encoded `CatchUpRequest`, to `hub`, the hub of
+    /// `room_id`, and returns its encoded `CatchUpResponse`, or `None`
+    /// if a remote hub publishes no `catchUp` template
+    /// ([`PeerClient::catch_up`]).
+    async fn ask(
+        &self,
+        hub: &Domain,
+        room_id: &str,
+        request: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, FollowerError> {
+        match self {
+            Self::Own(relay) => relay
+                .catch_up_own(room_id, &request)
+                .await
+                .map(Some)
+                .map_err(FollowerError::Relay),
+            Self::Peer(peers) => peers
+                .catch_up(hub, room_id, request)
+                .await
+                .map_err(|error| FollowerError::Peer(Box::new(error))),
+        }
+    }
+}
+
 impl Follower {
+    /// How to reach `hub` for catch-up: in process if it is this
+    /// provider's own (decision mimid-1wgh.373), else through the peer
+    /// client. `None` if there is no way: no relay for this provider's
+    /// own hub, or no peer client for another's.
+    fn catch_up_route(&self, hub: &Domain) -> Option<CatchUpRoute<'_>> {
+        if *hub == self.domain {
+            self.relay.get().map(CatchUpRoute::Own)
+        } else {
+            self.peers.as_ref().map(CatchUpRoute::Peer)
+        }
+    }
+
     /// Handles protocol-07 §5.5 `POST /notify/{roomId}`: `body` is the
     /// request body and `from` the domain of its `From` header.
     ///
@@ -340,11 +389,16 @@ impl Follower {
     /// fanouts were recovered (docs/design/mimi-catchup.md §5, §10; bead
     /// mimid-1wgh.37.104.4).
     ///
+    /// The hub is asked in process when it is this provider's own, and
+    /// otherwise over HTTP through the peer client (decision
+    /// mimid-1wgh.373).
+    ///
     /// Does nothing and recovers none when the room has no recorded gap,
     /// when the hub publishes no `catchUp` template, or when there is no
-    /// peer client. A hub without the template does not support
-    /// catch-up, which is the whole of the negotiation, so this is not
-    /// an error and not retried.
+    /// way to reach the hub: no relay ([`Follower::set_relay`]) for this
+    /// provider's own, no peer client for another's. A hub without the
+    /// template does not support catch-up, which is the whole of the
+    /// negotiation, so this is not an error and not retried.
     ///
     /// Each recovered fanout is applied through the SAME path a live
     /// `/notify` uses ([`Follower::accept_fanout_at`]'s storage half),
@@ -363,7 +417,8 @@ impl Follower {
     ///
     /// [`FollowerError::Store`] if the store fails,
     /// [`FollowerError::InvalidRequest`] if the hub's answer does not
-    /// decode, and [`FollowerError::Peer`] for a failed or refused
+    /// decode, [`FollowerError::Relay`] if this provider's own hub fails
+    /// the request, and [`FollowerError::Peer`] for a failed or refused
     /// request -- including the `410` of §5.1, which bead
     /// mimid-1wgh.37.104.4's own next step turns into a recorded
     /// unfillable gap rather than an error.
@@ -393,7 +448,8 @@ impl Follower {
         if at.unfillable {
             return Ok(0);
         }
-        let Some(peers) = self.peers.as_ref() else {
+        let hub = room_hub(room_id)?;
+        let Some(route) = self.catch_up_route(&hub) else {
             return Ok(0);
         };
         // Decision mimid-1wgh.37.104.9: two deliveries can record a gap
@@ -404,7 +460,6 @@ impl Follower {
         let Some(_busy) = Filling::claim(self, room_id) else {
             return Ok(0);
         };
-        let hub = room_hub(room_id)?;
         let mut recovered = 0usize;
         // `from` means "after this", so asking from one below the first
         // missing sequence asks for the gap itself.
@@ -426,11 +481,7 @@ impl Follower {
             }
             .to_body()
             .map_err(FollowerError::Encode)?;
-            let asked = peers
-                .catch_up(&hub, room_id, request)
-                .await
-                .map_err(|e| FollowerError::Peer(Box::new(e)))?;
-            let Some(body) = asked else {
+            let Some(body) = route.ask(&hub, room_id, request).await? else {
                 return Ok(recovered);
             };
             let answer = CatchUpResponse::decode(&body).map_err(FollowerError::InvalidRequest)?;
@@ -604,7 +655,8 @@ impl Follower {
         if highest == 0 {
             return Ok(0);
         }
-        let Some(peers) = self.peers.as_ref() else {
+        let hub = room_hub(room_id)?;
+        let Some(route) = self.catch_up_route(&hub) else {
             return Ok(0);
         };
         // The same guard as a fill: a probe and a fill of one room would
@@ -612,18 +664,13 @@ impl Follower {
         let Some(_busy) = Filling::claim(self, room_id) else {
             return Ok(0);
         };
-        let hub = room_hub(room_id)?;
         let request = CatchUpRequest {
             from: highest,
             limit: CATCH_UP_LIMIT,
         }
         .to_body()
         .map_err(FollowerError::Encode)?;
-        let asked = peers
-            .catch_up(&hub, room_id, request)
-            .await
-            .map_err(|error| FollowerError::Peer(Box::new(error)))?;
-        let Some(body) = asked else {
+        let Some(body) = route.ask(&hub, room_id, request).await? else {
             return Ok(0);
         };
         let answer = CatchUpResponse::decode(&body).map_err(FollowerError::InvalidRequest)?;

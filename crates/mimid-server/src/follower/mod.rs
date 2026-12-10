@@ -36,6 +36,12 @@
 //! member. An echo, from the mimid hub (which echoes) or after a failover,
 //! is absorbed by the inner-message rule.
 //!
+//! A gap in a room's fanout is filled, and each room is probed for a
+//! missed tail, by asking its hub for catch-up (`notify.rs`;
+//! docs/design/mimi-catchup.md): in process through the [`Relay`] for a
+//! room this provider's own hub hosts, over HTTP through the peer client
+//! for any other (decision mimid-1wgh.373).
+//!
 //! A relayed SubmitMessage or update the hub accepted is recorded with the
 //! hub's response ([`Store::record_accepted`]), and the same bytes from the
 //! same user for the same room are answered from that record without

@@ -30,6 +30,10 @@
 //!    received (reportAbuse has no response body: only acceptance counts). Over HTTP the response is capped at [`MAX_BODY_LEN`] bytes
 //!    (decision mimid-1wgh.6.67).
 //!
+//! The follower also asks this provider's own hub for catch-up through the
+//! relay (`Relay::catch_up_own`; decision mimid-1wgh.373): its own
+//! request, not a user's, so no identity is checked.
+//!
 //! The relay writes nothing locally: on the hub's success
 //! [`Follower`](super::Follower) stores the user's own message (decision
 //! mimid-1wgh.7.30). A failure is returned to the caller, which retries;
@@ -334,6 +338,30 @@ impl Relay {
         }
         relayed("reportAbuse", user, room_id);
         Ok(())
+    }
+
+    /// `POST /catchUp/{roomId}` to this provider's own hub, in process,
+    /// with this provider's domain as the requester, for a room that hub
+    /// hosts. Returns the encoded `CatchUpResponse` as the hub answered
+    /// it (docs/design/mimi-catchup.md §5; decision mimid-1wgh.373).
+    ///
+    /// The follower's own request, not a user's: no identity is checked,
+    /// and nothing is relayed to another provider. The follower routes
+    /// a room hosted elsewhere through its own peer client.
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::Hub`] if the hub fails the request. A refusal is an
+    /// answer, not an error ([`Hub::catch_up`]).
+    pub(super) async fn catch_up_own(
+        &self,
+        room_id: &str,
+        request: &[u8],
+    ) -> Result<Vec<u8>, RelayError> {
+        self.hub
+            .catch_up(room_id, self.hub.domain(), request)
+            .await
+            .map_err(RelayError::Hub)
     }
 
     /// The hub of `room_id`: the room URI's authority (decision
