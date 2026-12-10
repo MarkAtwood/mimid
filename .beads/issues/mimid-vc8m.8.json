@@ -1,0 +1,30 @@
+{
+  "id": "mimid-vc8m.8",
+  "title": "MU8: dokr: one multi-user agent, people enrolled fresh, person units retired",
+  "description": "Plan step 8 of mimid-vc8m. Mark's OK at deploy time.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T01:16:25.262271349Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T01:16:25.262271349Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-vc8m.8",
+      "depends_on_id": "mimid-vc8m",
+      "type": "parent-child",
+      "created_at": "2026-12-10T01:16:27.341920796Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-vc8m.8",
+      "depends_on_id": "mimid-vc8m.7",
+      "type": "blocks",
+      "created_at": "2026-12-10T01:16:41.792771147Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

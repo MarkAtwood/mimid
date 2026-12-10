@@ -1,0 +1,30 @@
+{
+  "id": "mimid-vc8m.5",
+  "title": "MU5: credentials: per-user salt, \u003cname\u003e.\u003csecret\u003e tokens, username must match, fake salt for unknown names",
+  "description": "Plan step 5 of mimid-vc8m (docs/design/multi-user-agent.md §4). Edit docs/design/frontend-auth.md §3.3. Hostile tests: unknown name indistinguishable from a wrong password, a valid token under another name refused, dotted, overlong, bidi, zero-width and NUL names.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T01:16:09.465087226Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T01:16:09.465087226Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-vc8m.5",
+      "depends_on_id": "mimid-vc8m",
+      "type": "parent-child",
+      "created_at": "2026-12-10T01:16:10.909635647Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-vc8m.5",
+      "depends_on_id": "mimid-vc8m.4",
+      "type": "blocks",
+      "created_at": "2026-12-10T01:16:35.040791153Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

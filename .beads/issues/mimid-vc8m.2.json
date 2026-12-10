@@ -1,0 +1,30 @@
+{
+  "id": "mimid-vc8m.2",
+  "title": "MU2: mimi-mls Store opened for an owner",
+  "description": "Plan step 2 of mimid-vc8m (docs/design/multi-user-agent.md §2.1). Store opened for an owner on the shared connection; the existing API is the empty owner.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T01:15:58.058902218Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T01:15:58.058902218Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-vc8m.2",
+      "depends_on_id": "mimid-vc8m",
+      "type": "parent-child",
+      "created_at": "2026-12-10T01:16:00.072661144Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-vc8m.2",
+      "depends_on_id": "mimid-vc8m.1",
+      "type": "blocks",
+      "created_at": "2026-12-10T01:16:29.919741749Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
