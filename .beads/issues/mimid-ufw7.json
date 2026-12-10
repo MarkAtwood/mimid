@@ -1,0 +1,12 @@
+{
+  "id": "mimid-ufw7",
+  "title": "binary_smoke an_open_live_stream_does_not_block_sigterm: mimid exited at startup once under heavy load",
+  "description": "2026-12-09, a full workspace run on main with several cargo builds at once failed at crates/mimid-server/tests/binary_smoke.rs:177, 'the server exited at startup', not the port-taken case. Passed alone (0.86 s) and in the next full run (368 binaries, 0 failed). The startup log was lost to the run's grep filter; the run now tees full test output. Find what makes the binary exit at startup under load.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T01:42:19.15690796Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T01:42:19.15690796Z"
+}

@@ -1,0 +1,15 @@
+{
+  "id": "mimid-8usm",
+  "title": "Offer openmls: SqliteStorageProvider with_owner (several clients in one database)",
+  "description": "Draft GitHub issue for openmls/openmls. Not sent; Mark decides whether and when.\n\n---\nTitle: SqliteStorageProvider: several clients in one database\n\n`SqliteStorageProvider` keys every row by the values OpenMLS hands it (group id, key package ref, PSK id, public key, ...) and nothing else. Two clients that share one SQLite database therefore collide as soon as both are members of the same group: `openmls_group_data` has `PRIMARY KEY (group_id, data_type)`, so the second client's `write_tree`, `write_context`, `write_message_secrets` and so on replace the first client's rows, and `delete_*` for one client removes the other's state. The same holds for any key two clients can share (PSK ids, proposal refs). Today the only way to host several clients in one process with this crate is one database file per client, which loses the ability to commit a client's MLS state and the application's own tables in one transaction across clients.\n\nProposed shape:\n- `SqliteStorageProvider::with_owner(connection, owner: impl Into\u003cVec\u003cu8\u003e\u003e)` builds a provider for one owner, an opaque byte string the provider compares byte for byte and never interprets. `SqliteStorageProvider::new(connection)` is the empty owner, so existing callers are unchanged.\n- A new migration adds `owner BLOB NOT NULL DEFAULT x''` to every table, first in its primary key (SQLite cannot alter a primary key, so each table is rebuilt the way V2 rebuilt `openmls_group_data`). Rows that exist before the migration become the empty owner's, so an existing database reads the same through `new()`.\n- Every INSERT writes `owner`; every SELECT, UPDATE and DELETE filters on it. A provider with another owner reads nothing and deletes nothing of yours.\n- The codec, `provider_version` handling and the `StorageProvider` impl are otherwise unchanged; no change to openmls or openmls_traits.\n\nCost: one migration that copies every table once; one more column per row and one more bound parameter per query.\n\nA patch is ready (migration, provider change, tests: two owners with the same group id, key package ref and PSK id keep separate state; one owner's deletes leave the other's rows; `new()` equals the empty owner; a database migrated from the previous schema keeps its rows readable by `new()`). Happy to open a PR if this direction is welcome.\n---\n\nPatch: branch mimid-storage-owner of the fork (bead mimid-vc8m.1). If upstream takes it, rebase onto upstream main; the fork's vc_* tables (virtual clients) are upstream already, so the migration's table list should match.",
+  "status": "open",
+  "priority": 4,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T01:23:02.806659078Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T01:23:02.806659078Z",
+  "labels": [
+    "upstream"
+  ]
+}
