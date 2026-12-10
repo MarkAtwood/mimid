@@ -1,0 +1,22 @@
+{
+  "id": "mimid-vc8m.11",
+  "title": "IRC lobby holds no user's store: pre-login state without a Store handle",
+  "description": "From MU6 review (2026-12-10): an unregistered IRC connection starts on Routes::lobby(), which is the FIRST USER's Shared, store included (crates/mimid-agent-irc/src/conn.rs Routes). Its doc says nothing before registration reads the store, and other commands answer 451, so no data leaks today, but that is held by convention: a future pre-registration handler could read user 1's store. Make it structural: a lobby type carrying only what registration needs (server name, Logins, limiter, keepalive, tailnet identity, Web Push on/off and the process VAPID key) and no Store, so pre-login code cannot name one. Test: every pre-registration command against a two-user daemon reveals nothing of either user (the canary's markers).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T19:16:30.726704328Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T19:16:30.726704328Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-vc8m.11",
+      "depends_on_id": "mimid-vc8m",
+      "type": "parent-child",
+      "created_at": "2026-12-10T19:16:30.775085748Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
