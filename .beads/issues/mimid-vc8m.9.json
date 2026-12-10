@@ -1,0 +1,30 @@
+{
+  "id": "mimid-vc8m.9",
+  "title": "MU6b: fair write gate: one FIFO gate per database file, batching that yields when others wait",
+  "description": "Split out of MU6 (Mark, 2026-12-10). One FIFO gate in the daemon in front of every per-user write transaction (sync, sends and outbox, KeyPackage top-up, expiry, credentials, push, front-end actions), placed where the Store/Agent opens a write transaction so callers cannot skip it. A batching writer (sync applying a backlog) fills one transaction while nobody waits, up to a named cap, and when someone waits commits after the current delivery and re-queues. No network or other non-database await while holding it (fetch, then gate, then write; outbox: write row, release, send, retake to record). Keep atomicity: a sync's records and its acknowledgement together, whole deliveries only. busy_timeout stays only as a backstop for dump/danger. Tests: fairness by commit order (B's write after about one of A's deliveries), fewer transactions than deliveries when nobody waits, no SQLITE_BUSY under concurrent users, crash mid-batch neither loses nor double-applies. Note §5 and docs/operating.md. Measured by mimid-q13m.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T18:27:09.372145901Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T18:27:09.372145901Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-vc8m.9",
+      "depends_on_id": "mimid-vc8m",
+      "type": "parent-child",
+      "created_at": "2026-12-10T18:27:09.431505833Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-vc8m.9",
+      "depends_on_id": "mimid-vc8m.6",
+      "type": "blocks",
+      "created_at": "2026-12-10T18:27:09.791420213Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
