@@ -67,13 +67,13 @@ toml = "1.1.8"
 # PR openmls/openmls#2352). Every openmls-family crate comes from the same
 # commit so they share one openmls_traits; all but openmls are unchanged.
 [patch.crates-io]
-openmls = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
-openmls_traits = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
-openmls_rust_crypto = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
-openmls_basic_credential = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
-openmls_sqlite_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
-openmls_memory_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
-openmls_serialization_helpers = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls = { git = "https://github.com/MarkAtwood/openmls", rev = "02476968c036f16dcc13c74359bfd86773e247f1" }
+openmls_traits = { git = "https://github.com/MarkAtwood/openmls", rev = "02476968c036f16dcc13c74359bfd86773e247f1" }
+openmls_rust_crypto = { git = "https://github.com/MarkAtwood/openmls", rev = "02476968c036f16dcc13c74359bfd86773e247f1" }
+openmls_basic_credential = { git = "https://github.com/MarkAtwood/openmls", rev = "02476968c036f16dcc13c74359bfd86773e247f1" }
+openmls_sqlite_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "02476968c036f16dcc13c74359bfd86773e247f1" }
+openmls_memory_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "02476968c036f16dcc13c74359bfd86773e247f1" }
+openmls_serialization_helpers = { git = "https://github.com/MarkAtwood/openmls", rev = "02476968c036f16dcc13c74359bfd86773e247f1" }
 
 # Line tables instead of full DWARF. A panic still names the file and
 # line, which is what a failing test needs, but a debugger can no longer

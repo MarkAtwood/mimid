@@ -63,9 +63,16 @@ impl<'a> OpenMlsProvider for Provider<'a> {
 /// `# Limitations`. The caller may keep its own tables in the same
 /// database and wrap OpenMLS's writes in its own transactions
 /// ([`Store::connection`]).
+///
+/// One database can hold several clients' state, each under its own
+/// **owner**, an opaque byte string ([`Store::from_connection_for`]): a
+/// `Store` reads, writes and deletes only its owner's rows, so two
+/// owners in the same group keep separate state. Every other constructor
+/// is the empty owner (docs/design/multi-user-agent.md §2.1).
 pub struct Store {
     connection: Connection,
     crypto: RustCrypto,
+    owner: Vec<u8>,
 }
 
 impl Store {
@@ -106,13 +113,31 @@ impl Store {
     ///
     /// As [`Store::open`], less what opening the file can fail at: the
     /// migrations, and the pragmas this sets on top of the caller's.
-    pub fn from_connection(mut connection: Connection) -> Result<Self, Error> {
+    pub fn from_connection(connection: Connection) -> Result<Self, Error> {
+        Self::from_connection_for(connection, Vec::new())
+    }
+
+    /// As [`Store::from_connection`], for one `owner` among several in the
+    /// same database: everything this `Store` and the identities and
+    /// groups over it store is under `owner`, and nothing under another
+    /// owner is visible to it. The empty owner is the one every other
+    /// constructor uses.
+    ///
+    /// Each owner's `Store` has a connection of its own, to the same
+    /// file; a transaction the caller opens on one takes in only that
+    /// owner's writes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::from_connection`].
+    pub fn from_connection_for(mut connection: Connection, owner: Vec<u8>) -> Result<Self, Error> {
         SqliteStorageProvider::<JsonCodec, &mut Connection>::new(&mut connection)
             .run_migrations()
             .map_err(|e| Error::StoreOpen(e.into()))?;
         Ok(Self {
             connection,
             crypto: RustCrypto::default(),
+            owner,
         })
     }
 
@@ -131,7 +156,7 @@ impl Store {
     pub(crate) fn provider(&self) -> Provider<'_> {
         Provider {
             crypto: &self.crypto,
-            storage: SqliteStorageProvider::new(&self.connection),
+            storage: SqliteStorageProvider::with_owner(&self.connection, self.owner.as_slice()),
         }
     }
 }
@@ -146,6 +171,7 @@ impl std::fmt::Debug for Store {
 mod tests {
     use super::*;
     use crate::Identity;
+    use crate::member::Member;
 
     /// The migrations leave the caller's `synchronous` as it was, which
     /// is what lets a caller configure a connection before handing it
@@ -193,5 +219,92 @@ mod tests {
             identity.store().connection().execute_batch(end).unwrap();
             assert_eq!(signature_keys(identity.store()), kept, "{end}");
         }
+    }
+
+    /// A database file under the system's temp directory, removed when
+    /// dropped: two owners need two connections to one database, which an
+    /// in-memory database cannot give.
+    struct TempDb(std::path::PathBuf);
+
+    impl TempDb {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "mimi-mls-{name}-{}-{:?}.sqlite",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+
+        fn store_for(&self, owner: &[u8]) -> Store {
+            Store::from_connection_for(Connection::open(&self.0).unwrap(), owner.to_vec()).unwrap()
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-journal", "-wal", "-shm"] {
+                let mut path = self.0.clone().into_os_string();
+                path.push(suffix);
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Two owners in one database, both members of a group with the same
+    /// id: each loads its own group and identity, and neither sees the
+    /// other's (docs/design/multi-user-agent.md §2.1).
+    #[test]
+    fn owners_in_one_database_keep_their_own_state() {
+        let db = TempDb::new("owners");
+        let group_id = b"one-room-two-owners";
+        let alice = Identity::generate(b"alice", db.store_for(b"alice")).unwrap();
+        let bob = Identity::generate(b"bob", db.store_for(b"bob")).unwrap();
+        let alice_group = Member::create(&alice, group_id, &[], &[]).unwrap();
+        let bob_group = Member::create(&bob, group_id, &[], &[]).unwrap();
+        assert_ne!(
+            alice_group.epoch_authenticator(),
+            bob_group.epoch_authenticator()
+        );
+
+        // Reopened, as after a restart: each owner finds its own group.
+        let alice_key = alice.signature_public_key().to_vec();
+        let bob_key = bob.signature_public_key().to_vec();
+        drop((alice_group, bob_group, alice, bob));
+        let alice = Identity::load(b"alice", &alice_key, db.store_for(b"alice")).unwrap();
+        let bob = Identity::load(b"bob", &bob_key, db.store_for(b"bob")).unwrap();
+        let alice_group = Member::load(&alice, group_id).unwrap();
+        let bob_group = Member::load(&bob, group_id).unwrap();
+        assert_ne!(
+            alice_group.epoch_authenticator(),
+            bob_group.epoch_authenticator()
+        );
+
+        // Another owner, the empty one included, sees neither.
+        for owner in [&b"carol"[..], b"", b"alic", b"alice\0"] {
+            assert!(
+                Identity::load(b"alice", &alice_key, db.store_for(owner)).is_err(),
+                "owner {owner:?} loaded alice's identity"
+            );
+        }
+        let carol = Identity::generate(b"carol", db.store_for(b"carol")).unwrap();
+        assert!(
+            Member::load(&carol, group_id).is_err(),
+            "carol loaded a group"
+        );
+    }
+
+    /// [`Store::from_connection`] is the empty owner: what it stores,
+    /// a `Store` for the empty owner loads.
+    #[test]
+    fn from_connection_is_the_empty_owner() {
+        let db = TempDb::new("empty-owner");
+        let store = Store::from_connection(Connection::open(&db.0).unwrap()).unwrap();
+        let alice = Identity::generate(b"alice", store).unwrap();
+        let key = alice.signature_public_key().to_vec();
+        drop(alice);
+        Identity::load(b"alice", &key, db.store_for(b"")).unwrap();
+        assert!(Identity::load(b"alice", &key, db.store_for(b"x")).is_err());
     }
 }
