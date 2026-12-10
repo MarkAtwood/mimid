@@ -15,7 +15,8 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
-use crate::conn::{Agent, Routes, Shared, run, stopped};
+use crate::conn::{Agent, Shared, run, stopped};
+use crate::lobby::{Lobby, Routes};
 use crate::locks::{Locks, StoreLocks};
 use crate::name_store::{ExtNames, NameStore};
 use crate::names::Names;
@@ -36,8 +37,14 @@ pub struct IrcFrontEnd {
     local_addr: SocketAddr,
     /// The TLS listener, its address and its acceptor.
     tls: Option<(TcpListener, SocketAddr, TlsAcceptor)>,
-    /// Each user's `Shared`, and where a connection starts.
+    /// Where a connection starts, and each user's `Shared` behind it.
     routes: Arc<Routes>,
+    /// Each user's `Shared`, for what the front end switches on and
+    /// runs for every user; never handed to a connection, which reaches
+    /// one only through `routes`.
+    users: Vec<Arc<Shared>>,
+    /// The lobby, the same as `routes`'.
+    lobby: Arc<Lobby>,
 }
 
 impl std::fmt::Debug for IrcFrontEnd {
@@ -318,13 +325,8 @@ impl IrcFrontEnd {
                 )
             })
             .collect();
-        let routes = Routes::new(shared).ok_or(IrcError::NoUsers)?;
-        Ok(Self {
-            listener,
-            local_addr,
-            tls,
-            routes: Arc::new(routes),
-        })
+        let lobby = Arc::new(Lobby::new(&options, logins, None));
+        Self::with_users(listener, local_addr, tls, lobby, shared)
     }
 
     /// [`IrcFrontEnd::bind`], with the names kept in `name_store` rather
@@ -345,13 +347,9 @@ impl IrcFrontEnd {
     ) -> Result<Self, IrcError> {
         let (listener, local_addr, tls) = listen(&options, tls).await?;
         let logins = Arc::clone(credentials.logins());
+        let lobby = Arc::new(Lobby::new(&options, Arc::clone(&logins) as _, None));
         let shared = in_process(store, credentials, logins, options, name_store);
-        Ok(Self {
-            listener,
-            local_addr,
-            tls,
-            routes: Arc::new(Routes::new(vec![shared]).ok_or(IrcError::NoUsers)?),
-        })
+        Self::with_users(listener, local_addr, tls, lobby, vec![shared])
     }
 
     /// The IRC front end outside the agent's process (docs/design/
@@ -403,6 +401,11 @@ impl IrcFrontEnd {
         }
         let store: Arc<dyn StoreApi> = Arc::new(client.clone());
         let credentials: Arc<dyn Authenticator> = Arc::new(client.clone());
+        let lobby = Arc::new(Lobby::new(
+            &options,
+            Arc::clone(&credentials),
+            Some(client.status()),
+        ));
         let shared = Arc::new(Shared::new(
             store,
             names,
@@ -410,11 +413,25 @@ impl IrcFrontEnd {
             credentials,
             Agent::Remote(client),
         ));
+        Self::with_users(listener, local_addr, tls, lobby, vec![shared])
+    }
+
+    /// The front end over `users` behind `lobby`.
+    fn with_users(
+        listener: TcpListener,
+        local_addr: SocketAddr,
+        tls: Option<(TcpListener, SocketAddr, TlsAcceptor)>,
+        lobby: Arc<Lobby>,
+        users: Vec<Arc<Shared>>,
+    ) -> Result<Self, IrcError> {
+        let routes = Routes::new(Arc::clone(&lobby), users.clone()).ok_or(IrcError::NoUsers)?;
         Ok(Self {
             listener,
             local_addr,
             tls,
-            routes: Arc::new(Routes::new(vec![shared]).ok_or(IrcError::NoUsers)?),
+            routes: Arc::new(routes),
+            users,
+            lobby,
         })
     }
 
@@ -436,10 +453,10 @@ impl IrcFrontEnd {
     /// mimid-1wgh.270); `None` in the agent's process.
     #[must_use]
     pub fn agent_client(&self) -> Option<Client> {
-        match &self.routes.lobby().agent {
+        self.users.iter().find_map(|shared| match &shared.agent {
             Agent::Remote(client) => Some(client.clone()),
             Agent::InProcess { .. } => None,
-        }
+        })
     }
 
     /// Switches on soju.im/webpush (docs/design/client-survey.md §10 S4;
@@ -463,7 +480,7 @@ impl IrcFrontEnd {
         &self,
         subscriptions: Arc<mimid_agent_store::push::PushSubscriptions>,
     ) -> Result<(), WebPushError> {
-        let user = match self.routes.all() {
+        let user = match self.users.as_slice() {
             [only] => Some(only),
             all => all.iter().find(|shared| match &shared.agent {
                 Agent::InProcess { store, .. } => store.tenant().user_id() == subscriptions.user(),
@@ -472,6 +489,7 @@ impl IrcFrontEnd {
         };
         if let Some(user) = user {
             let push = crate::webpush::WebPush::new(subscriptions)?;
+            self.lobby.enable_web_push(&push.vapid_public);
             let _ = user.web_push.set(Arc::new(push));
         }
         Ok(())
@@ -482,7 +500,8 @@ impl IrcFrontEnd {
     /// rules behind it are the daemon's. Called once, before
     /// [`IrcFrontEnd::serve`]; a second call changes nothing.
     pub fn enable_peer_identity(&self, identity: Arc<dyn crate::PeerIdentity>) {
-        for shared in self.routes.all() {
+        self.lobby.enable_peer_identity(Arc::clone(&identity));
+        for shared in &self.users {
             let _ = shared.peer_identity.set(Arc::clone(&identity));
         }
     }
@@ -494,7 +513,7 @@ impl IrcFrontEnd {
     /// [`IrcFrontEnd::serve`]; a second call changes nothing. Without
     /// it `REHASH` says there is no file to read.
     pub fn enable_rehash(&self, reload: Arc<dyn crate::Reload>) {
-        for shared in self.routes.all() {
+        for shared in &self.users {
             let _ = shared.reload.set(Arc::clone(&reload));
         }
     }
@@ -503,7 +522,7 @@ impl IrcFrontEnd {
     /// connection the server is closing and waits for them to end.
     pub async fn serve(self, mut stop: watch::Receiver<bool>) {
         let mut connections = JoinSet::new();
-        for shared in self.routes.all() {
+        for shared in &self.users {
             if let Some(push) = shared.web_push() {
                 connections.spawn(crate::webpush::run(Arc::clone(shared), push, stop.clone()));
             }

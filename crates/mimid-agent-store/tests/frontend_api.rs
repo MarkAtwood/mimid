@@ -632,8 +632,13 @@ fn the_traits_cover_what_irc_calls() {
     // whose part of a save names in `ext` (plan step 5a). Outside the
     // agent's process the client's `ChangeHook` is that part. And the
     // store's `Tenant`, which a login in process must match (bead
-    // mimid-vc8m.4); outside it no `Tenant` crosses the socket.
-    let in_process: BTreeSet<&str> = ["add_frontend", "tenant"].into_iter().collect();
+    // mimid-vc8m.4); outside it no `Tenant` crosses the socket. And the
+    // user's connection count, which the cap is taken from in process
+    // (bead mimid-vc8m.10); outside it the agent does not see the
+    // front end's clients.
+    let in_process: BTreeSet<&str> = ["add_frontend", "connections", "tenant"]
+        .into_iter()
+        .collect();
     let missing: Vec<_> = store_calls
         .iter()
         .filter(|c| !store_api.contains(*c) && !in_process.contains(c.as_str()))

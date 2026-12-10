@@ -243,9 +243,12 @@
 //!   counts the connections admitted under the agent's caps that have
 //!   not logged in, whichever boundary admitted them, since one limiter
 //!   serves the whole agent. 265 and 266 give a maximum since this
-//!   daemon started, which a restart forgets. Nothing caps the
-//!   registered connections, so the number 255, 265 and 266 publish is
-//!   bounded by nothing but the listener.
+//!   daemon started, which a restart forgets. In the agent's process a
+//!   user's registered connections are capped, with their JMAP streams,
+//!   at `mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`
+//!   (bead mimid-vc8m.10); outside it nothing caps them, so the number
+//!   255, 265 and 266 publish is bounded there by nothing but the
+//!   listener.
 //! - `JOIN 0` leaves every room for good, as IRC defines it (§7.12): each
 //!   is a `PART` (§7.1), and only a new invite brings the user back.
 //! - `WHOWAS` reaches only this daemon run, and only forwards: it says
@@ -310,6 +313,7 @@ mod history;
 mod identity;
 pub mod line;
 mod listen;
+mod lobby;
 mod locks;
 mod markread;
 mod monitor;

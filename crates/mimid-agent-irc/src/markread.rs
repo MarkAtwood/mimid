@@ -28,7 +28,7 @@
 use mimid_agent_store::history::{Direction, Point};
 use mimid_agent_store::record::Key;
 
-use crate::conn::Session;
+use crate::conn::{Session, Wire};
 use crate::line::{Line, Out};
 use crate::render::server_time;
 

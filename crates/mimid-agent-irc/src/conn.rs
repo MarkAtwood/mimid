@@ -2,6 +2,14 @@
 //! session loop, which handles the client's lines, the change feed and
 //! the keepalive, and writes what it has to say after each.
 //!
+//! The loop runs in two phases. Until registration ends the connection
+//! is a [`crate::register::Unregistered`] in the
+//! [`crate::lobby::Lobby`], which holds no user's store; registration
+//! hands over a [`crate::register::Registration`] carrying the user's
+//! [`Shared`], and the [`Session`] made from it serves the connection
+//! from then on (bead mimid-vc8m.11). What both phases write goes
+//! through [`Wire`].
+//!
 //! # Limitations
 //!
 //! - Lines are written in the session's own task; a client that does not
@@ -63,18 +71,6 @@ pub(crate) enum Agent {
     Remote(mimid_frontend_client::Client),
 }
 
-impl Agent {
-    /// Whether the front end runs outside the agent and cannot reach it
-    /// now: what a failed login or an empty answer is then told by
-    /// (decision mimid-1wgh.301).
-    pub(crate) fn is_down(&self) -> bool {
-        match self {
-            Self::InProcess { .. } => false,
-            Self::Remote(client) => client.boot().is_none(),
-        }
-    }
-}
-
 /// What every connection of one front end shares.
 pub(crate) struct Shared {
     /// The records and the user's actions: the agent's [`Store`] in
@@ -91,8 +87,6 @@ pub(crate) struct Shared {
     pub(crate) credentials: Arc<dyn Authenticator>,
     /// In process or not ([`Agent`]).
     pub(crate) agent: Agent,
-    ping_after: Duration,
-    pong_within: Duration,
     /// When the front end started, for 003.
     pub(crate) created: String,
     /// The same instant in milliseconds, for `STATS u`, which reports a
@@ -132,6 +126,11 @@ pub(crate) struct Shared {
     commands: Mutex<BTreeMap<String, (u64, u64)>>,
 }
 
+/// The user has the most long-lived connections open at once
+/// ([`Shared::admit_connection`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapReached;
+
 /// One registered connection, as `/msg *mimid tailnet` lists it.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionInfo {
@@ -166,12 +165,18 @@ impl Drop for Registered {
 impl Shared {
     /// Counts one parsed command of `verb`, arriving in `bytes` bytes.
     pub(crate) fn count_command(&self, verb: &str, bytes: u64) {
+        self.add_command_counts(verb, 1, bytes);
+    }
+
+    /// Counts `count` parsed commands of `verb`, arriving in `bytes`
+    /// bytes: a connection's from before its login bound it here.
+    pub(crate) fn add_command_counts(&self, verb: &str, count: u64, bytes: u64) {
         let mut counts = self
             .commands
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = counts.entry(verb.to_owned()).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(1);
+        entry.0 = entry.0.saturating_add(count);
         entry.1 = entry.1.saturating_add(bytes);
     }
 
@@ -198,8 +203,6 @@ impl Shared {
             server: options.server_name,
             credentials,
             agent,
-            ping_after: options.ping_after,
-            pong_within: options.pong_within,
             created: mimid_agent_store::convert::utc_date(crate::render::now_ms()),
             started_ms: crate::render::now_ms(),
             commands: Mutex::new(BTreeMap::new()),
@@ -305,19 +308,6 @@ impl Shared {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The credential `presented` is, if any, refused if `username` (SASL
-    /// PLAIN's authcid) is not its user's name: `None` also outside the
-    /// agent's process while the agent cannot be asked, which
-    /// [`Session::login_failed`] then says. Whether the login has a user
-    /// this front end serves is [`Routes::route`]'s.
-    pub(crate) async fn check_password(
-        &self,
-        presented: &[u8],
-        username: Option<&[u8]>,
-    ) -> Option<Login> {
-        self.credentials.check_plain(presented, username).await
-    }
-
     /// Whether `nick`, sent with `PASS`, is the name of this front end's
     /// user (docs/design/multi-user-agent.md §4: the IRC nick with `PASS`
     /// is the username), under the casemapping, as a nick is compared
@@ -327,72 +317,32 @@ impl Shared {
             .is_some_and(|name| crate::names::fold(nick) == crate::names::fold(name))
     }
 
+    /// Takes a place for one of the user's connections under
+    /// [`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`], in
+    /// the agent's process: `Err` when the user has the most open
+    /// (bead mimid-vc8m.10). Outside the process the agent does not see
+    /// this front end's clients, and nothing is counted (`Ok(None)`).
+    pub(crate) fn admit_connection(
+        &self,
+    ) -> Result<Option<mimid_agent_store::connections::ConnectionGuard>, CapReached> {
+        match &self.agent {
+            Agent::InProcess { store, .. } => store
+                .connections()
+                .admit(mimid_agent_store::connections::Kind::Irc, store.user())
+                .map(Some)
+                .ok_or(CapReached),
+            Agent::Remote(_) => Ok(None),
+        }
+    }
+
     /// Whether this front end serves `login`'s user: in the agent's
     /// process, the user whose credential matched must be this store's
     /// (docs/design/multi-user-agent.md §3). Outside the process the agent
     /// checked it and no `Tenant` crosses the socket.
-    fn serves(&self, login: &Login) -> bool {
+    pub(crate) fn serves(&self, login: &Login) -> bool {
         match &self.agent {
             Agent::InProcess { store, .. } => login.tenant() == Some(store.tenant()),
             Agent::Remote(_) => true,
-        }
-    }
-}
-
-/// The users one front end serves, each with its [`Shared`] over that
-/// user's one store, and where a connection starts before a login picks
-/// its user (docs/design/multi-user-agent.md §5; bead mimid-vc8m.6).
-///
-/// A connection begins on the lobby, which is the first user's `Shared`,
-/// for what registration needs before anyone is logged in: the server
-/// name, the credential checks (which are the database's, across users),
-/// the limiter, the keepalive, tailnet identity, and whether Web Push is
-/// on and its VAPID key (one for the process). Nothing before
-/// registration reads the store. Once a login has a user, the connection
-/// moves to that user's `Shared` ([`Routes::route`]) for its life, so
-/// every connection of one user is served by the same store and sees the
-/// same change feed, as with a bouncer.
-pub(crate) struct Routes {
-    lobby: Arc<Shared>,
-    users: Vec<Arc<Shared>>,
-}
-
-impl Routes {
-    /// `users`, the first of which is the lobby: at least one.
-    pub(crate) fn new(users: Vec<Arc<Shared>>) -> Option<Self> {
-        let lobby = Arc::clone(users.first()?);
-        Some(Self { lobby, users })
-    }
-
-    /// Where a connection starts.
-    pub(crate) fn lobby(&self) -> &Arc<Shared> {
-        &self.lobby
-    }
-
-    /// Every user's `Shared`.
-    pub(crate) fn all(&self) -> &[Arc<Shared>] {
-        &self.users
-    }
-
-    /// The `Shared` of `login`'s user, if this front end serves it: the
-    /// one place a connection is bound to its user. A login of a user
-    /// this front end does not run (a user disabled since the start, or
-    /// none) is no login here.
-    pub(crate) fn route(&self, login: &Login) -> Option<Arc<Shared>> {
-        self.users
-            .iter()
-            .find(|shared| shared.serves(login))
-            .cloned()
-    }
-
-    /// The one user's `Shared`, for a login that names no user (a matched
-    /// tailnet node, docs/design/frontend-auth.md §4.6): `None` when this
-    /// front end serves several users, since nothing then says whose the
-    /// connection is.
-    pub(crate) fn only(&self) -> Option<Arc<Shared>> {
-        match self.users.as_slice() {
-            [only] => Some(Arc::clone(only)),
-            _ => None,
         }
     }
 }
@@ -480,29 +430,182 @@ pub(crate) struct ShownMessage {
     pub(crate) reactions: BTreeMap<Key, (String, String)>,
 }
 
-/// One connection's state.
+/// The lines a connection queues, before registration
+/// ([`crate::register::Unregistered`]) and after ([`Session`]): one
+/// writer of numerics, notices and `ERROR` for both, so the two cannot
+/// drift.
+pub(crate) trait Wire {
+    /// The name the server gives itself, the source of its lines.
+    fn server(&self) -> &str;
+    /// The nick numerics and CAP go to: the user's once registered, else
+    /// `*`.
+    fn target(&self) -> String;
+    /// The capabilities the client turned on.
+    fn caps(&self) -> &Caps;
+    /// What is to be written after this turn.
+    fn out(&mut self) -> &mut Vec<u8>;
+    /// Where the connection came from.
+    fn peer(&self) -> SocketAddr;
+    /// Closes the connection after writing what is queued.
+    fn set_closing(&mut self);
+
+    /// Queues `out`, with the tags this client takes.
+    fn send(&mut self, out: &Out) {
+        let wire = self.tags_taken(out).to_wire(true);
+        self.out().extend_from_slice(wire.as_bytes());
+    }
+
+    /// `out` with the tags this client does not take dropped
+    /// ([`Caps::takes_tag`]).
+    fn tags_taken(&self, out: &Out) -> Out {
+        if self.caps().message_tags || out.tags.is_empty() {
+            return out.clone();
+        }
+        let mut taken = out.clone();
+        taken.tags.retain(|(key, _)| self.caps().takes_tag(key));
+        taken
+    }
+
+    /// What is left of [`MAX_LINE`] for the last parameter of `probe`,
+    /// the tags this client takes counted in.
+    ///
+    /// Tags have a budget of their own, "the size limit for the rest of
+    /// the message remains unchanged at 512 bytes"
+    /// (~/PROJECT/IETF/specs/ircv3-message-tags.md, "Size limit"), and
+    /// charging them to the 512 as well is this front end's own
+    /// narrowing: every line it writes then fits 512 octets tags
+    /// included, which is what the test harness asserts of each one.
+    fn room_for(&self, probe: &Out) -> usize {
+        self.tags_taken(probe).room_for_trailing(true)
+    }
+
+    /// The octets `out` takes on the wire for this client, the tags it
+    /// takes counted in: for a caller whose room is in a middle
+    /// parameter and not the last ([`Session::room_for`]).
+    fn wire_len(&self, out: &Out) -> usize {
+        self.tags_taken(out).to_wire(true).len()
+    }
+
+    /// Queues `wire`, a whole line with its CR-LF.
+    fn send_raw(&mut self, wire: &str) {
+        self.out().extend_from_slice(wire.as_bytes());
+    }
+
+    /// Queues numeric `code` to the client, with `params` after its nick.
+    fn numeric(&mut self, code: &str, params: &[&str]) {
+        let mut all = vec![self.target()];
+        all.extend(params.iter().map(|p| (*p).to_owned()));
+        let out = Out::new(self.server(), code, all);
+        self.send(&out);
+    }
+
+    /// Queues `out` with its last parameter cut, on a UTF-8 boundary, to
+    /// fit the line limit: for peer text that is not split over lines
+    /// (a topic).
+    fn send_cut(&mut self, mut out: Out) {
+        out.cut_to_room(self.room_for(&out));
+        self.send(&out);
+    }
+
+    /// Queues numeric `code` as [`Session::numeric`] does, its last
+    /// parameter cut to fit ([`Session::send_cut`]).
+    fn numeric_cut(&mut self, code: &str, params: &[&str]) {
+        let mut all = vec![self.target()];
+        all.extend(params.iter().map(|p| (*p).to_owned()));
+        let out = Out::new(self.server(), code, all);
+        self.send_cut(out);
+    }
+
+    /// Queues `FAIL <command> <code> [<context>...] <description>` from
+    /// the server, its description cut to fit
+    /// (~/PROJECT/IETF/specs/ircv3-standard-replies.md, "Message
+    /// Format"; the `standard-replies` capability).
+    ///
+    /// `command` is `*` where the reply "is initiated outside the
+    /// context of a client command" or "the client command is not
+    /// available or cannot be relayed" (ibid.), which is the case for a
+    /// line that could not be parsed.
+    fn fail(&mut self, command: &str, code: &str, context: &[&str], description: &str) {
+        let mut params = vec![command.to_owned(), code.to_owned()];
+        params.extend(context.iter().map(|c| (*c).to_owned()));
+        params.push(description.to_owned());
+        let server = self.server().to_owned();
+        self.send_cut(Out::new(&server, "FAIL", params));
+    }
+
+    /// Queues a NOTICE from the server to the client.
+    fn server_notice(&mut self, text: &str) {
+        let out = Out::new(self.server(), "NOTICE", vec![self.target(), one_line(text)]);
+        self.send(&out);
+    }
+
+    /// Queues a NOTICE from the server to the client, cut to fit the
+    /// line limit ([`Session::send_cut`]): for text holding something
+    /// whose length is not the crate's to bound, as a configured path is
+    /// not (§7.38).
+    fn server_notice_cut(&mut self, text: &str) {
+        let out = Out::new(self.server(), "NOTICE", vec![self.target(), one_line(text)]);
+        self.send_cut(out);
+    }
+
+    /// Queues `ERROR :Closing Link: <peer> (<why>)` and closes after it.
+    fn close(&mut self, why: &str) {
+        // ERROR has no source.
+        let wire = format!(
+            "ERROR :Closing Link: {} ({})\r\n",
+            self.peer().ip(),
+            one_line(why)
+        );
+        self.out().extend_from_slice(wire.as_bytes());
+        self.set_closing();
+    }
+}
+
+impl Wire for Session {
+    fn server(&self) -> &str {
+        &self.shared.server
+    }
+
+    fn target(&self) -> String {
+        self.me
+            .as_ref()
+            .map_or_else(|| "*".to_owned(), |me| me.nick.clone())
+    }
+
+    fn caps(&self) -> &Caps {
+        &self.caps
+    }
+
+    fn out(&mut self) -> &mut Vec<u8> {
+        &mut self.out
+    }
+
+    fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
+    fn set_closing(&mut self) {
+        self.closing = true;
+    }
+}
+
+/// One registered connection's state: one made only from a
+/// [`crate::register::Registration`], so it always has its user's
+/// [`Shared`]. Before that a connection is a
+/// [`crate::register::Unregistered`] in the [`crate::lobby::Lobby`], which
+/// holds no store of any user's.
 pub(crate) struct Session {
-    /// The lobby until a login picks the user, then that user's
-    /// ([`Routes`]).
+    /// The user's, chosen by the login ([`crate::lobby::Routes::route`]).
     pub(crate) shared: Arc<Shared>,
-    /// The users this front end serves.
-    pub(crate) routes: Arc<Routes>,
     pub(crate) peer: SocketAddr,
     /// What is to be written after this turn.
     out: Vec<u8>,
     pub(crate) caps: Caps,
-    /// The client is past `CAP LS` or `CAP REQ` and has not sent `CAP
-    /// END`.
-    pub(crate) cap_negotiating: bool,
-    /// What the last PASS logged in as: `None` before any, `Some(None)`
-    /// for a wrong one.
-    pub(crate) pass: Option<Option<Login>>,
-    /// The credential the connection logged in with, once registered.
+    /// The credential the connection logged in with; `None` for a
+    /// tailnet node let in with none.
     pub(crate) login: Option<Login>,
     /// Who the daemon said this peer is, asked once when the connection
-    /// arrived (docs/design/frontend-auth.md §4.6). `Some` means the
-    /// connection may register with no credential, and that any
-    /// credential it does send succeeds.
+    /// arrived (docs/design/frontend-auth.md §4.6).
     pub(crate) tailnet: Option<crate::PeerName>,
     /// Whether the node, and not a credential, is what let this
     /// connection register: then it closes when the node stops matching
@@ -512,22 +615,9 @@ pub(crate) struct Session {
     /// This connection's place in the registry, from registration until
     /// it closes (§4.6).
     pub(crate) registered: Option<Registered>,
-    /// Where an AUTHENTICATE exchange stands.
-    pub(crate) sasl: crate::sasl::Sasl,
-    /// What SASL logged in as, before registration ends.
-    pub(crate) sasl_login: Option<Login>,
-    /// Whether a SASL exchange failed: then PASS is not looked at.
-    pub(crate) sasl_failures: bool,
-    /// The user the last login attempt named (the `<name>` of its app
-    /// password, PLAIN's authcid, SCRAM's username), for the limiter's
-    /// count per name (docs/design/multi-user-agent.md §4). Never logged.
-    pub(crate) login_name: Option<String>,
-    /// The connection's place under the caps on connections not logged
-    /// in; dropped at login.
-    pub(crate) unauthenticated: Option<mimid_agent_store::credentials::limits::Unauthenticated>,
-    /// The nick the client asked for.
-    pub(crate) client_nick: Option<String>,
-    pub(crate) got_user: bool,
+    /// Its place under the user's connection cap, given back when the
+    /// session drops, however the connection ended (bead mimid-vc8m.10).
+    _place: Option<mimid_agent_store::connections::ConnectionGuard>,
     /// The user's identity, once registered.
     pub(crate) me: Option<Identity>,
     pub(crate) feed: Option<broadcast::Receiver<u64>>,
@@ -603,30 +693,30 @@ pub(crate) struct Session {
     pub(crate) metadata_shown: BTreeMap<(String, String), String>,
     /// Close after writing what is queued.
     pub(crate) closing: bool,
-    seen_first_line: bool,
 }
 
 impl Session {
-    fn new(routes: Arc<Routes>, peer: SocketAddr) -> Self {
+    /// The session `registration` begins, before its burst.
+    fn new(registration: crate::register::Registration, peer: SocketAddr) -> Self {
+        let crate::register::Registration {
+            shared,
+            login,
+            by_tailnet,
+            tailnet,
+            caps,
+            client_nick: _,
+            place,
+        } = registration;
         Self {
-            shared: Arc::clone(routes.lobby()),
-            routes,
+            shared,
             peer,
             out: Vec::new(),
-            caps: Caps::default(),
-            cap_negotiating: false,
-            pass: None,
-            login: None,
-            tailnet: None,
-            by_tailnet: false,
+            caps,
+            login,
+            tailnet,
+            by_tailnet,
             registered: None,
-            sasl: crate::sasl::Sasl::Idle,
-            sasl_login: None,
-            sasl_failures: false,
-            login_name: None,
-            unauthenticated: None,
-            client_nick: None,
-            got_user: false,
+            _place: place,
             me: None,
             feed: None,
             mark: 0,
@@ -648,100 +738,7 @@ impl Session {
             metadata_subs: BTreeSet::new(),
             metadata_shown: BTreeMap::new(),
             closing: false,
-            seen_first_line: false,
         }
-    }
-
-    /// Queues `out`, with the tags this client takes.
-    pub(crate) fn send(&mut self, out: &Out) {
-        let wire = self.tags_taken(out).to_wire(true);
-        self.out.extend_from_slice(wire.as_bytes());
-    }
-
-    /// `out` with the tags this client does not take dropped
-    /// ([`Caps::takes_tag`]).
-    fn tags_taken(&self, out: &Out) -> Out {
-        if self.caps.message_tags || out.tags.is_empty() {
-            return out.clone();
-        }
-        let mut taken = out.clone();
-        taken.tags.retain(|(key, _)| self.caps.takes_tag(key));
-        taken
-    }
-
-    /// What is left of [`MAX_LINE`] for the last parameter of `probe`,
-    /// the tags this client takes counted in.
-    ///
-    /// Tags have a budget of their own, "the size limit for the rest of
-    /// the message remains unchanged at 512 bytes"
-    /// (~/PROJECT/IETF/specs/ircv3-message-tags.md, "Size limit"), and
-    /// charging them to the 512 as well is this front end's own
-    /// narrowing: every line it writes then fits 512 octets tags
-    /// included, which is what the test harness asserts of each one.
-    pub(crate) fn room_for(&self, probe: &Out) -> usize {
-        self.tags_taken(probe).room_for_trailing(true)
-    }
-
-    /// The octets `out` takes on the wire for this client, the tags it
-    /// takes counted in: for a caller whose room is in a middle
-    /// parameter and not the last ([`Session::room_for`]).
-    pub(crate) fn wire_len(&self, out: &Out) -> usize {
-        self.tags_taken(out).to_wire(true).len()
-    }
-
-    /// Queues `wire`, a whole line with its CR-LF.
-    pub(crate) fn send_raw(&mut self, wire: &str) {
-        self.out.extend_from_slice(wire.as_bytes());
-    }
-
-    /// The nick numerics and CAP go to: the user's once registered, else
-    /// `*`.
-    pub(crate) fn target(&self) -> String {
-        self.me
-            .as_ref()
-            .map_or_else(|| "*".to_owned(), |me| me.nick.clone())
-    }
-
-    /// Queues numeric `code` to the client, with `params` after its nick.
-    pub(crate) fn numeric(&mut self, code: &str, params: &[&str]) {
-        let mut all = vec![self.target()];
-        all.extend(params.iter().map(|p| (*p).to_owned()));
-        let out = Out::new(&self.shared.server, code, all);
-        self.send(&out);
-    }
-
-    /// Queues `out` with its last parameter cut, on a UTF-8 boundary, to
-    /// fit the line limit: for peer text that is not split over lines
-    /// (a topic).
-    pub(crate) fn send_cut(&mut self, mut out: Out) {
-        out.cut_to_room(self.room_for(&out));
-        self.send(&out);
-    }
-
-    /// Queues numeric `code` as [`Session::numeric`] does, its last
-    /// parameter cut to fit ([`Session::send_cut`]).
-    pub(crate) fn numeric_cut(&mut self, code: &str, params: &[&str]) {
-        let mut all = vec![self.target()];
-        all.extend(params.iter().map(|p| (*p).to_owned()));
-        let out = Out::new(&self.shared.server, code, all);
-        self.send_cut(out);
-    }
-
-    /// Queues `FAIL <command> <code> [<context>...] <description>` from
-    /// the server, its description cut to fit
-    /// (~/PROJECT/IETF/specs/ircv3-standard-replies.md, "Message
-    /// Format"; the `standard-replies` capability).
-    ///
-    /// `command` is `*` where the reply "is initiated outside the
-    /// context of a client command" or "the client command is not
-    /// available or cannot be relayed" (ibid.), which is the case for a
-    /// line that could not be parsed.
-    pub(crate) fn fail(&mut self, command: &str, code: &str, context: &[&str], description: &str) {
-        let mut params = vec![command.to_owned(), code.to_owned()];
-        params.extend(context.iter().map(|c| (*c).to_owned()));
-        params.push(description.to_owned());
-        let server = self.shared.server.clone();
-        self.send_cut(Out::new(&server, "FAIL", params));
     }
 
     /// Tells the client, if `outcome` is a change the provider could not
@@ -785,46 +782,11 @@ impl Session {
         ));
     }
 
-    /// Queues a NOTICE from the server to the client.
-    pub(crate) fn server_notice(&mut self, text: &str) {
-        let out = Out::new(
-            &self.shared.server,
-            "NOTICE",
-            vec![self.target(), one_line(text)],
-        );
-        self.send(&out);
-    }
-
-    /// Queues a NOTICE from the server to the client, cut to fit the
-    /// line limit ([`Session::send_cut`]): for text holding something
-    /// whose length is not the crate's to bound, as a configured path is
-    /// not (§7.38).
-    pub(crate) fn server_notice_cut(&mut self, text: &str) {
-        let out = Out::new(
-            &self.shared.server,
-            "NOTICE",
-            vec![self.target(), one_line(text)],
-        );
-        self.send_cut(out);
-    }
-
     /// The user's own identity; registered sessions only.
     pub(crate) fn me(&self) -> Identity {
         self.me
             .clone()
             .unwrap_or_else(|| self.shared.names().own().clone())
-    }
-
-    /// Queues `ERROR :Closing Link: <peer> (<why>)` and closes after it.
-    pub(crate) fn close(&mut self, why: &str) {
-        // ERROR has no source.
-        let wire = format!(
-            "ERROR :Closing Link: {} ({})\r\n",
-            self.peer.ip(),
-            one_line(why)
-        );
-        self.out.extend_from_slice(wire.as_bytes());
-        self.closing = true;
     }
 
     /// Saves the store after a write; a failure is told to the client.
@@ -867,79 +829,16 @@ impl Session {
         }
     }
 
-    /// Handles one line's octets.
+    /// Handles one line's octets ([`checked_line`]), counted for `STATS
+    /// m` before the dispatch so a command that is refused still counts
+    /// as one the server handled.
     async fn on_line(&mut self, bytes: &[u8]) {
-        if !self.seen_first_line {
-            self.seen_first_line = true;
-            // A browser's request, or another protocol: no IRC client
-            // starts like this.
-            const HTTP: [&[u8]; 8] = [
-                b"GET ",
-                b"POST ",
-                b"PUT ",
-                b"HEAD ",
-                b"OPTIONS ",
-                b"DELETE ",
-                b"CONNECT ",
-                b"PATCH ",
-            ];
-            if HTTP.iter().any(|m| bytes.starts_with(m)) {
-                self.closing = true;
-                return;
-            }
-        }
-        let tag_len = if bytes.first() == Some(&b'@') {
-            bytes
-                .iter()
-                .position(|b| *b == b' ')
-                .map_or(bytes.len(), |i| i + 1)
-        } else {
-            0
-        };
-        let too_long = if self.caps.message_tags {
-            tag_len > MAX_CLIENT_TAGS || bytes.len() - tag_len + 2 > MAX_LINE
-        } else {
-            bytes.len() + 2 > MAX_LINE
-        };
-        if too_long {
-            self.numeric("417", &["Input line was too long"]);
-            return;
-        }
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            // ~/PROJECT/IETF/specs/ircv3-utf8-only.md: a server
-            // publishing UTF8ONLY in 005 "MUST NOT relay content ...
-            // containing non-UTF-8 data", and handling of such a line
-            // "is implementation-defined; for example, they MAY send the
-            // `INVALID_UTF8` code". The command is `*` and not a verb
-            // read out of undecodable octets. The NOTICE stays for a
-            // client without `standard-replies`, which has no contract
-            // to show an unrecognised FAIL and would otherwise see
-            // nothing at all.
-            if self.caps.standard_replies {
-                self.fail(
-                    "*",
-                    "INVALID_UTF8",
-                    &[],
-                    "That line was not UTF-8 and was not sent",
-                );
-            } else {
-                self.server_notice("mimid: that line was not UTF-8 and was not sent (UTF8ONLY)");
-            }
-            return;
-        };
-        let Some(line) = line::parse(text) else {
+        let Some((line, len)) = checked_line(self, bytes) else {
             return;
         };
         tracing::trace!(command = %line.verb(), "IRC command");
-        // Counted here, the one place that has both the verb and the
-        // bytes it arrived in, and before the dispatch so a command that
-        // is refused still counts as one the server handled.
-        self.shared.count_command(&line.verb(), text.len() as u64);
-        if self.me.is_some() {
-            self.command(&line).await;
-        } else {
-            self.unregistered(&line).await;
-        }
+        self.shared.count_command(&line.verb(), len as u64);
+        self.command(&line).await;
     }
 
     /// Takes what the change feed published since the last look.
@@ -990,6 +889,70 @@ impl Session {
     }
 }
 
+/// The line `bytes` holds, with its length in octets; `None` once what
+/// is wrong with it is answered (417 for a line too long, `INVALID_UTF8`
+/// for one that is not UTF-8) or for one that does not parse. Before
+/// registration and after alike.
+pub(crate) fn checked_line(conn: &mut impl Wire, bytes: &[u8]) -> Option<(line::Line, usize)> {
+    let tag_len = if bytes.first() == Some(&b'@') {
+        bytes
+            .iter()
+            .position(|b| *b == b' ')
+            .map_or(bytes.len(), |i| i + 1)
+    } else {
+        0
+    };
+    let too_long = if conn.caps().message_tags {
+        tag_len > MAX_CLIENT_TAGS || bytes.len() - tag_len + 2 > MAX_LINE
+    } else {
+        bytes.len() + 2 > MAX_LINE
+    };
+    if too_long {
+        conn.numeric("417", &["Input line was too long"]);
+        return None;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        // ~/PROJECT/IETF/specs/ircv3-utf8-only.md: a server
+        // publishing UTF8ONLY in 005 "MUST NOT relay content ...
+        // containing non-UTF-8 data", and handling of such a line
+        // "is implementation-defined; for example, they MAY send the
+        // `INVALID_UTF8` code". The command is `*` and not a verb
+        // read out of undecodable octets. The NOTICE stays for a
+        // client without `standard-replies`, which has no contract
+        // to show an unrecognised FAIL and would otherwise see
+        // nothing at all.
+        if conn.caps().standard_replies {
+            conn.fail(
+                "*",
+                "INVALID_UTF8",
+                &[],
+                "That line was not UTF-8 and was not sent",
+            );
+        } else {
+            conn.server_notice("mimid: that line was not UTF-8 and was not sent (UTF8ONLY)");
+        }
+        return None;
+    };
+    let line = line::parse(text)?;
+    Some((line, text.len()))
+}
+
+/// The first line of a connection that is a browser's request, or
+/// another protocol's: no IRC client starts like this.
+pub(crate) fn looks_like_http(bytes: &[u8]) -> bool {
+    const HTTP: [&[u8]; 8] = [
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"DELETE ",
+        b"CONNECT ",
+        b"PATCH ",
+    ];
+    HTTP.iter().any(|m| bytes.starts_with(m))
+}
+
 /// Resolves once `stop` is true (or its sender is gone).
 pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
@@ -1000,9 +963,11 @@ pub(crate) fn one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
-/// Serves one connection until it closes or `stop` becomes true.
+/// Serves one connection until it closes or `stop` becomes true: in the
+/// lobby until a login registers it ([`crate::register::Unregistered`]),
+/// then as its user's [`Session`].
 pub(crate) async fn run<S>(
-    routes: Arc<Routes>,
+    routes: Arc<crate::lobby::Routes>,
     stream: S,
     peer: SocketAddr,
     mut stop: watch::Receiver<bool>,
@@ -1012,31 +977,29 @@ pub(crate) async fn run<S>(
     let (read, mut write) = tokio::io::split(stream);
     let (lines, mut incoming) = mpsc::channel(READ_AHEAD);
     let reader = tokio::spawn(read_lines(read, lines));
-    let ping_after = routes.lobby().ping_after;
-    let pong_within = routes.lobby().pong_within;
-    let mut session = Session::new(routes, peer);
+    let lobby = Arc::clone(routes.lobby());
+    let ping_after = lobby.ping_after;
+    let pong_within = lobby.pong_within;
     // docs/design/frontend-auth.md §7.1: connections not logged in are
     // capped, and have LOGIN_WITHIN to log in.
-    match session.shared.credentials.limiter().admit(peer.ip()) {
-        Some(guard) => session.unauthenticated = Some(guard),
-        None => {
-            tracing::debug!(peer = %peer, "IRC connection refused: too many not logged in");
-            let _ = write
-                .write_all(b"ERROR :Closing Link (too many connections)\r\n")
-                .await;
-            let _ = write.shutdown().await;
-            reader.abort();
-            return;
-        }
-    }
+    let Some(unauthenticated) = lobby.credentials.limiter().admit(peer.ip()) else {
+        tracing::debug!(peer = %peer, "IRC connection refused: too many not logged in");
+        let _ = write
+            .write_all(b"ERROR :Closing Link (too many connections)\r\n")
+            .await;
+        let _ = write.shutdown().await;
+        reader.abort();
+        return;
+    };
+    let mut pre = crate::register::Unregistered::new(routes, peer, unauthenticated);
     // docs/design/frontend-auth.md §4.6: who the daemon says this peer
     // is, asked once, before the client speaks, so CAP LS can leave out
     // `soju.im/account-required` for a matched node. A failure is no
     // answer, which is the password rules.
-    let identity = session.shared.peer_identity();
+    let identity = lobby.peer_identity();
     if let Some(identity) = &identity {
-        session.tailnet = identity.identify(peer).await;
-        if let Some(matched) = &session.tailnet {
+        pre.tailnet = identity.identify(peer).await;
+        if let Some(matched) = &pre.tailnet {
             tracing::info!(
                 name: "agent_login_tailnet",
                 front_end = "irc",
@@ -1050,7 +1013,7 @@ pub(crate) async fn run<S>(
     // §4.6: the node is asked about again while the connection is open,
     // so a node removed from the tailnet, or whose key expired or whose
     // tag was taken away, loses its session.
-    let mut tailnet_recheck = match (&identity, &session.tailnet) {
+    let mut tailnet_recheck = match (&identity, &pre.tailnet) {
         (Some(identity), Some(_)) => Some(Instant::now() + identity.recheck()),
         _ => None,
     };
@@ -1058,24 +1021,88 @@ pub(crate) async fn run<S>(
     // so a change to the denied nodes brings the next one forward
     // (bead mimid-e13m.18).
     let mut denied = identity.as_ref().map(|identity| identity.changes());
-    let login_by = Instant::now() + LOGIN_WITHIN.min(ping_after + pong_within);
-    let mut last_heard = Instant::now();
-    let mut ping_sent: Option<Instant> = None;
     // docs/design/frontend-auth.md §3.7: a connection closes once the
-    // credential it logged in with is revoked.
-    let mut credentials = session.shared.credentials.changes();
+    // credential it logged in with is revoked. Followed from the start,
+    // so a revocation while the connection registers is not missed.
+    let mut credentials = lobby.credentials.changes();
     // Outside the agent's process: the agent going and coming back is
     // told to a registered connection, which stays open (decisions
     // mimid-1wgh.267 and mimid-1wgh.301).
-    let mut agent_status = match &session.shared.agent {
-        Agent::Remote(client) => Some(client.status()),
-        Agent::InProcess { .. } => None,
+    let mut agent_status = lobby.agent_status();
+    let login_by = Instant::now() + LOGIN_WITHIN.min(ping_after + pong_within);
+
+    // In the lobby: nothing here can name a user's store.
+    let registration = loop {
+        tokio::select! {
+            () = stopped(&mut stop) => pre.close("mimid-agent is stopping"),
+            () = due(tailnet_recheck) => {
+                if let Some(identity) = &identity {
+                    match recheck(identity, peer, pre.tailnet.as_ref()).await {
+                        Some(now) => {
+                            pre.tailnet = Some(now);
+                            tailnet_recheck = Some(Instant::now() + identity.recheck());
+                        }
+                        None => pre.close("tailnet node no longer matches"),
+                    }
+                }
+            }
+            Ok(()) = changed(denied.as_mut()) => {
+                if pre.tailnet.is_some() {
+                    tailnet_recheck = Some(Instant::now());
+                }
+            }
+            received = incoming.recv() => match received {
+                Some(Incoming::Line(bytes)) => pre.on_line(&bytes).await,
+                Some(Incoming::TooLong) => pre.numeric("417", &["Input line was too long"]),
+                None => break None,
+            },
+            () = tokio::time::sleep_until(login_by) => pre.close("Registration timeout"),
+        }
+        if !flush(&mut write, pre.out(), pong_within).await || pre.closing {
+            break None;
+        }
+        if let Some(registration) = pre.registration.take() {
+            break Some(registration);
+        }
     };
-    loop {
-        let deadline = match (session.me.is_some(), ping_sent) {
-            (false, _) => login_by,
-            (true, Some(sent)) => sent + pong_within,
-            (true, None) => last_heard + ping_after,
+    // The connection leaves the limiter's count of connections not
+    // logged in before its peer sees the end.
+    drop(pre);
+    let Some(registration) = registration else {
+        let _ = write.shutdown().await;
+        reader.abort();
+        return;
+    };
+
+    let asked = registration.client_nick.clone();
+    let mut session = Session::new(registration, peer);
+    // What the agent's status did while the connection registered is not
+    // news to it: the burst is the state as it is now.
+    if let Some(status) = agent_status.as_mut() {
+        status.borrow_and_update();
+    }
+    session.burst(asked);
+    // A connection that registered with a credential of its own is an
+    // ordinary session: the node is not what authorized it, so it is
+    // asked about no more. It lives by §3.7, like any other.
+    if !session.by_tailnet {
+        tailnet_recheck = None;
+    }
+    if let Some(login) = &session.login
+        && !session.shared.credentials.is_active(login.id)
+    {
+        session.close("credential revoked");
+    }
+    let mut last_heard = Instant::now();
+    let mut ping_sent: Option<Instant> = None;
+    let mut wrote = flush(&mut write, &mut session.out, pong_within).await;
+    if wrote {
+        session.read_delivered().await;
+    }
+    while wrote && !session.closing {
+        let deadline = match ping_sent {
+            Some(sent) => sent + pong_within,
+            None => last_heard + ping_after,
         };
         let feed = async {
             match session.feed.as_mut() {
@@ -1088,47 +1115,20 @@ pub(crate) async fn run<S>(
                 session.close("mimid-agent is stopping");
             }
             // §4.6: every recheck, the node is asked about again.
-            () = async {
-                match tailnet_recheck {
-                    Some(due) => tokio::time::sleep_until(due).await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            () = due(tailnet_recheck) => {
                 if let Some(identity) = &identity {
-                    // A connection that registered with a credential of
-                    // its own is an ordinary session: the node is not
-                    // what authorized it, so it is left alone and asked
-                    // about no more. It lives by §3.7, like any other.
-                    if session.me.is_some() && !session.by_tailnet {
-                        tailnet_recheck = None;
-                    } else {
-                        let before = session.tailnet.clone();
-                        let now = identity.identify(session.peer).await;
-                        if now.is_none() {
-                            let node = before.map(|p| p.node).unwrap_or_default();
-                            tracing::info!(
-                                name: "agent_tailnet_session_closed",
-                                front_end = "irc",
-                                node = %node,
-                                peer = %session.peer,
-                                "an IRC connection closed: its tailnet node no longer matches"
-                            );
-                            session.close("tailnet node no longer matches");
-                        } else {
-                            session.tailnet = now;
+                    match recheck(identity, peer, session.tailnet.as_ref()).await {
+                        Some(now) => {
+                            session.tailnet = Some(now);
                             tailnet_recheck = Some(Instant::now() + identity.recheck());
                         }
+                        None => session.close("tailnet node no longer matches"),
                     }
                 }
             }
             // A node was denied: ask about this connection's node now.
-            Ok(()) = async {
-                match denied.as_mut() {
-                    Some(denied) => denied.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if session.tailnet.is_some() {
+            Ok(()) = changed(denied.as_mut()) => {
+                if session.by_tailnet {
                     tailnet_recheck = Some(Instant::now());
                 }
             }
@@ -1140,9 +1140,7 @@ pub(crate) async fn run<S>(
                     None => std::future::pending().await,
                 }
             } => {
-                if session.me.is_some() {
-                    session.server_notice(if up { AGENT_BACK } else { AGENT_GONE });
-                }
+                session.server_notice(if up { AGENT_BACK } else { AGENT_GONE });
             }
             Ok(()) = credentials.changed() => {
                 if let Some(login) = &session.login
@@ -1176,9 +1174,7 @@ pub(crate) async fn run<S>(
                 Some(Err(broadcast::error::RecvError::Closed)) | None => break,
             },
             () = tokio::time::sleep_until(deadline) => {
-                if session.me.is_none() {
-                    session.close("Registration timeout");
-                } else if ping_sent.is_some() {
+                if ping_sent.is_some() {
                     session.close("Ping timeout");
                 } else {
                     let server = session.shared.server.clone();
@@ -1187,23 +1183,69 @@ pub(crate) async fn run<S>(
                 }
             }
         }
-        if !session.out.is_empty() {
-            let out = std::mem::take(&mut session.out);
-            match tokio::time::timeout(pong_within, write.write_all(&out)).await {
-                Ok(Ok(())) => session.read_delivered().await,
-                _ => break,
-            }
-        }
-        if session.closing {
-            break;
+        wrote = flush(&mut write, &mut session.out, pong_within).await;
+        if wrote {
+            session.read_delivered().await;
         }
     }
-    // The session leaves the registry and the limiter's count of
-    // connections not logged in before its peer sees the end, so a
+    // The session leaves the registry before its peer sees the end, so a
     // client that has read the close knows LUSERS no longer counts it.
     drop(session);
     let _ = write.shutdown().await;
     reader.abort();
+}
+
+/// Writes what `out` holds and empties it; false if the write failed or
+/// took longer than `within`, after which the connection is dropped.
+async fn flush(write: &mut (impl AsyncWrite + Unpin), out: &mut Vec<u8>, within: Duration) -> bool {
+    if out.is_empty() {
+        return true;
+    }
+    let bytes = std::mem::take(out);
+    matches!(
+        tokio::time::timeout(within, write.write_all(&bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Resolves at `at`, or never for `None`.
+async fn due(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next change of `receiver`, or never for `None`.
+async fn changed<T>(
+    receiver: Option<&mut watch::Receiver<T>>,
+) -> Result<(), watch::error::RecvError> {
+    match receiver {
+        Some(receiver) => receiver.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Asks about `peer`'s node again (docs/design/frontend-auth.md §4.6):
+/// who it is now, or `None`, logged, once it no longer matches and the
+/// connection is to close. `before` is what it was last.
+async fn recheck(
+    identity: &Arc<dyn crate::PeerIdentity>,
+    peer: SocketAddr,
+    before: Option<&crate::PeerName>,
+) -> Option<crate::PeerName> {
+    let now = identity.identify(peer).await;
+    if now.is_none() {
+        let node = before.map(|p| p.node.clone()).unwrap_or_default();
+        tracing::info!(
+            name: "agent_tailnet_session_closed",
+            front_end = "irc",
+            node = %node,
+            peer = %peer,
+            "an IRC connection closed: its tailnet node no longer matches"
+        );
+    }
+    now
 }
 
 /// Reads lines from `read` into `lines` until the end of input: each line

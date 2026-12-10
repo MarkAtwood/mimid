@@ -163,6 +163,14 @@
 //! `urn:ietf:params:jmap:error:overQuota` if that is not enough (RFC 8620
 //! §6; decision mimid-1wgh.68; mimid-agent-jmap's `BlobStore`).
 //!
+//! A JMAP WebSocket (`/jmap/ws`) or EventSource stream
+//! (`/jmap/eventsource`) takes a place under its user's connection cap,
+//! shared with the user's IRC connections
+//! ([`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`]; bead
+//! mimid-vc8m.10), held until the stream ends; with none free it is
+//! `429` with `Retry-After` ([`CONNECTIONS_RETRY_AFTER_SECS`]) and an RFC
+//! 7807 body. Other requests take no place.
+//!
 //! A download of a blob the account's store has answers its octets with
 //! `Content-Type` from `accept` if that is a valid media type, else
 //! `application/octet-stream`; `Content-Disposition: attachment` with
@@ -203,6 +211,7 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
+use mimid_agent_store::connections::{ConnectionGuard, Kind};
 use mimid_agent_store::credentials::{CredentialId, Credentials, Login, Logins};
 use mimid_agent_store::links::LINK_PATH;
 
@@ -354,6 +363,19 @@ pub const WS_TICKET_PARAM: &str = "ticket";
 
 /// The WebSocket path, the one a ticket opens.
 const WS_PATH: &str = "/jmap/ws";
+
+/// The `Retry-After` of a WebSocket or EventSource refused because its
+/// user has the most connections open at once
+/// ([`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`]; bead
+/// mimid-vc8m.10), in seconds. INVENTED, NOT FROM SPEC: a place frees
+/// when one of the user's other connections ends, which nothing here can
+/// predict, so this is a pace rather than a promise. Long enough that a
+/// client in a reconnect loop does not retry many times a second, short
+/// enough that the user who closed a tab gets back in soon.
+pub const CONNECTIONS_RETRY_AFTER_SECS: u64 = 30;
+
+/// The body of a stream refused by the user's connection cap.
+const TOO_MANY_CONNECTIONS_BODY: &str = r#"{"type":"about:blank","title":"Too Many Requests","status":429,"detail":"this user has the most connections open at once"}"#;
 
 /// RFC 7807 body of the Host check's refusal.
 pub(crate) const MISDIRECTED_BODY: &str =
@@ -1857,6 +1879,12 @@ async fn get_websocket(
     let Some(jmap) = &endpoint.jmap else {
         return jmap_off();
     };
+    // Bead mimid-vc8m.10: a place under the user's connection cap, held
+    // until the socket's task ends, or given back with the upgrade if it
+    // never completes.
+    let Some(place) = admit(&endpoint, Kind::JmapWebSocket) else {
+        return too_many_connections();
+    };
     let chat = Arc::clone(&jmap.chat);
     let credentials = Arc::clone(&endpoint.credentials);
     let state = jmap.current().1;
@@ -1864,7 +1892,10 @@ async fn get_websocket(
         .protocols(["jmap"])
         .max_message_size(MAX_SIZE_REQUEST)
         .max_frame_size(MAX_SIZE_REQUEST)
-        .on_upgrade(move |socket| websocket(chat, credentials, state, socket))
+        .on_upgrade(move |socket| async move {
+            websocket(chat, credentials, state, socket).await;
+            drop(place);
+        })
 }
 
 /// One JMAP WebSocket connection: the dispatcher behind
@@ -1955,6 +1986,11 @@ async fn get_eventsource(
         )
             .into_response();
     };
+    // Bead mimid-vc8m.10: a place under the user's connection cap, held
+    // by the stream's task until the stream ends.
+    let Some(place) = admit(&endpoint, Kind::JmapEventSource) else {
+        return too_many_connections();
+    };
     let (sender, receiver) = mpsc::channel(EVENT_BUFFER);
     let credential = login.map(|axum::Extension(login)| login.id);
     // Listening, and the states read, before the response goes out: the
@@ -1965,9 +2001,38 @@ async fn get_eventsource(
     // was in the states the task started from and was never reported
     // (bead mimid-awnp). The same holds for a revocation.
     if let Some(opened) = Opened::new(&endpoint, &chat, &params).await {
-        tokio::spawn(stream(endpoint, chat, params, sender, credential, opened));
+        tokio::spawn(async move {
+            stream(endpoint, chat, params, sender, credential, opened).await;
+            drop(place);
+        });
     }
     Sse::new(ReceiverStream::new(receiver)).into_response()
+}
+
+/// A place under the user's connection cap for a stream of `kind`
+/// (bead mimid-vc8m.10): the one check, in mimid-agent-store's
+/// `connections`, which the IRC front end takes too. `None` once the
+/// user has the most open, which it logs.
+fn admit(endpoint: &Endpoint, kind: Kind) -> Option<ConnectionGuard> {
+    endpoint
+        .store
+        .connections()
+        .admit(kind, endpoint.store.user())
+}
+
+/// `429 Too Many Requests` with `Retry-After`, for a stream refused by the
+/// user's connection cap: RFC 6585 §4's status for a user who has sent
+/// too much, and the one this listener gives for its other per-client
+/// limits, with the RFC 9110 §10.2.3 header saying when to try again
+/// ([`CONNECTIONS_RETRY_AFTER_SECS`]). An RFC 7807 body, as every other
+/// refusal here.
+fn too_many_connections() -> Response {
+    let mut response = problem_response(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_CONNECTIONS_BODY);
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(CONNECTIONS_RETRY_AFTER_SECS),
+    );
+    response
 }
 
 /// What an EventSource stream starts from, taken before its response is

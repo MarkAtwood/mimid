@@ -51,7 +51,7 @@ use mimid_agent_store::record::{
     Invite, Key, Message, NoticeKind, OnBehalfOf, Reply, Room, RoomStatus, Sender,
 };
 
-use crate::conn::{ChannelView, Session, ShownMessage, one_line};
+use crate::conn::{ChannelView, Session, ShownMessage, Wire, one_line};
 use crate::line::{Out, split_text};
 use crate::names::{Identity, SERVICE_NICK};
 

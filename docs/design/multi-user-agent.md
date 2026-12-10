@@ -326,11 +326,21 @@ As built (bead mimid-vc8m.6):
   several users) is 401. The Session therefore lists that user's one
   account, and a request naming another account is `accountNotFound`,
   since the dispatcher knows only its own. For IRC, a connection starts
-  on a lobby (the first user's, for what registration needs before
-  anyone is logged in) and is bound at login to its user's `Shared`
-  (`conn::Routes::route`, from PASS, SASL PLAIN or SCRAM), never moved
-  again; the `mimid` service nick and the system Chat then speak for that
-  user. A tailnet node names no user, so it logs in only while the
+  in the lobby (`lobby::Lobby`), which holds what registration needs
+  and no user's store: the server name, the credential checks across
+  users (behind `Authenticator`, which reads no record), the keepalive,
+  tailnet identity, whether Web Push is on with the process's VAPID key,
+  and outside the agent's process whether the agent is up. The
+  connection is a `register::Unregistered` until registration ends,
+  and that type has no `Shared` to name until a login binds one
+  (`lobby::Routes::route`, from PASS, SASL PLAIN or SCRAM; bead
+  mimid-vc8m.11), so code that runs before a login cannot read a user's
+  records. Registration hands the bound `Shared` to the `Session` that
+  serves the connection for its life; the `mimid` service nick and the
+  system Chat then speak for that user. A test sends every
+  pre-registration command, and each registered command, to a daemon of
+  two users and finds none of either user's markers in the answers
+  (`crates/mimid-agent/tests/irc_lobby.rs`). A tailnet node names no user, so it logs in only while the
   front end serves one.
 - **One store per user, however many connections.** Every connection of
   a user, IRC or JMAP, is served by that user's one `Store`: a message
@@ -341,8 +351,8 @@ As built (bead mimid-vc8m.6):
   mimid-g7qi, before the credential is read.
 - **Writes.** Every connection to the one file is in WAL, and the
   agent's and store's write transactions begin `IMMEDIATE`. In front of
-  them is the write gate below; a cap on one user's connections is bead
-  mimid-vc8m.10 (MU6c).
+  them is the write gate below (§5.1); the cap on one user's connections
+  is §7.
 - **Web Push.** One VAPID key for the process (decision for Mark to
   confirm): the key is in the global table `push_server_keys`, made once
   and shared by every user, because a push service sees only the
@@ -516,12 +526,49 @@ still holds.
 
 ## 7. Limits
 
-None enforced per user in the first version (Mark, 2026-12-09): the
-users are tens, enrolled by the operator. What is shared is made
+One limit is enforced per user: the long-lived connections (Mark,
+2026-12-10). Otherwise none in the first version (Mark, 2026-12-09):
+the users are tens, enrolled by the operator. What is shared is made
 visible instead: `users list` reports each user's usage, and the
 existing retention settings apply to every user. Sends, room creation
 and key fetches already go through the hub, which limits them per
 account (`[admission]`).
+
+**Connections** (bead mimid-vc8m.10). A user has at most
+`MAX_CONNECTIONS_PER_USER` (16, INVENTED: a few devices, each with an
+IRC and a JMAP client, plus tabs and reconnects that overlap, with room
+to spare) long-lived connections open at once, across front ends:
+
+- **Counted:** an IRC connection of the in-process front end, from the
+  end of its registration until it ends; a JMAP WebSocket (`/jmap/ws`),
+  from before the upgrade is answered; a JMAP EventSource stream
+  (`/jmap/eventsource`), from before its response is sent.
+- **Not counted:** a JMAP request and its response, uploads and
+  downloads, which end on their own and are bounded by the listener's
+  requests in flight; a connection that has not logged in, which the
+  credential limiter caps; the front-end socket's connections, which
+  are a front end's, the operator's, not a user's client, and which
+  that socket's own connection limit bounds; and the IRC clients of
+  `mimid-irc`, which the agent does not see (that front end serves one
+  user and is the operator's to size).
+- **One check.** The count is the user's `Store`'s
+  (`mimid_agent_store::connections`), since every connection of the
+  user is served by that one store; `Connections::admit` is the only
+  check, called where each front end's login has bound the connection
+  to its user and before anything is served: IRC at the end of
+  registration (`register::Unregistered::registered`), JMAP in the
+  WebSocket and EventSource handlers behind the router the login chose.
+  The place is a guard held by the connection's task, so it is given
+  back however the connection ends, a dropped socket included.
+- **Refused:** IRC gets `ERROR :Closing Link: <ip> (Too many user
+  connections (16))` and the connection closes, with no numeric (none
+  in RFC 2812 or Modern means a per-account limit; the wording is
+  charybdis's and hybrid's for theirs). JMAP gets `429 Too Many
+  Requests` (RFC 6585 §4, as the listener's other per-client limits)
+  with `Retry-After: 30` and an RFC 7807 body. Each refusal is a WARN
+  `agent_connection_cap_reached` naming the front end and the user URI,
+  rate limited as the other refusals (`mimid.refusals` counts every
+  one). The test is `crates/mimid-agent/tests/connection_cap.rs`.
 
 The planned next step, if one user crowds the others: a per-user blob
 quota, refusing new attachments past a byte count. Blobs are the only
@@ -539,12 +586,13 @@ Settled with Mark, 2026-12-09:
   `meta`).
 - OpenMLS: `with_owner` and a defaulted `owner` column in the fork
   (§2.1); the upstream offer is drafted in a bead, not sent.
-- Limits: none enforced at first, usage shown, a blob quota next (§7).
+- Limits: none enforced at first but the connection cap (Mark,
+  2026-12-10), usage shown, a blob quota next (§7).
 - Out-of-process front ends: single-user at first; bead mimid-g7qi.
 - Running N users (§5, bead mimid-vc8m.6): one VAPID key per process,
   subscriptions per user, flagged for Mark to confirm; the write gate
   and the connection cap split off as beads mimid-vc8m.9 and
-  mimid-vc8m.10. The write gate is built (§5.1).
+  mimid-vc8m.10. The write gate is built (§5.1), and the cap (§7).
 
 - Removing a user: leave every room properly, remove own clients from
   fixed-membership rooms, close rooms the user is last in, resumable;

@@ -43,7 +43,7 @@ use mimid_agent_store::api::StoreApi;
 use mimid_agent_store::history::{Direction, MAX_HISTORY_PAGE, Point};
 use mimid_agent_store::record::{Key, Message, RoomStatus};
 
-use crate::conn::Session;
+use crate::conn::{Session, Wire};
 use crate::line::{Line, Out};
 use crate::names::SERVICE_NICK;
 use crate::render::{server_time, shown_now};
