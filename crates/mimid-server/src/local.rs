@@ -27,10 +27,12 @@
 //!   any other failure is `500`. Errors are RFC 9457 problem bodies with
 //!   only `type` and `status`, as everywhere else in mimid; the reason is
 //!   logged.
-//! - `GET /local/v1/rooms`: every hosted room, as `{"rooms": [summary,
-//!   ...]}` ordered by room ID (bead mimid-1wgh.47.2).
+//! - `GET /local/v1/rooms`: every hosted room and every closed one, as
+//!   `{"rooms": [summary, ...]}` ordered by room ID (bead
+//!   mimid-1wgh.47.2).
 //! - `GET /local/v1/rooms/{roomId}`: one room's summary, the room ID
-//!   percent-encoded as one path segment; `404` if it is not hosted here.
+//!   percent-encoded as one path segment; `404` if it is neither hosted
+//!   nor closed here.
 //!
 //! - `POST /local/v1/rooms/{roomId}/remove`: `{"user", "ban"}` (`ban`
 //!   optional, default false). The hub proposes the user's removal, or
@@ -42,6 +44,14 @@
 //!   user is not a participant (`not-a-participant`); `409` if the hub
 //!   cannot propose in the room or refuses the proposals
 //!   (`proposal-refused`).
+//! - `POST /local/v1/rooms/{roomId}/close`: closes an abandoned room, one
+//!   whose pending proposals remove every member ([`Hub::close_room`];
+//!   INVENTED, NOT FROM SPEC; decision mimid-1wgh.374). Its rows are
+//!   kept and every later protocol request for it is answered as for a
+//!   room not hosted here. `200` with `{"roomId", "closedAt"}`; `404`
+//!   (`no-such-room`) if the room is not stored here; `409`
+//!   (`room-not-abandoned`) if a member is left who could commit, and
+//!   nothing changes; `409` (`room-closed`) if it is closed already.
 //! - `GET /local/v1/users`: every account, as `{"users": [{"user",
 //!   "accountId", "createdAt"}, ...]}` ordered by user URI, `createdAt` in
 //!   milliseconds (bead mimid-1wgh.47.3).
@@ -130,7 +140,9 @@
 //! `members` a list of `{"leaf", "identity"}`; `participants` a list of
 //! `{"user", "role"}` from `participant_list`, and `roles` a list of
 //! `{"index", "name"}` from `roles_list`, each `null` when the room has no
-//! such component or it does not decode. Identities, users and role names
+//! such component or it does not decode. `closedAt` is when an operator
+//! closed the room, in milliseconds, and `null` while it is hosted; a
+//! closed room's summary is of its stored state. Identities, users and role names
 //! are JSON strings when they are UTF-8, else `{"base64url": ...}`; they
 //! are opaque in the drafts.
 
@@ -243,6 +255,7 @@ pub fn router_with_signer(
         .route("/local/v1/rooms", post(create_room).get(list_rooms))
         .route("/local/v1/rooms/{room_id}", get(get_room))
         .route("/local/v1/rooms/{room_id}/remove", post(remove_user))
+        .route("/local/v1/rooms/{room_id}/close", post(close_room))
         .route("/local/v1/users", post(create_user).get(list_users))
         .route(
             "/local/v1/users/{user}/tokens",
@@ -483,6 +496,7 @@ fn summary_json(room: &RoomSummary) -> serde_json::Value {
                 .map(|(index, name)| serde_json::json!({ "index": index, "name": name }))
                 .collect::<Vec<_>>()
         }),
+        "closedAt": room.closed_at,
     })
 }
 
@@ -901,6 +915,27 @@ async fn remove_user(
                 room_id,
                 error = &error as &dyn std::error::Error,
                 "operator removal failed"
+            );
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal-error")
+        }
+    }
+}
+
+/// `POST /local/v1/rooms/{roomId}/close`: closes an abandoned room
+/// ([`Hub::close_room`]; decision mimid-1wgh.374). INVENTED, NOT FROM
+/// SPEC.
+async fn close_room(State(hub): State<Arc<Hub>>, Path(room_id): Path<String>) -> Response {
+    match hub.close_room(&room_id).await {
+        Ok(at) => Json(serde_json::json!({ "roomId": room_id, "closedAt": at })).into_response(),
+        Err(HubError::NoSuchRoom) => problem(StatusCode::NOT_FOUND, "no-such-room"),
+        Err(HubError::NotAbandoned) => problem(StatusCode::CONFLICT, "room-not-abandoned"),
+        Err(HubError::RoomClosed) => problem(StatusCode::CONFLICT, "room-closed"),
+        Err(error) => {
+            tracing::error!(
+                name: "local_close_failed",
+                room_id,
+                error = &error as &dyn std::error::Error,
+                "operator close failed"
             );
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal-error")
         }

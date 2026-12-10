@@ -12,6 +12,11 @@
 //! - `remove <roomId> <userUri>` and `ban <roomId> <userUri>`: the hub
 //!   proposes the user's removal or ban (it takes effect at the next
 //!   Commit);
+//! - `close-room <roomId>`: closes an abandoned room, one whose pending
+//!   proposals remove every member, and refuses any other. Its rows are
+//!   kept, `rooms` lists it as closed, and every later protocol request
+//!   for it is answered as for a room not hosted here (INVENTED, NOT FROM
+//!   SPEC; decision mimid-1wgh.374);
 //! - `users`: every account; `add-user <userUri>`: create one;
 //!   `token <userUri> [name]`: issue a bearer token for it, optionally
 //!   named (one token per device, so that one can be revoked alone);
@@ -98,7 +103,7 @@ use crate::local::LocalToken;
 pub enum AdminError {
     /// The command line is not a known command with its argument.
     #[error(
-        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | peers | peers forget <domain> [<kind>] | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
+        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | close-room <roomId> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | peers | peers forget <domain> [<kind>] | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
     )]
     Usage,
     /// The answer could not be written to the file asked for.
@@ -142,6 +147,9 @@ enum Command {
         user: String,
         ban: bool,
     },
+    /// `close-room <roomId>`: close an abandoned room (decision
+    /// mimid-1wgh.374).
+    CloseRoom(String),
     Users,
     AddUser(String),
     Token {
@@ -236,6 +244,7 @@ impl Command {
                 user: user.clone(),
                 ban: c == "ban",
             }),
+            [c, room] if c == "close-room" => Ok(Self::CloseRoom(room.clone())),
             [c] if c == "users" => Ok(Self::Users),
             [c, user] if c == "add-user" => Ok(Self::AddUser(user.clone())),
             [c, user] if c == "token" => Ok(Self::Token {
@@ -343,6 +352,7 @@ pub async fn run(
             .post(format!("{base}/rooms/{}/remove", segment(room)))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({ "user": user, "ban": ban }).to_string()),
+        Command::CloseRoom(room) => client.post(format!("{base}/rooms/{}/close", segment(room))),
         Command::Users => client.get(format!("{base}/users")),
         Command::AddUser(user) => client
             .post(format!("{base}/users"))
@@ -491,6 +501,10 @@ mod tests {
         );
         assert_eq!(Command::parse(&args(&["peers"])).unwrap(), Command::Peers);
         assert_eq!(
+            Command::parse(&args(&["close-room", "mimi://a.example/r/one"])).unwrap(),
+            Command::CloseRoom("mimi://a.example/r/one".to_owned())
+        );
+        assert_eq!(
             Command::parse(&args(&["peers", "forget", "b.example"])).unwrap(),
             Command::PeersForget {
                 peer: "b.example".to_owned(),
@@ -505,6 +519,8 @@ mod tests {
             }
         );
         for bad in [
+            &["close-room"][..],
+            &["close-room", "mimi://a.example/r/one", "extra"][..],
             &["peers", "forget"][..],
             &["peers", "b.example"][..],
             &["peers", "forget", "b.example", "franks", "x"][..],

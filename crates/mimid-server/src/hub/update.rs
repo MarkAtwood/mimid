@@ -135,9 +135,12 @@
 //! - A room whose pending proposals remove every member is abandoned: no
 //!   member is left to commit them, and protocol-07 has no way to close a
 //!   room. The hub keeps it as it is and logs `room_abandoned` once, when
-//!   the proposals that complete it are accepted; removing it is the
-//!   operator's (bead mimid-2pwx). This is how a room ends that its
-//!   creator left after an invite was refused.
+//!   the proposals that complete it are accepted. It stays hosted until
+//!   the operator closes it with `mimid admin close-room`
+//!   ([`Hub::close_room`]; decision mimid-1wgh.374), which keeps its rows
+//!   and answers every later request for it as for a room not hosted
+//!   here. This is how a room ends that its creator left after an invite
+//!   was refused.
 //! - The hub never staples proposals to an external Commit (decision
 //!   mimid-1wgh.6.4), so `externalProposals` in its fanout is always
 //!   empty.
@@ -381,14 +384,16 @@ async fn update_room(
             );
             // Bead mimid-2pwx: with every member removed, no member is left
             // to commit, so the room stays as it is. protocol-07 has no
-            // room deletion; the room is kept, and this says which.
+            // room deletion; the room is kept, and this says which, until
+            // the operator closes it (decision mimid-1wgh.374).
             match room.observer.pending_removes_every_member(&room.mls_store) {
                 Ok(true) => tracing::info!(
                     name: "room_abandoned",
                     room_id,
                     epoch = accepted.epoch,
                     "room abandoned: its pending proposals remove every member, \
-                     so no member can commit them; the room is kept"
+                     so no member can commit them; the room is kept until \
+                     `mimid admin close-room` closes it"
                 ),
                 Ok(false) => {}
                 Err(error) => tracing::debug!(

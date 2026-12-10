@@ -45,7 +45,9 @@ impl Store {
         Ok(())
     }
 
-    /// Returns every room's snapshot, ordered by room ID.
+    /// Returns the snapshot of every room the hub hosts, ordered by room
+    /// ID. A closed room is left out ([`Store::closed_rooms`]; decision
+    /// mimid-1wgh.374).
     ///
     /// # Errors
     ///
@@ -54,14 +56,83 @@ impl Store {
     pub async fn rooms(&self) -> Result<Vec<RoomSnapshot>, StoreError> {
         let rows: Vec<RoomRow> = sqlx::query_as(
             "SELECT room_id, group_id, epoch, group_info, ratchet_tree, created_at \
-             FROM room ORDER BY room_id",
+             FROM room WHERE closed_at IS NULL ORDER BY room_id",
         )
         .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(RoomRow::into_snapshot).collect()
     }
 
-    /// Returns the snapshot of the room `room_id`, if it is stored.
+    /// Returns every closed room's snapshot with when it was closed, in
+    /// milliseconds since the UNIX epoch, ordered by room ID (decision
+    /// mimid-1wgh.374).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails, and
+    /// [`StoreError::OutOfRange`] if a stored integer is negative.
+    pub async fn closed_rooms(&self) -> Result<Vec<(RoomSnapshot, u64)>, StoreError> {
+        let rows: Vec<ClosedRoomRow> = sqlx::query_as(
+            "SELECT room_id, group_id, epoch, group_info, ratchet_tree, created_at, closed_at \
+             FROM room WHERE closed_at IS NOT NULL ORDER BY room_id",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let closed_at = from_sql_int(row.closed_at)?;
+                let snapshot = RoomRow {
+                    room_id: row.room_id,
+                    group_id: row.group_id,
+                    epoch: row.epoch,
+                    group_info: row.group_info,
+                    ratchet_tree: row.ratchet_tree,
+                    created_at: row.created_at,
+                }
+                .into_snapshot()?;
+                Ok((snapshot, closed_at))
+            })
+            .collect()
+    }
+
+    /// When the room `room_id` was closed: `None` if it is not stored,
+    /// `Some(None)` if the hub hosts it, and `Some(Some(at))` if it was
+    /// closed at `at` (decision mimid-1wgh.374).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails, and
+    /// [`StoreError::OutOfRange`] if a stored integer is negative.
+    pub async fn room_closed_at(&self, room_id: &str) -> Result<Option<Option<u64>>, StoreError> {
+        let row: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT closed_at FROM room WHERE room_id = ?")
+                .bind(room_id)
+                .fetch_optional(&self.reader)
+                .await?;
+        row.map(|(at,)| at.map(from_sql_int).transpose())
+            .transpose()
+    }
+
+    /// Marks the room `room_id` closed at `at`, keeping every row of it
+    /// (decision mimid-1wgh.374). Returns whether it was: `false` if the
+    /// room is not stored or is closed already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `at` exceeds `i64::MAX`, and
+    /// [`StoreError::Sqlx`] if the update fails.
+    pub async fn close_room(&self, room_id: &str, at: u64) -> Result<bool, StoreError> {
+        let done =
+            sqlx::query("UPDATE room SET closed_at = ? WHERE room_id = ? AND closed_at IS NULL")
+                .bind(to_sql_int(at)?)
+                .bind(room_id)
+                .execute(&self.pool)
+                .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Returns the snapshot of the room `room_id`, if it is stored, closed
+    /// or not.
     ///
     /// # Errors
     ///
@@ -77,6 +148,18 @@ impl Store {
         .await?;
         row.map(RoomRow::into_snapshot).transpose()
     }
+}
+
+/// A closed `room` row as SQLite returns it.
+#[derive(sqlx::FromRow)]
+struct ClosedRoomRow {
+    room_id: String,
+    group_id: Vec<u8>,
+    epoch: i64,
+    group_info: Vec<u8>,
+    ratchet_tree: Vec<u8>,
+    created_at: i64,
+    closed_at: i64,
 }
 
 /// A `room` row as SQLite returns it.

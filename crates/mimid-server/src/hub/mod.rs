@@ -64,6 +64,7 @@
 mod abuse;
 pub mod assets;
 mod catchup;
+mod close;
 use mimi_protocol::components;
 pub mod fanout;
 mod group_info;
@@ -240,6 +241,10 @@ pub struct RoomSummary {
     /// The `roles_list` (room-policy-04 §3), as (role index, role name),
     /// or `None` if the room has none or it does not decode.
     pub roles: Option<Vec<(u32, String)>>,
+    /// When an operator closed the room ([`Hub::close_room`]), in
+    /// milliseconds since the UNIX epoch; `None` while it is hosted
+    /// (decision mimid-1wgh.374).
+    pub closed_at: Option<u64>,
 }
 
 /// A hosted room's display text, from its `RoomMetaData` (protocol-07
@@ -824,7 +829,7 @@ impl Hub {
     /// Returns [`HubError::InvalidRoomId`] or [`HubError::ForeignRoom`] for
     /// a bad `room_id`, [`HubError::RoomExists`] or
     /// [`HubError::GroupExists`] if the room or its group is already
-    /// hosted, [`HubError::InvalidGroupInfo`] if the group fails MLS
+    /// hosted (a closed room's ID included), [`HubError::InvalidGroupInfo`] if the group fails MLS
     /// validation, [`HubError::UnsupportedCipherSuite`],
     /// [`HubError::GroupInfoHasRatchetTree`],
     /// [`HubError::WrongExternalSenders`],
@@ -853,6 +858,11 @@ impl Hub {
         room::check_room_id(room_id, &self.domain)?;
         let _gate = self.gate.read().await;
         if self.rooms.slot(room_id).is_some() {
+            return Err(HubError::RoomExists);
+        }
+        // A closed room's ID stays taken: its log and fanout sequences are
+        // kept under it (decision mimid-1wgh.374).
+        if self.store.room_closed_at(room_id).await?.is_some() {
             return Err(HubError::RoomExists);
         }
         let mls_store = mimi_mls::Store::open_in_memory().map_err(HubError::MlsStore)?;
@@ -946,8 +956,10 @@ impl Hub {
         })
     }
 
-    /// A summary of every hosted room, or only of `room_id` when given
-    /// (empty if it is not hosted here), ordered by room ID.
+    /// A summary of every hosted room and every closed one, or only of
+    /// `room_id` when given (empty if it is neither), ordered by room ID.
+    /// A closed room is summarized from its stored state, rebuilt for the
+    /// purpose, with its `closed_at` (decision mimid-1wgh.374).
     pub async fn room_summaries(&self, room_id: Option<&str>) -> Vec<RoomSummary> {
         let _gate = self.gate.read().await;
         let mut summaries = Vec::new();
@@ -960,49 +972,60 @@ impl Hub {
             let Ok(room) = held.get() else {
                 continue;
             };
-            summaries.push({
-                let observer = &room.observer;
-                let participants = observer
-                    .component(mimi_protocol::component_id::PARTICIPANT_LIST)
-                    .and_then(|data| {
-                        components::decode::<mimi_protocol::ParticipantListData>(
-                            mimi_protocol::component_id::PARTICIPANT_LIST,
-                            data,
-                        )
-                        .ok()
-                    })
-                    .map(|list| {
-                        list.participants
-                            .into_iter()
-                            .map(|pair| (pair.user, pair.role_index))
-                            .collect()
-                    });
-                let roles = observer
-                    .component(mimi_room_policy::component_id::ROLES_LIST)
-                    .and_then(|data| {
-                        components::decode::<mimi_room_policy::RoleData>(
-                            mimi_room_policy::component_id::ROLES_LIST,
-                            data,
-                        )
-                        .ok()
-                    })
-                    .map(|data| {
-                        data.roles
-                            .into_iter()
-                            .map(|role| (role.role_index, role.role_name))
-                            .collect()
-                    });
-                RoomSummary {
-                    room_id: id.clone(),
-                    group_id: observer.group_id().to_vec(),
-                    epoch: observer.epoch(),
-                    members: observer.members(),
-                    participants,
-                    roles,
-                }
-            });
+            summaries.push(summary(&id, &room.observer, None));
         }
+        let closed = match self.store.closed_rooms().await {
+            Ok(closed) => closed,
+            Err(error) => {
+                tracing::warn!(
+                    name: "closed_rooms_unread",
+                    error = &error as &dyn std::error::Error,
+                    "closed rooms could not be read; rooms listed without them"
+                );
+                Vec::new()
+            }
+        };
+        for (snapshot, closed_at) in closed {
+            if room_id.is_some_and(|wanted| wanted != snapshot.room_id) {
+                continue;
+            }
+            summaries.push(self.closed_summary(&snapshot, closed_at).await);
+        }
+        summaries.sort_by(|a, b| a.room_id.cmp(&b.room_id));
         summaries
+    }
+
+    /// The summary of a closed room, from its stored snapshot and pending
+    /// proposals. One that cannot be rebuilt is summarized from the
+    /// snapshot alone, with no members, participants or roles.
+    async fn closed_summary(&self, snapshot: &RoomSnapshot, closed_at: u64) -> RoomSummary {
+        let rebuilt = async {
+            let pending = self
+                .store
+                .pending_proposals(&snapshot.room_id, snapshot.epoch)
+                .await?;
+            rebuild(snapshot, &pending, 0, self.requirements.did_webvh)
+        }
+        .await;
+        match rebuilt {
+            Ok(room) => summary(&snapshot.room_id, &room.observer, Some(closed_at)),
+            Err(error) => {
+                tracing::debug!(
+                    room_id = snapshot.room_id,
+                    error = &error as &dyn std::error::Error,
+                    "closed room not rebuilt; summarized from its snapshot"
+                );
+                RoomSummary {
+                    room_id: snapshot.room_id.clone(),
+                    group_id: snapshot.group_id.clone(),
+                    epoch: snapshot.epoch,
+                    members: Vec::new(),
+                    participants: None,
+                    roles: None,
+                    closed_at: Some(closed_at),
+                }
+            }
+        }
     }
 
     /// The current display text (protocol-07 §7.6 `RoomMetaData`) of each
@@ -1403,9 +1426,53 @@ impl Hub {
     }
 }
 
+/// What the operator sees of the room `room_id`, as `observer` holds it.
+fn summary(room_id: &str, observer: &Observer, closed_at: Option<u64>) -> RoomSummary {
+    let participants = observer
+        .component(mimi_protocol::component_id::PARTICIPANT_LIST)
+        .and_then(|data| {
+            components::decode::<mimi_protocol::ParticipantListData>(
+                mimi_protocol::component_id::PARTICIPANT_LIST,
+                data,
+            )
+            .ok()
+        })
+        .map(|list| {
+            list.participants
+                .into_iter()
+                .map(|pair| (pair.user, pair.role_index))
+                .collect()
+        });
+    let roles = observer
+        .component(mimi_room_policy::component_id::ROLES_LIST)
+        .and_then(|data| {
+            components::decode::<mimi_room_policy::RoleData>(
+                mimi_room_policy::component_id::ROLES_LIST,
+                data,
+            )
+            .ok()
+        })
+        .map(|data| {
+            data.roles
+                .into_iter()
+                .map(|role| (role.role_index, role.role_name))
+                .collect()
+        });
+    RoomSummary {
+        room_id: room_id.to_owned(),
+        group_id: observer.group_id().to_vec(),
+        epoch: observer.epoch(),
+        members: observer.members(),
+        participants,
+        roles,
+        closed_at,
+    }
+}
+
 /// Every stored room rebuilt, as [`Hub::open_with_requirements`] does at
 /// start and [`Hub::admin_statement`] does again after a write that went
-/// round the hub.
+/// round the hub. A closed room is not: it stays out of the hub
+/// ([`Hub::close_room`]; decision mimid-1wgh.374).
 async fn rebuild_rooms(
     store: &Store,
     requirements: HubRequirements,
@@ -1592,6 +1659,15 @@ pub enum HubError {
     /// propose in the room.
     #[error("the hub is not the room's external sender")]
     NotExternalSender,
+    /// An operator close ([`Hub::close_room`]) of a room with a member
+    /// left who could commit its pending proposals (decision
+    /// mimid-1wgh.374). INVENTED, NOT FROM SPEC.
+    #[error("the room is not abandoned: a member is left who could commit")]
+    NotAbandoned,
+    /// An operator close ([`Hub::close_room`]) of a room closed already
+    /// (decision mimid-1wgh.374). INVENTED, NOT FROM SPEC.
+    #[error("the room is closed already")]
+    RoomClosed,
     /// The endpoint is not implemented yet.
     #[error("{0} is not implemented")]
     NotImplemented(&'static str),

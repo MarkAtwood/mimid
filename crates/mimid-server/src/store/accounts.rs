@@ -1105,7 +1105,8 @@ impl Store {
                 .fetch_one(&mut *tx)
                 .await?;
         gone.claims_left = u64::try_from(claims).unwrap_or_default();
-        let (rooms,): (i64,) = sqlx::query_as("SELECT count(*) FROM room")
+        // A closed room is no longer hosted (decision mimid-1wgh.374).
+        let (rooms,): (i64,) = sqlx::query_as("SELECT count(*) FROM room WHERE closed_at IS NULL")
             .fetch_one(&mut *tx)
             .await?;
         gone.rooms_left = u64::try_from(rooms).unwrap_or_default();
