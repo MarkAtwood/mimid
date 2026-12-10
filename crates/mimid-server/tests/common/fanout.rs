@@ -3,7 +3,7 @@
 //! bodies built from a real Commit.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -120,6 +120,9 @@ struct FollowerState {
     script: Arc<Mutex<VecDeque<Reply>>>,
     received: Arc<Mutex<Vec<Received>>>,
     directory_gets: Arc<AtomicUsize>,
+    /// While set, the directory answers `503`, and so does every
+    /// `/notify`, recorded as usual but not taken from the script.
+    down: Arc<AtomicBool>,
     arrived: Arc<Notify>,
     /// Holds every `/notify` answer until [`Follower::release`] gives it
     /// a permit; `None` answers at once.
@@ -187,6 +190,7 @@ impl Follower {
             script: Arc::new(Mutex::new(script.iter().cloned().collect())),
             received: Arc::default(),
             directory_gets: Arc::default(),
+            down: Arc::default(),
             arrived: Arc::default(),
             gate,
         };
@@ -211,6 +215,12 @@ impl Follower {
 
     pub fn received(&self) -> Vec<Received> {
         self.state.received.lock().unwrap().clone()
+    }
+
+    /// Takes the follower down (`503` to everything; its `/notify`
+    /// requests still recorded) or brings it back.
+    pub fn set_down(&self, down: bool) {
+        self.state.down.store(down, Ordering::SeqCst);
     }
 
     pub fn directory_gets(&self) -> usize {
@@ -246,6 +256,9 @@ impl Follower {
 
 async fn serve_directory(State(state): State<FollowerState>) -> Response {
     state.directory_gets.fetch_add(1, Ordering::SeqCst);
+    if state.down.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     (
         [(header::CONTENT_TYPE, "application/json")],
         state.directory.as_str().to_owned(),
@@ -283,6 +296,9 @@ async fn notify(
     state.arrived.notify_waiters();
     if let Some(gate) = &state.gate {
         gate.acquire().await.unwrap().forget();
+    }
+    if state.down.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let reply = state
         .script

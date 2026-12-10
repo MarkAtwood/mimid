@@ -82,13 +82,36 @@
 //!   `429`), or when a failure takes the peer past its retry budget.
 //!   While it is open nothing is sent to the peer, from any room, for
 //!   the backoff of its failures in a row (the delay a row with that
-//!   many attempts would wait, `Retry-After` included). The first
-//!   attempt after that is a probe: one row, the head of whichever queue
-//!   is due first, alone in one request, never a batch. If the peer
-//!   answers (a `201`, or a refusal for good) the breaker closes and the
-//!   peer's other queues go on; if the probe fails, the breaker opens
-//!   again for the next, longer backoff. Each row keeps its own backoff
-//!   too, so a row is sent at the later of the two.
+//!   many attempts would wait, `Retry-After` included), its ceiling
+//!   capped at [`PAUSED_PROBE_MAX_BACKOFF_MS`], not
+//!   [`MAX_BACKOFF_MS`]. The first attempt after that is a probe: one
+//!   row, the head of whichever queue is due first, alone in one
+//!   request, never a batch. If the peer answers (a `201`, or a refusal
+//!   for good) the breaker closes and the peer's other queues go on; if
+//!   the probe fails, the breaker opens again for the next, longer
+//!   backoff, up to the same cap. Each row keeps its own backoff too, so
+//!   a row is sent at the later of the two; a row whose failure opened
+//!   the breaker draws its own under the same cap, so a peer down for
+//!   long is probed every 15 to 30 seconds (decision mimid-1wgh.372).
+//!   A failure that leaves the breaker closed keeps the full backoff.
+//! - A reachability check, while the breaker is open (decision
+//!   mimid-1wgh.372; INVENTED, NOT FROM SPEC). Every
+//!   [`REACHABILITY_CHECK_INTERVAL_MS`] from its opening, the peer's
+//!   worker asks whether it answers: one `GET` of its directory, unsigned
+//!   and uncached ([`PeerClient::reachable`]), within
+//!   [`crate::peer::REACHABILITY_TIMEOUT`]. A check that finds it
+//!   reachable, after an earlier one found it not, makes the probe due
+//!   at once: the breaker becomes probing, and the head that would have
+//!   been due first is due now. A peer every check finds reachable
+//!   answers but fails, and its probe waits for its backoff, so a check
+//!   brings forward one probe per recovery it sees, not one per check.
+//!   The check is awaited in the peer's worker, which sends nothing while
+//!   the peer is paused, so at most one is in flight per peer. There is
+//!   none while the breaker is closed or probing, none for a peer
+//!   without rows, and none in a pause whose failure carried a
+//!   `Retry-After`, which a check would otherwise cut short. Each check
+//!   is logged at DEBUG (`fanout_reachability_checked`), and one that
+//!   brings the probe forward at INFO (`fanout_destination_reachable`).
 //! - A window: the most rows one request to a peer named in
 //!   [`Batching::peers`] may carry, within [`BatchLimits::max_messages`].
 //!   It starts at the limit, halves (to at least one) on each failure,
@@ -109,7 +132,7 @@
 //!   retry for each on top of its traffic. Rows held during an outage
 //!   and delivered after it are not failures, so they spend none of it.
 //!
-//! The hub's own domain, delivered in process, has none of the three: a
+//! The hub's own domain, delivered in process, has none of these: a
 //! failure there is the database's, and the outbox's backoff serves.
 //!
 //! # Near full
@@ -135,6 +158,17 @@
 //! - The budget's window is fixed, not sliding: failures just before a
 //!   window ends and just after it starts are counted apart, so up to
 //!   twice the budget can fail within one window's length.
+//! - A peer down for long costs a directory `GET` every ten seconds and
+//!   a probe every 15 to 30 seconds while it is down. A peer that comes
+//!   back within one check interval of its breaker opening, before any
+//!   check found it down, waits for its probe's backoff, at most
+//!   [`PAUSED_PROBE_MAX_BACKOFF_MS`]. A check proves only that the
+//!   peer's server answers its directory, not that its `/notify` works;
+//!   a peer behind a proxy that serves the directory itself is never
+//!   seen down by a check, and is paced by its probes alone.
+//! - A check whose peer drops packets holds the peer's worker for up to
+//!   [`crate::peer::REACHABILITY_TIMEOUT`]; rows enqueued for it
+//!   meanwhile wait, though a paused peer is sent nothing anyway.
 //! - A probe is the head of whichever of the peer's queues is due first;
 //!   a room whose head the peer keeps failing on can be that probe each
 //!   time it is due, and pause the peer's other rooms for a backoff each
@@ -213,6 +247,22 @@ pub const BASE_BACKOFF_MS: u64 = 1_000;
 /// milliseconds; only a `Retry-After` waits longer. INVENTED, NOT FROM
 /// SPEC (decision mimid-1wgh.6.19).
 pub const MAX_BACKOFF_MS: u64 = 5 * 60 * 1_000;
+
+/// The highest backoff ceiling of a failure that pauses a destination
+/// (opens its breaker, the probe's own failure included), in
+/// milliseconds: both the pause and the failed row's next attempt are
+/// drawn under it instead of [`MAX_BACKOFF_MS`], so a peer down for long
+/// is probed every 15 to 30 seconds, not every few minutes. Only a
+/// `Retry-After` waits longer. INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.372).
+pub const PAUSED_PROBE_MAX_BACKOFF_MS: u64 = 30 * 1_000;
+
+/// How often a paused destination is checked for being reachable
+/// between probes, in milliseconds (see the module's Recovery section).
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.372): a third of
+/// [`PAUSED_PROBE_MAX_BACKOFF_MS`], so a peer that comes back is found
+/// within ten seconds, for one directory `GET` each time.
+pub const REACHABILITY_CHECK_INTERVAL_MS: u64 = 10 * 1_000;
 
 /// The longest `Retry-After` delay honoured, in milliseconds; longer
 /// guidance is cut to this. INVENTED, NOT FROM SPEC (decision
@@ -410,6 +460,16 @@ struct Health {
     /// the configured limit.
     window: usize,
     budget: Budget,
+    /// While the breaker is open, when the peer is next checked for
+    /// being reachable (decision mimid-1wgh.372).
+    next_check: u64,
+    /// Whether a reachability check is in flight.
+    checking: bool,
+    /// Whether a check found the peer unreachable since it last answered
+    /// or a check last brought its probe forward, so that a check
+    /// finding it reachable is news: one early probe per recovery seen,
+    /// not one per check of a peer that answers but fails.
+    seen_down: bool,
 }
 
 impl Default for Health {
@@ -419,6 +479,68 @@ impl Default for Health {
             breaker: Breaker::Closed,
             window: usize::MAX,
             budget: Budget::default(),
+            next_check: 0,
+            checking: false,
+            seen_down: false,
+        }
+    }
+}
+
+impl Health {
+    /// The breaker opened at `now`: if `checked`, the first reachability
+    /// check is one interval later, else there is none in this pause.
+    fn schedule_checks(&mut self, now: u64, checked: bool) {
+        self.next_check = if checked {
+            now.saturating_add(REACHABILITY_CHECK_INTERVAL_MS)
+        } else {
+            u64::MAX
+        };
+    }
+
+    /// Whether the breaker is open at `now`, its time not yet up.
+    fn paused(&self, now: u64) -> bool {
+        matches!(self.breaker, Breaker::Open { until } if now < until)
+    }
+
+    /// Starts a reachability check at `now` if one is due: the breaker
+    /// is open, its check time has come and none is in flight. Returns
+    /// whether it did.
+    fn begin_check(&mut self, now: u64) -> bool {
+        if !self.paused(now) || self.checking || now < self.next_check {
+            return false;
+        }
+        self.checking = true;
+        true
+    }
+
+    /// Ends the check in flight, which found the peer `reachable` at
+    /// `now`, and returns whether the probe is to be sent now: the
+    /// breaker is still open, the peer is reachable, and an earlier check
+    /// found it unreachable ([`Health::seen_down`]). The breaker is then
+    /// [`Breaker::Probing`]; otherwise the next check is an interval on.
+    fn end_check(&mut self, now: u64, reachable: bool) -> bool {
+        self.checking = false;
+        if !self.paused(now) {
+            return false;
+        }
+        if reachable && self.seen_down {
+            self.breaker = Breaker::Probing;
+            self.seen_down = false;
+            return true;
+        }
+        self.seen_down |= !reachable;
+        self.next_check = now.saturating_add(REACHABILITY_CHECK_INTERVAL_MS);
+        false
+    }
+
+    /// When the next reachability check falls due, if the breaker is open
+    /// at `now` and it falls due before the breaker's time is up.
+    fn check_due_at(&self, now: u64) -> Option<u64> {
+        match self.breaker {
+            Breaker::Open { until } if now < until && !self.checking => {
+                Some(self.next_check.max(now)).filter(|at| *at < until)
+            }
+            _ => None,
         }
     }
 }
@@ -608,9 +730,19 @@ impl<L: LocalDelivery> Fanout<L> {
     /// they were, apart from attempts already recorded.
     pub async fn deliver_due(&mut self) -> Result<Option<u64>, FanoutError> {
         loop {
+            let mut checks: BTreeSet<Domain> = BTreeSet::new();
+            for domain in self.shared.store.outbox_domains().await? {
+                if self.shared.serves(&domain) {
+                    self.shared.check_reachability(&domain).await?;
+                    checks.insert(domain);
+                }
+            }
             let now = self.shared.clock.now_ms();
             let mut attempted = false;
-            let mut next_due: Option<u64> = None;
+            let mut next_due: Option<u64> = checks
+                .iter()
+                .filter_map(|domain| self.shared.check_due_at(domain))
+                .min();
             for row in self.shared.store.outbox_heads().await? {
                 if !self.shared.serves(&row.domain) {
                     self.park(&row);
@@ -823,10 +955,18 @@ impl<L: LocalDelivery> Shared<L> {
     /// destination's worker alone attempts.
     async fn deliver_due_to(self: &Arc<Self>, domain: &Domain) -> Result<Option<u64>, FanoutError> {
         loop {
+            self.check_reachability(domain).await?;
             let now = self.clock.now_ms();
-            let mut next_due: Option<u64> = None;
+            let heads = self.store.outbox_heads_to(domain).await?;
+            // A paused peer with rows is checked between probes; one
+            // with none is left alone.
+            let mut next_due: Option<u64> = if heads.is_empty() {
+                None
+            } else {
+                self.check_due_at(domain)
+            };
             let mut due = Vec::new();
-            for row in self.store.outbox_heads_to(domain).await? {
+            for row in heads {
                 if row.next_attempt_at > now {
                     next_due = Some(
                         next_due.map_or(row.next_attempt_at, |next| next.min(row.next_attempt_at)),
@@ -925,6 +1065,61 @@ impl<L: LocalDelivery> Shared<L> {
         }
     }
 
+    /// Checks whether the paused peer `domain` is reachable, if a check
+    /// is due (see the module's Recovery section; decision
+    /// mimid-1wgh.372), and, if it has come back, makes its probe due
+    /// now: the head that would have been due first. Does nothing for
+    /// the hub's own domain, a peer whose breaker is not open, or one
+    /// whose check is in flight.
+    ///
+    /// The check is awaited here, in the destination's worker, which has
+    /// nothing to send while the peer is paused; it takes at most
+    /// [`crate::peer::REACHABILITY_TIMEOUT`].
+    async fn check_reachability(&self, domain: &Domain) -> Result<(), FanoutError> {
+        if *domain == self.own_domain {
+            return Ok(());
+        }
+        let begun = lock(&self.health)
+            .get_mut(domain)
+            .is_some_and(|health| health.begin_check(self.clock.now_ms()));
+        if !begun {
+            return Ok(());
+        }
+        let result = self.peers.reachable(domain).await;
+        let now = self.clock.now_ms();
+        let probe_now = lock(&self.health)
+            .get_mut(domain)
+            .is_some_and(|health| health.end_check(now, result.is_ok()));
+        tracing::debug!(
+            name: "fanout_reachability_checked",
+            %domain,
+            reachable = result.is_ok(),
+            error = result.as_ref().err().map(|error| error as &dyn Error),
+            "fanout checked a paused destination for being reachable"
+        );
+        if probe_now {
+            tracing::info!(
+                name: "fanout_destination_reachable",
+                %domain,
+                "paused fanout destination is reachable again; its probe is sent now"
+            );
+            let heads = self.store.outbox_heads_to(domain).await?;
+            if let Some(head) = heads.iter().min_by_key(|row| (row.next_attempt_at, row.id)) {
+                self.store.advance_attempt(head.id, now).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// When `domain`'s next reachability check falls due, if it is
+    /// paused and the check falls due before its pause ends.
+    fn check_due_at(&self, domain: &Domain) -> Option<u64> {
+        let now = self.clock.now_ms();
+        lock(&self.health)
+            .get(domain)
+            .and_then(|health| health.check_due_at(now))
+    }
+
     /// Whether `domain`'s next request is its breaker's probe.
     fn probing(&self, domain: &Domain) -> bool {
         lock(&self.health)
@@ -979,6 +1174,7 @@ impl<L: LocalDelivery> Shared<L> {
         let was = health.breaker;
         health.failures = 0;
         health.breaker = Breaker::Closed;
+        health.seen_down = false;
         if accepted {
             health.window = health.window.min(limit).saturating_mul(2).min(limit);
         }
@@ -996,7 +1192,9 @@ impl<L: LocalDelivery> Shared<L> {
     /// `retry_after_ms` if it gave one: its window halves, and its
     /// breaker opens if the failure was the probe's, was the
     /// `breaker_failures`th in a row, or takes the window past the retry
-    /// budget. Returns the delay the breaker opened for, if it did.
+    /// budget, for a delay under [`PAUSED_PROBE_MAX_BACKOFF_MS`], with
+    /// its reachability checks starting an interval on. Returns the delay
+    /// the breaker opened for, if it did.
     fn failed(&self, domain: &Domain, retry_after_ms: Option<u64>) -> Option<(Opened, u64)> {
         if *domain == self.own_domain {
             return None;
@@ -1018,10 +1216,13 @@ impl<L: LocalDelivery> Shared<L> {
         } else {
             return None;
         };
-        let delay = retry_delay_ms(u64::from(health.failures), retry_after_ms);
+        let delay = paused_delay_ms(u64::from(health.failures), retry_after_ms);
         health.breaker = Breaker::Open {
             until: now.saturating_add(delay),
         };
+        // A peer that said when to come back is not checked before
+        // then: a check could bring its probe forward (§5.5 SHOULD).
+        health.schedule_checks(now, retry_after_ms.is_none());
         health.window = 1;
         Some((opened, delay))
     }
@@ -1229,11 +1430,19 @@ impl<L: LocalDelivery> Shared<L> {
                 let now = self.clock.now_ms();
                 let attempts = head.attempts.saturating_add(1);
                 let retry_after = retry_after.map(|guidance| retry_after_ms(guidance, now));
-                let delay = retry_delay_ms(attempts, retry_after);
+                let paused = self.failed(domain, retry_after);
+                // A row whose failure paused its destination is the next
+                // probe, or may be: its own backoff is capped as the
+                // pause is (decision mimid-1wgh.372).
+                let delay = if paused.is_some() {
+                    paused_delay_ms(attempts, retry_after)
+                } else {
+                    retry_delay_ms(attempts, retry_after)
+                };
                 self.store
                     .record_attempt(head.id, now.saturating_add(delay))
                     .await?;
-                if let Some((opened, paused_ms)) = self.failed(domain, retry_after) {
+                if let Some((opened, paused_ms)) = paused {
                     tracing::warn!(
                         name: "fanout_destination_paused",
                         %domain,
@@ -1441,8 +1650,23 @@ fn refused_for_good(status: u16) -> bool {
 /// jitter), or the `Retry-After` delay, at most [`MAX_RETRY_AFTER_MS`],
 /// if that is longer.
 fn retry_delay_ms(attempts: u64, retry_after_ms: Option<u64>) -> u64 {
-    equal_jitter_ms(backoff_ceiling_ms(attempts))
-        .max(retry_after_ms.unwrap_or(0).min(MAX_RETRY_AFTER_MS))
+    delay_under_ms(backoff_ceiling_ms(attempts), retry_after_ms)
+}
+
+/// [`retry_delay_ms`] for a failure that pauses its destination: the
+/// ceiling is at most [`PAUSED_PROBE_MAX_BACKOFF_MS`] (decision
+/// mimid-1wgh.372). A longer `Retry-After` is still honoured.
+fn paused_delay_ms(attempts: u64, retry_after_ms: Option<u64>) -> u64 {
+    delay_under_ms(
+        backoff_ceiling_ms(attempts).min(PAUSED_PROBE_MAX_BACKOFF_MS),
+        retry_after_ms,
+    )
+}
+
+/// A delay drawn under `ceiling` with equal jitter, or the `Retry-After`
+/// delay, at most [`MAX_RETRY_AFTER_MS`], if that is longer.
+fn delay_under_ms(ceiling: u64, retry_after_ms: Option<u64>) -> u64 {
+    equal_jitter_ms(ceiling).max(retry_after_ms.unwrap_or(0).min(MAX_RETRY_AFTER_MS))
 }
 
 /// The ceiling of the backoff after `attempts` failures (0 is taken as
@@ -1567,6 +1791,111 @@ mod tests {
                 draws[0]
             );
         }
+    }
+
+    /// Decision mimid-1wgh.372: a failure that pauses its destination
+    /// draws under a ceiling of at most 30 s, however many attempts came
+    /// before; a longer `Retry-After` still wins. Oracle: the ceilings
+    /// of the test above, cut to 30 s by hand.
+    #[test]
+    fn a_pausing_failure_draws_under_the_paused_cap() {
+        for (attempts, ceiling) in [
+            (1, 1_000),
+            (5, 16_000),
+            (6, 30_000),
+            (7, 30_000),
+            (10, 30_000),
+            (u64::MAX, 30_000),
+        ] {
+            for _ in 0..100 {
+                let draw = paused_delay_ms(attempts, None);
+                assert!(
+                    (ceiling / 2..=ceiling).contains(&draw),
+                    "attempts {attempts}: {draw} outside [{}, {ceiling}]",
+                    ceiling / 2
+                );
+            }
+        }
+        assert_eq!(paused_delay_ms(10, Some(120_000)), 120_000);
+        assert_eq!(paused_delay_ms(1, Some(u64::MAX)), MAX_RETRY_AFTER_MS);
+    }
+
+    /// 2023-11-14T22:13:20Z.
+    const T: u64 = 1_700_000_000_000;
+
+    /// A destination whose breaker opened at [`T`] for 30 s, checked
+    /// between probes if `checked`.
+    fn paused(checked: bool) -> Health {
+        let mut health = Health {
+            breaker: Breaker::Open { until: T + 30_000 },
+            ..Health::default()
+        };
+        health.schedule_checks(T, checked);
+        health
+    }
+
+    /// Decision mimid-1wgh.372: no check while the breaker is closed or
+    /// probing; while it is open, the first an interval after it opened,
+    /// one at a time, the next an interval after one ends; a reachable
+    /// peer that a check had found unreachable makes the probe due.
+    /// Oracle: the times, worked out by hand from the 10 s interval.
+    #[test]
+    fn reachability_checks_run_only_while_paused_and_one_at_a_time() {
+        for breaker in [Breaker::Closed, Breaker::Probing] {
+            let mut health = Health {
+                breaker,
+                ..Health::default()
+            };
+            for now in [0, T, T + 10_000, u64::MAX] {
+                assert!(!health.begin_check(now), "{breaker:?} at {now}");
+                assert_eq!(health.check_due_at(now), None);
+            }
+        }
+
+        let mut health = paused(true);
+        assert_eq!(health.check_due_at(T), Some(T + 10_000));
+        assert!(!health.begin_check(T + 9_999), "not due yet");
+        assert!(health.begin_check(T + 10_000));
+        // In flight: no second check, however late.
+        assert!(!health.begin_check(T + 10_000));
+        assert!(!health.begin_check(T + 29_999));
+        assert_eq!(health.check_due_at(T + 10_000), None);
+        // Unreachable: no probe; the next check an interval on.
+        assert!(!health.end_check(T + 10_500, false));
+        assert_eq!(health.check_due_at(T + 10_500), Some(T + 20_500));
+        assert!(health.begin_check(T + 20_500));
+        // Reachable, having been found unreachable: the probe is due.
+        assert!(health.end_check(T + 21_000, true));
+        assert_eq!(health.breaker, Breaker::Probing);
+        assert!(!health.begin_check(T + 31_000));
+    }
+
+    /// Decision mimid-1wgh.372: a peer every check finds reachable (it
+    /// answers, but its `/notify` fails) is not probed early; a check
+    /// that ends after the pause is over changes nothing; a peer that
+    /// gave a `Retry-After` is not checked at all; none is due once the
+    /// pause is over.
+    #[test]
+    fn a_peer_reachable_all_along_is_not_probed_early() {
+        let mut health = paused(true);
+        assert!(health.begin_check(T + 10_000));
+        assert!(!health.end_check(T + 10_001, true));
+        assert_eq!(health.breaker, Breaker::Open { until: T + 30_000 });
+        assert_eq!(health.check_due_at(T + 10_001), Some(T + 20_001));
+        assert_eq!(health.check_due_at(T + 25_000), Some(T + 25_000));
+        assert_eq!(health.check_due_at(T + 30_000), None, "pause over");
+        assert!(!health.begin_check(T + 30_000));
+
+        let mut health = paused(true);
+        health.seen_down = true;
+        assert!(health.begin_check(T + 10_000));
+        assert!(!health.end_check(T + 30_000, true), "ended after the pause");
+        assert_eq!(health.breaker, Breaker::Open { until: T + 30_000 });
+
+        let mut health = paused(false);
+        assert_eq!(health.check_due_at(T), None, "Retry-After: no checks");
+        assert!(!health.begin_check(T + 10_000));
+        assert!(!health.begin_check(T + 29_999));
     }
 
     #[test]

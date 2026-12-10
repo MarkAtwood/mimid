@@ -3,7 +3,9 @@
 //! not one request per room; after the probe its batches grow 1, 2, 4,
 //! ... to the limit; a failure or a `429` halves them; and a peer that
 //! fails more than its retry budget is paused although no failures came
-//! in a row.
+//! in a row. A paused peer is probed within 30 s of its last failure,
+//! and at once when a check between probes finds it back (bead
+//! mimid-mv92; decision mimid-1wgh.372).
 //!
 //! Oracle: an in-process axum follower that records each `/notify`
 //! request as received and answers from a script. Each body must be the
@@ -28,13 +30,21 @@ use common::*;
 use common_fanout::*;
 use mimi_protocol::{IdentifierUri, NotifyRequest};
 use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::hub::Clock;
 use mimid_server::hub::Hub;
-use mimid_server::hub::fanout::{BatchLimits, Batching, Fanout, RetryPolicy};
+use mimid_server::hub::fanout::{
+    BatchLimits, Batching, DEFAULT_BREAKER_FAILURES, Fanout, RetryPolicy,
+};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
 
 /// 2023-11-14T22:13:20Z.
 const T: u64 = 1_700_000_000_000;
+
+/// The longest a paused peer waits for its probe: 30 s, the value
+/// decision mimid-1wgh.372 records, written here rather than read from
+/// the code under test.
+const PAUSED_CAP_MS: u64 = 30_000;
 
 /// The peer that takes batches.
 const BATCHING: &str = "b.example";
@@ -316,4 +326,194 @@ async fn failures_past_the_retry_budget_pause_the_peer() {
         assert!(next > T, "the rest wait");
     }
     assert!(capture_logs().contents().contains("reason=\"budget\""));
+}
+
+/// Bead mimid-mv92; decision mimid-1wgh.372: a peer that is down for
+/// long, its reachability checks failing too, is probed at most 30 s
+/// after its last failure, however many probes failed: both the pause
+/// and the probe row's own next attempt are drawn under the paused cap,
+/// where the backoff alone would wait 32 s or more from the seventh
+/// failure on, and up to five minutes. Oracle: the cap, and the times
+/// each request reached the follower on the manual clock.
+#[tokio::test]
+async fn a_paused_peers_probe_is_never_later_than_the_cap() {
+    const FAILURES: usize = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _hub) = hub_with_rooms(&dir.path().join("db"), 1).await;
+    // The first request fetches and caches the directory, then is
+    // refused; from then on the peer is down to everything.
+    let follower = Follower::start(&[Reply::status(503)]).await;
+    enqueue(&store, 0, SINGLE, 1).await;
+    let clock = ManualClock::new(T);
+    let mut worker = fanout(
+        &store,
+        SINGLE,
+        &follower.base,
+        &clock,
+        8,
+        RetryPolicy::default(),
+    );
+
+    let mut sent_at = Vec::new();
+    for _ in 0..MAX_STEPS {
+        let before = follower.received().len();
+        let next = worker.deliver_due().await.unwrap();
+        if follower.received().len() > before {
+            sent_at.push(clock.now_ms());
+            follower.set_down(true);
+            if sent_at.len() >= DEFAULT_BREAKER_FAILURES as usize
+                && let Some(head) = store.outbox_heads().await.unwrap().first()
+            {
+                // A failure that paused the peer: the probe row's own
+                // next attempt is within the cap.
+                assert!(head.next_attempt_at <= clock.now_ms() + PAUSED_CAP_MS);
+            }
+        }
+        if sent_at.len() == FAILURES {
+            follower.set_down(false);
+        }
+        match next {
+            None => break,
+            Some(at) => clock.set(at),
+        }
+    }
+    assert_eq!(sent_at.len(), FAILURES + 1, "every failure, then the 201");
+    assert!(store.outbox_heads().await.unwrap().is_empty());
+    for (n, gap) in sent_at.windows(2).map(|pair| pair[1] - pair[0]).enumerate() {
+        assert!(
+            gap <= PAUSED_CAP_MS,
+            "request {} came {gap} ms after the one before",
+            n + 2
+        );
+    }
+    assert!(
+        follower.directory_gets() > 1,
+        "the peer was checked between probes"
+    );
+}
+
+/// Bead mimid-mv92; decision mimid-1wgh.372: while a peer is paused
+/// and down, a check finds it unreachable; the first check after it
+/// comes back sends the probe then, before the probe row's own next
+/// attempt is due, and the room's next row follows in the same pass.
+/// Oracle: the manual clock at the step against the probe row's next
+/// attempt as the store held it before the step, and the follower's
+/// record of what arrived.
+#[tokio::test]
+async fn a_peer_found_reachable_again_is_probed_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _hub) = hub_with_rooms(&dir.path().join("db"), 1).await;
+    let follower = Follower::start(&[Reply::status(503)]).await;
+    let sent = enqueue(&store, 0, SINGLE, 2).await;
+    let clock = ManualClock::new(T);
+    let mut worker = fanout(
+        &store,
+        SINGLE,
+        &follower.base,
+        &clock,
+        8,
+        RetryPolicy::default(),
+    );
+
+    let mut next = worker.deliver_due().await.unwrap().expect("rows wait");
+    follower.set_down(true);
+    let mut found_down = false;
+    for _ in 0..MAX_STEPS {
+        let head_due = store.outbox_heads().await.unwrap()[0].next_attempt_at;
+        let (requests, gets) = (follower.received().len(), follower.directory_gets());
+        // A step to before the head's own next attempt is a check's.
+        let check = next < head_due;
+        if check && found_down {
+            follower.set_down(false);
+            clock.set(next);
+            assert_eq!(worker.deliver_due().await.unwrap(), None, "all delivered");
+            assert_eq!(follower.directory_gets(), gets + 1, "one check");
+            let received = follower.received();
+            assert_eq!(received.len(), requests + 2, "the probe, then the next row");
+            assert_eq!(received[requests].body, sent[0]);
+            assert_eq!(received[requests + 1].body, sent[1]);
+            assert!(clock.now_ms() < head_due, "before the probe row's backoff");
+            assert!(
+                capture_logs()
+                    .contents()
+                    .contains("paused fanout destination is reachable again")
+            );
+            return;
+        }
+        clock.set(next);
+        next = worker.deliver_due().await.unwrap().expect("rows wait");
+        if check {
+            assert_eq!(follower.received().len(), requests, "a check sends nothing");
+            assert_eq!(follower.directory_gets(), gets + 1, "one check");
+            found_down = true;
+        }
+    }
+    panic!("no check found the peer down within {MAX_STEPS} steps");
+}
+
+/// Bead mimid-mv92; decision mimid-1wgh.372: no check runs for a peer
+/// whose breaker is closed, through failures short of
+/// `breaker_failures`, deliveries and hours of clock; and a paused peer
+/// that every check finds reachable (its server answers, its `/notify`
+/// fails) is not probed before its probe row is due. Oracle: the
+/// follower's count of directory `GET`s, one for the directory's first
+/// fetch, and the manual clock against each row's next attempt.
+#[tokio::test]
+async fn no_check_runs_for_a_peer_that_is_not_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _hub) = hub_with_rooms(&dir.path().join("db"), 1).await;
+    // Two failures, then four rows taken; then, later, paused: six
+    // failures in a row, the last three probes, the checks between
+    // them finding the peer's server up.
+    let mut script = vec![Reply::status(503), Reply::status(503)];
+    script.extend(vec![Reply::status(201); 4]);
+    script.extend(vec![Reply::status(503); 6]);
+    let follower = Follower::start(&script).await;
+    enqueue(&store, 0, SINGLE, 1).await;
+    let clock = ManualClock::new(T);
+    let mut worker = fanout(
+        &store,
+        SINGLE,
+        &follower.base,
+        &clock,
+        8,
+        RetryPolicy::default(),
+    );
+
+    drain(&mut worker, &clock).await;
+    assert_eq!(follower.received().len(), 3);
+    for hours in 1..=3 {
+        clock.set(T + hours * 3_600_000);
+        enqueue(&store, 0, SINGLE, 1).await;
+        assert_eq!(worker.deliver_due().await.unwrap(), None);
+    }
+    assert_eq!(follower.received().len(), 6);
+    assert_eq!(follower.directory_gets(), 1, "no check while closed");
+
+    clock.set(T + 4 * 3_600_000);
+    enqueue(&store, 0, SINGLE, 1).await;
+    let mut next = worker.deliver_due().await.unwrap();
+    while let Some(at) = next {
+        let head_due = store.outbox_heads().await.unwrap()[0].next_attempt_at;
+        let requests = follower.received().len();
+        clock.set(at);
+        next = worker.deliver_due().await.unwrap();
+        if follower.received().len() > requests {
+            assert!(
+                at >= head_due,
+                "a probe at {at} before its row was due at {head_due}"
+            );
+        }
+    }
+    assert_eq!(follower.received().len(), 6 + 6 + 1);
+    let checks = follower.directory_gets() - 1;
+    assert!(checks > 0, "the paused peer was checked");
+
+    // Closed again: hours more, and no further check.
+    for hours in 5..=7 {
+        clock.set(T + hours * 3_600_000);
+        enqueue(&store, 0, SINGLE, 1).await;
+        assert_eq!(worker.deliver_due().await.unwrap(), None);
+    }
+    assert_eq!(follower.directory_gets(), 1 + checks);
 }

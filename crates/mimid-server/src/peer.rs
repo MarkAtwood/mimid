@@ -8,7 +8,8 @@
 //! A peer's base URL comes from the configured peer map, which replaces DNS
 //! discovery (decision mimid-1wgh.17). Its directory (protocol-07 §5.1) is
 //! fetched from `<base>/.well-known/mimi-protocol-directory` on first use
-//! and cached. Every request carries `From: mimi@<own domain>` and
+//! and cached; [`PeerClient::reachable`] fetches it again, uncached, as
+//! the fanout's check of a paused peer. Every request carries `From: mimi@<own domain>` and
 //! `Host: <peer domain>` (protocol-07 §4.1).
 //!
 //! # Limitations
@@ -103,6 +104,13 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long connecting to a peer may take. INVENTED, NOT FROM SPEC.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`PeerClient::reachable`]'s whole request may take, connect
+/// included. INVENTED, NOT FROM SPEC (decision mimid-1wgh.372): long
+/// enough for a TLS handshake across the Internet, short against the
+/// fanout reachability check's interval, so a peer whose address drops
+/// packets ties up its fanout worker for no more than this.
+pub const REACHABILITY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most bytes of a rejected response's body kept in
 /// [`RejectedResponse::preview`]. INVENTED, NOT FROM SPEC (bead
@@ -1252,6 +1260,45 @@ impl PeerClient {
     ) -> Result<Vec<u8>, PeerError> {
         self.call(domain, endpoint, value, body, &[StatusCode::OK], true)
             .await
+    }
+
+    /// Whether `domain` answers: one `GET` of its directory, bypassing
+    /// the cache, that must answer `200` within [`REACHABILITY_TIMEOUT`].
+    /// The body is not read, and nothing is signed or cached: this is
+    /// the fanout's check of a paused peer between probes (decision
+    /// mimid-1wgh.372), which asks only whether the peer's server is
+    /// back, at the cost of one unauthenticated request.
+    ///
+    /// # Errors
+    ///
+    /// [`PeerError::UnknownPeer`] if `domain` is not a configured peer,
+    /// [`PeerError::Http`] if no response came in time, and
+    /// [`PeerError::DirectoryStatus`] for a status other than `200`.
+    #[tracing::instrument(
+        level = "debug",
+        name = "peer_call",
+        skip_all,
+        fields(peer = %domain, endpoint = "directory")
+    )]
+    pub async fn reachable(&self, domain: &Domain) -> Result<(), PeerError> {
+        let base = self
+            .peers
+            .get(domain)
+            .ok_or_else(|| PeerError::UnknownPeer(domain.clone()))?;
+        let url = format!("{base}{DIRECTORY_PATH}");
+        let headers = self.headers(domain, &url)?;
+        let response = self
+            .client(domain)
+            .get(url)
+            .headers(headers)
+            .timeout(REACHABILITY_TIMEOUT)
+            .send()
+            .await
+            .map_err(PeerError::Http)?;
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            status => Err(PeerError::DirectoryStatus(status.as_u16())),
+        }
     }
 
     /// The directory of `domain`, from the cache or fetched.

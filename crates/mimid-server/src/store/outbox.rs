@@ -547,6 +547,35 @@ impl Store {
             })
             .await
     }
+
+    /// Brings row `id`'s next attempt forward to `at`, if it was later;
+    /// its count of attempts is unchanged. For the fanout's reachability
+    /// check, which makes a paused destination's probe due at once
+    /// (decision mimid-1wgh.372).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `id` or `at` exceeds
+    /// `i64::MAX`, and [`StoreError::Sqlx`] if the update fails.
+    pub async fn advance_attempt(&self, id: u64, at: u64) -> Result<(), StoreError> {
+        let (id, at) = (to_sql_int(id)?, to_sql_int(at)?);
+        self.committer
+            .write(move |tx| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "UPDATE outbox SET next_attempt_at = ? \
+                         WHERE id = ? AND next_attempt_at > ?",
+                    )
+                    .bind(at)
+                    .bind(id)
+                    .bind(at)
+                    .execute(&mut **tx)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+    }
 }
 
 /// An `outbox` row as SQLite returns it.
