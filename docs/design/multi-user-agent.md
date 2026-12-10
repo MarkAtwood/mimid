@@ -354,8 +354,8 @@ As built (bead mimid-vc8m.6):
   `IMMEDIATE`, so concurrent users' writes wait for each other rather
   than fail; a test sends as two users at once with both sync loops
   running. A fair queue in front of the file, so one user's burst cannot
-  hold the others behind it for long, is bead mimid-vc8m.9 (MU6b); a cap
-  on one user's connections is bead mimid-vc8m.10 (MU6c). Each write
+  hold the others behind it for long, is bead mimid-vc8m.9 (MU6b); the
+  cap on one user's connections is §7 (MU6c). Each write
   is one transaction opened in one place per kind (`Database::save_with`,
   the agent's `Db`), which is where such a gate would go.
 - **Web Push.** One VAPID key for the process (decision for Mark to
@@ -431,12 +431,49 @@ still holds.
 
 ## 7. Limits
 
-None enforced per user in the first version (Mark, 2026-12-09): the
-users are tens, enrolled by the operator. What is shared is made
+One limit is enforced per user: the long-lived connections (Mark,
+2026-12-10). Otherwise none in the first version (Mark, 2026-12-09):
+the users are tens, enrolled by the operator. What is shared is made
 visible instead: `users list` reports each user's usage, and the
 existing retention settings apply to every user. Sends, room creation
 and key fetches already go through the hub, which limits them per
 account (`[admission]`).
+
+**Connections** (bead mimid-vc8m.10). A user has at most
+`MAX_CONNECTIONS_PER_USER` (16, INVENTED: a few devices, each with an
+IRC and a JMAP client, plus tabs and reconnects that overlap, with room
+to spare) long-lived connections open at once, across front ends:
+
+- **Counted:** an IRC connection of the in-process front end, from the
+  end of its registration until it ends; a JMAP WebSocket (`/jmap/ws`),
+  from before the upgrade is answered; a JMAP EventSource stream
+  (`/jmap/eventsource`), from before its response is sent.
+- **Not counted:** a JMAP request and its response, uploads and
+  downloads, which end on their own and are bounded by the listener's
+  requests in flight; a connection that has not logged in, which the
+  credential limiter caps; the front-end socket's connections, which
+  are a front end's, the operator's, not a user's client, and which
+  that socket's own connection limit bounds; and the IRC clients of
+  `mimid-irc`, which the agent does not see (that front end serves one
+  user and is the operator's to size).
+- **One check.** The count is the user's `Store`'s
+  (`mimid_agent_store::connections`), since every connection of the
+  user is served by that one store; `Connections::admit` is the only
+  check, called where each front end's login has bound the connection
+  to its user and before anything is served: IRC at the end of
+  registration (`register::Unregistered::registered`), JMAP in the
+  WebSocket and EventSource handlers behind the router the login chose.
+  The place is a guard held by the connection's task, so it is given
+  back however the connection ends, a dropped socket included.
+- **Refused:** IRC gets `ERROR :Closing Link: <ip> (Too many user
+  connections (16))` and the connection closes, with no numeric (none
+  in RFC 2812 or Modern means a per-account limit; the wording is
+  charybdis's and hybrid's for theirs). JMAP gets `429 Too Many
+  Requests` (RFC 6585 §4, as the listener's other per-client limits)
+  with `Retry-After: 30` and an RFC 7807 body. Each refusal is a WARN
+  `agent_connection_cap_reached` naming the front end and the user URI,
+  rate limited as the other refusals (`mimid.refusals` counts every
+  one). The test is `crates/mimid-agent/tests/connection_cap.rs`.
 
 The planned next step, if one user crowds the others: a per-user blob
 quota, refusing new attachments past a byte count. Blobs are the only
@@ -454,12 +491,13 @@ Settled with Mark, 2026-12-09:
   `meta`).
 - OpenMLS: `with_owner` and a defaulted `owner` column in the fork
   (§2.1); the upstream offer is drafted in a bead, not sent.
-- Limits: none enforced at first, usage shown, a blob quota next (§7).
+- Limits: none enforced at first but the connection cap (Mark,
+  2026-12-10), usage shown, a blob quota next (§7).
 - Out-of-process front ends: single-user at first; bead mimid-g7qi.
 - Running N users (§5, bead mimid-vc8m.6): one VAPID key per process,
   subscriptions per user, flagged for Mark to confirm; the write gate
   and the connection cap split off as beads mimid-vc8m.9 and
-  mimid-vc8m.10.
+  mimid-vc8m.10 (the cap built, §7).
 
 - Removing a user: leave every room properly, remove own clients from
   fixed-membership rooms, close rooms the user is last in, resumable;

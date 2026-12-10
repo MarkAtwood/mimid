@@ -197,6 +197,9 @@ pub struct Store {
     /// Attachment links, once the daemon has an HTTP listener to serve
     /// them ([`Store::set_attachment_links`]).
     links: OnceLock<crate::links::AttachmentLinks>,
+    /// The user's long-lived connections, across front ends
+    /// ([`Store::connections`]; bead mimid-vc8m.10).
+    connections: crate::connections::Connections,
     /// The state directory's lock ([`Agent::state_lock`]). Last, so it is
     /// dropped after the store's own database connection (`file`): the
     /// lock goes only when nothing here has the database open
@@ -278,6 +281,7 @@ impl Store {
             silent_edits: std::sync::atomic::AtomicBool::new(true),
             stop: Mutex::new(None),
             links: OnceLock::new(),
+            connections: crate::connections::Connections::new(),
             boot: crate::feed::new_boot(),
         }
     }
@@ -798,6 +802,15 @@ impl Store {
     #[must_use]
     pub fn user(&self) -> &str {
         &self.user
+    }
+
+    /// The user's long-lived connections, which every front end in the
+    /// agent's process takes a place among before it serves one: the cap
+    /// is per user because every connection of the user is served by
+    /// this one store (docs/design/multi-user-agent.md §7).
+    #[must_use]
+    pub fn connections(&self) -> &crate::connections::Connections {
+        &self.connections
     }
 
     /// The did:webvh DID of `user`, whoever they are: the user's own

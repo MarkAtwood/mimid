@@ -126,6 +126,11 @@ pub(crate) struct Shared {
     commands: Mutex<BTreeMap<String, (u64, u64)>>,
 }
 
+/// The user has the most long-lived connections open at once
+/// ([`Shared::admit_connection`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapReached;
+
 /// One registered connection, as `/msg *mimid tailnet` lists it.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionInfo {
@@ -310,6 +315,24 @@ impl Shared {
     pub(crate) fn nick_is_user(&self, nick: &str) -> bool {
         mimid_agent_core::users::name_of(self.store.user())
             .is_some_and(|name| crate::names::fold(nick) == crate::names::fold(name))
+    }
+
+    /// Takes a place for one of the user's connections under
+    /// [`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`], in
+    /// the agent's process: `Err` when the user has the most open
+    /// (bead mimid-vc8m.10). Outside the process the agent does not see
+    /// this front end's clients, and nothing is counted (`Ok(None)`).
+    pub(crate) fn admit_connection(
+        &self,
+    ) -> Result<Option<mimid_agent_store::connections::ConnectionGuard>, CapReached> {
+        match &self.agent {
+            Agent::InProcess { store, .. } => store
+                .connections()
+                .admit(mimid_agent_store::connections::Kind::Irc, store.user())
+                .map(Some)
+                .ok_or(CapReached),
+            Agent::Remote(_) => Ok(None),
+        }
     }
 
     /// Whether this front end serves `login`'s user: in the agent's
@@ -592,6 +615,9 @@ pub(crate) struct Session {
     /// This connection's place in the registry, from registration until
     /// it closes (§4.6).
     pub(crate) registered: Option<Registered>,
+    /// Its place under the user's connection cap, given back when the
+    /// session drops, however the connection ended (bead mimid-vc8m.10).
+    _place: Option<mimid_agent_store::connections::ConnectionGuard>,
     /// The user's identity, once registered.
     pub(crate) me: Option<Identity>,
     pub(crate) feed: Option<broadcast::Receiver<u64>>,
@@ -679,6 +705,7 @@ impl Session {
             tailnet,
             caps,
             client_nick: _,
+            place,
         } = registration;
         Self {
             shared,
@@ -689,6 +716,7 @@ impl Session {
             tailnet,
             by_tailnet,
             registered: None,
+            _place: place,
             me: None,
             feed: None,
             mark: 0,

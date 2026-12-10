@@ -114,11 +114,16 @@ pub enum Refusal {
     /// forerunner: peers that stop answering together cross together,
     /// and the window keeps that to one line.
     FanoutOutboxNearFull,
+    /// mimid-agent-store: a connection refused because its user has the
+    /// most long-lived connections open at once, once per connection
+    /// (`connections`; bead mimid-vc8m.10). The user's clients decide how
+    /// many, by reconnecting.
+    AgentConnectionCapReached,
 }
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::AgentMessageDiscarded,
         Self::AgentJmapPushTooLarge,
         Self::LiveStreamFrameRefused,
@@ -132,6 +137,7 @@ impl Refusal {
         Self::FanoutSequenceIgnored,
         Self::FanoutOutboxFull,
         Self::FanoutOutboxNearFull,
+        Self::AgentConnectionCapReached,
     ];
 
     /// The stable event name of the line this refusal logs, and the
@@ -152,6 +158,7 @@ impl Refusal {
             Self::FanoutSequenceIgnored => "fanout_sequence_ignored",
             Self::FanoutOutboxFull => "fanout_outbox_full",
             Self::FanoutOutboxNearFull => "fanout_outbox_near_full",
+            Self::AgentConnectionCapReached => "agent_connection_cap_reached",
         }
     }
 

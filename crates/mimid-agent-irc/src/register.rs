@@ -191,6 +191,8 @@ pub(crate) struct Registration {
     /// The nick the client asked for, which the burst changes to the
     /// user's.
     pub(crate) client_nick: Option<String>,
+    /// Its place under the user's connection cap (bead mimid-vc8m.10).
+    pub(crate) place: Option<mimid_agent_store::connections::ConnectionGuard>,
 }
 
 /// A connection before registration ends, in the [`Lobby`]: it holds no
@@ -588,10 +590,28 @@ impl Unregistered {
 
     /// Ends registration as `login`, or by the tailnet node if
     /// `by_tailnet`, on the user [`Unregistered::attach`] bound: the
-    /// connection leaves the caps on connections not logged in, and the
-    /// run loop begins its [`Session`].
+    /// connection takes a place under the user's connection cap, leaves
+    /// the caps on connections not logged in, and the run loop begins its
+    /// [`Session`].
+    ///
+    /// A user who has the most connections open at once
+    /// ([`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`]) is
+    /// refused here, after the login chose the user and before anything
+    /// of theirs is shown: `ERROR :Closing Link: <ip> (Too many user
+    /// connections (<max>))`, then the connection closes (bead
+    /// mimid-vc8m.10). No numeric: none in RFC 2812 or Modern means a
+    /// per-account connection limit (464 would have the client ask for
+    /// another password, 465 says banned), and the line is the one
+    /// charybdis, ratbox and hybrid send for theirs.
     fn registered(&mut self, login: Option<Login>, by_tailnet: bool) {
         let Some(shared) = self.user.clone() else {
+            return;
+        };
+        let Ok(place) = shared.admit_connection() else {
+            self.close(&format!(
+                "Too many user connections ({})",
+                mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER
+            ));
             return;
         };
         self.unauthenticated = None;
@@ -602,6 +622,7 @@ impl Unregistered {
             tailnet: self.tailnet.clone(),
             caps: self.caps,
             client_nick: self.client_nick.clone(),
+            place,
         });
     }
 
