@@ -12,7 +12,9 @@
 //! event, and SIGUSR2 switches the log to `debug` and back
 //! (`log_level_changed`; bead mimid-1wgh.196).
 //! `mimid-agent <config.toml> app-password list | add <name> | revoke
-//! <name> | rotate-token` manages the credentials, `dump ...` reads the
+//! <name> | rotate-token` manages the credentials, `users add <name> |
+//! list | disable <name> | enable <name> | password <name>` enrols the
+//! users of an agent of several ([`mimid_agent::users`]), `dump ...` reads the
 //! database out, `dump live` asks the running daemon and `dump sync`
 //! makes it sync now, and `setup tls` asks
 //! before the agent may use `tailscale cert` ([`mimid_agent::cli`]).
@@ -54,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(config_path) = args.next().map(PathBuf::from) else {
         bail!(
-            "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ... | device-key]"
+            "usage: mimid-agent <config.toml> [app-password ... | users ... | setup ... | dump ... | danger ... | do ... | device-key]"
         );
     };
     let rest: Vec<String> = args
@@ -92,13 +94,14 @@ async fn main() -> anyhow::Result<()> {
         return match command.as_str() {
             "dump" => Ok(mimid_agent::dump::dump(&config, words, &mut out).await?),
             "do" => Ok(mimid_agent::dump::drive(&config, words, &mut out).await?),
+            "users" => Ok(mimid_agent::users::users(&config, words, &mut out).await?),
             "device-key" if words.is_empty() => {
                 writeln!(out, "{}", mimid_agent::device_key(&config).await?)?;
                 Ok(())
             }
             _ => {
                 bail!(
-                    "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ... | device-key]"
+                    "usage: mimid-agent <config.toml> [app-password ... | users ... | setup ... | dump ... | danger ... | do ... | device-key]"
                 )
             }
         };

@@ -238,6 +238,113 @@ pub fn dump(
     }
 }
 
+/// What one user of the database holds, for `mimid-agent <config> users
+/// list` (docs/design/multi-user-agent.md §6, §7; bead mimid-vc8m.7.1):
+/// what is shared is made visible rather than limited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Usage {
+    /// `users.name`.
+    pub name: String,
+    /// `users.disabled`.
+    pub disabled: bool,
+    /// The user's rows of `messages`.
+    pub messages: u64,
+    /// The user's rows of `rooms` whose room the user has not left.
+    pub rooms: u64,
+    /// The octets of the blob files the user's `blob_refs` name, each
+    /// counted in full for every user who names it.
+    pub blob_bytes: u64,
+}
+
+/// Every user of the database at `database`, by id, with what each holds
+/// ([`Usage`]), the blob files read from `blobs`. Reads only; the daemon
+/// may hold the database meanwhile. No file, or no table yet, is no user
+/// or nothing held.
+///
+/// # Limitations
+///
+/// - A blob counts as of the user's last save, and only once a record
+///   names it: an upload no message names yet is no user's here.
+/// - A blob named by several users counts in full for each, so the
+///   column does not add up to the directory's size.
+///
+/// # Errors
+///
+/// [`DumpError::Sqlite`], and [`DumpError::Io`] for a blob file that
+/// exists and cannot be inspected.
+pub fn usage(database: &Path, blobs: &Path) -> Result<Vec<Usage>, DumpError> {
+    if !database.exists() {
+        return Ok(Vec::new());
+    }
+    let connection = open(database)?;
+    let has = |table: &str| -> Result<bool, DumpError> {
+        sql(
+            database,
+            connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            ),
+        )
+    };
+    let (store, refs) = (has("messages")?, has("blob_refs")?);
+    let count = |statement: &str, user: i64| -> Result<u64, DumpError> {
+        let n: i64 = sql(
+            database,
+            connection.query_row(statement, [user], |row| row.get(0)),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    };
+    let mut usage = Vec::new();
+    for account in sql(database, mimid_agent_core::users::accounts(&connection))? {
+        let user = account.tenant().user_id().get();
+        let (mut messages, mut rooms, mut blob_bytes) = (0, 0, 0);
+        if store {
+            messages = count("SELECT COUNT(*) FROM messages WHERE user_id = ?1", user)?;
+            rooms = count(
+                "SELECT COUNT(*) FROM rooms
+                 WHERE user_id = ?1 AND json_extract(record, '$.status') IS NOT 'left'",
+                user,
+            )?;
+        }
+        if refs {
+            let mut statement = sql(
+                database,
+                connection.prepare("SELECT hash FROM blob_refs WHERE user_id = ?1"),
+            )?;
+            let hashes: Vec<String> = sql(
+                database,
+                statement
+                    .query_map([user], |row| row.get(0))
+                    .and_then(Iterator::collect),
+            )?;
+            for hash in hashes {
+                let path = blobs.join(format!("{}{hash}", crate::db::BLOB_ID_PREFIX));
+                match std::fs::metadata(&path) {
+                    Ok(meta) => blob_bytes += meta.len(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(DumpError::Io {
+                            doing: "inspecting",
+                            path,
+                            source,
+                        });
+                    }
+                }
+            }
+        }
+        usage.push(Usage {
+            name: account.name().to_owned(),
+            disabled: account.is_disabled(),
+            messages,
+            rooms,
+            blob_bytes,
+        });
+    }
+    Ok(usage)
+}
+
 /// `args` with any `--user <name>` taken out of it, and the name: the
 /// user a command of the operator's tools is about, in a database of
 /// several (docs/design/multi-user-agent.md §5). `None` for a `--user`

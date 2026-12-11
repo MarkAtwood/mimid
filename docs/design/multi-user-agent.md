@@ -523,6 +523,71 @@ count, §7), `users disable <name>` (stops its loops, refuses its
 logins, keeps its rows), `users remove <name>` (§6.1), and
 `users password <name>` (a new app password).
 
+**A running daemon** (Mark, 2026-12-10). Each command takes effect at
+once, without a restart. Logins alone would not need it: every check
+reads the credential table again when another process wrote it
+(`PRAGMA data_version`). But each enabled user has loops that run
+with nobody logged in (the live stream, sync, KeyPackage top-up) and a
+`Store` holding their MLS state that routes point at, and something
+has to start and stop those. So the CLI does not write under a running
+daemon. It asks the daemon, over the daemon's loopback HTTP endpoint,
+with the operator's token (the agent token; an app password is
+refused). The daemon's handler makes the change and tells the rest of
+the daemon itself: it starts a new or re-enabled user's loops and
+routes, or stops a disabled or removed user's and closes that user's
+open IRC and JMAP connections, and it answers once that is done. Which
+path to take is the state directory's lock: if the CLI can take it,
+no daemon runs, and the CLI writes the database itself.
+
+Built in three steps: `users add / list / disable / enable / password`
+and `[provider] admin` (bead mimid-vc8m.7.1); the daemon's endpoint and
+its starting and stopping a user (mimid-vc8m.7.2); `users remove`,
+whose first step is that disable, so the daemon has let go of the user
+before the CLI writes any of their MLS rows (mimid-vc8m.7.3).
+
+As built (bead mimid-vc8m.7.1; mimid-agent's `users` module):
+
+- **`[provider]`.** `admin` is the hub's `local_listen`, refused unless
+  loopback (the API is plain HTTP and may carry the hub's token);
+  `admin_token_file` holds the hub's `local_token`, sent as a bearer
+  token. The daemon reads neither. `users add` without `admin` is
+  refused.
+- **The user URI** is `mimi://<domain>/u/<name>`, the domain read from
+  the hub (`GET /local/v1/hub-sender`, its identity `mimi://<domain>`),
+  so the operator types the name only and the agent's configuration
+  says no domain. A name is what `users::is_user_name` takes and has no
+  `/`.
+- **The order of `add`**: the name checked against the table first
+  (an existing one refused before the hub is asked); then the hub's
+  account (`409 account-exists` refused) and a token named
+  `mimid-agent`; then the row (`users::add_at`); then the user's agent
+  opened once under the lock (`Agent::open_for_held`), which makes the
+  MLS identity, with `[x509]` as the daemon applies it, and
+  `key_packages` KeyPackages published; then an app password named
+  `enrolment`. Not one transaction: a failure before the row leaves the
+  hub's account, and the error names it and the `mimid admin
+  delete-user` that removes it; a failure after the row leaves the user
+  enrolled, and the daemon makes the identity and KeyPackages at its
+  start.
+- **disable, enable** set `users.disabled` (`users::set_disabled_at`);
+  every credential check sees it at its next read of the table.
+- **password** replaces the user's `enrolment` app password, or makes
+  it, in one transaction of the credential table
+  (`Credentials::replace`), so the user is never left without one; the
+  user's own app passwords are kept.
+- **list** reads without the lock, beside a running daemon, as `dump`
+  does (`mimid_agent_store::dump::usage`): per user, the rows of
+  `messages`, the rows of `rooms` not `left`, and the octets of the blob
+  files the user's `blob_refs` name. A blob several users name counts
+  for each, and an upload no record names yet is no user's: those are
+  counted by no table.
+- **A running daemon.** Every command but `list` takes the state
+  directory's lock and is refused while a daemon holds it, naming bead
+  mimid-vc8m.7.2. The commands are refused for a configuration with
+  `user_uri`.
+- **Tests**: `crates/mimid-agent/tests/users_cli.rs`, against a hub's
+  admin API on loopback.
+
 ### 6.1 Removing a user
 
 A user's rows cannot simply be deleted: their leaves would stay in every

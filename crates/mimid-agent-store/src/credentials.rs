@@ -1668,6 +1668,20 @@ impl Credentials {
         created_by: &str,
     ) -> Result<CredentialId, CredentialError> {
         let (connection, _turn) = self.logins.writing();
+        self.insert_on(&connection, name, verifier, created_by)
+    }
+
+    /// The INSERT of [`Credentials::insert`] on `connection`, which the
+    /// caller holds with a turn of the write gate: for
+    /// [`Credentials::replace`], which inserts inside its own transaction
+    /// on the connection it already holds.
+    fn insert_on(
+        &self,
+        connection: &Connection,
+        name: &str,
+        verifier: &Verifier,
+        created_by: &str,
+    ) -> Result<CredentialId, CredentialError> {
         let result = connection.execute(
             "INSERT INTO credentials (user_id, name, kind, salt, iterations, stored_key,
                                       server_key, created_at, created_by)
@@ -1693,6 +1707,95 @@ impl Credentials {
             }
             Err(e) => Err(self.logins.database_error()(e)),
         }
+    }
+
+    /// Replaces the user's app password named `name`, by `by`: revokes the
+    /// unrevoked one of that name, if there is one, and makes a new one,
+    /// in one transaction under one turn of the write gate, so the user is
+    /// never left without it (`mimid-agent <config> users password`;
+    /// docs/design/multi-user-agent.md §6). With none of that name, a new
+    /// one is made as [`Credentials::add`] makes it. Sessions that logged
+    /// in with the old one see [`Logins::changes`] tick and
+    /// [`Logins::is_active`] answer false. The password,
+    /// `<user>.<secret>`, is returned once and kept nowhere.
+    ///
+    /// # Errors
+    ///
+    /// [`CredentialError::Name`], [`CredentialError::TooMany`] when none
+    /// is replaced and the user has [`MAX_ACTIVE`] already,
+    /// [`CredentialError::NoUser`], [`CredentialError::Random`], and the
+    /// database's; on any of them nothing was changed.
+    pub async fn replace(
+        &self,
+        name: &str,
+        by: &str,
+    ) -> Result<(CredentialInfo, AppPassword), CredentialError> {
+        if !is_name(name) || name == AGENT_TOKEN_NAME {
+            return Err(CredentialError::Name(name.to_owned()));
+        }
+        self.logins.refresh()?;
+        let user = self.tenant.user_id();
+        let (salt, user_name) = {
+            let loaded = lock(&self.logins.loaded);
+            let account = loaded.account(user).ok_or(CredentialError::NoUser)?;
+            let mine = || {
+                loaded
+                    .rows
+                    .iter()
+                    .filter(|r| r.user == user && r.info.revoked_at.is_none())
+            };
+            if !mine().any(|r| r.info.name == name) && mine().count() >= MAX_ACTIVE {
+                return Err(CredentialError::TooMany);
+            }
+            (account.scram_salt().to_vec(), account.name().to_owned())
+        };
+        // Derived before the turn, as `add` does: PBKDF2 is the slow part.
+        let password = AppPassword::generate(&user_name)?;
+        let verifier = Verifier::derive(password.shown().as_bytes(), &salt, ITERATIONS);
+        let turn = self.logins.gate.turn().await;
+        let (revoked, id) = {
+            // One connection lock, one turn within the awaited one; the
+            // INSERT goes through `insert_on`, not `insert`, which would
+            // lock the connection again.
+            let (connection, _within) = self.logins.writing();
+            let tx = rusqlite::Transaction::new_unchecked(
+                &connection,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(|e| self.logins.database_error()(e))?;
+            let revoked = tx
+                .execute(
+                    "UPDATE credentials SET revoked_at = ?1
+                     WHERE user_id = ?2 AND name = ?3 AND revoked_at IS NULL",
+                    params![to_i64(now_ms()), user, name],
+                )
+                .map_err(|e| self.logins.database_error()(e))?;
+            let id = self.insert_on(&tx, name, &verifier, by)?;
+            tx.commit().map_err(|e| self.logins.database_error()(e))?;
+            (revoked, id)
+        };
+        drop(turn);
+        self.logins.reload()?;
+        if revoked > 0 {
+            tracing::info!(
+                name: "agent_credential_revoked",
+                credential = name,
+                by,
+                "credential revoked"
+            );
+        }
+        tracing::info!(
+            name: "agent_credential_added",
+            credential = name,
+            by,
+            "app password made"
+        );
+        let info = self
+            .list()
+            .into_iter()
+            .find(|i| i.id == id)
+            .ok_or_else(|| CredentialError::NoSuch(name.to_owned()))?;
+        Ok((info, password))
     }
 
     /// Revokes the user's app password named `name`, by `by`. Sessions that
@@ -2091,6 +2194,51 @@ mod tests {
         let listed = credentials.list();
         assert_eq!(listed.len(), 2);
         assert!(listed[0].revoked_at.is_some() && listed[1].revoked_at.is_none());
+    }
+
+    /// `replace` swaps an app password in one step: the old one stops
+    /// logging in and its sessions see the change, the new one logs in,
+    /// and with none of that name it makes one.
+    #[test]
+    fn an_app_password_is_replaced_in_one_step() {
+        let (_dir, credentials) = open();
+        let logins = credentials.logins();
+        // None active: one is made.
+        let (first, old) = now(credentials.replace("enrolment", "cli")).unwrap();
+        assert_eq!(first.name, "enrolment");
+        assert_eq!(first.created_by, "cli");
+        let session = logins.check_plain(old.shown().as_bytes(), None).unwrap();
+        assert_eq!(session.id, first.id);
+        assert!(logins.is_active(session.id));
+
+        let mut changes = logins.changes();
+        changes.borrow_and_update();
+        let (second, new) = now(credentials.replace("enrolment", "cli")).unwrap();
+        assert!(second.id > first.id);
+        assert!(second.revoked_at.is_none());
+        // The session logged in with the old one sees the change, and its
+        // credential is no longer active.
+        assert!(changes.has_changed().unwrap());
+        assert!(!logins.is_active(session.id));
+        assert_eq!(logins.check_plain(old.shown().as_bytes(), None), None);
+        let login = logins.check_plain(new.shown().as_bytes(), None).unwrap();
+        assert_eq!(login.id, second.id);
+        let listed = credentials.list();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].revoked_at.is_some() && listed[1].revoked_at.is_none());
+        // Another name of the user's is left alone.
+        let (phone, phone_password) = now(credentials.add("phone", "cli")).unwrap();
+        now(credentials.replace("enrolment", "cli")).unwrap();
+        assert!(logins.is_active(phone.id));
+        assert!(
+            logins
+                .check_plain(phone_password.shown().as_bytes(), None)
+                .is_some()
+        );
+        assert!(matches!(
+            now(credentials.replace("agent-token", "cli")),
+            Err(CredentialError::Name(_))
+        ));
     }
 
     /// Regression for bead mimid-vc8m.5: before it, an app password was
