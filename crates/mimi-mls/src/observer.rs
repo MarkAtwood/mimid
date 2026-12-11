@@ -88,11 +88,11 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::RustCrypto;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
-use crate::identity::CIPHERSUITE;
+use crate::identity::{CIPHERSUITE, SAFE_AAD};
 use crate::member::{
-    AppDataUpdate, CommitSummary, ComponentOp, Sender, SharedError, check_proposal_leaf,
-    check_staged_leaves, check_tree, convert_sender, member_identity, member_leaf, required_lists,
-    resolve_app_data_updates, summarize,
+    AppDataUpdate, CommitSummary, ComponentOp, RequiredLists, Sender, SharedError,
+    check_proposal_leaf, check_staged_leaves, check_tree, convert_sender, decode_components_list,
+    member_identity, member_leaf, required_lists, resolve_app_data_updates, summarize,
 };
 use crate::store::Provider;
 use crate::wire::{
@@ -1277,6 +1277,37 @@ impl Observer {
             )),
             None => Ok(None),
         }
+    }
+
+    /// As [`Observer::pending_required_safe_aad`], for a Commit whose only
+    /// AppDataUpdate is one of `component_id` with `update` (`None` for a
+    /// remove): the required Safe AAD components it sets if `component_id`
+    /// is `safe_aad`, whose `update` is the whole new list and whose remove
+    /// leaves none (mls-extensions-11 §4.7, §5.1), decoded and filtered as
+    /// a Commit's are; `None` for any other component, which leaves the
+    /// list as it is. A hub that requires a Safe AAD component judges a
+    /// standalone AppDataUpdate proposal here (bead mimid-hehk.46).
+    ///
+    /// # Errors
+    ///
+    /// [`ObserverError::InvalidComponentsList`] if `update` is not a
+    /// canonical `ComponentsList`.
+    pub fn proposed_required_safe_aad(
+        component_id: ComponentId,
+        update: Option<&[u8]>,
+    ) -> Result<Option<Vec<ComponentId>>, ObserverError> {
+        if component_id != SAFE_AAD {
+            return Ok(None);
+        }
+        let safe_aad = update
+            .map(|update| decode_components_list(SAFE_AAD, update))
+            .transpose()?
+            .unwrap_or_default();
+        let lists = RequiredLists {
+            safe_aad,
+            app_components: Vec::new(),
+        };
+        Ok(Some(lists.required_safe_aad()))
     }
 
     /// The data of a component in the GroupContext `app_data_dictionary`

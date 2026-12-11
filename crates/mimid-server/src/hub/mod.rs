@@ -103,6 +103,23 @@ pub(crate) use state::{
 /// ciphersuite supported (decision mimid-1wgh.23).
 const SUITE_1: u16 = 0x0001;
 
+/// The most standalone proposals that may be pending in one epoch of a
+/// room. A proposal request that would take the epoch past it is refused
+/// whole, and nothing in it is stored.
+///
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.376): protocol-07 §2 has
+/// the hub require the next Commit to include every cached proposal
+/// (decision mimid-1wgh.6.5) and sets no bound, so without one a member
+/// could grow the set that Commit must carry without limit. Real use puts
+/// a handful in an epoch (a user leaving with all their clients, an
+/// operator removal, a cascade); a Commit naming 1024 by reference is
+/// about 35 KB.
+///
+/// ponytail: one fixed number for every room; the ceiling is a room that
+/// needs more in one epoch, which is refused until a member commits.
+/// Upgrade path: a hub setting.
+pub const MAX_PENDING_PROPOSALS: usize = 1024;
+
 /// A source of the current time, injectable for tests.
 pub trait Clock: Send + Sync {
     /// Milliseconds since the UNIX epoch.
@@ -135,6 +152,9 @@ struct Room {
     pending: Vec<ProposalRef>,
     /// The AppDataUpdate operations among `pending` (bead mimid-1wgh.6.73).
     app_data: PendingAppData,
+    /// `pending` as room policy sees each proposal, in the same order, for
+    /// [`policy::authorize_pending`] (bead mimid-hehk.46).
+    policy_pending: Vec<policy::Proposal>,
     /// The latest `accepted_at` stamped in this room, 0 before its first
     /// event: the floor of the next one ([`Room::stamp`]). Loaded from
     /// [`Store::last_accepted_at`] whenever the room is rebuilt.
@@ -960,6 +980,7 @@ impl Hub {
             observer,
             pending: Vec::new(),
             app_data: PendingAppData::default(),
+            policy_pending: Vec::new(),
             last_accepted_at: 0,
         });
         Ok(())
@@ -1567,10 +1588,17 @@ fn rebuild(
         .map_err(rebuild_error)?;
     let mut references = Vec::with_capacity(pending.len());
     let mut app_data = PendingAppData::default();
+    let mut policy_pending = Vec::with_capacity(pending.len());
     for proposal in pending {
         let detail = observer
             .process_proposal(&mls_store, proposal)
             .map_err(rebuild_error)?;
+        // Bead mimid-hehk.46: accepted, so room policy could read it then.
+        policy_pending.push(update::pending_proposal(&detail).map_err(|_| {
+            HubError::SnapshotMismatch {
+                room_id: snapshot.room_id.clone(),
+            }
+        })?);
         // Bead mimid-1wgh.6.73: the replayed proposals were checked when
         // they were accepted, so they are recorded as they are.
         if let MlsProposal::AppDataUpdate {
@@ -1591,6 +1619,7 @@ fn rebuild(
         observer,
         pending: references,
         app_data,
+        policy_pending,
         last_accepted_at,
     })
 }

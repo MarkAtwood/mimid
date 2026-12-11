@@ -43,6 +43,7 @@ pub(crate) enum Reason {
     AppDataUpdateRemoveAbsent,
     AppDataUpdateConflict,
     ProposalRefMissing,
+    TooManyPendingProposals,
     MembershipNotAuthorized,
     CapabilityMissing,
     ParticipantConstraint,
@@ -74,7 +75,7 @@ pub(crate) enum Reason {
 impl Reason {
     /// Every reason, for the tests.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 48] = [
+    pub(crate) const ALL: [Self; 49] = [
         Self::WrongGroup,
         Self::RoomPolicyUnusable,
         Self::NotACommit,
@@ -97,6 +98,7 @@ impl Reason {
         Self::AppDataUpdateRemoveAbsent,
         Self::AppDataUpdateConflict,
         Self::ProposalRefMissing,
+        Self::TooManyPendingProposals,
         Self::MembershipNotAuthorized,
         Self::CapabilityMissing,
         Self::ParticipantConstraint,
@@ -150,6 +152,8 @@ impl Reason {
             Self::AppDataUpdateRemoveAbsent => "app-data-update-remove-absent",
             Self::AppDataUpdateConflict => "app-data-update-conflict",
             Self::ProposalRefMissing => "proposal-ref-missing",
+            // Decision mimid-1wgh.376; bead mimid-hehk.46.
+            Self::TooManyPendingProposals => "too-many-pending-proposals",
             Self::MembershipNotAuthorized => "membership-not-authorized",
             Self::CapabilityMissing => "capability-missing",
             Self::ParticipantConstraint => "participant-constraint",

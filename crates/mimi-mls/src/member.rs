@@ -3052,7 +3052,7 @@ impl From<SharedError> for MemberError {
 
 /// Strictly decodes `data`, the GroupContext data of `component_id`, as a
 /// canonical mls-extensions-11 §5 `ComponentsList`.
-fn decode_components_list(
+pub(crate) fn decode_components_list(
     component_id: ComponentId,
     data: &[u8],
 ) -> Result<Vec<ComponentId>, SharedError> {
@@ -3162,8 +3162,8 @@ pub(crate) fn check_staged_leaves(
 /// strictly decoded `safe_aad` and `app_components` lists of its
 /// `app_data_dictionary`, each empty when absent.
 pub(crate) struct RequiredLists {
-    safe_aad: Vec<ComponentId>,
-    app_components: Vec<ComponentId>,
+    pub(crate) safe_aad: Vec<ComponentId>,
+    pub(crate) app_components: Vec<ComponentId>,
 }
 
 impl RequiredLists {
