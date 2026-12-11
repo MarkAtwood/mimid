@@ -70,7 +70,7 @@ impl Remote {
             mimid_frontend_client::Config::new(socket, "irc", "prune", token.as_bytes().to_vec()),
             IrcOptions::new("127.0.0.1:0".parse().unwrap(), "mimid.invalid"),
             None,
-            Box::new(DbNames::open(names).unwrap()),
+            Box::new(DbNames::open_async(names).await.unwrap()),
         )
         .await
         .unwrap();
@@ -141,8 +141,8 @@ impl Records {
 /// What the file at `path` keeps for each of `records`, in the order
 /// person gone, person kept, room gone, room kept, catalogue room gone,
 /// catalogue room kept.
-fn kept(path: &Path, records: &Records) -> [Option<String>; 6] {
-    let names = DbNames::open(path).unwrap();
+async fn kept(path: &Path, records: &Records) -> [Option<String>; 6] {
+    let names = DbNames::open_async(path).await.unwrap();
     let catalogue = |uri: &str| {
         names.catalogue_channel(&CatalogueRoom {
             uri: uri.to_owned(),
@@ -199,16 +199,16 @@ async fn what_was_forgotten_while_the_front_end_was_down_is_pruned_after_a_load(
     // The first run names everything at its load.
     let remote = Remote::start(&socket, &alice.token(), &names).await;
     remote.stop().await;
-    let before = kept(&names, &records);
+    let before = kept(&names, &records).await;
     all_named(&before);
 
     records.forget(&alice.store).await;
     // Still there while the front end is away: nothing told it.
-    assert_eq!(kept(&names, &records), before);
+    assert_eq!(kept(&names, &records).await, before);
 
     let remote = Remote::start(&socket, &alice.token(), &names).await;
     remote.stop().await;
-    only_the_forgotten_pruned(&kept(&names, &records), &before);
+    only_the_forgotten_pruned(&kept(&names, &records).await, &before);
 
     alice.stop().await;
 }
@@ -340,7 +340,7 @@ async fn a_load_cut_short_prunes_nothing() {
         Remote::start(&proxy_path, &token, &names),
         proxy.next(Mode::Pass)
     );
-    let before = kept(&names, &records);
+    let before = kept(&names, &records).await;
     all_named(&before);
     let (mut irc, _) = Irc::register(remote.addr, &token, "alice", &[]).await;
 
@@ -360,14 +360,14 @@ async fn a_load_cut_short_prunes_nothing() {
     // The front end is back at the proxy: it has given that connection
     // up, and its load never ended.
     let arrived = proxy.arrivals.recv().await.expect("the proxy runs");
-    assert_eq!(kept(&names, &records), before);
+    assert_eq!(kept(&names, &records).await, before);
 
     assert!(arrived.send(Mode::Pass).is_ok());
     irc.until("the agent-back NOTICE", |m| {
         m.command == "NOTICE" && m.text() == AGENT_BACK
     })
     .await;
-    only_the_forgotten_pruned(&kept(&names, &records), &before);
+    only_the_forgotten_pruned(&kept(&names, &records).await, &before);
 
     drop(irc);
     remote.stop().await;

@@ -138,7 +138,7 @@ async fn open(server: &Server, dir: &Path, self_room: bool) -> Store {
         agent.host_room(&HostOptions::self_room()).await.unwrap();
     }
     let store = Store::new(agent, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 

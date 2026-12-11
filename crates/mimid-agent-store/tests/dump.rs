@@ -31,7 +31,11 @@ fn agent(dir: &Path) -> PathBuf {
     database.save(&State::new(BOB)).unwrap();
     drop(database);
     let credentials = Credentials::open(&path, &user).unwrap();
-    credentials.add("laptop", "a test").unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(credentials.add("laptop", "a test"))
+        .unwrap();
     drop(credentials);
     path
 }

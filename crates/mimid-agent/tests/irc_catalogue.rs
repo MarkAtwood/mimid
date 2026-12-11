@@ -566,8 +566,10 @@ impl Program {
 
 /// The catalogue rooms' channel names `mimid-irc` kept in its
 /// `irc.sqlite` under `dir`, read while it is stopped.
-fn kept_name(dir: &Path, uri: &str) -> Option<String> {
-    let names = DbNames::open(&dir.join("state").join(DATABASE_FILE)).unwrap();
+async fn kept_name(dir: &Path, uri: &str) -> Option<String> {
+    let names = DbNames::open_async(&dir.join("state").join(DATABASE_FILE))
+        .await
+        .unwrap();
     names.catalogue_channel(&CatalogueRoom {
         uri: uri.to_owned(),
         first_met: 0,
@@ -659,12 +661,17 @@ async fn the_catalogue_through_mimid_irc_out_of_process() {
     // the program is stopped, so that a restart that shows it has read
     // the file and not made the name again.
     assert_eq!(
-        kept_name(&irc_dir, &open.uri).as_deref(),
+        kept_name(&irc_dir, &open.uri).await.as_deref(),
         Some("#Openhouse")
     );
-    assert_eq!(kept_name(&irc_dir, &shut.uri).as_deref(), Some("#Shut"));
+    assert_eq!(
+        kept_name(&irc_dir, &shut.uri).await.as_deref(),
+        Some("#Shut")
+    );
     {
-        let mut names = DbNames::open(&irc_dir.join("state").join(DATABASE_FILE)).unwrap();
+        let mut names = DbNames::open_async(&irc_dir.join("state").join(DATABASE_FILE))
+            .await
+            .unwrap();
         names
             .set_catalogue_channel(&mut State::new(BOB_B), &shut.uri, "#Closet")
             .unwrap();
@@ -735,7 +742,7 @@ async fn the_catalogue_through_mimid_irc_out_of_process() {
     assert!(rows.is_empty(), "{rows:#?}");
     drop(irc);
     program.stop().await;
-    assert_eq!(kept_name(&irc_dir, &shut.uri), None);
+    assert_eq!(kept_name(&irc_dir, &shut.uri).await, None);
 
     bob.stop().await;
     alice.stop().await;

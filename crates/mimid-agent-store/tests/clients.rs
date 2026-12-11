@@ -157,7 +157,7 @@ fn log(user: &str, seed: u8, devices: &[&Agent]) -> DidLog {
 /// The store over `user`'s device `name`, with its database.
 async fn store(server: &Server, user: &'static str, dir: &Path, name: &str) -> Store {
     let store = Store::new(device(server, user, dir, name).await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 
@@ -346,7 +346,7 @@ async fn a_second_basic_device_of_a_contact_is_announced_once_and_the_first_is_n
         device(&server, BOB, dir.path(), "bob").await,
         InvitePolicy::Any,
     );
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     assert_eq!(bob.state().clients.len(), 3, "the records were saved");
     let read = bob.leaves_read();
     bob.sync().await.unwrap();
@@ -362,7 +362,7 @@ async fn a_second_basic_device_of_a_contact_is_announced_once_and_the_first_is_n
         device(&server, BOB, dir.path(), "bob").await,
         InvitePolicy::Any,
     );
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.sync().await.unwrap();
     assert!(client_of(&bob, &second).is_some(), "made again");
     assert_eq!(new_device_notices(&bob).len(), 1, "the notice's key");
@@ -433,7 +433,7 @@ async fn the_owner_is_told_of_their_own_new_did_webvh_device() {
             .unwrap();
     }
     let alice = Store::new(a1, InvitePolicy::Any);
-    alice.open_database().unwrap();
+    alice.open_database().await.unwrap();
     let room = {
         let mut agent = alice.agent().lock().await;
         let room = agent.host_room(&HostOptions::named("r")).await.unwrap();
@@ -515,7 +515,7 @@ async fn an_accepted_identity_rebinds_the_clients_without_a_commit() {
     let seq = bob.last_seq();
     let epochs = {
         let mut agent = bob.agent().lock().await;
-        agent.accept_identity(ALICE, None).unwrap();
+        agent.accept_identity(ALICE, None).await.unwrap();
         (agent.epoch(&one).unwrap(), agent.epoch(&two).unwrap())
     };
     bob.sync().await.unwrap();

@@ -234,10 +234,16 @@ async fn the_self_room_is_hidden_and_takes_self_state_ops_only_there() {
     assert!(rooms.contains(&ordinary), "{rooms}");
     assert!(!rooms.contains(&self_room), "{rooms}");
     // What the sync's transaction wrote.
-    let database = Database::open(
+    let database = mimid_agent_core::write_gate::WriteGate::of(
         &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
-        &user,
     )
+    .with_turn(|| {
+        Database::open(
+            &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
+            &user,
+        )
+    })
+    .await
     .unwrap();
     let table = database.load_self_state().unwrap();
     assert_eq!(table.len(), 1);

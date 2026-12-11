@@ -173,7 +173,7 @@ impl Frontend for FailingSaves {
 /// joining every invite, with a front end that fails saves on demand.
 async fn open_bob(server: &Server, dir: &Path) -> (Store, Arc<FailingSaves>) {
     let store = Store::new(agent(server, BOB, dir).await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     let saves = Arc::new(FailingSaves::default());
     store.add_frontend(Arc::clone(&saves) as Arc<dyn Frontend>);
     (store, saves)

@@ -135,7 +135,12 @@ async fn basic_credentials_log_in_and_only_basic_is_challenged_back() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
     let token = alice.token();
-    let (_, password) = alice.store_credentials().add("pidgin", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("pidgin", "cli")
+        .await
+        .unwrap();
     let shown = password.shown().to_owned();
     let get = async |authorization: String| {
         reqwest::Client::new()
@@ -207,7 +212,12 @@ async fn basic_credentials_log_in_and_only_basic_is_challenged_back() {
     // when it falls due. One sleep past that, then one request, rather
     // than a request every hundred milliseconds until a deadline: the
     // assertion is on the answer after the recheck is due.
-    alice.store_credentials().revoke("pidgin", "cli").unwrap();
+    alice
+        .store_credentials()
+        .await
+        .revoke("pidgin", "cli")
+        .await
+        .unwrap();
     let due = mimid_agent::CREDENTIAL_RECHECK + std::time::Duration::from_millis(100);
     tokio::time::sleep(due).await; // clock is the event: the cached credential's recheck falls due
     let refused = get(basic("alice", &shown)).await.status().as_u16();

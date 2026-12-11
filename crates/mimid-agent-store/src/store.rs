@@ -204,6 +204,10 @@ pub struct Store {
     state_lock: Arc<mimid_agent_core::StateLock>,
     /// This run's boot id ([`Store::boot`]).
     boot: crate::feed::Boot,
+    /// The database file's write gate (`mimid_agent_core::write_gate`):
+    /// a save waits for its turn here, without blocking the thread,
+    /// before it takes `file`.
+    gate: Arc<mimid_agent_core::write_gate::WriteGate>,
 }
 
 impl std::fmt::Debug for Store {
@@ -222,6 +226,7 @@ impl Store {
         let tenant = agent.tenant().clone();
         let database = agent.database_path().to_owned();
         let state_lock = agent.state_lock();
+        let gate = Arc::clone(agent.write_gate());
         let stream_wake = agent.stream_wake();
         let provider = agent.provider_handle();
         let backlog = agent.backlog_reader();
@@ -279,6 +284,7 @@ impl Store {
             stop: Mutex::new(None),
             links: OnceLock::new(),
             boot: crate::feed::new_boot(),
+            gate,
         }
     }
 
@@ -329,8 +335,11 @@ impl Store {
     ///
     /// The [`FileError`] of [`Database::open`] and [`Database::load`]. The
     /// database is then not used, and nothing is written.
-    pub fn open_database(&self) -> Result<(), FileError> {
+    pub async fn open_database(&self) -> Result<(), FileError> {
+        // Opening writes the schema: under a turn waited for here.
+        let turn = self.gate.turn().await;
         let mut database = Database::open(&self.database, &self.tenant)?;
+        drop(turn);
         if let Some(state) = database.load(&self.user)? {
             self.restore(state);
         }
@@ -426,6 +435,15 @@ impl Store {
                 result = Err(FileError::Frontend(e));
             }
         }
+        // The turn before the file's lock, which a writer takes under it
+        // (`mimid_agent_core::write_gate`), and only with a database:
+        // without one, the agent's acknowledgement takes its own.
+        let turn = if result.is_ok() && self.has_database() {
+            Some(self.gate.turn().await)
+        } else {
+            None
+        };
+        let mut acknowledge = None;
         if result.is_ok() {
             let state = self.has_database().then(|| self.state().clone());
             // Taken before the file's lock: the front ends' part reads the
@@ -454,11 +472,19 @@ impl Store {
                         crate::db::write_self_state(tx, user, &self_state).map(|_| ())
                     })
                     .map(|_| self_state.written()),
-                (_, _, Some((agent, receipt))) => {
-                    agent.acknowledge(receipt).map_err(FileError::Acknowledge)
+                (_, _, Some(delivered)) => {
+                    acknowledge = Some(delivered);
+                    Ok(())
                 }
                 _ => Ok(()),
             };
+        }
+        drop(turn);
+        if let Some((agent, receipt)) = acknowledge {
+            result = agent
+                .acknowledge(receipt)
+                .await
+                .map_err(FileError::Acknowledge);
         }
         if let Some(last) = self.feed().publish(changes) {
             // No receiver only means no subscriber.

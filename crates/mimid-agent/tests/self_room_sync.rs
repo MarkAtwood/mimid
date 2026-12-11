@@ -298,12 +298,16 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
         .look()
         .wake(wake)
         .until("bob in the room", async || {
-            drain(&mut bob, |bob, event| {
+            let mut invites = Vec::new();
+            drain(&mut bob, |_, event| {
                 if let Event::InviteArrived { number } = event {
-                    bob.join(number).unwrap();
+                    invites.push(number);
                 }
             })
             .await;
+            for number in invites {
+                bob.join(number).await.unwrap();
+            }
             if bob.rooms().iter().any(|r| r.uri == talk) {
                 Outcome::Ready(())
             } else {
@@ -544,12 +548,16 @@ async fn an_unblock_made_before_the_blocks_echo_lets_the_next_message_through() 
         .look()
         .wake(wake)
         .until("bob in the room", async || {
-            drain(&mut bob, |bob, event| {
+            let mut invites = Vec::new();
+            drain(&mut bob, |_, event| {
                 if let Event::InviteArrived { number } = event {
-                    bob.join(number).unwrap();
+                    invites.push(number);
                 }
             })
             .await;
+            for number in invites {
+                bob.join(number).await.unwrap();
+            }
             if bob.rooms().iter().any(|r| r.uri == talk) {
                 Outcome::Ready(())
             } else {

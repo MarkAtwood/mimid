@@ -242,11 +242,21 @@ async fn every_table_is_keyed_by_its_user_or_said_to_be_global() {
     .await
     .unwrap();
     let store = Store::new(agent, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     let path = store.database_path().to_owned();
     let user = store.tenant();
-    drop(Credentials::open(&path, user).unwrap());
-    drop(PushSubscriptions::open(&path, user).unwrap());
+    drop(
+        mimid_agent_core::write_gate::WriteGate::of(&path)
+            .with_turn(|| Credentials::open(&path, user))
+            .await
+            .unwrap(),
+    );
+    drop(
+        mimid_agent_core::write_gate::WriteGate::of(&path)
+            .with_turn(|| PushSubscriptions::open(&path, user))
+            .await
+            .unwrap(),
+    );
 
     let keys = keys(&Connection::open(&path).unwrap());
     let mut wrong = Vec::new();

@@ -370,6 +370,22 @@ process (`WriteGate::of`, by the file's canonical path): a writer takes
 a `Turn`, waiting behind every turn taken before it, writes, and lets
 it go.
 
+- **Waiting for a turn does not block a thread** (bead mimid-vc8m.12).
+  Async code awaits `WriteGate::turn()`, which joins the line and
+  yields until the turn comes, so the runtime's threads keep serving
+  IRC keepalives, HTTP and the live streams while a long transaction
+  ahead runs; the caller then writes synchronously under the turn and
+  drops it before its next await. The synchronous writes under it
+  (`WriteGate::begin`, `Agent::save`, `Logins::writing` and the rest)
+  take a turn within it without waiting. A blocking wait
+  (`WriteGate::enter`) is left for code with no await to take the turn
+  at, and must not run on a thread that drives async tasks: a build
+  with debug assertions panics there (tokio's own test of such a
+  thread decides), so a write path that missed its `turn().await`
+  fails its tests. The paths that block are the CLI's (run on a
+  thread of the blocking pool, or with no runtime) and synchronous
+  tests; the rest await.
+
 - **Where it is taken.** Where write transactions open, so a caller
   does not choose it: `WriteGate::begin` (an `IMMEDIATE` transaction
   under a turn) in the store's `Database` (`open`, `save_with`,
@@ -385,7 +401,20 @@ it go.
   schema and user row, OpenMLS's migrations, a new identity and the
   peer table. `Agent::acknowledge_in` writes in the store's transaction,
   under the store's turn. `users::single_user_at` (start of a
-  configured user, the CLI) takes a turn.
+  configured user, the CLI) takes a turn. Each of these is reached
+  from async code through an await of the turn: the agent's async
+  methods await it before each synchronous write (`Agent::turn`,
+  `save_now`, `transaction`), and its writes that were synchronous and
+  public (`join`, `acknowledge`, `accept_identity`, `forget_peer`,
+  `media_secret`, `mint_key_packages`, `record_published`,
+  `apply_key_package_list`) are async now; `Store::save` and
+  `Store::open_database` await it before the file's lock; `Credentials`
+  `add` and `revoke` and the push table's `key`, `server_key`,
+  `register` and `unregister` are async; the daemon awaits it around
+  the opens of `Logins`, the operator token, each user's credentials
+  and push table. A credential's last use (`Logins::note_used`, called
+  from synchronous login checks) is written at once if the turn is
+  free, else by a task of its own that awaits it.
 - **Why it cannot be skipped.** Every connection the daemon keeps on
   the file (each user's agent connection, store `Database`, `Logins`,
   `PushSubscriptions`) is watched (`WriteGate::watch`): SQLite's commit
@@ -395,9 +424,11 @@ it go.
   it rolls the write back, so a write path that forgets the gate fails
   its tests rather than racing. A release build lets the write commit
   (Mark, 2026-12-10): the gate is for fairness, and a path no test
-  reached should cost fairness, not the user's write. A turn is reentrant on its thread. Lock order: a
-  connection's own mutex first, the turn last; nothing taken under a
-  turn waits for anything a waiter at the gate holds.
+  reached should cost fairness, not the user's write. A turn is reentrant on its thread, for the task that
+  holds it. Lock order: the turn first, then a connection's own mutex
+  (it was the other way round while every wait blocked; a wait that
+  awaits cannot hold a mutex across it); nothing taken under a turn
+  waits for anything a waiter at the gate holds.
 - **No await but the database's under a turn.** `Turn` is neither
   `Send` nor `Sync`, so a spawned future cannot hold one across an
   `.await`; every turn is taken and dropped in synchronous code. The
@@ -452,9 +483,12 @@ it go.
   `crates/mimid-agent/tests/write_gate.rs` (two users sending at once
   through the daemon with both sync loops running: no busy wait, no
   write refused).
-- **Limitations.** A writer waits for its turn by blocking its thread,
-  as a SQLite call in the busy handler did; with every runtime worker
-  waiting, other tasks wait too, bounded by the transactions ahead.
+- **Limitations.** A blocking wait (`WriteGate::enter`) reached on a
+  runtime thread is a test failure with debug assertions and, in a
+  release build, blocks that thread as every wait did before bead
+  mimid-vc8m.12. A holder that awaited while holding the turn, which a
+  spawned future cannot do (`Turn` is not `Send`) but `block_on`'s
+  future or a `LocalSet` task could, would hold every writer behind it.
   The gate is per process. The store's round save is not split, so a
   large round holds the turn for its whole write. Measuring it under
   load is bead mimid-q13m.

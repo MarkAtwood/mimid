@@ -45,7 +45,7 @@ async fn room_with_bob(server: &Server, dir: &Path) -> (Agent, Agent, String) {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     common::sends(&mut alice, server, &room, "before", ALICE, &mut [&mut bob]).await;
     (alice, bob, room)
 }

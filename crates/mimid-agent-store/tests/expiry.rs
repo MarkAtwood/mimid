@@ -166,7 +166,7 @@ async fn open(server: &Server, user: &'static str, dir: &Path) -> (Store, Arc<Fa
     let name = user.rsplit('/').next().unwrap();
     let blobs = BlobStore::open(dir.join(format!("{name}-blobs"))).unwrap();
     let store = Store::new(agent(server, user, dir).await, InvitePolicy::Any).with_blobs(blobs);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     let saves = Arc::new(FailingSaves::default());
     store.add_frontend(Arc::clone(&saves) as Arc<dyn Frontend>);
     (store, saves)

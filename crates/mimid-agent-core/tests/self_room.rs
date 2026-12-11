@@ -79,9 +79,10 @@ async fn second_device(server: &Server, dir: &std::path::Path, enabled: bool) ->
 
 /// The `app_components` list of each of `n` KeyPackages `agent` mints, as
 /// a peer that fetched them would decode and verify them.
-fn key_package_lists(agent: &mut Agent, n: u32) -> Vec<Vec<u16>> {
+async fn key_package_lists(agent: &mut Agent, n: u32) -> Vec<Vec<u16>> {
     agent
         .mint_key_packages(n)
+        .await
         .unwrap()
         .into_iter()
         .map(|bytes| {
@@ -213,7 +214,10 @@ async fn a_second_device_finds_the_self_room_and_joins_it_by_external_commit() {
 
     // The marker went in the leaf of the external Commit only: no
     // KeyPackage of either device lists it (self-room.md §3.4).
-    for lists in [key_package_lists(&mut a1, 2), key_package_lists(&mut a2, 2)] {
+    for lists in [
+        key_package_lists(&mut a1, 2).await,
+        key_package_lists(&mut a2, 2).await,
+    ] {
         for list in lists {
             assert!(!list.is_empty(), "the lists are read");
             assert!(!list.contains(&MARKER), "{list:x?}");
@@ -297,7 +301,7 @@ async fn a_failed_join_in_the_pass_creates_nothing() {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
     // a1, with the self room off, records the room accepted and makes
     // no self room.
     assert_eq!(a1.join_own_rooms().await.unwrap(), Default::default());

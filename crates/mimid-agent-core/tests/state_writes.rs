@@ -123,7 +123,7 @@ async fn an_unchanged_state_is_not_written_before_a_transaction() {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
 
     // Steady state: the room is joined and a first message has been
     // through, so the next poll has nothing to set up.

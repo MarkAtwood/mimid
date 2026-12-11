@@ -282,6 +282,7 @@ impl Bob {
             Options::default().with_invites(InvitePolicy::Any),
         )
         .persisted()
+        .await
         .unwrap();
         let chat = Arc::new(chat);
         let mut dispatcher = Dispatcher::new();
@@ -719,7 +720,7 @@ async fn hosted(dir: &Path) -> Hosted {
             _ => None,
         })
         .await;
-        assert_eq!(device.join(number).unwrap(), room);
+        assert_eq!(device.join(number).await.unwrap(), room);
     }
     assert_eq!(hub_view(&server.hub, &room).await, (1, true));
     Hosted {

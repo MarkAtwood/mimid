@@ -74,7 +74,7 @@ async fn no_secret_of_the_network_transports_reaches_the_log() {
     .unwrap();
     let alice = Running::start(&config).await;
     let token = alice.token();
-    let (_, password) = alice.credentials.add("canary", "test").unwrap();
+    let (_, password) = alice.credentials.add("canary", "test").await.unwrap();
     let password = password.shown().to_owned();
     let wrong = format!("{password}x");
 

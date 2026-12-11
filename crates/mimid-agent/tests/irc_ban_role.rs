@@ -379,7 +379,9 @@ async fn ban_unban_and_role_outside_the_agents_process() {
     .unwrap();
     let alice = Running::start(&with_irc(alice_config.clone())).await;
     let bob = Running::start(&with_irc(config(&server, BOB, dir.path(), "any"))).await;
-    let names = DbNames::open(&dir.path().join(DATABASE_FILE)).unwrap();
+    let names = DbNames::open_async(&dir.path().join(DATABASE_FILE))
+        .await
+        .unwrap();
     let front_end = IrcFrontEnd::connect(
         mimid_frontend_client::Config::new(
             alice_config.state_dir.join(flow::SOCKET_NAME),

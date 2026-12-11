@@ -466,7 +466,9 @@ async fn local_housekeeping_outside_the_agents_process() {
     ))
     .unwrap();
     let bob = Running::start(&bob_config).await;
-    let names = DbNames::open(&dir.path().join(DATABASE_FILE)).unwrap();
+    let names = DbNames::open_async(&dir.path().join(DATABASE_FILE))
+        .await
+        .unwrap();
     let front_end = IrcFrontEnd::connect(
         mimid_frontend_client::Config::new(
             bob_config.state_dir.join(flow::SOCKET_NAME),

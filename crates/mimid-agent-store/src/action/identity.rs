@@ -171,7 +171,7 @@ impl Store {
         scid: Option<&str>,
     ) -> Result<IdentityAccepted, ActionError> {
         let mut agent = self.agent.lock().await;
-        let accepted = agent.accept_identity(user, scid)?;
+        let accepted = agent.accept_identity(user, scid).await?;
         let mut changes = Vec::new();
         self.after_accept(&accepted, &mut changes);
         drop(agent);
@@ -221,7 +221,7 @@ impl Store {
         }
         let mut changes = Vec::new();
         if presented.is_some() {
-            let accepted = agent.accept_identity(user, Some(scid))?;
+            let accepted = agent.accept_identity(user, Some(scid)).await?;
             self.after_accept(&accepted, &mut changes);
         }
         let changed = self.mark_person_verified(&contact, user, scid, &mut changes);
@@ -395,7 +395,7 @@ impl Store {
             (Some(Confirm::Verify { .. }), Some(code)) => {
                 if let Some(scid) = code.scid.as_deref() {
                     if code.presented {
-                        let answer = agent.accept_identity(user, Some(scid))?;
+                        let answer = agent.accept_identity(user, Some(scid)).await?;
                         self.after_accept(&answer, &mut changes);
                         accepted = true;
                     }

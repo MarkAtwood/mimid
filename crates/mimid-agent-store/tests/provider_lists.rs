@@ -150,9 +150,9 @@ async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> 
 }
 
 /// A store over `agent`, its records in the agent's database.
-fn store_over(agent: Agent, invites: InvitePolicy) -> Store {
+async fn store_over(agent: Agent, invites: InvitePolicy) -> Store {
     let store = Store::new(agent, invites);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 
@@ -195,7 +195,8 @@ async fn idle_syncs_list_no_chats() {
     let bob = store_over(
         device(&server, BOB, dir.path(), "bob").await,
         InvitePolicy::Any,
-    );
+    )
+    .await;
     bob.create_room(bob.new_key(), "r", &[]).await.unwrap();
     // The first sync lists: every notice is set when the stream opens.
     let before = sent(&bob, OpKind::ListChats);
@@ -227,7 +228,8 @@ async fn a_room_accepted_on_another_device_is_joined_after_changed() {
     let a2 = store_over(
         device(&server, ALICE, dir.path(), "a2").await,
         InvitePolicy::Any,
-    );
+    )
+    .await;
     sync(&a2).await;
     settle(&a2).await;
     let listed = sent(&a2, OpKind::ListChats);
@@ -264,7 +266,8 @@ async fn a_failed_chat_list_is_listed_again_at_the_next_sync() {
     let bob = store_over(
         device(&server, BOB, dir.path(), "bob").await,
         InvitePolicy::Any,
-    );
+    )
+    .await;
     sync(&bob).await;
     settle(&bob).await;
     bob.provider().mark_changed(Notice::Chat);
@@ -324,7 +327,8 @@ async fn a_reconnect_lists_the_chats_again() {
     let bob = store_over(
         device_at(&server, &url, BOB, dir.path(), "bob").await,
         InvitePolicy::Any,
-    );
+    )
+    .await;
     sync(&bob).await;
     settle(&bob).await;
     let before = sent(&bob, OpKind::ListChats);
@@ -406,10 +410,13 @@ impl AfterSync for CountKeyPackageLists {
 async fn idle_runner_turns_list_no_key_packages() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[BOB]).await;
-    let bob = Arc::new(store_over(
-        device(&server, BOB, dir.path(), "bob").await,
-        InvitePolicy::Any,
-    ));
+    let bob = Arc::new(
+        store_over(
+            device(&server, BOB, dir.path(), "bob").await,
+            InvitePolicy::Any,
+        )
+        .await,
+    );
     let counts = Arc::new(Mutex::new(Vec::new()));
     let (done, finished) = tokio::sync::oneshot::channel();
     let hooks = RunnerHooks::new().after(Box::new(CountKeyPackageLists {
@@ -447,10 +454,13 @@ async fn idle_runner_turns_list_no_key_packages() {
 async fn a_send_completes_while_a_key_package_publish_is_held() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[BOB]).await;
-    let bob = Arc::new(store_over(
-        device(&server, BOB, dir.path(), "bob").await,
-        InvitePolicy::Any,
-    ));
+    let bob = Arc::new(
+        store_over(
+            device(&server, BOB, dir.path(), "bob").await,
+            InvitePolicy::Any,
+        )
+        .await,
+    );
     let room = bob.new_key();
     bob.create_room(room.clone(), "r", &[]).await.unwrap();
     sync(&bob).await;
@@ -491,7 +501,7 @@ async fn a_send_completes_while_an_upload_is_held() {
         )
         .with_blobs(blobs),
     );
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     let room = bob.new_key();
     bob.create_room(room.clone(), "r", &[]).await.unwrap();
     sync(&bob).await;
@@ -536,7 +546,8 @@ async fn a_key_package_handed_out_is_topped_up_after_changed() {
     let bob = store_over(
         device(&server, BOB, dir.path(), "bob").await,
         InvitePolicy::Never,
-    );
+    )
+    .await;
     sync(&bob).await;
     for _ in 0..2 {
         bob.top_up_key_packages(2).await;
@@ -568,10 +579,13 @@ async fn a_key_package_handed_out_is_topped_up_after_changed() {
 /// (`InvitePolicy::FromAllowed`), in a room of his own, with alice's
 /// invite to another room left pending. The key of his own room.
 async fn bob_with_a_pending_invite(server: &Server, dir: &Path) -> (Arc<Store>, String) {
-    let bob = Arc::new(store_over(
-        device(server, BOB, dir, "bob").await,
-        InvitePolicy::FromAllowed,
-    ));
+    let bob = Arc::new(
+        store_over(
+            device(server, BOB, dir, "bob").await,
+            InvitePolicy::FromAllowed,
+        )
+        .await,
+    );
     let own = bob.new_key();
     bob.create_room(own.clone(), "own", &[]).await.unwrap();
     bob.top_up_key_packages(2).await;

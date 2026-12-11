@@ -51,7 +51,7 @@ async fn sent_expiry(options: StreamOptions) -> (u32, u64, u64) {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
 
     let file = OutgoingAttachment {
         content: b"%PDF-1.7 not really".to_vec(),

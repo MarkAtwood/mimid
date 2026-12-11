@@ -159,7 +159,7 @@ async fn old_epoch_event_before_welcome_join_is_skipped_quietly() {
         }
     }
 
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
     assert_eq!(bob.epoch(&room).unwrap(), join_epoch);
     // The join's replay: the old-epoch event is skipped without a
     // problem notice (poll_until fails on one), and the join epoch's

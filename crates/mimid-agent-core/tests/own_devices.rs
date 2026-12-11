@@ -46,7 +46,7 @@ async fn accept(bob: &mut Agent, server: &Server, room: &str) {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
 }
 
 #[tokio::test]
@@ -197,7 +197,7 @@ async fn a_new_device_joins_its_users_room_and_talks() {
     );
 
     // a1 accepts the second room; its next call records it, and a2 joins.
-    assert_eq!(a1.join(invite).unwrap(), pending);
+    assert_eq!(a1.join(invite).await.unwrap(), pending);
     catch_up(&mut bob, &a1, &server, &pending).await;
     let own = a1.join_own_rooms().await.unwrap();
     assert!(own.skipped.is_empty() && own.joined.is_empty(), "{own:?}");

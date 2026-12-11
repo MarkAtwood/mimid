@@ -1516,7 +1516,7 @@ pub async fn run<'a, C: Caller + Send>(
                 return None;
             };
             let by = caller.credential_label();
-            match credentials.revoke(name, &by) {
+            match credentials.revoke(name, &by).await {
                 Ok(info) => {
                     caller.say(&format!("revoked {}: its connections close now", info.name))
                 }
@@ -1829,7 +1829,7 @@ pub async fn run_for_socket(
         Some(Command::PasswordAdd(name)) => match caller.credentials() {
             Some(credentials) => {
                 let by = caller.credential_label();
-                match credentials.add(name, &by) {
+                match credentials.add(name, &by).await {
                     Ok((info, password)) => caller.say(&format!(
                         "app password {} made; it is shown once: {}",
                         info.name,

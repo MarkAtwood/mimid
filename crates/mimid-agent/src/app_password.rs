@@ -126,7 +126,7 @@ impl JmapHandler<Id> for Handler {
         Box::pin(async move {
             match which {
                 Which::Get => get(&credentials, &account, cx.args),
-                Which::Set => set(&credentials, &account, cx.args),
+                Which::Set => set(&credentials, &account, cx.args).await,
             }
         })
     }
@@ -228,7 +228,11 @@ fn get(credentials: &Credentials, account: &Id, args: Value) -> Result<HandlerOu
 }
 
 /// `AppPassword/set`.
-fn set(credentials: &Credentials, account: &Id, args: Value) -> Result<HandlerOutput, JmapError> {
+async fn set(
+    credentials: &Credentials,
+    account: &Id,
+    args: Value,
+) -> Result<HandlerOutput, JmapError> {
     let args = checked_args(account, SET, args)?;
     credentials.refresh().map_err(|e| unavailable(SET, &e))?;
     let before = credentials.list();
@@ -241,7 +245,7 @@ fn set(credentials: &Credentials, account: &Id, args: Value) -> Result<HandlerOu
             return Err(invalid(SET, "create must be an object"));
         };
         for (creation_id, properties) in create {
-            match add(credentials, properties) {
+            match add(credentials, properties).await {
                 Ok(object) => {
                     created.insert(creation_id.clone(), object);
                 }
@@ -281,7 +285,7 @@ fn set(credentials: &Credentials, account: &Id, args: Value) -> Result<HandlerOu
             let Value::String(id) = id else {
                 return Err(invalid(SET, "every id must be a string"));
             };
-            match revoke(credentials, &before, id) {
+            match revoke(credentials, &before, id).await {
                 Ok(()) => destroyed.push(Value::String(id.clone())),
                 Err(error) => {
                     not_destroyed.insert(id.clone(), error);
@@ -311,7 +315,7 @@ fn set(credentials: &Credentials, account: &Id, args: Value) -> Result<HandlerOu
 
 /// One `create`: the new credential's object, with its `secret` once, or
 /// a SetError.
-fn add(credentials: &Credentials, properties: &Value) -> Result<Value, Value> {
+async fn add(credentials: &Credentials, properties: &Value) -> Result<Value, Value> {
     let Value::Object(properties) = properties else {
         return Err(set_error("invalidProperties", "a create must be an object"));
     };
@@ -339,7 +343,7 @@ fn add(credentials: &Credentials, properties: &Value) -> Result<Value, Value> {
             }));
         }
     };
-    match credentials.add(name, CREATED_BY) {
+    match credentials.add(name, CREATED_BY).await {
         Ok((info, password)) => {
             let mut object = object(&info);
             if let Value::Object(map) = &mut object {
@@ -367,14 +371,18 @@ fn add(credentials: &Credentials, properties: &Value) -> Result<Value, Value> {
 }
 
 /// One `destroy`: revokes the credential with id `id`, or a SetError.
-fn revoke(credentials: &Credentials, before: &[CredentialInfo], id: &str) -> Result<(), Value> {
+async fn revoke(
+    credentials: &Credentials,
+    before: &[CredentialInfo],
+    id: &str,
+) -> Result<(), Value> {
     let Some(info) = before.iter().find(|info| object_id(info) == id) else {
         return Err(set_error("notFound", "no credential has that id"));
     };
     if info.revoked_at.is_some() {
         return Err(set_error("notFound", "that credential is revoked already"));
     }
-    match credentials.revoke(&info.name, CREATED_BY) {
+    match credentials.revoke(&info.name, CREATED_BY).await {
         Ok(_) => Ok(()),
         Err(error @ CredentialError::NoSuch(_)) => Err(set_error("notFound", error.to_string())),
         Err(error) => {

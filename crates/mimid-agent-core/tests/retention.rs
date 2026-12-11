@@ -124,7 +124,7 @@ async fn away_past_retention(loss: Loss) {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     alice.send_text(&room, "before").await.unwrap();
     let before = poll_until(&mut bob, &server, |e| match e {
         Event::Message(m) => Some(m.accepted_at),
@@ -252,7 +252,7 @@ async fn a_room_that_refuses_the_rejoin_is_left_for_a_new_invite() {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     bob.poll().await.unwrap();
     drop(bob);
     // A Commit bob misses: carol is added.
@@ -332,7 +332,7 @@ async fn a_device_that_missed_its_kick_does_not_rejoin() {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     bob.poll().await.unwrap();
     drop(bob);
     // The kick bob misses.

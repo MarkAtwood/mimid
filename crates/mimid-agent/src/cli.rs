@@ -72,6 +72,35 @@ pub enum CliError {
     /// (`setup ca`).
     #[error(transparent)]
     Tls(#[from] crate::tls::TlsError),
+    /// No runtime could be started for a write that waits for the
+    /// database's write gate.
+    #[error("starting a runtime for the command")]
+    Runtime(#[source] std::io::Error),
+}
+
+/// Runs `future`, a step of a command that waits for the database's
+/// write gate without blocking a runtime (`mimid_agent_core::write_gate`),
+/// to its end from this synchronous code: on the program's runtime, from
+/// the thread of the blocking pool `main` runs the command on, or on a
+/// runtime of its own where there is none (a test).
+///
+/// # Errors
+///
+/// [`CliError::Runtime`] if a runtime of its own cannot be started.
+///
+/// # Panics
+///
+/// On a thread that runs async tasks, as `Handle::block_on` does: the
+/// commands are run from `spawn_blocking`.
+fn finish<F: std::future::Future>(future: F) -> Result<F::Output, CliError> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => Ok(runtime.block_on(future)),
+        Err(_) => Ok(tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(CliError::Runtime)?
+            .block_on(future)),
+    }
 }
 
 /// The credential table of `config`'s agent, opened as the CLI opens it:
@@ -118,7 +147,7 @@ pub fn app_password(config: &Config, args: &[String], out: &mut dyn Write) -> Re
         }
         ["add", name] => {
             let credentials = open_credentials(config)?;
-            let (info, password) = credentials.add(name, "cli")?;
+            let (info, password) = finish(credentials.add(name, "cli"))??;
             writeln!(out, "App password {:?} made. It is shown once:", info.name)?;
             writeln!(out)?;
             writeln!(out, "    {}", password.shown())?;
@@ -131,7 +160,7 @@ pub fn app_password(config: &Config, args: &[String], out: &mut dyn Write) -> Re
         }
         ["revoke", name] => {
             let credentials = open_credentials(config)?;
-            let info = credentials.revoke(name, "cli")?;
+            let info = finish(credentials.revoke(name, "cli"))??;
             writeln!(
                 out,
                 "Revoked {:?}; a running agent closes its sessions within a few seconds.",
@@ -255,7 +284,7 @@ pub fn setup(
                 return Ok(());
             };
             let credentials = open_credentials(config)?;
-            let (info, password) = credentials.add(device, "setup")?;
+            let (info, password) = finish(credentials.add(device, "setup"))??;
             let nick = local_part(&config.user_uri);
             let (host, port, tls) = match irc.listen_tls {
                 Some(addr) => (

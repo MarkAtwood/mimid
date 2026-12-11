@@ -152,7 +152,7 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
 /// bob: his store over his agent, the records in the agent's database.
 async fn open_bob(server: &Server, dir: &Path) -> Store {
     let store = Store::new(agent(server, BOB, dir).await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 
@@ -212,7 +212,7 @@ async fn join_invite(agent: &mut Agent, server: &Server) -> String {
     loop {
         let events = agent.poll().await.unwrap();
         if let Some(invite) = agent.invites().first() {
-            return agent.join(invite.number).unwrap();
+            return agent.join(invite.number).await.unwrap();
         }
         if events.is_empty() {
             watch.next("an invite").await;

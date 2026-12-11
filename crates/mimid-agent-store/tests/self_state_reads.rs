@@ -151,7 +151,7 @@ async fn device(server: &Server, dir: &Path, name: &str, share: bool, delay: Dur
     let mut agent = agent(server, ALICE, dir, name).await;
     agent.set_self_room_enabled(true);
     let store = Store::new(agent, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store.set_share_reads(share);
     store.set_read_sync_delay(delay);
     // A snapshot for a new leaf goes at the sync that sees it, not at
@@ -168,7 +168,7 @@ async fn bob(server: &Server, dir: &Path) -> Store {
         .await
         .unwrap();
     let store = Store::new(agent(server, BOB, dir, "bob").await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 

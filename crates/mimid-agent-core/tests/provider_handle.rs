@@ -122,18 +122,19 @@ async fn a_key_package_published_after_the_list_was_asked_for_is_kept() {
     agent.publish_key_packages(2).await.unwrap();
     let before = handle.key_package_ids().await.unwrap();
     assert_eq!(before.ids().len(), 2);
-    for bytes in agent.mint_key_packages(1).unwrap() {
+    for bytes in agent.mint_key_packages(1).await.unwrap() {
         let published = handle.publish_key_package(&bytes).await.unwrap();
         assert_eq!(published.sequence, 3);
         assert!(!before.ids().contains(&published.id));
         agent
             .record_published(published.id, published.sequence)
+            .await
             .unwrap();
     }
-    assert_eq!(agent.apply_key_package_list(before).unwrap(), 3);
+    assert_eq!(agent.apply_key_package_list(before).await.unwrap(), 3);
     let after = handle.key_package_ids().await.unwrap();
     assert_eq!(after.ids().len(), 3);
-    assert_eq!(agent.apply_key_package_list(after).unwrap(), 3);
+    assert_eq!(agent.apply_key_package_list(after).await.unwrap(), 3);
     agent.close().await;
 }
 

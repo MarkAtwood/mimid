@@ -283,10 +283,11 @@ impl AgentChat {
     /// database fails, and [`PersistError::Malformed`] if it is not a
     /// store this version reads for this account. A store that cannot be
     /// read is never replaced.
-    pub fn persisted(self) -> Result<Self, PersistError> {
+    pub async fn persisted(self) -> Result<Self, PersistError> {
         let path = self.store.database_path().to_owned();
         self.store
             .open_database()
+            .await
             .map_err(|e| file_error(&path, e))?;
         self.load_records(&path)?;
         Ok(self)

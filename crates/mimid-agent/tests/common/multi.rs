@@ -62,10 +62,12 @@ pub struct Enrolled {
 /// Makes the rows of `users` in the database under `dir`, as enrolment
 /// will: the first as a database of one user is made, the rest added
 /// beside it; each with an app password.
-pub fn enrol(server: &Server, dir: &Path, users: &[&str]) -> Vec<Enrolled> {
+pub async fn enrol(server: &Server, dir: &Path, users: &[&str]) -> Vec<Enrolled> {
     let path = database(dir);
+    let gate = mimid_agent_core::write_gate::WriteGate::of(&path);
     let mut enrolled = Vec::new();
     for (i, user) in users.iter().enumerate() {
+        let turn = gate.turn().await;
         let tenant = if i == 0 {
             mimid_agent_core::users::single_user_at(&path, user, &server.tokens[*user]).unwrap()
         } else {
@@ -77,7 +79,8 @@ pub fn enrol(server: &Server, dir: &Path, users: &[&str]) -> Vec<Enrolled> {
             .unwrap()
         };
         let credentials = Credentials::open(&path, &tenant).unwrap();
-        let (_, secret) = credentials.add("phone", "test").unwrap();
+        drop(turn);
+        let (_, secret) = credentials.add("phone", "test").await.unwrap();
         enrolled.push(Enrolled {
             tenant,
             password: secret.shown().to_owned(),

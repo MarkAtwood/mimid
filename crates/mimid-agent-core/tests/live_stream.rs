@@ -127,7 +127,7 @@ async fn devices_of_one_user_with_their_own_tokens_are_on_the_stream_at_once() {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     // Records the room as accepted, so a2 joins it.
     a1.join_own_rooms().await.unwrap();
     let mut a2 = device_with_token(
@@ -191,7 +191,7 @@ async fn after_a_barrier_one_poll_has_every_message_stored_before_it() {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     catch_up(&mut bob, &alice, &server, &room).await;
 
     for text in ["one", "two", "three"] {
@@ -275,7 +275,7 @@ async fn no_gap_and_no_duplicate_across_reconnects() {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     bob.poll().await.unwrap();
 
     drop(bob);
@@ -316,7 +316,7 @@ async fn no_gap_and_no_duplicate_across_reconnects() {
             break;
         }
         let progressed = !events.is_empty();
-        bob.acknowledge(receipt).unwrap();
+        bob.acknowledge(receipt).await.unwrap();
         if progressed {
             continue;
         }
@@ -522,7 +522,7 @@ async fn a_lost_message_state_resumes_after_the_last_handled_message() {
             _ => None,
         })
         .await;
-        bob.join(number).unwrap();
+        bob.join(number).await.unwrap();
         alice.send_text(&room, "before").await.unwrap();
         poll_until(&mut bob, &server, |e| match e {
             Event::Message(m) if m.text.as_deref() == Some("before") => Some(()),

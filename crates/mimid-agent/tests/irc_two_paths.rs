@@ -89,7 +89,7 @@ impl Remote {
     /// Connects to `config`'s daemon's socket with `token`, its names in
     /// `dir`, and serves on a free loopback port.
     async fn start(config: &Config, token: &str, dir: &Path) -> Self {
-        let names = DbNames::open(&dir.join(DATABASE_FILE)).unwrap();
+        let names = DbNames::open_async(&dir.join(DATABASE_FILE)).await.unwrap();
         let irc = IrcFrontEnd::connect(
             mimid_frontend_client::Config::new(
                 config.state_dir.join(flow::SOCKET_NAME),

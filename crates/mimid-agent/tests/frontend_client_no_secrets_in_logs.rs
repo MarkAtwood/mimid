@@ -74,7 +74,7 @@ async fn no_secret_of_the_frontend_client_reaches_the_log() {
     let path = config.state_dir.join(flow::SOCKET_NAME);
     let alice = Running::start(&config).await;
     let token = alice.token();
-    let (_, password) = alice.credentials.add("canary", "test").unwrap();
+    let (_, password) = alice.credentials.add("canary", "test").await.unwrap();
     let password = password.shown().to_owned();
     let wrong = format!("{password}x");
 

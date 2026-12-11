@@ -157,6 +157,7 @@ impl Client {
             Options::default(),
         )
         .persisted()
+        .await
         .unwrap();
         let chat = Arc::new(chat);
         let mut dispatcher = Dispatcher::new();
@@ -258,7 +259,7 @@ async fn carol_until(
     let mut watch = server.changes.watch_agent(carol);
     loop {
         let (events, receipt) = carol.receive().await.unwrap();
-        carol.acknowledge(receipt).unwrap();
+        carol.acknowledge(receipt).await.unwrap();
         let progressed = !events.is_empty();
         for event in events {
             if let Event::Message(message) = event {
@@ -266,7 +267,7 @@ async fn carol_until(
             }
         }
         for invite in carol.invites() {
-            carol.join(invite.number).unwrap();
+            carol.join(invite.number).await.unwrap();
         }
         if done(carol, seen) {
             return;

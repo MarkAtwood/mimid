@@ -36,6 +36,15 @@ const DAVE: &str = "mimi://c.example/u/dave";
 /// The agent's database file in a test's state directory.
 const AGENT_FILE: &str = "mimid.sqlite";
 
+/// Runs `future` to its end on a runtime of its own: the tests here are
+/// synchronous.
+fn now<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
 /// Which store.
 /// The row of the user of the agent database at `path`, made if missing,
 /// as the agent makes it before the store opens.
@@ -362,14 +371,14 @@ fn push_subscriptions_survive_a_restart() {
         let names = loaded(kind.open(dir.path()), &mut state);
         let push = names.push_subscriptions().expect("push tables");
         let keys = BTreeMap::from([("auth".to_owned(), "a".to_owned())]);
-        push.register(&Subscription::new(
+        now(push.register(&Subscription::new(
             "irc",
             "https://push.example/1",
             keys,
             Value::Null,
-        ))
+        )))
         .unwrap();
-        let key = push.key("irc-vapid", || Ok(vec![1, 2, 3])).unwrap();
+        let key = now(push.key("irc-vapid", || Ok(vec![1, 2, 3]))).unwrap();
         drop((names, push));
 
         let mut state = kind.restart(dir.path(), &state);
@@ -378,9 +387,7 @@ fn push_subscriptions_survive_a_restart() {
         let listed = push.list("irc").unwrap();
         assert_eq!(listed.len(), 1, "{kind:?}");
         assert_eq!(listed[0].endpoint, "https://push.example/1");
-        let again = push
-            .key("irc-vapid", || Err("made again".to_owned()))
-            .unwrap();
+        let again = now(push.key("irc-vapid", || Err("made again".to_owned()))).unwrap();
         assert_eq!(again, key, "{kind:?}");
     }
 }
@@ -401,7 +408,7 @@ fn two_instances_name_independently() {
             .unwrap();
         let mut first = loaded(kept, &mut state);
         first.note_system_shown(&mut state, "credential:1", 5);
-        first
+        now(first
             .push_subscriptions()
             .unwrap()
             .register(&Subscription::new(
@@ -409,8 +416,8 @@ fn two_instances_name_independently() {
                 "https://push.example/first",
                 BTreeMap::new(),
                 Value::Null,
-            ))
-            .unwrap();
+            )))
+        .unwrap();
 
         // The neighbour gets the records as the agent sends them to a
         // front end out of process, which is what it is.

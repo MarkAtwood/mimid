@@ -155,7 +155,12 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
     drop(irc);
 
     // Another login (an app password): every notice the Chat holds.
-    let (_, password) = alice.store_credentials().add("phone", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("phone", "cli")
+        .await
+        .unwrap();
     // With an app password the nick is the username, so it is the user's
     // name (bead mimid-vc8m.5).
     let (mut phone, _) = Irc::register(addr, password.shown(), "alice", &CAPS).await;
@@ -292,7 +297,12 @@ async fn no_password_is_shown_or_kept_in_the_system_chat() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
     let alice = Running::start(&with_irc(dir.path(), &server)).await;
-    let (_, password) = alice.store_credentials().add("laptop", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("laptop", "cli")
+        .await
+        .unwrap();
     let secret = password.shown().to_owned();
     alice.store.tell_reachability(false).await;
 

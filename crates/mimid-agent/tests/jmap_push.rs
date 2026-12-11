@@ -93,7 +93,7 @@ impl Pushes {
         let service = FakePushService::start(201).await;
         let pushes = bob.pushes.as_ref().expect("JMAP push is on by default");
         let row = pushes.list("jmap").unwrap().pop().expect("bob's row");
-        pushes.unregister("jmap", &row.endpoint).unwrap();
+        pushes.unregister("jmap", &row.endpoint).await.unwrap();
         pushes
             .register(&Subscription::new(
                 "jmap",
@@ -101,6 +101,7 @@ impl Pushes {
                 row.keys.clone(),
                 row.ext.clone(),
             ))
+            .await
             .unwrap();
 
         let contact = a.create("ChatContact", json!({"identity": BOB})).await;

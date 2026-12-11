@@ -63,7 +63,7 @@ async fn chat_named(client: &Client, name: &str) -> String {
 async fn a_login_reaches_its_own_users_data_only() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let config = table_config(
@@ -146,7 +146,7 @@ async fn a_login_reaches_its_own_users_data_only() {
 async fn connections_of_one_user_share_its_store_and_no_other_user_sees_them() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let config = table_config(
@@ -236,7 +236,7 @@ async fn connections_of_one_user_share_its_store_and_no_other_user_sees_them() {
 async fn two_users_writing_at_once_do_not_fail_for_a_busy_database() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let config = table_config(&server, dir.path(), "");
@@ -301,7 +301,7 @@ async fn the_front_end_socket_refuses_its_hello_with_several_users() {
 
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, _bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, _bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let config = table_config(&server, dir.path(), "[frontend]\nenabled = true\n");
@@ -347,7 +347,7 @@ async fn the_front_end_socket_refuses_its_hello_with_several_users() {
 async fn a_disabled_user_is_not_run_and_no_enabled_user_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let path = database(dir.path());
@@ -414,7 +414,7 @@ async fn dumped(config: &Config, words: &[&str]) -> Result<Vec<Value>, String> {
 async fn dump_and_danger_name_their_user_with_several() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let config = table_config(&server, dir.path(), "[self_room]\nenabled = false\n");

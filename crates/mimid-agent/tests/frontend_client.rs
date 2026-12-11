@@ -639,7 +639,7 @@ async fn the_authenticator_checks_at_the_agent() {
     let alice = Running::start(&config).await;
     let seen = Arc::new(Seen::default());
     let client = connect(&socket_path(&config), &alice.token(), &seen).await;
-    let (user, password) = alice.credentials.add("user", "test").unwrap();
+    let (user, password) = alice.credentials.add("user", "test").await.unwrap();
     let password = password.shown().to_owned();
 
     let login = client.check_plain(password.as_bytes(), None).await.unwrap();
@@ -698,7 +698,7 @@ async fn the_authenticator_checks_at_the_agent() {
 
     // A revocation, pushed by the agent, ticks the watch.
     let mut changes = client.changes();
-    alice.credentials.revoke("user", "test").unwrap();
+    alice.credentials.revoke("user", "test").await.unwrap();
     tokio::time::timeout(WAIT, changes.changed())
         .await
         .expect("the revocation is told")

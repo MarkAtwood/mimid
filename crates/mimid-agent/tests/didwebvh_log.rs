@@ -27,6 +27,27 @@ use mimid_agent_core::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
 use mimid_agent_core::{Agent, AgentConfig};
 use serde_json::{Value, json};
 
+/// How long a wait for a sync round may take before the test fails.
+/// Not a guess at when the round has come: each wait ends on the round
+/// itself, and this bound only turns a round that never comes (a sync
+/// task that died, a turn never given back) into a failure that names
+/// what was awaited, where it would otherwise hang the run (bead
+/// mimid-vc8m.12, whose sync task once died on a blocking wait for the
+/// write gate's turn).
+const NO_ROUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The next sync round of a runner whose `rounds` are followed, or a
+/// failure naming `what` once [`NO_ROUND`] has passed without one.
+async fn next_round(
+    what: &str,
+    rounds: &mut tokio::sync::watch::Receiver<mimid_agent_store::runner::SyncRound>,
+) {
+    match tokio::time::timeout(NO_ROUND, rounds.changed()).await {
+        Ok(changed) => changed.unwrap(),
+        Err(_) => panic!("no sync round in {NO_ROUND:?} while waiting for {what}"),
+    }
+}
+
 /// The configuration of a daemon named `name` for `user`, as
 /// `common::config`, with `extra` appended (a `[did_webvh]` table).
 fn config(server: &Server, user: &'static str, dir: &Path, name: &str, extra: &str) -> Config {
@@ -331,7 +352,7 @@ where
         }
         let number = rounds.borrow().number;
         eprintln!("waiting for {what}: {number} sync rounds so far");
-        rounds.changed().await.unwrap();
+        next_round(what, &mut rounds).await;
     }
 }
 
@@ -384,7 +405,7 @@ async fn the_log_file_is_taken_when_written_without_waiting_for_a_turn() {
     let whole = log.did_log();
     let mut rounds = d.store.sync_rounds();
     std::fs::write(&file, &whole[..whole.len() - 10]).unwrap();
-    rounds.changed().await.unwrap();
+    next_round("the round the cut log wakes", &mut rounds).await;
     let (status, answer) = post_log(&d, &v2).await;
     assert_eq!((status, answer["unchanged"].clone()), (200, json!(true)));
     std::fs::write(&file, &whole).unwrap();

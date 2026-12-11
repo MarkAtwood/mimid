@@ -186,7 +186,7 @@ async fn a_credential_that_cannot_be_committed_is_proposed_and_another_member_co
         _ => None,
     })
     .await;
-    alice.join(number).unwrap();
+    alice.join(number).await.unwrap();
     let epoch = bob.epoch(&room).unwrap();
 
     // alice's controller writes a newer log; her Commit cannot be built.
@@ -279,7 +279,7 @@ async fn a_revocation_proposed_by_the_user_is_committed_by_another_member() {
             _ => None,
         })
         .await;
-        device.join(number).unwrap();
+        device.join(number).await.unwrap();
     }
     let alice_keys = |bob: &Agent| -> Vec<Option<String>> {
         bob.clients(&room)

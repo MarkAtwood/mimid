@@ -46,7 +46,7 @@ async fn a_lost_device_is_forgotten() {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     // Records the room as accepted, so a2 joins it.
     a1.join_own_rooms().await.unwrap();
 

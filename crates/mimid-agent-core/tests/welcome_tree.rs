@@ -181,7 +181,7 @@ async fn oversized_welcome_is_joined_with_the_fetched_tree() {
         })
         .await;
         assert_eq!(bob.inviter(number).unwrap(), ALICE);
-        assert_eq!(bob.join(number).unwrap(), room);
+        assert_eq!(bob.join(number).await.unwrap(), room);
         assert_agreement(&room, bob, &alice);
     }
 

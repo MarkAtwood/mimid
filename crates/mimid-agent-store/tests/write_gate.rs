@@ -167,11 +167,14 @@ struct Shared {
 }
 
 impl Shared {
-    fn make(server: &Server, dir: &Path) -> Self {
+    async fn make(server: &Server, dir: &Path) -> Self {
         let dir = dir.join("shared");
         let lock = Arc::new(StateLock::take_dir(&dir, WorldAccess::default()).unwrap());
         let path = dir.join(DATABASE_FILE);
-        let bob = mimid_agent_core::users::single_user_at(&path, BOB, &server.tokens[BOB]).unwrap();
+        let bob = mimid_agent_core::write_gate::WriteGate::of(&path)
+            .with_turn(|| mimid_agent_core::users::single_user_at(&path, BOB, &server.tokens[BOB]))
+            .await
+            .unwrap();
         let carol = mimid_agent_core::users::add(
             &rusqlite::Connection::open(&path).unwrap(),
             CAROL,
@@ -201,7 +204,7 @@ impl Shared {
         .await
         .unwrap();
         let store = Store::new(agent, InvitePolicy::Any);
-        store.open_database().unwrap();
+        store.open_database().await.unwrap();
         store
     }
 }
@@ -311,7 +314,7 @@ async fn count_deliveries(store: &Store) -> Arc<AtomicUsize> {
 async fn a_backlog_is_applied_in_fewer_transactions_than_deliveries() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
-    let shared = Shared::make(&server, dir.path());
+    let shared = Shared::make(&server, dir.path()).await;
     let bob = shared.open(&server, BOB, &shared.bob).await;
     let mut alice = Agent::open(config(&server, ALICE, dir.path().join("alice")))
         .await
@@ -345,9 +348,12 @@ async fn a_backlog_is_applied_in_fewer_transactions_than_deliveries() {
 async fn another_users_write_waits_for_one_delivery_not_the_backlog() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
-    let shared = Shared::make(&server, dir.path());
+    let shared = Shared::make(&server, dir.path()).await;
     let bob = shared.open(&server, BOB, &shared.bob).await;
-    let carol = Credentials::open(&shared.path(), &shared.carol).unwrap();
+    let carol = mimid_agent_core::write_gate::WriteGate::of(&shared.path())
+        .with_turn(|| Credentials::open(&shared.path(), &shared.carol))
+        .await
+        .unwrap();
     let mut alice = Agent::open(config(&server, ALICE, dir.path().join("alice")))
         .await
         .unwrap();
@@ -383,7 +389,12 @@ async fn another_users_write_waits_for_one_delivery_not_the_backlog() {
                 let turns = Arc::clone(&gate);
                 *writer.lock().unwrap() = Some(std::thread::spawn(move || {
                     let turn = turns.enter();
-                    carol.add("carols-phone", "the test").unwrap();
+                    // Under the turn this thread holds: a turn within it.
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(carol.add("carols-phone", "the test"))
+                        .unwrap();
                     let at = seen.load(Ordering::SeqCst);
                     drop(turn);
                     at
@@ -416,7 +427,7 @@ async fn another_users_write_waits_for_one_delivery_not_the_backlog() {
 async fn a_crash_mid_batch_loses_nothing_acknowledged_and_applies_nothing_twice() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
-    let shared = Shared::make(&server, dir.path());
+    let shared = Shared::make(&server, dir.path()).await;
     let mut bob = shared.open(&server, BOB, &shared.bob).await;
     let mut alice = Agent::open(config(&server, ALICE, dir.path().join("alice")))
         .await
@@ -449,7 +460,7 @@ async fn a_crash_mid_batch_loses_nothing_acknowledged_and_applies_nothing_twice(
 async fn a_failed_delivery_mid_batch_keeps_the_ones_before_it_and_repeats_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
-    let shared = Shared::make(&server, dir.path());
+    let shared = Shared::make(&server, dir.path()).await;
     let bob = shared.open(&server, BOB, &shared.bob).await;
     let mut alice = Agent::open(config(&server, ALICE, dir.path().join("alice")))
         .await

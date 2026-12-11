@@ -7,10 +7,22 @@
 //! in its busy handler, which polls with sleeps and serves no one in
 //! order: a user whose sync loop commits again the moment it commits can
 //! keep another user's send waiting for a whole backlog. The gate puts
-//! the agent's writers in one line instead. A writer takes a [`Turn`]
-//! ([`WriteGate::enter`]), which waits, in the order the writers came,
-//! for every turn taken before it; the transaction runs under the turn;
-//! dropping the turn hands the gate to the next writer.
+//! the agent's writers in one line instead. A writer waits for a
+//! [`Turn`], in the order the writers came, behind every turn taken
+//! before it; the transaction runs under the turn; dropping the turn
+//! hands the gate to the next writer.
+//!
+//! **Waiting does not block a thread** (bead mimid-vc8m.12). Async code
+//! awaits [`WriteGate::turn`], which yields until the turn comes, so the
+//! runtime's threads go on serving every other task while a long
+//! transaction ahead runs; it then writes synchronously and drops the
+//! turn before its next await. The synchronous writes under that turn
+//! ([`WriteGate::begin`], the agent's `save`) take a turn within it,
+//! which does not wait. [`WriteGate::enter`] waits by blocking, for code
+//! with no await to take the turn at (the CLI, on a thread of the
+//! blocking pool; synchronous tests); on a thread that runs async tasks
+//! a build with debug assertions aborts there, so a write path that
+//! missed its `turn().await` fails its tests.
 //!
 //! **Where the gate is taken.** Where a write transaction is opened, so
 //! a caller cannot forget it: [`WriteGate::begin`] opens an `IMMEDIATE`
@@ -43,24 +55,32 @@
 //!
 //! # Limitations
 //!
-//! - A writer waits for its turn by blocking its thread, as a SQLite call
-//!   waiting on the busy handler does. On a runtime whose every worker
-//!   thread is waiting, other tasks wait too, for as long as the
-//!   transactions ahead take; no turn is held across an await, so that
-//!   is bounded by the database's own work.
+//! - A blocking wait ([`WriteGate::enter`]) reached on a thread that runs
+//!   async tasks aborts a build with debug assertions; a release build
+//!   blocks the thread there, as every wait did before bead
+//!   mimid-vc8m.12, other tasks on it waiting as long as the
+//!   transactions ahead take.
+//! - A turn held across an `.await` holds every writer behind it. A
+//!   spawned future cannot ([`Turn`] is not `Send`); the future given to
+//!   `block_on` or a `LocalSet` task could, and nothing stops it.
 //! - The gate is per process. Two processes writing the file (the daemon
 //!   and `danger`) are ordered by SQLite alone.
-//! - A turn is reentrant on its thread: a write made under a turn already
-//!   held is part of that turn, as a nested savepoint is part of its
-//!   transaction.
+//! - A turn is reentrant for the task holding it, on its thread: a write
+//!   made under a turn already held is part of that turn, as a nested
+//!   savepoint is part of its transaction.
+//! - Lock order: the turn first, then a connection's own mutex. A wait
+//!   that awaits cannot hold a mutex across it, and a blocking one must
+//!   not either.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
@@ -126,18 +146,45 @@ pub fn busy_waits() -> u64 {
 pub struct WriteGate {
     path: PathBuf,
     queue: Mutex<Queue>,
-    /// Signalled when the turn moves and when a writer joins the queue.
+    /// Signalled when the turn moves and when a writer joins or leaves
+    /// the queue ([`WriteGate::until_waiting`]).
     moved: Condvar,
+}
+
+/// Who holds a turn: a thread, and on it the tokio task that took the
+/// turn, if a task did. A turn is never held across an `.await`, so while
+/// it is held no other task runs on its thread; the task is kept so that
+/// one that does run there (a holder that awaited, on a runtime that let
+/// it) is not taken for the holder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Holder {
+    thread: ThreadId,
+    task: Option<tokio::task::Id>,
+}
+
+impl Holder {
+    fn current() -> Self {
+        Self {
+            thread: thread::current().id(),
+            task: tokio::task::try_id(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Queue {
     /// The ticket the next writer to come gets.
     next: u64,
-    /// The ticket whose turn it is.
+    /// The ticket whose turn it is: held, or not yet taken up by its
+    /// writer.
     serving: u64,
-    /// The thread holding the turn, and how many turns it holds.
-    holder: Option<(ThreadId, usize)>,
+    /// Who holds the turn, and how many turns it holds.
+    holder: Option<(Holder, usize)>,
+    /// Tickets after `serving` whose writers stopped waiting (an async
+    /// wait that was dropped): passed over when the turn reaches them.
+    abandoned: BTreeSet<u64>,
+    /// How to wake each waiting writer, by ticket.
+    wakers: HashMap<u64, Waker>,
     /// Write transactions committed under a turn on a watched connection.
     commits: u64,
     /// Write transactions caught committing outside a turn (rolled back
@@ -146,18 +193,29 @@ struct Queue {
 }
 
 impl Queue {
-    fn held_by(&self, thread: ThreadId) -> bool {
-        self.holder.is_some_and(|(holder, _)| holder == thread)
+    fn held_by(&self, holder: Holder) -> bool {
+        self.holder.is_some_and(|(held, _)| held == holder)
     }
 
-    /// Writers whose tickets are taken and whose turn has not come.
+    /// Writers whose tickets are taken and whose turn has not come, or
+    /// has come and is not yet taken up.
     fn waiting(&self) -> u64 {
-        let queued = self.next - self.serving;
+        let queued = self.next - self.serving - self.abandoned.len() as u64;
         if self.holder.is_some() {
             queued.saturating_sub(1)
         } else {
             queued
         }
+    }
+
+    /// Moves the turn to the next ticket still waiting; returns how to
+    /// wake its writer.
+    fn advance(&mut self) -> Option<Waker> {
+        self.serving += 1;
+        while self.abandoned.remove(&self.serving) {
+            self.serving += 1;
+        }
+        self.wakers.remove(&self.serving)
     }
 }
 
@@ -178,6 +236,62 @@ fn canonical(path: &Path) -> PathBuf {
     match (std::fs::canonicalize(dir), path.file_name()) {
         (Ok(dir), Some(name)) => dir.join(name),
         _ => path.to_path_buf(),
+    }
+}
+
+/// What [`refuse_async_thread`] says before it ends the process.
+#[cfg(debug_assertions)]
+const ON_AN_ASYNC_THREAD: &str = "a blocking wait for the write gate's turn on a thread that runs \
+     async tasks: await WriteGate::turn before this write";
+
+/// Ends the process, in a build with debug assertions, on a thread that
+/// drives async tasks (a tokio worker, or a thread in
+/// `Runtime::block_on`): there a blocking wait for the turn would stop
+/// every task the thread runs. Tokio's own test of that is what decides:
+/// its blocking receive refuses such a thread and takes any other,
+/// `spawn_blocking`'s and `block_in_place`'s included. It aborts rather
+/// than panics: a panic in a spawned task ends only the task, and a test
+/// waiting for what the task would have done then waits for ever (a
+/// missed call site hung a whole test run so). The message, the
+/// caller's place and a backtrace go to standard error first. A release
+/// build does not test, and blocks the thread.
+#[track_caller]
+fn refuse_async_thread() {
+    #[cfg(debug_assertions)]
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let (ready, probe) = tokio::sync::oneshot::channel::<()>();
+        let _ = ready.send(());
+        let refused =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe.blocking_recv()))
+                .is_err();
+        if refused {
+            // Written to standard error itself: a test's capture of
+            // `eprintln!` would keep it until the test ends, which it
+            // does not.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!(
+                    "{ON_AN_ASYNC_THREAD}, at {}\n{}\n",
+                    std::panic::Location::caller(),
+                    std::backtrace::Backtrace::force_capture()
+                )
+                .as_bytes(),
+            );
+            std::process::abort();
+        }
+    }
+}
+
+/// Wakes a thread parked in [`WriteGate::enter`].
+struct Unpark(thread::Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
     }
 }
 
@@ -205,42 +319,115 @@ impl WriteGate {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits for this thread's turn, behind every writer that came before
-    /// it, and holds it until the [`Turn`] is dropped. On a thread that
-    /// already holds the turn it returns at once, a turn within that one.
-    #[must_use = "the turn is let go when it is dropped"]
-    pub fn enter(self: &Arc<Self>) -> Turn {
-        let me = thread::current().id();
+    /// A turn within the one this thread's task already holds, if it
+    /// holds one.
+    fn reenter(self: &Arc<Self>, holder: Holder) -> Option<Turn> {
         let mut queue = self.lock();
-        if let Some((holder, depth)) = queue.holder.as_mut()
-            && *holder == me
-        {
-            *depth += 1;
-            return Turn::of(self);
+        match queue.holder.as_mut() {
+            Some((held, depth)) if *held == holder => {
+                *depth += 1;
+                Some(Turn::of(self))
+            }
+            _ => None,
         }
-        let ticket = queue.next;
+    }
+
+    /// Waits for a turn without blocking the thread, behind every writer
+    /// that came before it, and resolves to the [`Turn`], held until it
+    /// is dropped. The caller then writes, synchronously, and drops the
+    /// turn before its next `.await` ([`Turn`] is not `Send`, so a
+    /// spawned future cannot keep it across one). Where the caller
+    /// already holds the turn it resolves at once, a turn within that
+    /// one. Dropped before it resolves, the future gives up its place;
+    /// a turn that had come to it passes to the next writer.
+    pub fn turn(self: &Arc<Self>) -> Waiting {
+        Waiting {
+            gate: Arc::clone(self),
+            ticket: None,
+        }
+    }
+
+    /// Runs `write`, synchronous code that writes to the file, under a
+    /// turn waited for without blocking ([`WriteGate::turn`]), and lets
+    /// the turn go after it: for a write made by code that takes the turn
+    /// itself only by blocking, such as opening one of the file's tables.
+    pub async fn with_turn<R>(self: &Arc<Self>, write: impl FnOnce() -> R) -> R {
+        let _turn = self.turn().await;
+        write()
+    }
+
+    /// Waits for a turn by blocking this thread, behind every writer that
+    /// came before it, and holds it until the [`Turn`] is dropped. On a
+    /// thread whose task already holds the turn it returns at once, a
+    /// turn within that one, which is how the synchronous writes under a
+    /// turn taken with [`WriteGate::turn`] find it.
+    ///
+    /// For code with no `.await` to take the turn at: a thread of its
+    /// own, `spawn_blocking`, a program with no runtime.
+    ///
+    /// # Panics
+    ///
+    /// Not as such: in a build with debug assertions, when the turn is
+    /// not already held and the thread drives async tasks (a tokio
+    /// worker, or `block_on`'s thread), where waiting would stall every
+    /// task on it, it aborts the process, so a write path that missed its
+    /// [`WriteGate::turn`] fails its tests rather than hanging them.
+    #[must_use = "the turn is let go when it is dropped"]
+    #[track_caller]
+    pub fn enter(self: &Arc<Self>) -> Turn {
+        if let Some(turn) = self.reenter(Holder::current()) {
+            return turn;
+        }
+        refuse_async_thread();
+        let waker = Waker::from(Arc::new(Unpark(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut waiting = std::pin::pin!(self.turn());
+        loop {
+            if let Poll::Ready(turn) = waiting.as_mut().poll(&mut cx) {
+                return turn;
+            }
+            thread::park();
+        }
+    }
+
+    /// A turn now, without waiting: a turn within the one this thread's
+    /// task holds, or a new one if no writer holds the turn or waits for
+    /// it; else `None`. For a write that may as well wait elsewhere
+    /// rather than here (a credential's last use).
+    #[must_use = "the turn is let go when it is dropped"]
+    pub fn try_enter(self: &Arc<Self>) -> Option<Turn> {
+        let holder = Holder::current();
+        let mut queue = self.lock();
+        match queue.holder.as_mut() {
+            Some((held, depth)) if *held == holder => {
+                *depth += 1;
+                return Some(Turn::of(self));
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        if queue.serving != queue.next {
+            return None;
+        }
         queue.next += 1;
-        // A holder batching deliveries reads `others_waiting`; one waiting
-        // for this (`until_waiting`) is woken.
-        self.moved.notify_all();
-        while queue.serving != ticket || queue.holder.is_some() {
-            queue = self
-                .moved
-                .wait(queue)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        queue.holder = Some((me, 1));
-        Turn::of(self)
+        queue.holder = Some((holder, 1));
+        Some(Turn::of(self))
     }
 
     /// An `IMMEDIATE` transaction on `connection` under a turn
     /// ([`WriteGate::enter`]): the turn is taken first, so the transaction
     /// never waits in SQLite's busy handler for another writer of this
-    /// process, and let go after the transaction ends.
+    /// process, and let go after the transaction ends. Inside a turn the
+    /// caller took with [`WriteGate::turn`] it does not wait.
     ///
     /// # Errors
     ///
     /// SQLite's, if the transaction cannot begin; the turn is then let go.
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`].
+    #[track_caller]
     pub fn begin<'c>(
         self: &Arc<Self>,
         connection: &'c mut Connection,
@@ -254,7 +441,7 @@ impl WriteGate {
     }
 
     /// Makes `connection` catch a write transaction that commits without
-    /// this thread holding the turn: logged at ERROR and counted
+    /// this thread's task holding the turn: logged at ERROR and counted
     /// ([`WriteGate::refused`]) always, and rolled back in a build with
     /// debug assertions (every test and CI run), so a write path that
     /// skips the gate fails there. A release build lets it commit (Mark,
@@ -272,7 +459,7 @@ impl WriteGate {
         let gate = Arc::clone(self);
         connection.commit_hook(Some(move || {
             let mut queue = gate.lock();
-            if queue.held_by(thread::current().id()) {
+            if queue.held_by(Holder::current()) {
                 queue.commits += 1;
                 false
             } else {
@@ -291,17 +478,18 @@ impl WriteGate {
         Ok(())
     }
 
-    /// Whether a writer other than the holder waits for a turn: the
-    /// moment a batching holder commits and lets the turn go.
+    /// Whether a writer other than the holder waits for a turn, an async
+    /// one ([`WriteGate::turn`]) as much as a blocked thread: the moment
+    /// a batching holder commits and lets the turn go.
     #[must_use]
     pub fn others_waiting(&self) -> bool {
         self.lock().waiting() > 0
     }
 
-    /// Whether this thread holds the turn.
+    /// Whether this thread's task holds the turn.
     #[must_use]
     pub fn held_here(&self) -> bool {
-        self.lock().held_by(thread::current().id())
+        self.lock().held_by(Holder::current())
     }
 
     /// Blocks until at least `writers` wait for a turn. For a test that
@@ -352,9 +540,87 @@ impl fmt::Debug for WriteGate {
     }
 }
 
-/// A writer's turn at the gate ([`WriteGate::enter`]), let go when
-/// dropped. Bound to the thread that took it: neither `Send` nor `Sync`,
-/// so it cannot be held across an `.await` in a future that is spawned.
+/// A wait for a turn at the gate ([`WriteGate::turn`]): a future that
+/// resolves to the [`Turn`]. Its place in the line is taken when it is
+/// first polled.
+#[must_use = "a future waits for nothing unless it is awaited"]
+pub struct Waiting {
+    gate: Arc<WriteGate>,
+    /// The ticket taken, until the turn is.
+    ticket: Option<u64>,
+}
+
+impl Future for Waiting {
+    type Output = Turn;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Turn> {
+        let holder = Holder::current();
+        let gate = Arc::clone(&self.gate);
+        let mut queue = gate.lock();
+        let ticket = match self.ticket {
+            Some(ticket) => ticket,
+            None => {
+                if let Some((held, depth)) = queue.holder.as_mut()
+                    && *held == holder
+                {
+                    *depth += 1;
+                    return Poll::Ready(Turn::of(&gate));
+                }
+                let ticket = queue.next;
+                queue.next += 1;
+                self.ticket = Some(ticket);
+                // A holder batching deliveries reads `others_waiting`; one
+                // waiting for this (`until_waiting`) is woken.
+                gate.moved.notify_all();
+                ticket
+            }
+        };
+        if queue.serving == ticket && queue.holder.is_none() {
+            queue.wakers.remove(&ticket);
+            queue.holder = Some((holder, 1));
+            self.ticket = None;
+            return Poll::Ready(Turn::of(&gate));
+        }
+        queue.wakers.insert(ticket, cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let mut queue = self.gate.lock();
+        queue.wakers.remove(&ticket);
+        let next = if queue.serving == ticket && queue.holder.is_none() {
+            // The turn had come and was not taken up: it passes on.
+            queue.advance()
+        } else {
+            queue.abandoned.insert(ticket);
+            None
+        };
+        drop(queue);
+        self.gate.moved.notify_all();
+        if let Some(next) = next {
+            next.wake();
+        }
+    }
+}
+
+impl fmt::Debug for Waiting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Waiting")
+            .field("path", &self.gate.path)
+            .field("ticket", &self.ticket)
+            .finish()
+    }
+}
+
+/// A writer's turn at the gate ([`WriteGate::turn`], [`WriteGate::enter`]),
+/// let go when dropped. Bound to the thread that took it: neither `Send`
+/// nor `Sync`, so it cannot be held across an `.await` in a future that
+/// is spawned.
 #[must_use = "the turn is let go when it is dropped"]
 pub struct Turn {
     gate: Arc<WriteGate>,
@@ -383,10 +649,15 @@ impl Drop for Turn {
             return;
         };
         *depth -= 1;
-        if *depth == 0 {
-            queue.holder = None;
-            queue.serving += 1;
-            self.gate.moved.notify_all();
+        if *depth > 0 {
+            return;
+        }
+        queue.holder = None;
+        let next = queue.advance();
+        drop(queue);
+        self.gate.moved.notify_all();
+        if let Some(next) = next {
+            next.wake();
         }
     }
 }
@@ -549,5 +820,282 @@ mod tests {
         assert_eq!(rows, ["first", "second", "third"]);
         assert!(!gate.others_waiting());
         assert_eq!(gate.refused(), 0);
+    }
+
+    /// The bound on how long the holder below waits for another task to
+    /// answer before it gives up and lets the turn go. Not a delay the
+    /// test waits out: the answer ends the wait, and the bound is reached
+    /// only when the answer can never come, which is the failure (a
+    /// waiter at the gate blocking the runtime's one thread), turned from
+    /// a hang into an assertion.
+    const NO_ANSWER: Duration = Duration::from_secs(30);
+
+    fn one_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    /// The point of [`WriteGate::turn`]: on a runtime with one thread, a
+    /// task waiting for its turn (B) leaves the thread to the others. A
+    /// writer on a thread of its own (A) holds the turn through a long
+    /// write, made of steps the test controls, until a third task (C),
+    /// which has nothing to do with the gate, answers it. C answers while
+    /// B waits, and B writes only after A lets go. With a wait that
+    /// blocked the thread, C could not run until A gave up.
+    #[test]
+    fn a_task_waiting_for_its_turn_leaves_the_thread_to_other_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, _) = database(dir.path());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        let a = {
+            let gate = Arc::clone(&gate);
+            let order = Arc::clone(&order);
+            thread::spawn(move || {
+                let turn = gate.enter();
+                held.send(()).unwrap();
+                // B is in the line before the write goes on.
+                gate.until_waiting(1);
+                ask.send(()).unwrap();
+                let got_answer = answered.recv_timeout(NO_ANSWER).is_ok();
+                order.lock().unwrap().push("A lets go");
+                drop(turn);
+                got_answer
+            })
+        };
+        is_held.recv().unwrap();
+        one_thread().block_on(async {
+            let b = {
+                let gate = Arc::clone(&gate);
+                let order = Arc::clone(&order);
+                tokio::spawn(async move {
+                    let _turn = gate.turn().await;
+                    order.lock().unwrap().push("B writes");
+                })
+            };
+            let c = {
+                let order = Arc::clone(&order);
+                tokio::spawn(async move {
+                    asked.recv().await.unwrap();
+                    order.lock().unwrap().push("C answers");
+                    // A has stopped listening if it gave up: the
+                    // assertions below say so.
+                    let _ = answer.send(());
+                })
+            };
+            b.await.unwrap();
+            c.await.unwrap();
+        });
+        assert!(a.join().unwrap(), "C answered while B waited");
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["C answers", "A lets go", "B writes"]
+        );
+    }
+
+    /// Async waiters are served in the order they came, between blocked
+    /// threads as well, and count as waiting for a batching holder
+    /// ([`WriteGate::others_waiting`]): each joins while the turn is held
+    /// here, the next only once the one before is seen waiting.
+    #[test]
+    fn async_waiters_are_served_in_order_and_count_as_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, path) = database(dir.path());
+        let held = gate.enter();
+        assert!(!gate.others_waiting());
+        let (start, mut starts) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let runtime = {
+            let gate = Arc::clone(&gate);
+            let path = path.clone();
+            thread::spawn(move || {
+                one_thread().block_on(async move {
+                    let mut writers = Vec::new();
+                    while let Some(who) = starts.recv().await {
+                        let gate = Arc::clone(&gate);
+                        let path = path.clone();
+                        writers.push(tokio::spawn(async move {
+                            let _turn = gate.turn().await;
+                            let connection = watched(&gate, &path);
+                            connection
+                                .execute("INSERT INTO t VALUES (?1)", [who])
+                                .unwrap();
+                        }));
+                    }
+                    for writer in writers {
+                        writer.await.unwrap();
+                    }
+                });
+            })
+        };
+        start.send("first").unwrap();
+        gate.until_waiting(1);
+        assert!(gate.others_waiting());
+        let blocked = {
+            let gate = Arc::clone(&gate);
+            let path = path.clone();
+            thread::spawn(move || {
+                let mut connection = watched(&gate, &path);
+                let write = gate.begin(&mut connection).unwrap();
+                write
+                    .execute("INSERT INTO t VALUES ('second')", [])
+                    .unwrap();
+                write.commit().unwrap();
+            })
+        };
+        gate.until_waiting(2);
+        start.send("third").unwrap();
+        gate.until_waiting(3);
+        drop(start);
+        drop(held);
+        runtime.join().unwrap();
+        blocked.join().unwrap();
+        let connection = Connection::open(&path).unwrap();
+        let rows: Vec<String> = connection
+            .prepare("SELECT who FROM t ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, ["first", "second", "third"]);
+        assert!(!gate.others_waiting());
+        assert_eq!(gate.refused(), 0);
+    }
+
+    /// The turn, taken on a thread of its own and held there until the
+    /// sender returned is dropped; returns once it is held.
+    fn held_elsewhere(
+        gate: &Arc<WriteGate>,
+    ) -> (std::sync::mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel();
+        let gate = Arc::clone(gate);
+        let holder = thread::spawn(move || {
+            let _turn = gate.enter();
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+        is_held.recv().unwrap();
+        (release, holder)
+    }
+
+    /// A wait dropped before its turn comes gives up its place, and one
+    /// dropped after its turn came, before it was taken up, passes the
+    /// turn on: neither leaves the writers behind it waiting.
+    #[test]
+    fn a_dropped_wait_gives_its_place_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, _) = database(dir.path());
+        let mut cx = Context::from_waker(Waker::noop());
+        let (release, holder) = held_elsewhere(&gate);
+        let mut first = Box::pin(gate.turn());
+        let mut second = Box::pin(gate.turn());
+        let mut third = Box::pin(gate.turn());
+        for waiting in [&mut first, &mut second, &mut third] {
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(gate.lock().waiting(), 3);
+        // Gone before its turn.
+        drop(first);
+        assert_eq!(gate.lock().waiting(), 2);
+        drop(release);
+        holder.join().unwrap();
+        // Second's turn has come; gone before it took it up.
+        drop(second);
+        assert_eq!(gate.lock().waiting(), 1);
+        let Poll::Ready(turn) = third.as_mut().poll(&mut cx) else {
+            panic!("the turn passed to the third");
+        };
+        assert!(gate.held_here());
+        assert!(!gate.others_waiting());
+        drop(turn);
+        assert!(gate.try_enter().is_some(), "the gate is free");
+    }
+
+    /// [`WriteGate::try_enter`] takes a free turn, a turn within one held
+    /// here, and nothing while another holds the turn or waits for it.
+    #[test]
+    fn try_enter_never_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, _) = database(dir.path());
+        let mut cx = Context::from_waker(Waker::noop());
+        let outer = gate.try_enter().expect("a free gate");
+        let inner = gate.try_enter().expect("a turn within the one held here");
+        drop(inner);
+        drop(outer);
+        let (release, holder) = held_elsewhere(&gate);
+        assert!(gate.try_enter().is_none(), "held on another thread");
+        let mut waiting = Box::pin(gate.turn());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(release);
+        holder.join().unwrap();
+        // Its turn has come, not yet taken up: someone waits.
+        assert!(gate.try_enter().is_none());
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+    }
+
+    /// Set in the child process of
+    /// [`a_blocking_wait_on_a_runtime_thread_ends_the_process`].
+    #[cfg(debug_assertions)]
+    const CHILD: &str = "MIMID_WRITE_GATE_TEST_CHILD";
+
+    /// A blocking wait for the turn on a thread that runs async tasks is
+    /// a write path that missed its [`WriteGate::turn`]: with debug
+    /// assertions it ends the process, the turn free or not, and from a
+    /// spawned task too, where a panic would end only the task and leave
+    /// the test waiting for the task's signal for ever (as a missed call
+    /// site once hung a run). The child, this test run again in a process
+    /// of its own, waits for such a signal; the parent waits for the
+    /// child's exit and reads what it said.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_blocking_wait_on_a_runtime_thread_ends_the_process() {
+        const NAME: &str =
+            "write_gate::tests::a_blocking_wait_on_a_runtime_thread_ends_the_process";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let (gate, _) = database(dir.path());
+            let written = Arc::new(tokio::sync::Notify::new());
+            one_thread().block_on(async {
+                let signal = Arc::clone(&written);
+                drop(tokio::spawn(async move {
+                    let _turn = gate.enter();
+                    signal.notify_one();
+                }));
+                written.notified().await;
+            });
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stderr);
+        assert!(!child.status.success(), "{said}");
+        assert!(said.contains(ON_AN_ASYNC_THREAD), "{said}");
+    }
+
+    /// The same blocking wait is allowed where it blocks no task: on a
+    /// thread of `spawn_blocking`, and under a turn this task already
+    /// holds, which it does not wait for.
+    #[test]
+    fn a_blocking_wait_off_the_runtime_threads_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, _) = database(dir.path());
+        one_thread().block_on(async {
+            let blocking = Arc::clone(&gate);
+            tokio::task::spawn_blocking(move || {
+                let _turn = blocking.enter();
+            })
+            .await
+            .unwrap();
+            let _turn = gate.turn().await;
+            let _within = gate.enter();
+            assert!(gate.held_here());
+        });
     }
 }

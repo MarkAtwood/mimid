@@ -353,7 +353,7 @@ async fn a_did_webvh_user_with_two_devices_and_a_basic_user_share_a_room_and_rev
         })
         .await;
         assert_eq!(device.inviter(number).unwrap(), BOB);
-        assert_eq!(device.join(number).unwrap(), room);
+        assert_eq!(device.join(number).await.unwrap(), room);
     }
     assert_agreement(&room, &bob, &a1);
     assert_agreement(&room, &bob, &a2);
@@ -530,7 +530,7 @@ async fn a_received_message_carries_its_sender_key_and_binding() {
         _ => None,
     })
     .await;
-    assert_eq!(a1.join(number).unwrap(), one);
+    assert_eq!(a1.join(number).await.unwrap(), one);
 
     // (b) A did:webvh leaf whose SCID is the pinned one.
     a1.send_text(&one, "from a1").await.unwrap();
@@ -581,7 +581,7 @@ async fn a_received_message_carries_its_sender_key_and_binding() {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(number).unwrap(), two);
+    assert_eq!(bob.join(number).await.unwrap(), two);
     a3.send_text(&two, "from a3").await.unwrap();
     let got = poll_until(&mut bob, &server, |e| match e {
         Event::Message(m) if m.room == two => Some(m.clone()),
@@ -655,7 +655,7 @@ async fn a_changed_identity_is_accepted_only_as_presented_and_the_downgrade_remo
 
     // An SCID nobody presented cannot be pinned.
     let unseen = "QmUnseenUnseenUnseenUnseenUnseenUnseenUnseen00";
-    let refused = bob.accept_identity(ALICE, Some(unseen));
+    let refused = bob.accept_identity(ALICE, Some(unseen)).await;
     assert!(
         matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("presented")),
         "{refused:?}"
@@ -663,7 +663,7 @@ async fn a_changed_identity_is_accepted_only_as_presented_and_the_downgrade_remo
     assert_eq!(bob.pinned_scid(ALICE), Some(scid.as_str()));
 
     // The presented one can, and a2 can then be added.
-    let accepted = bob.accept_identity(ALICE, Some(&new_scid)).unwrap();
+    let accepted = bob.accept_identity(ALICE, Some(&new_scid)).await.unwrap();
     assert_eq!(accepted.previous.as_deref(), Some(scid.as_str()));
     assert_eq!(accepted.accepted.as_deref(), Some(new_scid.as_str()));
     assert!(!accepted.is_downgrade());
@@ -700,7 +700,7 @@ async fn a_changed_identity_is_accepted_only_as_presented_and_the_downgrade_remo
 
     // The downgrade: the pin goes, and the BasicCredential device can be
     // added.
-    let accepted = bob.accept_identity(ALICE, None).unwrap();
+    let accepted = bob.accept_identity(ALICE, None).await.unwrap();
     assert_eq!(accepted.previous.as_deref(), Some(new_scid.as_str()));
     assert_eq!(accepted.accepted, None);
     assert!(accepted.is_downgrade());
@@ -710,7 +710,7 @@ async fn a_changed_identity_is_accepted_only_as_presented_and_the_downgrade_remo
     assert_eq!(bob.participants(&three).unwrap(), [BOB, ALICE]);
 
     // A downgrade with no pin is refused: there is nothing to accept.
-    let refused = bob.accept_identity(ALICE, None);
+    let refused = bob.accept_identity(ALICE, None).await;
     assert!(
         matches!(&refused, Err(AgentError::Invalid(_))),
         "{refused:?}"

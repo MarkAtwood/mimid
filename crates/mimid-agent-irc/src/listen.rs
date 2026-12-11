@@ -459,7 +459,7 @@ impl IrcFrontEnd {
     ///
     /// [`WebPushError`] if the key cannot be read or made, or the HTTP
     /// client cannot be built.
-    pub fn enable_web_push(
+    pub async fn enable_web_push(
         &self,
         subscriptions: Arc<mimid_agent_store::push::PushSubscriptions>,
     ) -> Result<(), WebPushError> {
@@ -471,7 +471,7 @@ impl IrcFrontEnd {
             }),
         };
         if let Some(user) = user {
-            let push = crate::webpush::WebPush::new(subscriptions)?;
+            let push = crate::webpush::WebPush::new(subscriptions).await?;
             let _ = user.web_push.set(Arc::new(push));
         }
         Ok(())

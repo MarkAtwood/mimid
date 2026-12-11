@@ -190,7 +190,7 @@ impl Program {
         if config.irc.webpush
             && let Some(push) = push
         {
-            irc.enable_web_push(push)?;
+            irc.enable_web_push(push).await?;
         }
         if config.tailnet.identity
             && let Some(client) = irc.agent_client()
@@ -266,7 +266,7 @@ async fn connect(
     loop {
         // Again each time: `connect` takes the store, and a refused
         // attempt drops it.
-        let names = DbNames::open(&config.state_dir.join(DATABASE_FILE))?;
+        let names = DbNames::open_async(&config.state_dir.join(DATABASE_FILE)).await?;
         let push = names.push_subscriptions();
         let mut options = IrcOptions::new(config.irc.listen, config.irc.server_name.clone());
         options.listen_tls = config.irc.listen_tls;

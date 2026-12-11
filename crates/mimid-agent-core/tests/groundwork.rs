@@ -208,7 +208,10 @@ async fn a_declined_invite_is_gone_for_good() {
         bob.decline_invite(number).await,
         Err(AgentError::NoSuchInvite(n)) if n == number
     ));
-    assert!(matches!(bob.join(number), Err(AgentError::NoSuchInvite(_))));
+    assert!(matches!(
+        bob.join(number).await,
+        Err(AgentError::NoSuchInvite(_))
+    ));
     // alice commits bob's leave: he is off the list, his device gone.
     let left = poll_until(&mut alice, &server, |e| match e {
         Event::MembersChanged { participants, .. } => Some(participants.clone()),

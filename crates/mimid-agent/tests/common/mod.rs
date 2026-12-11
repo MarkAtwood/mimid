@@ -859,12 +859,13 @@ impl Running {
 
     /// The daemon's credential table through a connection of its own, as
     /// the `app-password` CLI opens it.
-    pub fn store_credentials(&self) -> mimid_agent_store::credentials::Credentials {
-        mimid_agent_store::credentials::Credentials::open(
-            &self.state_dir.join(mimid_agent::DATABASE_FILE),
-            self.store.tenant(),
-        )
-        .unwrap()
+    pub async fn store_credentials(&self) -> mimid_agent_store::credentials::Credentials {
+        let path = self.state_dir.join(mimid_agent::DATABASE_FILE);
+        // Opening writes: under a turn of the running daemon's gate.
+        let _turn = mimid_agent_core::write_gate::WriteGate::of(&path)
+            .turn()
+            .await;
+        mimid_agent_store::credentials::Credentials::open(&path, self.store.tenant()).unwrap()
     }
 
     /// The local bearer token, read from the state directory as a client

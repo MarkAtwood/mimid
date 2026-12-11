@@ -59,7 +59,12 @@ async fn app_passwords_and_the_agent_token_log_in_everywhere() {
     let alice = Running::start(&with_irc(dir.path(), &server)).await;
     let irc = alice.irc.unwrap();
     let token = alice.token();
-    let (_, password) = alice.store_credentials().add("phone", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("phone", "cli")
+        .await
+        .unwrap();
     let shown = password.shown().to_owned();
 
     assert_eq!(session_status(&alice, &token).await, 200);
@@ -85,7 +90,12 @@ async fn app_passwords_and_the_agent_token_log_in_everywhere() {
 
     // Revoked by another connection, as the CLI does: a login reads the
     // table again, which also empties the bearer cache of it.
-    alice.store_credentials().revoke("phone", "cli").unwrap();
+    alice
+        .store_credentials()
+        .await
+        .revoke("phone", "cli")
+        .await
+        .unwrap();
     assert!(!pass_works(irc, &shown).await);
     assert_eq!(session_status(&alice, &shown).await, 401);
     assert!(pass_works(irc, &token).await);
@@ -202,7 +212,12 @@ async fn a_token_logs_in_only_under_its_users_name() {
     let alice = Running::start(&with_irc(dir.path(), &server)).await;
     let irc = alice.irc.unwrap();
     let token = alice.token();
-    let (_, password) = alice.store_credentials().add("phone", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("phone", "cli")
+        .await
+        .unwrap();
     let shown = password.shown().to_owned();
     let secret = shown.strip_prefix("alice.").unwrap().to_owned();
 
@@ -249,13 +264,22 @@ async fn a_token_logs_in_only_under_its_users_name() {
     alice.stop().await;
 }
 
-/// Runs `mimid-agent <config> app-password <words>` as the CLI does, and
-/// its output.
-fn cli(config: &mimid_agent::Config, words: &[&str]) -> Result<String, mimid_agent::cli::CliError> {
+/// Runs `mimid-agent <config> app-password <words>` as the CLI does, on a
+/// thread of the blocking pool (its writes wait for the write gate by
+/// blocking), and its output.
+async fn cli(
+    config: &mimid_agent::Config,
+    words: &[&str],
+) -> Result<String, mimid_agent::cli::CliError> {
+    let config = config.clone();
     let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
-    let mut out = Vec::new();
-    mimid_agent::cli::app_password(config, &words, &mut out)?;
-    Ok(String::from_utf8(out).unwrap())
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        mimid_agent::cli::app_password(&config, &words, &mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    })
+    .await
+    .unwrap()
 }
 
 /// Oracle: docs/design/frontend-auth.md §3.6, §3.7: an app password made
@@ -272,14 +296,14 @@ async fn revoking_with_the_cli_closes_live_sessions() {
     let alice = Running::start(&config).await;
     let irc = alice.irc.unwrap();
 
-    let added = cli(&config, &["add", "phone"]).unwrap();
+    let added = cli(&config, &["add", "phone"]).await.unwrap();
     let password = added
         .lines()
         .map(str::trim)
         .find(|l| l.starts_with("alice.") && l.matches('-').count() == 3)
         .unwrap()
         .to_owned();
-    let listed = cli(&config, &["list"]).unwrap();
+    let listed = cli(&config, &["list"]).await.unwrap();
     assert!(listed.contains("phone  app-password"), "{listed}");
     assert!(
         !listed.contains("agent-token"),
@@ -287,11 +311,11 @@ async fn revoking_with_the_cli_closes_live_sessions() {
     );
     assert!(!listed.contains(&password), "{listed}");
     assert!(matches!(
-        cli(&config, &["add", "phone"]),
+        cli(&config, &["add", "phone"]).await,
         Err(mimid_agent::cli::CliError::Credentials(_))
     ));
     assert!(matches!(
-        cli(&config, &["frobnicate"]),
+        cli(&config, &["frobnicate"]).await,
         Err(mimid_agent::cli::CliError::Usage)
     ));
 
@@ -302,7 +326,7 @@ async fn revoking_with_the_cli_closes_live_sessions() {
         .events()
         .await;
 
-    let revoked = cli(&config, &["revoke", "phone"]).unwrap();
+    let revoked = cli(&config, &["revoke", "phone"]).await.unwrap();
     assert!(revoked.contains("Revoked \"phone\""), "{revoked}");
     let error = phone.until_command("ERROR").await;
     assert!(error.text().contains("credential revoked"), "{}", error.raw);
@@ -310,7 +334,7 @@ async fn revoking_with_the_cli_closes_live_sessions() {
     events.ends().await;
     // The other connection stays.
     assert!(desk.sync().await.is_empty());
-    assert!(cli(&config, &["list"]).unwrap().contains("REVOKED"));
+    assert!(cli(&config, &["list"]).await.unwrap().contains("REVOKED"));
     alice.stop().await;
 }
 
@@ -324,8 +348,8 @@ async fn rotating_the_token_replaces_it() {
     let alice = Running::start(&config).await;
     let old = alice.token();
     let (mut irc, _) = Irc::register(alice.irc.unwrap(), &old, "alice", &[]).await;
-    assert!(cli(&config, &["revoke", "agent-token"]).is_err());
-    cli(&config, &["rotate-token"]).unwrap();
+    assert!(cli(&config, &["revoke", "agent-token"]).await.is_err());
+    cli(&config, &["rotate-token"]).await.unwrap();
     let new = alice.token();
     assert_ne!(new, old);
     assert!(
@@ -609,7 +633,12 @@ async fn goguma_shaped_sasl_plain_over_tls() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let alice = Running::start(&with_irc_tls(dir.path(), &server)).await;
-    let (_, password) = alice.store_credentials().add("goguma", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("goguma", "cli")
+        .await
+        .unwrap();
     let mut irc = Irc::connect_tls(alice.irc_tls.unwrap(), "localhost").await;
     irc.send_raw(b"CAP LS 302\r\nCAP REQ :sasl\r\nAUTHENTICATE PLAIN\r\n")
         .await;
@@ -674,7 +703,12 @@ async fn pass_and_sasl_together_are_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let alice = Running::start(&with_irc_tls(dir.path(), &server)).await;
-    let (_, password) = alice.store_credentials().add("lounge", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("lounge", "cli")
+        .await
+        .unwrap();
     for pass in [password.shown().to_owned(), "wrong-wrong-wrong".to_owned()] {
         let mut irc = Irc::connect_tls(alice.irc_tls.unwrap(), "localhost").await;
         irc.send(&format!("PASS {pass}")).await;
@@ -708,7 +742,12 @@ async fn scram_sha_256_over_irc() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let alice = Running::start(&with_irc_tls(dir.path(), &server)).await;
-    let (_, password) = alice.store_credentials().add("weechat", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("weechat", "cli")
+        .await
+        .unwrap();
     for (secret, good) in [
         (password.shown().to_owned(), true),
         ("abcd-efgh-ijkl-mnop".to_owned(), false),
@@ -956,18 +995,24 @@ async fn setup_prints_what_the_client_needs() {
         irc.listen_tls = alice.irc_tls;
     }
     let port = alice.irc_tls.unwrap().port();
+    // On a thread of the blocking pool, as the CLI runs it: its writes
+    // wait for the write gate by blocking.
     let run = |client: &str, device: &str| {
-        let mut out = Vec::new();
-        mimid_agent::cli::setup(
-            &config,
-            &[client.to_owned(), device.to_owned()],
-            &mut std::io::Cursor::new(Vec::new()),
-            &mut out,
-        )
-        .unwrap();
-        String::from_utf8(out).unwrap()
+        let config = config.clone();
+        let words = [client.to_owned(), device.to_owned()];
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            mimid_agent::cli::setup(
+                &config,
+                &words,
+                &mut std::io::Cursor::new(Vec::new()),
+                &mut out,
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        })
     };
-    let goguma = run("goguma", "phone");
+    let goguma = run("goguma", "phone").await.unwrap();
     let password = goguma
         .lines()
         .find_map(|l| l.trim().strip_prefix("Password   "))
@@ -996,7 +1041,7 @@ async fn setup_prints_what_the_client_needs() {
     .await;
     irc.until_command("903").await;
 
-    let weechat = run("weechat", "laptop");
+    let weechat = run("weechat", "laptop").await.unwrap();
     assert!(
         weechat.contains(&format!("/server add mimid localhost/{port} -tls -sasl_mechanism=plain -sasl_username=alice -sasl_password=")),
         "{weechat}"

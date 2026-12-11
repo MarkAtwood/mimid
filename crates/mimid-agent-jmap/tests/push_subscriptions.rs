@@ -118,10 +118,16 @@ impl Client {
         // The same database and the same store type the IRC front end
         // uses, so the front_end column is what separates them.
         let subscriptions = Arc::new(
-            PushSubscriptions::open(
+            mimid_agent_core::write_gate::WriteGate::of(
                 &state_dir.join(mimid_agent_core::DATABASE_FILE),
-                agent.tenant(),
             )
+            .with_turn(|| {
+                PushSubscriptions::open(
+                    &state_dir.join(mimid_agent_core::DATABASE_FILE),
+                    agent.tenant(),
+                )
+            })
+            .await
             .unwrap(),
         );
         let chat = Arc::new(
@@ -289,6 +295,7 @@ async fn the_two_front_ends_do_not_see_each_others_subscriptions() {
             BTreeMap::new(),
             Value::Null,
         ))
+        .await
         .unwrap();
 
     let created = alice

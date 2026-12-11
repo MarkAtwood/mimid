@@ -169,7 +169,7 @@ async fn did_webvh_agent(
 /// bob's store, with its database and KeyPackages for `invites` rooms.
 async fn bob(server: &Server, dir: &Path, invites: u32) -> Store {
     let bob = Store::new(agent(server, BOB, dir).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await
