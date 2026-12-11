@@ -481,7 +481,8 @@ it go.
 - **busy_timeout.** Kept at 10 s (`write_gate::BUSY_TIMEOUT`, on watched
   connections through a busy handler that counts its waits,
   `write_gate::busy_waits`) as the backstop for what is outside the
-  gate: `dump`, `danger` and any other process on the file. Two of this
+  gate: `dump`, `danger`, `users remove` (§6.1) and any other process
+  on the file. Two of this
   process's writers no longer meet in it.
 - **Tests.** The gate itself (`write_gate` unit tests: order of
   service, reentrancy, a write outside a turn refused);
@@ -543,7 +544,7 @@ Built in three steps: `users add / list / disable / enable / password`
 and `[provider] admin` (bead mimid-vc8m.7.1); the daemon's endpoint and
 its starting and stopping a user (mimid-vc8m.7.2); `users remove`,
 whose first step is that disable, so the daemon has let go of the user
-before the CLI writes any of their MLS rows (mimid-vc8m.7.3).
+before the CLI writes any of their MLS rows (mimid-vc8m.7.3; §6.1).
 
 As built (bead mimid-vc8m.7.1; mimid-agent's `users` module):
 
@@ -674,6 +675,81 @@ left. So `users remove <name>` takes the user out of each room first
 the hub is gone or the state is past leaving. It prints what it left
 behind: rooms with a member that will never update, and rooms the hub
 still holds.
+
+As built (bead mimid-vc8m.7.3; mimid-agent's `users::remove`):
+
+- **One owner of the user's MLS state.** The command's process does the
+  leaving (Mark, 2026-12-10), beside a daemon that keeps the state
+  directory's `lock` and its other users. A second lock file,
+  `<state_dir>/lock.remove` (`StateLock::take_removal`, the same
+  `flock`), is what keeps a second owner away:
+  - `users remove` takes it before it disables the user and holds it
+    until the rows are gone, so a second `users remove` is refused;
+  - an enable, by the daemon's handler or by the CLI, holds it from
+    before the row is changed until the user runs, so an enable during a
+    removal is refused (`409`) and the row is not changed. An enable
+    under way makes the removal refuse instead; one that has ended is
+    undone by the removal's disable;
+  - the daemon runs enabled users only, so it may be stopped and started
+    during a removal; what takes the directory as one owner of every
+    row (`danger`, an agent with `user_uri` set) is refused;
+  - an agent opened under this lock opens a disabled user only.
+  Cost: one removal or enable at a time in a state directory.
+- **Two processes on one database file.** SQLite's locks keep them
+  apart: the log is a WAL, every write is one statement or a `BEGIN
+  IMMEDIATE` transaction, so none reads first and then fails to
+  upgrade, and each waits up to `BUSY_TIMEOUT`. The write gate (§5.1)
+  orders one process's writers and is not needed for this. The daemon's
+  caches are each one user's, and the user's are gone when the disable
+  is answered; `Logins` reads the table again when `PRAGMA data_version`
+  moves.
+- **No one may open the database file but SQLite.** Closing any
+  descriptor of a file drops all of the process's POSIX locks on it,
+  SQLite's too. The agent used to open the file to make it 0600 and
+  close it, so a second process that wrote and ended found the database
+  unused and deleted the log under the daemon, which corrupted it (bead
+  mimid-vn77; `app-password add` did the same).
+  `mimid_agent_core::create_database_file` never opens an existing file.
+- **Which kind a room is** is read from the group after the agent has
+  applied everything that has arrived, before each room
+  (`Agent::depart`). A fixed-membership room with another participant
+  gets Removes of the user's clients even when no other user's client is
+  left to commit them; so does the user's self room, whose role lacks
+  `canRemoveSelf` (self-room.md §3.3).
+- **An invite not joined** (decision mimid-1wgh.375, for review):
+  the user's leaf is in that group since the inviter's Commit, so it is
+  joined and left like any room.
+- **Closing** comes after the rooms are left: every room of this
+  provider's hub that the user is out of is offered to `close-room`,
+  whose own check refuses one that somebody is left in. So the case of
+  two last members leaving at once, and a run stopped between the leave
+  and the close, need no record.
+- **The last member of a room of another provider's hub** (decision
+  mimid-1wgh.375, for review). The admin API is our hub's only, and
+  neither protocol-07 nor room-policy-04 has a way to ask another hub to
+  close a room. The user leaves it; the
+  command then stops once, naming the room and the hub whose operator
+  can close it. The next run finds the room left and goes on.
+- **Resuming** reads no record of its own: a room is `Leaving` in the
+  transaction that handles the hub's acceptance, and Removes sent
+  without an answer are in the outbox and go again as the same bytes,
+  which the hub answers as before. The first room that fails stops the
+  command; the ones after it are not tried.
+- **The end.** `DELETE /local/v1/users/{user}` deletes the account and
+  its tokens in one transaction, so the tokens are not revoked one by
+  one first. An account gone already is passed over, unless rooms are
+  left to leave: without it there is no signing in, and the command says
+  to use `--abandon`. Then the blob files only this user's records name,
+  then every row in one transaction, the tables found in the schema by
+  their `user_id` or `owner` column. Beside a daemon a blob file stored
+  in the last hour is kept, since another user's store may be about to
+  name it; the quota deletes it when an upload needs the room.
+- `--abandon` needs neither the hub nor `[provider] admin`. It still
+  deletes the hub's account if the admin API answers, and lists it as
+  left behind if not.
+- **Not covered:** rooms only another device of the user's is in; a room
+  or an invite that arrives between the last look and the account's
+  deletion.
 
 ## 7. Limits
 

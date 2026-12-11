@@ -29,20 +29,25 @@ use tokio_tungstenite::tungstenite;
 /// The configuration of a daemon of every user of its table: no
 /// `user_uri`, no `token_file`, and `extra` after the rest.
 pub fn table_config(server: &Server, dir: &Path, extra: &str) -> Config {
-    Config::parse(&format!(
+    Config::parse(&table_toml(server, dir, "127.0.0.1:0", "never", extra)).unwrap()
+}
+
+/// The TOML of such a configuration, serving at `listen` and joining the
+/// `invites` it says.
+pub fn table_toml(server: &Server, dir: &Path, listen: &str, invites: &str, extra: &str) -> String {
+    format!(
         r#"
         server_url = "{}"
         state_dir = "{}"
-        listen = "127.0.0.1:0"
+        listen = "{listen}"
         sync_interval_ms = 100
         key_packages = 3
-        invites = "never"
+        invites = "{invites}"
         {extra}
         "#,
         server.base,
         state_dir(dir).display(),
-    ))
-    .unwrap()
+    )
 }
 
 pub fn state_dir(dir: &Path) -> PathBuf {
@@ -219,4 +224,62 @@ pub async fn websocket(
         Err(tungstenite::Error::Http(response)) => Err(response),
         Err(other) => panic!("the WebSocket failed otherwise: {other}"),
     }
+}
+
+/// Every row of the user `name`'s in the agent's database under `dir`: each table
+/// keyed by `user_id`, and OpenMLS's by `owner`, as text. Read beside the
+/// running daemon, as `dump` reads.
+pub fn rows_of(dir: &Path, name: &str) -> Vec<String> {
+    let (tenant, _) = mimid_agent_core::users::named_at(&database(dir), name)
+        .unwrap()
+        .unwrap();
+    rows_of_id(dir, tenant.user_id())
+}
+
+/// [`rows_of`] the user whose `users.id` is, or was, `id`.
+pub fn rows_of_id(dir: &Path, id: mimid_agent_core::UserId) -> Vec<String> {
+    let connection =
+        Connection::open_with_flags(database(dir), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut rows = Vec::new();
+    for table in tables {
+        let columns: Vec<String> = connection
+            .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let (column, key): (&str, Box<dyn rusqlite::ToSql>) =
+            if columns.iter().any(|c| c == "user_id") {
+                ("user_id", Box::new(id))
+            } else if columns.iter().any(|c| c == "owner") {
+                ("owner", Box::new(id.mls_owner()))
+            } else {
+                continue;
+            };
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT * FROM \"{table}\" WHERE {column} = ?1 ORDER BY rowid"
+            ))
+            .or_else(|_| {
+                connection.prepare(&format!("SELECT * FROM \"{table}\" WHERE {column} = ?1"))
+            })
+            .unwrap();
+        let width = statement.column_count();
+        let mut found = statement.query(&[&*key][..]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values: Vec<rusqlite::types::Value> =
+                (0..width).map(|i| row.get(i).unwrap()).collect();
+            rows.push(format!("{table}: {values:?}"));
+        }
+    }
+    rows
 }

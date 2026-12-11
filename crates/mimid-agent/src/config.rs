@@ -54,7 +54,7 @@
 //! listen_tls = "100.64.1.2:8487"          # optional TLS; needs [tls]
 //! websocket = "100.64.1.2:8488"           # optional; /mimid/frontend over TLS; needs [tls]
 //!
-//! [provider]                              # optional; for `users add`
+//! [provider]                              # optional; for `users add` and `remove`
 //! admin = "127.0.0.1:8081"                # the hub's local_listen; loopback only
 //! admin_token_file = "/etc/mimid-agent/hub-local-token"  # optional; its local_token
 //!
@@ -459,7 +459,7 @@ pub struct Config {
     #[serde(default)]
     pub frontend: FrontendSetting,
     /// This provider's hub's loopback admin API, for `users add`
-    /// (docs/design/multi-user-agent.md §6); none by default.
+    /// and `users remove` (docs/design/multi-user-agent.md §6); none by default.
     #[serde(default)]
     pub provider: ProviderSetting,
     /// Where to export spans, log records and metrics
@@ -622,7 +622,7 @@ impl Default for SelfRoomSetting {
 #[serde(deny_unknown_fields)]
 pub struct ProviderSetting {
     /// The hub's loopback admin API (mimid-server's `local_listen`), or
-    /// none, with which `users add` is refused. Loopback only.
+    /// none, with which `users add` and `users remove` are refused. Loopback only.
     #[serde(default)]
     pub admin: Option<SocketAddr>,
     /// A file holding the hub's `local_token`, for a hub that requires

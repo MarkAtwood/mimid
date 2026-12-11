@@ -141,7 +141,8 @@ pub enum EditError {
     /// A daemon holds the state directory.
     #[error(
         "a daemon holds {}: stop it first. A write underneath it would be overwritten, \
-         since it holds the state in memory and writes at each sync",
+         since it holds the state in memory and writes at each sync. (Or a users remove or \
+         users enable is under way: wait for it)",
         .0.display()
     )]
     DaemonRunning(PathBuf),

@@ -17,9 +17,9 @@
 //! ([`enabled_at`]; bead mimid-vc8m.6, docs/design/multi-user-agent.md §5).
 //!
 //! The operator enrols users into the table (`mimid-agent <config> users
-//! ...`; note §6, bead mimid-vc8m.7.1) through [`add_at`] and disables or
-//! enables them through [`set_disabled_at`], each a transaction of its
-//! own, so that the daemon's handler of the same commands writes the same
+//! ...`; note §6, bead mimid-vc8m.7.1) through [`add_at`], disables or
+//! enables them through [`set_disabled_at`] and deletes a removed one's
+//! rows through [`remove_at`], each a transaction of its own, so that the daemon's handler of the same commands writes the same
 //! way.
 //!
 //! The multi-user schema is a fresh one: a database of the single-user
@@ -31,8 +31,9 @@
 //! - `user_id` is declared `REFERENCES users(id)` with no `ON DELETE`
 //!   action, and the SQLite rusqlite bundles enforces foreign keys by
 //!   default: a per-user row needs its user's row first, and a user's row
-//!   cannot be deleted while any row of theirs is left (bead mimid-vc8m.7
-//!   deletes those first).
+//!   cannot be deleted while any row of theirs is left ([`remove_at`]
+//!   deletes them all in one transaction). A later user may get the `id`
+//!   of one removed, whose rows are all gone.
 //! - A [`Tenant`] proves only that a row was read or made, or that a
 //!   credential matched (see [`tenant`]); whoever holds a connection to
 //!   the file can still read any user's rows with SQL of its own.
@@ -536,6 +537,62 @@ pub fn set_disabled(
     Ok(tenant)
 }
 
+/// Deletes every row of `tenant`'s in the database at `path` and the
+/// user's row of `users`, in one transaction: the last step of `users
+/// remove` (docs/design/multi-user-agent.md §6.1; bead mimid-vc8m.7.3).
+/// Another user's rows are not touched.
+///
+/// The tables are read from the database itself: every one with a
+/// `user_id` column, this crate's and mimid-agent-store's, and every one
+/// with an `owner` ([`UserId::mls_owner`]), OpenMLS's. A table added later
+/// is keyed by its user (mimid-agent-store's schema test) and so is
+/// covered without a change here.
+///
+/// The caller has closed the user's agent and holds
+/// [`crate::StateLock::take_removal`], so nothing opens it again. A user
+/// who is not disabled is refused and nothing is deleted, since a daemon
+/// may be running them. Takes a turn of the write gate as [`add_at`]
+/// does.
+///
+/// # Errors
+///
+/// As [`add_at`]; [`crate::AgentError::State`] if the user is enabled or
+/// has no row.
+pub fn remove_at(path: &std::path::Path, tenant: &Tenant) -> Result<(), crate::AgentError> {
+    write_at(path, |connection| {
+        // Checked at the commit, whatever order the tables come in.
+        connection.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+        let tables: Vec<(String, String)> = connection
+            .prepare(
+                "SELECT t.name, c.name FROM sqlite_master AS t, pragma_table_info(t.name) AS c
+                 WHERE t.type = 'table' AND c.name IN ('user_id', 'owner')",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let user = tenant.user_id();
+        // ponytail: one transaction, which holds back a running daemon's
+        // writers for as long as it takes; past BUSY_TIMEOUT they fail and
+        // try again. Delete in slices if a user's history grows that far.
+        for (table, column) in tables {
+            let sql = format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?1");
+            if column == "owner" {
+                connection.execute(&sql, [user.mls_owner()])?;
+            } else {
+                connection.execute(&sql, [user])?;
+            }
+        }
+        match connection.execute(
+            "DELETE FROM users WHERE id = ?1 AND disabled != 0",
+            [tenant.user_id()],
+        )? {
+            0 => Err(SingleUserError::Refused(format!(
+                "user {user} is not a disabled user of the table: nothing is deleted"
+            ))),
+            _ => Ok(()),
+        }
+    })
+}
+
 /// [`named`] in the database at `path`, read only: `None` with no file,
 /// no table or no such user.
 ///
@@ -549,32 +606,61 @@ pub fn named_at(
     if !path.exists() {
         return Ok(None);
     }
-    let database = |source: rusqlite::Error| crate::AgentError::Database {
-        path: path.to_owned(),
-        what: "reading the users table".to_owned(),
-        source: source.into(),
-    };
-    let connection = Connection::open_with_flags(
+    read_at(path, "reading the users table", |connection| {
+        named(connection, name)
+    })
+}
+
+/// The live-stream token of `tenant`, disabled or not, read only: for
+/// `users remove`, which opens a disabled user's agent to leave the rooms
+/// the user is in (docs/design/multi-user-agent.md §6.1; bead
+/// mimid-vc8m.7.3). A secret; never log it.
+///
+/// # Errors
+///
+/// [`crate::AgentError::Database`], the user having no row among them.
+pub fn live_token_at(path: &std::path::Path, tenant: &Tenant) -> Result<String, crate::AgentError> {
+    read_at(path, "reading the users table", |connection| {
+        connection.query_row(
+            "SELECT live_token FROM users WHERE id = ?1",
+            [tenant.user_id()],
+            |row| row.get(0),
+        )
+    })
+}
+
+/// Runs `read` on a connection to the database at `path`, which exists,
+/// that cannot write; `what` names it in an error.
+pub(crate) fn read_at<T>(
+    path: &std::path::Path,
+    what: &str,
+    read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<T, crate::AgentError> {
+    Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(database)?;
-    connection
-        .busy_timeout(crate::state::BUSY_TIMEOUT)
-        .map_err(database)?;
-    named(&connection, name).map_err(database)
+    .and_then(|connection| {
+        connection.busy_timeout(crate::state::BUSY_TIMEOUT)?;
+        read(&connection)
+    })
+    .map_err(|source| crate::AgentError::Database {
+        path: path.to_owned(),
+        what: what.to_owned(),
+        source: source.into(),
+    })
 }
 
 /// Runs `change` on the database at `path` in an `IMMEDIATE` transaction
 /// of its own under a turn of the file's write gate, with the `users`
 /// table made if missing: the file and its directory made private (0600
 /// in 0700) if missing, and a database of the single-user layout refused
-/// before anything is written. What [`single_user_at`], [`add_at`] and
-/// [`set_disabled_at`] share.
-fn write_at(
+/// before anything is written. What [`single_user_at`], [`add_at`],
+/// [`set_disabled_at`] and [`remove_at`] share.
+fn write_at<T>(
     path: &std::path::Path,
-    change: impl FnOnce(&Connection) -> Result<Tenant, SingleUserError>,
-) -> Result<Tenant, crate::AgentError> {
+    change: impl FnOnce(&Connection) -> Result<T, SingleUserError>,
+) -> Result<T, crate::AgentError> {
     use std::os::unix::fs::DirBuilderExt;
     let state = |detail: String, source: Option<std::io::Error>| crate::AgentError::State {
         path: path.to_owned(),
@@ -597,6 +683,9 @@ fn write_at(
     let connection = Connection::open(path).map_err(|e| database("opening", e))?;
     connection
         .busy_timeout(crate::state::BUSY_TIMEOUT)
+        // What a removed user's rows held is overwritten, as on every
+        // other connection that writes the file (crate::state).
+        .and_then(|()| connection.pragma_update(None, "secure_delete", true))
         .map_err(|e| database("configuring", e))?;
     if let Some(found) = schema_version(&connection, crate::state::SCHEMA_PART)
         .map_err(|e| database("reading the schema version", e))?
@@ -890,5 +979,52 @@ mod tests {
             set_disabled(&connection, "carol", true),
             Err(SingleUserError::NoSuchUser(name)) if name == "carol"
         ));
+    }
+
+    /// docs/design/multi-user-agent.md §6.1: an enabled user's rows are
+    /// not deleted, whatever they are, and a disabled one's go from every
+    /// table with a `user_id` or `owner`, known here or not, the other
+    /// user's staying.
+    #[test]
+    fn a_removed_users_rows_go_from_every_table_and_an_enabled_users_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::DATABASE_FILE);
+        let alice = add_at(&path, "mimi://a.example/u/alice", "live-a").unwrap();
+        let bob = add_at(&path, "mimi://a.example/u/bob", "live-b").unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE later (user_id INTEGER NOT NULL REFERENCES users(id), x TEXT);
+                 CREATE TABLE later_mls (owner BLOB NOT NULL, x TEXT);",
+            )
+            .unwrap();
+        for user in [&alice, &bob] {
+            connection
+                .execute("INSERT INTO later VALUES (?1, 'x')", [user.user_id()])
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO later_mls VALUES (?1, 'x')",
+                    [user.user_id().mls_owner()],
+                )
+                .unwrap();
+        }
+        let counts = || -> Vec<i64> {
+            ["users", "later", "later_mls"]
+                .iter()
+                .map(|table| {
+                    connection
+                        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                        .unwrap()
+                })
+                .collect()
+        };
+        assert!(remove_at(&path, &alice).is_err());
+        assert_eq!(counts(), [2, 2, 2]);
+        set_disabled_at(&path, "alice", true).unwrap();
+        remove_at(&path, &alice).unwrap();
+        assert_eq!(counts(), [1, 1, 1]);
+        assert_eq!(named_at(&path, "alice").unwrap(), None);
+        assert_eq!(named_at(&path, "bob").unwrap().unwrap().0, bob);
     }
 }

@@ -8,6 +8,8 @@
 //! | `users list` | each user: name, enabled or disabled, messages, rooms not left, octets of the blobs its records name |
 //! | `users disable <name>` | sets `users.disabled`: its logins are refused and the daemon does not run it; its rows are kept |
 //! | `users enable <name>` | clears it |
+//! | `users remove <name>` | takes the user out of every room, then deletes the hub's account and every row of the user's ([`remove`]); resumable |
+//! | `users remove <name> --abandon` | deletes them without leaving the rooms, and prints what that leaves behind |
 //! | `users password <name>` | replaces the user's app password named [`ENROLMENT_CREDENTIAL`] (or makes it) in one transaction, and prints the new one, once |
 //!
 //! Every command but `list` writes the database. With no daemon it takes
@@ -21,7 +23,8 @@
 //! `[provider]`. A configuration with no `listen`, or with port 0, gives
 //! no address to ask at, and the command is refused with
 //! [`UsersError::DaemonRunning`]. `list` only reads, as `dump` does, and
-//! runs beside a daemon. `users remove` is bead mimid-vc8m.7.3.
+//! runs beside a daemon. `remove` (bead mimid-vc8m.7.3) has the daemon
+//! disable the user, and does the rest itself, beside it.
 //!
 //! The daemon's side is `operator_router`: the endpoint is the
 //! operator's, authorized by the agent token alone (an app password is
@@ -38,7 +41,8 @@
 //! | `POST /mimid/users/password` | `{"name"}` | `{"password"}` |
 //!
 //! A refusal is `400` (a malformed body or name), `404` (no such user),
-//! `409` (a name taken, or a daemon of a configured user) or `500`, with
+//! `409` (a name taken, an enable while a user is being removed, or a
+//! daemon of a configured user) or `500`, with
 //! `{"error": <why>}`.
 //!
 //! The commands are for an agent of its users table (a configuration with
@@ -82,6 +86,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::config::Config;
 
+pub mod remove;
+
 /// The name of the app password `users add` and `users password` make,
 /// as the user's `app-password list` shows it. INVENTED, NOT FROM SPEC.
 pub const ENROLMENT_CREDENTIAL: &str = "enrolment";
@@ -106,7 +112,7 @@ pub enum UsersError {
     /// The arguments are not a command.
     #[error(
         "usage: mimid-agent <config.toml> users add <name> | list | disable <name> | \
-         enable <name> | password <name>"
+         enable <name> | password <name> | remove <name> [--abandon]"
     )]
     Usage,
     /// The configuration names its one user, so it has no users table to
@@ -128,12 +134,65 @@ pub enum UsersError {
     /// The running daemon could not be asked, or refused.
     #[error("asking the running mimid-agent")]
     Daemon(#[from] crate::control::ControlError),
-    /// `users add` with no `[provider] admin`.
+    /// `users add` or `users remove` with no `[provider] admin`.
     #[error(
-        "no [provider] admin in the configuration: users add makes the account through \
-         the hub's loopback admin API, its local_listen"
+        "no [provider] admin in the configuration: users add makes the account, and users \
+         remove deletes it, through the hub's loopback admin API, its local_listen"
     )]
     NoAdmin,
+    /// Another process holds [`mimid_agent_core::REMOVAL_LOCK_FILE`].
+    #[error(
+        "{}: a users remove, or a users enable, is under way; try again when it has ended",
+        .0.display()
+    )]
+    Removing(PathBuf),
+    /// `users remove` stopped before the user's rows were deleted.
+    #[error(
+        "{name:?} is not removed: it stays disabled with every row kept, and `users remove \
+         {name}` again goes on from here; stopped at {at}"
+    )]
+    NotRemoved {
+        /// The user's name.
+        name: String,
+        /// The step, and its room.
+        at: String,
+        /// Why.
+        #[source]
+        source: Box<UsersError>,
+    },
+    /// The user has left a room of another provider's hub that no member
+    /// is left in: the hub keeps it until its own operator closes it.
+    #[error(
+        "the user has left it, and no member is left in it; its hub is {hub}'s, which alone \
+         can close it (there: mimid admin <config> close-room {room}). Tell its operator"
+    )]
+    HeldElsewhere {
+        /// The room.
+        room: String,
+        /// Its hub's domain.
+        hub: String,
+    },
+    /// The hub has no account for a user who has rooms left to leave, so
+    /// nothing can be sent for them.
+    #[error(
+        "the hub has no account for the user any more, so it cannot leave {}; `--abandon` \
+         deletes the user's rows without leaving",
+        rooms.join(", ")
+    )]
+    NoAccount {
+        /// The rooms.
+        rooms: Vec<String>,
+    },
+    /// A Welcome's ratchet tree could not be had from the room's hub, so
+    /// the group the user was added to cannot be joined, and so not left.
+    #[error("the room's hub does not give the ratchet tree of an invite now")]
+    NoRatchetTree,
+    /// The user's blob files or rows could not be deleted.
+    #[error(transparent)]
+    Remove(#[from] mimid_agent_store::remove::RemoveError),
+    /// The blob store could not be opened.
+    #[error(transparent)]
+    Blobs(#[from] mimid_agent_store::blobs::BlobError),
     /// The name cannot be a user's.
     #[error(
         "{0:?} is not a user name: 1 to {max} octets, no control characters, no '/'",
@@ -292,6 +351,10 @@ pub async fn users(
                 )?;
             }
         }
+        ["remove", name] => remove::remove(config, name, out).await?,
+        ["remove", name, "--abandon"] | ["remove", "--abandon", name] => {
+            remove::abandon(config, name, out).await?;
+        }
         ["password", name] => {
             let password = password(config, name).await?;
             writeln!(
@@ -334,6 +397,17 @@ fn writer(config: &Config) -> Result<Writer, UsersError> {
         },
         Err(other) => Err(other.into()),
     }
+}
+
+/// The state directory's removal lock
+/// ([`mimid_agent_core::StateLock::take_removal`]): held by a removal from
+/// before it disables its user until the rows are gone, and by whoever
+/// enables a user (note §6.1).
+pub(crate) fn take_removal(config: &Config) -> Result<StateLock, UsersError> {
+    StateLock::take_removal(&config.state_dir, config.world_access()).map_err(|e| match e {
+        AgentError::Locked { path } => UsersError::Removing(path),
+        other => other.into(),
+    })
 }
 
 /// `POST /mimid/users/<command>` with `body` to the daemon at `at`.
@@ -482,15 +556,34 @@ pub(crate) async fn new_password(
 ///
 /// # Errors
 ///
-/// [`UsersError::DaemonRunning`], [`UsersError::NoSuchUser`], the
-/// database's, and the daemon's.
+/// [`UsersError::DaemonRunning`], [`UsersError::NoSuchUser`],
+/// [`UsersError::Removing`] for an enable while a user is being removed,
+/// the database's, and the daemon's.
 pub async fn set_disabled(config: &Config, name: &str, disabled: bool) -> Result<bool, UsersError> {
     let path = database(config);
     if mimid_agent_core::users::named_at(&path, name)?.is_none() {
         return Err(UsersError::NoSuchUser(name.to_owned()));
     }
-    match writer(config)? {
+    let writer = writer(config)?;
+    // A removal beside a daemon that has stopped since does not hold the
+    // state directory's lock.
+    let _no_removal = match (&writer, disabled) {
+        (Writer::Here(_), false) => Some(take_removal(config)?),
+        _ => None,
+    };
+    write_disabled(config, &writer, name, disabled).await
+}
+
+/// [`set_disabled`] by `writer`.
+async fn write_disabled(
+    config: &Config,
+    writer: &Writer,
+    name: &str,
+    disabled: bool,
+) -> Result<bool, UsersError> {
+    match writer {
         Writer::Here(_lock) => {
+            let path = database(config);
             WriteGate::of(&path)
                 .with_turn(|| mimid_agent_core::users::set_disabled_at(&path, name, disabled))
                 .await?;
@@ -498,7 +591,7 @@ pub async fn set_disabled(config: &Config, name: &str, disabled: bool) -> Result
         }
         Writer::Daemon(at) => {
             let command = if disabled { "disable" } else { "enable" };
-            ask(config, at, command, &serde_json::json!({ "name": name })).await?;
+            ask(config, *at, command, &serde_json::json!({ "name": name })).await?;
             Ok(true)
         }
     }
@@ -677,19 +770,26 @@ fn answer(done: Result<serde_json::Value, UsersError>) -> Response {
             let status = match &error {
                 UsersError::Name(_) => StatusCode::BAD_REQUEST,
                 UsersError::NoSuchUser(_) => StatusCode::NOT_FOUND,
-                UsersError::Exists(_) | UsersError::ConfiguredUser => StatusCode::CONFLICT,
+                UsersError::Exists(_) | UsersError::Removing(_) | UsersError::ConfiguredUser => {
+                    StatusCode::CONFLICT
+                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            let mut why = error.to_string();
-            let mut source = std::error::Error::source(&error);
-            while let Some(cause) = source {
-                why.push_str(": ");
-                why.push_str(&cause.to_string());
-                source = cause.source();
-            }
-            refusal(status, &why)
+            refusal(status, &chain(&error))
         }
     }
+}
+
+/// `error` and its sources on one line.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 fn refusal(status: StatusCode, why: &str) -> Response {
@@ -833,6 +933,103 @@ impl Admin {
                 addr: self.addr,
                 what: WHAT,
             })
+    }
+
+    /// Whether `result`, of a call on one user, room or account, is the
+    /// hub's refusal with `status` and one of `problems`: the last part of
+    /// the problem's `type`.
+    fn refused_with<T>(result: &Result<T, UsersError>, status: u16, problems: &[&str]) -> bool {
+        matches!(result, Err(UsersError::AdminRefused { status: s, problem, .. })
+            if *s == status && problems.iter().any(|p| problem.ends_with(p)))
+    }
+
+    /// `GET /local/v1/users/{user}`: whether the hub has the account.
+    async fn has_account(&self, user_uri: &str) -> Result<bool, UsersError> {
+        let path = format!("/users/{}", segment(user_uri));
+        let found = self
+            .call(
+                "reading the account",
+                reqwest::Method::GET,
+                &path,
+                None,
+                200,
+            )
+            .await;
+        if Self::refused_with(&found, 404, &["no-such-user"]) {
+            return Ok(false);
+        }
+        found.map(|_| true)
+    }
+
+    /// `DELETE /local/v1/users/{user}`: the account gone with its tokens,
+    /// in one transaction of the hub's. Whether there was one.
+    async fn delete_account(&self, user_uri: &str) -> Result<bool, UsersError> {
+        let path = format!("/users/{}", segment(user_uri));
+        let gone = self
+            .call(
+                "deleting the account",
+                reqwest::Method::DELETE,
+                &path,
+                None,
+                200,
+            )
+            .await;
+        if Self::refused_with(&gone, 404, &["no-such-user"]) {
+            return Ok(false);
+        }
+        gone.map(|_| true)
+    }
+
+    /// `POST /local/v1/rooms/{room}/close`: whether the hub closed it now.
+    /// Not one with a member left who could commit, nor one closed already
+    /// or not stored there.
+    async fn close_room(&self, room: &str) -> Result<bool, UsersError> {
+        let closed = self
+            .call(
+                "closing the room",
+                reqwest::Method::POST,
+                &format!("/rooms/{}/close", segment(room)),
+                None,
+                200,
+            )
+            .await;
+        if Self::refused_with(&closed, 409, &["room-not-abandoned", "room-closed"])
+            || Self::refused_with(&closed, 404, &["no-such-room"])
+        {
+            return Ok(false);
+        }
+        closed.map(|_| true)
+    }
+
+    /// `GET /local/v1/rooms`: the rooms the hub still holds with no member
+    /// but `user_uri`'s clients, or no participant but the user.
+    async fn rooms_of_only(&self, user_uri: &str) -> Result<Vec<String>, UsersError> {
+        const WHAT: &str = "listing the rooms";
+        let answer = self
+            .call(WHAT, reqwest::Method::GET, "/rooms", None, 200)
+            .await?;
+        let rooms = answer["rooms"]
+            .as_array()
+            .ok_or(UsersError::AdminMalformed {
+                addr: self.addr,
+                what: WHAT,
+            })?;
+        let only = |list: &serde_json::Value, member: &str| {
+            list.as_array().is_some_and(|list| {
+                !list.is_empty()
+                    && list
+                        .iter()
+                        .all(|one| one[member].as_str() == Some(user_uri))
+            })
+        };
+        Ok(rooms
+            .iter()
+            .filter(|room| room["closedAt"].is_null())
+            .filter(|room| {
+                only(&room["members"], "identity") || only(&room["participants"], "user")
+            })
+            .filter_map(|room| room["roomId"].as_str().map(str::to_owned))
+            .collect())
     }
 }
 

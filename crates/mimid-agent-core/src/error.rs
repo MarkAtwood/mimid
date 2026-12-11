@@ -115,7 +115,9 @@ pub enum AgentError {
         accepted: Vec<u16>,
     },
     /// Another process, or another agent in this one, holds the state
-    /// directory's lock (`<state_dir>/lock`; [`crate::StateLock`]).
+    /// directory's lock (`<state_dir>/lock`; [`crate::StateLock`]), or a
+    /// user's removal holds `<state_dir>/lock.remove`
+    /// ([`crate::REMOVAL_LOCK_FILE`]).
     #[error("{}: the state directory is in use by another agent", .path.display())]
     Locked {
         /// The lock file.

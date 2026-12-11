@@ -130,6 +130,8 @@ mimid-agent <config.toml> users list             # name, enabled or disabled, me
 mimid-agent <config.toml> users disable <name>   # logins refused, not run; rows kept
 mimid-agent <config.toml> users enable <name>
 mimid-agent <config.toml> users password <name>  # a new app password; the one before is revoked
+mimid-agent <config.toml> users remove <name>    # leave every room, then delete the hub's account and every row
+mimid-agent <config.toml> users remove <name> --abandon   # delete without leaving
 ```
 
 - `users add <name>` needs `[provider] admin`, the hub's loopback admin API (its `local_listen`), and `admin_token_file` if the hub sets `local_token`. It asks the hub for its domain, makes the account `mimi://<domain>/u/<name>` and a live-stream token named `mimid-agent` there, writes the user's row with that token, opens the user's agent once to make its MLS identity and publish `key_packages` KeyPackages, and prints an app password `<name>.<secret>`, named `enrolment` in the user's `app-password list`. It is shown once. A name already in the table is refused before the hub is asked; one the hub has an account for already is refused by the hub (`account-exists`). A name is 1 to 64 octets, with no control character and no `/`.
@@ -138,7 +140,13 @@ mimid-agent <config.toml> users password <name>  # a new app password; the one b
 - `users disable` keeps every row of the user's and refuses every credential of theirs; the daemon does not run a disabled user. `users enable` undoes it.
 - `users password` replaces the user's `enrolment` app password with a new one, shown once, in one step: the old one stops working as the new one is made, and a failure changes nothing. The app passwords the user made from a client are kept.
 - With the agent stopped, every command but `list` takes the state directory's `lock` and writes the database itself.
-- With the agent running, the command asks it, at the configuration's `listen` address (`POST /mimid/users/<command>` on the loopback listener, with the agent token from `agent-token`), and the agent makes the change and answers once it has taken effect: `add` (the hub's account is still made by the command, which reads `[provider]`; the agent writes the row, makes the MLS identity and KeyPackages and the app password) and `enable` start the user's live stream, sync, expiry and KeyPackage top-up and let it log in over IRC and JMAP at once; `disable` refuses its logins, closes its open IRC connections, JMAP WebSockets and EventSource streams (IRC clients get `ERROR :Closing Link: ... (the operator stopped this user)`), waits for its requests in flight, stops its loops and live stream, and saves its records. When `disable` returns, nothing of the agent's touches the user's rows. The other users are not affected. A `listen` with port 0, or none, gives no address to ask, and the command is refused while the agent runs. An `enable` whose start fails leaves the user disabled. `users remove` is bead mimid-vc8m.7.3. `list` only reads, and runs beside the agent.
+- With the agent running, the command asks it, at the configuration's `listen` address (`POST /mimid/users/<command>` on the loopback listener, with the agent token from `agent-token`), and the agent makes the change and answers once it has taken effect: `add` (the hub's account is still made by the command, which reads `[provider]`; the agent writes the row, makes the MLS identity and KeyPackages and the app password) and `enable` start the user's live stream, sync, expiry and KeyPackage top-up and let it log in over IRC and JMAP at once; `disable` refuses its logins, closes its open IRC connections, JMAP WebSockets and EventSource streams (IRC clients get `ERROR :Closing Link: ... (the operator stopped this user)`), waits for its requests in flight, stops its loops and live stream, and saves its records. When `disable` returns, nothing of the agent's touches the user's rows. The other users are not affected. A `listen` with port 0, or none, gives no address to ask, and the command is refused while the agent runs. An `enable` whose start fails leaves the user disabled. `list` only reads, and runs beside the agent.
+- `users remove` cannot be undone. It disables the user (through the agent if that runs), then, from its own process, signs in as the user and takes them out of every room, waiting for each room's hub: it leaves a room with other members, removes the user's devices from a one-to-one room, which nobody can leave, joins and leaves one the user was only invited to, and closes a room of this provider's that nobody is left in. Then it deletes the hub's account with its tokens, the user's attachments that no other user's records name, and every row of the user's. It needs `[provider] admin`.
+  - If a step fails (the hub is down, a room's policy refuses), it stops and names the room and why. The user stays disabled with every row kept. Run the same command again to go on from there.
+  - If the user was the last member of a room on another provider's hub, the command leaves it and stops once, naming the room: only that hub's operator can close it, with `mimid admin <config> close-room <room>` there. Run the command again to go on.
+  - While it runs, `users enable`, another `users remove` and `danger` are refused; the agent and its other users are not affected.
+  - With the agent running, attachment files less than an hour old are kept, and the command says how many. They go when an upload needs the room.
+- `users remove <name> --abandon` skips the rooms, for when the hub is gone or the user's state is past leaving, and needs neither the hub nor `[provider] admin`. It prints what it leaves behind: rooms where the user's device stays a member that never updates its keys, which weakens forward secrecy for the others until they remove it; rooms the hub still holds with nobody left in them; and the hub's account if it could not be deleted.
 - The agent's endpoint takes the agent token only: an app password is refused, even its own user's, and the endpoint is not served on `[jmap] listen_tls`.
 - The commands are for an agent of its users table: with `user_uri` set they are refused.
 
@@ -196,11 +204,11 @@ mode = "allow"
 
 ### `[provider]`
 
-How `users add` reaches this provider's hub (see [Enrolling users](#enrolling-users)). The agent and the hub share a host in this mode. The daemon reads neither key.
+How `users add` and `users remove` reach this provider's hub (see [Enrolling users](#enrolling-users)). The agent and the hub share a host in this mode. The daemon reads neither key.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `admin` | loopback address | none | The hub's loopback admin API, its `local_listen`, e.g. `127.0.0.1:8081`. Any other address is refused: the API is plain HTTP and may carry the hub's `local_token`. Without it `users add` is refused. |
+| `admin` | loopback address | none | The hub's loopback admin API, its `local_listen`, e.g. `127.0.0.1:8081`. Any other address is refused: the API is plain HTTP and may carry the hub's `local_token`. Without it `users add` and `users remove` are refused; `users remove --abandon` needs neither. |
 | `admin_token_file` | path | none | A file holding the hub's `local_token`, sent as a bearer token, for a hub that sets one. Surrounding whitespace is ignored. Needs `admin`. |
 
 ### `[server_tls]`
@@ -670,6 +678,7 @@ Everything is under `state_dir`:
 - `blobs/`: attachments, in plaintext.
 - `frontend.sock` (mode 0600), with `[frontend] enabled` and no `path`: the front-end socket, removed when the agent stops.
 - `lock` (mode 0600, never deleted): while the agent runs it holds an exclusive lock on this file, so a second agent on the same directory (another `mimid-agent`, or purple-mimi pointed at it) refuses to start with "the state directory is in use by another agent" instead of corrupting the MLS state. Do not delete it while the agent runs.
+- `lock.remove` (mode 0600, never deleted): held the same way while `users remove` or `users enable` is under way, so that only one of them has a user's MLS state.
 
 The agent also refuses to start when `token_file` holds another user's token: the server's Session names the token's user, and it must be `user_uri`.
 

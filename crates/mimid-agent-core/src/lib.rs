@@ -269,7 +269,7 @@ pub use didwebvh::{DidWebvhConfig, RoomClient};
 pub use error::{AgentError, RequestOutcome, Source};
 pub use file_mode::WorldAccess;
 pub use journal::Receipt;
-pub use lock::{LOCK_FILE, StateLock};
+pub use lock::{LOCK_FILE, REMOVAL_LOCK_FILE, StateLock};
 pub use media::MediaSecret;
 pub use mimi_content::{ExternalPart, MessageId, MimiContent};
 pub use mimi_mls::mls_didwebvh;
@@ -281,7 +281,8 @@ pub use provider::{
 pub use server_tls::ServerTls;
 pub use state::RoomStatus;
 pub use state::{
-    DATABASE_FILE, SCHEMA_VERSION, create_database_file, describe_state, mark_out_of_sync,
+    DATABASE_FILE, SCHEMA_VERSION, StoredRooms, create_database_file, describe_state,
+    mark_out_of_sync, rooms_at,
 };
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]
