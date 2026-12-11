@@ -1,0 +1,35 @@
+{
+  "id": "mimid-1wgh.4.81.42",
+  "title": "mls-didwebvh: default the did_webvh credential type to private-use 0xF013",
+  "description": "Mark 2026-12-10: until IANA assigns values, the did_webvh credential type and the did_webvh_heads component are both private-use 0xF013. Never use the unassigned 0x0008: it is in the MLS Credential Types Specification Required range, so IANA could give it to something else.\n\nBackground: decision mimid-1wgh.4.81.35 chose 0xF013 for the component only and kept the -00 suggested credential type 0x0008. The draft's sentence 'implementations use the suggested value 0xF013' (mls-didwebvh-credential 3f976d6) ended up under the credential type table, so emls's emls-didwebvh reads it as the credential type and sends 0xF013. mimid and haven send 0x0008, and they do not recognise each other's did:webvh credentials by default. The draft is now fixed (mls-didwebvh-credential 8553f53, not pushed yet). Both IANA entries are TBD, and one paragraph says to use 0xF013 in each registry's private-use range (credential types 0xF000-0xFFFF, RFC 9420 §17.1; components 0x8000-0xFFFF, mls-extensions-11 §7.5).\n\nWork:\n- crates/mls-didwebvh/src/config.rs:54: CodePoints::DEFAULT credential_type 0x0008 -\u003e 0xF013. Update the doc comment above it, which calls 0x0008 'the draft's suggested credential type'.\n- Check what CodePoints::new refuses: equal credential and component values must stay allowed, since they are separate registries.\n- Fix tests and fixtures that hard-code 0x0008 as the did_webvh credential type. The [did_webvh] credential_type examples in the server and agent TOML docs need the same change.\n- Optionally accept 0x0008 on receipt for a transition period. If not, say so.\n- haven follows through the crate (mimihubd/src/policy.rs:101), and its DIVERGENCES.md (~line 858, which says -01 contradicts itself and haven follows 0x0008) needs the same correction. That is haven's change; note it when this lands.\n\nDone when: a default mimid KeyPackage carries credential type 0xF013, and an emls-didwebvh peer with CodePoints::DRAFT accepts it.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T23:32:19.92642217Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T23:32:19.92642217Z",
+  "labels": [
+    "didwebvh",
+    "interop",
+    "feature"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.4.81.42",
+      "depends_on_id": "mimid-1wgh.4.81",
+      "type": "parent-child",
+      "created_at": "2026-12-10T23:32:20.074075738Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.4.81.42",
+      "depends_on_id": "mimid-1wgh.4.81.35",
+      "type": "related",
+      "created_at": "2026-12-10T23:32:20.140177667Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

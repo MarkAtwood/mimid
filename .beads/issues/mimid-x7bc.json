@@ -1,0 +1,15 @@
+{
+  "id": "mimid-x7bc",
+  "title": "Flaky: message_path asserts a.example's fanout_attempt span closed once bob's client shows the message",
+  "description": "crates/mimid-agent/tests/message_path.rs one_message_crosses_two_providers_hop_by_hop waits for the message at bob's, then requires every hop but store_sync to have closed. fanout_attempt (a.example handing the fanout to b.example) closes only when b.example's answer gets back to a.example, which can be after bob's sync stored the record and his client showed it. Under a load average near 68 (2026-12-10, gate-async worktree, full workspace run) it failed: 'the fanout_attempt hop never finished', fanout_attempt opened at 31.265s and still open, store_fanout took 1.4ms, store_received at 31.658s. Fix shape: wait for the span's close as an event (e.g. a close notification on mimid_telemetry::timeline::Timeline), not a sleep; or treat fanout_attempt like store_sync, shown and not required to finish.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T01:17:49.263255108Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T01:17:49.263255108Z",
+  "labels": [
+    "test"
+  ]
+}
