@@ -1275,7 +1275,7 @@ pub(crate) fn read_server_token(path: &std::path::Path) -> Result<String, StartE
 /// The agent's configuration as the daemon opens it, with `server_token`
 /// read from `token_file`. [`device_key`] opens the identity the same way,
 /// so the key it prints is the one the daemon will use.
-fn agent_config(
+pub(crate) fn agent_config(
     config: &Config,
     user_uri: String,
     server_token: String,

@@ -44,11 +44,11 @@ pub enum CliError {
     /// configuration: the agent runs every user of its table
     /// (docs/design/multi-user-agent.md §5), and each user's app
     /// passwords are managed through that user's logins (the system Chat,
-    /// `*mimid`) or the enrolment commands of bead mimid-vc8m.7.
+    /// `*mimid`), or the operator's `users password` ([`crate::users`]).
     #[error(
         "this configuration names no user_uri: the agent runs every user of its users \
          table, so app passwords are each user's, managed by the user (the JMAP system \
-         Chat or IRC's *mimid) rather than here"
+         Chat or IRC's *mimid), or by the operator with users password <name>"
     )]
     NoConfiguredUser,
     /// The arguments are not a `setup` command.

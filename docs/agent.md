@@ -113,14 +113,32 @@ The listeners are shared, and the login picks the user:
 - A Tailscale node (`[tailnet] identity`) names no user, so it logs in to IRC only while the agent runs one.
 - The front-end socket (`[frontend]`) serves an agent of one user: with several, it refuses every hello, saying how many users the agent runs (bead mimid-g7qi).
 - The Web Push subscriptions are each user's; the VAPID key is one for the agent, in the global table `push_server_keys`.
-- `app-password` needs `user_uri`: with several users, each manages their own app passwords from their client (`*mimid` or the system Chat). `rotate-token` works either way.
+- `app-password` needs `user_uri`: with several users, each manages their own app passwords from their client (`*mimid` or the system Chat), and the operator gives a user a new one with `users password` ([Enrolling users](#enrolling-users)). `rotate-token` works either way.
 - `dump state`, `dump <table>` and `danger out-of-sync` take `--user <name>`. With several users `dump state` and `danger out-of-sync` need it; `dump <table> --user <name>` writes only that user's rows of a table keyed by user. `dump users` lists the users without their live-stream tokens or salts.
 
 The users' writes go to the one SQLite file, which takes one writer at a time. They wait for each other in one queue, in the order they came (the write gate, [multi-user-agent.md §5.1](design/multi-user-agent.md#51-the-write-gate)): a user catching up a backlog applies it in batches and lets a waiting user's write go after the message under way, so one user's burst cannot hold the others behind it.
 
 Each user may have at most `connections_per_user` (16 unless set) long-lived connections open at once, across IRC and JMAP: IRC connections, JMAP WebSockets and EventSource streams count; ordinary JMAP requests, uploads and downloads do not, nor do the front-end socket's connections or `mimid-irc`'s clients. One more is refused: an IRC client gets `ERROR :Closing Link: <ip> (Too many user connections (<max>))` and is disconnected, a JMAP client gets `429 Too Many Requests` with `Retry-After: 30`. A place frees as soon as one of that user's connections ends, however it ends. Each refusal is logged as `agent_connection_cap_reached` (WARN, rate limited, naming the user URI and the front end). The other users are not affected (design: docs/design/multi-user-agent.md §7).
 
-Adding users from the command line (`users add`, bead mimid-vc8m.7) is not built yet.
+### Enrolling users
+
+The operator enrols, disables and lists the users from the command line, with the agent stopped (design: docs/design/multi-user-agent.md §6):
+
+```sh
+mimid-agent <config.toml> users add <name>       # account on the hub, MLS identity, KeyPackages; prints an app password once
+mimid-agent <config.toml> users list             # name, enabled or disabled, messages, rooms, blob octets
+mimid-agent <config.toml> users disable <name>   # logins refused, not run; rows kept
+mimid-agent <config.toml> users enable <name>
+mimid-agent <config.toml> users password <name>  # a new app password; the one before is revoked
+```
+
+- `users add <name>` needs `[provider] admin`, the hub's loopback admin API (its `local_listen`), and `admin_token_file` if the hub sets `local_token`. It asks the hub for its domain, makes the account `mimi://<domain>/u/<name>` and a live-stream token named `mimid-agent` there, writes the user's row with that token, opens the user's agent once to make its MLS identity and publish `key_packages` KeyPackages, and prints an app password `<name>.<secret>`, named `enrolment` in the user's `app-password list`. It is shown once. A name already in the table is refused before the hub is asked; one the hub has an account for already is refused by the hub (`account-exists`). A name is 1 to 64 octets, with no control character and no `/`.
+- If the row cannot be written after the hub made the account, the command says so and the account is left on the hub: `mimid admin <hub config> delete-user <uri>` removes it before the name is added again. Once the row is written the user is enrolled; if the identity or the KeyPackages fail, the daemon makes them at its next start, and `users password <name>` makes the login.
+- `users list` counts, for each user, the rows of `messages`, the rooms not left, and the octets of the blob files the user's records name, as of the user's last save. A blob two users name counts for each, so the column does not add up to the size of `blobs/`; an upload no message names yet is no user's.
+- `users disable` keeps every row of the user's and refuses every credential of theirs; the daemon does not run a disabled user. `users enable` undoes it.
+- `users password` revokes the user's `enrolment` app password and makes a new one, shown once. The app passwords the user made from a client are kept.
+- Every command but `list` takes the state directory's `lock`, so it is refused while the agent runs: stop the agent, run the command, start it again. Having a running agent take each change at once, without a restart, is bead mimid-vc8m.7.2; `users remove` is bead mimid-vc8m.7.3. `list` only reads, and runs beside the agent.
+- The commands are for an agent of its users table: with `user_uri` set they are refused.
 
 ## Setting up a client
 
@@ -173,6 +191,15 @@ mode = "allow"
 `require` discards such a message; `learn`, the default, shows it, unverified, until a message from that domain has carried a frank that verifies, and discards it after; `allow` shows it.. Every one is logged as `peer_deviation` (WARN, class `wrong`, or `downgrade` when the domain was seen franking), at most once a minute per domain with the count of those not logged, and counted as `mimid.peer_deviations` by kind and class. A message with half a frank is discarded in every mode. The domains seen franking are kept in the agent's database and survive a restart; `do peers` lists them with what each domain was seen doing, and `do peers forget <domain> [<kind>]` clears that (kind `franks` is the pin alone). The table holds at most 1024 domains; past that the least recently seen one without a pin is dropped.
 
 `unfranked_from`, the list that did this before, is read for one release as `mode = "allow"` for each listed domain that `[franking.peers]` does not name, and the agent logs `franking_legacy_key` at start; move the domains to `[franking.peers]`. Both need a restart to change.
+
+### `[provider]`
+
+How `users add` reaches this provider's hub (see [Enrolling users](#enrolling-users)). The agent and the hub share a host in this mode. The daemon reads neither key.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `admin` | loopback address | none | The hub's loopback admin API, its `local_listen`, e.g. `127.0.0.1:8081`. Any other address is refused: the API is plain HTTP and may carry the hub's `local_token`. Without it `users add` is refused. |
+| `admin_token_file` | path | none | A file holding the hub's `local_token`, sent as a bearer token, for a hub that sets one. Surrounding whitespace is ignored. Needs `admin`. |
 
 ### `[server_tls]`
 

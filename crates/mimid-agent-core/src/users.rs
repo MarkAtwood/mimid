@@ -16,6 +16,12 @@
 //! no user in its configuration, every enabled user of the table
 //! ([`enabled_at`]; bead mimid-vc8m.6, docs/design/multi-user-agent.md §5).
 //!
+//! The operator enrols users into the table (`mimid-agent <config> users
+//! ...`; note §6, bead mimid-vc8m.7.1) through [`add_at`] and disables or
+//! enables them through [`set_disabled_at`], each a transaction of its
+//! own, so that the daemon's handler of the same commands writes the same
+//! way.
+//!
 //! The multi-user schema is a fresh one: a database of the single-user
 //! layout is refused with [`OldSchema`] and left as it is, not converted
 //! (Mark, 2026-12-10, on epic mimid-vc8m).
@@ -392,6 +398,12 @@ pub enum SingleUserError {
     /// The OS gave no random octets for the salt.
     #[error("no random octets for the user's SCRAM salt")]
     Random,
+    /// [`add`]: a row has the name or the user URI already.
+    #[error("the users table has a user named {0:?} already")]
+    Exists(String),
+    /// No row has the name.
+    #[error("the users table has no user named {0:?}")]
+    NoSuchUser(String),
 }
 
 /// The user of a database that serves one (bead mimid-vc8m.3, plan step 8:
@@ -458,6 +470,111 @@ pub fn single_user_at(
     user_uri: &str,
     live_token: &str,
 ) -> Result<Tenant, crate::AgentError> {
+    write_at(path, |connection| {
+        single_user(connection, user_uri, live_token)
+    })
+}
+
+/// [`add`] in the database at `path`, in a transaction of its own, the
+/// file made as [`single_user_at`] makes it: how `mimid-agent <config>
+/// users add` enrols a user (docs/design/multi-user-agent.md §6; bead
+/// mimid-vc8m.7.1).
+///
+/// Takes a turn of the file's write gate by blocking
+/// ([`crate::write_gate::WriteGate::enter`]): async code awaits a turn
+/// first (`WriteGate::with_turn`), within which this does not wait.
+///
+/// # Errors
+///
+/// As [`single_user_at`], with [`add`]'s refusals as
+/// [`crate::AgentError::State`]: a name or URI already there among them.
+pub fn add_at(
+    path: &std::path::Path,
+    user_uri: &str,
+    live_token: &str,
+) -> Result<Tenant, crate::AgentError> {
+    write_at(path, |connection| add(connection, user_uri, live_token))
+}
+
+/// [`set_disabled`] in the database at `path`, in a transaction of its
+/// own, under a turn of the file's write gate as [`add_at`] takes it.
+///
+/// # Errors
+///
+/// As [`add_at`], with [`SingleUserError::NoSuchUser`] as
+/// [`crate::AgentError::State`].
+pub fn set_disabled_at(
+    path: &std::path::Path,
+    name: &str,
+    disabled: bool,
+) -> Result<Tenant, crate::AgentError> {
+    write_at(path, |connection| set_disabled(connection, name, disabled))
+}
+
+/// Disables or enables the user named `name` (`users.disabled`;
+/// docs/design/multi-user-agent.md §6): a disabled user's credentials
+/// match nothing, which every credential check sees at its next read of
+/// the table, and a daemon started afterwards does not run the user. Its
+/// rows are kept. Setting what is already set is no change and no error.
+/// Run in the caller's transaction.
+///
+/// # Errors
+///
+/// [`SingleUserError::NoSuchUser`] if no row has the name, and
+/// [`SingleUserError::Database`].
+pub fn set_disabled(
+    connection: &Connection,
+    name: &str,
+    disabled: bool,
+) -> Result<Tenant, SingleUserError> {
+    let (tenant, _) =
+        named(connection, name)?.ok_or_else(|| SingleUserError::NoSuchUser(name.to_owned()))?;
+    connection.execute(
+        "UPDATE users SET disabled = ?1 WHERE id = ?2",
+        params![i64::from(disabled), tenant.user_id()],
+    )?;
+    Ok(tenant)
+}
+
+/// [`named`] in the database at `path`, read only: `None` with no file,
+/// no table or no such user.
+///
+/// # Errors
+///
+/// [`crate::AgentError::Database`].
+pub fn named_at(
+    path: &std::path::Path,
+    name: &str,
+) -> Result<Option<(Tenant, String)>, crate::AgentError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let database = |source: rusqlite::Error| crate::AgentError::Database {
+        path: path.to_owned(),
+        what: "reading the users table".to_owned(),
+        source: source.into(),
+    };
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(database)?;
+    connection
+        .busy_timeout(crate::state::BUSY_TIMEOUT)
+        .map_err(database)?;
+    named(&connection, name).map_err(database)
+}
+
+/// Runs `change` on the database at `path` in an `IMMEDIATE` transaction
+/// of its own under a turn of the file's write gate, with the `users`
+/// table made if missing: the file and its directory made private (0600
+/// in 0700) if missing, and a database of the single-user layout refused
+/// before anything is written. What [`single_user_at`], [`add_at`] and
+/// [`set_disabled_at`] share.
+fn write_at(
+    path: &std::path::Path,
+    change: impl FnOnce(&Connection) -> Result<Tenant, SingleUserError>,
+) -> Result<Tenant, crate::AgentError> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let state = |detail: String, source: Option<std::io::Error>| crate::AgentError::State {
         path: path.to_owned(),
@@ -508,7 +625,7 @@ pub fn single_user_at(
     let user = connection
         .execute_batch(SCHEMA)
         .map_err(SingleUserError::from)
-        .and_then(|()| single_user(&connection, user_uri, live_token));
+        .and_then(|()| change(&connection));
     match user {
         Ok(user) => {
             connection
@@ -533,9 +650,9 @@ pub fn single_user_at(
 /// # Errors
 ///
 /// [`SingleUserError::Refused`] if `user_uri` is not a user URI, or its
-/// name is not one [`is_user_name`] takes;
-/// [`SingleUserError::Database`] for a name or URI already there, and
-/// SQLite's other failures; [`SingleUserError::Random`].
+/// name is not one [`is_user_name`] takes; [`SingleUserError::Exists`]
+/// for a name or URI already there; [`SingleUserError::Database`] and
+/// [`SingleUserError::Random`].
 pub fn add(
     connection: &Connection,
     user_uri: &str,
@@ -554,12 +671,19 @@ pub fn add(
     let mut salt = [0u8; SCRAM_SALT_LEN];
     getrandom::fill(&mut salt).map_err(|_| SingleUserError::Random)?;
     connection.execute_batch(SCHEMA)?;
-    connection.execute(
+    match connection.execute(
         "INSERT INTO users (name, user_uri, live_token, scram_salt, created_ms)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![name, user_uri, live_token, &salt[..], now_ms()],
-    )?;
-    Ok(Tenant::of_row(UserId(connection.last_insert_rowid())))
+    ) {
+        Ok(_) => Ok(Tenant::of_row(UserId(connection.last_insert_rowid()))),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Err(SingleUserError::Exists(name.to_owned()))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The user of the row whose `user_uri` is `user_uri` (by its normalized URI), or a
@@ -724,7 +848,10 @@ mod tests {
         ));
         add(&connection, "mimi://a.example/u/bob", "t").unwrap();
         assert!(
-            add(&connection, "mimi://b.example/u/bob", "t").is_err(),
+            matches!(
+                add(&connection, "mimi://b.example/u/bob", "t"),
+                Err(SingleUserError::Exists(name)) if name == "bob"
+            ),
             "a name is one user's"
         );
         assert!(matches!(
@@ -734,6 +861,39 @@ mod tests {
         assert!(matches!(
             only_user(&connection),
             Err(SingleUserError::Refused(_))
+        ));
+    }
+
+    /// Disabling and enabling flip `users.disabled` of the named row
+    /// alone, as [`accounts`] reads it; a name with no row is refused.
+    #[test]
+    fn a_user_is_disabled_and_enabled_by_name() {
+        let connection = database();
+        let alice = add(&connection, "mimi://a.example/u/alice", "t").unwrap();
+        add(&connection, "mimi://a.example/u/bob", "t").unwrap();
+        let disabled = |connection: &Connection| -> Vec<(String, bool)> {
+            accounts(connection)
+                .unwrap()
+                .iter()
+                .map(|a| (a.name().to_owned(), a.is_disabled()))
+                .collect()
+        };
+        assert_eq!(set_disabled(&connection, "alice", true).unwrap(), alice);
+        assert_eq!(
+            disabled(&connection),
+            [("alice".to_owned(), true), ("bob".to_owned(), false)]
+        );
+        // Again is no change and no error.
+        set_disabled(&connection, "alice", true).unwrap();
+        assert_eq!(enabled_users(&connection).unwrap().len(), 1);
+        set_disabled(&connection, "alice", false).unwrap();
+        assert_eq!(
+            disabled(&connection),
+            [("alice".to_owned(), false), ("bob".to_owned(), false)]
+        );
+        assert!(matches!(
+            set_disabled(&connection, "carol", true),
+            Err(SingleUserError::NoSuchUser(name)) if name == "carol"
         ));
     }
 }

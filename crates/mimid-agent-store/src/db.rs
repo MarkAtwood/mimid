@@ -906,7 +906,7 @@ impl Database {
 
 /// The prefix of a blob id before the hex SHA-256 that `blob_refs` keeps
 /// ([`crate::blobs`]).
-const BLOB_ID_PREFIX: &str = "s";
+pub(crate) const BLOB_ID_PREFIX: &str = "s";
 
 /// The hex SHA-256 of blob id `id`, or `None` if it is not a blob id.
 fn blob_hash(id: &str) -> Option<&str> {

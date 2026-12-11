@@ -632,6 +632,8 @@ chmod 600 alice.token
 
 The local control listener also has `POST /local/v1/rooms`, a room creation route for testing, which `mimid admin` does not call.
 
+An agent of several users on the same host enrols them through this listener itself: with `[provider] admin` set to `local_listen` (and `admin_token_file` holding `local_token`, if set), `mimid-agent <config> users add <name>` makes the account and a live-stream token named `mimid-agent`, so neither `add-user` nor `token` is run by hand. See [the agent's guide](agent.md#enrolling-users). Such a token is listed and revoked like any other, with `tokens` and `revoke-token`.
+
 ## Files
 
 - **The database** (`database`). `mimid` creates it with mode 0600. An existing file that others can read, write or execute (any of the mode bits 0o007) is refused, with the path, its mode and the command that fixes it, `chmod o-rwx <path>`; set `allow_world_access_to_state = true` to start anyway. One that only its group can reach (0o070), as a container volume owned by `root:<group>` or a umask of 002 leaves it, is opened with a warning, `store_database_group_access`. SQLite's `-wal` and `-shm` files next to it get the same mode. It holds, unencrypted:

@@ -173,6 +173,9 @@ pub struct Server {
     pub push: PushControl,
     /// The provider's database, to issue more tokens.
     pub store: Store,
+    /// The provider's hub, for a test that serves its loopback admin API
+    /// (`mimid_server::local::router`).
+    pub hub: Arc<Hub>,
     /// The follower's announcements, merged ([`Server::look`]).
     changed: tokio::sync::broadcast::Sender<()>,
 }
@@ -654,9 +657,12 @@ async fn provider(
     .unwrap();
     let push = PushControl::default();
     let changed = merge_announcements(&follower);
-    let app = router(directory(&base), hub, follower).merge(live).layer(
-        axum::middleware::from_fn_with_state(push.clone(), PushControl::layer),
-    );
+    let app = router(directory(&base), Arc::clone(&hub), follower)
+        .merge(live)
+        .layer(axum::middleware::from_fn_with_state(
+            push.clone(),
+            PushControl::layer,
+        ));
     let back = bind().await;
     let back_addr = back.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(back, app).await.unwrap() });
@@ -667,6 +673,7 @@ async fn provider(
         tokens,
         push,
         store,
+        hub,
         changed,
     }
 }

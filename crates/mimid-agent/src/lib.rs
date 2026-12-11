@@ -302,10 +302,12 @@ pub mod tailnet;
 mod tcp;
 pub mod tls;
 pub mod token;
+pub mod users;
 pub mod validity;
 
 pub use config::{
-    Config, ConfigError, FrontendSetting, Invites, IrcSetting, JmapSetting, SelfRoomSetting,
+    Config, ConfigError, FrontendSetting, Invites, IrcSetting, JmapSetting, ProviderSetting,
+    SelfRoomSetting,
 };
 pub use daemon::{BLOBS_DIR, CREDENTIAL_RECHECK, Daemon, StartError, device_key};
 pub use http::{

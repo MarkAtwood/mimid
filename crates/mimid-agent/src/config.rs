@@ -54,6 +54,10 @@
 //! listen_tls = "100.64.1.2:8487"          # optional TLS; needs [tls]
 //! websocket = "100.64.1.2:8488"           # optional; /mimid/frontend over TLS; needs [tls]
 //!
+//! [provider]                              # optional; for `users add`
+//! admin = "127.0.0.1:8081"                # the hub's local_listen; loopback only
+//! admin_token_file = "/etc/mimid-agent/hub-local-token"  # optional; its local_token
+//!
 //! [telemetry]                             # optional; nothing is exported without it
 //! endpoint = "http://127.0.0.1:4318"      # the collector's OTLP/HTTP base URL
 //!
@@ -149,6 +153,15 @@
 //! users are enrolled into the table, not configured. Such an agent
 //! refuses to start with no enabled user, and `[did_webvh] log_file`,
 //! being one user's, needs `user_uri`.
+//!
+//! `[provider]` reaches this provider's hub through its loopback admin
+//! API, for enrolment (docs/design/multi-user-agent.md §6; bead
+//! mimid-vc8m.7.1): `mimid-agent <config> users add` creates the user's
+//! account and live-stream token there. `admin` is the hub's
+//! `local_listen`, a loopback address only, since the API is plain HTTP
+//! and the agent and the hub share a host in this mode; `admin_token_file`
+//! holds the hub's `local_token`, sent as a bearer token, for a hub that
+//! requires one. The daemon reads neither. INVENTED, NOT FROM SPEC.
 //!
 //! `[server_tls] roots` lists PEM files of CA certificates trusted for the
 //! certificate of an `https` `server_url`, in addition to the Web PKI
@@ -445,6 +458,10 @@ pub struct Config {
     /// off by default.
     #[serde(default)]
     pub frontend: FrontendSetting,
+    /// This provider's hub's loopback admin API, for `users add`
+    /// (docs/design/multi-user-agent.md §6); none by default.
+    #[serde(default)]
+    pub provider: ProviderSetting,
     /// Where to export spans, log records and metrics
     /// (`mimid_telemetry::TelemetryConfig`, the same table mimid-server
     /// takes); `None`, the default, exports nothing. The agent runs on
@@ -596,6 +613,22 @@ impl Default for SelfRoomSetting {
             share_reads: false,
         }
     }
+}
+
+/// `[provider]`: how enrolment reaches this provider's hub
+/// (docs/design/multi-user-agent.md §6; bead mimid-vc8m.7.1). INVENTED,
+/// NOT FROM SPEC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSetting {
+    /// The hub's loopback admin API (mimid-server's `local_listen`), or
+    /// none, with which `users add` is refused. Loopback only.
+    #[serde(default)]
+    pub admin: Option<SocketAddr>,
+    /// A file holding the hub's `local_token`, for a hub that requires
+    /// one; surrounding whitespace is ignored. Needs `admin`.
+    #[serde(default)]
+    pub admin_token_file: Option<PathBuf>,
 }
 
 /// The `[frontend]` table (docs/design/agent-frontend-protocol.md
@@ -1009,6 +1042,9 @@ impl Config {
             self_room,
             frontend,
             telemetry,
+            // Read by the `users` commands at each run, never by the
+            // daemon: nothing running to change.
+            provider: _,
             // Not a key of the file: two configurations of the same text
             // read from different paths have not changed.
             source: _,
@@ -1153,6 +1189,24 @@ impl Config {
             return Err(ConfigError::NothingServed);
         }
         self.frontend.check(self.tls.is_some())?;
+        // The admin API is plain HTTP and may carry the hub's
+        // local_token: loopback only, as the hub's own listener is.
+        match &self.provider {
+            ProviderSetting {
+                admin: Some(admin), ..
+            } if !admin.ip().is_loopback() => {
+                return Err(ConfigError::ProviderNotLoopback(*admin));
+            }
+            ProviderSetting {
+                admin: None,
+                admin_token_file: Some(_),
+            } => {
+                return Err(ConfigError::Users(
+                    "[provider] admin_token_file needs [provider] admin",
+                ));
+            }
+            _ => {}
+        }
         if let Some(tls) = &self.tls {
             tls.check().map_err(ConfigError::Tls)?;
         }
@@ -1371,6 +1425,12 @@ pub enum ConfigError {
     /// `[frontend]` is wrong otherwise.
     #[error("{0}")]
     Frontend(&'static str),
+    /// `[provider] admin` is not a loopback address.
+    #[error(
+        "[provider] admin address {0} is not loopback; the hub's admin API is plain HTTP \
+         and served on loopback only"
+    )]
+    ProviderNotLoopback(SocketAddr),
     /// `user_uri` and `token_file` do not go together, or a setting that
     /// is one user's is set for an agent of several.
     #[error("{0}")]
@@ -1915,6 +1975,35 @@ mod tests {
             Config::parse(&config_with_listen("192.168.1.10:8484")),
             Err(ConfigError::NotLoopback(_))
         ));
+    }
+
+    /// `[provider] admin` is the hub's loopback admin API: a loopback
+    /// address parses, any other is refused, and a token file without
+    /// the address is refused (bead mimid-vc8m.7.1).
+    #[test]
+    fn the_provider_admin_address_is_loopback_only() {
+        let base = config_with_listen("127.0.0.1:0");
+        for admin in ["127.0.0.1:8081", "[::1]:8081"] {
+            let config = Config::parse(&format!(
+                "{base}\n[provider]\nadmin = \"{admin}\"\nadmin_token_file = \"/t\"\n"
+            ))
+            .unwrap_or_else(|e| panic!("{admin}: {e:?}"));
+            assert_eq!(config.provider.admin, Some(admin.parse().unwrap()));
+        }
+        assert!(matches!(
+            Config::parse(&format!(
+                "{base}\n[provider]\nadmin = \"192.168.1.10:8081\"\n"
+            )),
+            Err(ConfigError::ProviderNotLoopback(_))
+        ));
+        assert!(matches!(
+            Config::parse(&format!("{base}\n[provider]\nadmin_token_file = \"/t\"\n")),
+            Err(ConfigError::Users(_))
+        ));
+        assert_eq!(
+            Config::parse(&base).unwrap().provider,
+            ProviderSetting::default()
+        );
     }
 
     #[test]
