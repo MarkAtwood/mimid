@@ -162,7 +162,7 @@ fn log(user: &str, seed: u8, devices: &[&Agent]) -> DidLog {
 /// The store over `user`'s device `name`, with its database.
 async fn store(server: &Server, user: &'static str, dir: &Path, name: &str) -> Store {
     let store = Store::new(device(server, user, dir, name).await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 

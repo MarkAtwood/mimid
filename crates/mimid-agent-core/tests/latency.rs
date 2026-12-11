@@ -82,7 +82,7 @@ async fn each_operation_counts_in_its_own_instruments() {
     );
 
     let before = counts();
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
     changed(&before, &[("mimid.agent.mls.welcome", 1)], true);
 
     let before = counts();

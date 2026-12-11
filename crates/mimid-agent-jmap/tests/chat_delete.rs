@@ -174,7 +174,7 @@ impl Client {
             .with_blobs(dir.join(format!("{name}-blobs")))
             .unwrap();
         if persisted {
-            chat = chat.persisted().unwrap();
+            chat = chat.persisted().await.unwrap();
         }
         let saves = Arc::new(FailingSaves::default());
         chat.store()

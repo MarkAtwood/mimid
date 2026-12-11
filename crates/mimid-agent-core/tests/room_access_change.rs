@@ -170,7 +170,7 @@ async fn room_with_bob(
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     room
 }
 

@@ -131,7 +131,7 @@ async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> 
 /// bob: his store over his agent, the records in the agent's database.
 async fn open_bob(server: &Server, dir: &Path) -> Store {
     let store = Store::new(agent(server, BOB, dir).await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 

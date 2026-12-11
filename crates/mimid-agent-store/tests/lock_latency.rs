@@ -376,7 +376,7 @@ impl Bench {
             InvitePolicy::Any,
         )
         .with_blobs(blobs);
-        bob.open_database().unwrap();
+        bob.open_database().await.unwrap();
         bob.agent()
             .lock()
             .await

@@ -127,12 +127,14 @@ impl WebPush {
     /// signs with the one key (docs/design/multi-user-agent.md §5; bead
     /// mimid-vc8m.6, for Mark to confirm), while each user's subscriptions
     /// stay that user's.
-    pub(crate) fn new(subscriptions: Arc<PushSubscriptions>) -> Result<Self, WebPushError> {
-        let key = subscriptions.server_key(VAPID_KEY, || {
-            push_crypto::random_secret()
-                .map(|k| k.to_bytes().to_vec())
-                .map_err(|e| e.to_string())
-        })?;
+    pub(crate) async fn new(subscriptions: Arc<PushSubscriptions>) -> Result<Self, WebPushError> {
+        let key = subscriptions
+            .server_key(VAPID_KEY, || {
+                push_crypto::random_secret()
+                    .map(|k| k.to_bytes().to_vec())
+                    .map_err(|e| e.to_string())
+            })
+            .await?;
         let vapid = SecretKey::from_slice(&key).map_err(|_| WebPushError::BadKey)?;
         let vapid_public = push_crypto::b64url(&push_crypto::point(&vapid.public_key()));
         let client = reqwest::Client::builder()
@@ -210,6 +212,7 @@ impl WebPush {
                 if let Err(error) = self
                     .subscriptions
                     .unregister(FRONT_END, &subscription.endpoint)
+                    .await
                 {
                     tracing::warn!(
                         name: "agent_irc_push_failed",
@@ -277,7 +280,7 @@ impl Session {
     }
 
     /// `WEBPUSH REGISTER|UNREGISTER`.
-    pub(crate) fn webpush(&mut self, line: &Line) {
+    pub(crate) async fn webpush(&mut self, line: &Line) {
         let Some(push) = self.shared.web_push() else {
             self.numeric("421", &["WEBPUSH", "Unknown command"]);
             return;
@@ -331,7 +334,7 @@ impl Session {
                     "serverTime": self.caps.server_time,
                 });
                 let subscription = Subscription::new(FRONT_END, endpoint.clone(), keys, ext);
-                match push.subscriptions.register(&subscription) {
+                match push.subscriptions.register(&subscription).await {
                     Ok(()) => {
                         self.send(&Out::new(
                             &server,
@@ -356,7 +359,7 @@ impl Session {
                     }
                 }
             }
-            "UNREGISTER" => match push.subscriptions.unregister(FRONT_END, &endpoint) {
+            "UNREGISTER" => match push.subscriptions.unregister(FRONT_END, &endpoint).await {
                 Ok(_) => {
                     self.send(&Out::new(
                         &server,

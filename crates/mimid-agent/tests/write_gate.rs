@@ -55,7 +55,7 @@ async fn chat_named(client: &Client, name: &str) -> String {
 async fn users_writing_at_once_wait_at_the_gate_and_never_find_the_database_busy() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let config = table_config(&server, dir.path(), "");

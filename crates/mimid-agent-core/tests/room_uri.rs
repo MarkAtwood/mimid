@@ -54,6 +54,6 @@ async fn the_agent_writes_the_room_id_as_room_uri() {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
     assert_eq!(bob.room_subject(&room).unwrap().as_deref(), Some("agenda"));
 }

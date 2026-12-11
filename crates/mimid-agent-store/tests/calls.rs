@@ -150,9 +150,9 @@ async fn until_store(store: &Store, changes: &common::Changes, done: impl Fn(&St
 async fn alice_and_bob(dir: &Path) -> (Store, Store, String, String, String, common::Changes) {
     let server = server(dir, &[ALICE, BOB]).await;
     let alice = Store::new(agent(&server, ALICE, dir).await, InvitePolicy::Any);
-    alice.open_database().unwrap();
+    alice.open_database().await.unwrap();
     let bob = Store::new(agent(&server, BOB, dir).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     for store in [&alice, &bob] {
         store
             .agent()
@@ -386,10 +386,10 @@ async fn a_call_invite_is_joined_whatever_the_policy_says() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let changes = server.changes.clone();
     let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
-    alice.open_database().unwrap();
+    alice.open_database().await.unwrap();
     // bob joins nothing on his own.
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     for store in [&alice, &bob] {
         store
             .agent()
@@ -474,9 +474,9 @@ async fn a_sub_room_that_is_not_a_call_waits_under_the_invite_policy() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let changes = server.changes.clone();
     let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
-    alice.open_database().unwrap();
+    alice.open_database().await.unwrap();
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     for store in [&alice, &bob] {
         store
             .agent()
@@ -573,9 +573,9 @@ async fn a_call_under_a_one_to_one_chat_holds_two() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let changes = server.changes.clone();
     let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
-    alice.open_database().unwrap();
+    alice.open_database().await.unwrap();
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     for store in [&alice, &bob] {
         store
             .agent()

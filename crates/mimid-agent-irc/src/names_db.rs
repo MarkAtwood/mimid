@@ -168,6 +168,21 @@ fn from_sql(value: i64, what: &str) -> Result<u64, NameStoreError> {
 }
 
 impl DbNames {
+    /// [`DbNames::open`] from async code: opening writes the push tables
+    /// under the file's write gate (`mimid_agent_core::write_gate`), so
+    /// the turn is waited for here, without blocking the thread, and
+    /// the open made under it.
+    ///
+    /// # Errors
+    ///
+    /// As [`DbNames::open`].
+    pub async fn open_async(path: &Path) -> Result<Self, NameStoreError> {
+        let _turn = mimid_agent_core::write_gate::WriteGate::of(path)
+            .turn()
+            .await;
+        Self::open(path)
+    }
+
     /// Opens the names in the database at `path` (an IRC process's
     /// [`DATABASE_FILE`]), making the file (mode 0600, its directory 0700
     /// if missing) and the tables if they do not exist, bringing an older

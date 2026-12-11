@@ -129,10 +129,10 @@ impl Session {
     ///
     /// In process only: outside it the command is the agent's, sent as
     /// `Service` ([`Session::service_at_agent`]).
-    fn password_add(&mut self, name: &str) {
+    async fn password_add(&mut self, name: &str) {
         let by = self.credential_label();
         let added = match &self.shared.agent {
-            Agent::InProcess { credentials, .. } => credentials.add(name, &by),
+            Agent::InProcess { credentials, .. } => credentials.add(name, &by).await,
             Agent::Remote(_) => {
                 self.service_says("password add runs at the agent; it was not sent");
                 return;
@@ -300,7 +300,7 @@ impl Session {
             Command::XdccList(channel) => self.xdcc_list(channel),
             Command::XdccSend(n) => self.xdcc_send(n).await,
             Command::XdccInfo(n) => self.xdcc_info(n).await,
-            Command::PasswordAdd(name) => self.password_add(name),
+            Command::PasswordAdd(name) => self.password_add(name).await,
             // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
             Command::TailnetDeny(node) => self.tailnet_deny(node),
             Command::Tailnet => self.tailnet(),

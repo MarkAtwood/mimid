@@ -206,7 +206,7 @@ pub struct PushSubscriptions {
     connection: Mutex<Connection>,
     /// The file's write gate (`mimid_agent_core::write_gate`; bead
     /// mimid-vc8m.9): `connection` is watched, and every write takes a
-    /// turn, after the connection's lock.
+    /// turn, waited for without blocking, before the connection's lock.
     gate: Arc<WriteGate>,
     /// Notified after each row added or dropped, for a front end that
     /// follows its subscriptions rather than asking for them.
@@ -378,13 +378,13 @@ impl PushSubscriptions {
     ///
     /// [`PushError::Database`], and `make`'s error as
     /// [`PushError::Malformed`].
-    pub fn key(
+    pub async fn key(
         &self,
         name: &str,
         make: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<Vec<u8>, PushError> {
-        let connection = self.connection();
-        let kept: Option<Vec<u8>> = connection
+        let kept: Option<Vec<u8>> = self
+            .connection()
             .query_row(
                 "SELECT value FROM push_keys WHERE user_id = ?1 AND name = ?2",
                 params![self.user, name],
@@ -396,8 +396,9 @@ impl PushSubscriptions {
             return Ok(kept);
         }
         let made = make().map_err(PushError::Malformed)?;
-        let _turn = self.gate.enter();
-        connection
+        // The turn, then the connection's lock (module write_gate).
+        let _turn = self.gate.turn().await;
+        self.connection()
             .execute(
                 "INSERT INTO push_keys (user_id, name, value) VALUES (?1, ?2, ?3)",
                 params![self.user, name, &made],
@@ -414,13 +415,13 @@ impl PushSubscriptions {
     /// # Errors
     ///
     /// As [`PushSubscriptions::key`].
-    pub fn server_key(
+    pub async fn server_key(
         &self,
         name: &str,
         make: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<Vec<u8>, PushError> {
-        let connection = self.connection();
-        let kept: Option<Vec<u8>> = connection
+        let kept: Option<Vec<u8>> = self
+            .connection()
             .query_row(
                 "SELECT value FROM push_server_keys WHERE name = ?1",
                 [name],
@@ -433,8 +434,9 @@ impl PushSubscriptions {
         }
         let made = make().map_err(PushError::Malformed)?;
         // Another user's handle may have made it meanwhile: the first
-        // kept is the key.
-        let turn = self.gate.enter();
+        // kept is the key. The turn, then the connection's lock.
+        let turn = self.gate.turn().await;
+        let connection = self.connection();
         connection
             .execute(
                 "INSERT OR IGNORE INTO push_server_keys (name, value) VALUES (?1, ?2)",
@@ -458,12 +460,14 @@ impl PushSubscriptions {
     ///
     /// [`PushError::TooLong`], [`PushError::TooMany`] if its front end has
     /// [`MAX_SUBSCRIPTIONS`] others, and [`PushError::Database`].
-    pub fn register(&self, subscription: &Subscription) -> Result<(), PushError> {
+    pub async fn register(&self, subscription: &Subscription) -> Result<(), PushError> {
         if subscription.endpoint.len() > MAX_ENDPOINT_LEN {
             return Err(PushError::TooLong);
         }
         let record =
             serde_json::to_string(subscription).map_err(|e| PushError::Malformed(e.to_string()))?;
+        // The turn, then the connection's lock (module write_gate).
+        let _turn = self.gate.turn().await;
         let mut connection = self.connection();
         let tx = self
             .gate
@@ -502,9 +506,9 @@ impl PushSubscriptions {
     /// # Errors
     ///
     /// [`PushError::Database`].
-    pub fn unregister(&self, front_end: &str, endpoint: &str) -> Result<bool, PushError> {
+    pub async fn unregister(&self, front_end: &str, endpoint: &str) -> Result<bool, PushError> {
+        let _turn = self.gate.turn().await;
         let connection = self.connection();
-        let _turn = self.gate.enter();
         let removed = connection
             .execute(
                 "DELETE FROM push_subscriptions
@@ -561,6 +565,15 @@ impl PushSubscriptions {
 
 #[cfg(test)]
 mod tests {
+    /// Runs `future` to its end on a runtime of its own: the tests here
+    /// are synchronous.
+    fn now<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
     /// Every connection the agent opens on its database commits without
     /// waiting for the device: `synchronous` is NORMAL, not SQLite's
     /// default FULL.
@@ -611,21 +624,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
         let push = open_at(&path);
-        push.register(&subscription("https://push.example/a"))
-            .unwrap();
+        now(push.register(&subscription("https://push.example/a"))).unwrap();
         let mut again = subscription("https://push.example/a");
         again.keys.insert("p256dh".to_owned(), "x".to_owned());
-        push.register(&again).unwrap();
-        push.register(&subscription("https://push.example/b"))
-            .unwrap();
+        now(push.register(&again)).unwrap();
+        now(push.register(&subscription("https://push.example/b"))).unwrap();
         drop(push);
         let push = open_at(&path);
         let listed = push.list("irc").unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0], again);
         assert!(push.list("matrix").unwrap().is_empty());
-        assert!(push.unregister("irc", "https://push.example/a").unwrap());
-        assert!(!push.unregister("irc", "https://push.example/a").unwrap());
+        assert!(now(push.unregister("irc", "https://push.example/a")).unwrap());
+        assert!(!now(push.unregister("irc", "https://push.example/a")).unwrap());
         assert_eq!(push.list("irc").unwrap().len(), 1);
     }
 
@@ -634,11 +645,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
         let push = open_at(&path);
-        assert!(push.key("vapid", || Err("no".to_owned())).is_err());
-        assert_eq!(push.key("vapid", || Ok(vec![1, 2, 3])).unwrap(), [1, 2, 3]);
+        assert!(now(push.key("vapid", || Err("no".to_owned()))).is_err());
+        assert_eq!(
+            now(push.key("vapid", || Ok(vec![1, 2, 3]))).unwrap(),
+            [1, 2, 3]
+        );
         drop(push);
         let push = open_at(&path);
-        assert_eq!(push.key("vapid", || Ok(vec![9])).unwrap(), [1, 2, 3]);
+        assert_eq!(now(push.key("vapid", || Ok(vec![9]))).unwrap(), [1, 2, 3]);
     }
 
     /// Oracle: [`MAX_SUBSCRIPTIONS`] and [`MAX_ENDPOINT_LEN`], at and past
@@ -648,18 +662,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let push = open_at(&dir.path().join("mimid.sqlite"));
         for i in 0..MAX_SUBSCRIPTIONS {
-            push.register(&subscription(&format!("https://push.example/{i}")))
-                .unwrap();
+            now(push.register(&subscription(&format!("https://push.example/{i}")))).unwrap();
         }
         assert!(matches!(
-            push.register(&subscription("https://push.example/more")),
+            now(push.register(&subscription("https://push.example/more"))),
             Err(PushError::TooMany)
         ));
-        push.register(&subscription("https://push.example/0"))
-            .unwrap();
+        now(push.register(&subscription("https://push.example/0"))).unwrap();
         let long = format!("https://push.example/{}", "a".repeat(MAX_ENDPOINT_LEN));
         assert!(matches!(
-            push.register(&subscription(&long)),
+            now(push.register(&subscription(&long))),
             Err(PushError::TooLong)
         ));
     }

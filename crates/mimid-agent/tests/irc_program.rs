@@ -150,8 +150,9 @@ fn room(alice: &Running, name: &str) -> Room {
 }
 
 /// The channel name `name`'s `irc.sqlite` keeps for `room`.
-fn kept_channel(dir: &Path, name: &str, room: &Room) -> Option<String> {
-    DbNames::open(&state_dir(dir, name).join(DATABASE_FILE))
+async fn kept_channel(dir: &Path, name: &str, room: &Room) -> Option<String> {
+    DbNames::open_async(&state_dir(dir, name).join(DATABASE_FILE))
+        .await
         .unwrap()
         .channel(room)
 }
@@ -209,7 +210,7 @@ async fn names_and_marks_survive_a_restart_in_irc_sqlite() {
 
     let lobby = room(&alice, "lobby");
     assert_eq!(
-        kept_channel(dir.path(), "p", &lobby).as_deref(),
+        kept_channel(dir.path(), "p", &lobby).await.as_deref(),
         Some("#lobby"),
         "the name is in irc.sqlite, not in the agent's records"
     );
@@ -233,7 +234,9 @@ async fn names_and_marks_survive_a_restart_in_irc_sqlite() {
     // The file is what it reads: a name written there while it was
     // stopped is the one it shows.
     {
-        let mut names = DbNames::open(&state_dir(dir.path(), "p").join(DATABASE_FILE)).unwrap();
+        let mut names = DbNames::open_async(&state_dir(dir.path(), "p").join(DATABASE_FILE))
+            .await
+            .unwrap();
         let mut lobby = lobby.clone();
         names
             .set_room(&mut lobby, Some(RoomName::Channel("#kept-here".to_owned())))
@@ -272,7 +275,9 @@ async fn the_agent_s_irc_and_two_programs_name_independently() {
 
     // b's file names the room before b ever runs.
     {
-        let mut names = DbNames::open(&state_dir(dir.path(), "b").join(DATABASE_FILE)).unwrap();
+        let mut names = DbNames::open_async(&state_dir(dir.path(), "b").join(DATABASE_FILE))
+            .await
+            .unwrap();
         let mut lobby = lobby.clone();
         names
             .set_room(&mut lobby, Some(RoomName::Channel("#only-in-b".to_owned())))
@@ -301,11 +306,11 @@ async fn the_agent_s_irc_and_two_programs_name_independently() {
     a.stop().await;
     b.stop().await;
     assert_eq!(
-        kept_channel(dir.path(), "a", &lobby).as_deref(),
+        kept_channel(dir.path(), "a", &lobby).await.as_deref(),
         Some("#lobby")
     );
     assert_eq!(
-        kept_channel(dir.path(), "b", &lobby).as_deref(),
+        kept_channel(dir.path(), "b", &lobby).await.as_deref(),
         Some("#only-in-b"),
         "a did not overwrite b's name"
     );
@@ -505,9 +510,14 @@ async fn web_push_lives_in_irc_sqlite() {
     let agent_user = alice.store.tenant().clone();
     alice.stop().await;
 
-    let kept =
+    let kept = mimid_agent_core::write_gate::WriteGate::of(
+        &state_dir(dir.path(), "p").join(DATABASE_FILE),
+    )
+    .with_turn(|| {
         PushSubscriptions::open_front_end_file(&state_dir(dir.path(), "p").join(DATABASE_FILE))
-            .unwrap();
+    })
+    .await
+    .unwrap();
     let endpoints: Vec<String> = kept
         .list("irc")
         .unwrap()
@@ -519,12 +529,19 @@ async fn web_push_lives_in_irc_sqlite() {
     // multi-user-agent.md §5).
     assert!(
         kept.server_key("irc-vapid", || Err("none".to_owned()))
+            .await
             .is_ok()
     );
-    let agents = PushSubscriptions::open(
+    let agents = mimid_agent_core::write_gate::WriteGate::of(
         &config.state_dir.join(mimid_agent::DATABASE_FILE),
-        &agent_user,
     )
+    .with_turn(|| {
+        PushSubscriptions::open(
+            &config.state_dir.join(mimid_agent::DATABASE_FILE),
+            &agent_user,
+        )
+    })
+    .await
     .unwrap();
     assert!(
         agents.list("irc").unwrap().is_empty(),
@@ -533,6 +550,7 @@ async fn web_push_lives_in_irc_sqlite() {
     assert!(
         agents
             .server_key("irc-vapid", || Err("none".to_owned()))
+            .await
             .is_err(),
         "no VAPID key in the agent's"
     );

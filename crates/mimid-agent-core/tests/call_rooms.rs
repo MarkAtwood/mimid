@@ -43,7 +43,7 @@ async fn a_call_room_keys_itself_from_its_own_group() {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(invite).unwrap(), chat);
+    assert_eq!(bob.join(invite).await.unwrap(), chat);
 
     // The call, a parent-dependent room of the chat with the same people.
     let call = alice
@@ -63,15 +63,15 @@ async fn a_call_room_keys_itself_from_its_own_group() {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(invite).unwrap(), call);
+    assert_eq!(bob.join(invite).await.unwrap(), call);
     assert_eq!(
         bob.parent_room(&call).unwrap().as_deref(),
         Some(chat.as_str())
     );
 
     // The keying: both sides, nothing sent.
-    let hers = alice.media_secret(&call).unwrap();
-    let his = bob.media_secret(&call).unwrap();
+    let hers = alice.media_secret(&call).await.unwrap();
+    let his = bob.media_secret(&call).await.unwrap();
     assert_eq!(
         hers.expose_secret(),
         his.expose_secret(),
@@ -87,11 +87,11 @@ async fn a_call_room_keys_itself_from_its_own_group() {
 
     // §4.4's exporter is read once per epoch; the agent keeps what it
     // read, so asking again in the same epoch is the same answer.
-    let again = alice.media_secret(&call).unwrap();
+    let again = alice.media_secret(&call).await.unwrap();
     assert_eq!(again.expose_secret(), hers.expose_secret());
 
     // The chat's secret is another group's, and so is not the call's.
-    let chat_secret = alice.media_secret(&chat).unwrap();
+    let chat_secret = alice.media_secret(&chat).await.unwrap();
     assert_ne!(chat_secret.expose_secret(), hers.expose_secret());
 }
 
@@ -119,14 +119,14 @@ async fn an_agent_that_restarts_inside_an_epoch_loses_the_media_secret() {
         .host_room(&HostOptions::child_of(&chat, ""))
         .await
         .unwrap();
-    let before = alice.media_secret(&call).unwrap();
+    let before = alice.media_secret(&call).await.unwrap();
     let epoch = before.epoch();
     drop(before);
     drop(alice);
 
     // The same state directory, as after a crash or an upgrade.
     let mut restarted = device(&server, ALICE, dir.path(), "alice").await;
-    let error = restarted.media_secret(&call).unwrap_err();
+    let error = restarted.media_secret(&call).await.unwrap_err();
     assert!(
         matches!(&error, AgentError::SecretConsumed { room, epoch: lost }
             if room == &call && *lost == epoch),
@@ -137,7 +137,7 @@ async fn an_agent_that_restarts_inside_an_epoch_loses_the_media_secret() {
     // The epoch has not moved, so there is nothing else to read; another
     // room's group is untouched, which shows the failure is this
     // component's leaf in this group and not a broken reload.
-    assert_eq!(restarted.media_secret(&chat).unwrap().epoch(), epoch);
+    assert_eq!(restarted.media_secret(&chat).await.unwrap().epoch(), epoch);
 }
 
 /// `Agent::rekey` is the way out: it moves the call to a new epoch, whose
@@ -163,20 +163,21 @@ async fn a_rekey_gives_the_call_a_media_secret_again() {
         .host_room(&HostOptions::child_of(&chat, ""))
         .await
         .unwrap();
-    let before = alice.media_secret(&call).unwrap();
+    let before = alice.media_secret(&call).await.unwrap();
     let (was, bytes) = (before.epoch(), before.expose_secret().to_vec());
     drop(before);
     drop(alice);
 
     let mut restarted = device(&server, ALICE, dir.path(), "alice").await;
     assert!(
-        restarted.media_secret(&call).is_err(),
+        restarted.media_secret(&call).await.is_err(),
         "the precondition: the epoch's secret is gone"
     );
 
     restarted.rekey(&call).await.unwrap();
     let after = restarted
         .media_secret(&call)
+        .await
         .expect("a new epoch has an unread leaf");
     assert!(
         after.epoch() > was,
@@ -191,7 +192,7 @@ async fn a_rekey_gives_the_call_a_media_secret_again() {
 
     // And the new epoch's secret is itself read once, so the recovery
     // does not quietly make the exporter re-readable.
-    let again = restarted.media_secret(&call).unwrap();
+    let again = restarted.media_secret(&call).await.unwrap();
     assert_eq!(
         again.expose_secret(),
         after.expose_secret(),
@@ -290,7 +291,7 @@ async fn a_fixed_call_room_may_hold_the_same_pair_as_its_direct_room() {
         _ => None,
     })
     .await;
-    assert_eq!(bob.join(invite).unwrap(), dm);
+    assert_eq!(bob.join(invite).await.unwrap(), dm);
 
     // Two calls in it, each a fixed-membership parent-dependent room with
     // the DM's own participant set.
@@ -365,7 +366,7 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
         "an ordinary room's invite names no parent"
     );
     assert!(!details.call);
-    assert_eq!(bob.join(invite).unwrap(), chat);
+    assert_eq!(bob.join(invite).await.unwrap(), chat);
 
     // A sub-room under it that is not a call: it names the chat as its
     // parent, and carries no call marker (bead mimid-7n7n.12; decision
@@ -383,7 +384,7 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
     let details = bob.invite_details(invite).unwrap();
     assert_eq!(details.parent.as_deref(), Some(chat.as_str()));
     assert!(!details.call, "a sub-room's invite is not a call's");
-    assert_eq!(bob.join(invite).unwrap(), sub);
+    assert_eq!(bob.join(invite).await.unwrap(), sub);
     assert!(!bob.is_call_room(&sub).unwrap());
 
     // The call under it. Its invite names the chat, before bob joins it.
@@ -406,7 +407,7 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
     // And reading the invite did not spend it: the Welcome is staged,
     // not joined (Agent::invite_details), so the join still works and
     // agrees about the parent.
-    assert_eq!(bob.join(invite).unwrap(), call);
+    assert_eq!(bob.join(invite).await.unwrap(), call);
     assert_eq!(
         bob.parent_room(&call).unwrap().as_deref(),
         Some(chat.as_str()),

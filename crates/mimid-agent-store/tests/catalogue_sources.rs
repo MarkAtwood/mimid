@@ -135,7 +135,7 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
 /// `user`'s store over their agent, with KeyPackages to be invited with.
 async fn open(server: &Server, user: &'static str, dir: &Path, policy: InvitePolicy) -> Store {
     let store = Store::new(agent(server, user, dir).await, policy);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
         .agent()
         .lock()

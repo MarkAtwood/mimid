@@ -268,8 +268,13 @@ async fn resync_brings_a_group_out_of_sync_back() {
         .iter()
         .map(|w| (*w).to_owned())
         .collect();
-    let mut out = Vec::new();
-    mimid_agent::danger::danger(&bob_config, &words, &mut out).unwrap();
+    // On a thread of the blocking pool, as the CLI runs it.
+    let config = bob_config.clone();
+    tokio::task::spawn_blocking(move || {
+        mimid_agent::danger::danger(&config, &words, &mut Vec::new()).unwrap();
+    })
+    .await
+    .unwrap();
 
     let bob = Running::start(&bob_config).await;
     let mut b = register(&bob).await;
@@ -454,7 +459,9 @@ async fn repair_verbs_outside_the_agents_process() {
     ))
     .unwrap();
     let bob = Running::start(&bob_config).await;
-    let names = DbNames::open(&dir.path().join(DATABASE_FILE)).unwrap();
+    let names = DbNames::open_async(&dir.path().join(DATABASE_FILE))
+        .await
+        .unwrap();
     let front_end = IrcFrontEnd::connect(
         mimid_frontend_client::Config::new(
             bob_config.state_dir.join(flow::SOCKET_NAME),

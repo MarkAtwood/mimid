@@ -167,7 +167,7 @@ async fn bob_looks_rooms_up_only_when_he_asks() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
 
     let open = alice
         .host_room(&HostOptions {
@@ -317,7 +317,7 @@ async fn bob_looks_up_rooms_he_typed() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
 
     let typed = alice
         .host_room(&HostOptions {
@@ -451,7 +451,7 @@ async fn bob_looks_up_rooms_he_typed() {
     drop(bob);
 
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     assert_eq!(bob.catalogue(), held, "loaded as saved");
 }
 
@@ -498,7 +498,7 @@ async fn a_queued_join_records_the_room_when_it_is_accepted() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     let hidden = hidden_open_room(&mut alice, "Hidden house").await;
     bob.sync().await.unwrap();
 
@@ -534,7 +534,7 @@ async fn a_queued_join_refused_records_nothing() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     let hidden = hidden_open_room(&mut alice, "Moving house").await;
     bob.sync().await.unwrap();
 
@@ -561,7 +561,7 @@ async fn a_queued_join_accepted_after_a_restart_records_the_room() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     let hidden = hidden_open_room(&mut alice, "Restart house").await;
     bob.sync().await.unwrap();
 
@@ -570,7 +570,7 @@ async fn a_queued_join_accepted_after_a_restart_records_the_room() {
     drop(bob);
 
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     assert_eq!(bob.catalogue_room(&hidden), None);
     let report = bob.sync().await.unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
@@ -581,6 +581,6 @@ async fn a_queued_join_accepted_after_a_restart_records_the_room() {
     drop(bob);
 
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     assert_eq!(bob.catalogue(), held, "loaded as saved");
 }

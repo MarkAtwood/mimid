@@ -194,7 +194,7 @@ async fn edits_go_silent_as_the_store_says() {
     .await
     .unwrap();
     let bob = Store::new(bob, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await

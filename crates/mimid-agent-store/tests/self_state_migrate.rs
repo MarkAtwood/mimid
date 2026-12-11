@@ -141,7 +141,7 @@ async fn device(server: &Server, dir: &Path, name: &str, enabled: bool) -> Store
     .unwrap();
     agent.set_self_room_enabled(enabled);
     let store = Store::new(agent, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store.set_snapshot_jitter(Duration::ZERO);
     store
 }

@@ -195,7 +195,7 @@ async fn a_commit_in_one_of_many_did_webvh_rooms() {
     let mut alice = did_webvh_agent(&server, ALICE, dir.path(), 0x11, 1).await;
     let _carol = did_webvh_agent(&server, CAROL, dir.path(), 0x22, rooms_n).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await

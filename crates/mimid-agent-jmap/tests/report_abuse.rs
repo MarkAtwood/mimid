@@ -256,6 +256,7 @@ impl Client {
             Options::default(),
         )
         .persisted()
+        .await
         .unwrap();
         let chat = Arc::new(chat);
         let mut dispatcher = Dispatcher::new();

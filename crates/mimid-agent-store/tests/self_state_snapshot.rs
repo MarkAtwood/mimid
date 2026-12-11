@@ -142,7 +142,7 @@ async fn server(dir: &Path, message_retention: Option<u64>) -> Server {
 async fn device(server: &Server, dir: &Path, name: &str, enabled: bool, jitter: Duration) -> Store {
     let mut agent = agent(server, dir, name).await;
     agent.set_self_room_enabled(enabled);
-    store_of(agent, jitter)
+    store_of(agent, jitter).await
 }
 
 async fn agent(server: &Server, dir: &Path, name: &str) -> Agent {
@@ -160,9 +160,9 @@ async fn agent(server: &Server, dir: &Path, name: &str) -> Agent {
     .unwrap()
 }
 
-fn store_of(agent: Agent, jitter: Duration) -> Store {
+async fn store_of(agent: Agent, jitter: Duration) -> Store {
     let store = Store::new(agent, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store.set_snapshot_jitter(jitter);
     store
 }
@@ -479,7 +479,7 @@ async fn two_self_rooms_made_at_once_converge_on_one_losing_no_op() {
         let mut agent = agent(&server, dir.path(), name).await;
         agent.set_self_room_enabled(true);
         rooms.push(agent.host_room(&HostOptions::self_room()).await.unwrap());
-        stores.push(store_of(agent, Duration::ZERO));
+        stores.push(store_of(agent, Duration::ZERO).await);
     }
     let (a, b) = (&stores[0], &stores[1]);
     assert!(a.self_room_live() && b.self_room_live());

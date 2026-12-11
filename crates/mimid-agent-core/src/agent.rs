@@ -1265,6 +1265,19 @@ pub enum FailPoint {
 #[doc(hidden)]
 pub type DeliveryHook = Box<dyn FnMut(usize) + Send>;
 
+/// Where [`Agent::handle_fetched`] stopped.
+enum Fetching {
+    /// At the end of the Messages.
+    Done,
+    /// After a batch it committed, at a cap or for a writer that waits:
+    /// the caller waits for a new turn and calls again.
+    Again,
+    /// Where the proposals of the room named may make this agent commit
+    /// them, with that many FanoutMessages of the current Message
+    /// handled.
+    Paused(String, usize),
+}
+
 /// A batch of deliveries ([`Agent::receive`]): the write gate's turn,
 /// held while its one transaction is open, and what it has applied.
 struct Batch {
@@ -1412,14 +1425,15 @@ impl Agent {
                 live_token: &config.token,
             },
         };
+        // The schema, OpenMLS's migrations, a new identity and the peer
+        // table are written under one turn, waited for without blocking.
+        let gate = dir.gate();
+        let turn = gate.turn().await;
         let (identity, state, tenant) =
             dir.load_or_create(&config.user_uri, whose, &config.did_webvh)?;
-        let gate = dir.gate();
-        let peers = {
-            let _turn = gate.enter();
-            crate::peers::Peers::open(tenant.on(identity.store().connection()))
-        }
-        .map_err(|e| dir.refused(e))?;
+        let peers = crate::peers::Peers::open(tenant.on(identity.store().connection()))
+            .map_err(|e| dir.refused(e))?;
+        drop(turn);
         provider.restore_sent(&state.sent);
         let mut agent = Self {
             gate,
@@ -1466,7 +1480,7 @@ impl Agent {
             clock_ahead: std::time::Duration::ZERO,
         };
         agent.load_members();
-        agent.save_hello()?;
+        agent.save_hello().await?;
         if let Some(path) = config.did_webvh.log_file.as_deref() {
             let credential = read_did_webvh_files(path, config.did_webvh.witness_file.as_deref())?;
             // A file older than the log the agent holds (one handed to the
@@ -1604,14 +1618,14 @@ impl Agent {
     /// start with the provider out of reach ([`crate::hello`]), when it
     /// differs from what is kept. Nothing before the provider is reached:
     /// until then the stream's hello is the saved one.
-    fn save_hello(&mut self) -> Result<(), AgentError> {
+    async fn save_hello(&mut self) -> Result<(), AgentError> {
         if !self.provider.reached() {
             return Ok(());
         }
         let hello = Some(self.provider.saved_hello(&self.server_url).to_value());
         if self.state.provider_hello != hello {
             self.state.provider_hello = hello;
-            self.save()?;
+            self.save_now().await?;
         }
         Ok(())
     }
@@ -1671,14 +1685,14 @@ impl Agent {
         });
         self.require_provider("declining an invite")?;
         // A failed join is rolled back whole; the invite is dropped after.
-        let room = match self.in_transaction(|agent| agent.join_now(number, true)) {
+        let room = match self.transaction(|agent| agent.join_now(number, true)).await {
             Ok(room) => room,
             Err(
                 error @ (AgentError::Mls { .. }
                 | AgentError::Encoding { .. }
                 | AgentError::Invalid(_)),
             ) => {
-                self.in_transaction(|agent| agent.drop_invite(number))?;
+                self.transaction(|agent| agent.drop_invite(number)).await?;
                 return Ok(Declined::Kept {
                     room: chat_room,
                     why: NotSent::Unusable(error.to_string()),
@@ -1712,10 +1726,11 @@ impl Agent {
             // Sent, and waiting for an answer in the outbox: queued too.
             Err(_) if self.waiting_departure(&room)?.is_some() => true,
             Err(error) => {
-                self.in_transaction(|agent| {
+                self.transaction(|agent| {
                     agent.finish_leaving(&room);
                     agent.save()
-                })?;
+                })
+                .await?;
                 return Ok(Declined::Kept {
                     room: Some(room),
                     why: NotSent::Refused(error.to_string()),
@@ -1777,6 +1792,15 @@ impl Agent {
     #[must_use]
     pub fn database_path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// The write gate of the agent's database
+    /// ([`crate::write_gate::WriteGate`]): a caller writing to the file
+    /// on a connection of its own waits for a turn at it
+    /// ([`crate::write_gate::WriteGate::turn`]) before it writes.
+    #[must_use]
+    pub fn write_gate(&self) -> &Arc<crate::write_gate::WriteGate> {
+        &self.gate
     }
 
     /// The user this agent was opened for ([`crate::Tenant`]): what a
@@ -1859,11 +1883,12 @@ impl Agent {
     /// [`AgentError::Invalid`] for an SCID `user` has not presented, for
     /// a downgrade of a user with no pin, or for the agent's own user;
     /// a database error if the state cannot be saved.
-    pub fn accept_identity(
+    pub async fn accept_identity(
         &mut self,
         user: &str,
         presented: Option<&str>,
     ) -> Result<IdentityAccepted, AgentError> {
+        let _turn = self.turn().await;
         let contact = normalized_uri(user).into_owned();
         if contact == normalized_uri(&self.me) {
             return Err(AgentError::Invalid(
@@ -1990,7 +2015,7 @@ impl Agent {
             .set_did_webvh_credential(self.did_webvh.code_points, credential)
             .map_err(|e| AgentError::mls("taking the did_webvh credential", e))?;
         self.state.did_webvh_credential = Some(hex::encode(encoded));
-        self.save()?;
+        self.save_now().await?;
         tracing::info!(
             name: "did_webvh_credential_taken",
             version = log.head_version_number(),
@@ -2045,7 +2070,7 @@ impl Agent {
             "did_webvh credential offered to the rooms"
         );
         self.deliver(events);
-        self.save()?;
+        self.save_now().await?;
         Ok(applied)
     }
 
@@ -2055,6 +2080,7 @@ impl Agent {
     /// a proposal: the refusal is the answer.
     async fn offer_credential(&mut self, room: &str) -> Result<Offered, AgentError> {
         const WHAT: &str = "credential update";
+        let turn = self.turn().await;
         #[cfg(test)]
         let built = if self.fail_credential_commits {
             Err(AgentError::mls(
@@ -2066,6 +2092,7 @@ impl Agent {
         };
         #[cfg(not(test))]
         let built = self.build_commit(room, &[], &[], &[], WHAT);
+        drop(turn);
         match built {
             Ok(entry) => {
                 self.send_update(&entry, WHAT, false).await?;
@@ -2079,26 +2106,30 @@ impl Agent {
                 );
                 // One transaction: the proposal OpenMLS stores and its
                 // outbox entry (module outbox).
-                let entry = self.in_transaction(|agent| {
-                    let member = agent
-                        .members
-                        .get_mut(room)
-                        .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
-                    let proposal =
-                        member
-                            .propose_credential_update(&agent.identity)
-                            .map_err(|e| {
-                                AgentError::mls("building the credential Update proposal", e)
-                            })?;
-                    let request = UpdateRequest {
-                        bundle: HandshakeBundle::Proposal {
-                            proposal_or_commit: MLSMessage::tls_deserialize_exact(&proposal[..])
+                let entry = self
+                    .transaction(|agent| {
+                        let member = agent
+                            .members
+                            .get_mut(room)
+                            .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
+                        let proposal =
+                            member
+                                .propose_credential_update(&agent.identity)
+                                .map_err(|e| {
+                                    AgentError::mls("building the credential Update proposal", e)
+                                })?;
+                        let request = UpdateRequest {
+                            bundle: HandshakeBundle::Proposal {
+                                proposal_or_commit: MLSMessage::tls_deserialize_exact(
+                                    &proposal[..],
+                                )
                                 .map_err(|e| AgentError::tls("own Update proposal", e))?,
-                            more_proposals: vec![],
-                        },
-                    };
-                    agent.queue_update(room, outbox::Kind::Proposals, &request, None)
-                })?;
+                                more_proposals: vec![],
+                            },
+                        };
+                        agent.queue_update(room, outbox::Kind::Proposals, &request, None)
+                    })
+                    .await?;
                 self.send_update(&entry, "credential Update proposal", false)
                     .await?;
                 Ok(Offered::Proposed)
@@ -2478,7 +2509,7 @@ impl Agent {
         self.commit(room, &[], &[], &[update], "subject change")
             .await?;
         tracing::info!(name: "room_subject_changed", "subject change Commit accepted");
-        self.save()
+        self.save_now().await
     }
 
     /// Changes `room`'s access (docs/design/room-catalogue.md §7.2):
@@ -2628,7 +2659,7 @@ impl Agent {
         self.commit(room, &[], &[], &updates, "access change")
             .await?;
         tracing::info!(name: "room_access_changed", "access change Commit accepted");
-        self.save()
+        self.save_now().await
     }
 
     /// Whether role 0 of an active room's `roles_list` holds
@@ -2705,7 +2736,7 @@ impl Agent {
     /// the state cannot be written.
     pub async fn refresh_key_packages(&mut self) -> Result<u32, AgentError> {
         let list = self.provider.handle().key_package_ids().await?;
-        self.apply_key_package_list(list)
+        self.apply_key_package_list(list).await
     }
 
     /// The part of [`Agent::refresh_key_packages`] after the list: learns
@@ -2721,7 +2752,10 @@ impl Agent {
     /// # Errors
     ///
     /// [`AgentError::Database`] if the state cannot be written.
-    pub fn apply_key_package_list(&mut self, list: KeyPackageList) -> Result<u32, AgentError> {
+    pub async fn apply_key_package_list(
+        &mut self,
+        list: KeyPackageList,
+    ) -> Result<u32, AgentError> {
         let sequences = &self.key_package_sequences;
         self.state.key_packages.retain(|id| {
             list.ids.contains(id)
@@ -2732,7 +2766,7 @@ impl Agent {
         let kept = &self.state.key_packages;
         self.key_package_sequences.retain(|id, _| kept.contains(id));
         self.state.key_package_state = Some(list.state);
-        self.save()?;
+        self.save_now().await?;
         Ok(self.key_packages_outstanding())
     }
 
@@ -2765,9 +2799,10 @@ impl Agent {
             self.check_credential_type()?;
         }
         for _ in 0..n {
-            for bytes in self.mint_key_packages(1)? {
+            for bytes in self.mint_key_packages(1).await? {
                 let published = self.provider.handle().publish_key_package(&bytes).await?;
-                self.record_published(published.id, published.sequence)?;
+                self.record_published(published.id, published.sequence)
+                    .await?;
             }
         }
         Ok(())
@@ -2785,13 +2820,13 @@ impl Agent {
     /// provider does not accept this identity's credential type (see
     /// [`Agent::publish_key_packages`]), before anything is minted, and
     /// [`AgentError::Mls`] if minting fails.
-    pub fn mint_key_packages(&mut self, n: u32) -> Result<Vec<Vec<u8>>, AgentError> {
+    pub async fn mint_key_packages(&mut self, n: u32) -> Result<Vec<Vec<u8>>, AgentError> {
         if n > 0 {
             self.require_provider("publishing KeyPackages")?;
             self.check_credential_type()?;
         }
         // OpenMLS writes each KeyPackage's keys, a statement at a time.
-        let _turn = self.gate.enter();
+        let _turn = self.turn().await;
         (0..n)
             .map(|_| {
                 self.identity
@@ -2809,11 +2844,11 @@ impl Agent {
     /// # Errors
     ///
     /// [`AgentError::Database`] if the state cannot be written.
-    pub fn record_published(&mut self, id: String, sequence: u64) -> Result<(), AgentError> {
+    pub async fn record_published(&mut self, id: String, sequence: u64) -> Result<(), AgentError> {
         self.key_package_sequences.insert(id.clone(), sequence);
         self.state.key_packages.push(id);
         self.state.signature_key_bound = true;
-        self.save()
+        self.save_now().await
     }
 
     /// [`AgentError::CredentialTypeNotAccepted`] if the provider listed
@@ -3039,35 +3074,37 @@ impl Agent {
         // all of them (beads mimid-604m.2, mimid-604m.6). Every step here
         // is synchronous, so the transaction closes before Room/create.
         let timed = crate::latency::MLS_CREATE_GROUP.start();
-        let (member, group_info, tree) = self.in_transaction(|agent| {
-            // self-room.md §3.4: the marker is required of every leaf in
-            // this group, and listed in this group's leaf alone.
-            let leaf_components: &[u16] = if options.self_room {
-                &[MIMID_SELF_ROOM]
-            } else {
-                &[]
-            };
-            let mut member = Member::create_with_leaf_components(
-                &agent.identity,
-                &group_id,
-                &senders,
-                &components,
-                leaf_components,
-            )
-            .map_err(|e| AgentError::mls("creating the MLS group", e))?;
-            #[cfg(feature = "fail-points")]
-            agent.fail_at(FailPoint::FirstCommit)?;
-            let bundle = member
-                .commit(&agent.identity, &[], &[], &[], apply_commit_op)
-                .map_err(|e| AgentError::mls("the first Commit", e))?;
-            member
-                .merge_pending_commit(&agent.identity)
-                .map_err(|e| AgentError::mls("merging the first Commit", e))?;
-            let tree = member
-                .ratchet_tree()
-                .map_err(|e| AgentError::mls("the ratchet tree", e))?;
-            Ok((member, bundle.group_info, tree))
-        })?;
+        let (member, group_info, tree) = self
+            .transaction(|agent| {
+                // self-room.md §3.4: the marker is required of every leaf in
+                // this group, and listed in this group's leaf alone.
+                let leaf_components: &[u16] = if options.self_room {
+                    &[MIMID_SELF_ROOM]
+                } else {
+                    &[]
+                };
+                let mut member = Member::create_with_leaf_components(
+                    &agent.identity,
+                    &group_id,
+                    &senders,
+                    &components,
+                    leaf_components,
+                )
+                .map_err(|e| AgentError::mls("creating the MLS group", e))?;
+                #[cfg(feature = "fail-points")]
+                agent.fail_at(FailPoint::FirstCommit)?;
+                let bundle = member
+                    .commit(&agent.identity, &[], &[], &[], apply_commit_op)
+                    .map_err(|e| AgentError::mls("the first Commit", e))?;
+                member
+                    .merge_pending_commit(&agent.identity)
+                    .map_err(|e| AgentError::mls("merging the first Commit", e))?;
+                let tree = member
+                    .ratchet_tree()
+                    .map_err(|e| AgentError::mls("the ratchet tree", e))?;
+                Ok((member, bundle.group_info, tree))
+            })
+            .await?;
         drop(timed);
         let hosted = self.provider.create_room(&room, &group_info, &tree).await?;
         if hosted != room {
@@ -3090,7 +3127,7 @@ impl Agent {
                 left_self_room: false,
             },
         );
-        self.save()?;
+        self.save_now().await?;
         Ok(room)
     }
 
@@ -3230,7 +3267,7 @@ impl Agent {
                     if let Some(scid) = &presented {
                         self.state
                             .record_presented_scid(&normalized_uri(identity), scid);
-                        if let Err(e) = self.save() {
+                        if let Err(e) = self.save_now().await {
                             tracing::warn!(
                                 name: "presented_scid_not_saved",
                                 error = %e,
@@ -3362,11 +3399,12 @@ impl Agent {
     /// # Errors
     ///
     /// [`AgentError::NoSuchInvite`], or the MLS error of joining.
-    pub fn join(&mut self, number: u64) -> Result<String, AgentError> {
+    pub async fn join(&mut self, number: u64) -> Result<String, AgentError> {
         self.require_provider("joining a room")?;
         // One transaction: the held messages the join decrypts leave the
         // state as their events enter the journal.
-        self.in_transaction(|agent| agent.join_now(number, false))
+        self.transaction(|agent| agent.join_now(number, false))
+            .await
     }
 
     /// Inside a transaction: joins the group of pending invite `number`
@@ -3774,7 +3812,7 @@ impl Agent {
         // already unmarked, needs nothing more.
         if !withdrawn.is_empty() || !keep.is_empty() {
             self.state.withdrawn = keep;
-            self.save()?;
+            self.save_now().await?;
         }
         Ok(())
     }
@@ -3837,7 +3875,7 @@ impl Agent {
             }
         }
         self.state.unbind = keep;
-        self.save()
+        self.save_now().await
     }
 
     /// Queues `room`'s record of the user's acceptance for removal by the
@@ -4208,6 +4246,7 @@ impl Agent {
                         || (why == NotJoined::Skip
                             && matches!(error, AgentError::Refused { .. }))) =>
             {
+                let _turn = self.turn().await;
                 self.rejoin_failed(room, &error, why)?;
                 Err(error)
             }
@@ -4368,7 +4407,7 @@ impl Agent {
         let mut why = NotJoined::Never;
         let timed = crate::latency::MLS_EXTERNAL_JOIN.start();
         let entry = self
-            .in_transaction(|agent| {
+            .transaction(|agent| {
                 // A rollback reads the groups again, the old one included.
                 if rejoin && let Some(old) = agent.members.remove(room) {
                     forget_group(&agent.identity, old);
@@ -4402,6 +4441,7 @@ impl Agent {
                 };
                 agent.queue_update(room, outbox::Kind::ExternalCommit, &request, Some(&finish))
             })
+            .await
             .map_err(|e| (e, why))?;
         drop(timed);
         // The room is joined in the transaction that handles the answer
@@ -4457,7 +4497,7 @@ impl Agent {
             }
             if self.state.rooms.get(&room).map(|r| r.status) != Some(RoomStatus::Active) {
                 self.state.gaps.remove(&room);
-                self.save()?;
+                self.save_now().await?;
                 continue;
             }
             match self
@@ -4479,7 +4519,10 @@ impl Agent {
                         "a room whose group fell behind is not rejoined yet; trying again later"
                     );
                 }
-                Err((error, why)) => self.rejoin_failed(&room, &error, why)?,
+                Err((error, why)) => {
+                    let _turn = self.turn().await;
+                    self.rejoin_failed(&room, &error, why)?;
+                }
             }
         }
         Ok(())
@@ -5255,6 +5298,9 @@ impl Agent {
         // Its own span: this is MLS encryption and two SQLite writes, and
         // the submit below is a network call. A send that took seconds
         // says here which of the two it was.
+        // The turn first: the span is entered only across synchronous
+        // code.
+        let turn = self.turn().await;
         let staged = tracing::debug_span!("mls_encrypt_and_stage").entered();
         let timed = crate::latency::MLS_ENCRYPT.start();
         let (message, entry) = self.in_transaction(|agent| {
@@ -5291,6 +5337,7 @@ impl Agent {
         })?;
         drop(timed);
         drop(staged);
+        drop(turn);
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::BeforeSend)?;
         let submit = tracing::debug_span!("provider_submit");
@@ -5306,7 +5353,7 @@ impl Agent {
             // The hub's refusal, or the provider's: not applied, and final
             // (decision mimid-1wgh.349).
             Err(refused) if refused.request_outcome() == RequestOutcome::Refused => {
-                self.in_transaction(|agent| agent.drop_outbox(entry))?;
+                self.transaction(|agent| agent.drop_outbox(entry)).await?;
                 return Err(refused);
             }
             // The outcome is unknown, or the provider asks for the message
@@ -5324,7 +5371,8 @@ impl Agent {
         };
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::AfterAccepted)?;
-        self.in_transaction(|agent| agent.message_accepted(entry, room, &bytes, &accepted))?;
+        self.transaction(|agent| agent.message_accepted(entry, room, &bytes, &accepted))
+            .await?;
         Ok(Sent {
             message_id,
             accepted_at: accepted.accepted_at,
@@ -5400,15 +5448,17 @@ impl Agent {
             .map_err(|_| AgentError::Invalid("participant index".to_owned()))?;
         // One transaction: the proposals OpenMLS stores and the outbox
         // entry with the leave.
-        let entry = self.in_transaction(|agent| {
-            let request = agent.leave_request(room, Some(index), true)?;
-            agent.queue_update(
-                room,
-                outbox::Kind::Proposals,
-                &request,
-                Some(&outbox::Finish::Leave { alone }),
-            )
-        })?;
+        let entry = self
+            .transaction(|agent| {
+                let request = agent.leave_request(room, Some(index), true)?;
+                agent.queue_update(
+                    room,
+                    outbox::Kind::Proposals,
+                    &request,
+                    Some(&outbox::Finish::Leave { alone }),
+                )
+            })
+            .await?;
         self.send_update(&entry, "leave", false).await?;
         // A last participant's leave queued its room for Unbind.
         self.send_unbinds().await
@@ -5490,10 +5540,12 @@ impl Agent {
                 "no client of another user is in {room} to commit the removal of yours"
             )));
         }
-        let entry = self.in_transaction(|agent| {
-            let request = agent.leave_request(room, None, all)?;
-            agent.queue_update(room, outbox::Kind::Proposals, &request, Some(&finish))
-        })?;
+        let entry = self
+            .transaction(|agent| {
+                let request = agent.leave_request(room, None, all)?;
+                agent.queue_update(room, outbox::Kind::Proposals, &request, Some(&finish))
+            })
+            .await?;
         self.send_update(&entry, what, false).await
     }
 
@@ -5873,7 +5925,7 @@ impl Agent {
         if busy {
             return Ok(false);
         }
-        self.in_transaction(|agent| {
+        self.transaction(|agent| {
             agent.finish_leaving(room);
             if let Some(r) = agent.state.rooms.get_mut(room) {
                 r.left_self_room = true;
@@ -5882,7 +5934,8 @@ impl Agent {
                 agent.state.unbind.push(room.to_owned());
             }
             Ok(())
-        })?;
+        })
+        .await?;
         tracing::info!(
             name: "self_room_abandoned",
             room_id = room,
@@ -5982,8 +6035,12 @@ impl Agent {
     /// # Errors
     ///
     /// [`AgentError::Database`] if the table cannot be written.
-    pub fn forget_peer(&mut self, domain: &str, kind: Option<&str>) -> Result<u64, AgentError> {
-        let _turn = self.gate.enter();
+    pub async fn forget_peer(
+        &mut self,
+        domain: &str,
+        kind: Option<&str>,
+    ) -> Result<u64, AgentError> {
+        let _turn = self.turn().await;
         let connection = self.identity.store().connection();
         let removed = self
             .peers
@@ -6168,7 +6225,7 @@ impl Agent {
         };
         tracing::info!(name: "room_moderated", action = what, "moderation Commit accepted");
         self.deliver(vec![event]);
-        self.save()
+        self.save_now().await
     }
 
     /// Where `user` is in `room`: its participant-list index, its role and
@@ -6490,7 +6547,7 @@ impl Agent {
         let recheck = self.recheck_certificates();
         if !recheck.is_empty() {
             self.deliver(recheck);
-            self.save()?;
+            self.save_now().await?;
         }
         let since = self.state.message_state.clone();
         // A device that has never received and whose key nothing names
@@ -6515,7 +6572,7 @@ impl Agent {
         self.messages_fetched = self
             .messages_fetched
             .saturating_add(u64::try_from(messages.len()).unwrap_or(u64::MAX));
-        self.save_hello()?;
+        self.save_hello().await?;
         if messages
             .iter()
             .any(|message| !self.chat_rooms.contains_key(&message.chat))
@@ -6529,14 +6586,27 @@ impl Agent {
         let mut deferred = false;
         let mut next = 0;
         let mut resume = None;
-        while let Some((room, handled)) =
-            self.handle_fetched(&messages, &mut next, resume.take(), &held, &mut deferred)?
-        {
-            let mut events = Vec::new();
-            self.maybe_commit_waiting(&room, &mut events).await;
-            self.deliver(events);
-            self.save()?;
-            resume = Some(handled);
+        loop {
+            // Each batch waits for its turn without blocking the thread.
+            let turn = self.turn().await;
+            match self.handle_fetched(
+                turn,
+                &messages,
+                &mut next,
+                resume.take(),
+                &held,
+                &mut deferred,
+            )? {
+                Fetching::Done => break,
+                Fetching::Again => {}
+                Fetching::Paused(room, handled) => {
+                    let mut events = Vec::new();
+                    self.maybe_commit_waiting(&room, &mut events).await;
+                    self.deliver(events);
+                    self.save_now().await?;
+                    resume = Some(handled);
+                }
+            }
         }
         // A leave stored outside a proposal bundle (a join's replay).
         if let Some(room) = self.deferred_commit.take() {
@@ -6550,7 +6620,7 @@ impl Agent {
         self.commit_overdue(&mut events).await;
         if !events.is_empty() {
             self.deliver(events);
-            self.save()?;
+            self.save_now().await?;
         }
         self.send_unbinds().await?;
         self.fetch_trees().await?;
@@ -6562,6 +6632,7 @@ impl Agent {
             self.state.message_state = Some(state);
             self.state.handled.clear();
         }
+        let _turn = self.turn().await;
         self.remember_sent()?;
         journal::read(self.db()).map_err(|e| self.dir.database_error("reading the journal", e))
     }
@@ -6583,17 +6654,20 @@ impl Agent {
 
     /// Handles `messages` from `*next` on, the first of them from its
     /// FanoutMessage number `resume` if given, each one whole delivery,
-    /// several to a transaction (module `write_gate`; bead mimid-vc8m.9).
-    /// A batch holds the write gate's turn and one transaction; it is
-    /// committed when [`write_gate::MAX_BATCH_DELIVERIES`] or
-    /// [`write_gate::MAX_BATCH_OCTETS`] is reached, when another writer
-    /// waits for the gate (after the delivery under way, so only whole
-    /// deliveries commit; the next batch then queues behind that writer),
-    /// and when this stops. It stops, the batch committed, at the end of
-    /// `messages`, and where a Message's proposals may make this agent
-    /// commit them: it returns that room and how many FanoutMessages of
-    /// `messages[*next]` are handled, for the caller to commit them, with
-    /// no turn held and no transaction open, then call again.
+    /// one batch of them to a transaction (module `write_gate`; bead
+    /// mimid-vc8m.9), under `turn`, the write gate's turn the caller
+    /// waited for. The batch is committed and the turn let go when
+    /// [`write_gate::MAX_BATCH_DELIVERIES`] or
+    /// [`write_gate::MAX_BATCH_OCTETS`] is reached, or when another
+    /// writer waits for the gate (after the delivery under way, so only
+    /// whole deliveries commit), and it returns [`Fetching::Again`]: the
+    /// caller waits for a new turn, behind that writer, and calls again.
+    /// It stops, the batch committed, at the end of `messages`
+    /// ([`Fetching::Done`]), and where a Message's proposals may make
+    /// this agent commit them: it returns that room and how many
+    /// FanoutMessages of `messages[*next]` are handled
+    /// ([`Fetching::Paused`]), for the caller to commit them, with no
+    /// turn held and no transaction open, then call again.
     ///
     /// Each delivery is a savepoint within the batch: one that fails is
     /// rolled back alone, as a transaction of its own was before batches,
@@ -6602,12 +6676,14 @@ impl Agent {
     /// (decision mimid-1wgh.349).
     fn handle_fetched(
         &mut self,
+        turn: write_gate::Turn,
         messages: &[Fetched],
         next: &mut usize,
         mut resume: Option<usize>,
         held: &std::collections::BTreeSet<String>,
         deferred: &mut bool,
-    ) -> Result<Option<(String, usize)>, AgentError> {
+    ) -> Result<Fetching, AgentError> {
+        let mut turn = Some(turn);
         let mut batch: Option<Batch> = None;
         while let Some(Fetched { id, chat, body }) = messages.get(*next) {
             let from = resume.take();
@@ -6645,9 +6721,11 @@ impl Agent {
                 Some((message, handled)) if message == id => *handled,
                 _ => 0,
             });
-            let mut open = match batch.take() {
-                Some(open) => open,
-                None => self.begin_batch()?,
+            let mut open = match (batch.take(), turn.take()) {
+                (Some(open), _) => open,
+                (None, Some(turn)) => self.begin_batch(turn)?,
+                // One batch to a call: the turn went with the first.
+                (None, None) => return Ok(Fetching::Again),
             };
             #[cfg(feature = "fail-points")]
             if self.fail_point == Some(FailPoint::BatchCrash(open.deliveries)) {
@@ -6682,9 +6760,9 @@ impl Agent {
                     self.end_batch(open)?;
                     return Err(error);
                 }
-                Ok(Some(paused)) => {
+                Ok(Some((room, handled))) => {
                     self.end_batch(open)?;
-                    return Ok(Some(paused));
+                    return Ok(Fetching::Paused(room, handled));
                 }
                 Ok(None) => {
                     *next += 1;
@@ -6702,6 +6780,9 @@ impl Agent {
                         || self.gate.others_waiting()
                     {
                         self.end_batch(open)?;
+                        if *next < messages.len() {
+                            return Ok(Fetching::Again);
+                        }
                     } else {
                         batch = Some(open);
                     }
@@ -6711,13 +6792,12 @@ impl Agent {
         if let Some(open) = batch {
             self.end_batch(open)?;
         }
-        Ok(None)
+        Ok(Fetching::Done)
     }
 
-    /// Takes the write gate's turn and opens a batch's transaction, as
+    /// Opens a batch's transaction under `turn`, as
     /// [`Agent::in_transaction`] opens one, its pre-save included.
-    fn begin_batch(&mut self) -> Result<Batch, AgentError> {
-        let turn = self.gate.enter();
+    fn begin_batch(&mut self, turn: write_gate::Turn) -> Result<Batch, AgentError> {
         if !self.undelivered.is_empty() || !crate::state::is_saved(self.db(), &self.state) {
             self.save()?;
         }
@@ -6849,8 +6929,8 @@ impl Agent {
     ///
     /// [`AgentError::Database`] if the journal cannot be written; the
     /// events then come again.
-    pub fn acknowledge(&mut self, receipt: Receipt) -> Result<(), AgentError> {
-        let _turn = self.gate.enter();
+    pub async fn acknowledge(&mut self, receipt: Receipt) -> Result<(), AgentError> {
+        let _turn = self.turn().await;
         journal::remove(self.db(), &receipt)
             .map_err(|e| self.dir.database_error("acknowledging", e))
     }
@@ -6899,7 +6979,7 @@ impl Agent {
     /// Those of [`Agent::receive`] and [`Agent::acknowledge`].
     pub async fn poll(&mut self) -> Result<Vec<Event>, AgentError> {
         let (events, receipt) = self.receive().await?;
-        self.acknowledge(receipt)?;
+        self.acknowledge(receipt).await?;
         Ok(events)
     }
 
@@ -7007,7 +7087,7 @@ impl Agent {
     /// the secret was not. It is its own variant because it is the one
     /// failure here a caller can act on -- [`Agent::rekey`] moves the
     /// epoch and the next export succeeds (bead mimid-1wgh.129).
-    pub fn media_secret(&mut self, room: &str) -> Result<MediaSecret, AgentError> {
+    pub async fn media_secret(&mut self, room: &str) -> Result<MediaSecret, AgentError> {
         let member = self
             .members
             .get_mut(room)
@@ -7019,7 +7099,7 @@ impl Agent {
             return Ok(held.clone());
         }
         // The export punctures the epoch's secret tree in the database.
-        let _turn = self.gate.enter();
+        let _turn = self.gate.turn().await;
         let secret = member
             .safe_export_secret(&self.identity, MEDIA_KEYS)
             .map_err(|e| match e {
@@ -7098,6 +7178,31 @@ impl Agent {
             .map_err(|e| self.dir.database_error("writing the state", e))?;
         self.undelivered.clear();
         Ok(())
+    }
+
+    /// The write gate's turn for the synchronous writes the caller makes
+    /// next, waited for without blocking the thread
+    /// ([`crate::write_gate::WriteGate::turn`]); the writes under it
+    /// ([`Agent::save`], [`Agent::in_transaction`]) take a turn within
+    /// it. Dropped before the caller's next `.await`.
+    fn turn(&self) -> write_gate::Waiting {
+        self.gate.turn()
+    }
+
+    /// [`Agent::save`] once the turn has come ([`Agent::turn`]).
+    async fn save_now(&mut self) -> Result<(), AgentError> {
+        let _turn = self.turn().await;
+        self.save()
+    }
+
+    /// [`Agent::in_transaction`] once the turn has come
+    /// ([`Agent::turn`]).
+    async fn transaction<R>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> Result<R, AgentError>,
+    ) -> Result<R, AgentError> {
+        let _turn = self.turn().await;
+        self.in_transaction(step)
     }
 
     /// Runs `step` in one transaction of the agent's database, with a
@@ -7294,7 +7399,10 @@ impl Agent {
         updates: &[AppDataUpdate],
         what: &str,
     ) -> Result<(), AgentError> {
-        let entry = self.build_commit(room, adds, removes, updates, what)?;
+        let entry = {
+            let _turn = self.turn().await;
+            self.build_commit(room, adds, removes, updates, what)?
+        };
         self.send_update(&entry, what, false).await
     }
 
@@ -7376,12 +7484,14 @@ impl Agent {
         again: bool,
     ) -> Result<(), AgentError> {
         let Ok(request) = UpdateRequest::tls_deserialize_exact(&entry.wire[..]) else {
-            return self.in_transaction(|agent| {
-                if agent.update_refused(entry, false, "it does not decode")? {
-                    return Ok(());
-                }
-                agent.give_up(entry.id, &entry.room, "it does not decode")
-            });
+            return self
+                .transaction(|agent| {
+                    if agent.update_refused(entry, false, "it does not decode")? {
+                        return Ok(());
+                    }
+                    agent.give_up(entry.id, &entry.room, "it does not decode")
+                })
+                .await;
         };
         #[cfg(feature = "fail-points")]
         if !again {
@@ -7397,14 +7507,15 @@ impl Agent {
             // hub's refusal does (decision mimid-1wgh.349).
             Err(e) if e.request_outcome() == RequestOutcome::Refused => {
                 let why = format!("the provider refused it: {e}");
-                self.in_transaction(|agent| {
+                self.transaction(|agent| {
                     let rejoin = agent.update_refused(entry, false, &why)?;
                     if again && !rejoin {
                         agent.give_up(entry.id, &entry.room, &why)
                     } else {
                         Ok(())
                     }
-                })?;
+                })
+                .await?;
                 return if again { Ok(()) } else { Err(e) };
             }
             // No answer, or one that asks for the request later: the entry
@@ -7426,7 +7537,8 @@ impl Agent {
         if let UpdateResult::Success { accepted_timestamp } = &response.result {
             let accepted_at = *accepted_timestamp;
             return self
-                .in_transaction(|agent| agent.update_accepted(entry, &ids, again, accepted_at));
+                .transaction(|agent| agent.update_accepted(entry, &ids, again, accepted_at))
+                .await;
         }
         let reason = format!(
             "{:?} {}",
@@ -7438,14 +7550,15 @@ impl Agent {
         // protocol-07 §5.3: another Commit took the epoch first.
         let lost_race = matches!(response.result, UpdateResult::WrongEpoch { .. });
         let why = format!("the hub refused it: {reason}");
-        self.in_transaction(|agent| {
+        self.transaction(|agent| {
             let rejoin = agent.update_refused(entry, lost_race, &why)?;
             if again && !rejoin {
                 agent.give_up(entry.id, &entry.room, &why)
             } else {
                 Ok(())
             }
-        })?;
+        })
+        .await?;
         if again {
             Ok(())
         } else {
@@ -7518,9 +7631,10 @@ impl Agent {
             let kept = match entry.kind {
                 outbox::Kind::Message => {
                     let Ok(message) = MLSMessage::tls_deserialize_exact(&entry.wire[..]) else {
-                        self.in_transaction(|agent| {
+                        self.transaction(|agent| {
                             agent.give_up(id, &entry.room, "it does not decode")
-                        })?;
+                        })
+                        .await?;
                         continue;
                     };
                     let silent = outbox::is_silent(self.db(), id)
@@ -7531,9 +7645,10 @@ impl Agent {
                     match sent {
                         Ok(accepted) => {
                             let content = entry.content.clone().unwrap_or_default();
-                            self.in_transaction(|agent| {
+                            self.transaction(|agent| {
                                 agent.message_accepted(id, &entry.room, &content, &accepted)
-                            })?;
+                            })
+                            .await?;
                             None
                         }
                         // The hub's refusal, or the provider's: not
@@ -7546,7 +7661,7 @@ impl Agent {
                                 e => format!("the provider refused it: {e}"),
                             };
                             let content = entry.content.clone().unwrap_or_default();
-                            self.in_transaction(|agent| {
+                            self.transaction(|agent| {
                                 // A caller that recorded it as queued
                                 // learns it will not be sent (bead
                                 // mimid-7n7n.19).
@@ -7557,7 +7672,8 @@ impl Agent {
                                     }]);
                                 }
                                 agent.give_up(id, &entry.room, &why)
-                            })?;
+                            })
+                            .await?;
                             None
                         }
                         Err(e) => {
@@ -8186,7 +8302,7 @@ impl Agent {
             self.state.awaiting_tree.retain(|w| *w != welcome_hex);
             self.state.awaiting_tree_rooms.remove(&welcome_hex);
             self.deliver(events);
-            self.save()?;
+            self.save_now().await?;
         }
         Ok(())
     }

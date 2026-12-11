@@ -63,22 +63,39 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("the arguments are not UTF-8"))?;
     if let Some((command, words)) = rest.split_first() {
         let config = Config::load(&config_path)?;
+        // The synchronous commands write the database, and wait for its
+        // write gate by blocking (mimid_agent_core::write_gate): on a
+        // thread of the blocking pool, not the runtime's. Standard output
+        // is locked there, not here, where the lock would be held across
+        // the wait for them.
+        if matches!(command.as_str(), "app-password" | "danger" | "setup") {
+            let command = command.clone();
+            let words = words.to_vec();
+            return tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let mut out = std::io::stdout().lock();
+                match command.as_str() {
+                    "app-password" => {
+                        Ok(mimid_agent::cli::app_password(&config, &words, &mut out)?)
+                    }
+                    "danger" => Ok(mimid_agent::danger::danger(&config, &words, &mut out)?),
+                    _ => Ok(mimid_agent::cli::setup(
+                        &config,
+                        &words,
+                        &mut std::io::stdin().lock(),
+                        &mut out,
+                    )?),
+                }
+            })
+            .await?;
+        }
         let mut out = std::io::stdout().lock();
         return match command.as_str() {
-            "app-password" => Ok(mimid_agent::cli::app_password(&config, words, &mut out)?),
             "dump" => Ok(mimid_agent::dump::dump(&config, words, &mut out).await?),
-            "danger" => Ok(mimid_agent::danger::danger(&config, words, &mut out)?),
             "do" => Ok(mimid_agent::dump::drive(&config, words, &mut out).await?),
             "device-key" if words.is_empty() => {
                 writeln!(out, "{}", mimid_agent::device_key(&config).await?)?;
                 Ok(())
             }
-            "setup" => Ok(mimid_agent::cli::setup(
-                &config,
-                words,
-                &mut std::io::stdin().lock(),
-                &mut out,
-            )?),
             _ => {
                 bail!(
                     "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ... | device-key]"

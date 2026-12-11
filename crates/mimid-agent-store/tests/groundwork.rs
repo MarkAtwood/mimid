@@ -180,7 +180,7 @@ async fn alice_and_bob(dir: &Path) -> (Agent, Store, String, String, common::Cha
     let server = server(dir, &[ALICE, BOB]).await;
     let mut alice = agent(&server, ALICE, dir).await;
     let bob = Store::new(agent(&server, BOB, dir).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await
@@ -506,7 +506,7 @@ async fn replies_and_reactions_name_the_latest_version() {
     let mut stores = Vec::new();
     for user in [BOB, CAROL] {
         let store = Store::new(agent(&server, user, dir.path()).await, InvitePolicy::Any);
-        store.open_database().unwrap();
+        store.open_database().await.unwrap();
         store
             .agent()
             .lock()
@@ -742,7 +742,7 @@ async fn one_to_one_rooms_are_made_once_and_recognised() {
         }
         watch.next("bob's invite to reach alice").await;
     }
-    let joined = alice.join(invite.expect("bob's invite")).unwrap();
+    let joined = alice.join(invite.expect("bob's invite")).await.unwrap();
     assert_eq!(joined, made.uri);
     assert!(alice.is_direct(&joined).unwrap());
     assert!(alice.is_fixed_membership(&joined).unwrap());
@@ -794,7 +794,7 @@ async fn open_direct_does_not_host_a_second_room_over_a_sync() {
         agent(&server, BOB, dir.path()).await,
         InvitePolicy::Never,
     ));
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await
@@ -877,7 +877,7 @@ async fn open_direct_finds_an_accepted_room_the_records_do_not_have() {
     // Never: a Welcome is staged and not joined, so the join is this
     // test's to place, as it is for a user whose policy asks them.
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await
@@ -949,7 +949,7 @@ async fn open_direct_adopts_a_one_to_one_room_deleted_here() {
         }
         watch.next("bob's invite to reach alice").await;
     };
-    alice.join(number).unwrap();
+    alice.join(number).await.unwrap();
     alice.send_text(&direct.uri, "before").await.unwrap();
     until_store(&bob, &changes, |s| key_of(s, "before").is_some()).await;
 
@@ -1091,7 +1091,7 @@ async fn a_pending_invite_is_declined() {
     let changes = server.changes.clone();
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await
@@ -1159,7 +1159,7 @@ async fn the_runner_syncs_tops_up_and_stops() {
         agent(&server, BOB, dir.path()).await,
         InvitePolicy::Any,
     ));
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     let mut rounds = bob.sync_rounds();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
@@ -1258,7 +1258,7 @@ async fn each_round_of_the_runner_is_published_once() {
         agent(&server, BOB, dir.path()).await,
         InvitePolicy::Any,
     ));
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     let fail = Arc::new(AtomicBool::new(false));
     bob.add_frontend(Arc::new(Fussy(Arc::clone(&fail))));
     let mut rounds = bob.sync_rounds();
@@ -1385,7 +1385,7 @@ async fn a_loop_past_the_grace_period_is_aborted_and_named() {
         agent(&server, ALICE, dir.path()).await,
         InvitePolicy::Any,
     ));
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
@@ -1490,7 +1490,7 @@ async fn the_runner_reports_each_sync_outcome_to_the_hook() {
         agent(&server, BOB, dir.path()).await,
         InvitePolicy::Any,
     ));
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     let fail = Arc::new(AtomicBool::new(false));
     bob.add_frontend(Arc::new(Fussy(Arc::clone(&fail))));
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -1569,7 +1569,7 @@ async fn the_store_holds_the_state_lock_until_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
     let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Never);
-    alice.open_database().unwrap();
+    alice.open_database().await.unwrap();
     assert!(alice.state_lock().intact());
     let reopen = || {
         Agent::open(AgentConfig {
@@ -1624,7 +1624,7 @@ async fn a_hidden_direct_room_comes_back_with_its_next_message() {
         }
         watch.next("bob's invite to reach alice").await;
     }
-    alice.join(invite.expect("bob's invite")).unwrap();
+    alice.join(invite.expect("bob's invite")).await.unwrap();
     alice.send_text(&direct.uri, "before").await.unwrap();
     until_store(&bob, &changes, |s| key_of(s, "before").is_some()).await;
 
@@ -1716,7 +1716,7 @@ async fn a_one_to_one_room_cannot_be_left() {
         }
         watch.next("bob's invite to reach alice").await;
     }
-    alice.join(invite.expect("bob's invite")).unwrap();
+    alice.join(invite.expect("bob's invite")).await.unwrap();
     bob.sync().await.unwrap();
 
     let seq = bob.last_seq();
@@ -1788,7 +1788,7 @@ async fn removing_all_ones_clients_keeps_one_a_participant() {
     loop {
         let progressed = !alice.poll().await.unwrap().is_empty();
         if let Some(number) = alice.invites().first().map(|i| i.number) {
-            alice.join(number).unwrap();
+            alice.join(number).await.unwrap();
             break;
         }
         if !progressed {
@@ -1878,7 +1878,7 @@ async fn a_person_record_counts_the_clients_in_a_shared_group() {
     let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await
@@ -1971,7 +1971,7 @@ async fn a_person_record_counts_a_device_once_across_shared_rooms() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     bob.agent()
         .lock()
         .await

@@ -131,7 +131,7 @@ async fn nick_and_room(daemon: &Multi, password: &str, name: &str, room: &str) -
 async fn nothing_before_registration_reveals_a_user() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let config = table_config(

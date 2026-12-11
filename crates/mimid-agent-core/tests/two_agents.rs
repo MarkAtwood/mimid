@@ -349,7 +349,7 @@ async fn two_agents_chat_through_their_server() {
         assert_eq!(details.room.as_deref(), Some(room.as_str()));
         assert_eq!(details.room_name.as_deref(), Some("planning"));
     }
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
     assert!(bob.invites().is_empty());
     // findings log F9: the handed-out KeyPackage, by KeyPackage/changes.
     assert_eq!(bob.key_packages_outstanding(), 2, "not refreshed yet");
@@ -471,7 +471,7 @@ async fn two_agents_chat_through_their_server() {
             break;
         }
         let progressed = !events.is_empty();
-        bob.acknowledge(receipt).unwrap();
+        bob.acknowledge(receipt).await.unwrap();
         // A receive that read something may have more to read; one that
         // found nothing waits for the server.
         if progressed {
@@ -495,7 +495,7 @@ async fn two_agents_chat_through_their_server() {
         })
         .collect();
     assert_eq!(again, [(Some("do not lose me"), sent, true)]);
-    bob.acknowledge(receipt).unwrap();
+    bob.acknowledge(receipt).await.unwrap();
     drop(bob);
     let mut bob = agent(&server, BOB, dir.path()).await;
     assert!(
@@ -606,7 +606,7 @@ async fn a_welcome_without_room_metadata_joins_by_the_chats_room_id() {
     assert_eq!(details.inviter, ALICE);
     assert_eq!(details.room.as_deref(), Some(room.as_str()));
     assert_eq!(details.room_name, None);
-    assert_eq!(bob.join(number).unwrap(), room);
+    assert_eq!(bob.join(number).await.unwrap(), room);
     assert_eq!(bob.room_name(&room).unwrap(), None);
     assert_eq!(bob.participants(&room).unwrap(), [ALICE, BOB]);
 
@@ -660,7 +660,10 @@ async fn bad_input_is_refused_before_any_request() {
         alice.send_text("mimi://a.example/r/none", "x").await,
         Err(AgentError::NoSuchRoom(_))
     ));
-    assert!(matches!(alice.join(7), Err(AgentError::NoSuchInvite(7))));
+    assert!(matches!(
+        alice.join(7).await,
+        Err(AgentError::NoSuchInvite(7))
+    ));
     let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
     assert!(matches!(
         alice.invite(&room, "not a uri").await,
@@ -732,7 +735,7 @@ async fn full_tree_hubs_get_the_next_epochs_tree_with_each_commit() {
         _ => None,
     })
     .await;
-    bob.join(number).unwrap();
+    bob.join(number).await.unwrap();
     assert_agreement(&room, &alice, &bob);
 
     let option = last_commit_tree_option(&server);

@@ -39,7 +39,7 @@ async fn accept(agent: &mut Agent, server: &Server, room: &str) {
         _ => None,
     })
     .await;
-    assert_eq!(agent.join(number).unwrap(), room);
+    assert_eq!(agent.join(number).await.unwrap(), room);
 }
 
 /// The users of the participant list the hub holds for `room`, in order.

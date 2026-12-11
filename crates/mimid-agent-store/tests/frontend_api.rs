@@ -123,7 +123,7 @@ async fn agent(server: &Server, dir: &Path, name: &str) -> Agent {
 /// agent's database.
 async fn open(server: &Server, dir: &Path, name: &str) -> Store {
     let store = Store::new(agent(server, dir, name).await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 
@@ -225,7 +225,7 @@ async fn the_projection_has_no_ext_and_no_self_room() {
     let self_room = agent.host_room(&HostOptions::self_room()).await.unwrap();
     assert_eq!(agent.self_room().as_deref(), Some(self_room.as_str()));
     let store = Store::new(agent, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
 
     // An ordinary room with a message, and ext on both.
     let room_key = store.new_key();
@@ -450,7 +450,12 @@ async fn the_socket_service_makes_an_app_password() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
     let store = Arc::new(open(&server, dir.path(), "alice").await);
-    let credentials = Arc::new(Credentials::open(store.database_path(), store.tenant()).unwrap());
+    let credentials = Arc::new(
+        mimid_agent_core::write_gate::WriteGate::of(store.database_path())
+            .with_turn(|| Credentials::open(store.database_path(), store.tenant()))
+            .await
+            .unwrap(),
+    );
     let lines = mimid_agent_store::service::run_for_socket(
         Arc::clone(&store),
         Some(Arc::clone(&credentials)),
@@ -500,10 +505,17 @@ async fn the_traits_answer_as_the_store_and_the_table() {
         Err(mimid_agent_store::api::BlobAccessError::NoBlobStore)
     ));
 
-    let credentials = Arc::new(Credentials::open(store.database_path(), store.tenant()).unwrap());
-    credentials
-        .logins()
-        .set_operator_token(b"the-agent-token")
+    let credentials = Arc::new(
+        mimid_agent_core::write_gate::WriteGate::of(store.database_path())
+            .with_turn(|| Credentials::open(store.database_path(), store.tenant()))
+            .await
+            .unwrap(),
+    );
+    let logins = credentials.logins();
+    logins
+        .write_gate()
+        .with_turn(|| logins.set_operator_token(b"the-agent-token"))
+        .await
         .unwrap();
     let auth: Arc<dyn Authenticator> = credentials.logins().clone();
     let login = auth.check_plain(b"the-agent-token", None).await.unwrap();

@@ -86,7 +86,7 @@ async fn room_of(server: &common::Server, host: &mut Agent, guests: &mut [&mut A
             _ => None,
         })
         .await;
-        guest.join(number).unwrap();
+        guest.join(number).await.unwrap();
     }
     for guest in guests.iter_mut() {
         common::catch_up(guest, host, server, &room).await;

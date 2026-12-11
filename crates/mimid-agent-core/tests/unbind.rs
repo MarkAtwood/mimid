@@ -30,7 +30,7 @@ async fn accept(agent: &mut Agent, server: &Server, room: &str) {
         _ => None,
     })
     .await;
-    assert_eq!(agent.join(number).unwrap(), room);
+    assert_eq!(agent.join(number).await.unwrap(), room);
 }
 
 /// `agent` reads Commits until it is out of `room`.

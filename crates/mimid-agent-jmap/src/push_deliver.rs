@@ -102,11 +102,14 @@ pub(crate) async fn run(chat: Arc<AgentChat>, mut stop: watch::Receiver<bool>) {
         return;
     };
     // One VAPID key per agent, made on first use and kept.
-    let vapid = match subscriptions.key(VAPID_KEY, || {
-        push_crypto::random_secret()
-            .map(|key| key.to_bytes().to_vec())
-            .map_err(|e| e.to_string())
-    }) {
+    let vapid = match subscriptions
+        .key(VAPID_KEY, || {
+            push_crypto::random_secret()
+                .map(|key| key.to_bytes().to_vec())
+                .map_err(|e| e.to_string())
+        })
+        .await
+    {
         Ok(bytes) => match SecretKey::from_slice(&bytes) {
             Ok(key) => key,
             Err(_) => {
@@ -421,7 +424,7 @@ async fn send(
                 "a push endpoint is gone; the subscription is dropped"
             );
             if let Some(store) = chat.push_store() {
-                let _ = store.unregister(FRONT_END, &subscription.endpoint);
+                let _ = store.unregister(FRONT_END, &subscription.endpoint).await;
             }
         }
         Ok(response) => {

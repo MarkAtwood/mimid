@@ -152,7 +152,7 @@ impl Client {
         agent.publish_key_packages(2).await.unwrap();
         let mut chat = AgentChat::new(agent, Id::from(name), Options::default());
         if persisted {
-            chat = chat.persisted().unwrap();
+            chat = chat.persisted().await.unwrap();
         }
         let saves = Arc::new(FailingSaves::default());
         chat.store()

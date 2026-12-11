@@ -665,10 +665,12 @@ impl std::fmt::Debug for ServerSecret {
 /// documentation.
 pub struct Logins {
     path: PathBuf,
-    connection: Mutex<Connection>,
+    /// Shared with the write of a last use that waits for its turn in a
+    /// task of its own ([`Logins::note_used`]).
+    connection: Arc<Mutex<Connection>>,
     /// The file's write gate (`mimid_agent_core::write_gate`; bead
     /// mimid-vc8m.9): `connection` is watched, and every write takes a
-    /// turn ([`Logins::writing`]).
+    /// turn ([`Logins::writing`]), before the connection's lock.
     gate: Arc<WriteGate>,
     /// The key of the fake salts.
     server_secret: ServerSecret,
@@ -732,13 +734,31 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; KEY_LEN] {
 }
 
 impl Logins {
-    /// The connection with the write gate's turn, for a write: the
-    /// connection's lock first, then the turn, the order every writer of
-    /// the file keeps (`mimid_agent_core::write_gate`).
+    /// The connection with the write gate's turn, for a write: the turn
+    /// first, then the connection's lock, the order every writer of the
+    /// file keeps (`mimid_agent_core::write_gate`). The turn is the
+    /// caller's where it took one ([`WriteGate::turn`]); a turn within
+    /// it.
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`]: with debug assertions, on a thread that
+    /// runs async tasks when the caller holds no turn.
+    #[track_caller]
     fn writing(&self) -> (MutexGuard<'_, Connection>, Turn) {
-        let connection = lock(&self.connection);
         let turn = self.gate.enter();
+        let connection = lock(&self.connection);
         (connection, turn)
+    }
+
+    /// The write gate of the database file
+    /// ([`mimid_agent_core::write_gate`]): a caller in async code waits
+    /// for a turn at it ([`WriteGate::turn`]) before a method here that
+    /// writes and is not async ([`Logins::open`], [`Logins::credentials`],
+    /// [`Logins::set_operator_token`]).
+    #[must_use]
+    pub fn write_gate(&self) -> &Arc<WriteGate> {
+        &self.gate
     }
 
     /// Opens the credential checks of the database at `path` (the agent's
@@ -871,7 +891,7 @@ impl Logins {
         tx.commit().map_err(database)?;
         let logins = Self {
             path: path.to_owned(),
-            connection: Mutex::new(connection),
+            connection: Arc::new(Mutex::new(connection)),
             gate,
             server_secret: ServerSecret(server_secret),
             loaded: Mutex::new(Loaded::default()),
@@ -1152,6 +1172,8 @@ impl Logins {
         };
         let digest: [u8; 32] = Sha256::digest(token).into();
         let id = {
+            // The turn, then the connection's lock (module write_gate).
+            let _turn = self.gate.enter();
             let mut connection = lock(&self.connection);
             let tx = self
                 .gate
@@ -1426,6 +1448,12 @@ impl Logins {
     /// end and the peer's address): written at most once a
     /// [`LAST_USED_EVERY_MS`] per credential. A failure is logged. The
     /// agent token keeps no last use.
+    ///
+    /// Kept in memory at once. The row is written now if the write
+    /// gate's turn is free; otherwise, on a thread that runs async tasks,
+    /// in a task of its own that waits for the turn, so that a login
+    /// never waits behind another user's transaction
+    /// (`mimid_agent_core::write_gate`); elsewhere it waits here.
     pub fn note_used(&self, id: CredentialId, by: &str) {
         if id.0 < 0 {
             return;
@@ -1441,23 +1469,45 @@ impl Logins {
             }
             written.insert(id, now);
         }
-        let result = self.writing().0.execute(
-            "UPDATE credentials SET last_used_at = ?1, last_used_by = ?2 WHERE id = ?3",
-            params![to_i64(now), by, id.0],
-        );
-        match result {
-            Ok(_) => {
-                // The connection's own write does not move data_version.
-                if let Some(row) = lock(&self.loaded).rows.iter_mut().find(|r| r.info.id == id) {
-                    row.info.last_used_at = Some(now);
-                    row.info.last_used_by = Some(by.to_owned());
+        // The connection's own write does not move data_version, so the
+        // rows in memory are not read again after it.
+        if let Some(row) = lock(&self.loaded).rows.iter_mut().find(|r| r.info.id == id) {
+            row.info.last_used_at = Some(now);
+            row.info.last_used_by = Some(by.to_owned());
+        }
+        let write = {
+            let by = by.to_owned();
+            move |connection: &Connection| {
+                let result = connection.execute(
+                    "UPDATE credentials SET last_used_at = ?1, last_used_by = ?2 WHERE id = ?3",
+                    params![to_i64(now), by, id.0],
+                );
+                if let Err(error) = result {
+                    tracing::warn!(
+                        name: "agent_credential_use_unrecorded",
+                        error = &error as &dyn std::error::Error,
+                        "the credential's last use could not be written"
+                    );
                 }
             }
-            Err(error) => tracing::warn!(
-                name: "agent_credential_use_unrecorded",
-                error = &error as &dyn std::error::Error,
-                "the credential's last use could not be written"
-            ),
+        };
+        match (self.gate.try_enter(), tokio::runtime::Handle::try_current()) {
+            (Some(turn), _) => {
+                write(&lock(&self.connection));
+                drop(turn);
+            }
+            (None, Ok(runtime)) => {
+                let gate = Arc::clone(&self.gate);
+                let connection = Arc::clone(&self.connection);
+                runtime.spawn(async move {
+                    let _turn = gate.turn().await;
+                    write(&lock(&connection));
+                });
+            }
+            (None, Err(_)) => {
+                let _turn = self.gate.enter();
+                write(&lock(&self.connection));
+            }
         }
     }
 }
@@ -1564,7 +1614,7 @@ impl Credentials {
     /// [`CredentialError::Name`], [`CredentialError::Exists`],
     /// [`CredentialError::TooMany`], [`CredentialError::NoUser`],
     /// [`CredentialError::Random`], and the database's.
-    pub fn add(
+    pub async fn add(
         &self,
         name: &str,
         created_by: &str,
@@ -1593,7 +1643,9 @@ impl Credentials {
         };
         let password = AppPassword::generate(&user_name)?;
         let verifier = Verifier::derive(password.shown().as_bytes(), &salt, ITERATIONS);
+        let turn = self.logins.gate.turn().await;
         let id = self.insert(name, &verifier, created_by)?;
+        drop(turn);
         self.logins.reload()?;
         tracing::info!(
             name: "agent_credential_added",
@@ -1650,7 +1702,7 @@ impl Credentials {
     /// # Errors
     ///
     /// [`CredentialError::NoSuch`], and the database's.
-    pub fn revoke(&self, name: &str, by: &str) -> Result<CredentialInfo, CredentialError> {
+    pub async fn revoke(&self, name: &str, by: &str) -> Result<CredentialInfo, CredentialError> {
         self.logins.refresh()?;
         let user = self.tenant.user_id();
         let row = lock(&self.logins.loaded)
@@ -1659,6 +1711,7 @@ impl Credentials {
             .find(|r| r.user == user && r.info.revoked_at.is_none() && r.info.name == name)
             .map(|r| r.info.clone())
             .ok_or_else(|| CredentialError::NoSuch(name.to_owned()))?;
+        let turn = self.logins.gate.turn().await;
         self.logins
             .writing()
             .0
@@ -1668,6 +1721,7 @@ impl Credentials {
                 params![to_i64(now_ms()), user, row.id.0],
             )
             .map_err(self.logins.database_error())?;
+        drop(turn);
         self.logins.reload()?;
         tracing::info!(
             name: "agent_credential_revoked",
@@ -1684,6 +1738,14 @@ impl Credentials {
 
 #[cfg(test)]
 mod tests {
+    /// Runs `future` to its end on a runtime of its own: the tests here
+    /// are synchronous.
+    fn now<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
     /// Every connection the agent opens on its database commits without
     /// waiting for the device: `synchronous` is NORMAL, not SQLite's
     /// default FULL.
@@ -1757,8 +1819,8 @@ mod tests {
         let logins = Arc::new(Logins::open(&path).unwrap());
         let alice = logins.credentials(&alice).unwrap();
         let bob = logins.credentials(&bob).unwrap();
-        let (_, alice_password) = alice.add("phone", "cli").unwrap();
-        let (_, bob_password) = bob.add("phone", "cli").unwrap();
+        let (_, alice_password) = now(alice.add("phone", "cli")).unwrap();
+        let (_, bob_password) = now(bob.add("phone", "cli")).unwrap();
         Two {
             _dir: dir,
             path,
@@ -1844,7 +1906,7 @@ mod tests {
             .set_operator_token(b"agent-token-0123456789")
             .unwrap();
         let cli = open_at(&dir.path().join("state/mimid.sqlite"));
-        let (_, password) = cli.add("phone", "cli").unwrap();
+        let (_, password) = now(cli.add("phone", "cli")).unwrap();
         let phone = logins
             .check_bearer(password.shown().as_bytes(), None)
             .unwrap();
@@ -1853,7 +1915,7 @@ mod tests {
             .unwrap();
         let phone_ticket = logins.mint_ticket(&phone).unwrap();
         let token_ticket = logins.mint_ticket(&token).unwrap();
-        cli.revoke("phone", "cli").unwrap();
+        now(cli.revoke("phone", "cli")).unwrap();
         assert_eq!(logins.redeem_ticket(phone_ticket.shown().as_bytes()), None);
         assert_eq!(
             logins.redeem_ticket(token_ticket.shown().as_bytes()),
@@ -1873,7 +1935,7 @@ mod tests {
     #[test]
     fn a_login_from_the_agents_answer_mints_no_ticket() {
         let (_dir, credentials) = open();
-        let (info, password) = credentials.add("phone", "cli").unwrap();
+        let (info, password) = now(credentials.add("phone", "cli")).unwrap();
         let logins = credentials.logins();
         let checked = logins
             .check_bearer(password.shown().as_bytes(), None)
@@ -1997,7 +2059,7 @@ mod tests {
     fn an_app_password_logs_in_in_any_spelling_until_revoked() {
         let (_dir, credentials) = open();
         let logins = credentials.logins();
-        let (info, password) = credentials.add("phone", "cli").unwrap();
+        let (info, password) = now(credentials.add("phone", "cli")).unwrap();
         assert_eq!(info.name, "phone");
         assert_eq!(info.kind, Kind::AppPassword);
         assert_eq!(info.created_by, "cli");
@@ -2018,13 +2080,13 @@ mod tests {
         assert_eq!(logins.check_plain(b"", None), None);
         let mut changes = logins.changes();
         changes.borrow_and_update();
-        let revoked = credentials.revoke("phone", "cli").unwrap();
+        let revoked = now(credentials.revoke("phone", "cli")).unwrap();
         assert!(revoked.revoked_at.is_some());
         assert!(changes.has_changed().unwrap());
         assert!(!logins.is_active(info.id));
         assert_eq!(logins.check_plain(shown.as_bytes(), None), None);
         // The name is free again; the id is not reused.
-        let (again, _) = credentials.add("phone", "cli").unwrap();
+        let (again, _) = now(credentials.add("phone", "cli")).unwrap();
         assert!(again.id > info.id);
         let listed = credentials.list();
         assert_eq!(listed.len(), 2);
@@ -2038,7 +2100,7 @@ mod tests {
     fn the_old_bare_secret_form_is_refused() {
         let (_dir, credentials) = open();
         let logins = credentials.logins();
-        let (_, password) = credentials.add("phone", "cli").unwrap();
+        let (_, password) = now(credentials.add("phone", "cli")).unwrap();
         let bare = password.shown().strip_prefix("bob.").unwrap().to_owned();
         assert!(
             logins
@@ -2078,7 +2140,7 @@ mod tests {
         // A user's listing is the user's own.
         assert_eq!(two.alice.list().len(), 1);
         assert!(matches!(
-            two.alice.revoke("phone", "cli"),
+            now(two.alice.revoke("phone", "cli")),
             Ok(info) if info.id == alice.id
         ));
         assert!(two.logins.is_active(bob.id));
@@ -2151,7 +2213,7 @@ mod tests {
     #[test]
     fn scram_logs_in_with_an_app_password() {
         let two = two();
-        let (info, password) = two.bob.add("weechat", "cli").unwrap();
+        let (info, password) = now(two.bob.add("weechat", "cli")).unwrap();
         let client_first_bare = "n=bob,r=fyko+d2lbbFgONRv9qkxdawL";
         let exchange = two
             .logins
@@ -2178,7 +2240,7 @@ mod tests {
         assert_eq!(login.id, info.id);
         assert_eq!(login.tenant(), Some(two.bob.tenant()));
         assert_eq!(last, server_final);
-        two.bob.revoke("weechat", "cli").unwrap();
+        now(two.bob.revoke("weechat", "cli")).unwrap();
         assert_eq!(
             two.logins.scram_finish(&exchange, client_final.as_bytes()),
             Err(ScramError::Proof)
@@ -2303,18 +2365,21 @@ mod tests {
             &"a".repeat(33),
         ] {
             assert!(
-                matches!(credentials.add(bad, "cli"), Err(CredentialError::Name(_))),
+                matches!(
+                    now(credentials.add(bad, "cli")),
+                    Err(CredentialError::Name(_))
+                ),
                 "{bad}"
             );
         }
-        credentials.add(&"a".repeat(32), "cli").unwrap();
-        credentials.add("laptop-weechat", "cli").unwrap();
+        now(credentials.add(&"a".repeat(32), "cli")).unwrap();
+        now(credentials.add("laptop-weechat", "cli")).unwrap();
         assert!(matches!(
-            credentials.add("laptop-weechat", "cli"),
+            now(credentials.add("laptop-weechat", "cli")),
             Err(CredentialError::Exists(_))
         ));
         assert!(matches!(
-            credentials.revoke("nothing", "cli"),
+            now(credentials.revoke("nothing", "cli")),
             Err(CredentialError::NoSuch(_))
         ));
     }
@@ -2323,14 +2388,14 @@ mod tests {
     fn at_most_max_active_credentials() {
         let (_dir, credentials) = open();
         for i in 0..MAX_ACTIVE {
-            credentials.add(&format!("d{i}"), "cli").unwrap();
+            now(credentials.add(&format!("d{i}"), "cli")).unwrap();
         }
         assert!(matches!(
-            credentials.add("one-more", "cli"),
+            now(credentials.add("one-more", "cli")),
             Err(CredentialError::TooMany)
         ));
-        credentials.revoke("d0", "cli").unwrap();
-        credentials.add("one-more", "cli").unwrap();
+        now(credentials.revoke("d0", "cli")).unwrap();
+        now(credentials.add("one-more", "cli")).unwrap();
     }
 
     /// Oracle: §3.4 and note §4: the agent token is compared as given, is
@@ -2350,7 +2415,7 @@ mod tests {
         assert_eq!(logins.check_plain(&token.to_ascii_lowercase(), None), None);
         assert!(credentials.list().is_empty(), "no user's row");
         assert!(matches!(
-            credentials.revoke(AGENT_TOKEN_NAME, "cli"),
+            now(credentials.revoke(AGENT_TOKEN_NAME, "cli")),
             Err(CredentialError::NoSuch(_))
         ));
         let new = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
@@ -2405,14 +2470,14 @@ mod tests {
     fn the_bearer_cache_keys_the_whole_token_and_forgets_a_revoked_credential() {
         let (_dir, credentials) = open();
         let logins = credentials.logins();
-        let (info, password) = credentials.add("browser", "cli").unwrap();
+        let (info, password) = now(credentials.add("browser", "cli")).unwrap();
         let bearer = password.shown().as_bytes();
         assert_eq!(logins.check_bearer(bearer, None).unwrap().id, info.id);
         assert_eq!(logins.check_bearer(bearer, None).unwrap().id, info.id);
         let digest: [u8; 32] = Sha256::digest(bearer).into();
         assert!(lock(&logins.cache).contains_key(&digest));
         assert_eq!(lock(&logins.cache).len(), 1);
-        credentials.revoke("browser", "cli").unwrap();
+        now(credentials.revoke("browser", "cli")).unwrap();
         assert!(lock(&logins.cache).is_empty());
         assert_eq!(logins.check_bearer(bearer, None), None);
     }
@@ -2423,7 +2488,7 @@ mod tests {
     fn another_connection_s_writes_are_noticed() {
         let (dir, daemon) = open();
         let cli = open_at(&dir.path().join("state/mimid.sqlite"));
-        let (info, password) = cli.add("tablet", "cli").unwrap();
+        let (info, password) = now(cli.add("tablet", "cli")).unwrap();
         let mut changes = daemon.changes();
         changes.borrow_and_update();
         assert!(daemon.refresh().unwrap());
@@ -2436,7 +2501,7 @@ mod tests {
                 .id,
             info.id
         );
-        cli.revoke("tablet", "cli").unwrap();
+        now(cli.revoke("tablet", "cli")).unwrap();
         assert!(daemon.refresh().unwrap());
         assert!(!daemon.is_active(info.id));
         assert!(!daemon.refresh().unwrap());
@@ -2445,7 +2510,7 @@ mod tests {
     #[test]
     fn last_use_is_written_at_most_once_a_minute() {
         let (_dir, credentials) = open();
-        let (info, _) = credentials.add("phone", "cli").unwrap();
+        let (info, _) = now(credentials.add("phone", "cli")).unwrap();
         credentials.note_used(info.id, "irc 127.0.0.1:5000");
         credentials.note_used(info.id, "irc 127.0.0.1:6000");
         let listed = credentials.list();
@@ -2508,8 +2573,8 @@ mod tests {
     #[test]
     fn revoked_rows_are_deleted_after_thirty_days() {
         let (dir, credentials) = open();
-        credentials.add("old", "cli").unwrap();
-        credentials.revoke("old", "cli").unwrap();
+        now(credentials.add("old", "cli")).unwrap();
+        now(credentials.revoke("old", "cli")).unwrap();
         let path = dir.path().join("state/mimid.sqlite");
         drop(credentials);
         Connection::open(&path)

@@ -454,7 +454,7 @@ impl Store {
         if provider.take_changed(Notice::KeyPackage) || short {
             match provider.key_package_ids().await {
                 Ok(list) => {
-                    if let Err(error) = self.agent.lock().await.apply_key_package_list(list) {
+                    if let Err(error) = self.agent.lock().await.apply_key_package_list(list).await {
                         tracing::warn!(
                             name: "agent_key_packages_unknown",
                             error = &error as &dyn std::error::Error,
@@ -497,7 +497,7 @@ impl Store {
         for _ in 0..wanted {
             // One at a time, so a publish that fails leaves at most one
             // minted KeyPackage that was never sent.
-            let minted = self.agent.lock().await.mint_key_packages(1);
+            let minted = self.agent.lock().await.mint_key_packages(1).await;
             let bytes = match minted.map(|mut minted| minted.pop()) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
@@ -507,11 +507,13 @@ impl Store {
                 }
             };
             let recorded = match provider.publish_key_package(&bytes).await {
-                Ok(done) => self
-                    .agent
-                    .lock()
-                    .await
-                    .record_published(done.id, done.sequence),
+                Ok(done) => {
+                    self.agent
+                        .lock()
+                        .await
+                        .record_published(done.id, done.sequence)
+                        .await
+                }
                 Err(error) => {
                     // What the provider holds is not known now.
                     provider.mark_changed(Notice::KeyPackage);
@@ -554,7 +556,7 @@ impl Store {
                 return Err(error);
             }
         };
-        self.agent.lock().await.apply_key_package_list(list)
+        self.agent.lock().await.apply_key_package_list(list).await
     }
 
     /// Publishes `n` more KeyPackages now, whatever the stock (bead

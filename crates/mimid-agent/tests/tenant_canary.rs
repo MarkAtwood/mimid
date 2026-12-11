@@ -110,7 +110,7 @@ async fn open(server: &common::Server, dir: &Path, user: &str, tenant: &Tenant) 
     .unwrap();
     let blobs = BlobStore::open(state_dir(dir).join(mimid_agent::BLOBS_DIR)).unwrap();
     let store = Store::new(agent, InvitePolicy::Any).with_blobs(blobs);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     Arc::new(store)
 }
 
@@ -152,19 +152,26 @@ async fn fill(server: &common::Server, dir: &Path, user: &str, tenant: Tenant) -
     store.save().await.unwrap();
 
     let path = store.database_path().to_owned();
-    let credentials = Credentials::open(&path, store.tenant()).unwrap();
-    let (_, secret) = credentials.add(&marks[3], "canary").unwrap();
+    let credentials = mimid_agent_core::write_gate::WriteGate::of(&path)
+        .with_turn(|| Credentials::open(&path, store.tenant()))
+        .await
+        .unwrap();
+    let (_, secret) = credentials.add(&marks[3], "canary").await.unwrap();
     // A revoked one too, which an open of the table purges once it is
     // old enough (the snapshot below backdates bob's).
-    credentials.add("revoked", "canary").unwrap();
-    credentials.revoke("revoked", "canary").unwrap();
-    let push = PushSubscriptions::open(&path, store.tenant()).unwrap();
+    credentials.add("revoked", "canary").await.unwrap();
+    credentials.revoke("revoked", "canary").await.unwrap();
+    let push = mimid_agent_core::write_gate::WriteGate::of(&path)
+        .with_turn(|| PushSubscriptions::open(&path, store.tenant()))
+        .await
+        .unwrap();
     push.register(&Subscription::new(
         "irc",
         marks[4].clone(),
         BTreeMap::from([("auth".to_owned(), format!("{name}-auth"))]),
         Value::Null,
     ))
+    .await
     .unwrap();
     Connection::open(&path)
         .unwrap()
@@ -282,8 +289,10 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     // The rows of both users, as enrolment will make them (bead
     // mimid-vc8m.7): the first as the daemon makes its one user, the
     // second added beside it.
-    let alice =
-        mimid_agent_core::users::single_user_at(&path, ALICE, &server.tokens[ALICE]).unwrap();
+    let alice = mimid_agent_core::write_gate::WriteGate::of(&path)
+        .with_turn(|| mimid_agent_core::users::single_user_at(&path, ALICE, &server.tokens[ALICE]))
+        .await
+        .unwrap();
     let bob =
         mimid_agent_core::users::add(&Connection::open(&path).unwrap(), BOB, &server.tokens[BOB])
             .unwrap();
@@ -320,7 +329,10 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     only_mine("the peer table", &peers, &[mine[5]], &bob);
 
     // A credential is its own user's only, under its own name only.
-    let credentials = Credentials::open(&path, &alice.tenant).unwrap();
+    let credentials = mimid_agent_core::write_gate::WriteGate::of(&path)
+        .with_turn(|| Credentials::open(&path, &alice.tenant))
+        .await
+        .unwrap();
     let logins = credentials.logins();
     assert_eq!(
         logins
@@ -348,7 +360,10 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     let listed = format!("{:?}", credentials.list());
     only_mine("the credential list", &listed, &[mine[3]], &bob);
     drop(credentials);
-    let push = PushSubscriptions::open(&path, &alice.tenant).unwrap();
+    let push = mimid_agent_core::write_gate::WriteGate::of(&path)
+        .with_turn(|| PushSubscriptions::open(&path, &alice.tenant))
+        .await
+        .unwrap();
     let endpoints = format!(
         "{:?}",
         push.list("irc")
@@ -484,18 +499,29 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
         None,
         "alice's own file"
     );
-    let credentials = Credentials::open(&path, &alice.tenant).unwrap();
-    credentials.revoke(mine[3], "canary").unwrap();
+    let credentials = mimid_agent_core::write_gate::WriteGate::of(&path)
+        .with_turn(|| Credentials::open(&path, &alice.tenant))
+        .await
+        .unwrap();
+    credentials.revoke(mine[3], "canary").await.unwrap();
     drop(credentials);
-    let push = PushSubscriptions::open(&path, &alice.tenant).unwrap();
-    assert!(push.unregister("irc", mine[4]).unwrap());
+    let push = mimid_agent_core::write_gate::WriteGate::of(&path)
+        .with_turn(|| PushSubscriptions::open(&path, &alice.tenant))
+        .await
+        .unwrap();
+    assert!(push.unregister("irc", mine[4]).await.unwrap());
     drop(push);
     assert!(store.forget_peer(mine[5], None).await.unwrap() > 0);
     // The change feed of alice's session holds her deletes, none of bob's.
     let feed = format!("{:?}", store.changes_since(0).unwrap());
     only_mine("the change feed", &feed, &[], &bob);
     // Opening alice's table again purges her old revoked rows, not his.
-    drop(Credentials::open(&path, &alice.tenant).unwrap());
+    drop(
+        mimid_agent_core::write_gate::WriteGate::of(&path)
+            .with_turn(|| Credentials::open(&path, &alice.tenant))
+            .await
+            .unwrap(),
+    );
     drop(store);
     daemon.stop().await;
 
@@ -519,7 +545,10 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
         "the file both sent, which bob's message still names"
     );
     let shared = bob.shared_blob.clone();
-    let mut records = Database::open(&path, &bob.tenant).unwrap();
+    let mut records = mimid_agent_core::write_gate::WriteGate::of(&path)
+        .with_turn(|| Database::open(&path, &bob.tenant))
+        .await
+        .unwrap();
     let state = records.load(BOB).unwrap().unwrap();
     let names: Vec<&str> = state
         .messages

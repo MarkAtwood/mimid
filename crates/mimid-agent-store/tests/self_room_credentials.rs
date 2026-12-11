@@ -160,9 +160,9 @@ fn log(devices: &[&Agent]) -> DidLog {
 }
 
 /// The store over `agent`, with its database.
-fn store_of(agent: Agent) -> Store {
+async fn store_of(agent: Agent) -> Store {
     let store = Store::new(agent, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 
@@ -279,7 +279,7 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported
     join_self_room(&mut ghost, &room, &changes).await;
     let ghost_key = client_id(ghost.signature_public_key()).to_string();
 
-    let a = store_of(a);
+    let a = store_of(a).await;
     until_store(&a, &changes, |s| leaves(s, &room) == 3).await;
     {
         let agent = a.agent().lock().await;
@@ -309,7 +309,7 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported
     assert_eq!(a.state().person_of_user(ALICE), None, "names no one");
 
     // The ghost adds carol, and its message reaches the hub.
-    let ghost = store_of(ghost);
+    let ghost = store_of(ghost).await;
     until_store(&ghost, &changes, |s| s.self_room_live()).await;
     ghost.add_person("ghost-carol".to_owned(), CAROL, Some("Carol".to_owned()));
     until_store(&ghost, &changes, |s| {
@@ -320,7 +320,7 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported
     // B, a device of alice's SCID, then adds dave. It holds the op while
     // the ghost is a leaf (decision mimid-1wgh.249 A), and sends it once
     // A has forgotten the ghost.
-    let b = store_of(b);
+    let b = store_of(b).await;
     until_store(&b, &changes, |s| s.self_room_live()).await;
     b.add_person("b-dave".to_owned(), DAVE, Some("Dave".to_owned()));
     b.sync().await.unwrap();
@@ -358,7 +358,7 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported
     .await
     .unwrap();
     again.set_self_room_enabled(true);
-    let a = store_of(again);
+    let a = store_of(again).await;
     a.sync().await.unwrap();
     assert_eq!(notices(&a, own_identity).len(), 1, "after a restart");
 }
@@ -409,9 +409,9 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_pauses_sending() {
     }
     let room = make_self_room(&mut a).await;
     join_self_room(&mut b, &room, &changes).await;
-    let a = store_of(a);
+    let a = store_of(a).await;
     a.set_snapshot_jitter(std::time::Duration::ZERO);
-    let b = store_of(b);
+    let b = store_of(b).await;
     until_store(&a, &changes, |s| leaves(s, &room) == 2).await;
     until_store(&b, &changes, |s| s.self_room_live()).await;
 
@@ -482,7 +482,7 @@ async fn basic_each_new_own_device_raises_one_notice_with_the_count() {
     let changes = server.changes.clone();
     let mut a = device(&server, dir, "a").await;
     let room = make_self_room(&mut a).await;
-    let a = store_of(a);
+    let a = store_of(a).await;
     until_store(&a, &changes, |s| leaves(s, &room) == 1).await;
     assert!(notices(&a, new_device).is_empty(), "this device");
 
@@ -528,7 +528,7 @@ async fn basic_each_new_own_device_raises_one_notice_with_the_count() {
     // A restart reads every leaf again: nothing more is announced.
     a.save().await.unwrap();
     drop(a);
-    let a = store_of(device(&server, dir, "a").await);
+    let a = store_of(device(&server, dir, "a").await).await;
     let read = a.leaves_read();
     a.sync().await.unwrap();
     assert!(a.leaves_read() > read, "the first sync read the leaves");

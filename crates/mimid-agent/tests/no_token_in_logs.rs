@@ -115,7 +115,12 @@ async fn no_token_reaches_the_log() {
     assert_eq!(ws_with_ticket(&alice, &ticket).await, 101);
     assert_eq!(ws_with_ticket(&alice, &ticket).await, 401);
     // An app password, used as PASS (spelled loudly) and as a bearer token.
-    let (_, password) = alice.store_credentials().add("canary", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("canary", "cli")
+        .await
+        .unwrap();
     let password = password.shown().to_owned();
     let mut scram_parts: Vec<String> = Vec::new();
     let secret = password

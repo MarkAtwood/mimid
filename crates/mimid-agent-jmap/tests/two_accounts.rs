@@ -341,7 +341,7 @@ impl Client {
         let name = user.rsplit('/').next().unwrap();
         let mut chat = AgentChat::new(agent, Id::from(account), options);
         if persisted {
-            chat = chat.persisted().unwrap();
+            chat = chat.persisted().await.unwrap();
         }
         if blobs {
             chat = chat.with_blobs(dir.join(format!("{name}-blobs"))).unwrap();

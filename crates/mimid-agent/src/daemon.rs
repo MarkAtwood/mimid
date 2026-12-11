@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mimid_agent_core::write_gate::WriteGate;
 use mimid_agent_core::{Agent, AgentConfig, AgentError, Tenant};
 use mimid_agent_irc::{IrcFrontEnd, IrcOptions};
 use mimid_agent_jmap::{AgentChat, BlobStore, Options};
@@ -333,9 +334,14 @@ impl Daemon {
         // docs/design/frontend-auth.md §3, multi-user-agent.md §4: the one
         // credential check of every front end, across users, and each
         // user's own credentials over it.
+        // Both write: under a turn of the file's write gate, waited for
+        // without blocking a runtime thread (mimid_agent_core::write_gate).
+        let gate = WriteGate::of(&database);
+        let turn = gate.turn().await;
         let logins = Arc::new(Logins::open(&database)?);
         // The operator's, no user's (docs/design/multi-user-agent.md §4).
         logins.set_operator_token(token.as_bytes())?;
+        drop(turn);
         // docs/design/frontend-auth.md §5; decision A6 is checked here
         // for the tailscale source.
         let tls = match &config.tls {
@@ -398,11 +404,14 @@ impl Daemon {
             store.set_share_reads(config.self_room.share_reads);
             // The records in the agent's own database, so a sync's records
             // and its acknowledgement commit together (bead mimid-1vul.10).
-            store.open_database()?;
+            store.open_database().await?;
             if let Some(base) = &link_base {
                 store.set_attachment_links(AttachmentLinks::new(token.link_key(), base.clone()));
             }
             let store = Arc::new(store);
+            // Both write (purging revoked rows, the push tables): under a
+            // turn.
+            let turn = gate.turn().await;
             let credentials = Arc::new(logins.credentials(&tenant)?);
             // One subscription store per user for every front end that
             // pushes: the rows are keyed by front end, so IRC's
@@ -413,6 +422,7 @@ impl Daemon {
             } else {
                 None
             };
+            drop(turn);
             // One AgentChat over the user's store for both endpoints: the
             // plain one and, with `[jmap] listen_tls`, the TLS one. Each
             // gets its own Session and dispatcher, because their URLs
@@ -658,7 +668,7 @@ impl Daemon {
                 if setting.webpush {
                     for user in &users {
                         if let Some(subscriptions) = &user.pushes {
-                            irc.enable_web_push(Arc::clone(subscriptions))?;
+                            irc.enable_web_push(Arc::clone(subscriptions)).await?;
                         }
                     }
                 }

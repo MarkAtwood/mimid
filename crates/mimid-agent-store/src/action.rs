@@ -1039,7 +1039,7 @@ impl Store {
     pub async fn media_secret(&self, key: &str) -> Result<MediaSecret, ActionError> {
         let uri = self.room_uri(key)?;
         let mut agent = self.agent.lock().await;
-        Ok(agent.media_secret(&uri)?)
+        Ok(agent.media_secret(&uri).await?)
     }
 
     /// Moves the room `key` to a new epoch with an empty Commit, so
@@ -1505,7 +1505,7 @@ impl Store {
     ///
     /// [`AgentError`] if the agent's table cannot be written.
     pub async fn forget_peer(&self, domain: &str, kind: Option<&str>) -> Result<u64, AgentError> {
-        self.agent.lock().await.forget_peer(domain, kind)
+        self.agent.lock().await.forget_peer(domain, kind).await
     }
 
     /// The MLS epoch of room `key` at this device and its epoch
@@ -2860,7 +2860,7 @@ impl Store {
     ///
     /// [`ActionError::Agent`] if there is no such invite or joining fails.
     pub async fn accept_invite(&self, number: u64) -> Result<String, ActionError> {
-        let joined = self.agent.lock().await.join(number);
+        let joined = self.agent.lock().await.join(number).await;
         let uri = match joined {
             Ok(uri) => uri,
             Err(e) => {

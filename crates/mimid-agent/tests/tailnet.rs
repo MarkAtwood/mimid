@@ -127,7 +127,12 @@ async fn a_matching_node_may_send_any_credential() {
 
     // A right credential still works, and then it is an ordinary
     // session: `tailnet` says the node matched but did not log it in.
-    let (_, password) = alice.store_credentials().add("phone", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("phone", "cli")
+        .await
+        .unwrap();
     let mut with_password = Irc::connect(addr).await;
     with_password
         .send(&format!("PASS :{}", password.shown()))

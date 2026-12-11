@@ -154,14 +154,14 @@ async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> 
 /// alice: her store over her agent, the records in the agent's database.
 async fn open_alice(server: &Server, dir: &Path) -> Store {
     let store = Store::new(agent(server, ALICE, dir).await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 
 /// alice's second device "a2": a store over it, as `open_alice`.
 async fn open_a2(server: &Server, dir: &Path) -> Store {
     let store = Store::new(device(server, ALICE, dir, "a2").await, InvitePolicy::Any);
-    store.open_database().unwrap();
+    store.open_database().await.unwrap();
     store
 }
 
@@ -251,7 +251,7 @@ async fn a_crash_around_sending_loses_and_repeats_nothing() {
     loop {
         let progressed = received.poll(&mut bob).await;
         if let Some(invite) = bob.invites().first() {
-            bob.join(invite.number).unwrap();
+            bob.join(invite.number).await.unwrap();
             break;
         }
         if progressed {
@@ -409,7 +409,7 @@ async fn bob_joins(bob: &mut Agent, server: &Server, received: &mut Received, ro
     loop {
         let progressed = received.poll(bob).await;
         if let Some(invite) = bob.invites().first() {
-            assert_eq!(bob.join(invite.number).unwrap(), room);
+            assert_eq!(bob.join(invite.number).await.unwrap(), room);
             return;
         }
         if progressed {

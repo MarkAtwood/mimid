@@ -317,11 +317,21 @@ async fn a_ticket_upgrade_is_refused_unless_everything_holds() {
 
     // An app password's ticket, the password revoked by the CLI before
     // the ticket is used: refused at once, not when the ticket expires.
-    let (_, password) = alice.store_credentials().add("browser", "cli").unwrap();
+    let (_, password) = alice
+        .store_credentials()
+        .await
+        .add("browser", "cli")
+        .await
+        .unwrap();
     let (status, body) = ask_ticket(&alice, Some(&format!("Bearer {}", password.shown()))).await;
     assert_eq!(status, 200, "{body}");
     let revoked = body["ticket"].as_str().unwrap().to_owned();
-    alice.store_credentials().revoke("browser", "cli").unwrap();
+    alice
+        .store_credentials()
+        .await
+        .revoke("browser", "cli")
+        .await
+        .unwrap();
     assert_eq!(
         open(&alice, &format!("?ticket={revoked}"), Some(APP))
             .await

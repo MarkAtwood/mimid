@@ -382,7 +382,7 @@ async fn a_wrong_or_missing_credential_is_refused_from_the_same_uid() {
     assert_eq!(error_code(&fe.recv().await.unwrap()), ErrorCode::BadMessage);
     fe.closed().await;
 
-    let (_, password) = alice.credentials.add("frontend", "test").unwrap();
+    let (_, password) = alice.credentials.add("frontend", "test").await.unwrap();
     let (_a, _) = Fe::hello(&path, password.shown(), "one").await;
     let (_b, _) = Fe::hello(&path, &alice.token(), "two").await;
     alice.stop().await;
@@ -949,8 +949,8 @@ async fn a_revoked_credential_is_pushed_and_the_hellos_closes_the_connection() {
     let config = socket_config(&server, dir.path());
     let alice = Running::start(&config).await;
     let path = socket_path(&config);
-    let (front_end, front_password) = alice.credentials.add("frontend", "test").unwrap();
-    let (user, user_password) = alice.credentials.add("user", "test").unwrap();
+    let (front_end, front_password) = alice.credentials.add("frontend", "test").await.unwrap();
+    let (user, user_password) = alice.credentials.add("user", "test").await.unwrap();
     let (mut fe, _) = Fe::hello(&path, front_password.shown(), "one").await;
 
     let id = fe
@@ -979,7 +979,7 @@ async fn a_revoked_credential_is_pushed_and_the_hellos_closes_the_connection() {
         ErrorCode::Unauthorized
     );
 
-    alice.credentials.revoke("user", "test").unwrap();
+    alice.credentials.revoke("user", "test").await.unwrap();
     match fe.recv().await.unwrap() {
         AgentMessage::CredentialRevoked(r) => assert_eq!(r.credential, user.id.0),
         other => panic!("{other:?}"),
@@ -987,7 +987,7 @@ async fn a_revoked_credential_is_pushed_and_the_hellos_closes_the_connection() {
     let id = fe.request(Op::Ping).await;
     assert!(matches!(fe.answer(id).await, AgentMessage::Answer(_)));
 
-    alice.credentials.revoke("frontend", "test").unwrap();
+    alice.credentials.revoke("frontend", "test").await.unwrap();
     match fe.recv().await.unwrap() {
         AgentMessage::CredentialRevoked(r) => assert_eq!(r.credential, front_end.id.0),
         other => panic!("{other:?}"),

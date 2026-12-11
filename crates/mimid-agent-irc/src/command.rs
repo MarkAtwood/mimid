@@ -692,7 +692,7 @@ impl Session {
             "INVITE" => self.invite(line).await,
             "CHATHISTORY" => self.chathistory(line),
             "MARKREAD" => self.markread(line).await,
-            "WEBPUSH" => self.webpush(line),
+            "WEBPUSH" => self.webpush(line).await,
             // Mark 2026-11-22: the service's commands as a raw verb too,
             // for `/quote MIMID <command>` and for scripts, dispatching
             // to the same handler as `/msg *mimid <command>`. The service

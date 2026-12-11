@@ -679,7 +679,7 @@ impl Store {
                 });
                 continue;
             }
-            match agent.join(invite.number) {
+            match agent.join(invite.number).await {
                 Ok(room) => {
                     report.joined.push(room);
                     joined += 1;

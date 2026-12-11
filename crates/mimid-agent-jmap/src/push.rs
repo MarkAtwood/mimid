@@ -237,7 +237,7 @@ impl AgentChat {
     }
 
     /// Stores `push` under `front_end`, keeping `stored` in its `ext`.
-    fn put(&self, push: &PushSubscription, stored: &Stored) -> Result<(), PushError> {
+    async fn put(&self, push: &PushSubscription, stored: &Stored) -> Result<(), PushError> {
         let Some(store) = self.push_store() else {
             return Err(PushError::Malformed("push is not enabled".to_owned()));
         };
@@ -255,7 +255,9 @@ impl AgentChat {
         }
         let url = push.url.clone().unwrap_or_default();
         let ext = serde_json::to_value(stored).map_err(|e| PushError::Malformed(e.to_string()))?;
-        store.register(&Subscription::new(FRONT_END, &url, keys, ext))
+        store
+            .register(&Subscription::new(FRONT_END, &url, keys, ext))
+            .await
     }
 }
 
@@ -310,7 +312,7 @@ impl PushSubscriptionBackend for AgentChat {
             verified: false,
             extra: new.extra.clone(),
         };
-        self.put(&new, &stored).map_err(set_error)?;
+        self.put(&new, &stored).await.map_err(set_error)?;
         // The handler echoes the id from what the backend returns.
         let subscription = Self::as_jmap(
             &Subscription::new(
@@ -362,9 +364,10 @@ impl PushSubscriptionBackend for AgentChat {
         {
             store
                 .unregister(FRONT_END, &previous.endpoint)
+                .await
                 .map_err(set_error)?;
         }
-        self.put(&sub, &stored).map_err(set_error)?;
+        self.put(&sub, &stored).await.map_err(set_error)?;
         Ok(sub)
     }
 
@@ -385,6 +388,7 @@ impl PushSubscriptionBackend for AgentChat {
         };
         store
             .unregister(FRONT_END, &subscription.endpoint)
+            .await
             .map_err(set_error)?;
         Ok(())
     }

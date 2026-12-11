@@ -137,7 +137,7 @@ async fn agent(server: &Server, user: &'static str, dir: &Path, name: &str) -> A
 async fn open_bob(server: &Server, dir: &Path) -> Arc<Store> {
     let blobs = BlobStore::open(dir.join("bob-blobs")).unwrap();
     let bob = Store::new(agent(server, BOB, dir, "bob").await, InvitePolicy::Any).with_blobs(blobs);
-    bob.open_database().unwrap();
+    bob.open_database().await.unwrap();
     Arc::new(bob)
 }
 

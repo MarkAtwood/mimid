@@ -131,7 +131,7 @@ async fn below_cap(store: &Arc<Store>) {
 async fn one_user_at_the_cap_is_refused_and_another_is_not() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
         .ok()
         .unwrap();
     let config = table_config(
