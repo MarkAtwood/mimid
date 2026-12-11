@@ -1,0 +1,15 @@
+{
+  "id": "mimid-vn77",
+  "title": "agent: app-password beside a running daemon can corrupt mimid.sqlite",
+  "description": "mimid-agent-store's AgentDb, Credentials and Push, and mimid-agent-core's users::write_at, open mimid.sqlite with std::fs to make it 0600 and close it again. On Linux closing any descriptor of a file drops every POSIX lock the process has on it (fcntl(2); sqlite.org/howtocorrupt.html 2.2), SQLite's shared locks in the daemon among them. A second process that then opens the database for writing and ends, as 'mimid-agent \u003cconfig\u003e app-password add' does, takes the database for unused, checkpoints and deletes the write-ahead log under the daemon: 'disk I/O error' (522) and 'database disk image is malformed' in the daemon, its later writes lost. Reproduced on main's code by crates/mimid-agent/tests/second_process.rs, which fails without the fix. Found while building mimid-vc8m.7.3; fixed on branch mu7c in a commit of its own (create_database_file: create_new, so an existing file is never opened), which can be merged alone.",
+  "notes": "Fixed on branch mu7c, commit 45559027, which merges alone. Open until merge.",
+  "status": "closed",
+  "priority": 0,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T16:46:17.529060997Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:02:09.973216444Z",
+  "closed_at": "2026-12-11T18:02:09.973216444Z",
+  "close_reason": "Closed"
+}

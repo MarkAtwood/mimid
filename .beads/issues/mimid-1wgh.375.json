@@ -1,0 +1,28 @@
+{
+  "id": "mimid-1wgh.375",
+  "title": "users remove: pending invites, and the last member of a room on another provider's hub",
+  "description": "Two cases docs/design/multi-user-agent.md §6.1 does not name, chosen while building mimid-vc8m.7.3 and for Mark's review.\n\n1. A room the user was added to and has not joined (a Welcome in the agent's state). protocol-07 §5.3 and RFC 9420 §12.4.3: the leaf is in the group from the inviter's Commit. Readings: (a) not a room the user is in, skip it, which leaves a leaf that never updates; (b) join it and leave it as any room. Chosen (b): §6.1's reason for leaving at all is that leaf.\n\n2. The user is the last member of a room hosted by another provider. §6.1 closes the room through the hub's loopback admin API, which is only our hub's. protocol-07 has no request to close a room and room-policy-04 no capability for it. Readings: (a) leave and go on silently, (b) refuse to remove the user until someone else is in the room, (c) leave it, stop once naming the room and the hub whose operator can close it, go on at the next run. Chosen (c): nothing of the user's stays in the group's future, no protocol is invented, and the operator is told.",
+  "notes": "Mark agreed with both choices, 2026-12-11.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T16:48:33.261304583Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:02:10.239197109Z",
+  "closed_at": "2026-12-11T18:02:10.239197109Z",
+  "close_reason": "Closed",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.375",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-11T16:48:33.535406224Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
