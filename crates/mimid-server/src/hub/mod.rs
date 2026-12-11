@@ -287,6 +287,32 @@ impl From<&mimi_protocol::RoomMetaData> for RoomTexts {
     }
 }
 
+/// Runs `work`, a request that changes state, to its end in a task of
+/// its own, and answers what it answers. An HTTP handler's future is
+/// dropped when its peer's connection closes; a hub operation dropped
+/// between merging a change into memory and finishing with the store
+/// leaves the two apart, refusing the room's later Commits until a
+/// restart (bead mimid-hehk.25). Run in its own task, the operation
+/// finishes whoever is still waiting, as a live stream request already
+/// does. The span goes with it.
+///
+/// # Errors
+///
+/// `work`'s own, or [`StoreError::NotCommitted`] if its task did not
+/// finish (it panicked, or the runtime is shutting down).
+pub(crate) async fn to_completion<T, E>(
+    work: impl Future<Output = Result<T, E>> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<StoreError> + Send + 'static,
+{
+    use tracing::Instrument as _;
+    tokio::spawn(work.in_current_span())
+        .await
+        .map_err(|_| StoreError::NotCommitted)?
+}
+
 /// The hub service.
 pub struct Hub {
     domain: Domain,
@@ -1074,6 +1100,11 @@ impl Hub {
     /// `notAllowed` with an `errorDescription` for anything refused. A
     /// retry of an accepted request gets the same response and writes
     /// nothing. The steps are listed in `update.rs`.
+    ///
+    /// The future must not be dropped before it ends: memory and the
+    /// store would be left apart (bead mimid-hehk.25). A caller whose
+    /// future can be dropped, such as an HTTP handler, runs it in a task
+    /// of its own, as `to_completion` does.
     ///
     /// # Errors
     ///

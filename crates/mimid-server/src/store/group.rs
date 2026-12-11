@@ -70,14 +70,31 @@ type Job = Box<dyn for<'t> FnOnce(&'t mut Tx) -> TxFuture<'t, Option<Answer>> + 
 
 /// The committer's queue.
 #[derive(Debug, Clone)]
-pub(super) struct Committer(mpsc::Sender<Job>);
+pub(super) struct Committer {
+    sender: mpsc::Sender<Job>,
+    /// Test only: how many jobs have been queued, so that a test can wait
+    /// for a request to reach its write ([`super::Store::writes_queued_for_test`]).
+    #[cfg(any(test, feature = "test-no-fsync"))]
+    queued: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+}
 
 impl Committer {
     /// Starts the committer on `pool`'s connection.
     pub(super) fn spawn(pool: SqlitePool) -> Self {
         let (sender, receiver) = mpsc::channel(QUEUE);
         tokio::spawn(run(pool, receiver));
-        Self(sender)
+        Self {
+            sender,
+            #[cfg(any(test, feature = "test-no-fsync"))]
+            queued: std::sync::Arc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
+
+    /// Test only: the count of jobs queued so far, which changes with
+    /// each job queued.
+    #[cfg(any(test, feature = "test-no-fsync"))]
+    pub(super) fn queued(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.queued.subscribe()
     }
 
     /// Runs `work` in the next group's transaction and answers its result
@@ -125,10 +142,12 @@ impl Committer {
                 }
             })
         });
-        self.0
+        self.sender
             .send(job)
             .await
             .map_err(|_| StoreError::NotCommitted)?;
+        #[cfg(any(test, feature = "test-no-fsync"))]
+        self.queued.send_modify(|n| *n += 1);
         Ok(Queued(answered))
     }
 }

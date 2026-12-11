@@ -600,7 +600,8 @@ async fn dump_table(
 async fn danger_sql(State(state): State<LocalState>, body: Json<DangerSql>) -> Response {
     let Json(DangerSql { statement }) = body;
     let warnings = crate::store::dump::invariants(&statement);
-    match state.hub.admin_statement(&statement).await {
+    let hub = Arc::clone(&state.hub);
+    match crate::hub::to_completion(async move { hub.admin_statement(&statement).await }).await {
         Ok((rows, rooms)) => Json(serde_json::json!({
             "rows": rows,
             "rooms": rooms,
@@ -894,7 +895,11 @@ async fn remove_user(
     body: Json<RemoveUser>,
 ) -> Response {
     let Json(RemoveUser { user, ban }) = body;
-    match hub.remove_user(&room_id, user.as_bytes(), ban).await {
+    let removal = crate::hub::to_completion({
+        let (hub, room_id) = (Arc::clone(&hub), room_id.clone());
+        async move { hub.remove_user(&room_id, user.as_bytes(), ban).await }
+    });
+    match removal.await {
         Ok(answer) => {
             let accepted = mimi_protocol::UpdateRoomResponse::tls_deserialize_exact(&answer[..])
                 .is_ok_and(|answer| {
@@ -925,7 +930,11 @@ async fn remove_user(
 /// ([`Hub::close_room`]; decision mimid-1wgh.374). INVENTED, NOT FROM
 /// SPEC.
 async fn close_room(State(hub): State<Arc<Hub>>, Path(room_id): Path<String>) -> Response {
-    match hub.close_room(&room_id).await {
+    let closing = crate::hub::to_completion({
+        let (hub, room_id) = (Arc::clone(&hub), room_id.clone());
+        async move { hub.close_room(&room_id).await }
+    });
+    match closing.await {
         Ok(at) => Json(serde_json::json!({ "roomId": room_id, "closedAt": at })).into_response(),
         Err(HubError::NoSuchRoom) => problem(StatusCode::NOT_FOUND, "no-such-room"),
         Err(HubError::NotAbandoned) => problem(StatusCode::CONFLICT, "room-not-abandoned"),
@@ -1115,15 +1124,18 @@ async fn create_room(State(hub): State<Arc<Hub>>, body: Json<CreateRoom>) -> Res
         );
         return problem(StatusCode::BAD_REQUEST, "undecodable-request");
     };
-    match hub
-        .create_room(
-            &request.room_id,
-            request.creator.as_bytes(),
-            &group_info,
-            &ratchet_tree,
-        )
-        .await
-    {
+    let creating = crate::hub::to_completion({
+        let (hub, room_id, creator) = (
+            Arc::clone(&hub),
+            request.room_id.clone(),
+            request.creator.clone(),
+        );
+        async move {
+            hub.create_room(&room_id, creator.as_bytes(), &group_info, &ratchet_tree)
+                .await
+        }
+    });
+    match creating.await {
         Ok(()) => {
             tracing::info!(
                 name: "local_room_created",
