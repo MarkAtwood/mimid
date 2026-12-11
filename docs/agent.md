@@ -136,7 +136,7 @@ mimid-agent <config.toml> users password <name>  # a new app password; the one b
 - If the row cannot be written after the hub made the account, the command says so and the account is left on the hub: `mimid admin <hub config> delete-user <uri>` removes it before the name is added again. Once the row is written the user is enrolled; if the identity or the KeyPackages fail, the daemon makes them at its next start, and `users password <name>` makes the login.
 - `users list` counts, for each user, the rows of `messages`, the rooms not left, and the octets of the blob files the user's records name, as of the user's last save. A blob two users name counts for each, so the column does not add up to the size of `blobs/`; an upload no message names yet is no user's.
 - `users disable` keeps every row of the user's and refuses every credential of theirs; the daemon does not run a disabled user. `users enable` undoes it.
-- `users password` revokes the user's `enrolment` app password and makes a new one, shown once. The app passwords the user made from a client are kept.
+- `users password` replaces the user's `enrolment` app password with a new one, shown once, in one step: the old one stops working as the new one is made, and a failure changes nothing. The app passwords the user made from a client are kept.
 - Every command but `list` takes the state directory's `lock`, so it is refused while the agent runs: stop the agent, run the command, start it again. Having a running agent take each change at once, without a restart, is bead mimid-vc8m.7.2; `users remove` is bead mimid-vc8m.7.3. `list` only reads, and runs beside the agent.
 - The commands are for an agent of its users table: with `user_uri` set they are refused.
 

@@ -8,7 +8,7 @@
 //! | `users list` | each user: name, enabled or disabled, messages, rooms not left, octets of the blobs its records name |
 //! | `users disable <name>` | sets `users.disabled`: its logins are refused and the daemon does not run it; its rows are kept |
 //! | `users enable <name>` | clears it |
-//! | `users password <name>` | revokes the user's app password named [`ENROLMENT_CREDENTIAL`], if any, and prints a new one, once |
+//! | `users password <name>` | replaces the user's app password named [`ENROLMENT_CREDENTIAL`] (or makes it) in one transaction, and prints the new one, once |
 //!
 //! Every command but `list` writes the database, and takes the state
 //! directory's lock to do so ([`mimid_agent_core::StateLock`]): a daemon
@@ -33,9 +33,7 @@
 //!   the row is written the user is enrolled: a failure to make the MLS
 //!   identity or publish KeyPackages is reported, and the daemon makes
 //!   both at its next start.
-//! - `password` revokes the old enrolment password, then makes the new
-//!   one, in two transactions: a failure between leaves the user with
-//!   neither, until the command is run again. The user's own app
+//! - `password` replaces the enrolment password only: the user's own app
 //!   passwords (made through the system Chat or `*mimid`) are kept.
 //! - `list`'s blob octets count a blob once per user who names it, as of
 //!   that user's last save; an upload no record names is no user's
@@ -381,7 +379,8 @@ pub async fn set_disabled(config: &Config, name: &str, disabled: bool) -> Result
 }
 
 /// `users password <name>`: the user's [`ENROLMENT_CREDENTIAL`] app
-/// password revoked, if there is one, and a new one made.
+/// password replaced, or made if there is none, in one transaction
+/// (`Credentials::replace`).
 ///
 /// # Errors
 ///
@@ -395,14 +394,7 @@ pub async fn password(config: &Config, name: &str) -> Result<AppPassword, UsersE
     let credentials = WriteGate::of(&path)
         .with_turn(|| Credentials::open(&path, &tenant))
         .await?;
-    // ponytail: revoke then add, two transactions; a failure between
-    // leaves the user without one until this runs again. One transaction
-    // would need a replace in the credential table.
-    match credentials.revoke(ENROLMENT_CREDENTIAL, "cli").await {
-        Ok(_) | Err(CredentialError::NoSuch(_)) => {}
-        Err(other) => return Err(other.into()),
-    }
-    let (_, password) = credentials.add(ENROLMENT_CREDENTIAL, "cli").await?;
+    let (_, password) = credentials.replace(ENROLMENT_CREDENTIAL, "cli").await?;
     Ok(password)
 }
 

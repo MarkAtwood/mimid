@@ -571,9 +571,10 @@ As built (bead mimid-vc8m.7.1; mimid-agent's `users` module):
   start.
 - **disable, enable** set `users.disabled` (`users::set_disabled_at`);
   every credential check sees it at its next read of the table.
-- **password** revokes the user's `enrolment` app password and makes a
-  new one, two transactions of the credential table; the user's own app
-  passwords are kept.
+- **password** replaces the user's `enrolment` app password, or makes
+  it, in one transaction of the credential table
+  (`Credentials::replace`), so the user is never left without one; the
+  user's own app passwords are kept.
 - **list** reads without the lock, beside a running daemon, as `dump`
   does (`mimid_agent_store::dump::usage`): per user, the rows of
   `messages`, the rows of `rooms` not `left`, and the octets of the blob
