@@ -499,16 +499,7 @@ impl Database {
     /// schema.
     pub fn open(path: &Path, tenant: &Tenant) -> Result<Self, FileError> {
         let user = tenant.user_id();
-        // Created 0600 first, so SQLite never makes it with wider
-        // permissions; its `-wal` and `-shm` files take the file's.
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(path).map_err(|source| FileError::Io {
+        mimid_agent_core::create_database_file(path).map_err(|source| FileError::Io {
             path: path.to_owned(),
             source,
         })?;

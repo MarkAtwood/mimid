@@ -42,8 +42,7 @@ use common::{ALICE, BOB, Client, fixture, server};
 use futures_util::StreamExt;
 use mimid_agent::Config;
 use mimid_agent::users::{UsersError, users};
-use multi::{Multi, database, irc_answer, serve_admin, session_status, table_config, websocket};
-use rusqlite::Connection;
+use multi::{Multi, irc_answer, rows_of, serve_admin, session_status, table_config, websocket};
 
 /// `users <words>`, as `main` runs it: what it printed.
 async fn run(config: &Config, words: &[&str]) -> Result<String, UsersError> {
@@ -89,60 +88,6 @@ async fn start(
     let mut live = config.clone();
     live.listen = Some(daemon.addr);
     (server, daemon, live, passwords)
-}
-
-/// Every row of `user`'s in the agent's database under `dir`: each table
-/// keyed by `user_id`, and OpenMLS's by `owner`, as text. Read beside the
-/// running daemon, as `dump` reads.
-fn rows_of(dir: &Path, name: &str) -> Vec<String> {
-    let connection =
-        Connection::open_with_flags(database(dir), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let (tenant, _) = mimid_agent_core::users::named(&connection, name)
-        .unwrap()
-        .unwrap();
-    let id = tenant.user_id();
-    let tables: Vec<String> = connection
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let mut rows = Vec::new();
-    for table in tables {
-        let columns: Vec<String> = connection
-            .prepare(&format!("PRAGMA table_info(\"{table}\")"))
-            .unwrap()
-            .query_map([], |row| row.get(1))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        let (column, key): (&str, Box<dyn rusqlite::ToSql>) =
-            if columns.iter().any(|c| c == "user_id") {
-                ("user_id", Box::new(id))
-            } else if columns.iter().any(|c| c == "owner") {
-                ("owner", Box::new(id.mls_owner()))
-            } else {
-                continue;
-            };
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT * FROM \"{table}\" WHERE {column} = ?1 ORDER BY rowid"
-            ))
-            .or_else(|_| {
-                connection.prepare(&format!("SELECT * FROM \"{table}\" WHERE {column} = ?1"))
-            })
-            .unwrap();
-        let width = statement.column_count();
-        let mut found = statement.query(&[&*key][..]).unwrap();
-        while let Some(row) = found.next().unwrap() {
-            let values: Vec<rusqlite::types::Value> =
-                (0..width).map(|i| row.get(i).unwrap()).collect();
-            rows.push(format!("{table}: {values:?}"));
-        }
-    }
-    rows
 }
 
 /// Whether the WebSocket ends: a Close frame, an error, or the end of the

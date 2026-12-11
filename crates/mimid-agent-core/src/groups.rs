@@ -55,6 +55,10 @@ pub fn describe_groups(path: &Path, user: Option<&str>) -> Result<Value, AgentEr
         source: None,
     })?;
     let store = Connection::open(path)
+        .and_then(|connection| {
+            connection.busy_timeout(crate::state::BUSY_TIMEOUT)?;
+            Ok(connection)
+        })
         .map_err(|error| error.to_string())
         .and_then(|connection| {
             Store::from_connection_for(connection, user.mls_owner())

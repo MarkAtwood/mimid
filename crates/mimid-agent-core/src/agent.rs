@@ -1713,7 +1713,7 @@ impl Agent {
         let alone = participants(self.member(&room)?)?.len() <= 1;
         let unplug = !accepted && !alone && self.is_fixed_membership(&room)?;
         let sent = if accepted {
-            self.remove_clients(&room, outbox::Finish::RemoveThisClient)
+            self.remove_clients(&room, outbox::Finish::RemoveThisClient, true)
                 .await
         } else if unplug {
             self.remove_own_clients(&room).await
@@ -5493,8 +5493,50 @@ impl Agent {
     /// [`AgentError::UpdateQueued`] if the proposals are queued, and the
     /// errors of reaching the server.
     pub async fn remove_own_clients(&mut self, room: &str) -> Result<(), AgentError> {
-        self.remove_clients(room, outbox::Finish::RemoveOwnClients)
+        self.remove_clients(room, outbox::Finish::RemoveOwnClients, true)
             .await
+    }
+
+    /// Takes the user out of `room` for good, whatever kind of room it is,
+    /// for an operator removing the user (docs/design/multi-user-agent.md
+    /// §6.1; bead mimid-vc8m.7.3): [`Agent::leave`], or, in a
+    /// fixed-membership room with another participant, which nobody can
+    /// leave, and in the user's self room, whose one role lacks
+    /// `canRemoveSelf` (docs/design/self-room.md §3),
+    /// [`Agent::remove_own_clients`] (room-policy-04 §5). Unlike
+    /// the latter it does so with no client of another user left to commit
+    /// the Removes too: the hub then holds a room whose pending proposals
+    /// remove every member, which its operator closes.
+    ///
+    /// `Ok` means that the hub has accepted the proposals; the room is
+    /// then `Leaving` or `Left` and this is not called for it again.
+    /// Proposals an earlier call left without an answer are sent again
+    /// with the same bytes, as [`Agent::leave`] says. Returns whether a
+    /// client of another user was in the group to commit them, by this
+    /// device's state of it: the caller calls [`Agent::receive`] first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Agent::leave`] and [`Agent::remove_own_clients`].
+    pub async fn depart(&mut self, room: &str) -> Result<bool, AgentError> {
+        let others = self.has_other_users_client(room)?;
+        let cannot_leave = self.is_self_room(room)?
+            || (self.is_fixed_membership(room)? && participants(self.member(room)?)?.len() > 1);
+        if cannot_leave {
+            self.remove_clients(room, outbox::Finish::RemoveOwnClients, false)
+                .await?;
+        } else {
+            self.leave(room).await?;
+        }
+        Ok(others)
+    }
+
+    /// Whether a client of another user is in `room`'s group.
+    fn has_other_users_client(&self, room: &str) -> Result<bool, AgentError> {
+        let me = normalized_uri(&self.me);
+        Ok(leaf_users(self.member(room)?)
+            .iter()
+            .any(|client| normalized_uri(&client.user) != me))
     }
 
     /// [`Agent::remove_own_clients`] with `finish`
@@ -5503,10 +5545,13 @@ impl Agent {
     /// alone: a Remove of its own leaf, the user's other clients staying
     /// (room-policy-04 §8.1.2 `canRemoveOwnClient`; a declined invite
     /// another device of the user accepted, bead mimid-1wgh.138.25).
+    /// With `committer`, refused while no client of another user is in the
+    /// group to commit it; without ([`Agent::depart`]), sent anyway.
     async fn remove_clients(
         &mut self,
         room: &str,
         finish: outbox::Finish,
+        committer: bool,
     ) -> Result<(), AgentError> {
         if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
             return Err(AgentError::NoSuchRoom(room.to_owned()));
@@ -5531,11 +5576,7 @@ impl Agent {
         // RFC 9420 §12.2: no client of this user can commit the Removes,
         // so a client of another user must be there to (room-policy-04
         // §8.1.2: "this action cannot be committed by the leaving user").
-        let me = normalized_uri(&self.me).into_owned();
-        if !leaf_users(self.member(room)?)
-            .iter()
-            .any(|client| normalized_uri(&client.user) != me)
-        {
+        if committer && !self.has_other_users_client(room)? {
             return Err(AgentError::Invalid(format!(
                 "no client of another user is in {room} to commit the removal of yours"
             )));

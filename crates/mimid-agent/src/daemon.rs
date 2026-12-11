@@ -1089,6 +1089,24 @@ async fn prepare(
     agent: &mut Agent,
     x509_logged: &mut bool,
 ) -> Result<(), StartError> {
+    configure(config, agent, x509_logged)?;
+    // Started from the saved hello with the provider out of reach (bead
+    // mimid-7n7n.18), there is nothing to top up against; the sync loop
+    // tops up once it reaches the provider.
+    if agent.provider_reached() {
+        top_up_key_packages(agent, config.key_packages).await;
+    }
+    Ok(())
+}
+
+/// The part of [`prepare`] that sends nothing: how the agent is to read
+/// what it receives, for `users remove` too, which reads a user's last
+/// deliveries before it leaves their rooms.
+pub(crate) fn configure(
+    config: &Config,
+    agent: &mut Agent,
+    x509_logged: &mut bool,
+) -> Result<(), StartError> {
     // Before any KeyPackage is published, so that every one lists x509
     // (bead mimid-7yn7.4.1.3).
     if let Some(trust) = config
@@ -1110,12 +1128,6 @@ async fn prepare(
     // docs/design/self-room.md; decisions mimid-1wgh.237, mimid-1wgh.245.
     agent.set_self_room_enabled(config.self_room.enabled);
     agent.set_franking(config.franking.settings(), &config.unfranked_from);
-    // Started from the saved hello with the provider out of reach (bead
-    // mimid-7n7n.18), there is nothing to top up against; the sync loop
-    // tops up once it reaches the provider.
-    if agent.provider_reached() {
-        top_up_key_packages(agent, config.key_packages).await;
-    }
     Ok(())
 }
 
@@ -1480,11 +1492,15 @@ impl Roster {
 
     /// `users disable` and `users enable` on a running daemon: the row,
     /// then the user stopped or started. An enable whose start fails
-    /// leaves the user disabled again.
+    /// leaves the user disabled again, and one while a `users remove` is
+    /// under way is refused, the row unchanged: that process may have the
+    /// user's MLS state open (docs/design/multi-user-agent.md §6.1; bead
+    /// mimid-vc8m.7.3).
     ///
     /// # Errors
     ///
-    /// [`crate::users::UsersError::NoSuchUser`], the database's, and an
+    /// [`crate::users::UsersError::NoSuchUser`],
+    /// [`crate::users::UsersError::Removing`], the database's, and an
     /// enabled user's start.
     pub(crate) async fn set_disabled(
         &self,
@@ -1497,6 +1513,12 @@ impl Roster {
         let path = &self.database;
         let (tenant, _) = mimid_agent_core::users::named_at(path, name)?
             .ok_or_else(|| UsersError::NoSuchUser(name.to_owned()))?;
+        // Held until the user runs, or is disabled again.
+        let _no_removal = if disabled {
+            None
+        } else {
+            Some(crate::users::take_removal(&self.config)?)
+        };
         let gate = WriteGate::of(path);
         gate.with_turn(|| mimid_agent_core::users::set_disabled_at(path, name, disabled))
             .await?;

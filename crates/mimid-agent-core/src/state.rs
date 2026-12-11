@@ -561,14 +561,18 @@ impl StateDir {
     /// # Errors
     ///
     /// [`AgentError::State`] if the directory cannot be used, or `lock`
-    /// is not `dir`'s or is no longer intact.
+    /// is not `dir`'s ([`crate::LOCK_FILE`] or
+    /// [`crate::REMOVAL_LOCK_FILE`]) or is no longer intact.
     pub fn open_held(
         dir: &Path,
         world_access: WorldAccess,
         lock: std::sync::Arc<crate::StateLock>,
     ) -> Result<Self, AgentError> {
         private_dir(dir, world_access)?;
-        if lock.path() != dir.join(crate::LOCK_FILE) || !lock.intact() {
+        let ours = [crate::LOCK_FILE, crate::REMOVAL_LOCK_FILE]
+            .iter()
+            .any(|file| lock.path() == dir.join(file));
+        if !ours || !lock.intact() {
             return Err(AgentError::State {
                 path: dir.to_path_buf(),
                 detail: "the state lock held is not this directory's".to_owned(),
@@ -720,19 +724,30 @@ impl StateDir {
                     })
                 }
                 Whose::Tenant(tenant) => {
-                    let row: Option<String> = connection
+                    let row: Option<(String, bool)> = connection
                         .query_row(
-                            "SELECT user_uri FROM users WHERE id = ?1",
+                            "SELECT user_uri, disabled FROM users WHERE id = ?1",
                             [tenant.user_id()],
-                            |row| row.get(0),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .optional()
                         .map_err(|e| self.database_error("reading the users table", e))?;
                     match row {
-                        Some(uri) if normalized_uri(&uri) == normalized_uri(user_uri) => {
+                        // Under a removal's lock a daemon may be running,
+                        // and it runs every enabled user (crate::lock).
+                        Some((_, false))
+                            if self.lock.path() == self.dir.join(crate::REMOVAL_LOCK_FILE) =>
+                        {
+                            Err(self.refused(format!(
+                                "user {} is enabled: only a disabled user's agent is opened \
+                                 to remove the user",
+                                tenant.user_id()
+                            )))
+                        }
+                        Some((uri, _)) if normalized_uri(&uri) == normalized_uri(user_uri) => {
                             Ok(tenant.clone())
                         }
-                        Some(uri) => Err(self.refused(format!(
+                        Some((uri, _)) => Err(self.refused(format!(
                             "user {} is {uri}, not {user_uri}",
                             tenant.user_id()
                         ))),
@@ -920,16 +935,7 @@ impl StateDir {
                 }
             }
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&self.path)
-        {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(state_io(&self.path, "create", error)),
-        }
+        create_database_file(&self.path).map_err(|e| state_io(&self.path, "create", e))?;
         private_file(&self.path, self.world_access)?;
         let connection =
             Connection::open(&self.path).map_err(|e| self.database_error("opening", e))?;
@@ -1160,6 +1166,96 @@ pub fn mark_out_of_sync(
     });
     held.out_of_sync = Some((epoch, reason.to_owned()));
     serde_json::to_string(&state)
+}
+
+/// Makes the database file at `path`, mode 0600, if there is none, so that
+/// SQLite never makes it with wider permissions; its `-wal` and `-shm`
+/// files take the file's.
+///
+/// An existing file is not opened, not even to be closed again: closing
+/// any descriptor of a file drops every POSIX lock the process has on it
+/// (fcntl(2)), SQLite's own among them, and another process's last
+/// connection then takes the database for unused and deletes the
+/// write-ahead log under this one's (<https://sqlite.org/howtocorrupt.html>
+/// section 2.2). Nothing in the agent opens the file but SQLite and this.
+///
+/// # Errors
+///
+/// The file system's.
+pub fn create_database_file(path: &Path) -> std::io::Result<()> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The rooms one user's `agent_state` row names ([`rooms_at`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoredRooms {
+    /// Every room the device is or was in, in octet order, the ones it
+    /// joined only to decline an invite among them.
+    pub rooms: Vec<crate::RoomInfo>,
+    /// Each Welcome not joined yet, waiting for its ratchet tree or not:
+    /// the user's leaf is in that group since the inviter's Commit. The
+    /// room is the Chat's the server stored it in, if it named one.
+    pub invites: Vec<Option<String>>,
+}
+
+/// The rooms `tenant`'s `agent_state` row in the database at `path`
+/// names, read without opening the user's agent: for `users remove`, whose
+/// provider may be gone (docs/design/multi-user-agent.md §6.1; bead
+/// mimid-vc8m.7.3). As of the agent's last save; none if the user's agent
+/// has never been opened. Reads only.
+///
+/// # Errors
+///
+/// [`AgentError::Database`], and [`AgentError::State`] if the row does not
+/// parse.
+pub fn rooms_at(path: &Path, tenant: &Tenant) -> Result<StoredRooms, AgentError> {
+    let record: Option<String> = crate::users::read_at(path, "reading the state", |connection| {
+        connection
+            .query_row(
+                "SELECT record FROM agent_state WHERE user_id = ?1",
+                [tenant.user_id()],
+                |row| row.get(0),
+            )
+            .optional()
+    })?;
+    let Some(record) = record else {
+        return Ok(StoredRooms::default());
+    };
+    let state: State = serde_json::from_str(&record).map_err(|e| AgentError::State {
+        path: path.to_owned(),
+        detail: format!("the agent state does not parse: {e}"),
+        source: None,
+    })?;
+    Ok(StoredRooms {
+        rooms: state
+            .rooms
+            .into_iter()
+            .map(|(uri, room)| crate::RoomInfo {
+                uri,
+                status: room.status,
+            })
+            .collect(),
+        invites: state
+            .invites
+            .into_iter()
+            .map(|invite| invite.room)
+            .chain(
+                state
+                    .awaiting_tree
+                    .iter()
+                    .map(|welcome| state.awaiting_tree_rooms.get(welcome).cloned()),
+            )
+            .collect(),
+    })
 }
 
 /// What the `agent_state` row says, as JSON a dump writes (bead

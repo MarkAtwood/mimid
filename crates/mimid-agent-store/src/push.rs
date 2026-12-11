@@ -262,15 +262,7 @@ impl PushSubscriptions {
                 .create(parent)
                 .map_err(io)?;
         }
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(io)?;
-        }
+        mimid_agent_core::create_database_file(path).map_err(io)?;
         let database = |source| PushError::Database {
             path: path.to_owned(),
             source,

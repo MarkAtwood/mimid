@@ -124,6 +124,7 @@ pub mod push_crypto;
 pub mod queued;
 pub mod reachability;
 pub mod record;
+pub mod remove;
 pub mod report;
 pub mod retry;
 pub mod runner;

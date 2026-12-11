@@ -34,8 +34,32 @@
 //! the lock through a shared reference, so the directory can be opened
 //! again at once instead of when the last clone happens to drop.
 //!
+//! # Removing one user beside a running agent
+//!
+//! `mimid-agent <config> users remove` (docs/design/multi-user-agent.md
+//! §6.1; bead mimid-vc8m.7.3) opens one disabled user's agent in a process
+//! of its own while the daemon, which holds [`LOCK_FILE`], runs the
+//! others. What keeps that user's MLS state with one owner is a second
+//! lock file, [`REMOVAL_LOCK_FILE`], taken the same way
+//! ([`StateLock::take_removal`]):
+//!
+//! - a removal holds it from before it disables the user until the user's
+//!   rows are gone;
+//! - whoever enables a user holds it from before the row is changed, so a
+//!   user is never enabled while a removal is under way;
+//! - the daemon of the users table runs enabled users only, so it starts
+//!   and runs beside a removal ([`StateLock::take_dir`]);
+//! - whatever takes the directory as one owner of everything in it
+//!   ([`StateLock::acquire`]: the agent of one configured user, `danger`)
+//!   is refused while the file is held.
+//!
+//! [`crate::Agent::open_for_held`] under the removal's lock opens a
+//! disabled user's agent only.
+//!
 //! # Limitations
 //!
+//! - One removal, or one enable, at a time per state directory, whichever
+//!   users they are of.
 //! - Advisory: a program that opens `mimid.sqlite` without taking the lock
 //!   (the `sqlite3` CLI, `mimid-agent app-password` on its own tables) is
 //!   not stopped. `mimid-agent danger ...` does take it, and
@@ -63,11 +87,17 @@ use crate::file_mode::WorldAccess;
 /// The lock file in the state directory.
 pub const LOCK_FILE: &str = "lock";
 
+/// The lock file of a user's removal, in the state directory beside
+/// [`LOCK_FILE`] (module documentation). INVENTED, NOT FROM SPEC.
+pub const REMOVAL_LOCK_FILE: &str = "lock.remove";
+
 /// How many times the lock is taken again when the file at the path was
 /// replaced between opening and locking. INVENTED, NOT FROM SPEC.
 const LOCK_ATTEMPTS: usize = 3;
 
-/// The held lock of one state directory. Dropping it releases the lock,
+/// The held lock of one state directory ([`LOCK_FILE`], or
+/// [`REMOVAL_LOCK_FILE`] from [`StateLock::take_removal`]). Dropping it
+/// releases the lock,
 /// and so does [`StateLock::release`], for a holder that cannot wait for
 /// the last clone of it to drop.
 #[derive(Debug)]
@@ -91,29 +121,62 @@ impl StateLock {
     /// lock, for a caller that opens several agents in it, each with
     /// [`crate::Agent::open_for_held`] (docs/design/multi-user-agent.md
     /// §5; bead mimid-vc8m.6): one lock for the process, whatever the
-    /// number of users.
-    ///
-    /// # Errors
-    ///
-    /// As [`StateLock::acquire_with_access`], and [`AgentError::State`]
-    /// if the directory cannot be made or is reachable by others.
-    pub fn take_dir(dir: &Path, world_access: WorldAccess) -> Result<Self, AgentError> {
-        crate::state::make_private_dir(dir, world_access)?;
-        Self::acquire_with_access(dir, world_access)
-    }
-
-    /// Takes the lock of state directory `dir`, which exists. The lock
-    /// file's mode is held to [`crate::file_mode::check`] under
-    /// `world_access`: a group that can reach it is a warning.
+    /// number of users. Not refused while a user is being removed: the
+    /// caller opens enabled users only, and holds
+    /// [`StateLock::take_removal`] while it enables one.
     ///
     /// # Errors
     ///
     /// [`AgentError::Locked`] if another agent holds it, and
+    /// [`AgentError::State`] as [`StateLock::acquire_with_access`], or if
+    /// the directory cannot be made or is reachable by others.
+    pub fn take_dir(dir: &Path, world_access: WorldAccess) -> Result<Self, AgentError> {
+        crate::state::make_private_dir(dir, world_access)?;
+        Self::take_file(dir, LOCK_FILE, world_access)
+    }
+
+    /// Takes [`REMOVAL_LOCK_FILE`] of state directory `dir`, made if
+    /// missing: the right to open a disabled user's agent beside a daemon
+    /// ([`crate::Agent::open_for_held`]), and to enable one (module
+    /// documentation; bead mimid-vc8m.7.3). It says nothing about
+    /// [`LOCK_FILE`].
+    ///
+    /// # Errors
+    ///
+    /// As [`StateLock::take_dir`]: [`AgentError::Locked`], naming the
+    /// file, if a removal or an enable is under way.
+    pub fn take_removal(dir: &Path, world_access: WorldAccess) -> Result<Self, AgentError> {
+        crate::state::make_private_dir(dir, world_access)?;
+        Self::take_file(dir, REMOVAL_LOCK_FILE, world_access)
+    }
+
+    /// Takes the lock of state directory `dir`, which exists. The lock
+    /// file's mode is held to [`crate::file_mode::check`] under
+    /// `world_access`: a group that can reach it is a warning. The holder
+    /// owns every user's rows, so it is refused while a user is being
+    /// removed, or enabled, beside a daemon ([`StateLock::take_removal`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Locked`] if another agent holds it or
+    /// [`REMOVAL_LOCK_FILE`], and
     /// [`AgentError::State`] if the file cannot be made, opened or locked,
     /// is reachable by others (unless `world_access` allows it), or keeps
     /// being replaced.
     pub fn acquire_with_access(dir: &Path, world_access: WorldAccess) -> Result<Self, AgentError> {
-        let path = dir.join(LOCK_FILE);
+        let lock = Self::take_file(dir, LOCK_FILE, world_access)?;
+        // After the lock above, never before: a removal takes its own
+        // first and then this one, or asks the daemon holding this one,
+        // so either it is seen here or it finds this lock held.
+        if dir.join(REMOVAL_LOCK_FILE).exists() {
+            drop(Self::take_file(dir, REMOVAL_LOCK_FILE, world_access)?);
+        }
+        Ok(lock)
+    }
+
+    /// Takes the lock file `name` of `dir`, made if missing.
+    fn take_file(dir: &Path, name: &str, world_access: WorldAccess) -> Result<Self, AgentError> {
+        let path = dir.join(name);
         let io = |what: &str, source: std::io::Error| AgentError::State {
             path: path.clone(),
             detail: format!("cannot {what} the state lock"),
@@ -231,6 +294,32 @@ mod tests {
         assert!(dir.path().join(LOCK_FILE).exists(), "never deleted");
         drop(again);
         assert!(dir.path().join(LOCK_FILE).exists(), "never deleted");
+    }
+
+    /// The module documentation's rules for [`REMOVAL_LOCK_FILE`]: a
+    /// removal runs beside the daemon of the users table, in either
+    /// order; a second removal (or an enable) and the owner of the whole
+    /// directory are refused until it ends.
+    #[test]
+    fn a_removal_runs_beside_the_table_daemon_and_excludes_the_rest() {
+        let dir = private_dir();
+        let access = WorldAccess::Refuse;
+        let daemon = StateLock::take_dir(dir.path(), access).unwrap();
+        let removal = StateLock::take_removal(dir.path(), access).unwrap();
+        let removal_path = dir.path().join(REMOVAL_LOCK_FILE);
+        let held = |refused: Result<StateLock, AgentError>| match refused {
+            Err(AgentError::Locked { path }) => assert_eq!(path, removal_path),
+            other => panic!("{other:?}"),
+        };
+        held(StateLock::take_removal(dir.path(), access));
+        drop(daemon);
+        // The daemon restarts; the one owner of everything does not start,
+        // and leaves the state lock free.
+        drop(StateLock::take_dir(dir.path(), access).unwrap());
+        held(StateLock::acquire(dir.path()));
+        drop(StateLock::take_dir(dir.path(), access).unwrap());
+        drop(removal);
+        drop(StateLock::acquire(dir.path()).unwrap());
     }
 
     #[test]
