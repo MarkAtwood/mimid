@@ -1,0 +1,27 @@
+{
+  "id": "mimid-vc8m.7.1",
+  "title": "MU7a: users add/list/disable/enable/password and [provider] admin (CLI, no daemon running)",
+  "description": "Plan step 1 of mimid-vc8m.7 (docs/design/multi-user-agent.md §6). CLI subcommands under mimid-agent \u003cconfig\u003e users: add \u003cname\u003e (hub account and token over [provider] admin = loopback address: POST /local/v1/users, POST /local/v1/users/{user}/tokens; users::add row; MLS identity and first KeyPackages under the new Tenant; prints an app password \u003cname\u003e.\u003csecret\u003e once), list (name, enabled, message count, blob bytes, room count), disable, enable, password \u003cname\u003e (new app password). The users-table operations live in mimid-agent-core users (disable, enable, …) so MU7b's daemon handler calls the same functions. This step works with no daemon running: the CLI takes the state lock; if the lock is held it refuses with a message naming MU7b (the daemon path) until that lands. Tests: each command against a real hub on loopback; a wrong/missing [provider] admin refused; add of an existing name refused; disable refuses the user's logins; password replaces the old one. Docs: agent.md, operating.md.",
+  "notes": "Built on branch mu7a, commit 3a9f848e (not merged). mimid-agent users add/list/disable/enable/password (crates/mimid-agent/src/users.rs); [provider] admin (loopback only) + admin_token_file (hub local_token). add: domain from hub-sender, POST /local/v1/users, token named mimid-agent, users::add_at row, Agent::open_for_held + publish key_packages, app password named 'enrolment'. Core: users::add_at, set_disabled(_at), named_at, SingleUserError::{Exists,NoSuchUser}. Store: dump::usage (messages, rooms not left, blob_refs file octets). Writes take StateLock, refused while a daemon runs (names mimid-vc8m.7.2); list reads without lock. Tests: crates/mimid-agent/tests/users_cli.rs. Docs: agent.md, operating.md, note §6 as built.\nSecond commit on mu7a: Credentials::replace (one transaction, one turn); users password uses it.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T03:37:21.40514886Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T04:35:35.45399584Z",
+  "started_at": "2026-12-11T03:37:46.677692429Z",
+  "closed_at": "2026-12-11T04:35:35.45399584Z",
+  "close_reason": "Merged c94cdc61; full check list passed (nextest 3541)",
+  "dependencies": [
+    {
+      "issue_id": "mimid-vc8m.7.1",
+      "depends_on_id": "mimid-vc8m.7",
+      "type": "parent-child",
+      "created_at": "2026-12-11T03:37:21.45130967Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
