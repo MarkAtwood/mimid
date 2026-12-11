@@ -11,7 +11,8 @@
  *   allocated for it;
  * - text that is not UTF-8 (TinyCBOR's get_utf8: no overlong form, no
  *   surrogate, nothing past U+10FFFF);
- * - a map key that is not text, and a key twice in one map;
+ * - a map key that is not text, and a key twice in one map (found by
+ *   sorting the keys, so in O(n log n));
  * - tags, floats, `undefined` and every simple value but false, true and
  *   null;
  * - nesting deeper than MFE_MAX_DEPTH;
@@ -20,6 +21,7 @@
  * Key order is not this reader's: mfe_keys_sorted checks it once the
  * item is read, as mimid-frontend does after mimid-live has decoded.
  */
+#include <stdlib.h>
 #include <string.h>
 
 #include "internal.h"
@@ -113,6 +115,76 @@ static int node(reader *r, mfe_type type, mfe_value **out)
     return MFE_OK;
 }
 
+static int item(reader *r, size_t depth, mfe_value **out);
+
+/* The keys of one map, as read. */
+typedef struct keyset {
+    const mfe_value **at;
+    size_t n, cap;
+} keyset;
+
+static int key_order(const void *a, const void *b)
+{
+    const mfe_value *x = *(const mfe_value *const *)a;
+    const mfe_value *y = *(const mfe_value *const *)b;
+    if (x->n != y->n)
+        return x->n < y->n ? -1 : 1;
+    return x->n == 0 ? 0 : memcmp(x->bytes, y->bytes, x->n);
+}
+
+/* Whether two of the keys are equal. Equal text keys are equal
+ * encodings, both being shortest. Sorted, equal keys are neighbours, so
+ * this is O(n log n) whatever order they came in: comparing each key
+ * with every one before it let one frame of a million keys hold the
+ * reader for hours (bead mimid-hehk.10). A sort rather than a hash set,
+ * because C has no keyed hash for keys an attacker chooses. */
+static bool keys_repeat(keyset *ks)
+{
+    size_t i;
+    if (ks->n < 2)
+        return false;
+    qsort(ks->at, ks->n, sizeof *ks->at, key_order);
+    for (i = 1; i < ks->n; i++) {
+        if (key_order(&ks->at[i - 1], &ks->at[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Reads map `v`'s v->n pairs, linking them and noting each key in `ks`,
+ * which grows with the keys read, not with the count the head claims. */
+static int pairs(reader *r, size_t depth, mfe_value *v, keyset *ks)
+{
+    mfe_value *last = NULL, *key, *val;
+    size_t i;
+    int rc;
+
+    for (i = 0; i < v->n; i++) {
+        if ((rc = item(r, depth + 1, &key)) != MFE_OK)
+            return rc;
+        if (key->type != MFE_TEXT)
+            return fail(r, MFE_E_CBOR_NON_TEXT_KEY);
+        if (ks->n == ks->cap) {
+            size_t cap = ks->cap ? ks->cap * 2 : 16;
+            const mfe_value **at = realloc(ks->at, cap * sizeof *at);
+            if (!at)
+                return MFE_ENOMEM;
+            ks->at = at;
+            ks->cap = cap;
+        }
+        ks->at[ks->n++] = key;
+        if ((rc = item(r, depth + 1, &val)) != MFE_OK)
+            return rc;
+        key->next = val;
+        if (last)
+            last->next = key;
+        else
+            v->first = key;
+        last = val;
+    }
+    return MFE_OK;
+}
+
 static int item(reader *r, size_t depth, mfe_value **out)
 {
     const uint8_t *head, *p;
@@ -157,30 +229,26 @@ static int item(reader *r, size_t depth, mfe_value **out)
         if ((rc = node(r, major == 4 ? MFE_ARRAY : MFE_MAP, &v)) != MFE_OK)
             return rc;
         v->n = n;
+        if (major == 5) {
+            keyset ks = {NULL, 0, 0};
+            rc = pairs(r, depth, v, &ks);
+            /* A key twice before whatever stopped the map is the error
+             * Rust meets first: it checks each key as it reads it. */
+            if (rc != MFE_ENOMEM && keys_repeat(&ks))
+                rc = fail(r, MFE_E_CBOR_DUPLICATE_KEY);
+            free(ks.at);
+            if (rc != MFE_OK)
+                return rc;
+            break;
+        }
         for (i = 0; i < n; i++) {
-            mfe_value *key = NULL, *val;
+            mfe_value *val;
             if ((rc = item(r, depth + 1, &val)) != MFE_OK)
                 return rc;
-            if (major == 5) {
-                const mfe_value *k;
-                key = val;
-                if (key->type != MFE_TEXT)
-                    return fail(r, MFE_E_CBOR_NON_TEXT_KEY);
-                /* Equal text keys are equal encodings: both are
-                 * shortest. */
-                for (k = v->first; k; k = k->next->next) {
-                    if (k->n == key->n &&
-                        (key->n == 0 || memcmp(k->bytes, key->bytes, key->n) == 0))
-                        return fail(r, MFE_E_CBOR_DUPLICATE_KEY);
-                }
-                if ((rc = item(r, depth + 1, &val)) != MFE_OK)
-                    return rc;
-                key->next = val;
-            }
             if (last)
-                last->next = key ? key : val;
+                last->next = val;
             else
-                v->first = key ? key : val;
+                v->first = val;
             last = val;
         }
         break;

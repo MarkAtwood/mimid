@@ -7,7 +7,8 @@
 //! - an integer, length or count not in its shortest form (§4.2.1);
 //! - a map key that is not a text string, in any map
 //!   (docs/design/binary-live-stream.md §3.3; bead mimid-1wgh.177.1.25);
-//! - a map with two equal keys (§5.6), keys compared by their encoding;
+//! - a map with two equal keys (§5.6), keys compared by their encoding,
+//!   in time linear in the map;
 //! - text that is not UTF-8 (§3.1, major type 3);
 //! - floats, tags, `undefined` and every simple value but `false`,
 //!   `true` and `null`, which the protocol never uses;
@@ -18,6 +19,7 @@
 //! sorts each map's keys by their encoded bytes (§4.2.1 core
 //! deterministic encoding), so a value has one encoding.
 
+use std::collections::HashSet;
 use std::fmt;
 
 /// The deepest nesting of arrays and maps accepted. A message is a map
@@ -213,18 +215,23 @@ impl Reader<'_> {
                     Value::Array(items)
                 } else {
                     let mut entries: Vec<(Value, Value)> = Vec::with_capacity(n / 2);
-                    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(n / 2);
+                    // The encodings of the keys read so far, borrowed from
+                    // the input: a set, so a map of n keys costs n lookups
+                    // and not n^2/2 comparisons, which one frame read before
+                    // its sender is authenticated could otherwise make
+                    // (bead mimid-hehk.10). std's hasher is keyed per
+                    // process, so keys cannot be chosen to collide.
+                    let bytes = self.bytes;
+                    let mut keys: HashSet<&[u8]> = HashSet::new();
                     for _ in 0..n {
                         let start = self.at;
                         let key = self.item(depth + 1)?;
                         if !matches!(key, Value::Text(_)) {
                             return Err(CborError::NonTextKey);
                         }
-                        let encoded = self.bytes[start..self.at].to_vec();
-                        if keys.contains(&encoded) {
+                        if !keys.insert(&bytes[start..self.at]) {
                             return Err(CborError::DuplicateKey);
                         }
-                        keys.push(encoded);
                         let value = self.item(depth + 1)?;
                         entries.push((key, value));
                     }

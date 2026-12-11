@@ -561,3 +561,45 @@ fn a_map_key_that_is_not_text_is_refused_at_any_depth() {
         DecodeError::Cbor(CborError::NonTextKey)
     );
 }
+
+/// A map of `n` distinct 4-octet text keys, each with a null value, then
+/// `tail` (more pairs, counted in `extra_pairs`).
+fn wide_map(n: u32, extra_pairs: u32, tail: &[u8]) -> Vec<u8> {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut out = vec![0xba];
+    out.extend((n + extra_pairs).to_be_bytes());
+    for i in 0..n {
+        let mut key = [0x64, 0, 0, 0, 0, 0xf6];
+        let mut rest = i as usize;
+        for at in (1..=4).rev() {
+            key[at] = DIGITS[rest % DIGITS.len()];
+            rest /= DIGITS.len();
+        }
+        out.extend(key);
+    }
+    out.extend(tail);
+    out
+}
+
+/// A map of a million distinct keys decodes, and one more key equal to
+/// the first is refused, each in time linear in the map (bead
+/// mimid-hehk.10): the decode runs before a hello's token is checked, so
+/// a check that compares each key with every one before it lets one
+/// unauthenticated frame hold a thread for hours.
+///
+/// Oracle: RFC 8949 §5.6 and decision mimid-1wgh.76 (a duplicate key is
+/// refused); the size is what fits in a live-stream frame. A quadratic
+/// check makes 5 * 10^11 comparisons here, which nextest's ten-minute
+/// limit ends.
+#[test]
+fn a_map_of_a_million_keys_is_read_in_linear_time() {
+    const KEYS: u32 = 1_000_000;
+    let distinct = wide_map(KEYS, 0, &[]);
+    match cbor::decode(&distinct) {
+        Ok(Value::Map(entries)) => assert_eq!(entries.len(), KEYS as usize),
+        other => panic!("{:?}", other.map(|_| "not a map")),
+    }
+    // The first key again, last.
+    let again = wide_map(KEYS, 1, &[0x64, b'0', b'0', b'0', b'0', 0xf6]);
+    assert_eq!(cbor::decode(&again), Err(CborError::DuplicateKey));
+}

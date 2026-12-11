@@ -834,6 +834,79 @@ fn step1_hostile_cases_are_refused_alike() {
     agree(&cases);
 }
 
+/// A map of `n` distinct 4-octet text keys with null values, then the
+/// first key again when `twice`.
+fn wide_map(n: u32, twice: bool) -> Vec<u8> {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut out = vec![0xba];
+    out.extend((n + u32::from(twice)).to_be_bytes());
+    for i in 0..n {
+        let mut key = [0x64, 0, 0, 0, 0, 0xf6];
+        let mut rest = i as usize;
+        for at in (1..=4).rev() {
+            key[at] = DIGITS[rest % DIGITS.len()];
+            rest /= DIGITS.len();
+        }
+        out.extend(key);
+    }
+    if twice {
+        out.extend([0x64, b'0', b'0', b'0', b'0', 0xf6]);
+    }
+    out
+}
+
+/// A frame of one map with as many keys as fit is read alike, and its
+/// last key repeating the first is refused alike, in time linear in the
+/// map (bead mimid-hehk.10): the C reader once compared each key with
+/// every key before it, 1.4 * 10^10 comparisons here.
+///
+/// Oracle: the Rust decoder, as for every case here; MAX_FRAME_LEN bounds
+/// the size.
+#[test]
+fn a_map_of_as_many_keys_as_a_frame_holds_is_read_alike() {
+    const KEYS: u32 = 170_000;
+    let distinct = wide_map(KEYS, false);
+    let again = wide_map(KEYS, true);
+    assert!(again.len() <= MAX_FRAME_LEN, "{} octets", again.len());
+    assert!(FrontEndMessage::decode(&again).is_err());
+    agree(&[
+        ("wide map", End::FrontEnd, distinct),
+        ("wide map with a key twice", End::FrontEnd, again),
+    ]);
+}
+
+/// A key twice and a later error in the same map is refused for the key,
+/// and an error before the second key for the error, as Rust meets them
+/// in order: the C reader looks for a repeated key only once the map has
+/// stopped, so it must look when an error stops it too.
+#[test]
+fn a_key_twice_and_another_error_are_met_in_order() {
+    // {"a": null, "a": null, "b": tag 0}
+    let twice_then_tag = vec![
+        0xa3, 0x61, b'a', 0xf6, 0x61, b'a', 0xf6, 0x61, b'b', 0xc0, 0x00,
+    ];
+    // {"a": tag 0, "a": null}
+    let tag_then_twice = vec![0xa2, 0x61, b'a', 0xc0, 0x00, 0x61, b'a', 0xf6];
+    // {"a": null, "a": {"x": tag 0}}: the outer key repeats before the
+    // inner map's error.
+    let twice_then_inner = vec![
+        0xa2, 0x61, b'a', 0xf6, 0x61, b'a', 0xa1, 0x61, b'x', 0xc0, 0x00,
+    ];
+    let cbor_error = |bytes: &[u8]| cbor::decode(bytes).unwrap_err();
+    assert_eq!(cbor_error(&twice_then_tag), cbor::CborError::DuplicateKey);
+    assert_ne!(cbor_error(&tag_then_twice), cbor::CborError::DuplicateKey);
+    assert_eq!(cbor_error(&twice_then_inner), cbor::CborError::DuplicateKey);
+    agree(&[
+        ("a key twice, then a tag", End::FrontEnd, twice_then_tag),
+        ("a tag, then a key twice", End::FrontEnd, tag_then_twice),
+        (
+            "a key twice, then a map with a tag",
+            End::FrontEnd,
+            twice_then_inner,
+        ),
+    ]);
+}
+
 // --- Sweeps ----------------------------------------------------------------
 
 fn s(t: &str) -> String {
