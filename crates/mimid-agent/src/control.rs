@@ -131,6 +131,9 @@ pub enum ControlError {
         /// empty answer.
         reason: Option<String>,
     },
+    /// The daemon's answer lacks what its path answers with.
+    #[error("the daemon's answer is malformed")]
+    Malformed,
 }
 
 /// How much of a refusal's reason [`ControlError::Refused`] keeps: the
@@ -176,6 +179,21 @@ pub async fn sync(
     state_dir: &std::path::Path,
 ) -> Result<serde_json::Value, ControlError> {
     post(at, state_dir, SYNC_PATH, None).await
+}
+
+/// A POST of the JSON `body` to `path` of the daemon at `at`, with the
+/// local token in `state_dir`: its JSON answer.
+///
+/// # Errors
+///
+/// [`ControlError`].
+pub(crate) async fn post_json(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, ControlError> {
+    post(at, state_dir, path, Some(body)).await
 }
 
 /// A POST of `body` to `path`, as [`ask`] does a GET.

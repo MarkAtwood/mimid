@@ -139,7 +139,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mimid_agent_store::Store;
-use mimid_agent_store::credentials::Credentials;
+use mimid_agent_store::credentials::{Credentials, Logins};
 use mimid_frontend::flow;
 use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, watch};
@@ -283,14 +283,15 @@ pub enum SocketError {
 
 /// What every connection, over every transport, shares.
 pub struct Shared {
-    /// The user's store: the agent's only one, unless
-    /// [`Shared::several_users`].
-    pub(crate) store: Arc<Store>,
-    /// How many users the agent runs, when more than one: every hello is
-    /// then refused (docs/design/multi-user-agent.md §5; bead
-    /// mimid-g7qi).
-    pub(crate) several_users: Option<usize>,
-    pub(crate) credentials: Arc<Credentials>,
+    /// The users the agent runs, each with its store and credentials:
+    /// the front-end protocol serves the one, and refuses every hello
+    /// while there are none or several (docs/design/multi-user-agent.md
+    /// §5; bead mimid-g7qi). The daemon sets it whenever it starts or
+    /// stops a user ([`Shared::add_user`], [`Shared::remove_user`]; bead
+    /// mimid-vc8m.7.2).
+    users: std::sync::RwLock<Vec<(Arc<Store>, Arc<Credentials>)>>,
+    /// The credential checks, across users.
+    pub(crate) logins: Arc<Logins>,
     pub(crate) tailnet: Option<Arc<Tailnet>>,
     /// The `instance` of every connection past its hello (decision
     /// mimid-1wgh.266).
@@ -307,26 +308,51 @@ impl std::fmt::Debug for Shared {
 }
 
 impl Shared {
-    /// What the transports share, serving `store` with `credentials`
-    /// checking every credential presented and `tailnet` answering
-    /// `PeerIdentify`. `users` is how many users the agent runs; with
-    /// more than one, `store` is the first's and every hello is refused
-    /// (docs/design/multi-user-agent.md §5).
+    /// What the transports share, with `logins` checking every credential
+    /// presented and `tailnet` answering `PeerIdentify`, serving no user
+    /// until [`Shared::add_user`].
     #[must_use]
-    pub fn new(
-        store: Arc<Store>,
-        credentials: Arc<Credentials>,
-        tailnet: Option<Arc<Tailnet>>,
-        users: usize,
-    ) -> Arc<Self> {
+    pub fn new(logins: Arc<Logins>, tailnet: Option<Arc<Tailnet>>) -> Arc<Self> {
         Arc::new(Self {
-            store,
-            several_users: (users > 1).then_some(users),
-            credentials,
+            users: std::sync::RwLock::default(),
+            logins,
             tailnet,
             instances: std::sync::Mutex::default(),
             permits: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),
         })
+    }
+
+    fn users_mut(&self) -> std::sync::RwLockWriteGuard<'_, Vec<(Arc<Store>, Arc<Credentials>)>> {
+        self.users
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The agent runs `store`'s user from now on, with `credentials`.
+    pub fn add_user(&self, store: Arc<Store>, credentials: Arc<Credentials>) {
+        self.users_mut().push((store, credentials));
+    }
+
+    /// The agent runs the user of `tenant` no longer. A connection
+    /// admitted already keeps its user until that user's store closes
+    /// its guards.
+    pub fn remove_user(&self, tenant: &mimid_agent_core::Tenant) {
+        self.users_mut()
+            .retain(|(store, _)| store.tenant() != tenant);
+    }
+
+    /// The one user the agent runs, or how many it runs when that is not
+    /// one.
+    pub(crate) fn only_user(&self) -> Result<(Arc<Store>, Arc<Credentials>), usize> {
+        match self
+            .users
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_slice()
+        {
+            [(store, credentials)] => Ok((Arc::clone(store), Arc::clone(credentials))),
+            users => Err(users.len()),
+        }
     }
 }
 

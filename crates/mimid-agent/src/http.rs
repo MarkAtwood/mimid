@@ -397,69 +397,135 @@ const OCTET_STREAM: &str = "application/octet-stream";
 pub(crate) const NOT_FOUND_BODY: &str =
     r#"{"type":"about:blank","title":"Not Found","status":404}"#;
 
+/// Every user's store the daemon runs, which the users it starts and
+/// stops change (bead mimid-vc8m.7.2): for what names no user, such as an
+/// attachment link.
+pub(crate) type Stores = Arc<std::sync::RwLock<Vec<Arc<Store>>>>;
+
 /// What one listener's routes share, across the users it serves: the
-/// checks of [`guard`], and each user's [`Endpoint`] with its routes.
+/// checks of [`guard`], each user's [`Endpoint`] with its routes, and
+/// what a user's endpoint is built from ([`Listener::add`]).
+///
+/// The users change while the listener serves: the daemon adds a user it
+/// starts and removes one it stops (docs/design/multi-user-agent.md §6;
+/// bead mimid-vc8m.7.2).
 pub(crate) struct Listener {
     /// The credential checks, across users.
     pub(crate) logins: Arc<Logins>,
-    /// Each user's endpoint and its routes, in the daemon's order.
-    pub(crate) users: Vec<(Arc<Endpoint>, Router)>,
+    /// Each user's endpoint and its routes, in the order they started.
+    pub(crate) users: std::sync::RwLock<Vec<(Arc<Endpoint>, Router)>>,
+    /// The Session's base URL on this listener ([`session`]).
+    pub(crate) base: String,
+    /// Every user's store ([`Endpoint::stores`]).
+    pub(crate) stores: Stores,
+    /// Requests in flight, across users ([`Endpoint::in_flight`]).
+    pub(crate) in_flight: Arc<Semaphore>,
+    /// Uploads in flight, across users ([`Endpoint::uploads`]).
+    pub(crate) uploads: Arc<Semaphore>,
+    /// The daemon's stop ([`Endpoint::stop`]).
+    pub(crate) stop: watch::Receiver<bool>,
     /// Origins allowed cross-origin access (CORS), exactly as configured.
     pub(crate) allowed_origins: Vec<String>,
     /// The listening port, for the Host check.
     pub(crate) port: u16,
-    /// The names the Host check accepts besides the loopback ones
-    /// ([`Endpoint::names`]).
+    /// The names `[tls] names` gives, which the Host check accepts at
+    /// this listener's port besides the loopback ones; empty on the plain
+    /// loopback listener (docs/design/frontend-auth.md §5.3).
     pub(crate) names: Vec<String>,
-    /// The CA setup page, with `[tls] source = "local-ca"`.
+    /// The local certificate authority, with `[tls] source = "local-ca"`:
+    /// the setup page at `/mimid/ca` serves it (docs/design/
+    /// frontend-auth.md §6.6; decision mimid-1wgh.127).
     pub(crate) local_ca: Option<Arc<CaPage>>,
-    /// The front-end WebSocket's mount, as [`Endpoint::frontend`].
+    /// The front-end WebSocket's mount, with `[frontend] websocket` and
+    /// on the `[jmap] listen_tls` listener only: `/mimid/frontend` is
+    /// served only then.
     pub(crate) frontend: Option<Arc<crate::frontend_socket::WebSocketMount>>,
 }
 
+fn read<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Listener {
-    /// The endpoints of `users`, each user's with its routes, on one
-    /// listener: the first user's settings are the listener's (every
-    /// user's endpoint is built from the same configuration).
-    pub(crate) fn new(logins: Arc<Logins>, users: Vec<Arc<Endpoint>>) -> Option<Self> {
-        let first = users.first()?;
-        let (allowed_origins, port, names, local_ca, frontend) = (
-            first.allowed_origins.clone(),
-            first.port,
-            first.names.clone(),
-            first.local_ca.clone(),
-            first.frontend.clone(),
-        );
-        Some(Self {
-            logins,
-            users: users
-                .into_iter()
-                .map(|endpoint| {
-                    let routes = user_router(Arc::clone(&endpoint));
-                    (endpoint, routes)
+    /// Serves `store`'s user from now on: an endpoint over `store` and
+    /// `credentials`, with JMAP over `chat` when JMAP is on, and its
+    /// routes. `changes` ticks when the user's JMAP states may have
+    /// moved, one channel for both listeners.
+    ///
+    /// # Errors
+    ///
+    /// The Session does not build (a crate-jmap type changed).
+    pub(crate) fn add(
+        &self,
+        store: &Arc<Store>,
+        credentials: &Arc<Credentials>,
+        chat: Option<&Arc<AgentChat>>,
+        changes: &broadcast::Sender<()>,
+    ) -> Result<(), serde_json::Error> {
+        let jmap = match chat {
+            Some(chat) => {
+                let push = chat.push_store().is_some();
+                let account = chat.account_id().clone();
+                let (session, _) = session(
+                    &self.base,
+                    store.user(),
+                    &account,
+                    Some(chat.vtc_options()),
+                    push,
+                )?;
+                Some(Jmap {
+                    dispatcher: dispatcher(chat, credentials, &account),
+                    chat: Arc::clone(chat),
+                    session,
+                    capabilities: allowed_capabilities(chat.vtc_options().enabled, push),
                 })
-                .collect(),
-            allowed_origins,
-            port,
-            names,
-            local_ca,
-            frontend,
-        })
+            }
+            None => None,
+        };
+        let endpoint = Arc::new(Endpoint {
+            credentials: Arc::clone(credentials),
+            store: Arc::clone(store),
+            stores: Arc::clone(&self.stores),
+            jmap,
+            in_flight: Arc::clone(&self.in_flight),
+            uploads: Arc::clone(&self.uploads),
+            changes: changes.clone(),
+            // The store's own: its write methods wake the loop too.
+            sync_now: Arc::clone(store.sync_wanted()),
+            stop: self.stop.clone(),
+        });
+        let routes = user_router(Arc::clone(&endpoint));
+        write(&self.users).push((endpoint, routes));
+        Ok(())
+    }
+
+    /// Serves the user of `tenant` no longer: a login of theirs finds no
+    /// routes from now on. What is in flight is the caller's to wait for
+    /// (the user's store's connection guards).
+    pub(crate) fn remove(&self, tenant: &mimid_agent_core::Tenant) {
+        write(&self.users).retain(|(endpoint, _)| endpoint.store.tenant() != tenant);
     }
 
     /// The endpoint and routes of `login`'s user: the one place a request
     /// is bound to its user (docs/design/multi-user-agent.md §3, §5).
     /// `None` for a login of no user this listener serves.
-    pub(crate) fn route(&self, login: &Login) -> Option<&(Arc<Endpoint>, Router)> {
+    pub(crate) fn route(&self, login: &Login) -> Option<(Arc<Endpoint>, Router)> {
         let tenant = login.tenant()?;
-        self.users
+        read(&self.users)
             .iter()
             .find(|(endpoint, _)| endpoint.store.tenant() == tenant)
+            .cloned()
     }
 
-    /// The first user's endpoint.
-    pub(crate) fn first(&self) -> Option<&Arc<Endpoint>> {
-        self.users.first().map(|(endpoint, _)| endpoint)
+    /// The first user's endpoint and routes.
+    pub(crate) fn first(&self) -> Option<(Arc<Endpoint>, Router)> {
+        read(&self.users).first().cloned()
     }
 }
 
@@ -471,7 +537,7 @@ pub(crate) struct Endpoint {
     /// from.
     pub(crate) store: Arc<Store>,
     /// Every user's store, for an attachment link, which names no user.
-    pub(crate) stores: Arc<Vec<Arc<Store>>>,
+    pub(crate) stores: Stores,
     /// The JMAP Chat front end; `None` with `[jmap] enabled = false`.
     pub(crate) jmap: Option<Jmap>,
     pub(crate) in_flight: Arc<Semaphore>,
@@ -483,22 +549,6 @@ pub(crate) struct Endpoint {
     pub(crate) sync_now: Arc<Notify>,
     /// Becomes true at shutdown; open EventSource streams then end.
     pub(crate) stop: watch::Receiver<bool>,
-    /// Origins allowed cross-origin access (CORS), exactly as configured.
-    pub(crate) allowed_origins: Vec<String>,
-    /// The listening port, for the Host check.
-    pub(crate) port: u16,
-    /// The local certificate authority, with `[tls] source = "local-ca"`:
-    /// the setup page at `/mimid/ca` serves it (docs/design/
-    /// frontend-auth.md §6.6; decision mimid-1wgh.127).
-    pub(crate) local_ca: Option<Arc<CaPage>>,
-    /// The names `[tls] names` gives, which the Host check accepts at
-    /// this listener's port besides the loopback ones; empty on the plain
-    /// loopback listener (docs/design/frontend-auth.md §5.3).
-    pub(crate) names: Vec<String>,
-    /// The front-end WebSocket's mount, with `[frontend] websocket` and
-    /// on the `[jmap] listen_tls` listener only: `/mimid/frontend` is
-    /// served only then.
-    pub(crate) frontend: Option<Arc<crate::frontend_socket::WebSocketMount>>,
 }
 
 /// The JMAP Chat front end's part of the endpoint.
@@ -985,11 +1035,21 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
     // user whose credential matched, and served by that user's routes
     // over that user's store; a login of no user served here is none.
     let routes = match &login {
-        Some(login) => endpoint.route(login).map(|(_, routes)| routes.clone()),
+        Some(login) => endpoint.route(login),
         // An attachment link and the CA page are no user's: any user's
         // routes serve them, the link checked against every store.
-        None if link || ca => endpoint.users.first().map(|(_, routes)| routes.clone()),
+        None if link || ca => endpoint.first(),
         None => None,
+    };
+    // Bead mimid-vc8m.7.2: the request holds the user's store until it
+    // is answered, so a daemon stopping the user waits for it; none once
+    // the user is being stopped, which is then as no route.
+    let (routes, held) = match routes {
+        Some((user, routes)) => match user.store.connections().hold() {
+            Some(held) => (Some(routes), Some(held)),
+            None => (None, None),
+        },
+        None => (None, None),
     };
     let login = login.filter(|_| routes.is_some());
     if let Some(login) = &login {
@@ -1001,10 +1061,12 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
     }
     let mut response = if let Some(routes) = routes {
         use tower::ServiceExt as _;
-        match routes.oneshot(request).await {
+        let response = match routes.oneshot(request).await {
             Ok(response) => response,
             Err(never) => match never {},
-        }
+        };
+        drop(held);
+        response
     } else {
         // §7.1: the refusal is the protocol's normal one, after the
         // source's delay; never a silent drop.
@@ -1033,6 +1095,52 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     response
+}
+
+/// The one check of the operator's endpoint, `/mimid/users/...` on the
+/// plain loopback listener (AGENTS.md security table; bead
+/// mimid-vc8m.7.2): the Host is a loopback name for the port, as
+/// [`guard`] has it, and the request carries the operator's agent token
+/// as `Authorization: Bearer`, compared in constant time by
+/// [`Logins::check_hello`]. Nothing else is a credential here: an app
+/// password (it has a dot, the token has none) is refused without being
+/// checked, even its user's own, since the commands are the operator's
+/// and not any user's. A refusal is `421` or `401`, slowed per source as
+/// a failed login is.
+pub(crate) async fn operator_guard(
+    State(listener): State<Arc<Listener>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !host_allowed(
+        request.headers(),
+        request.uri(),
+        listener.port,
+        &listener.names,
+    ) {
+        return problem_response(StatusCode::MISDIRECTED_REQUEST, MISDIRECTED_BODY);
+    }
+    let presented = credential(request.headers());
+    let operator = match &presented {
+        Some(Presented::Bearer(secret)) if !secret.contains(&b'.') => listener
+            .logins
+            .check_hello(secret)
+            .is_some_and(|login| login.is_operator()),
+        _ => false,
+    };
+    if !operator {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(peer)| *peer);
+        login_failed(&listener.logins, presented.as_ref(), peer).await;
+        let mut response = problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY);
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    next.run(request).await
 }
 
 /// A response with RFC 7807 body `body`.
@@ -1640,11 +1748,10 @@ async fn attachment_link(
     // The link names no user: the blob must be live in some user's store
     // (docs/design/multi-user-agent.md §5), and blobs are one store for
     // every user (§2.3).
-    let Some(attachment) = endpoint
-        .stores
+    let attachment = read(&endpoint.stores)
         .iter()
-        .find_map(|store| store.live_attachment(&blob_id))
-    else {
+        .find_map(|store| store.live_attachment(&blob_id));
+    let Some(attachment) = attachment else {
         return not_found();
     };
     let content = match tokio::task::spawn_blocking(move || blobs.get(&blob_id)).await {
@@ -1892,7 +1999,16 @@ async fn get_websocket(
         .max_message_size(MAX_SIZE_REQUEST)
         .max_frame_size(MAX_SIZE_REQUEST)
         .on_upgrade(move |socket| async move {
-            websocket(chat, credentials, state, socket).await;
+            // Bead mimid-vc8m.7.2: the daemon stopping the user closes
+            // the socket; the place goes last, after the user's chat.
+            tokio::select! {
+                () = websocket(chat, credentials, state, socket) => {}
+                () = place.closed() => tracing::info!(
+                    name: "agent_session_user_stopped",
+                    front_end = "jmap-websocket",
+                    "a JMAP WebSocket closed: the operator stopped its user"
+                ),
+            }
             drop(place);
         })
 }
@@ -2001,7 +2117,16 @@ async fn get_eventsource(
     // (bead mimid-awnp). The same holds for a revocation.
     if let Some(opened) = Opened::new(&endpoint, &chat, &params).await {
         tokio::spawn(async move {
-            stream(endpoint, chat, params, sender, credential, opened).await;
+            // Bead mimid-vc8m.7.2: the daemon stopping the user ends the
+            // stream; the place goes last, after the user's endpoint.
+            tokio::select! {
+                () = stream(endpoint, chat, params, sender, credential, opened) => {}
+                () = place.closed() => tracing::info!(
+                    name: "agent_session_user_stopped",
+                    front_end = "jmap-eventsource",
+                    "an EventSource stream closed: the operator stopped its user"
+                ),
+            }
             drop(place);
         });
     }
@@ -2776,7 +2901,7 @@ mod tests {
         ))
         .unwrap();
         let daemon = crate::Daemon::start(&config).await.unwrap();
-        let endpoint = Arc::clone(daemon.endpoint().unwrap());
+        let endpoint = daemon.endpoint().unwrap();
         let response = get_eventsource(
             State(Arc::clone(&endpoint)),
             None,

@@ -13,7 +13,9 @@ use std::sync::Arc;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use mimid_agent_store::credentials::Login;
+use mimid_agent_store::Store;
+use mimid_agent_store::connections::ConnectionGuard;
+use mimid_agent_store::credentials::{Credentials, Login};
 use mimid_frontend::frame::{self, FrameError};
 use mimid_frontend::{
     AgentHello, AgentMessage, DecodeError, ErrorCode, ErrorMessage, FrontEndMessage, MAX_FRAME_LEN,
@@ -225,6 +227,13 @@ struct Session {
     login: Login,
     front_end: String,
     instance: Instance,
+    /// The one user's store and credentials, the connection's for its
+    /// life.
+    user: (Arc<Store>, Arc<Credentials>),
+    /// A hold on that store, dropped once the connection's requests have
+    /// ended: a daemon stopping the user closes the connection through it
+    /// and waits for it (bead mimid-vc8m.7.2).
+    place: ConnectionGuard,
 }
 
 fn error(id: Option<u64>, code: ErrorCode, text: impl Into<String>) -> AgentMessage {
@@ -326,6 +335,8 @@ pub(crate) async fn admit(
                     login,
                     front_end,
                     instance,
+                    user,
+                    place,
                 } = session;
                 tracing::debug!(
                     transport = peer.transport(),
@@ -338,6 +349,7 @@ pub(crate) async fn admit(
                     input,
                     Ctx::new(
                         Arc::clone(&shared),
+                        user,
                         tx.clone(),
                         login,
                         front_end,
@@ -345,8 +357,13 @@ pub(crate) async fn admit(
                         peer.source(),
                     ),
                     stop.clone(),
+                    place.closing(),
                 )
                 .await;
+                // The connection's requests have ended and nothing of the
+                // user's is left in it; a front end that does not read
+                // must not hold up a daemon stopping the user.
+                drop(place);
                 held = Some(instance);
             }
         }
@@ -377,7 +394,7 @@ pub(crate) async fn admit(
 /// mimid-1wgh.274, mimid-1wgh.334 item 3).
 async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str, name: Option<&str>) {
     let source = peer.source();
-    let failure = shared.credentials.limiter().failed(source, name);
+    let failure = shared.logins.limiter().failed(source, name);
     if failure.slowing_starts {
         tracing::warn!(
             name: "agent_login_slowed",
@@ -486,31 +503,34 @@ async fn hello(
     // agent of several is refused before any credential is looked at,
     // the same answer for every hello, so it says nothing of whose a
     // credential is.
-    if let Some(users) = shared.several_users {
-        refused(peer, "several-users");
-        send(
-            tx,
-            error(
-                None,
-                ErrorCode::Refused,
-                format!(
-                    "this agent runs {users} users; the front-end protocol serves an agent \
-                     of one user only, until front-end sessions (bead mimid-g7qi)"
+    let (store, credentials) = match shared.only_user() {
+        Ok(user) => user,
+        Err(users) => {
+            refused(peer, "several-users");
+            send(
+                tx,
+                error(
+                    None,
+                    ErrorCode::Refused,
+                    format!(
+                        "this agent runs {users} users; the front-end protocol serves an \
+                         agent of one user only, until front-end sessions (bead mimid-g7qi)"
+                    ),
                 ),
-            ),
-        )
-        .await;
-        return None;
-    }
+            )
+            .await;
+            return None;
+        }
+    };
     // The one credential check of this boundary (AGENTS.md security
     // table): the table every other listener checks, on the blocking
     // pool since a miss derives a key. The agent token admits the front
     // end as the operator's, no user's; an app password as its user's,
     // who must be this socket's store's until front-end sessions serve
     // several (docs/design/multi-user-agent.md §4, §5; bead mimid-g7qi).
-    let logins = Arc::clone(shared.credentials.logins());
+    let logins = Arc::clone(&shared.logins);
     let presented = hello.credential.clone();
-    let tenant = shared.store.tenant().clone();
+    let tenant = store.tenant().clone();
     let login = tokio::task::spawn_blocking(move || logins.check_hello(presented.expose()))
         .await
         .ok()
@@ -526,8 +546,8 @@ async fn hello(
         .await;
         return None;
     };
-    shared.credentials.limiter().succeeded(peer.source());
-    shared.credentials.note_used(
+    shared.logins.limiter().succeeded(peer.source());
+    shared.logins.note_used(
         login.id,
         &format!(
             "{} {} {}",
@@ -558,12 +578,22 @@ async fn hello(
         shared: Arc::clone(shared),
         name: hello.instance,
     };
+    // The user stopped since it was read: as if it never ran.
+    let Some(place) = store.connections().hold() else {
+        refused(peer, "user-stopped");
+        send(
+            tx,
+            error(None, ErrorCode::Refused, "the operator stopped this user"),
+        )
+        .await;
+        return None;
+    };
     send(
         tx,
         AgentMessage::Hello(AgentHello {
             v: VERSION,
-            boot: shared.store.boot(),
-            user: shared.store.user().to_owned(),
+            boot: store.boot(),
+            user: store.user().to_owned(),
             extra: Vec::new(),
         }),
     )
@@ -572,18 +602,35 @@ async fn hello(
         login,
         front_end: hello.front_end,
         instance,
+        user: (store, credentials),
+        place,
     })
 }
 
 /// Serves requests until the front end closes, sends something that is
 /// no request, its hello's credential is revoked, or `stop` is raised.
-async fn serve(mut input: Input, ctx: Ctx, mut stop: watch::Receiver<bool>) {
+async fn serve(
+    mut input: Input,
+    ctx: Ctx,
+    mut stop: watch::Receiver<bool>,
+    mut user_stopped: watch::Receiver<bool>,
+) {
     let ctx = Arc::new(ctx);
-    let mut revocations = ctx.shared.credentials.changes();
+    let mut revocations = ctx.shared.logins.changes();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             () = stopped(&mut stop) => break,
+            // Bead mimid-vc8m.7.2: the daemon stopped the user.
+            () = stopped(&mut user_stopped) => {
+                tracing::info!(
+                    name: "agent_session_user_stopped",
+                    front_end = %ctx.front_end,
+                    instance = %ctx.instance,
+                    "a front end's connection closed: the operator stopped its user"
+                );
+                break;
+            }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             changed = revocations.changed() => {
                 if changed.is_err() || !ctx.check_revocations().await {

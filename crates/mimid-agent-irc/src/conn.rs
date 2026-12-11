@@ -126,10 +126,16 @@ pub(crate) struct Shared {
     commands: Mutex<BTreeMap<String, (u64, u64)>>,
 }
 
-/// The user has the most long-lived connections open at once
-/// ([`Shared::admit_connection`]): the cap, for the refusal's line.
+/// Why [`Shared::admit_connection`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CapReached(pub(crate) usize);
+pub(crate) enum NotAdmitted {
+    /// The user has the most long-lived connections open at once: the
+    /// cap, for the refusal's line.
+    CapReached(usize),
+    /// The daemon stopped the user (a `users disable`; bead
+    /// mimid-vc8m.7.2) after this connection's login bound it.
+    Stopped,
+}
 
 /// One registered connection, as `/msg *mimid tailnet` lists it.
 #[derive(Debug, Clone)]
@@ -324,14 +330,17 @@ impl Shared {
     /// this front end's clients, and nothing is counted (`Ok(None)`).
     pub(crate) fn admit_connection(
         &self,
-    ) -> Result<Option<mimid_agent_store::connections::ConnectionGuard>, CapReached> {
+    ) -> Result<Option<mimid_agent_store::connections::ConnectionGuard>, NotAdmitted> {
         match &self.agent {
             Agent::InProcess { store, .. } => {
                 let connections = store.connections();
+                if connections.is_closed() {
+                    return Err(NotAdmitted::Stopped);
+                }
                 connections
                     .admit(mimid_agent_store::connections::Kind::Irc, store.user())
                     .map(Some)
-                    .ok_or(CapReached(connections.max()))
+                    .ok_or(NotAdmitted::CapReached(connections.max()))
             }
             Agent::Remote(_) => Ok(None),
         }
@@ -619,7 +628,7 @@ pub(crate) struct Session {
     pub(crate) registered: Option<Registered>,
     /// Its place under the user's connection cap, given back when the
     /// session drops, however the connection ended (bead mimid-vc8m.10).
-    _place: Option<mimid_agent_store::connections::ConnectionGuard>,
+    pub(crate) place: Option<mimid_agent_store::connections::ConnectionGuard>,
     /// The user's identity, once registered.
     pub(crate) me: Option<Identity>,
     pub(crate) feed: Option<broadcast::Receiver<u64>>,
@@ -718,7 +727,7 @@ impl Session {
             tailnet,
             by_tailnet,
             registered: None,
-            _place: place,
+            place,
             me: None,
             feed: None,
             mark: 0,
@@ -1095,6 +1104,9 @@ pub(crate) async fn run<S>(
     {
         session.close("credential revoked");
     }
+    // Bead mimid-vc8m.7.2: the daemon stopping the user (a `users
+    // disable`) closes the connection through its place.
+    let mut user_stopped = session.place.as_ref().map(|place| place.closing());
     let mut last_heard = Instant::now();
     let mut ping_sent: Option<Instant> = None;
     let mut wrote = flush(&mut write, &mut session.out, pong_within).await;
@@ -1115,6 +1127,20 @@ pub(crate) async fn run<S>(
         tokio::select! {
             () = stopped(&mut stop) => {
                 session.close("mimid-agent is stopping");
+            }
+            Ok(_) = async {
+                match user_stopped.as_mut() {
+                    Some(closing) => closing.wait_for(|closing| *closing).await.map(drop),
+                    None => std::future::pending().await,
+                }
+            } => {
+                tracing::info!(
+                    name: "agent_session_user_stopped",
+                    front_end = "irc",
+                    peer = %session.peer,
+                    "an IRC connection closed: the operator stopped its user"
+                );
+                session.close("the operator stopped this user");
             }
             // §4.6: every recheck, the node is asked about again.
             () = due(tailnet_recheck) => {
@@ -1192,7 +1218,11 @@ pub(crate) async fn run<S>(
     }
     // The session leaves the registry before its peer sees the end, so a
     // client that has read the close knows LUSERS no longer counts it.
+    // Its place last, after everything of the user's it held: a daemon
+    // stopping the user waits for the place (bead mimid-vc8m.7.2).
+    let place = session.place.take();
     drop(session);
+    drop(place);
     let _ = write.shutdown().await;
     reader.abort();
 }

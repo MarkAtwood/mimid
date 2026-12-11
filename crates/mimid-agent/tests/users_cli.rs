@@ -18,8 +18,10 @@
 //!   that wants its `local_token` and is given none or the wrong one, and
 //!   a name the hub has an account for already, are each refused, with no
 //!   row written;
-//! - while a daemon holds the state directory, every command that writes
-//!   is refused.
+//! - while a daemon holds the state directory and the configuration's
+//!   `listen` gives no address to ask it at (port 0), every command that
+//!   writes is refused (with an address, the daemon is asked:
+//!   `users_live.rs`).
 //!
 //! Oracles: the hub's own store (accounts, tokens, KeyPackages), the
 //! credential checks (`Logins`) the daemon logs in with, and a real
@@ -31,30 +33,17 @@ mod common;
 #[path = "common/multi.rs"]
 mod multi;
 
-use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 
 use common::{ALICE, BOB, Server, server};
 use mimid_agent::Config;
 use mimid_agent::users::{ENROLMENT_CREDENTIAL, HUB_TOKEN_NAME, UsersError, users};
 use mimid_agent_core::write_gate::WriteGate;
 use mimid_agent_store::credentials::Logins;
-use multi::{Multi, database, session_status, state_dir, table_config};
+use multi::{Multi, database, serve_admin, session_status, state_dir, table_config};
 
 /// A `local_token` the hub may require, at least 32 characters.
 const HUB_TOKEN: &str = "a-local-token-of-at-least-32-characters";
-
-/// Serves `server`'s loopback admin API on a port of its own, requiring
-/// `token` if given; its address.
-async fn serve_admin(server: &Server, token: Option<&str>) -> SocketAddr {
-    let token = token.map(|t| mimid_server::local::LocalToken::try_from(t.to_owned()).unwrap());
-    let app = mimid_server::local::router(Arc::clone(&server.hub), server.store.clone(), token);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    addr
-}
 
 /// The configuration of an agent of its users table on `server`, with
 /// `provider` as its `[provider]` table's body.

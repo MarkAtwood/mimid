@@ -1,0 +1,410 @@
+//! `mimid-agent <config> users ...` against a running daemon
+//! (docs/design/multi-user-agent.md §6, "A running daemon"; bead
+//! mimid-vc8m.7.2), with a real hub on loopback and its admin API.
+//!
+//! What is driven, through `mimid_agent::users::users` as `main` calls
+//! it, with the daemon holding the state directory and the
+//! configuration's `listen` naming where it serves:
+//!
+//! - `users add bob` while the daemon runs alice: bob logs in over IRC
+//!   and JMAP at once, with no restart, and his live stream is up: a
+//!   room alice makes with him reaches his IRC connection as an INVITE;
+//! - `users disable alice`: once the command returns, her open IRC
+//!   connection, JMAP WebSocket and EventSource stream are closed, her
+//!   logins fail, the daemon holds nothing of hers (her store's last
+//!   reference is the test's), and none of her rows changes while a
+//!   room bob makes with her arrives at the hub; bob is unaffected;
+//!   `users enable alice` then lets her log in, and her sync picks up
+//!   that room;
+//! - `users password` through the daemon: the old password fails, the
+//!   new one works;
+//! - the endpoint's one check: no credential, a wrong token, an app
+//!   password (even its own user's) and the operator token on the TLS
+//!   listener are each refused, and nothing changes.
+//!
+//! Oracles: the bead's description and note §6 for what each command
+//! must have done when it returns; the daemon's sockets as a client sees
+//! them; the agent's database read beside the daemon for the rows; and
+//! `Arc::strong_count` of the store the daemon started alice with, which
+//! is the daemon's own record of what still uses it.
+
+#![forbid(unsafe_code)]
+
+mod common;
+#[path = "common/multi.rs"]
+mod multi;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use common::irc::Irc;
+use common::{ALICE, BOB, Client, fixture, server};
+use futures_util::StreamExt;
+use mimid_agent::Config;
+use mimid_agent::users::{UsersError, users};
+use multi::{Multi, database, irc_answer, serve_admin, session_status, table_config, websocket};
+use rusqlite::Connection;
+
+/// `users <words>`, as `main` runs it: what it printed.
+async fn run(config: &Config, words: &[&str]) -> Result<String, UsersError> {
+    let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let mut out = Vec::new();
+    users(config, &words, &mut out).await?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+/// The app password an answer shows, on its own indented line.
+fn shown(out: &str) -> String {
+    out.lines()
+        .find_map(|line| line.strip_prefix("    "))
+        .unwrap_or_else(|| panic!("no password shown: {out}"))
+        .to_owned()
+}
+
+/// A hub with no account, its admin API, `names` enrolled with `users
+/// add` before any daemon runs (each with its password), and a daemon of
+/// the table with IRC, `extra` after the rest. The configuration
+/// returned names the daemon's address as `listen`, as an operator's
+/// would: the one the `users` commands ask.
+async fn start(
+    dir: &Path,
+    names: &[&str],
+    extra: &str,
+) -> (common::Server, Multi, Config, Vec<String>) {
+    let server = server(dir, &[]).await;
+    let admin = serve_admin(&server, None).await;
+    let config = table_config(
+        &server,
+        dir,
+        &format!(
+            "{extra}\n[irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"irc.live\"\n\
+             [provider]\nadmin = \"{admin}\"\n"
+        ),
+    );
+    let mut passwords = Vec::new();
+    for name in names {
+        passwords.push(shown(&run(&config, &["add", name]).await.unwrap()));
+    }
+    let daemon = Multi::start(&config).await;
+    let mut live = config.clone();
+    live.listen = Some(daemon.addr);
+    (server, daemon, live, passwords)
+}
+
+/// Every row of `user`'s in the agent's database under `dir`: each table
+/// keyed by `user_id`, and OpenMLS's by `owner`, as text. Read beside the
+/// running daemon, as `dump` reads.
+fn rows_of(dir: &Path, name: &str) -> Vec<String> {
+    let connection =
+        Connection::open_with_flags(database(dir), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let (tenant, _) = mimid_agent_core::users::named(&connection, name)
+        .unwrap()
+        .unwrap();
+    let id = tenant.user_id();
+    let tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut rows = Vec::new();
+    for table in tables {
+        let columns: Vec<String> = connection
+            .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let (column, key): (&str, Box<dyn rusqlite::ToSql>) =
+            if columns.iter().any(|c| c == "user_id") {
+                ("user_id", Box::new(id))
+            } else if columns.iter().any(|c| c == "owner") {
+                ("owner", Box::new(id.mls_owner()))
+            } else {
+                continue;
+            };
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT * FROM \"{table}\" WHERE {column} = ?1 ORDER BY rowid"
+            ))
+            .or_else(|_| {
+                connection.prepare(&format!("SELECT * FROM \"{table}\" WHERE {column} = ?1"))
+            })
+            .unwrap();
+        let width = statement.column_count();
+        let mut found = statement.query(&[&*key][..]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values: Vec<rusqlite::types::Value> =
+                (0..width).map(|i| row.get(i).unwrap()).collect();
+            rows.push(format!("{table}: {values:?}"));
+        }
+    }
+    rows
+}
+
+/// Whether the WebSocket ends: a Close frame, an error, or the end of the
+/// stream. Its end is the event.
+async fn socket_closes(socket: &mut multi::Socket) {
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        match socket.next().await {
+            None | Some(Err(_) | Ok(Message::Close(_))) => return,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_added_to_a_running_daemon_logs_in_and_hears_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, daemon, live, _) = start(dir.path(), &["alice"], "").await;
+    assert_eq!(daemon.users, 1);
+    let irc = daemon.irc.unwrap();
+
+    let out = run(&live, &["add", "bob"]).await.unwrap();
+    assert!(out.contains(BOB), "{out}");
+    assert!(
+        out.contains("The running daemon runs the user now."),
+        "{out}"
+    );
+    let password = shown(&out);
+    assert!(password.starts_with("bob."), "{out}");
+    // The hub's account and token were the CLI's; the row and the first
+    // KeyPackages the daemon's.
+    assert!(server.store.account_of_user(BOB).await.unwrap().is_some());
+    let key_packages = server.store.key_packages_of_user(BOB).await.unwrap();
+    assert!(
+        key_packages.iter().any(|k| !k.last_resort),
+        "the daemon published bob's KeyPackages"
+    );
+
+    // No restart: bob logs in over JMAP and IRC.
+    let bob = Client::connect(&daemon.base(), &password).await;
+    assert!(bob.session.to_string().contains(BOB), "{}", bob.session);
+    let (mut bob_irc, _) = Irc::register(irc, &password, "bob", &[]).await;
+
+    // His live stream is up: a room alice makes with him reaches him.
+    daemon
+        .alice
+        .create_room(daemon.alice.new_key(), "hello-bob", &[BOB.to_owned()])
+        .await
+        .unwrap();
+    let invite = bob_irc.until_command("INVITE").await;
+    assert!(invite.raw.contains("hello-bob"), "{}", invite.raw);
+
+    // The same name again is refused, by the table, before the hub.
+    assert!(matches!(
+        run(&live, &["add", "bob"]).await,
+        Err(UsersError::Exists(name)) if name == "bob"
+    ));
+    drop(bob_irc);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_disabled_is_let_go_at_once_and_enabled_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, live, passwords) = start(dir.path(), &["alice", "bob"], "").await;
+    let [alice_pw, bob_pw] = <[String; 2]>::try_from(passwords).unwrap();
+    let irc = daemon.irc.unwrap();
+    let base = daemon.base();
+
+    // alice: IRC, a WebSocket and an EventSource; bob: IRC and an
+    // EventSource.
+    let (mut alice_irc, _) = Irc::register(irc, &alice_pw, "alice", &[]).await;
+    let mut alice_socket = websocket(&base, &alice_pw).await.unwrap();
+    let alice_events = Client::connect(&base, &alice_pw).await.events().await;
+    let (mut bob_irc, _) = Irc::register(irc, &bob_pw, "bob", &[]).await;
+    let bob = Client::connect(&base, &bob_pw).await;
+    let mut bob_events = bob.events().await;
+    assert_eq!(daemon.alice.connections().open(), 3);
+
+    let out = run(&live, &["disable", "alice"]).await.unwrap();
+    assert!(
+        out.contains("stopped it and closed its connections"),
+        "{out}"
+    );
+    // When the command returns, the daemon holds nothing of alice's: the
+    // store it started her with is referenced by this test alone.
+    assert_eq!(
+        Arc::strong_count(&daemon.alice),
+        1,
+        "a task of the daemon still holds alice's store"
+    );
+    // Her connections are closed, each kind.
+    assert!(alice_irc.closes().await);
+    let error = alice_irc
+        .seen
+        .iter()
+        .find(|m| m.command == "ERROR")
+        .unwrap_or_else(|| panic!("{:#?}", alice_irc.seen));
+    // The daemon stops her before it reads the credential table again,
+    // but a check elsewhere may read it first: either reason ends her.
+    assert!(
+        error.text().contains("the operator stopped this user")
+            || error.text().contains("credential revoked"),
+        "{error:#?}"
+    );
+    socket_closes(&mut alice_socket).await;
+    alice_events.ends().await;
+    // Her logins fail.
+    assert_eq!(session_status(&base, &alice_pw).await, 401);
+    assert_eq!(irc_answer(irc, &alice_pw, "alice").await, "464");
+
+    // A room bob makes with her arrives at the hub, and none of her rows
+    // changes: nothing of the daemon's takes it.
+    let before = rows_of(dir.path(), "alice");
+    let room = daemon
+        .bob()
+        .create_room(daemon.bob().new_key(), "while-away", &[ALICE.to_owned()])
+        .await
+        .unwrap();
+    // bob's own save of it is the event that it has gone through.
+    common::until_store("bob's room saved", daemon.bob(), |s| {
+        s.state().room_of_uri(&room.uri).is_some()
+    })
+    .await;
+    assert_eq!(rows_of(dir.path(), "alice"), before);
+
+    // bob is unaffected: his IRC connection answers, his EventSource
+    // reports his room, and he logs in again.
+    bob_events.until_changed("Chat").await;
+    bob_irc.send("PING :still-here").await;
+    bob_irc.until_command("PONG").await;
+    assert_eq!(session_status(&base, &bob_pw).await, 200);
+    assert_eq!(irc_answer(irc, &bob_pw, "bob").await, "001");
+
+    // enable: she logs in again, and her sync takes the room that
+    // arrived while she was away.
+    let out = run(&live, &["enable", "alice"]).await.unwrap();
+    assert!(out.contains("the running daemon runs it"), "{out}");
+    assert_eq!(session_status(&base, &alice_pw).await, 200);
+    let (mut alice_irc, burst) = Irc::register(irc, &alice_pw, "alice", &[]).await;
+    alice_irc.unread(burst);
+    let invite = alice_irc.until_command("INVITE").await;
+    assert!(invite.raw.contains("while-away"), "{}", invite.raw);
+    assert_ne!(rows_of(dir.path(), "alice"), before);
+
+    // Disabling one already disabled, or enabling one running, changes
+    // nothing; a name no user has is refused.
+    run(&live, &["enable", "alice"]).await.unwrap();
+    assert!(matches!(
+        run(&live, &["disable", "carol"]).await,
+        Err(UsersError::NoSuchUser(name)) if name == "carol"
+    ));
+    drop((alice_irc, bob_irc, bob_events));
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_password_replaced_through_the_daemon_works_and_the_old_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, live, passwords) = start(dir.path(), &["alice"], "").await;
+    let old = &passwords[0];
+    let irc = daemon.irc.unwrap();
+    let (mut open, _) = Irc::register(irc, old, "alice", &[]).await;
+
+    let out = run(&live, &["password", "alice"]).await.unwrap();
+    let new = shown(&out);
+    assert_ne!(&new, old);
+    assert_eq!(session_status(&daemon.base(), old).await, 401);
+    assert_eq!(session_status(&daemon.base(), &new).await, 200);
+    assert_eq!(irc_answer(irc, old, "alice").await, "464");
+    assert_eq!(irc_answer(irc, &new, "alice").await, "001");
+    // The connection the old one opened closes, as for any revoked
+    // credential (docs/design/frontend-auth.md §3.7).
+    assert!(open.closes().await);
+    daemon.stop().await;
+}
+
+/// The users endpoint's one check (AGENTS.md security table): the
+/// operator's agent token, on the plain loopback listener. Each refusal
+/// is shown by `disable alice` not having happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_operator_token_on_the_loopback_listener_is_let_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let tls = format!(
+        "[jmap]\nlisten_tls = \"127.0.0.1:0\"\n\
+         [tls]\nsource = \"files\"\nnames = [\"localhost\"]\n\
+         [tls.files]\ncert = \"{}\"\nkey = \"{}\"\n",
+        fixture("server.pem").display(),
+        fixture("server.key").display(),
+    );
+    let (_server, daemon, _live, passwords) = start(dir.path(), &["alice", "bob"], &tls).await;
+    let disable = |base: &str| format!("{base}/mimid/users/disable");
+    let body = serde_json::json!({ "name": "alice" }).to_string();
+    let plain = reqwest::Client::new();
+    let ask = |credential: Option<String>| {
+        let mut request = plain
+            .post(disable(&daemon.base()))
+            .header("content-type", "application/json")
+            .body(body.clone());
+        if let Some(credential) = credential {
+            request = request.bearer_auth(credential);
+        }
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    // No credential, a wrong token, and app passwords (alice's own, and
+    // bob's) are each refused.
+    assert_eq!(ask(None).await, 401);
+    assert_eq!(ask(Some("not-the-token".to_owned())).await, 401);
+    assert_eq!(ask(Some(passwords[0].clone())).await, 401);
+    assert_eq!(ask(Some(passwords[1].clone())).await, 401);
+    // The operator token on the TLS listener: the path is not there.
+    let ca = std::fs::read(fixture("ca.pem")).unwrap();
+    let https = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(&ca).unwrap())
+        .build()
+        .unwrap();
+    let port = daemon.https.unwrap().port();
+    let status = https
+        .post(disable(&format!("https://localhost:{port}")))
+        .header("content-type", "application/json")
+        .bearer_auth(daemon.token().trim())
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(!status.is_success(), "{status}");
+    // None of them disabled alice.
+    assert_eq!(session_status(&daemon.base(), &passwords[0]).await, 200);
+    // The operator token on the loopback listener is let in; a malformed
+    // body is refused after it.
+    assert_eq!(ask(Some(daemon.token().trim().to_owned())).await, 200);
+    assert_eq!(session_status(&daemon.base(), &passwords[0]).await, 401);
+    let malformed = plain
+        .post(disable(&daemon.base()))
+        .header("content-type", "application/json")
+        .bearer_auth(daemon.token().trim())
+        .body(r#"{"name": "bob", "extra": 1}"#)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(malformed, 400);
+    assert_eq!(session_status(&daemon.base(), &passwords[1]).await, 200);
+    daemon.stop().await;
+}
+
+/// With no address to ask the daemon at (`listen` on port 0, or none),
+/// a write is refused, naming why, and the hub is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_with_no_address_to_ask_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, daemon, live, _) = start(dir.path(), &["alice"], "").await;
+    let mut unreachable = live.clone();
+    unreachable.listen = Some("127.0.0.1:0".parse().unwrap());
+    let refused = run(&unreachable, &["add", "bob"]).await.unwrap_err();
+    assert!(matches!(refused, UsersError::DaemonRunning(_)), "{refused}");
+    assert!(refused.to_string().contains("listen"), "{refused}");
+    assert!(server.store.account_of_user(BOB).await.unwrap().is_none());
+    assert!(matches!(
+        run(&unreachable, &["disable", "alice"]).await,
+        Err(UsersError::DaemonRunning(_))
+    ));
+    daemon.stop().await;
+}

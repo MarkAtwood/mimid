@@ -582,11 +582,63 @@ As built (bead mimid-vc8m.7.1; mimid-agent's `users` module):
   for each, and an upload no record names yet is no user's: those are
   counted by no table.
 - **A running daemon.** Every command but `list` takes the state
-  directory's lock and is refused while a daemon holds it, naming bead
-  mimid-vc8m.7.2. The commands are refused for a configuration with
-  `user_uri`.
+  directory's lock; while a daemon holds it, see bead mimid-vc8m.7.2
+  below. The commands are refused for a configuration with `user_uri`.
 - **Tests**: `crates/mimid-agent/tests/users_cli.rs`, against a hub's
   admin API on loopback.
+
+As built (bead mimid-vc8m.7.2; the daemon's `Roster`, mimid-agent's
+`users::operator_router`):
+
+- **The endpoint.** `POST /mimid/users/{add,disable,enable,password}`
+  on the plain loopback listener (`listen`) only, merged beside the
+  per-user routes and not behind `guard`, since it is no user's. Its
+  one check is `http::operator_guard`: the Host check, then the agent
+  token as a bearer, `Logins::check_hello` answering the operator's
+  login; an app password (it has a dot) is refused unchecked, even its
+  own user's; failures slowed per source. The CLI asks it when it cannot
+  take the lock, at the configuration's `listen` with the token from
+  `agent-token`; `listen` absent or on port 0 is refused
+  (`UsersError::DaemonRunning`). `add` still makes the hub's account in
+  the CLI, which alone reads `[provider]`, and sends the live token to
+  the daemon, which writes the row, opens the agent under its lock
+  (identity, `[x509]`, KeyPackages topped up as at start) and makes the
+  app password. A daemon of a configured user answers 409.
+- **Users changeable at runtime.** Every place that serves a user holds
+  a list behind a lock that changes with it: each HTTP `Listener`'s
+  endpoints and routers (`std::sync::RwLock`), the IRC front end's
+  `Routes` (`IrcFrontEnd::roster`, `IrcRoster::add`/`remove`), the
+  front-end socket's users (`Shared::add_user`/`remove_user`; it serves
+  only while exactly one runs, and a connection keeps the user it was
+  admitted with), and one shared list of every store (attachment links,
+  the reload). `Roster` is the one place that adds a user to all of
+  them or takes one out of all, under an async mutex held for the whole
+  command, so commands apply one at a time. Each user has a stop of its
+  own, raised by the daemon's, which ends its runner, change feed,
+  chatPush and IRC Web Push tasks; a user started later is built as at
+  start, with the invite setting a reload may have changed.
+- **Letting a user go.** The user's `Connections` (§7) are the
+  mechanism: besides the counted places of IRC, the JMAP WebSocket and
+  EventSource, every HTTP request routed to the user and every
+  front-end socket connection bound to them hold an uncounted guard
+  (`Connections::hold`). A stop detaches the user from every list, then
+  `Connections::close` tells each guard's holder to end (each kind
+  selects on `ConnectionGuard::closed`: IRC answers `ERROR` "the
+  operator stopped this user"), refuses new guards (an IRC connection
+  bound but not yet registered is refused at registration), and waits
+  for the last guard; then the user's stop, their tasks joined, the
+  store's last save and its live stream closed (`Store::close`), and a
+  turn of the write gate as a barrier, so a write queued before (a
+  credential's last use) has committed. Each holder drops its guard
+  after the rest of what it held of the user's. The handler answers
+  after that: from then on no task of the daemon's holds the user's
+  store, which `users remove` (bead mimid-vc8m.7.3) relies on.
+- **Not built:** the credential checks were already enough for logins
+  (a disabled user's credentials match nothing); the daemon refreshes
+  them at once after a change rather than at its next recheck. Disabling
+  the last user leaves a daemon of none, which serves no login; it
+  refuses to start that way.
+- **Tests**: `crates/mimid-agent/tests/users_live.rs`.
 
 ### 6.1 Removing a user
 

@@ -26,6 +26,14 @@
 //! [`ConnectionGuard`] it returns for the connection's life, so a place
 //! is given back when the connection's task ends however it ends.
 //!
+//! The same guards are how the daemon lets go of a user it stops
+//! (docs/design/multi-user-agent.md §6; bead mimid-vc8m.7.2): whatever
+//! else works on the user's store for a while (a JMAP request, a
+//! front-end socket connection) holds an uncounted guard
+//! ([`Connections::hold`]), and [`Connections::close`] tells every
+//! holder to end ([`ConnectionGuard::closed`]), refuses new ones, and
+//! waits until the last guard is dropped.
+//!
 //! # Limitations
 //!
 //! - The connections of an IRC front end outside the agent's process
@@ -87,6 +95,10 @@ impl Kind {
 pub struct Connections {
     /// How many are open; a watch so a caller can wait for a change.
     open: Arc<watch::Sender<usize>>,
+    /// How many guards of either kind are held.
+    held: Arc<watch::Sender<usize>>,
+    /// Becomes true at [`Connections::close`].
+    closing: watch::Sender<bool>,
     /// The most that may be.
     max: usize,
 }
@@ -110,6 +122,8 @@ impl Connections {
     pub fn with_max(max: usize) -> Self {
         Self {
             open: Arc::new(watch::Sender::new(0)),
+            held: Arc::new(watch::Sender::new(0)),
+            closing: watch::Sender::new(false),
             max,
         }
     }
@@ -122,9 +136,13 @@ impl Connections {
 
     /// Takes a place for a connection of `kind` of `user`'s, held until
     /// the guard drops; `None`, with a rate-limited WARN, when `user`
-    /// already has [`Connections::max`] open. `user` is the user
-    /// URI, which the line names; nothing secret is logged.
+    /// already has [`Connections::max`] open, and `None` without one once
+    /// [`Connections::close`] was called. `user` is the user URI, which
+    /// the line names; nothing secret is logged.
     pub fn admit(&self, kind: Kind, user: &str) -> Option<ConnectionGuard> {
+        if self.is_closed() {
+            return None;
+        }
         let admitted = self.open.send_if_modified(|open| {
             if *open < self.max {
                 *open += 1;
@@ -134,9 +152,7 @@ impl Connections {
             }
         });
         if admitted {
-            return Some(ConnectionGuard {
-                open: Arc::clone(&self.open),
-            });
+            return Some(self.guard(Some(Arc::clone(&self.open))));
         }
         if let Some(suppressed) = Refusal::AgentConnectionCapReached.count() {
             tracing::warn!(
@@ -149,6 +165,41 @@ impl Connections {
             );
         }
         None
+    }
+
+    /// A guard that is not counted under [`Connections::max`], for work
+    /// on the user's store that [`Connections::close`] must wait for (a
+    /// request in flight, a front end's connection); `None` once closed.
+    #[must_use]
+    pub fn hold(&self) -> Option<ConnectionGuard> {
+        (!self.is_closed()).then(|| self.guard(None))
+    }
+
+    fn guard(&self, open: Option<Arc<watch::Sender<usize>>>) -> ConnectionGuard {
+        self.held.send_modify(|held| *held += 1);
+        ConnectionGuard {
+            open,
+            held: Arc::clone(&self.held),
+            closing: self.closing.subscribe(),
+        }
+    }
+
+    /// Whether [`Connections::close`] was called.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        *self.closing.borrow()
+    }
+
+    /// Tells every guard's holder to end ([`ConnectionGuard::closed`]),
+    /// refuses every guard from now on, and returns once the last guard
+    /// held is dropped: the user's connections are closed and its
+    /// requests in flight have finished. For good: a user started again
+    /// gets a new store.
+    pub async fn close(&self) {
+        self.closing.send_replace(true);
+        let mut held = self.held.subscribe();
+        // The sender is ours, so the wait ends only at zero.
+        let _ = held.wait_for(|held| *held == 0).await;
     }
 
     /// How many are open now.
@@ -165,17 +216,42 @@ impl Connections {
     }
 }
 
-/// One connection's place under [`Connections::max`], given back
-/// when dropped.
+/// One connection's place under [`Connections::max`] (or, from
+/// [`Connections::hold`], an uncounted one), given back when dropped.
+/// Drop it last, after whatever else of the user's the holder keeps:
+/// [`Connections::close`] returns when it is gone.
 #[derive(Debug)]
 #[must_use = "the place is given back when the guard drops"]
 pub struct ConnectionGuard {
-    open: Arc<watch::Sender<usize>>,
+    open: Option<Arc<watch::Sender<usize>>>,
+    held: Arc<watch::Sender<usize>>,
+    closing: watch::Receiver<bool>,
+}
+
+impl ConnectionGuard {
+    /// What [`ConnectionGuard::closed`] waits on, for a holder that
+    /// selects on it without borrowing the guard: it becomes true at
+    /// [`Connections::close`].
+    #[must_use]
+    pub fn closing(&self) -> watch::Receiver<bool> {
+        self.closing.clone()
+    }
+
+    /// Resolves once [`Connections::close`] was called: the holder is to
+    /// end what it serves and drop the guard. At once if it was already.
+    pub async fn closed(&self) {
+        let mut closing = self.closing.clone();
+        // An error means the Connections is gone, which is a close too.
+        let _ = closing.wait_for(|closing| *closing).await;
+    }
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.open.send_modify(|open| *open = open.saturating_sub(1));
+        if let Some(open) = &self.open {
+            open.send_modify(|open| *open = open.saturating_sub(1));
+        }
+        self.held.send_modify(|held| *held = held.saturating_sub(1));
     }
 }
 
@@ -222,6 +298,41 @@ mod tests {
             .collect();
         assert!(alice.admit(Kind::Irc, "mimi://a.example/u/alice").is_none());
         assert!(bob.admit(Kind::Irc, "mimi://a.example/u/bob").is_some());
+    }
+
+    /// A close tells every holder, refuses new guards of either kind,
+    /// and returns only once the last guard is dropped; an uncounted
+    /// guard takes no place under the cap.
+    #[tokio::test]
+    async fn a_close_ends_every_guard_and_waits_for_them() {
+        let connections = Arc::new(Connections::with_max(1));
+        let place = connections
+            .admit(Kind::Irc, "mimi://a.example/u/alice")
+            .unwrap();
+        let request = connections.hold().unwrap();
+        assert_eq!(connections.open(), 1, "a hold is not counted");
+        let closing = tokio::spawn({
+            let connections = Arc::clone(&connections);
+            async move { connections.close().await }
+        });
+        // Each holder is told, and the close waits for both.
+        place.closed().await;
+        request.closed().await;
+        assert!(connections.is_closed());
+        assert!(connections.hold().is_none());
+        assert!(
+            connections
+                .admit(Kind::Irc, "mimi://a.example/u/alice")
+                .is_none()
+        );
+        drop(place);
+        // One guard is still held, so the close cannot have returned.
+        assert!(!closing.is_finished());
+        drop(request);
+        closing.await.unwrap();
+        assert_eq!(connections.open(), 0);
+        // Closed with nothing held: at once.
+        Connections::new().close().await;
     }
 
     /// A configured maximum replaces the default: two are let in, the
