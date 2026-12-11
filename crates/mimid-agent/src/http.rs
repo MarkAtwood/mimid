@@ -956,7 +956,12 @@ fn user_router(endpoint: Arc<Endpoint>) -> Router {
         // (bead mimid-1wgh.172.2.1).
         .route(crate::control::SYNC_PATH, post(crate::control::post_sync))
         // Driving one local person directly (bead mimid-1wgh.176).
-        .route(crate::drive::DRIVE_PATH, post(crate::drive::post_do))
+        .route(
+            crate::drive::DRIVE_PATH,
+            // An `attach` carries its file (bead mimid-hehk.94); the
+            // innermost limit is the one that holds.
+            post(crate::drive::post_do).layer(DefaultBodyLimit::max(crate::drive::MAX_REQUEST)),
+        )
         // INVENTED, NOT FROM SPEC (decision mimid-1wgh.195): a browser's
         // ticket for the WebSocket.
         .route(WS_TICKET_PATH, post(post_ws_ticket))
