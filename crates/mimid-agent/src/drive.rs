@@ -15,8 +15,8 @@
 //! | `do leave <room>` | leaves |
 //! | `do invites` | the invites waiting for this person |
 //! | `do accept <n>` / `do decline <n>` | answers one |
-//! | `do attach <room> <file> [text...]` | sends a file with text beside it |
-//! | `do fetch <room> <seq> <to>` | writes a message's attachment out |
+//! | `do attach <room> <file> [text...]` | sends a file, read by the command, with text beside it |
+//! | `do fetch <room> <seq> <to>` | writes a message's attachment out, the command writing the file |
 //! | `do subject <room> <text...>` | sets the subject |
 //! | `do edit <room> <seq> <text...>` | edits one of this person's messages |
 //! | `do retract <room> <seq>` | retracts one |
@@ -40,6 +40,15 @@
 //! and no authorization of its own, and it reaches a *running* daemon:
 //! these are MLS operations and the daemon holds the keys.
 //!
+//! The endpoint's check lets in any credential of the user, an app
+//! password on a phone included, over the TLS listener too, so a
+//! command may do only what that user may: nothing here names a path on
+//! the daemon's machine (bead mimid-hehk.94). `attach` carries the
+//! file's octets, read by `mimid-agent <config> do`, and `fetch`
+//! answers with the attachment's octets, which the command writes out.
+//! The files are the operator's, opened with the operator's rights where
+//! the command runs; the daemon opens none.
+//!
 //! A room may be named by its URI, its store key or its name, because a
 //! driver knows the name it just used. A user is always a URI, which is
 //! what MIMI names. `do changes` is how to listen: the change feed
@@ -51,7 +60,10 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use mimid_agent_store::action::MemberChanges;
+use mimid_agent_store::blobs::MAX_ATTACHMENT_LEN;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -63,9 +75,19 @@ pub const DRIVE_PATH: &str = "/mimid/do";
 /// How many messages `do messages` gives without being asked.
 const MESSAGES: usize = 20;
 
+/// The largest request body this path takes: an `attach` of the largest
+/// attachment ([`MAX_ATTACHMENT_LEN`]) in base64, and a mebibyte for the
+/// rest of the command, its text included. Other routes keep
+/// [`crate::http::MAX_SIZE_REQUEST`].
+pub(crate) const MAX_REQUEST: usize = MAX_ATTACHMENT_LEN.div_ceil(3) * 4 + 1024 * 1024;
+
 /// One driving command.
+///
+/// A field a command does not have is refused, so a request in the form
+/// before bead mimid-hehk.94, which named files on the daemon's machine,
+/// fails rather than being half done.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "do", rename_all = "lowercase")]
+#[serde(tag = "do", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Command {
     /// The rooms this person is in.
     Rooms,
@@ -150,20 +172,20 @@ pub(crate) enum Command {
     Attach {
         /// The room, by URI, key or name.
         room: String,
-        /// The file to read, on the machine the daemon runs on.
-        file: String,
+        /// The file's name, which also gives its media type.
+        name: String,
+        /// The file's octets, in base64 (RFC 4648 §4, padded).
+        content: String,
         /// Text to send with it.
         #[serde(default)]
         text: Option<String>,
     },
-    /// Writes an attachment out to a file.
+    /// A message's attachment: its name and octets.
     Fetch {
         /// The room it is in.
         room: String,
         /// The message's sequence number.
         seq: u64,
-        /// Where to write it.
-        to: String,
     },
     /// Sets a room's subject.
     Subject {
@@ -433,20 +455,23 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 .map_err(|error| error.to_string())?;
             Ok(json!({"declined": true}))
         }
-        Command::Attach { room, file, text } => {
+        Command::Attach {
+            room,
+            name,
+            content,
+            text,
+        } => {
             let key = find_room(endpoint, &room)?;
-            let path = std::path::Path::new(&file);
-            let content = std::fs::read(path).map_err(|error| format!("{file}: {error}"))?;
+            let content = STANDARD
+                .decode(content)
+                .map_err(|error| format!("the content is not base64: {error}"))?;
             // The blob store is the agent's own: a file goes in it
-            // first, and the message names the blob.
+            // first, and the message names the blob. `put` refuses
+            // content over MAX_ATTACHMENT_LEN.
             let blobs = store
                 .blobs()
                 .ok_or_else(|| "this agent has no blob store".to_owned())?;
             let info = blobs.put(&content).map_err(|error| error.to_string())?;
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
             let file = mimid_agent_store::action::OutgoingFile::new(
                 info.id.clone(),
                 media_type(&name),
@@ -470,7 +495,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 "bytes": content.len(),
             }))
         }
-        Command::Fetch { room, seq, to } => {
+        Command::Fetch { room, seq } => {
             let message_key = find_message(endpoint, &room, seq)?;
             let (blob_id, name) = {
                 let state = store.state();
@@ -493,8 +518,11 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 .get(&blob_id)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("{blob_id} is not here yet"))?;
-            std::fs::write(&to, &content).map_err(|error| format!("{to}: {error}"))?;
-            Ok(json!({"wrote": to, "bytes": content.len(), "name": name}))
+            Ok(json!({
+                "name": name,
+                "bytes": content.len(),
+                "content": STANDARD.encode(&content),
+            }))
         }
         Command::Subject { room, text } => {
             let key = find_room(endpoint, &room)?;
@@ -725,6 +753,11 @@ fn sender(sender: &mimid_agent_store::record::Sender) -> String {
 
 /// `do <words>` as the JSON body the endpoint takes, or `None` if the
 /// words are not a command.
+///
+/// `attach` and `fetch` come out with the operator's paths as `file` and
+/// `to`, which the endpoint refuses: [`crate::dump::drive`] reads the
+/// one and writes the other where the command runs, and sends only the
+/// octets (bead mimid-hehk.94).
 ///
 /// The words are what an operator types, so they are forgiving: a room
 /// by URI, key or name; the text of `send` is everything after the

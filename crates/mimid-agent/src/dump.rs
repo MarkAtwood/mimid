@@ -13,6 +13,10 @@
 
 use std::io::Write;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use mimid_agent_store::blobs::MAX_ATTACHMENT_LEN;
+
 use crate::config::Config;
 use crate::control;
 
@@ -43,10 +47,38 @@ pub enum DumpError {
     /// The answer could not be written.
     #[error("writing the dump")]
     Io(#[from] std::io::Error),
+    /// A file `do attach` reads or `do fetch` writes could not be.
+    #[error("{doing} {path}", path = path.display())]
+    File {
+        /// What was being done.
+        doing: &'static str,
+        /// The file.
+        path: std::path::PathBuf,
+        /// Why not.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The file `do attach` names is larger than an attachment may be.
+    #[error(
+        "{path} is over {MAX_ATTACHMENT_LEN} octets, the most an attachment may be",
+        path = path.display()
+    )]
+    TooLarge {
+        /// The file.
+        path: std::path::PathBuf,
+    },
+    /// The daemon's answer to `do fetch` carries no attachment, as one
+    /// from before bead mimid-hehk.94 would not.
+    #[error("the daemon's answer carries no attachment content")]
+    NoContent,
 }
 
 /// Runs `do <args>` for `config`, writing to `out` (bead
 /// mimid-1wgh.176).
+///
+/// `do attach` reads its file here and `do fetch` writes its file here,
+/// with the rights of whoever runs the command; the daemon is sent and
+/// answers only octets (bead mimid-hehk.94).
 ///
 /// # Errors
 ///
@@ -57,14 +89,67 @@ pub async fn drive(config: &Config, args: &[String], out: &mut dyn Write) -> Res
         Some(index) => (&args[..index], &args[index..]),
         None => (args, &args[args.len()..]),
     };
-    let Some(body) = crate::drive::body(words) else {
+    let Some(mut body) = crate::drive::body(words) else {
         return Err(DumpError::Usage);
     };
     let at = live_address(config, rest)?;
-    let answer = control::drive(at, &config.state_dir, &body).await?;
+    if let Some(file) = take_string(&mut body, "file") {
+        let path = std::path::PathBuf::from(file);
+        let content = read_attachment(&path)?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        body["name"] = name.into();
+        body["content"] = STANDARD.encode(content).into();
+    }
+    let to = take_string(&mut body, "to").map(std::path::PathBuf::from);
+    let mut answer = control::drive(at, &config.state_dir, &body).await?;
+    if let Some(to) = to {
+        let content = take_string(&mut answer, "content")
+            .and_then(|content| STANDARD.decode(content).ok())
+            .ok_or(DumpError::NoContent)?;
+        std::fs::write(&to, &content).map_err(|source| DumpError::File {
+            doing: "writing",
+            path: to.clone(),
+            source,
+        })?;
+        answer["wrote"] = to.display().to_string().into();
+    }
     serde_json::to_writer(&mut *out, &answer).map_err(std::io::Error::other)?;
     out.write_all(b"\n")?;
     Ok(())
+}
+
+/// Takes the string field `key` out of the object `value`, if it has one.
+fn take_string(value: &mut serde_json::Value, key: &str) -> Option<String> {
+    match value.as_object_mut()?.remove(key)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// The octets of the file at `path`, refused past [`MAX_ATTACHMENT_LEN`]
+/// before more than one octet over it is read.
+fn read_attachment(path: &std::path::Path) -> Result<Vec<u8>, DumpError> {
+    use std::io::Read;
+    let file = |doing, source| DumpError::File {
+        doing,
+        path: path.to_owned(),
+        source,
+    };
+    let mut content = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|source| file("opening", source))?
+        .take(u64::try_from(MAX_ATTACHMENT_LEN).unwrap_or(u64::MAX) + 1)
+        .read_to_end(&mut content)
+        .map_err(|source| file("reading", source))?;
+    if content.len() > MAX_ATTACHMENT_LEN {
+        return Err(DumpError::TooLarge {
+            path: path.to_owned(),
+        });
+    }
+    Ok(content)
 }
 
 /// Runs `dump <args>` for `config`, writing to `out`.

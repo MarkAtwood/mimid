@@ -311,7 +311,8 @@ pub use config::{
 };
 pub use daemon::{BLOBS_DIR, CREDENTIAL_RECHECK, Daemon, StartError, device_key};
 pub use http::{
-    CAPABILITIES, CHAT_CAPABILITY, CORE_CAPABILITY, MAX_CONCURRENT_UPLOAD, MAX_SIZE_UPLOAD,
+    CAPABILITIES, CHAT_CAPABILITY, CORE_CAPABILITY, MAX_CONCURRENT_UPLOAD, MAX_SIZE_REQUEST,
+    MAX_SIZE_UPLOAD,
 };
 pub use mimid_agent_core::DATABASE_FILE;
 pub use token::{LocalToken, TokenError};

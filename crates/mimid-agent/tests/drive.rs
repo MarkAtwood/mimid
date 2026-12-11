@@ -449,3 +449,196 @@ async fn a_file_is_sent_and_written_out_on_the_other_side() {
     bob.stop().await;
     alice.stop().await;
 }
+
+/// `body` posted to `/mimid/do` of the daemon at `at` with `credential`:
+/// the status and the answer's text.
+async fn posted(at: std::net::SocketAddr, credential: &str, body: &Value) -> (u16, String) {
+    let answer = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{}/mimid/do", at.port()))
+        .header("Content-Type", "application/json")
+        .bearer_auth(credential)
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (answer.status().as_u16(), answer.text().await.unwrap())
+}
+
+/// No request to `/mimid/do` makes the daemon open a file the request
+/// names (bead mimid-hehk.94): any user's app password passes the
+/// endpoint's check, and the daemon's account can read every user's keys.
+///
+/// Oracle: the file itself. A canary beside the daemon's state is in no
+/// blob and no answer after `attach` names it, and is unchanged after
+/// `fetch` names it as the place to write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_password_cannot_have_the_daemon_open_a_file() {
+    const CANARY: &[u8] = b"canary: a file of the agent's account";
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let config = config(&server, ALICE, dir, "alice", "");
+    let alice = Running::start(&config).await;
+    did(&config, alice.addr, &["create", "room"]).await;
+    // A real attachment, for `fetch` to find.
+    let mine = dir.join("mine.txt");
+    std::fs::write(&mine, b"mine").unwrap();
+    let sent = did(
+        &config,
+        alice.addr,
+        &["attach", "room", mine.to_str().unwrap()],
+    )
+    .await;
+
+    let cli_config = config.clone();
+    let password = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let words = ["add".to_owned(), "phone".to_owned()];
+        mimid_agent::cli::app_password(&cli_config, &words, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    })
+    .await
+    .unwrap()
+    .lines()
+    .map(str::trim)
+    .find(|line| line.starts_with("alice.") && line.matches('-').count() == 3)
+    .unwrap()
+    .to_owned();
+
+    let (status, rooms) = posted(alice.addr, &password, &serde_json::json!({"do": "rooms"})).await;
+    assert_eq!(status, 200, "the app password is good here: {rooms}");
+
+    let secret = dir.join("alice-state").join("secret.txt");
+    std::fs::write(&secret, CANARY).unwrap();
+    let blobs = dir.join("alice-state").join("blobs");
+    let holds_canary = || {
+        std::fs::read_dir(&blobs)
+            .unwrap()
+            .any(|entry| std::fs::read(entry.unwrap().path()).unwrap() == CANARY)
+    };
+
+    let (status, answer) = posted(
+        alice.addr,
+        &password,
+        &serde_json::json!({"do": "attach", "room": "room", "file": secret}),
+    )
+    .await;
+    assert!(!holds_canary(), "the daemon read the file: {answer}");
+    assert_eq!(status, 422, "{answer}");
+
+    let (status, answer) = posted(
+        alice.addr,
+        &password,
+        &serde_json::json!({"do": "fetch", "room": "room", "seq": sent["seq"], "to": secret}),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&secret).unwrap(),
+        CANARY,
+        "the daemon wrote the file: {answer}"
+    );
+    assert_eq!(status, 422, "{answer}");
+
+    // What the endpoint does take: the octets, and a name that is only a
+    // name. The attachment is the octets sent.
+    let (status, answer) = posted(
+        alice.addr,
+        &password,
+        &serde_json::json!({
+            "do": "attach",
+            "room": "room",
+            "name": "../secret.txt",
+            "content": "b2N0ZXRz",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let sent: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(sent["bytes"], 6, "{sent:#?}");
+    // A name is made safe as every attachment name is
+    // (mimid_agent_store::content::safe_filename): no separator left.
+    assert_eq!(sent["name"], ".._secret.txt", "{sent:#?}");
+    let (status, answer) = posted(
+        alice.addr,
+        &password,
+        &serde_json::json!({"do": "fetch", "room": "room", "seq": sent["seq"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let fetched: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(fetched["content"], "b2N0ZXRz", "{fetched:#?}");
+    assert_eq!(std::fs::read(&secret).unwrap(), CANARY);
+
+    // The path's own body limit holds, over the endpoint's 10 MB: a body
+    // past that reaches the command, whose refusal is the content's; one
+    // past the path's limit is 413.
+    let past_endpoint = "!".repeat(mimid_agent::MAX_SIZE_REQUEST + 1);
+    let (status, answer) = posted(
+        alice.addr,
+        &password,
+        &serde_json::json!({"do": "attach", "room": "room", "name": "x", "content": past_endpoint}),
+    )
+    .await;
+    assert_eq!(status, 422, "{answer}");
+    assert!(answer.contains("not base64"), "{answer}");
+    let largest = mimid_agent_store::blobs::MAX_ATTACHMENT_LEN.div_ceil(3) * 4;
+    let past_path = "A".repeat(largest + 2 * 1024 * 1024);
+    let (status, answer) = posted(
+        alice.addr,
+        &password,
+        &serde_json::json!({"do": "attach", "room": "room", "name": "x", "content": past_path}),
+    )
+    .await;
+    assert_eq!(status, 413, "{answer}");
+
+    alice.stop().await;
+}
+
+/// `do attach` reads its file where the command runs, so a file over the
+/// largest attachment is refused there, before the daemon is asked and
+/// before it is read whole.
+///
+/// Oracle: MAX_ATTACHMENT_LEN, from the blob store; the daemon's address
+/// is one nothing answers on, so a request sent would fail otherwise.
+#[tokio::test]
+async fn do_attach_refuses_a_file_over_the_largest_attachment_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let config = Config::parse(&format!(
+        r#"
+        server_url = "http://127.0.0.1:9"
+        user_uri = "{ALICE}"
+        token_file = "{token}"
+        state_dir = "{state}"
+        listen = "127.0.0.1:0"
+        "#,
+        token = dir.join("token").display(),
+        state = dir.join("state").display(),
+    ))
+    .unwrap();
+    let large = dir.join("large.bin");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len(mimid_agent_store::blobs::MAX_ATTACHMENT_LEN as u64 + 1)
+        .unwrap();
+    let said: Vec<String> = [
+        "attach",
+        "room",
+        large.to_str().unwrap(),
+        "--at",
+        "127.0.0.1:9",
+    ]
+    .iter()
+    .map(|w| (*w).to_owned())
+    .collect();
+    let refused = mimid_agent::dump::drive(&config, &said, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, mimid_agent::dump::DumpError::TooLarge { .. }),
+        "{refused}"
+    );
+}
