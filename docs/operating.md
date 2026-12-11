@@ -632,7 +632,7 @@ chmod 600 alice.token
 
 The local control listener also has `POST /local/v1/rooms`, a room creation route for testing, which `mimid admin` does not call.
 
-An agent of several users on the same host enrols them through this listener itself: with `[provider] admin` set to `local_listen` (and `admin_token_file` holding `local_token`, if set), `mimid-agent <config> users add <name>` makes the account and a live-stream token named `mimid-agent`, so neither `add-user` nor `token` is run by hand. See [the agent's guide](agent.md#enrolling-users). Such a token is listed and revoked like any other, with `tokens` and `revoke-token`.
+An agent of several users on the same host enrols them through this listener itself: with `[provider] admin` set to `local_listen` (and `admin_token_file` holding `local_token`, if set), `mimid-agent <config> users add <name>` makes the account and a live-stream token named `mimid-agent`, so neither `add-user` nor `token` is run by hand, with the agent running or stopped: a running agent is asked for the rest and starts the user at once, and `users disable` stops a user and closes its connections without a restart. See [the agent's guide](agent.md#enrolling-users). Such a token is listed and revoked like any other, with `tokens` and `revoke-token`.
 
 ## Files
 

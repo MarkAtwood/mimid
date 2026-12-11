@@ -33,42 +33,7 @@ use common::{ALICE, BOB, Client, server};
 use mimid_agent_store::Store;
 use mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER;
 use mimid_telemetry::refusals::Refusal;
-use multi::{Enrolled, Multi, enrol, table_config};
-use tokio_tungstenite::tungstenite;
-
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-/// Opens a JMAP WebSocket at `base` with `credential`: the socket, or
-/// the HTTP response it was refused with.
-async fn websocket(
-    base: &str,
-    credential: &str,
-) -> Result<Socket, Box<tungstenite::http::Response<Option<Vec<u8>>>>> {
-    let url = base.replacen("http://", "ws://", 1) + "/jmap/ws";
-    let request = tungstenite::http::Request::builder()
-        .uri(&url)
-        .header(
-            "Host",
-            url.trim_start_matches("ws://").split('/').next().unwrap(),
-        )
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header(
-            "Sec-WebSocket-Key",
-            tungstenite::handshake::client::generate_key(),
-        )
-        .header("Sec-WebSocket-Protocol", "jmap")
-        .header("Authorization", format!("Bearer {credential}"))
-        .body(())
-        .unwrap();
-    match tokio_tungstenite::connect_async(request).await {
-        Ok((socket, _)) => Ok(socket),
-        Err(tungstenite::Error::Http(response)) => Err(response),
-        Err(other) => panic!("the WebSocket failed otherwise: {other}"),
-    }
-}
+use multi::{Enrolled, Multi, enrol, table_config, websocket};
 
 /// The status and `Retry-After` of an EventSource request at `base` with
 /// `credential`, which must be refused.

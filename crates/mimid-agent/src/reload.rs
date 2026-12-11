@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mimid_agent_irc::{Reload, Reloaded};
-use mimid_agent_store::Store;
 use mimid_telemetry::refusals::Refusal;
 
 use crate::Config;
@@ -35,8 +34,8 @@ pub(crate) struct Reloader {
     path: PathBuf,
     /// The settings in use, which only an applied setting changes.
     running: tokio::sync::Mutex<Config>,
-    /// Every user's store the daemon runs.
-    stores: Vec<Arc<Store>>,
+    /// Every user's store the daemon runs, as it starts and stops them.
+    stores: crate::http::Stores,
     /// The TLS certificate source, with `[tls]`: a reload reads the
     /// certificate again where the source stays on this machine (bead
     /// mimid-1wgh.140.9).
@@ -60,7 +59,7 @@ impl Reloader {
     pub(crate) fn new(
         path: PathBuf,
         config: &Config,
-        stores: Vec<Arc<Store>>,
+        stores: crate::http::Stores,
         tls: Option<Arc<crate::tls::Tls>>,
     ) -> Self {
         Self {
@@ -69,6 +68,12 @@ impl Reloader {
             stores,
             tls,
         }
+    }
+
+    /// The invite setting in use, for a user the daemon starts while it
+    /// runs (bead mimid-vc8m.7.2): a reload may have changed it.
+    pub(crate) async fn invites(&self) -> crate::config::Invites {
+        self.running.lock().await.invites
     }
 }
 
@@ -141,7 +146,12 @@ impl Reload for Reloader {
             // reloadable at all. A sync pass already under way keeps the
             // policy it read when it began.
             if new.invites != running.invites {
-                for store in &self.stores {
+                for store in self
+                    .stores
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                {
                     store.set_invite_policy(new.invites.into());
                 }
                 running.invites = new.invites;

@@ -10,15 +10,36 @@
 //! | `users enable <name>` | clears it |
 //! | `users password <name>` | replaces the user's app password named [`ENROLMENT_CREDENTIAL`] (or makes it) in one transaction, and prints the new one, once |
 //!
-//! Every command but `list` writes the database, and takes the state
-//! directory's lock to do so ([`mimid_agent_core::StateLock`]): a daemon
-//! holding it is refused with [`UsersError::DaemonRunning`]. The daemon's
-//! handler of these commands, which makes a change take effect while it
-//! runs, is bead mimid-vc8m.7.2, and `users remove` is mimid-vc8m.7.3
-//! (note §6, "A running daemon"). `list` only reads, as `dump` does, and
-//! runs beside a daemon. Each command is a function here, over the
-//! `users` and `credentials` writes of mimid-agent-core and
-//! mimid-agent-store, so that handler can call the same ones.
+//! Every command but `list` writes the database. With no daemon it takes
+//! the state directory's lock and writes itself
+//! ([`mimid_agent_core::StateLock`]). While a daemon holds the lock, the
+//! command asks that daemon instead (note §6, "A running daemon"; bead
+//! mimid-vc8m.7.2), at `POST /mimid/users/<command>` on the configuration's
+//! `listen` address with the agent token, and the daemon makes the change
+//! and starts or stops the user before it answers. `add` makes the hub's
+//! account itself first either way, since the daemon does not read
+//! `[provider]`. A configuration with no `listen`, or with port 0, gives
+//! no address to ask at, and the command is refused with
+//! [`UsersError::DaemonRunning`]. `list` only reads, as `dump` does, and
+//! runs beside a daemon. `users remove` is bead mimid-vc8m.7.3.
+//!
+//! The daemon's side is `operator_router`: the endpoint is the
+//! operator's, authorized by the agent token alone (an app password is
+//! refused, even its user's own), and served on the plain loopback
+//! listener only (`listen`), never on `[jmap] listen_tls`. Its handlers
+//! call the same functions of mimid-agent-core and mimid-agent-store the
+//! commands do, through the daemon's roster of running users.
+//!
+//! | Path | Body | Answer |
+//! |---|---|---|
+//! | `POST /mimid/users/add` | `{"name", "user_uri", "live_token"}` | `{"password"}` |
+//! | `POST /mimid/users/disable` | `{"name"}` | `{}` |
+//! | `POST /mimid/users/enable` | `{"name"}` | `{}` |
+//! | `POST /mimid/users/password` | `{"name"}` | `{"password"}` |
+//!
+//! A refusal is `400` (a malformed body or name), `404` (no such user),
+//! `409` (a name taken, or a daemon of a configured user) or `500`, with
+//! `{"error": <why>}`.
 //!
 //! The commands are for an agent of its users table (a configuration with
 //! no `user_uri`; [`Config::serves_table`]): an agent of one configured
@@ -35,6 +56,13 @@
 //!   both at its next start.
 //! - `password` replaces the enrolment password only: the user's own app
 //!   passwords (made through the system Chat or `*mimid`) are kept.
+//! - Through a daemon, the command asks the address in `listen`; a
+//!   daemon started with another configuration, or `listen` changed
+//!   since, is not found there.
+//! - A daemon answers once the user is started or stopped; one of the
+//!   user's IRC connections that a login bound before the stop but that
+//!   had not registered yet is refused at registration, not counted
+//!   before.
 //! - `list`'s blob octets count a blob once per user who names it, as of
 //!   that user's last save; an upload no record names is no user's
 //!   (`mimid_agent_store::dump::usage`).
@@ -49,6 +77,9 @@ use mimid_agent_core::write_gate::WriteGate;
 use mimid_agent_core::{Agent, AgentError, StateLock, Tenant};
 use mimid_agent_store::credentials::{AppPassword, CredentialError, Credentials};
 
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+
 use crate::config::Config;
 
 /// The name of the app password `users add` and `users password` make,
@@ -58,6 +89,11 @@ pub const ENROLMENT_CREDENTIAL: &str = "enrolment";
 /// The name of the live-stream token `users add` asks the hub for, as
 /// `mimid admin <config> tokens <uri>` shows it. INVENTED, NOT FROM SPEC.
 pub const HUB_TOKEN_NAME: &str = "mimid-agent";
+
+/// Where the daemon serves the operator's `users` commands, on its
+/// loopback listener: `POST <USERS_PATH>/<command>` (bead mimid-vc8m.7.2).
+/// INVENTED, NOT FROM SPEC.
+pub const USERS_PATH: &str = "/mimid/users";
 
 /// How long a call to the hub's admin API may take, connecting included.
 /// INVENTED, NOT FROM SPEC: the hub is on the same host.
@@ -80,13 +116,18 @@ pub enum UsersError {
          users table, whose configuration leaves out user_uri and token_file"
     )]
     ConfiguredUser,
-    /// A daemon holds the state directory.
+    /// A daemon holds the state directory, and the configuration gives no
+    /// address to ask it at.
     #[error(
-        "{}: a running mimid-agent holds the state directory; stop it first: changing \
-         users under a running daemon is not built yet (bead mimid-vc8m.7.2)",
+        "{}: a running mimid-agent holds the state directory, and the configuration's \
+         listen gives no address to ask it at (none, or port 0); set listen to the \
+         address it serves, or stop it first",
         .0.display()
     )]
     DaemonRunning(PathBuf),
+    /// The running daemon could not be asked, or refused.
+    #[error("asking the running mimid-agent")]
+    Daemon(#[from] crate::control::ControlError),
     /// `users add` with no `[provider] admin`.
     #[error(
         "no [provider] admin in the configuration: users add makes the account through \
@@ -207,7 +248,7 @@ pub async fn users(
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["add", name] => {
-            let (user_uri, password) = add(config, name).await?;
+            let (user_uri, password, live) = add(config, name).await?;
             writeln!(
                 out,
                 "Enrolled {name} ({user_uri}): its account on the hub, its MLS identity and \
@@ -215,24 +256,41 @@ pub async fn users(
                 config.key_packages
             )?;
             show_password(out, &password)?;
-            writeln!(out, "Start or restart the daemon to run the user.")?;
+            if live {
+                writeln!(out, "The running daemon runs the user now.")?;
+            } else {
+                writeln!(out, "Start or restart the daemon to run the user.")?;
+            }
         }
         ["list"] => list(config, out)?,
         ["disable", name] => {
-            set_disabled(config, name, true).await?;
-            writeln!(
-                out,
-                "Disabled {name}: its logins are refused, and the daemon does not run it from \
-                 its next start. Its rows are kept."
-            )?;
+            if set_disabled(config, name, true).await? {
+                writeln!(
+                    out,
+                    "Disabled {name}: its logins are refused, and the running daemon has \
+                     stopped it and closed its connections. Its rows are kept."
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Disabled {name}: its logins are refused, and the daemon does not run it \
+                     from its next start. Its rows are kept."
+                )?;
+            }
         }
         ["enable", name] => {
-            set_disabled(config, name, false).await?;
-            writeln!(
-                out,
-                "Enabled {name}: its logins work again, and the daemon runs it from its next \
-                 start."
-            )?;
+            if set_disabled(config, name, false).await? {
+                writeln!(
+                    out,
+                    "Enabled {name}: its logins work again, and the running daemon runs it."
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Enabled {name}: its logins work again, and the daemon runs it from its \
+                     next start."
+                )?;
+            }
         }
         ["password", name] => {
             let password = password(config, name).await?;
@@ -248,24 +306,58 @@ pub async fn users(
     Ok(())
 }
 
-fn show_password(out: &mut dyn Write, password: &AppPassword) -> std::io::Result<()> {
+fn show_password(out: &mut dyn Write, password: &str) -> std::io::Result<()> {
     writeln!(
         out,
         "Its app password, for IRC and JMAP logins, is shown once:"
     )?;
     writeln!(out)?;
-    writeln!(out, "    {}", password.shown())?;
+    writeln!(out, "    {password}")?;
     writeln!(out)
 }
 
-/// The state directory's lock, for a write: refused while a daemon holds
-/// it.
-fn take_lock(config: &Config) -> Result<Arc<StateLock>, UsersError> {
+/// Who writes: this process, holding the state directory's lock, or the
+/// daemon that holds it, asked at its loopback address.
+enum Writer {
+    Here(Arc<StateLock>),
+    Daemon(SocketAddr),
+}
+
+/// The state directory's lock, for a write, or, while a daemon holds it,
+/// the configuration's `listen` to ask that daemon at.
+fn writer(config: &Config) -> Result<Writer, UsersError> {
     match StateLock::take_dir(&config.state_dir, config.world_access()) {
-        Ok(lock) => Ok(Arc::new(lock)),
-        Err(AgentError::Locked { path }) => Err(UsersError::DaemonRunning(path)),
+        Ok(lock) => Ok(Writer::Here(Arc::new(lock))),
+        Err(AgentError::Locked { path }) => match config.listen {
+            Some(listen) if listen.port() != 0 => Ok(Writer::Daemon(listen)),
+            _ => Err(UsersError::DaemonRunning(path)),
+        },
         Err(other) => Err(other.into()),
     }
+}
+
+/// `POST /mimid/users/<command>` with `body` to the daemon at `at`.
+async fn ask(
+    config: &Config,
+    at: SocketAddr,
+    command: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, UsersError> {
+    Ok(crate::control::post_json(
+        at,
+        &config.state_dir,
+        &format!("{USERS_PATH}/{command}"),
+        body,
+    )
+    .await?)
+}
+
+/// The `password` member of a daemon's answer.
+fn password_of(answer: &serde_json::Value) -> Result<String, UsersError> {
+    answer["password"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(UsersError::Daemon(crate::control::ControlError::Malformed))
 }
 
 fn database(config: &Config) -> PathBuf {
@@ -274,7 +366,10 @@ fn database(config: &Config) -> PathBuf {
 
 /// `users add <name>` (note §6): the hub's account and live-stream token,
 /// the row, the MLS identity and `key_packages` KeyPackages, and an app
-/// password. Returns the user URI and the password.
+/// password; through a running daemon (bead mimid-vc8m.7.2) everything
+/// after the hub's is the daemon's, which also starts the user. Returns
+/// the user URI, the password as shown, and whether a daemon runs the
+/// user now.
 ///
 /// # Errors
 ///
@@ -283,12 +378,12 @@ fn database(config: &Config) -> PathBuf {
 /// asked), the admin API's errors, [`UsersError::HubAccountLeft`] if the
 /// row could not be written after the hub's account was made, and
 /// [`UsersError::Unfinished`] for a failure after the row.
-pub async fn add(config: &Config, name: &str) -> Result<(String, AppPassword), UsersError> {
+pub async fn add(config: &Config, name: &str) -> Result<(String, String, bool), UsersError> {
     let admin = Admin::of(config)?;
     if !mimid_agent_core::users::is_user_name(name) || name.contains('/') {
         return Err(UsersError::Name(name.to_owned()));
     }
-    let lock = take_lock(config)?;
+    let writer = writer(config)?;
     let path = database(config);
     if mimid_agent_core::users::named_at(&path, name)?.is_some() {
         return Err(UsersError::Exists(name.to_owned()));
@@ -304,6 +399,24 @@ pub async fn add(config: &Config, name: &str) -> Result<(String, AppPassword), U
         source: Box::new(source),
     };
     let live_token = admin.issue_token(&user_uri).await.map_err(left)?;
+    let lock = match writer {
+        Writer::Here(lock) => lock,
+        Writer::Daemon(at) => {
+            let body = serde_json::json!({
+                "name": name,
+                "user_uri": user_uri,
+                "live_token": live_token,
+            });
+            return match ask(config, at, "add", &body).await {
+                Ok(answer) => Ok((user_uri, password_of(&answer)?, true)),
+                // The daemon wrote no row: the hub's account is left.
+                Err(error) if mimid_agent_core::users::named_at(&path, name)?.is_none() => {
+                    Err(left(error))
+                }
+                Err(error) => Err(error),
+            };
+        }
+    };
     let gate = WriteGate::of(&path);
     let tenant = gate
         .with_turn(|| mimid_agent_core::users::add_at(&path, &user_uri, &live_token))
@@ -322,7 +435,7 @@ pub async fn add(config: &Config, name: &str) -> Result<(String, AppPassword), U
     let password = new_password(&path, &tenant)
         .await
         .map_err(unfinished("making its app password"))?;
-    Ok((user_uri, password))
+    Ok((user_uri, password.shown().to_owned(), false))
 }
 
 /// Opens the new user's agent under `lock`, as the daemon opens it, which
@@ -352,7 +465,10 @@ async fn first_key_packages(
 }
 
 /// Makes the user's [`ENROLMENT_CREDENTIAL`] app password.
-async fn new_password(path: &std::path::Path, tenant: &Tenant) -> Result<AppPassword, UsersError> {
+pub(crate) async fn new_password(
+    path: &std::path::Path,
+    tenant: &Tenant,
+) -> Result<AppPassword, UsersError> {
     let credentials = WriteGate::of(path)
         .with_turn(|| Credentials::open(path, tenant))
         .await?;
@@ -360,39 +476,65 @@ async fn new_password(path: &std::path::Path, tenant: &Tenant) -> Result<AppPass
     Ok(password)
 }
 
-/// `users disable <name>` and `users enable <name>`.
+/// `users disable <name>` and `users enable <name>`; through a running
+/// daemon, which stops or starts the user before it answers (bead
+/// mimid-vc8m.7.2). Whether a daemon did.
 ///
 /// # Errors
 ///
-/// [`UsersError::DaemonRunning`], [`UsersError::NoSuchUser`], and the
-/// database's.
-pub async fn set_disabled(config: &Config, name: &str, disabled: bool) -> Result<(), UsersError> {
-    let _lock = take_lock(config)?;
+/// [`UsersError::DaemonRunning`], [`UsersError::NoSuchUser`], the
+/// database's, and the daemon's.
+pub async fn set_disabled(config: &Config, name: &str, disabled: bool) -> Result<bool, UsersError> {
     let path = database(config);
     if mimid_agent_core::users::named_at(&path, name)?.is_none() {
         return Err(UsersError::NoSuchUser(name.to_owned()));
     }
-    WriteGate::of(&path)
-        .with_turn(|| mimid_agent_core::users::set_disabled_at(&path, name, disabled))
-        .await?;
-    Ok(())
+    match writer(config)? {
+        Writer::Here(_lock) => {
+            WriteGate::of(&path)
+                .with_turn(|| mimid_agent_core::users::set_disabled_at(&path, name, disabled))
+                .await?;
+            Ok(false)
+        }
+        Writer::Daemon(at) => {
+            let command = if disabled { "disable" } else { "enable" };
+            ask(config, at, command, &serde_json::json!({ "name": name })).await?;
+            Ok(true)
+        }
+    }
 }
 
 /// `users password <name>`: the user's [`ENROLMENT_CREDENTIAL`] app
 /// password replaced, or made if there is none, in one transaction
-/// (`Credentials::replace`).
+/// (`Credentials::replace`); through a running daemon if one holds the
+/// state directory. The new password as shown.
 ///
 /// # Errors
 ///
-/// [`UsersError::DaemonRunning`], [`UsersError::NoSuchUser`], and the
-/// credential table's.
-pub async fn password(config: &Config, name: &str) -> Result<AppPassword, UsersError> {
-    let _lock = take_lock(config)?;
-    let path = database(config);
-    let (tenant, _) = mimid_agent_core::users::named_at(&path, name)?
+/// [`UsersError::DaemonRunning`], [`UsersError::NoSuchUser`], the
+/// credential table's, and the daemon's.
+pub async fn password(config: &Config, name: &str) -> Result<String, UsersError> {
+    match writer(config)? {
+        Writer::Here(_lock) => Ok(replace_password(&database(config), name)
+            .await?
+            .shown()
+            .to_owned()),
+        Writer::Daemon(at) => {
+            let answer = ask(config, at, "password", &serde_json::json!({ "name": name })).await?;
+            password_of(&answer)
+        }
+    }
+}
+
+/// What `users password` writes, with no daemon or in one.
+pub(crate) async fn replace_password(
+    path: &std::path::Path,
+    name: &str,
+) -> Result<AppPassword, UsersError> {
+    let (tenant, _) = mimid_agent_core::users::named_at(path, name)?
         .ok_or_else(|| UsersError::NoSuchUser(name.to_owned()))?;
-    let credentials = WriteGate::of(&path)
-        .with_turn(|| Credentials::open(&path, &tenant))
+    let credentials = WriteGate::of(path)
+        .with_turn(|| Credentials::open(path, &tenant))
         .await?;
     let (_, password) = credentials.replace(ENROLMENT_CREDENTIAL, "cli").await?;
     Ok(password)
@@ -428,6 +570,130 @@ fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
         )?;
     }
     Ok(())
+}
+
+/// The daemon's side of the commands (bead mimid-vc8m.7.2; the module
+/// documentation): `POST /mimid/users/{add,disable,enable,password}`,
+/// for the plain loopback `listener` only, behind
+/// [`crate::http::operator_guard`], over `roster`.
+pub(crate) fn operator_router(
+    listener: Arc<crate::http::Listener>,
+    roster: Arc<crate::daemon::Roster>,
+) -> axum::Router {
+    use axum::routing::post;
+    axum::Router::new()
+        .route(&format!("{USERS_PATH}/add"), post(post_add))
+        .route(&format!("{USERS_PATH}/disable"), post(post_disable))
+        .route(&format!("{USERS_PATH}/enable"), post(post_enable))
+        .route(&format!("{USERS_PATH}/password"), post(post_password))
+        .with_state(roster)
+        .layer(axum::middleware::from_fn_with_state(
+            listener,
+            crate::http::operator_guard,
+        ))
+}
+
+/// The body of `add`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddBody {
+    name: String,
+    user_uri: String,
+    live_token: String,
+}
+
+/// The body of `disable`, `enable` and `password`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameBody {
+    name: String,
+}
+
+type Roster = axum::extract::State<Arc<crate::daemon::Roster>>;
+
+/// A JSON body, or `400` saying why not.
+type Body<T> = Result<axum::Json<T>, axum::extract::rejection::JsonRejection>;
+
+async fn post_add(axum::extract::State(roster): Roster, body: Body<AddBody>) -> Response {
+    let body = match body {
+        Ok(axum::Json(body)) => body,
+        Err(rejection) => return refusal(StatusCode::BAD_REQUEST, &rejection.body_text()),
+    };
+    if !mimid_agent_core::users::is_user_name(&body.name)
+        || body.name.contains('/')
+        || mimid_agent_core::users::name_of(&body.user_uri) != Some(body.name.as_str())
+        || body.live_token.is_empty()
+    {
+        return answer(Err(UsersError::Name(body.name)));
+    }
+    let added = roster
+        .add_user(&body.name, &body.user_uri, &body.live_token)
+        .await;
+    answer(added.map(|password| serde_json::json!({ "password": password.shown() })))
+}
+
+async fn post_disable(roster: Roster, body: Body<NameBody>) -> Response {
+    set(roster, body, true).await
+}
+
+async fn post_enable(roster: Roster, body: Body<NameBody>) -> Response {
+    set(roster, body, false).await
+}
+
+async fn set(
+    axum::extract::State(roster): Roster,
+    body: Body<NameBody>,
+    disabled: bool,
+) -> Response {
+    match body {
+        Ok(axum::Json(body)) => answer(
+            roster
+                .set_disabled(&body.name, disabled)
+                .await
+                .map(|()| serde_json::json!({})),
+        ),
+        Err(rejection) => refusal(StatusCode::BAD_REQUEST, &rejection.body_text()),
+    }
+}
+
+async fn post_password(axum::extract::State(roster): Roster, body: Body<NameBody>) -> Response {
+    match body {
+        Ok(axum::Json(body)) => answer(
+            roster
+                .password(&body.name)
+                .await
+                .map(|password| serde_json::json!({ "password": password.shown() })),
+        ),
+        Err(rejection) => refusal(StatusCode::BAD_REQUEST, &rejection.body_text()),
+    }
+}
+
+/// `200` with `done`, or the refusal for its error. The error's words
+/// with its sources, which name no secret.
+fn answer(done: Result<serde_json::Value, UsersError>) -> Response {
+    match done {
+        Ok(body) => (StatusCode::OK, axum::Json(body)).into_response(),
+        Err(error) => {
+            let status = match &error {
+                UsersError::Name(_) => StatusCode::BAD_REQUEST,
+                UsersError::NoSuchUser(_) => StatusCode::NOT_FOUND,
+                UsersError::Exists(_) | UsersError::ConfiguredUser => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let mut why = error.to_string();
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                why.push_str(": ");
+                why.push_str(&cause.to_string());
+                source = cause.source();
+            }
+            refusal(status, &why)
+        }
+    }
+}
+
+fn refusal(status: StatusCode, why: &str) -> Response {
+    (status, axum::Json(serde_json::json!({ "error": why }))).into_response()
 }
 
 /// The hub's loopback admin API (mimid-server's `local` module), as

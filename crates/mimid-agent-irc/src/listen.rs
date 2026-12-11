@@ -45,6 +45,84 @@ pub struct IrcFrontEnd {
     users: Vec<Arc<Shared>>,
     /// The lobby, the same as `routes`'.
     lobby: Arc<Lobby>,
+    /// With [`IrcFrontEnd::bind_users`], what a user added later is
+    /// served with: the credential checks and the options.
+    in_process: Option<(Arc<Logins>, IrcOptions)>,
+}
+
+/// The users an IRC front end of the agent's database serves, changed
+/// while it serves ([`IrcFrontEnd::roster`]; docs/design/
+/// multi-user-agent.md §6, bead mimid-vc8m.7.2). A clone is the same
+/// roster.
+#[derive(Clone)]
+pub struct IrcRoster {
+    routes: Arc<Routes>,
+    logins: Arc<Logins>,
+    options: IrcOptions,
+}
+
+impl std::fmt::Debug for IrcRoster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrcRoster").finish_non_exhaustive()
+    }
+}
+
+impl IrcRoster {
+    /// Serves `store`'s user from now on, with `credentials`, tailnet
+    /// identity and REHASH as the front end has them switched on, and
+    /// with `pushes` soju.im/webpush over that user's subscriptions,
+    /// delivered by the task this returns until `stop` becomes true.
+    ///
+    /// # Errors
+    ///
+    /// [`WebPushError`] as [`IrcFrontEnd::enable_web_push`]; the user is
+    /// not added then.
+    pub async fn add(
+        &self,
+        store: Arc<Store>,
+        credentials: Arc<Credentials>,
+        pushes: Option<Arc<mimid_agent_store::push::PushSubscriptions>>,
+        stop: watch::Receiver<bool>,
+    ) -> Result<Option<tokio::task::JoinHandle<()>>, WebPushError> {
+        let push = match pushes {
+            Some(subscriptions) => {
+                Some(Arc::new(crate::webpush::WebPush::new(subscriptions).await?))
+            }
+            None => None,
+        };
+        let shared = in_process(
+            store,
+            credentials,
+            Arc::clone(&self.logins),
+            self.options.clone(),
+            Box::new(ExtNames::default()),
+        );
+        let lobby = self.routes.lobby();
+        if let Some(identity) = lobby.peer_identity() {
+            let _ = shared.peer_identity.set(identity);
+        }
+        if let Some(reload) = lobby.reload() {
+            let _ = shared.reload.set(reload);
+        }
+        let task = push.map(|push| {
+            lobby.enable_web_push(&push.vapid_public);
+            let _ = shared.web_push.set(Arc::clone(&push));
+            tokio::spawn(crate::webpush::run(Arc::clone(&shared), push, stop))
+        });
+        self.routes.add(shared);
+        Ok(task)
+    }
+
+    /// Serves the user of `tenant` no longer: a login of theirs binds no
+    /// connection from now on. The connections already bound are the
+    /// caller's to close (the user's store's connection guards). Whether
+    /// the user was served.
+    pub fn remove(&self, tenant: &mimid_agent_core::Tenant) -> bool {
+        self.routes.remove(|shared| match &shared.agent {
+            Agent::InProcess { store, .. } => store.tenant() == tenant,
+            Agent::Remote(_) => false,
+        })
+    }
 }
 
 impl std::fmt::Debug for IrcFrontEnd {
@@ -295,38 +373,28 @@ impl IrcFrontEnd {
         .await
     }
 
-    /// [`IrcFrontEnd::bind`] for several users of the agent's database,
-    /// each with its store and its credentials (docs/design/
-    /// multi-user-agent.md §5; bead mimid-vc8m.6): a connection is served
-    /// by the store of the user its login names, for its life, and every
-    /// connection of one user by that user's one store. `logins` is the
-    /// database's credential checks, across users. Each user's names are
-    /// in that user's records' `ext["irc"]`.
+    /// [`IrcFrontEnd::bind`] for the users of the agent's database
+    /// (docs/design/multi-user-agent.md §5; beads mimid-vc8m.6,
+    /// mimid-vc8m.7.2), with none yet: the daemon adds each user it runs,
+    /// and removes each it stops, through [`IrcFrontEnd::roster`]. A
+    /// connection is served by the store of the user its login names,
+    /// for its life, and every connection of one user by that user's one
+    /// store. `logins` is the database's credential checks, across users.
+    /// Each user's names are in that user's records' `ext["irc"]`.
     ///
     /// # Errors
     ///
-    /// As [`IrcFrontEnd::bind`], and [`IrcError::NoUsers`] for no user.
+    /// As [`IrcFrontEnd::bind`].
     pub async fn bind_users(
-        users: Vec<(Arc<Store>, Arc<Credentials>)>,
         options: IrcOptions,
         logins: Arc<Logins>,
         tls: Option<Arc<ServerConfig>>,
     ) -> Result<Self, IrcError> {
         let (listener, local_addr, tls) = listen(&options, tls).await?;
-        let shared = users
-            .into_iter()
-            .map(|(store, credentials)| {
-                in_process(
-                    store,
-                    credentials,
-                    Arc::clone(&logins),
-                    options.clone(),
-                    Box::new(ExtNames::default()),
-                )
-            })
-            .collect();
-        let lobby = Arc::new(Lobby::new(&options, logins, None));
-        Self::with_users(listener, local_addr, tls, lobby, shared)
+        let lobby = Arc::new(Lobby::new(&options, Arc::clone(&logins) as _, None));
+        let mut irc = Self::with_users(listener, local_addr, tls, lobby, Vec::new());
+        irc.in_process = Some((logins, options));
+        Ok(irc)
     }
 
     /// [`IrcFrontEnd::bind`], with the names kept in `name_store` rather
@@ -349,7 +417,13 @@ impl IrcFrontEnd {
         let logins = Arc::clone(credentials.logins());
         let lobby = Arc::new(Lobby::new(&options, Arc::clone(&logins) as _, None));
         let shared = in_process(store, credentials, logins, options, name_store);
-        Self::with_users(listener, local_addr, tls, lobby, vec![shared])
+        Ok(Self::with_users(
+            listener,
+            local_addr,
+            tls,
+            lobby,
+            vec![shared],
+        ))
     }
 
     /// The IRC front end outside the agent's process (docs/design/
@@ -413,7 +487,13 @@ impl IrcFrontEnd {
             credentials,
             Agent::Remote(client),
         ));
-        Self::with_users(listener, local_addr, tls, lobby, vec![shared])
+        Ok(Self::with_users(
+            listener,
+            local_addr,
+            tls,
+            lobby,
+            vec![shared],
+        ))
     }
 
     /// The front end over `users` behind `lobby`.
@@ -423,15 +503,27 @@ impl IrcFrontEnd {
         tls: Option<(TcpListener, SocketAddr, TlsAcceptor)>,
         lobby: Arc<Lobby>,
         users: Vec<Arc<Shared>>,
-    ) -> Result<Self, IrcError> {
-        let routes = Routes::new(Arc::clone(&lobby), users.clone()).ok_or(IrcError::NoUsers)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             listener,
             local_addr,
             tls,
-            routes: Arc::new(routes),
+            routes: Arc::new(Routes::new(Arc::clone(&lobby), users.clone())),
             users,
             lobby,
+            in_process: None,
+        }
+    }
+
+    /// The users of a front end made by [`IrcFrontEnd::bind_users`], to
+    /// add and remove while it serves; `None` for one of a single store.
+    #[must_use]
+    pub fn roster(&self) -> Option<IrcRoster> {
+        let (logins, options) = self.in_process.clone()?;
+        Some(IrcRoster {
+            routes: Arc::clone(&self.routes),
+            logins,
+            options,
         })
     }
 
@@ -513,6 +605,7 @@ impl IrcFrontEnd {
     /// [`IrcFrontEnd::serve`]; a second call changes nothing. Without
     /// it `REHASH` says there is no file to read.
     pub fn enable_rehash(&self, reload: Arc<dyn crate::Reload>) {
+        self.lobby.enable_rehash(Arc::clone(&reload));
         for shared in &self.users {
             let _ = shared.reload.set(Arc::clone(&reload));
         }

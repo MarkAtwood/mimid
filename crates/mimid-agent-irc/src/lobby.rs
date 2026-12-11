@@ -53,6 +53,9 @@ pub(crate) struct Lobby {
     /// Tailnet identity, once switched on (docs/design/frontend-auth.md
     /// §4.6).
     peer_identity: OnceLock<Arc<dyn crate::PeerIdentity>>,
+    /// REHASH, once switched on, for a user added later
+    /// ([`crate::IrcRoster::add`]).
+    reload: OnceLock<Arc<dyn crate::Reload>>,
     /// Outside the agent's process, the connection to the agent's status
     /// (decision mimid-1wgh.301); `None` in process.
     agent_status: Option<watch::Receiver<mimid_frontend_client::Status>>,
@@ -71,6 +74,7 @@ impl Lobby {
             pong_within: options.pong_within,
             vapid_public: OnceLock::new(),
             peer_identity: OnceLock::new(),
+            reload: OnceLock::new(),
             agent_status,
         }
     }
@@ -96,6 +100,16 @@ impl Lobby {
         let _ = self.peer_identity.set(identity);
     }
 
+    /// REHASH, if the daemon switched it on.
+    pub(crate) fn reload(&self) -> Option<Arc<dyn crate::Reload>> {
+        self.reload.get().cloned()
+    }
+
+    /// Switches REHASH on; a second call changes nothing.
+    pub(crate) fn enable_rehash(&self, reload: Arc<dyn crate::Reload>) {
+        let _ = self.reload.set(reload);
+    }
+
     /// Outside the agent's process, the agent's status, to follow.
     pub(crate) fn agent_status(&self) -> Option<watch::Receiver<mimid_frontend_client::Status>> {
         self.agent_status.clone()
@@ -119,18 +133,50 @@ impl Lobby {
 /// it is served by that user's `Shared` for its life, so every
 /// connection of one user is served by the same store and sees the same
 /// change feed, as with a bouncer.
+///
+/// The users change while the front end serves: the daemon adds a user
+/// it starts and removes one it stops ([`crate::IrcRoster`]; bead
+/// mimid-vc8m.7.2). A connection already bound keeps its `Shared`; the
+/// daemon closes those of a user it stops through the user's
+/// connection guards.
 pub(crate) struct Routes {
     lobby: Arc<Lobby>,
-    users: Vec<Arc<Shared>>,
+    users: std::sync::RwLock<Vec<Arc<Shared>>>,
 }
 
 impl Routes {
-    /// `lobby` in front of `users`: at least one.
-    pub(crate) fn new(lobby: Arc<Lobby>, users: Vec<Arc<Shared>>) -> Option<Self> {
-        if users.is_empty() {
-            return None;
+    /// `lobby` in front of `users`, which may be none yet.
+    pub(crate) fn new(lobby: Arc<Lobby>, users: Vec<Arc<Shared>>) -> Self {
+        Self {
+            lobby,
+            users: std::sync::RwLock::new(users),
         }
-        Some(Self { lobby, users })
+    }
+
+    fn users(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<Shared>>> {
+        self.users
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn users_mut(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<Shared>>> {
+        self.users
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Serves `shared`'s user from now on.
+    pub(crate) fn add(&self, shared: Arc<Shared>) {
+        self.users_mut().push(shared);
+    }
+
+    /// Serves the user `is_it` picks no longer: a login of theirs binds
+    /// nothing from now on. Whether there was one.
+    pub(crate) fn remove(&self, is_it: impl Fn(&Shared) -> bool) -> bool {
+        let mut users = self.users_mut();
+        let before = users.len();
+        users.retain(|shared| !is_it(shared));
+        users.len() != before
     }
 
     /// Where a connection starts.
@@ -143,7 +189,7 @@ impl Routes {
     /// this front end does not run (a user disabled since the start, or
     /// none) is no login here.
     pub(crate) fn route(&self, login: &Login) -> Option<Arc<Shared>> {
-        self.users
+        self.users()
             .iter()
             .find(|shared| shared.serves(login))
             .cloned()
@@ -155,7 +201,7 @@ impl Routes {
     /// then says whose the connection is.
     pub(crate) fn only(&self, matched: &crate::PeerName) -> Option<Arc<Shared>> {
         let _ = matched;
-        match self.users.as_slice() {
+        match self.users().as_slice() {
             [only] => Some(Arc::clone(only)),
             _ => None,
         }
@@ -164,6 +210,6 @@ impl Routes {
     /// Whether this front end serves exactly one user, so a matched
     /// tailnet node could be let in ([`Routes::only`]).
     pub(crate) fn serves_one(&self) -> bool {
-        self.users.len() == 1
+        self.users().len() == 1
     }
 }

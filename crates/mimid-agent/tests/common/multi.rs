@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 
 use crate::common::irc::Irc;
 use crate::common::{ALICE, BOB, Server};
+use tokio_tungstenite::tungstenite;
 
 /// The configuration of a daemon of every user of its table: no
 /// `user_uri`, no `token_file`, and `extra` after the rest.
@@ -92,6 +93,7 @@ pub async fn enrol(server: &Server, dir: &Path, users: &[&str]) -> Vec<Enrolled>
 /// A daemon of several users serving in a task.
 pub struct Multi {
     pub addr: SocketAddr,
+    pub https: Option<SocketAddr>,
     pub irc: Option<SocketAddr>,
     pub state_dir: PathBuf,
     pub alice: Arc<Store>,
@@ -109,6 +111,7 @@ impl Multi {
         let bob = daemon.store_of(BOB).map(Arc::clone);
         let users = daemon.stores().count();
         let addr = daemon.local_addr().unwrap();
+        let https = daemon.https_addr();
         let irc = daemon.irc_addr();
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(daemon.serve(async move {
@@ -116,6 +119,7 @@ impl Multi {
         }));
         Self {
             addr,
+            https,
             irc,
             state_dir: config.state_dir.clone(),
             alice,
@@ -168,4 +172,51 @@ pub async fn irc_answer(addr: SocketAddr, password: &str, nick: &str) -> String 
     irc.until("001 or 464", |m| m.command == "001" || m.command == "464")
         .await
         .command
+}
+
+/// Serves `server`'s loopback admin API (`mimid_server::local::router`)
+/// on a port of its own, requiring `token` if given: what `[provider]
+/// admin` names. Its address.
+pub async fn serve_admin(server: &Server, token: Option<&str>) -> SocketAddr {
+    let token = token.map(|t| mimid_server::local::LocalToken::try_from(t.to_owned()).unwrap());
+    let app = mimid_server::local::router(Arc::clone(&server.hub), server.store.clone(), token);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+/// A JMAP WebSocket.
+pub type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a JMAP WebSocket at `base` with `credential`: the socket, or
+/// the HTTP response it was refused with.
+pub async fn websocket(
+    base: &str,
+    credential: &str,
+) -> Result<Socket, Box<tungstenite::http::Response<Option<Vec<u8>>>>> {
+    let url = base.replacen("http://", "ws://", 1) + "/jmap/ws";
+    let request = tungstenite::http::Request::builder()
+        .uri(&url)
+        .header(
+            "Host",
+            url.trim_start_matches("ws://").split('/').next().unwrap(),
+        )
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        )
+        .header("Sec-WebSocket-Protocol", "jmap")
+        .header("Authorization", format!("Bearer {credential}"))
+        .body(())
+        .unwrap();
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tungstenite::Error::Http(response)) => Err(response),
+        Err(other) => panic!("the WebSocket failed otherwise: {other}"),
+    }
 }

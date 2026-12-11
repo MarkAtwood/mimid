@@ -609,8 +609,12 @@ impl Unregistered {
         };
         let place = match shared.admit_connection() {
             Ok(place) => place,
-            Err(crate::conn::CapReached(max)) => {
+            Err(crate::conn::NotAdmitted::CapReached(max)) => {
                 self.close(&format!("Too many user connections ({max})"));
+                return;
+            }
+            Err(crate::conn::NotAdmitted::Stopped) => {
+                self.close("the operator stopped this user");
                 return;
             }
         };

@@ -331,7 +331,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 pub use command::MAX_LIST_CATALOGUE;
-pub use listen::IrcFrontEnd;
+pub use listen::{IrcFrontEnd, IrcRoster};
 pub use monitor::MAX_MONITOR;
 pub use sasl::MECHANISMS as SASL_MECHANISMS;
 pub use webpush::{PAD_TO as PUSH_PAD_TO, TTL_SECONDS as PUSH_TTL_SECONDS, WebPushError};
@@ -512,9 +512,6 @@ pub enum IrcError {
         #[source]
         source: std::io::Error,
     },
-    /// [`IrcFrontEnd::bind_users`] was given no user.
-    #[error("the IRC front end has no user to serve")]
-    NoUsers,
     /// Outside the agent's process: the first connection to the agent's
     /// front-end socket failed ([`IrcFrontEnd::connect`]).
     #[error("connecting to the agent")]

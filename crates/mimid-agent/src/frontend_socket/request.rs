@@ -35,10 +35,12 @@ use mimid_agent_store::action::{
 use mimid_agent_store::api::StoreApi;
 use mimid_agent_store::catalogue::CatalogueRecord;
 use mimid_agent_store::credentials::scram::{ScramError, ServerFirst};
-use mimid_agent_store::credentials::{CredentialId, Login};
+use mimid_agent_store::credentials::{CredentialId, Credentials, Login};
 use mimid_agent_store::projection::{self, HiddenRooms, Kind, Projected, WireRecord};
 use mimid_agent_store::record::{Message as StoreMessage, MessageExpiry as StoreExpiry};
-use mimid_agent_store::{Boot, Change as StoreChange, Direction as StoreDirection, Point, State};
+use mimid_agent_store::{
+    Boot, Change as StoreChange, Direction as StoreDirection, Point, State, Store,
+};
 use mimid_frontend::cbor::{self, Value};
 use mimid_frontend::result::{
     ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryEntry,
@@ -183,6 +185,11 @@ struct ScramSessions {
 /// What a connection's requests share once its hello has passed.
 pub(super) struct Ctx {
     pub(super) shared: Arc<Shared>,
+    /// The store of the one user the agent ran when the hello was
+    /// answered: the connection's for its life.
+    pub(super) store: Arc<Store>,
+    /// That user's credentials.
+    pub(super) credentials: Arc<Credentials>,
     pub(super) tx: mpsc::Sender<AgentMessage>,
     /// The credential the hello presented.
     pub(super) login: Login,
@@ -212,16 +219,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Ctx {
     pub(super) fn new(
         shared: Arc<Shared>,
+        (store, credentials): (Arc<Store>, Arc<Credentials>),
         tx: mpsc::Sender<AgentMessage>,
         login: Login,
         front_end: String,
         instance: String,
         source: IpAddr,
     ) -> Self {
-        let boot = shared.store.boot();
+        let boot = store.boot();
         let seen = BTreeSet::from([login.id]);
         Self {
             shared,
+            store,
+            credentials,
             tx,
             login,
             front_end,
@@ -276,7 +286,7 @@ impl Ctx {
             let gone: Vec<CredentialId> = seen
                 .iter()
                 .copied()
-                .filter(|id| !self.shared.credentials.is_active(*id))
+                .filter(|id| !self.credentials.is_active(*id))
                 .collect();
             for id in &gone {
                 seen.remove(id);
@@ -299,13 +309,13 @@ impl Ctx {
     /// store's user (docs/design/multi-user-agent.md §3), as the agent's
     /// own front ends hold theirs.
     fn bound(&self, login: &Login) -> bool {
-        login.tenant() == Some(self.shared.store.tenant())
+        login.tenant() == Some(self.store.tenant())
     }
 
     fn note_login(&self, login: &Login, source: IpAddr) {
         lock(&self.seen).insert(login.id);
-        self.shared.credentials.limiter().succeeded(source);
-        self.shared.credentials.note_used(
+        self.credentials.limiter().succeeded(source);
+        self.credentials.note_used(
             login.id,
             &format!("{} {} {source}", self.front_end, self.instance),
         );
@@ -320,7 +330,7 @@ impl Ctx {
     /// Counts a failed login of a front end's user from `source` and
     /// waits the source's delay (docs/design/frontend-auth.md §7.1).
     async fn login_failed(&self, source: IpAddr, mechanism: &'static str, name: Option<&str>) {
-        let failure = self.shared.credentials.limiter().failed(source, name);
+        let failure = self.credentials.limiter().failed(source, name);
         if failure.slowing_starts {
             tracing::warn!(
                 name: "agent_login_slowed",
@@ -355,7 +365,7 @@ pub(super) async fn run(ctx: &Ctx, id: u64, op: Op) {
         op => {
             let is_action = is_store_action(&op);
             let reply = answer(ctx, op).await;
-            if is_action && let Err(error) = ctx.shared.store.save().await {
+            if is_action && let Err(error) = ctx.store.save().await {
                 tracing::warn!(
                     name: "frontend_save_failed",
                     error = &error as &dyn std::error::Error,
@@ -590,7 +600,7 @@ fn record_type(kind: Kind) -> Option<RecordType> {
 /// then `Loaded` with the sequence number read before them, so a change
 /// published since is sent again by `Subscribe`, never missed.
 async fn load(ctx: &Ctx, id: u64) {
-    let store = &ctx.shared.store;
+    let store = &ctx.store;
     let hidden = store.hidden_rooms().await;
     let seq = store.last_seq();
     let records: Vec<RecordEntry> = {
@@ -648,7 +658,7 @@ async fn subscribe(ctx: &Ctx, id: u64, from: u64) {
         .await;
         return;
     }
-    let store = &ctx.shared.store;
+    let store = &ctx.store;
     // Before reading the log, so nothing published in between is missed.
     let mut ticks = store.subscribe();
     let backlog = if from > store.last_seq() {
@@ -762,9 +772,9 @@ async fn send_changes(ctx: &Ctx, changes: Vec<(u64, StoreChange)>) {
     if changes.is_empty() {
         return;
     }
-    let hidden = ctx.shared.store.hidden_rooms().await;
+    let hidden = ctx.store.hidden_rooms().await;
     let frames: Vec<Changed> = {
-        let state = ctx.shared.store.state();
+        let state = ctx.store.state();
         changes
             .iter()
             .filter_map(|(seq, change)| changed(&state, &hidden, *seq, change))
@@ -830,7 +840,7 @@ async fn names_hidden(ctx: &Ctx, op: &Op) -> bool {
         | Op::JoinCatalogueRoom { uri }
         | Op::ForgetCatalogueRoom { uri } => {
             // A room named by its URI (decision mimid-1wgh.345 item 6).
-            return ctx.shared.store.hidden_rooms().await.has_catalogue(uri);
+            return ctx.store.hidden_rooms().await.has_catalogue(uri);
         }
         Op::Send {
             room, in_reply_to, ..
@@ -860,8 +870,8 @@ async fn names_hidden(ctx: &Ctx, op: &Op) -> bool {
     {
         return false;
     }
-    let hidden = ctx.shared.store.hidden_rooms().await;
-    let state = ctx.shared.store.state();
+    let hidden = ctx.store.hidden_rooms().await;
+    let state = ctx.store.state();
     let room_hidden = |key: &str| {
         state
             .rooms
@@ -985,7 +995,7 @@ fn fit(messages: Vec<HistoryEntry>, direction: Direction) -> (Vec<HistoryEntry>,
     reason = "one arm per request type, each a few lines: the table of the module documentation"
 )]
 async fn answer(ctx: &Ctx, op: Op) -> Reply {
-    let store = &ctx.shared.store;
+    let store = &ctx.store;
     if names_hidden(ctx, &op).await {
         return Err(not_found("room or record"));
     }
@@ -1074,7 +1084,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
         Op::Service { text } => {
             let lines = mimid_agent_store::service::run_for_socket(
                 Arc::clone(store),
-                Some(Arc::clone(&ctx.shared.credentials)),
+                Some(Arc::clone(&ctx.credentials)),
                 &format!("{} ({})", ctx.front_end, ctx.login.name),
                 &format!(
                     "{} via mimid-agent {}",
@@ -1098,7 +1108,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             // a user other than this socket's store's is none here, as in
             // the agent's own front ends (§3), until front-end sessions
             // serve several (bead mimid-g7qi).
-            let logins = Arc::clone(ctx.shared.credentials.logins());
+            let logins = Arc::clone(ctx.credentials.logins());
             let name =
                 mimid_agent_store::credentials::login_name(secret.expose()).map(str::to_owned);
             let login =
@@ -1143,8 +1153,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 }
                 let first = ctx
                     .shared
-                    .credentials
-                    .logins()
+                    .logins
                     .scram_start(&client_first)
                     .map_err(|e| refused(ErrorCode::InvalidArguments, e.to_string()))?;
                 scram.next += 1;
@@ -1180,8 +1189,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             };
             match ctx
                 .shared
-                .credentials
-                .logins()
+                .logins
                 .scram_finish(&open.first, client_final.expose())
                 .and_then(|(login, last)| {
                     if ctx.bound(&login) {
@@ -1752,7 +1760,7 @@ async fn blob_put(ctx: &Ctx, upload: Option<u64>, data: Vec<u8>, last: bool) -> 
         }
         uploads.open.remove(&number).unwrap_or_default()
     };
-    match StoreApi::blob_put(&*ctx.shared.store, &content).await {
+    match StoreApi::blob_put(&*ctx.store, &content).await {
         Ok(info) => Ok(Some(
             BlobInfo {
                 blob_id: info.id.as_str().to_owned(),

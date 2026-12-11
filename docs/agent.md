@@ -103,7 +103,7 @@ The agent stores each credential, the agent token included, as a SCRAM-SHA-256 v
 
 ## Several users
 
-One agent can hold the keys of several users of the same provider, each a row of the `users` table in `mimid.sqlite` rather than a state directory of its own (design: docs/design/multi-user-agent.md). Leave `user_uri` and `token_file` out of the configuration and the agent runs every enabled user of that table: each with its own live-stream connection (the token is in the user's row), sync loop, expiry and KeyPackage top-up, all under the one `lock`. The users are read at start; one added, disabled or removed while the agent runs takes effect at the next start. A database with no enabled user is refused at start. With `user_uri` and `token_file` set, the agent runs that one user exactly as before.
+One agent can hold the keys of several users of the same provider, each a row of the `users` table in `mimid.sqlite` rather than a state directory of its own (design: docs/design/multi-user-agent.md). Leave `user_uri` and `token_file` out of the configuration and the agent runs every enabled user of that table: each with its own live-stream connection (the token is in the user's row), sync loop, expiry and KeyPackage top-up, all under the one `lock`. The users are read at start, and the `users` commands change them while the agent runs ([Enrolling users](#enrolling-users)): a user added or enabled is started at once, and one disabled is stopped and its connections closed. A database with no enabled user is refused at start. With `user_uri` and `token_file` set, the agent runs that one user exactly as before.
 
 The listeners are shared, and the login picks the user:
 
@@ -111,7 +111,7 @@ The listeners are shared, and the login picks the user:
 - Every connection of one user, IRC or JMAP, is served by that user's one store, so a message sent from one client appears on the user's others at once, as with a bouncer.
 - The agent token in `agent-token` is the operator's. While the database has exactly one enabled user it is that user's login too, as before; with several it is no user's, and JMAP and IRC refuse it. `/msg *mimid` and JMAP's system Chat speak for the user who logged in.
 - A Tailscale node (`[tailnet] identity`) names no user, so it logs in to IRC only while the agent runs one.
-- The front-end socket (`[frontend]`) serves an agent of one user: with several, it refuses every hello, saying how many users the agent runs (bead mimid-g7qi).
+- The front-end socket (`[frontend]`) serves an agent of one user: with several (or none, after the last is disabled), it refuses every hello, saying how many users the agent runs (bead mimid-g7qi). A connection admitted while one user ran stays that user's until the user is stopped.
 - The Web Push subscriptions are each user's; the VAPID key is one for the agent, in the global table `push_server_keys`.
 - `app-password` needs `user_uri`: with several users, each manages their own app passwords from their client (`*mimid` or the system Chat), and the operator gives a user a new one with `users password` ([Enrolling users](#enrolling-users)). `rotate-token` works either way.
 - `dump state`, `dump <table>` and `danger out-of-sync` take `--user <name>`. With several users `dump state` and `danger out-of-sync` need it; `dump <table> --user <name>` writes only that user's rows of a table keyed by user. `dump users` lists the users without their live-stream tokens or salts.
@@ -122,7 +122,7 @@ Each user may have at most `connections_per_user` (16 unless set) long-lived con
 
 ### Enrolling users
 
-The operator enrols, disables and lists the users from the command line, with the agent stopped (design: docs/design/multi-user-agent.md §6):
+The operator enrols, disables and lists the users from the command line, with the agent running or stopped (design: docs/design/multi-user-agent.md §6):
 
 ```sh
 mimid-agent <config.toml> users add <name>       # account on the hub, MLS identity, KeyPackages; prints an app password once
@@ -137,7 +137,9 @@ mimid-agent <config.toml> users password <name>  # a new app password; the one b
 - `users list` counts, for each user, the rows of `messages`, the rooms not left, and the octets of the blob files the user's records name, as of the user's last save. A blob two users name counts for each, so the column does not add up to the size of `blobs/`; an upload no message names yet is no user's.
 - `users disable` keeps every row of the user's and refuses every credential of theirs; the daemon does not run a disabled user. `users enable` undoes it.
 - `users password` replaces the user's `enrolment` app password with a new one, shown once, in one step: the old one stops working as the new one is made, and a failure changes nothing. The app passwords the user made from a client are kept.
-- Every command but `list` takes the state directory's `lock`, so it is refused while the agent runs: stop the agent, run the command, start it again. Having a running agent take each change at once, without a restart, is bead mimid-vc8m.7.2; `users remove` is bead mimid-vc8m.7.3. `list` only reads, and runs beside the agent.
+- With the agent stopped, every command but `list` takes the state directory's `lock` and writes the database itself.
+- With the agent running, the command asks it, at the configuration's `listen` address (`POST /mimid/users/<command>` on the loopback listener, with the agent token from `agent-token`), and the agent makes the change and answers once it has taken effect: `add` (the hub's account is still made by the command, which reads `[provider]`; the agent writes the row, makes the MLS identity and KeyPackages and the app password) and `enable` start the user's live stream, sync, expiry and KeyPackage top-up and let it log in over IRC and JMAP at once; `disable` refuses its logins, closes its open IRC connections, JMAP WebSockets and EventSource streams (IRC clients get `ERROR :Closing Link: ... (the operator stopped this user)`), waits for its requests in flight, stops its loops and live stream, and saves its records. When `disable` returns, nothing of the agent's touches the user's rows. The other users are not affected. A `listen` with port 0, or none, gives no address to ask, and the command is refused while the agent runs. An `enable` whose start fails leaves the user disabled. `users remove` is bead mimid-vc8m.7.3. `list` only reads, and runs beside the agent.
+- The agent's endpoint takes the agent token only: an app password is refused, even its own user's, and the endpoint is not served on `[jmap] listen_tls`.
 - The commands are for an agent of its users table: with `user_uri` set they are refused.
 
 ## Setting up a client
