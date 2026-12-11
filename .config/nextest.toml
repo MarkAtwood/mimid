@@ -1,0 +1,16 @@
+# cargo-nextest settings for the workspace (AGENTS.md "Build and test").
+#
+# The tests wait on events, never on clocks (bead mimid-67e0), so a
+# wait whose event never comes hangs. libtest only prints "has been
+# running for over 60 seconds" and waits forever; two such hangs in one
+# day sat for an hour each before anyone saw them. Here a test still
+# running after ten periods is killed and reported as TIMEOUT by name,
+# and the rest of the run carries on.
+#
+# Ten minutes is a hang bound, not a deadline: the slowest test takes
+# seconds, and a loaded machine (load ~150 has been seen) slows it by
+# a factor, not by minutes. Nothing in the suite is timed against it.
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 10 }
+fail-fast = false

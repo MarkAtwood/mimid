@@ -70,10 +70,13 @@ jobs:
     # 10 to 15 minutes, almost all of it the build, so 45 says the
     # signal never came and cannot be read as a slow runner. Nothing in
     # the suite is timed against it. Without it the default applies,
-    # which is six hours, and a hung test binary spends them all and
-    # names nothing (bead mimid-67e0).
+    # which is six hours. Within the job, nextest kills a single test
+    # after ten minutes and names it (.config/nextest.toml; bead
+    # mimid-67e0).
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --workspace --all-features
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --locked --workspace --all-features
+      - run: cargo test --locked --workspace --all-features --doc

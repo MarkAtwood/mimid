@@ -132,6 +132,14 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
   for an agent waiting on its own shell: wait for the harness's
   notice, never a `pgrep -f` loop, which matches its own command line
   and never ends.
+- **A hang is noticed in minutes, not hours.** `cargo nextest run`
+  kills a test that runs past ten minutes (`.config/nextest.toml`), but
+  an agent running any long check also watches its log (the Monitor
+  tool) for nextest's `SLOW` line or libtest's "has been running for
+  over 60 seconds", and on one looks at the process: a test in a futex
+  wait at no CPU is a hang, and is acted on then, not when the run
+  ends. Two hangs on 2026-12-10 sat an hour each while their agent
+  waited for an exit notice.
 
 ## Rust conventions
 
@@ -211,7 +219,8 @@ typos
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo hack check --workspace --feature-powerset --depth 2 --no-dev-deps
 RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc --workspace --no-deps --all-features
-cargo test --workspace --all-features
+cargo nextest run --workspace --all-features
+cargo test --workspace --all-features --doc
 for d in tools/interop/{chat,seed,didwebvh-controller,haven/probe,haven/live/driver,haven/latency/alice,haven/room-policy,haven/unicode}; do
   cargo check --manifest-path "$d/Cargo.toml" --all-targets || break
 done

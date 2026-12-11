@@ -88,7 +88,8 @@ mimid supports the latest stable Rust only.
 
 ```bash
 cargo build --workspace
-cargo test --workspace --all-features
+cargo nextest run --workspace --all-features   # cargo install cargo-nextest
+cargo test --workspace --all-features --doc
 ```
 
 The checks CI runs are in `.github/workflows/ci.yml`. Tests are fully offline.
