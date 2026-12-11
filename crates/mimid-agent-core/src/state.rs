@@ -920,16 +920,7 @@ impl StateDir {
                 }
             }
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&self.path)
-        {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(state_io(&self.path, "create", error)),
-        }
+        create_database_file(&self.path).map_err(|e| state_io(&self.path, "create", e))?;
         private_file(&self.path, self.world_access)?;
         let connection =
             Connection::open(&self.path).map_err(|e| self.database_error("opening", e))?;
@@ -1160,6 +1151,32 @@ pub fn mark_out_of_sync(
     });
     held.out_of_sync = Some((epoch, reason.to_owned()));
     serde_json::to_string(&state)
+}
+
+/// Makes the database file at `path`, mode 0600, if there is none, so that
+/// SQLite never makes it with wider permissions; its `-wal` and `-shm`
+/// files take the file's.
+///
+/// An existing file is not opened, not even to be closed again: closing
+/// any descriptor of a file drops every POSIX lock the process has on it
+/// (fcntl(2)), SQLite's own among them, and another process's last
+/// connection then takes the database for unused and deletes the
+/// write-ahead log under this one's (<https://sqlite.org/howtocorrupt.html>
+/// section 2.2). Nothing in the agent opens the file but SQLite and this.
+///
+/// # Errors
+///
+/// The file system's.
+pub fn create_database_file(path: &Path) -> std::io::Result<()> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// What the `agent_state` row says, as JSON a dump writes (bead

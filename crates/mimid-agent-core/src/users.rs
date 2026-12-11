@@ -575,7 +575,7 @@ fn write_at(
     path: &std::path::Path,
     change: impl FnOnce(&Connection) -> Result<Tenant, SingleUserError>,
 ) -> Result<Tenant, crate::AgentError> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let state = |detail: String, source: Option<std::io::Error>| crate::AgentError::State {
         path: path.to_owned(),
         detail,
@@ -593,12 +593,7 @@ fn write_at(
             .create(parent)
             .map_err(|e| state("cannot create its directory".to_owned(), Some(e)))?;
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| state("cannot create".to_owned(), Some(e)))?;
+    crate::create_database_file(path).map_err(|e| state("cannot create".to_owned(), Some(e)))?;
     let connection = Connection::open(path).map_err(|e| database("opening", e))?;
     connection
         .busy_timeout(crate::state::BUSY_TIMEOUT)

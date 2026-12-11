@@ -280,7 +280,9 @@ pub use provider::{
 };
 pub use server_tls::ServerTls;
 pub use state::RoomStatus;
-pub use state::{DATABASE_FILE, SCHEMA_VERSION, describe_state, mark_out_of_sync};
+pub use state::{
+    DATABASE_FILE, SCHEMA_VERSION, create_database_file, describe_state, mark_out_of_sync,
+};
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]
 pub use stream::{HeldRequest, Reconnection};
