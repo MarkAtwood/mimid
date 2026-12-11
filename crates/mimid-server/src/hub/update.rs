@@ -75,24 +75,42 @@
 //! valid and allowed Commit (decision mimid-1wgh.6.5). A refusal or failure
 //! after the merge rebuilds the room from its stored state.
 //!
-//! For proposals, `proposalOrCommit` and then each `moreProposals` entry:
+//! For proposals, every pending one of which the next Commit must include
+//! (protocol-07 §2; decision mimid-1wgh.6.5), so that the hub refuses on
+//! arrival what no Commit could include (bead mimid-hehk.46):
 //!
-//! 4. [`Observer::process_proposal`](mimi_mls::observer::Observer::process_proposal) validates and stores it.
-//! 5. The `From` domain must be the domain of `proposalOrCommit`'s sender.
-//! 6. Room policy must allow each proposal, with its sender as the actor
+//! 4. The request may not take the epoch's pending proposals past
+//!    [`MAX_PENDING_PROPOSALS`] (INVENTED, NOT FROM SPEC; decision
+//!    mimid-1wgh.376). Then, for `proposalOrCommit` and each
+//!    `moreProposals` entry:
+//! 5. [`Observer::process_proposal`](mimi_mls::observer::Observer::process_proposal) validates and stores it.
+//! 6. The `From` domain must be the domain of `proposalOrCommit`'s sender.
+//! 7. An AppDataUpdate's fields must be within the hub's limits, as a
+//!    Commit's are (bead mimid-1wgh.52.2).
+//! 8. Room policy must allow each proposal, with its sender as the actor
 //!    ([`policy::authorize_proposal`]).
-//! 7. An AppDataUpdate must keep the epoch's pending proposals valid under
+//! 9. An AppDataUpdate must keep the epoch's pending proposals valid under
 //!    mls-extensions-11 §4.7, since they all go into the next Commit
 //!    (protocol-07 §3.5) and a committer refuses to commit an invalid one
 //!    (decision mimid-1wgh.4.65): its component must be one the hub's
 //!    AppDataUpdate logic knows ([`components::is_known_component`]), a
 //!    remove needs data present, and no component may get two removes, or
 //!    a remove and an update, across the pending proposals and the request
-//!    (bead mimid-1wgh.6.73).
-//! 8. In one transaction the request is logged, every proposal is stored
-//!    as pending with its `hub_accepted_time`, and one FanoutMessage
-//!    carrying them all, as received, is enqueued for the member domains
-//!    and the origin (protocol-07 §5.5).
+//!    (bead mimid-1wgh.6.73). A `safe_aad` update must decode, and in a
+//!    franked room, or with [`super::HubRequirements::franking`], keep
+//!    frank_aad, as a Commit must (decision mimid-1wgh.4.76.2), judged by
+//!    [`Observer::proposed_required_safe_aad`](mimi_mls::observer::Observer::proposed_required_safe_aad).
+//!
+//! Then, for the request as a whole:
+//!
+//! 10. Room policy must allow its proposals together with the pending
+//!     ones ([`policy::authorize_pending`]): one participant-list change
+//!     per user, and an Add of a client of an unlisted user only with its
+//!     proposer's list addition of the user.
+//! 11. In one transaction the request is logged, every proposal is stored
+//!     as pending with its `hub_accepted_time`, and one FanoutMessage
+//!     carrying them all, as received, is enqueued for the member domains
+//!     and the origin (protocol-07 §5.5).
 //!
 //! A refusal after a proposal was stored rebuilds the room from its stored
 //! state. Every refusal is `notAllowed` (decision mimid-1wgh.6.55), with
@@ -141,6 +159,12 @@
 //!   and answers every later request for it as for a room not hosted
 //!   here. This is how a room ends that its creator left after an invite
 //!   was refused.
+//! - A proposal is judged with the epoch's pending ones only by the checks
+//!   above. Others that no Commit could include are still accepted and
+//!   stop the room's Commits until an operator steps in: two Removes of one
+//!   leaf, an Update with a Remove of its leaf, an Update reusing an
+//!   encryption key, Adds past `max_clients` (bead mimid-hehk.46, its
+//!   later steps).
 //! - The hub never staples proposals to an external Commit (decision
 //!   mimid-1wgh.6.4), so `externalProposals` in its fanout is always
 //!   empty.
@@ -162,12 +186,14 @@ use std::sync::Arc;
 
 use mimi_mls::member::Sender;
 use mimi_mls::observer::{
-    CommitDetail, ExternalReceiverKey, Observed, ProposalDetail, ProposalKind as MlsProposal,
+    CommitDetail, ExternalReceiverKey, Observed, Observer, ProposalDetail,
+    ProposalKind as MlsProposal,
 };
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{
     MLSMessage, ProposalRef, RatchetTreeOption, RatchetTreePresence, Welcome, WireFormat,
 };
+use mimi_protocol::component_id::FRANK_AAD;
 use mimi_protocol::{
     FanoutEvent, FanoutMessage, GroupInfoOption, HandshakeBundle, UpdateRequest, UpdateResult,
     UpdateRoomResponse, Utf8String,
@@ -182,7 +208,7 @@ use super::refusal::Reason;
 use super::registry::{Entry, Held, RoomFacts};
 use super::room::{self, GROUP_INFO_MESSAGE_HEADER};
 use super::state::{identity_domain, member_domains, room_state};
-use super::{Hub, HubError, PendingAppData, Room, group_info, restore_room};
+use super::{Hub, HubError, MAX_PENDING_PROPOSALS, PendingAppData, Room, group_info, restore_room};
 use crate::config::Domain;
 use crate::store::{EpochSnapshot, EventKind, NewEvent, OutboxEntry};
 use mimi_protocol::components;
@@ -356,6 +382,7 @@ async fn update_room(
         Write::Commit { new_epoch, .. } => {
             room.pending.clear();
             room.app_data = PendingAppData::default();
+            room.policy_pending.clear();
             tracing::info!(
                 name: "commit_accepted",
                 room_id,
@@ -368,11 +395,13 @@ async fn update_room(
         Write::Proposals {
             references,
             app_data,
+            policy_pending,
             ..
         } => {
             let count = references.len();
             room.pending.extend(references);
             room.app_data = app_data;
+            room.policy_pending.extend(policy_pending);
             tracing::info!(
                 name: "proposals_accepted",
                 room_id,
@@ -683,6 +712,9 @@ enum Write {
         references: Vec<ProposalRef>,
         /// The epoch's pending AppDataUpdate operations with these added.
         app_data: PendingAppData,
+        /// These proposals as room policy sees them, in order, to append
+        /// to [`Room::policy_pending`].
+        policy_pending: Vec<Proposal>,
     },
 }
 
@@ -1194,7 +1226,7 @@ fn welcome_fanout(
     .map_err(HubError::Encode)
 }
 
-/// Runs the proposal steps 3 to 6 of the module documentation.
+/// Runs the proposal steps 3 to 10 of the module documentation.
 fn stage_proposals(
     hub: &Hub,
     room: &mut Room,
@@ -1227,8 +1259,21 @@ fn stage_proposals(
             );
         }
     };
-    let mut references = Vec::with_capacity(1 + more_proposals.len());
+    // INVENTED, NOT FROM SPEC: decision mimid-1wgh.376; bead mimid-hehk.46.
+    let count = 1 + more_proposals.len();
+    if room.pending.len().saturating_add(count) > MAX_PENDING_PROPOSALS {
+        return refuse(
+            room_id,
+            "too many proposals are pending in this epoch",
+            Reason::TooManyPendingProposals,
+            false,
+        );
+    }
+    // Decision mimid-1wgh.4.76.2, as stage_commit applies it.
+    let franked = room::is_franked(&room.observer)? || hub.requirements.franking;
+    let mut references = Vec::with_capacity(count);
     let mut app_data = room.app_data.clone();
+    let mut policy_pending = Vec::with_capacity(count);
     for (index, message) in iter::once(proposal).chain(more_proposals).enumerate() {
         // Every proposal before this one is stored in the Observer.
         let stored = index > 0;
@@ -1266,6 +1311,28 @@ fn stage_proposals(
                 room_id,
                 "From domain is not the proposer's domain",
                 Reason::FromDomainMismatch,
+                true,
+            );
+        }
+        // Bead mimid-1wgh.52.2, as stage_commit applies it: a Commit that
+        // includes a field over the limit is refused, and this proposal
+        // would be in every one (bead mimid-hehk.46).
+        if let ProposalKind::AppDataUpdate {
+            component_id,
+            op: AppDataOp::Update(bytes),
+        } = &kind
+            && let Err(too_long) = hub.limits.component(*component_id, bytes, false)
+        {
+            tracing::debug!(
+                room_id,
+                index,
+                error = &too_long as &dyn std::error::Error,
+                "proposal refused: a field is over the size limit"
+            );
+            return refuse(
+                room_id,
+                "a field is over this hub's size limit",
+                Reason::FieldTooLong,
                 true,
             );
         }
@@ -1316,6 +1383,30 @@ fn stage_proposals(
                     true,
                 );
             }
+            // Decision mimid-1wgh.4.76.2: a Commit that stops requiring
+            // frank_aad in a franked room is refused, and this proposal
+            // would be in every one; one whose list does not decode makes
+            // every Commit invalid (bead mimid-hehk.46).
+            match Observer::proposed_required_safe_aad(*component_id, update.as_deref()) {
+                Ok(Some(required)) if franked && !required.contains(&FRANK_AAD) => {
+                    return refuse(
+                        room_id,
+                        "a proposal stops requiring frank_aad",
+                        Reason::FrankAadDropped,
+                        true,
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return refuse_with(
+                        room_id,
+                        "a proposal is not valid MLS",
+                        Reason::of_mls(&error),
+                        &error,
+                        true,
+                    );
+                }
+            }
             app_data.record(*component_id, remove);
         }
         let Some(reference) = detail.reference else {
@@ -1327,6 +1418,26 @@ fn stage_proposals(
             );
         };
         references.push(reference);
+        policy_pending.push(Proposal {
+            kind,
+            origin: Origin::ByReference(sender),
+        });
+    }
+    // protocol-07 §2: the next Commit must include these with the pending
+    // ones (decision mimid-1wgh.6.5); bead mimid-hehk.46.
+    if let Err(denied) = policy::authorize_pending(&state, &room.policy_pending, &policy_pending) {
+        tracing::debug!(
+            room_id,
+            denied = &denied as &dyn std::error::Error,
+            "proposal refused by room policy with the pending proposals"
+        );
+        return refuse_with(
+            room_id,
+            "a proposal is refused by room policy",
+            Reason::of_policy(&denied),
+            &denied,
+            true,
+        );
     }
 
     // Bug mimid-7n7n.35, decision mimid-1wgh.244: after the room's last event.
@@ -1358,6 +1469,7 @@ fn stage_proposals(
                 .collect(),
             references,
             app_data,
+            policy_pending,
         },
     })))
 }
@@ -1432,6 +1544,16 @@ fn commit_summary(detail: &CommitDetail) -> Result<Commit, Refused> {
             .chain(&detail.did_webvh_removes_without_app_data_update)
             .copied()
             .collect(),
+    })
+}
+
+/// A proposal sent on its own as room policy sees it: included by
+/// reference, from its sender. The room keeps one per pending proposal
+/// ([`Room::policy_pending`]; bead mimid-hehk.46).
+pub(super) fn pending_proposal(detail: &ProposalDetail) -> Result<Proposal, Refused> {
+    Ok(Proposal {
+        kind: proposal_kind(&detail.proposal)?,
+        origin: Origin::ByReference(proposal_sender(detail)?),
     })
 }
 

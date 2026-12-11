@@ -4,6 +4,14 @@
 //! Commit, and a committer refuses to commit while holding an invalid one
 //! (decision mimid-1wgh.4.65), so such a proposal would block the epoch.
 //!
+//! It refuses, for the same reason, the other standalone proposals that no
+//! Commit could include together with the epoch's pending ones (bead
+//! mimid-hehk.46): an Add of a client of an unlisted user without its
+//! proposer's list addition, a second participant-list change of one user,
+//! an AppDataUpdate over a field limit, a `safe_aad` change that drops
+//! frank_aad in a franked room, and any proposal past the per-epoch cap.
+//! Each of those tests also shows the room's next Commit accepted.
+//!
 //! The proposer is a plain OpenMLS client, independent of mimid's Member
 //! code, which applies no §4.7 checks of its own: mimid's Member refuses to
 //! build a remove of absent data. The committer that proves a valid update
@@ -24,10 +32,10 @@ use common::*;
 use mimi_mls::member::{AppDataUpdate, ComponentOp, ExternalSender, Member};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::{ErrorSource, Identity};
-use mimi_protocol::UpdateResult;
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADATA};
+use mimi_protocol::{ParticipantListUpdate, UpdateResult, UserRolePair};
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
-use mimid_server::hub::Hub;
+use mimid_server::hub::{Hub, MAX_PENDING_PROPOSALS};
 use mimid_server::store::Store;
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension};
 use openmls::messages::proposals::AppDataUpdateProposal;
@@ -89,6 +97,16 @@ impl Dave {
             .unwrap();
         message.tls_serialize_detached().unwrap()
     }
+
+    /// Sends an Add of `key_package`'s client on its own, as
+    /// [`Dave::propose`] does.
+    fn propose_add(&mut self, key_package: &KeyPackage) -> Vec<u8> {
+        let (message, _) = self
+            .group
+            .propose_add_member(&self.provider, &self.signer, key_package)
+            .unwrap();
+        message.tls_serialize_detached().unwrap()
+    }
 }
 
 struct Room {
@@ -97,10 +115,55 @@ struct Room {
     dave: Dave,
 }
 
-/// alice (a mimi-mls Member) creates a room listing alice and dave, with
-/// `room_metadata` present when `with_metadata`, adds dave (plain OpenMLS),
-/// and hosts it on `hub` as [`ROOM_ID`] in epoch 1.
+/// mls-extensions-11 §5 `ComponentsList` with an empty `component_ids<V>`:
+/// the `safe_aad` of an unfranked room, which requires no Safe AAD
+/// component, so a member may remove it.
+const NO_SAFE_AAD_COMPONENTS: [u8; 1] = [0x00];
+
+/// A plain OpenMLS client's KeyPackage for `user`, whose leaf lists
+/// frank_aad in its safe_aad list (bead mimid-1wgh.6.74) and the room's
+/// components in its app_components list (decision mimid-krmn.12), as a
+/// hosted room requires, with the client's provider and signer.
+fn openmls_key_package(user: &[u8]) -> (KeyPackage, OpenMlsRustCrypto, SignatureKeyPair) {
+    let provider = OpenMlsRustCrypto::default();
+    let suite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    let signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+    let credential_with_key = CredentialWithKey {
+        credential: BasicCredential::new(user.to_vec()).into(),
+        signature_key: signer.to_public_vec().into(),
+    };
+    let capabilities = Capabilities::builder()
+        .ciphersuites(vec![suite])
+        .credentials(vec![CredentialType::Basic])
+        .extensions(vec![OpenMlsExtensionType::AppDataDictionary])
+        .proposals(vec![OpenMlsProposalType::AppDataUpdate])
+        .build();
+    let mut dictionary = AppDataDictionary::new();
+    dictionary.insert(APP_COMPONENTS, ROOM_APP_COMPONENTS.to_vec());
+    dictionary.insert(SAFE_AAD, FRANK_AAD_ONLY.to_vec());
+    let leaf_extensions = OpenMlsExtensions::single(OpenMlsExtension::AppDataDictionary(
+        AppDataDictionaryExtension::new(dictionary),
+    ))
+    .unwrap();
+    let key_package = KeyPackage::builder()
+        .leaf_node_capabilities(capabilities)
+        .leaf_node_extensions(leaf_extensions)
+        .build(suite, &provider, &signer, credential_with_key)
+        .unwrap()
+        .key_package()
+        .clone();
+    (key_package, provider, signer)
+}
+
+/// alice (a mimi-mls Member) creates a franked room listing alice and
+/// dave, with `room_metadata` present when `with_metadata`, adds dave
+/// (plain OpenMLS), and hosts it on `hub` as [`ROOM_ID`] in epoch 1.
 async fn room(hub: &Hub, group_id: &[u8], with_metadata: bool) -> Room {
+    room_with(hub, group_id, with_metadata, &FRANK_AAD_ONLY).await
+}
+
+/// [`room`], with `safe_aad` as the room's `safe_aad` component.
+async fn room_with(hub: &Hub, group_id: &[u8], with_metadata: bool, safe_aad: &[u8]) -> Room {
     let key = *hub.signature_public_key();
     let alice = Identity::generate(ALICE, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
     let senders = [ExternalSender {
@@ -109,7 +172,7 @@ async fn room(hub: &Hub, group_id: &[u8], with_metadata: bool) -> Room {
     }];
     let mut components = vec![
         (APP_COMPONENTS, ROOM_APP_COMPONENTS.to_vec()),
-        (SAFE_AAD, FRANK_AAD_ONLY.to_vec()),
+        (SAFE_AAD, safe_aad.to_vec()),
         (FRANKING_AGENT, franking_agent(&key, HUB_IDENTITY)),
         (
             PARTICIPANT_LIST,
@@ -125,37 +188,8 @@ async fn room(hub: &Hub, group_id: &[u8], with_metadata: bool) -> Room {
     }
     let mut alice_group = Member::create(&alice, group_id, &senders, &components).unwrap();
 
-    let provider = OpenMlsRustCrypto::default();
-    let suite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-    let signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
-    let credential_with_key = CredentialWithKey {
-        credential: BasicCredential::new(DAVE.to_vec()).into(),
-        signature_key: signer.to_public_vec().into(),
-    };
-    let capabilities = Capabilities::builder()
-        .ciphersuites(vec![suite])
-        .credentials(vec![CredentialType::Basic])
-        .extensions(vec![OpenMlsExtensionType::AppDataDictionary])
-        .proposals(vec![OpenMlsProposalType::AppDataUpdate])
-        .build();
-    // dave's leaf lists frank_aad in its safe_aad list (bead
-    // mimid-1wgh.6.74) and the room's components in its app_components
-    // list (decision mimid-krmn.12), as the room requires.
-    let mut dictionary = AppDataDictionary::new();
-    dictionary.insert(APP_COMPONENTS, ROOM_APP_COMPONENTS.to_vec());
-    dictionary.insert(SAFE_AAD, FRANK_AAD_ONLY.to_vec());
-    let leaf_extensions = OpenMlsExtensions::single(OpenMlsExtension::AppDataDictionary(
-        AppDataDictionaryExtension::new(dictionary),
-    ))
-    .unwrap();
-    let key_package = KeyPackage::builder()
-        .leaf_node_capabilities(capabilities)
-        .leaf_node_extensions(leaf_extensions)
-        .build(suite, &provider, &signer, credential_with_key)
-        .unwrap()
-        .key_package()
-        .tls_serialize_detached()
-        .unwrap();
+    let (key_package, provider, signer) = openmls_key_package(DAVE);
+    let key_package = key_package.tls_serialize_detached().unwrap();
     let bundle = alice_group
         .commit(&alice, &[&key_package], &[], &[], no_components)
         .unwrap();
@@ -281,8 +315,9 @@ async fn remove_of_absent_data_is_refused() {
 /// Decision mimid-1wgh.351: a remove of room_metadata leaves no room_uri,
 /// so room policy refuses it, present or absent, before the §4.7 checks.
 /// The tests below that need a component a member may remove use
-/// `safe_aad`, which room policy leaves alone (the hub refuses a Commit
-/// that would stop requiring frank_aad, not the proposal).
+/// `safe_aad` in an unfranked room ([`NO_SAFE_AAD_COMPONENTS`]), which room
+/// policy leaves alone: in a franked room the hub refuses its remove for
+/// dropping frank_aad (bead mimid-hehk.46).
 #[tokio::test]
 async fn remove_of_room_metadata_is_refused_by_room_policy() {
     for with_metadata in [true, false] {
@@ -314,7 +349,7 @@ async fn update_after_a_cached_remove_of_the_same_component_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
-    let mut room = room(&hub, b"group-remove-update", true).await;
+    let mut room = room_with(&hub, b"group-remove-update", true, &NO_SAFE_AAD_COMPONENTS).await;
     let first = room.dave.propose(&remove(SAFE_AAD));
     assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     let second = room.dave.propose(&update(SAFE_AAD, &FRANK_AAD_ONLY));
@@ -338,7 +373,7 @@ async fn second_remove_of_the_same_component_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
-    let mut room = room(&hub, b"group-remove-remove", true).await;
+    let mut room = room_with(&hub, b"group-remove-remove", true, &NO_SAFE_AAD_COMPONENTS).await;
     let first = room.dave.propose(&remove(SAFE_AAD));
     assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     let second = room
@@ -366,7 +401,7 @@ async fn remove_and_update_in_one_batch_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
-    let mut room = room(&hub, b"group-batch", true).await;
+    let mut room = room_with(&hub, b"group-batch", true, &NO_SAFE_AAD_COMPONENTS).await;
     let first = room.dave.propose(&update(SAFE_AAD, &FRANK_AAD_ONLY));
     let second = room.dave.propose(&remove(SAFE_AAD));
     assert_refused(
@@ -457,7 +492,7 @@ async fn cached_remove_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
-    let mut room = room(&hub, b"group-restart", true).await;
+    let mut room = room_with(&hub, b"group-restart", true, &NO_SAFE_AAD_COMPONENTS).await;
     let first = room.dave.propose(&remove(SAFE_AAD));
     assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     close_hub(store, hub).await;
@@ -472,5 +507,269 @@ async fn cached_remove_survives_a_restart() {
         CONFLICT,
     )
     .await;
+    close_hub(store, hub).await;
+}
+
+// --- Bead mimid-hehk.46: proposals no Commit could include -------------------
+
+/// carol: a user of another provider, not listed in these rooms.
+const CAROL: &[u8] = b"mimi://c.example/u/carol";
+/// erin: another unlisted user.
+const ERIN: &[u8] = b"mimi://c.example/u/erin";
+
+const CLIENT_NOT_AUTHORIZED: (&str, &str) = (
+    "a proposal is refused by room policy",
+    "client-not-authorized",
+);
+const USER_CHANGED_TWICE: (&str, &str) = (
+    "a proposal is refused by room policy",
+    "component-update-invalid",
+);
+const FIELD_TOO_LONG: (&str, &str) = ("a field is over this hub's size limit", "field-too-long");
+const FRANK_AAD_DROPPED: (&str, &str) =
+    ("a proposal stops requiring frank_aad", "frank-aad-dropped");
+const TOO_MANY_PENDING: (&str, &str) = (
+    "too many proposals are pending in this epoch",
+    "too-many-pending-proposals",
+);
+
+/// A participant_list update (protocol-07 §7.5) adding `users` with
+/// [`ROLE_MEMBER`], which the member role may grant.
+fn add_users(users: &[&[u8]]) -> AppDataUpdateProposal {
+    let update = ParticipantListUpdate {
+        changed_role_participants: vec![],
+        removed_indices: vec![],
+        added_participants: users
+            .iter()
+            .map(|user| UserRolePair {
+                user: user.to_vec(),
+                role_index: ROLE_MEMBER,
+            })
+            .collect(),
+    };
+    AppDataUpdateProposal::update(PARTICIPANT_LIST, update.tls_serialize_detached().unwrap())
+}
+
+/// What an `apply` function returns: the component's new data.
+type Applied = Result<Option<Vec<u8>>, ErrorSource>;
+
+/// An `apply` for alice's Commits that change only the participant list:
+/// the list after them is alice, dave and `added`, written out here, not
+/// computed by the code under test.
+fn list_apply(
+    added: &[&[u8]],
+) -> impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied + use<> {
+    let users: Vec<&[u8]> = [ALICE, DAVE]
+        .into_iter()
+        .chain(added.iter().copied())
+        .collect();
+    let list = members_list(&users).tls_serialize_detached().unwrap();
+    move |component_id, _current, op| match (component_id, op) {
+        (PARTICIPANT_LIST, ComponentOp::Update(_)) => Ok(Some(list.clone())),
+        _ => Err("unexpected AppDataUpdate".into()),
+    }
+}
+
+/// alice processes `proposals` (as the hub fanned them out), commits
+/// every proposal she holds with `apply`, and sends the Commit, which must
+/// be accepted at `accepted_timestamp` and lead to epoch 2.
+async fn alice_commits<E: Into<ErrorSource>>(
+    hub: &Hub,
+    room: &mut Room,
+    proposals: &[&[u8]],
+    mut apply: impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+    accepted_timestamp: u64,
+) {
+    for proposal in proposals {
+        room.alice_group
+            .process(&room.alice, proposal, &mut apply)
+            .unwrap();
+    }
+    let bundle = room
+        .alice_group
+        .commit(&room.alice, &[], &[], &[], &mut apply)
+        .unwrap();
+    room.alice_group.merge_pending_commit(&room.alice).unwrap();
+    let tree = room.alice_group.ratchet_tree().unwrap();
+    let request = commit_request(
+        &bundle.commit,
+        bundle.welcome.as_deref(),
+        &bundle.group_info,
+        &tree,
+    );
+    assert_accepted(hub, &request, accepted_timestamp).await;
+    assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, 2);
+}
+
+/// Way 1 of bead mimid-hehk.46: dave proposes an Add of a client of carol,
+/// who is not listed, with no list addition of carol of his own. At
+/// commit, room policy requires carol's list addition to come from the
+/// Add's own proposer (room-policy-04 §8.1.1; decisions mimid-1wgh.6.21,
+/// mimid-1wgh.6.45), and every Commit must include every pending proposal
+/// (decision mimid-1wgh.6.5), so once accepted no Commit could ever be
+/// again. The hub refuses it on arrival; alice's next Commit is accepted.
+#[tokio::test]
+async fn add_of_an_unlisted_users_client_without_its_list_addition_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = room(&hub, b"group-add-unlisted", false).await;
+    let (carol, _, _) = openmls_key_package(CAROL);
+    let add = room.dave.propose_add(&carol);
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&add, &[]),
+        CLIENT_NOT_AUTHORIZED,
+    )
+    .await;
+    alice_commits(&hub, &mut room, &[], no_components, NOW).await;
+    close_hub(store, hub).await;
+}
+
+/// The control for way 1 of bead mimid-hehk.46: dave's Add of carol's
+/// client is accepted when his own list addition of carol comes in the
+/// same request, here after it, and alice's Commit including both by
+/// reference is accepted.
+#[tokio::test]
+async fn add_with_its_proposers_list_addition_is_accepted_and_committable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = room(&hub, b"group-add-listed", false).await;
+    let (carol, _, _) = openmls_key_package(CAROL);
+    let add = room.dave.propose_add(&carol);
+    let listing = room.dave.propose(&add_users(&[CAROL]));
+    assert_accepted(&hub, &proposal_request(&add, &[&listing]), NOW).await;
+    alice_commits(
+        &hub,
+        &mut room,
+        &[&add, &listing],
+        list_apply(&[CAROL]),
+        NOW + 1,
+    )
+    .await;
+    close_hub(store, hub).await;
+}
+
+/// Way 3 of bead mimid-hehk.46: two pending participant_list updates that
+/// both change carol make every Commit invalid ("the commit operates on a
+/// participant list user more than once", protocol-07 §7.5), so the hub
+/// refuses the second on arrival, and again after a restart, which
+/// rebuilds the epoch's pending changes from the stored proposals. alice's
+/// Commit of the first is accepted.
+#[tokio::test]
+async fn second_participant_list_change_of_one_user_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = room(&hub, b"group-list-twice", false).await;
+    let first = room.dave.propose(&add_users(&[CAROL]));
+    assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
+    // Valid alone, and different bytes from the first.
+    let second = room.dave.propose(&add_users(&[ERIN, CAROL]));
+    let request = proposal_request(&second, &[]);
+    assert_refused(&hub, &store, &path, &request, USER_CHANGED_TWICE).await;
+    close_hub(store, hub).await;
+
+    let (store, hub) = open_hub(&path).await;
+    assert_refused(&hub, &store, &path, &request, USER_CHANGED_TWICE).await;
+    alice_commits(&hub, &mut room, &[&first], list_apply(&[CAROL]), NOW + 1).await;
+    close_hub(store, hub).await;
+}
+
+/// Way 4 of bead mimid-hehk.46: a room_metadata update whose room_name is
+/// over the hub's name limit (bead mimid-1wgh.52.2) would make every Commit
+/// that includes it refused, so the hub refuses it on arrival. alice's
+/// next Commit is accepted.
+#[tokio::test]
+async fn app_data_update_over_a_field_limit_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = room(&hub, b"group-too-long", true).await;
+    // protocol-07 §7.6 RoomMetaData, by hand: ROOM_ID_METADATA's room_uri,
+    // then a room_name of 1025 octets, one over the default limit
+    // (DEFAULT_MAX_NAME_OCTETS, 1024), its length a two-octet variable-
+    // length integer (RFC 9420 §2.1.2: 0x4000 | 1025), then the four other
+    // fields empty.
+    let mut metadata = ROOM_ID_METADATA[..23].to_vec();
+    metadata.extend([0x44, 0x01]);
+    metadata.extend([b'n'; 1025]);
+    metadata.extend([0x00; 4]);
+    let proposal = room.dave.propose(&update(ROOM_METADATA, &metadata));
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&proposal, &[]),
+        FIELD_TOO_LONG,
+    )
+    .await;
+    alice_commits(&hub, &mut room, &[], no_components, NOW).await;
+    close_hub(store, hub).await;
+}
+
+/// Way 5 of bead mimid-hehk.46: in a franked room, a `safe_aad`
+/// AppDataUpdate that leaves frank_aad out of the list, or removes it,
+/// would make every Commit refused for dropping frank_aad (decision
+/// mimid-1wgh.4.76.2), so the hub refuses it on arrival. alice's next
+/// Commit is accepted.
+#[tokio::test]
+async fn safe_aad_update_dropping_frank_aad_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = room(&hub, b"group-drop-frank", false).await;
+    for proposal in [update(SAFE_AAD, &NO_SAFE_AAD_COMPONENTS), remove(SAFE_AAD)] {
+        let message = room.dave.propose(&proposal);
+        assert_refused(
+            &hub,
+            &store,
+            &path,
+            &proposal_request(&message, &[]),
+            FRANK_AAD_DROPPED,
+        )
+        .await;
+    }
+    alice_commits(&hub, &mut room, &[], no_components, NOW).await;
+    close_hub(store, hub).await;
+}
+
+/// The per-epoch cap of bead mimid-hehk.46 (INVENTED, NOT FROM SPEC): dave
+/// fills the epoch with [`MAX_PENDING_PROPOSALS`] list additions in one
+/// request, which is accepted; one more is refused. alice's Commit of the
+/// pending ones is accepted, as every Commit must include them all.
+#[tokio::test]
+async fn proposals_past_the_pending_cap_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = room(&hub, b"group-cap", false).await;
+    let users: Vec<Vec<u8>> = (0..=MAX_PENDING_PROPOSALS)
+        .map(|n| format!("mimi://c.example/u/n{n}").into_bytes())
+        .collect();
+    let mut proposals: Vec<Vec<u8>> = users
+        .iter()
+        .map(|user| room.dave.propose(&add_users(&[user])))
+        .collect();
+    let past = proposals.pop().unwrap();
+    let more: Vec<&[u8]> = proposals[1..].iter().map(Vec::as_slice).collect();
+    assert_accepted(&hub, &proposal_request(&proposals[0], &more), NOW).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&past, &[]),
+        TOO_MANY_PENDING,
+    )
+    .await;
+    let pending: Vec<&[u8]> = proposals.iter().map(Vec::as_slice).collect();
+    let added: Vec<&[u8]> = users[..MAX_PENDING_PROPOSALS]
+        .iter()
+        .map(Vec::as_slice)
+        .collect();
+    alice_commits(&hub, &mut room, &pending, list_apply(&added), NOW + 1).await;
     close_hub(store, hub).await;
 }

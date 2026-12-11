@@ -19,6 +19,11 @@
 //!   rules below apply to it all the same.
 //! - [`authorize_proposal`]: the same mapping for a proposal sent on its own,
 //!   with its sender as the actor.
+//! - [`authorize_pending`]: the commit-level rules below that no committer
+//!   could satisfy for proposals sent on their own, judged with the
+//!   epoch's pending ones, which the next Commit must all include: one
+//!   participant-list change per user, and an added client's user added
+//!   to the list by the Add's own proposer (bead mimid-hehk.46).
 //! - [`authorize_send`]: a listed participant whose role holds
 //!   `canSendMessage` (room-policy-04 §8.3).
 //! - [`authorize_key_material`]: a listed participant whose role holds
@@ -896,6 +901,113 @@ fn authorize_removal_proposal(
     }
 }
 
+/// Judges standalone proposals (`new`) together with the proposals already
+/// pending in the epoch (`pending`), as [`authorize_commit`] would judge
+/// a Commit that includes them all by reference, which the next one must
+/// (protocol-07 §2; decision mimid-1wgh.6.5). It checks the rules that no
+/// committer could then satisfy, so that a proposal no Commit could
+/// include is refused on arrival (bead mimid-hehk.46):
+///
+/// - the participant_list updates apply together, one change per user
+///   (protocol-07 §7.5; [`ComponentError::UserChangedTwice`]);
+/// - each Add in `new` of a client of a user other than its proposer comes
+///   with that proposer's list addition of the user, pending or in `new`,
+///   before or after the Add (room-policy-04 §8.1.1 "the holder";
+///   decisions mimid-1wgh.6.21, mimid-1wgh.6.45). [`authorize_proposal`]
+///   has already refused one for a listed user.
+///
+/// Every proposal in `pending` and `new` must have passed
+/// [`authorize_proposal`]. Their origin is [`Origin::ByReference`]; an
+/// inline one, which is never pending, is skipped. When `new` holds no
+/// Add and no participant_list update, nothing is checked: the pending
+/// proposals were judged by these rules when they arrived.
+///
+/// # Errors
+///
+/// The first rule broken.
+pub fn authorize_pending(
+    state: &RoomState,
+    pending: &[Proposal],
+    new: &[Proposal],
+) -> Result<(), Denied> {
+    let judged = |proposal: &Proposal| {
+        matches!(
+            proposal.kind,
+            ProposalKind::Add { .. }
+                | ProposalKind::AppDataUpdate {
+                    component_id: PARTICIPANT_LIST,
+                    op: AppDataOp::Update(_),
+                }
+        )
+    };
+    if !new.iter().any(judged) {
+        return Ok(());
+    }
+    // ponytail: replays every pending list update for each request, so
+    // O(pending) per arrival, bounded by the hub's cap on pending
+    // proposals. Upgrade path: keep the ParticipantListCommit beside the
+    // room.
+    let mut list = ParticipantListCommit::new(state.participants.clone());
+    let mut added_by = HashMap::new();
+    let mut additions = Vec::new();
+    for (index, proposal) in pending.iter().chain(new).enumerate() {
+        let Origin::ByReference(sender) = &proposal.origin else {
+            continue;
+        };
+        let (proposer, _) = state.sender(sender)?;
+        match &proposal.kind {
+            ProposalKind::AppDataUpdate {
+                component_id: PARTICIPANT_LIST,
+                op: AppDataOp::Update(bytes),
+            } => {
+                apply_list_update(&mut list, &mut added_by, &proposer, bytes)?;
+            }
+            ProposalKind::Add { user } if index >= pending.len() && *user != proposer => {
+                additions.push((proposer, user));
+            }
+            _ => {}
+        }
+    }
+    // room-policy-04 §8.1.1; decisions mimid-1wgh.6.21, mimid-1wgh.6.45
+    if additions
+        .iter()
+        .any(|(proposer, user)| !added_by_proposer(&added_by, user, proposer))
+    {
+        return Err(Denied::ClientNotAuthorized);
+    }
+    Ok(())
+}
+
+/// Applies the participant_list update `bytes`, proposed by `proposer`, to
+/// `list`, and records `proposer` in `added_by` for each user it adds:
+/// the holder of room-policy-04 §8.1.1, who may add that user's clients
+/// (decision mimid-1wgh.6.45). Returns its changes. A Commit and the
+/// pending proposals ([`authorize_pending`]) both go through here.
+fn apply_list_update(
+    list: &mut ParticipantListCommit,
+    added_by: &mut HashMap<Vec<u8>, Vec<u8>>,
+    proposer: &[u8],
+    bytes: &[u8],
+) -> Result<Vec<ParticipantChange>, Denied> {
+    let update = decode::<ParticipantListUpdate>(PARTICIPANT_LIST, bytes)?;
+    let changes = list.apply(&update)?;
+    for change in &changes {
+        if change.from_role_index == NO_ROLE_INDEX {
+            added_by.insert(change.user.clone(), proposer.to_vec());
+        }
+    }
+    Ok(changes)
+}
+
+/// Whether `proposer` added `user` to the participant list, so that it
+/// may add the user's clients (room-policy-04 §8.1.1 "the holder";
+/// decision mimid-1wgh.6.45), by the `added_by` of [`apply_list_update`].
+fn added_by_proposer(added_by: &HashMap<Vec<u8>, Vec<u8>>, user: &[u8], proposer: &[u8]) -> bool {
+    added_by
+        .get(user)
+        .is_some_and(|holder| holder.as_slice() == proposer)
+}
+
 /// A client removal in a Commit, for the commit-level rules.
 struct ClientRemoval {
     proposer: Vec<u8>,
@@ -1097,9 +1209,8 @@ pub fn authorize_commit(state: &RoomState, commit: &Commit) -> Result<PolicyOutc
                 component_id: PARTICIPANT_LIST,
                 op: AppDataOp::Update(bytes),
             } => {
-                let update = decode::<ParticipantListUpdate>(PARTICIPANT_LIST, bytes)?;
                 list_updated = true;
-                for change in list.apply(&update)? {
+                for change in apply_list_update(&mut list, &mut added_by, &proposer, bytes)? {
                     if !by_reference {
                         state.authorize_change(&proposer, proposer_role, &change)?;
                     } else if state.is_fixed()
@@ -1109,9 +1220,6 @@ pub fn authorize_commit(state: &RoomState, commit: &Commit) -> Result<PolicyOutc
                         // the hub's own among them: a fixed-membership room
                         // loses no participant (decision mimid-1wgh.89).
                         answer?;
-                    }
-                    if change.from_role_index == NO_ROLE_INDEX {
-                        added_by.insert(change.user.clone(), proposer.clone());
                     }
                     changes.push(change);
                 }
@@ -1224,8 +1332,7 @@ pub fn authorize_commit(state: &RoomState, commit: &Commit) -> Result<PolicyOutc
     }
     for addition in &additions {
         // room-policy-04 §8.1.1 "the holder"; decision mimid-1wgh.6.45
-        let added_by_proposer = added_by.get(&addition.user) == Some(&addition.proposer);
-        if !added_by_proposer {
+        if !added_by_proposer(&added_by, &addition.user, &addition.proposer) {
             if addition.user != addition.proposer {
                 // room-policy-04 §8.1.1; decision mimid-1wgh.6.21
                 return Err(Denied::ClientNotAuthorized);

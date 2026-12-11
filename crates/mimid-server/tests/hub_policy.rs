@@ -29,8 +29,8 @@ use mimi_room_policy::{
 };
 use mimid_server::hub::policy::{
     AppDataOp, Commit, Committer, Denied, Origin, Proposal, ProposalKind as K, ProposalSender,
-    RoomState, authorize_commit, authorize_group_info, authorize_key_material, authorize_proposal,
-    authorize_send, parent_dependent_participants,
+    RoomState, authorize_commit, authorize_group_info, authorize_key_material, authorize_pending,
+    authorize_proposal, authorize_send, parent_dependent_participants,
 };
 
 const ALICE: &[u8] = b"mimi://a.example/u/alice";
@@ -327,10 +327,21 @@ type ProposalRow = (
     Result<(), Denied>,
 );
 
+/// Each row through the hub's proposal arm for a proposal sent alone, in
+/// an epoch with nothing pending: [`authorize_proposal`], then
+/// [`authorize_pending`] (bead mimid-hehk.46).
 fn check_proposals(rows: Vec<ProposalRow>) {
     for (why, state, sender, kind, expected) in rows {
+        let alone = Proposal {
+            kind: kind.clone(),
+            origin: Origin::ByReference(sender.clone()),
+        };
         assert_eq!(
-            authorize_proposal(&state, &kind, &sender),
+            authorize_proposal(&state, &kind, &sender).and_then(|()| authorize_pending(
+                &state,
+                &[],
+                &[alone]
+            )),
             expected,
             "{why}"
         );
@@ -1427,6 +1438,84 @@ fn removed_or_banned_users_in_commits() {
 
 // --- Proposal arm ------------------------------------------------------------
 
+/// [`authorize_pending`] judges proposals sent on their own with the
+/// epoch's pending ones, which the next Commit must all include (bead
+/// mimid-hehk.46): an Add of a client of an unlisted user needs its own
+/// proposer's list addition of the user, pending or in the same request,
+/// in either order, as [`authorize_commit`] requires (decision
+/// mimid-1wgh.6.45); and two list changes of one user cannot be committed
+/// together (protocol-07 §7.5).
+#[test]
+fn pending_proposals_are_judged_together() {
+    let add_eve = plu(&[], &[], &[(EVE, 2)]);
+    for (why, pending, new, expected) in [
+        (
+            "the list addition after the Add, in the same request",
+            vec![],
+            vec![by_ref(L_ALICE, add(EVE)), by_ref(L_ALICE, add_eve.clone())],
+            OK,
+        ),
+        (
+            "the proposer's list addition pending",
+            vec![by_ref(L_ALICE, add_eve.clone())],
+            vec![by_ref(L_ALICE, add(EVE))],
+            OK,
+        ),
+        (
+            "another proposer's list addition pending",
+            vec![by_ref(L_BOB, add_eve.clone())],
+            vec![by_ref(L_ALICE, add(EVE))],
+            Err(Denied::ClientNotAuthorized),
+        ),
+        (
+            "a second list change of eve",
+            vec![by_ref(L_BOB, add_eve.clone())],
+            vec![by_ref(L_ALICE, add_eve.clone())],
+            Err(Denied::Component(ComponentError::UserChangedTwice)),
+        ),
+        (
+            "a second list change of eve in the same request",
+            vec![],
+            vec![
+                by_ref(L_BOB, add_eve.clone()),
+                by_ref(L_ALICE, add_eve.clone()),
+            ],
+            Err(Denied::Component(ComponentError::UserChangedTwice)),
+        ),
+        (
+            "nothing new to judge: an invalid pending set is left as it is",
+            vec![
+                by_ref(L_BOB, add_eve.clone()),
+                by_ref(L_ALICE, add_eve.clone()),
+            ],
+            vec![by_ref(L_BOB, K::SelfRemove)],
+            OK,
+        ),
+        (
+            "an own client needs no list addition",
+            vec![],
+            vec![by_ref(L_BOB, add(BOB))],
+            OK,
+        ),
+    ] {
+        assert_eq!(
+            authorize_pending(&standard(a1()), &pending, &new),
+            expected,
+            "{why}"
+        );
+    }
+    // The Commit including the accepted sets by reference agrees.
+    for proposals in [
+        vec![by_ref(L_ALICE, add(EVE)), by_ref(L_ALICE, add_eve.clone())],
+        vec![by_ref(L_ALICE, add_eve.clone()), by_ref(L_ALICE, add(EVE))],
+    ] {
+        assert_eq!(
+            authorize_commit(&standard(a1()), &commit(L_BOB, proposals)).map(drop),
+            OK
+        );
+    }
+}
+
 #[test]
 fn proposal_membership_actions() {
     let new_member = |user: &[u8]| ProposalSender::NewMember {
@@ -1440,12 +1529,17 @@ fn proposal_membership_actions() {
             plu(&[], &[], &[(EVE, 2)]),
             OK,
         ),
+        // Once pending, the Add must be in every Commit, and none could
+        // carry it: the user's list addition must come from the Add's own
+        // proposer (decision mimid-1wgh.6.45), so it is refused on arrival
+        // unless that addition is pending or sent with it (bead
+        // mimid-hehk.46; see pending_proposals_are_judged_together).
         (
-            "§8.1.1 a client of a user not yet listed waits for the commit",
+            "§8.1.1 a client of a user not listed, without the proposer's list addition",
             standard(a1()),
             member(L_ALICE),
             add(EVE),
-            OK,
+            Err(Denied::ClientNotAuthorized),
         ),
         (
             "§8.1.1 canAddOwnClient by a member",

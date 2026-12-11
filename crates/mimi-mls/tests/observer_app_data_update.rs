@@ -640,3 +640,46 @@ fn members_reject_a_tampered_hub_proposal() {
     room.carol_commits();
     assert_eq!(room.carol_group.component(LOG), Some(&b"h1"[..]));
 }
+
+/// [`Observer::proposed_required_safe_aad`] (bead mimid-hehk.46): the
+/// required Safe AAD components a standalone AppDataUpdate would set,
+/// read from hand-encoded mls-extensions-11 §5 `ComponentsList`s
+/// (`component_ids<V>`, a one-octet RFC 9420 §2.1.2 length, then the
+/// two-octet ids).
+#[test]
+fn proposed_required_safe_aad_reads_a_safe_aad_update_as_a_commit_would() {
+    const FRANK_AAD: u16 = 0x0020;
+    // Any other component leaves the list as it is.
+    assert!(matches!(
+        Observer::proposed_required_safe_aad(LOG, Some(&[0x00])),
+        Ok(None)
+    ));
+    // [frank_aad, GREASE 0x2a2a]: the GREASE id is not required (§5.2).
+    assert_eq!(
+        Observer::proposed_required_safe_aad(SAFE_AAD, Some(&[0x04, 0x00, 0x20, 0x2a, 0x2a]))
+            .unwrap(),
+        Some(vec![FRANK_AAD])
+    );
+    // An empty list, and a remove, require nothing.
+    assert_eq!(
+        Observer::proposed_required_safe_aad(SAFE_AAD, Some(&[0x00])).unwrap(),
+        Some(vec![])
+    );
+    assert_eq!(
+        Observer::proposed_required_safe_aad(SAFE_AAD, None).unwrap(),
+        Some(vec![])
+    );
+    // Truncated, and with a trailing octet: refused, as at commit.
+    for malformed in [&[0x02, 0x00][..], &[0x02, 0x00, 0x20, 0xff][..]] {
+        assert!(
+            matches!(
+                Observer::proposed_required_safe_aad(SAFE_AAD, Some(malformed)),
+                Err(ObserverError::InvalidComponentsList {
+                    component_id: SAFE_AAD,
+                    ..
+                })
+            ),
+            "{malformed:02x?}"
+        );
+    }
+}
