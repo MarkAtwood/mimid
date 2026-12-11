@@ -338,7 +338,11 @@ async fn update(
 ) -> Response {
     match source_domain(&headers) {
         Some(from) => {
-            let result = hub.update(&room_id, &from, &body).await;
+            let result = crate::hub::to_completion({
+                let (hub, room_id, from) = (Arc::clone(&hub), room_id.clone(), from.clone());
+                async move { hub.update(&room_id, &from, &body).await }
+            })
+            .await;
             if matches!(result, Err(HubError::InvalidRequest(_))) {
                 malformed(Some(hub.posture()), &from, Some(&room_id)).await;
             }
@@ -643,9 +647,16 @@ async fn notify(
                     Sequences::NONE
                 }
             };
-            let accepted = follower
-                .accept_fanout_sequences(&room_id, &from, &body, sequences)
-                .await;
+            let accepted = crate::hub::to_completion({
+                let (follower, room_id, from) =
+                    (Arc::clone(&follower), room_id.clone(), from.clone());
+                async move {
+                    follower
+                        .accept_fanout_sequences(&room_id, &from, &body, sequences)
+                        .await
+                }
+            })
+            .await;
             if matches!(
                 accepted,
                 Err(FollowerError::InvalidRequest(_) | FollowerError::TimestampOutOfRange)

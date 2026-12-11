@@ -980,3 +980,79 @@ async fn proposals_removing_every_member_log_the_room_abandoned() {
     assert_eq!(abandoned(&logs.contents()), 1, "{}", logs.contents());
     close_hub(store, hub).await;
 }
+
+/// A peer that closes its connection while its Commit is being stored
+/// leaves the room working (bead mimid-hehk.25). hyper drops a handler's
+/// future when its connection ends; the hub had merged the Commit into
+/// memory and queued its write, so the write still landed, but the step
+/// after it, which drops the proposals the Commit included, never ran.
+/// Every later Commit was then refused for leaving them out, until a
+/// restart.
+///
+/// Oracle: decision mimid-1wgh.6.5 (a Commit must include every pending
+/// proposal) and the epoch the store holds; the request is dropped as
+/// hyper drops it, by dropping the router's future.
+#[tokio::test]
+async fn a_commit_whose_peer_hangs_up_while_it_is_stored_leaves_the_room_working() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, header};
+    use mimid_server::config::BaseUrl;
+    use mimid_server::directory::directory;
+    use mimid_server::follower::Follower;
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = mls_rs_room(&hub, ROOM_ID, b"group-hang-up").await;
+    let proposal = room
+        .bob
+        .propose_update(EMPTY_SAFE_AAD.to_vec())
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    let accepted = hub
+        .update(ROOM_ID, &b(), &proposal_request(&proposal, &[]))
+        .await
+        .unwrap();
+    assert_eq!(response(&accepted).0, success(NOW));
+    room.alice
+        .process_incoming_message(mls_rs::MlsMessage::from_bytes(&proposal).unwrap())
+        .unwrap();
+    let mut including = prepare_commit(&mut room.alice);
+
+    let hub = Arc::new(hub);
+    let base = BaseUrl::try_from("https://mimi.a.example".to_owned()).unwrap();
+    let follower = Follower::new(domain(), store.clone(), Arc::new(FixedClock(0)));
+    let app = mimid_server::http::router(directory(&base), Arc::clone(&hub), Arc::new(follower));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/update/{ROOM_ID_ENCODED}"))
+        .header(header::FROM, "mimi@a.example")
+        .body(Body::from(including.request.clone()))
+        .unwrap();
+
+    // The Commit's write queues and cannot commit; the peer hangs up.
+    let mut queued = store.writes_queued_for_test();
+    let before = *queued.borrow_and_update();
+    let writes = store.hold_writes_for_test().await.unwrap();
+    {
+        let answer = app.oneshot(request);
+        tokio::select! {
+            answer = answer => panic!("answered while no write could commit: {answer:?}"),
+            seen = queued.wait_for(|n| *n > before + 1) => { seen.unwrap(); }
+        }
+    }
+    drop(writes);
+
+    // The room takes the next Commit, which has no proposal to include.
+    let next = prepare_commit(&mut including.applied);
+    let answer = hub.update(ROOM_ID, &a(), &next.request).await.unwrap();
+    assert_eq!(response(&answer).0, success(NOW + 2));
+    assert_eq!(
+        hub.public_state(ROOM_ID).await.unwrap().ratchet_tree,
+        next.applied.export_tree().to_bytes().unwrap()
+    );
+    drop(hub);
+    store.close().await;
+}

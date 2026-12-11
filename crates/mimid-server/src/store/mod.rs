@@ -252,6 +252,16 @@ impl Store {
         Ok((release, queued))
     }
 
+    /// Test only (feature `test-no-fsync`): the count of writes queued
+    /// for the group committer, which changes as each is queued, so that
+    /// a test can wait for a request to reach its write rather than guess
+    /// (bead mimid-hehk.25).
+    #[cfg(any(test, feature = "test-no-fsync"))]
+    #[doc(hidden)]
+    pub fn writes_queued_for_test(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.committer.queued()
+    }
+
     /// [`Store::open`] with `synchronous` on every connection.
     async fn open_with(
         path: &Path,
