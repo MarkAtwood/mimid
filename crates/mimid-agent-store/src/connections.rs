@@ -31,7 +31,9 @@
 //! - The connections of an IRC front end outside the agent's process
 //!   (`mimid-irc`) are not counted: the agent sees that front end's one
 //!   socket and not its clients.
-//! - The cap is the same for every user; there is no setting.
+//! - The cap is the same for every user: the agent's
+//!   `connections_per_user` setting, [`MAX_CONNECTIONS_PER_USER`] when
+//!   it is left out (bead mimid-vc8m.13).
 //! - A refusal is logged at WARN once per
 //!   [`mimid_telemetry::refusals::WINDOW`] for the whole process, not
 //!   per user (`mimid.refusals` counts every one).
@@ -42,8 +44,9 @@ use mimid_telemetry::refusals::Refusal;
 use tokio::sync::watch;
 
 /// The most long-lived connections one user may have open at once,
-/// across IRC and JMAP. INVENTED, NOT FROM SPEC
-/// (docs/design/multi-user-agent.md §7).
+/// across IRC and JMAP, unless the agent's `connections_per_user` sets
+/// another ([`Connections::with_max`]; bead mimid-vc8m.13). INVENTED,
+/// NOT FROM SPEC (docs/design/multi-user-agent.md §7).
 ///
 /// A person runs a client or two on each of a few devices: a phone, a
 /// laptop and a desktop, each with an IRC client and a JMAP client that
@@ -84,6 +87,8 @@ impl Kind {
 pub struct Connections {
     /// How many are open; a watch so a caller can wait for a change.
     open: Arc<watch::Sender<usize>>,
+    /// The most that may be.
+    max: usize,
 }
 
 impl Default for Connections {
@@ -93,21 +98,35 @@ impl Default for Connections {
 }
 
 impl Connections {
-    /// None open.
+    /// None open, at most [`MAX_CONNECTIONS_PER_USER`].
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max(MAX_CONNECTIONS_PER_USER)
+    }
+
+    /// None open, at most `max`. A `max` of 0 refuses every connection;
+    /// the agent's configuration refuses that value before it gets here.
+    #[must_use]
+    pub fn with_max(max: usize) -> Self {
         Self {
             open: Arc::new(watch::Sender::new(0)),
+            max,
         }
+    }
+
+    /// The most that may be open at once.
+    #[must_use]
+    pub fn max(&self) -> usize {
+        self.max
     }
 
     /// Takes a place for a connection of `kind` of `user`'s, held until
     /// the guard drops; `None`, with a rate-limited WARN, when `user`
-    /// already has [`MAX_CONNECTIONS_PER_USER`] open. `user` is the user
+    /// already has [`Connections::max`] open. `user` is the user
     /// URI, which the line names; nothing secret is logged.
     pub fn admit(&self, kind: Kind, user: &str) -> Option<ConnectionGuard> {
         let admitted = self.open.send_if_modified(|open| {
-            if *open < MAX_CONNECTIONS_PER_USER {
+            if *open < self.max {
                 *open += 1;
                 true
             } else {
@@ -124,7 +143,7 @@ impl Connections {
                 name: "agent_connection_cap_reached",
                 front_end = kind.as_str(),
                 user,
-                max = MAX_CONNECTIONS_PER_USER,
+                max = self.max,
                 suppressed,
                 "a connection was refused: its user has the most connections open at once"
             );
@@ -146,7 +165,7 @@ impl Connections {
     }
 }
 
-/// One connection's place under [`MAX_CONNECTIONS_PER_USER`], given back
+/// One connection's place under [`Connections::max`], given back
 /// when dropped.
 #[derive(Debug)]
 #[must_use = "the place is given back when the guard drops"]
@@ -203,5 +222,25 @@ mod tests {
             .collect();
         assert!(alice.admit(Kind::Irc, "mimi://a.example/u/alice").is_none());
         assert!(bob.admit(Kind::Irc, "mimi://a.example/u/bob").is_some());
+    }
+
+    /// A configured maximum replaces the default: two are let in, the
+    /// third is refused.
+    #[test]
+    fn a_configured_max_holds() {
+        let connections = Connections::with_max(2);
+        assert_eq!(connections.max(), 2);
+        assert_eq!(Connections::new().max(), MAX_CONNECTIONS_PER_USER);
+        let _a = connections
+            .admit(Kind::Irc, "mimi://a.example/u/alice")
+            .unwrap();
+        let _b = connections
+            .admit(Kind::Irc, "mimi://a.example/u/alice")
+            .unwrap();
+        assert!(
+            connections
+                .admit(Kind::Irc, "mimi://a.example/u/alice")
+                .is_none()
+        );
     }
 }

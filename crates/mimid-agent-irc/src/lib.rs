@@ -245,8 +245,8 @@
 //!   serves the whole agent. 265 and 266 give a maximum since this
 //!   daemon started, which a restart forgets. In the agent's process a
 //!   user's registered connections are capped, with their JMAP streams,
-//!   at `mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`
-//!   (bead mimid-vc8m.10); outside it nothing caps them, so the number
+//!   at the agent's `connections_per_user`, 16 by default (beads
+//!   mimid-vc8m.10, mimid-vc8m.13); outside it nothing caps them, so the number
 //!   255, 265 and 266 publish is bounded there by nothing but the
 //!   listener.
 //! - `JOIN 0` leaves every room for good, as IRC defines it (§7.12): each

@@ -767,6 +767,16 @@ impl Store {
             .collect()
     }
 
+    /// Caps the user's long-lived connections at `max` instead of
+    /// [`crate::connections::MAX_CONNECTIONS_PER_USER`] (the agent's
+    /// `connections_per_user`; bead mimid-vc8m.13). Before any is open:
+    /// the count starts again at none.
+    #[must_use]
+    pub fn with_connections_per_user(mut self, max: usize) -> Self {
+        self.connections = crate::connections::Connections::with_max(max);
+        self
+    }
+
     /// Keeps received attachments in `blobs`. Without a blob store they
     /// are left out.
     #[must_use]

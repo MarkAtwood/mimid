@@ -14,6 +14,8 @@
 //! full_tree_hubs = ["mimi.hub.example"]   # optional; see below
 //! blob_quota_bytes = 268435456            # optional; unreferenced uploads kept
 //! blob_quota_count = 256                  # optional
+//! connections_per_user = 16               # optional; IRC connections and
+//!                                         # JMAP streams one user may hold
 //!
 //! [server_tls]                            # optional
 //! roots = ["/etc/mimid-agent/server-ca.pem"]  # CAs for server_url's certificate
@@ -416,6 +418,11 @@ pub struct Config {
     /// The most unreferenced blobs kept (decision mimid-1wgh.68).
     #[serde(default = "default_blob_quota_count")]
     pub blob_quota_count: u64,
+    /// The most long-lived connections (IRC, JMAP WebSocket and
+    /// EventSource) one user may have open at once
+    /// (docs/design/multi-user-agent.md §7; bead mimid-vc8m.13); not 0.
+    #[serde(default = "default_connections_per_user")]
+    pub connections_per_user: usize,
     /// The JMAP Chat front end (docs/design/agent-frontends.md §5).
     #[serde(default)]
     pub jmap: JmapSetting,
@@ -902,6 +909,10 @@ fn default_blob_quota_count() -> u64 {
     mimid_agent_jmap::MAX_UNREFERENCED_BLOBS
 }
 
+fn default_connections_per_user() -> usize {
+    mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER
+}
+
 impl Config {
     /// Reads and parses the configuration file at `path`, and remembers
     /// the path ([`Config::loaded_from`]) so that the reload can read it
@@ -990,6 +1001,7 @@ impl Config {
             x509,
             blob_quota_bytes,
             blob_quota_count,
+            connections_per_user,
             jmap,
             irc,
             tls,
@@ -1035,6 +1047,10 @@ impl Config {
             (
                 "blob_quota_count",
                 blob_quota_count == &running.blob_quota_count,
+            ),
+            (
+                "connections_per_user",
+                connections_per_user == &running.connections_per_user,
             ),
             ("[did_webvh]", did_webvh == &running.did_webvh),
             ("[x509]", x509 == &running.x509),
@@ -1103,6 +1119,10 @@ impl Config {
         }
         if self.key_packages > MAX_KEY_PACKAGES {
             return Err(ConfigError::OutOfRange("key_packages"));
+        }
+        // 0 would refuse every connection of every user.
+        if self.connections_per_user == 0 {
+            return Err(ConfigError::OutOfRange("connections_per_user"));
         }
         if let Some(origin) = self.allowed_origins.iter().find(|o| !is_origin(o)) {
             return Err(ConfigError::Origin(origin.clone()));
@@ -1541,6 +1561,29 @@ mod tests {
             mimid_agent_jmap::BlobQuota::new(1000, 3)
         );
         assert!(Config::parse(&format!("{base}\nblob_quota_bytes = -1")).is_err());
+    }
+
+    /// `connections_per_user` defaults to the store's constant, parses,
+    /// refuses 0, and needs a restart (bead mimid-vc8m.13).
+    #[test]
+    fn connections_per_user_defaults_parses_and_refuses_zero() {
+        let base = config_with_listen("127.0.0.1:0");
+        let config = Config::parse(&base).unwrap();
+        assert_eq!(
+            config.connections_per_user,
+            mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER
+        );
+        let two = Config::parse(&format!("{base}\nconnections_per_user = 2")).unwrap();
+        assert_eq!(two.connections_per_user, 2);
+        assert_eq!(
+            two.changes_against(&config).needs_restart,
+            ["connections_per_user"]
+        );
+        assert!(matches!(
+            Config::parse(&format!("{base}\nconnections_per_user = 0")),
+            Err(ConfigError::OutOfRange("connections_per_user"))
+        ));
+        assert!(Config::parse(&format!("{base}\nconnections_per_user = -1")).is_err());
     }
 
     /// The agent takes the server's `[telemetry]` table (bead

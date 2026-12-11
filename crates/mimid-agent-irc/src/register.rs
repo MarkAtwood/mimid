@@ -595,7 +595,7 @@ impl Unregistered {
     /// [`Session`].
     ///
     /// A user who has the most connections open at once
-    /// ([`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`]) is
+    /// ([`mimid_agent_store::connections::Connections::max`]) is
     /// refused here, after the login chose the user and before anything
     /// of theirs is shown: `ERROR :Closing Link: <ip> (Too many user
     /// connections (<max>))`, then the connection closes (bead
@@ -607,12 +607,12 @@ impl Unregistered {
         let Some(shared) = self.user.clone() else {
             return;
         };
-        let Ok(place) = shared.admit_connection() else {
-            self.close(&format!(
-                "Too many user connections ({})",
-                mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER
-            ));
-            return;
+        let place = match shared.admit_connection() {
+            Ok(place) => place,
+            Err(crate::conn::CapReached(max)) => {
+                self.close(&format!("Too many user connections ({max})"));
+                return;
+            }
         };
         self.unauthenticated = None;
         self.registration = Some(Registration {

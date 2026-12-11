@@ -127,9 +127,9 @@ pub(crate) struct Shared {
 }
 
 /// The user has the most long-lived connections open at once
-/// ([`Shared::admit_connection`]).
+/// ([`Shared::admit_connection`]): the cap, for the refusal's line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CapReached;
+pub(crate) struct CapReached(pub(crate) usize);
 
 /// One registered connection, as `/msg *mimid tailnet` lists it.
 #[derive(Debug, Clone)]
@@ -317,8 +317,8 @@ impl Shared {
             .is_some_and(|name| crate::names::fold(nick) == crate::names::fold(name))
     }
 
-    /// Takes a place for one of the user's connections under
-    /// [`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`], in
+    /// Takes a place for one of the user's connections under its store's
+    /// cap ([`mimid_agent_store::connections::Connections::max`]), in
     /// the agent's process: `Err` when the user has the most open
     /// (bead mimid-vc8m.10). Outside the process the agent does not see
     /// this front end's clients, and nothing is counted (`Ok(None)`).
@@ -326,11 +326,13 @@ impl Shared {
         &self,
     ) -> Result<Option<mimid_agent_store::connections::ConnectionGuard>, CapReached> {
         match &self.agent {
-            Agent::InProcess { store, .. } => store
-                .connections()
-                .admit(mimid_agent_store::connections::Kind::Irc, store.user())
-                .map(Some)
-                .ok_or(CapReached),
+            Agent::InProcess { store, .. } => {
+                let connections = store.connections();
+                connections
+                    .admit(mimid_agent_store::connections::Kind::Irc, store.user())
+                    .map(Some)
+                    .ok_or(CapReached(connections.max()))
+            }
             Agent::Remote(_) => Ok(None),
         }
     }

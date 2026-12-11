@@ -8,7 +8,9 @@
 //! `Retry-After`) while bob, on the same daemon, still connects. Then
 //! one of alice's IRC connections closed with QUIT, one dropped without
 //! a word, her WebSocket dropped and her EventSource dropped each give
-//! their place back, and she connects again.
+//! their place back, and she connects again. With `connections_per_user
+//! = 2` the third connection is refused, by IRC naming 2 (bead
+//! mimid-vc8m.13).
 //!
 //! Oracles: the bead's description for what is counted and refused;
 //! RFC 6585 §4 for 429 and RFC 9110 §10.2.3 for `Retry-After`. The waits
@@ -92,10 +94,10 @@ async fn registered(addr: std::net::SocketAddr, password: &str, nick: &str) -> I
     Irc::register(addr, password, nick, &[]).await.0
 }
 
-/// A registration with `password` that must be refused by the cap: an
-/// `ERROR` naming it and a close, with no 001 and nothing of the user's
-/// after the SASL-less login.
-async fn irc_refused(addr: std::net::SocketAddr, password: &str, nick: &str) {
+/// A registration with `password` that must be refused by the cap of
+/// `max`: an `ERROR` naming it and a close, with no 001 and nothing of
+/// the user's after the SASL-less login.
+async fn irc_refused(addr: std::net::SocketAddr, password: &str, nick: &str, max: usize) {
     let mut irc = Irc::connect(addr).await;
     irc.send(&format!("PASS {password}")).await;
     irc.send(&format!("NICK {nick}")).await;
@@ -112,9 +114,9 @@ async fn irc_refused(addr: std::net::SocketAddr, password: &str, nick: &str) {
         .find(|m| m.command == "ERROR")
         .unwrap_or_else(|| panic!("{:#?}", irc.seen));
     assert!(
-        error.text().contains(&format!(
-            "Too many user connections ({MAX_CONNECTIONS_PER_USER})"
-        )),
+        error
+            .text()
+            .contains(&format!("Too many user connections ({max})")),
         "{error:#?}"
     );
 }
@@ -155,7 +157,7 @@ async fn one_user_at_the_cap_is_refused_and_another_is_not() {
     assert_eq!(daemon.alice.connections().open(), MAX_CONNECTIONS_PER_USER);
 
     // One more of each is refused.
-    irc_refused(irc, &alice.password, "alice").await;
+    irc_refused(irc, &alice.password, "alice", MAX_CONNECTIONS_PER_USER).await;
     let refused = websocket(&base, &alice.password).await.unwrap_err();
     assert_eq!(refused.status(), 429);
     assert_eq!(refused.headers()["retry-after"], "30");
@@ -199,5 +201,42 @@ async fn one_user_at_the_cap_is_refused_and_another_is_not() {
     assert_eq!(daemon.alice.connections().open(), MAX_CONNECTIONS_PER_USER);
 
     drop((socket, events, ircs, bob_irc, bob_socket));
+    daemon.stop().await;
+}
+
+/// `connections_per_user = 2`: alice's two connections are let in, the
+/// third is refused over both front ends, and IRC's line names 2, not
+/// the default (bead mimid-vc8m.13).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_configured_cap_replaces_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, _bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
+        .ok()
+        .unwrap();
+    let config = table_config(
+        &server,
+        dir.path(),
+        "connections_per_user = 2\n[irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"irc.cap\"\n",
+    );
+    let daemon = Multi::start(&config).await;
+    let irc = daemon.irc.unwrap();
+    let base = daemon.base();
+    assert_eq!(daemon.alice.connections().max(), 2);
+
+    let first = registered(irc, &alice.password, "alice").await;
+    let second = websocket(&base, &alice.password).await.unwrap();
+    assert_eq!(daemon.alice.connections().open(), 2);
+    irc_refused(irc, &alice.password, "alice", 2).await;
+    assert_eq!(
+        websocket(&base, &alice.password)
+            .await
+            .unwrap_err()
+            .status(),
+        429
+    );
+    assert_eq!(daemon.alice.connections().open(), 2);
+
+    drop((first, second));
     daemon.stop().await;
 }

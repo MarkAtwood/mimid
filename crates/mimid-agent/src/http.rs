@@ -165,9 +165,9 @@
 //!
 //! A JMAP WebSocket (`/jmap/ws`) or EventSource stream
 //! (`/jmap/eventsource`) takes a place under its user's connection cap,
-//! shared with the user's IRC connections
-//! ([`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`]; bead
-//! mimid-vc8m.10), held until the stream ends; with none free it is
+//! shared with the user's IRC connections (`connections_per_user`,
+//! [`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`] by
+//! default; beads mimid-vc8m.10, mimid-vc8m.13), held until the stream ends; with none free it is
 //! `429` with `Retry-After` ([`CONNECTIONS_RETRY_AFTER_SECS`]) and an RFC
 //! 7807 body. Other requests take no place.
 //!
@@ -365,9 +365,8 @@ pub const WS_TICKET_PARAM: &str = "ticket";
 const WS_PATH: &str = "/jmap/ws";
 
 /// The `Retry-After` of a WebSocket or EventSource refused because its
-/// user has the most connections open at once
-/// ([`mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER`]; bead
-/// mimid-vc8m.10), in seconds. INVENTED, NOT FROM SPEC: a place frees
+/// user has the most connections open at once (`connections_per_user`;
+/// beads mimid-vc8m.10, mimid-vc8m.13), in seconds. INVENTED, NOT FROM SPEC: a place frees
 /// when one of the user's other connections ends, which nothing here can
 /// predict, so this is a pace rather than a promise. Long enough that a
 /// client in a reconnect loop does not retry many times a second, short

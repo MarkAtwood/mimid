@@ -569,9 +569,12 @@ and key fetches already go through the hub, which limits them per
 account (`[admission]`).
 
 **Connections** (bead mimid-vc8m.10). A user has at most
-`MAX_CONNECTIONS_PER_USER` (16, INVENTED: a few devices, each with an
-IRC and a JMAP client, plus tabs and reconnects that overlap, with room
-to spare) long-lived connections open at once, across front ends:
+`connections_per_user` long-lived connections open at once, across
+front ends. The setting is the agent's, the same for every user, and
+needs a restart; left out it is `MAX_CONNECTIONS_PER_USER` (16,
+INVENTED: a few devices, each with an IRC and a JMAP client, plus tabs
+and reconnects that overlap, with room to spare), and 0 is refused
+(Mark, 2026-12-10; bead mimid-vc8m.13):
 
 - **Counted:** an IRC connection of the in-process front end, from the
   end of its registration until it ends; a JMAP WebSocket (`/jmap/ws`),

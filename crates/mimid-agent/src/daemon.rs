@@ -399,7 +399,9 @@ impl Daemon {
                 config.world_access(),
             )?
             .with_quota(config.blob_quota());
-            let store = Store::new(agent, config.invites.into()).with_blobs(blobs);
+            let store = Store::new(agent, config.invites.into())
+                .with_connections_per_user(config.connections_per_user)
+                .with_blobs(blobs);
             // docs/design/self-room.md §7.2; decision mimid-1wgh.226.
             store.set_share_reads(config.self_room.share_reads);
             // The records in the agent's own database, so a sync's records
