@@ -20,6 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mimid_agent_store::State;
+use mimid_agent_store::credentials::CredentialId;
 use mimid_agent_store::db::Database;
 use mimid_agent_store::push::{PushSubscriptions, Subscription};
 use mimid_agent_store::record::{Person, Room, RoomStatus};
@@ -376,6 +377,7 @@ fn push_subscriptions_survive_a_restart() {
             "https://push.example/1",
             keys,
             Value::Null,
+            CredentialId(1),
         )))
         .unwrap();
         let key = now(push.key("irc-vapid", || Ok(vec![1, 2, 3]))).unwrap();
@@ -416,6 +418,7 @@ fn two_instances_name_independently() {
                 "https://push.example/first",
                 BTreeMap::new(),
                 Value::Null,
+                CredentialId(1),
             )))
         .unwrap();
 

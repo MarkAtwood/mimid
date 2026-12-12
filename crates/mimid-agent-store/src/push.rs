@@ -19,6 +19,15 @@
 //! ([`PushSubscriptions::open_front_end_file`]); the agent's own are
 //! opened for a [`mimid_agent_core::Tenant`] ([`PushSubscriptions::open`]).
 //!
+//! A subscription lasts no longer than the credential that registered it
+//! ([`Subscription::credential`]; RFC 8620 §7.2; docs/design/
+//! frontend-auth.md §3.7): a front end reads its subscriptions through
+//! [`PushSubscriptions::list_active`], which drops those whose credential
+//! is no longer active before it answers, so nothing is pushed to the
+//! device of a revoked app password or a replaced agent token. The check
+//! reads the credential table as it is, so a revocation the CLI made
+//! while the agent was down is caught as one made while it runs.
+//!
 //! What a subscription holds is secret enough to send to the client's
 //! device through its push service: [`Subscription`]'s `Debug` leaves the
 //! keys out, and nothing here logs.
@@ -34,8 +43,22 @@
 //!   IRC front end's VAPID key, which it advertises before a login picks
 //!   the user (bead mimid-vc8m.6; decision recorded in
 //!   docs/design/multi-user-agent.md §5, for Mark to confirm).
-//! - A subscription is kept until its client unregisters it or its push
-//!   service says it is gone; one whose device is lost stays until then.
+//! - A subscription is kept until its client unregisters it, its push
+//!   service says it is gone, or its credential stops being active. A
+//!   device that is lost goes on getting pushes until its credential is
+//!   revoked; the user has no command that lists or drops one
+//!   subscription.
+//! - A revoked credential's subscriptions are dropped when a front end
+//!   next reads its subscriptions through
+//!   [`PushSubscriptions::list_active`] (at its start, on a change of the
+//!   credential table, and before each round of pushes), not by the
+//!   revocation itself: until then the row, with its endpoint and keys,
+//!   stays in the file, though nothing is pushed to it.
+//! - In an out-of-process front end's own file the check is only as good
+//!   as that front end's `is_active`, which over the front-end socket
+//!   knows only the revocations the agent pushed to its connection
+//!   (docs/design/agent-frontend-protocol.md §4.5): a credential revoked
+//!   while the front end was not connected is taken as active.
 //! - Every call reads or writes the database at once, under one lock;
 //!   front ends call it rarely (a registration, a push).
 //! - [`PushSubscriptions::changed`] fires for the writes made through
@@ -49,12 +72,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mimid_agent_core::write_gate::WriteGate;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::credentials::CredentialId;
 use crate::db::BUSY_TIMEOUT;
 
 /// This part's schema. Version 2 is the multi-user schema (bead
-/// mimid-vc8m.3): `user_id` first in every key. Version 1, the
-/// single-user one, is refused, not converted ([`PushError::OldSchema`]).
-pub const SCHEMA_VERSION: i64 = 2;
+/// mimid-vc8m.3): `user_id` first in every key. Version 3 has each
+/// subscription name the credential that registered it
+/// ([`Subscription::credential`]); a version 2 database is converted at
+/// open by dropping its subscriptions, which name none, and clients
+/// register again when they next connect (bead mimid-hehk.118). Version
+/// 1, the single-user one, is refused, not converted
+/// ([`PushError::OldSchema`]).
+pub const SCHEMA_VERSION: i64 = 3;
+
+/// The oldest schema version [`PushSubscriptions::open`] converts.
+const OLDEST_CONVERTED: i64 = 2;
 
 /// This part's row in `schema_version`.
 const SCHEMA_PART: &str = "push";
@@ -161,25 +193,32 @@ pub struct Subscription {
     pub keys: BTreeMap<String, String>,
     /// When it was registered, in milliseconds since the UNIX epoch.
     pub created_at: u64,
+    /// The credential the client logged in with when it registered: the
+    /// subscription lasts no longer than it does (RFC 8620 §7.2;
+    /// [`PushSubscriptions::list_active`]).
+    pub credential: CredentialId,
     /// The front end's own fields, e.g. how the client's lines look.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub ext: serde_json::Value,
 }
 
 impl Subscription {
-    /// A subscription to `endpoint` for `front_end` with `keys`, made now.
+    /// A subscription to `endpoint` for `front_end` with `keys`, made now
+    /// by a client logged in with `credential`.
     #[must_use]
     pub fn new(
         front_end: impl Into<String>,
         endpoint: impl Into<String>,
         keys: BTreeMap<String, String>,
         ext: serde_json::Value,
+        credential: CredentialId,
     ) -> Self {
         Self {
             endpoint: endpoint.into(),
             front_end: front_end.into(),
             keys,
             created_at: crate::sync::now_ms(),
+            credential,
             ext,
         }
     }
@@ -192,6 +231,7 @@ impl std::fmt::Debug for Subscription {
         f.debug_struct("Subscription")
             .field("front_end", &self.front_end)
             .field("created_at", &self.created_at)
+            .field("credential", &self.credential)
             .finish_non_exhaustive()
     }
 }
@@ -273,7 +313,7 @@ impl PushSubscriptions {
         // left as it was (bead mimid-vc8m.3).
         if let Some(found) = mimid_agent_core::users::schema_version(&connection, SCHEMA_PART)
             .map_err(database)?
-            .filter(|found| *found < SCHEMA_VERSION)
+            .filter(|found| *found < OLDEST_CONVERTED)
         {
             return Err(PushError::OldSchema {
                 path: path.to_owned(),
@@ -327,6 +367,17 @@ impl PushSubscriptions {
                 .map_err(database)?;
             }
             Some(SCHEMA_VERSION) => {}
+            // Version 2's subscriptions name no credential, so none can
+            // be tied to one: dropped, once (bead mimid-hehk.118).
+            Some(OLDEST_CONVERTED) => {
+                tx.execute("DELETE FROM push_subscriptions", [])
+                    .map_err(database)?;
+                tx.execute(
+                    "UPDATE schema_version SET version = ?2 WHERE part = ?1",
+                    params![SCHEMA_PART, SCHEMA_VERSION],
+                )
+                .map_err(database)?;
+            }
             Some(other) => {
                 return Err(PushError::Malformed(format!(
                     "schema version {other}; this agent reads only version {SCHEMA_VERSION}"
@@ -527,7 +578,64 @@ impl PushSubscriptions {
         &self.changed
     }
 
-    /// The subscriptions of `front_end`, by endpoint.
+    /// The subscriptions of `front_end` whose credential `is_active` says
+    /// is still active, by endpoint, after dropping the others: what a
+    /// front end pushes to (RFC 8620 §7.2: "Should these credentials
+    /// expire or be revoked, the push subscription MUST be destroyed";
+    /// docs/design/frontend-auth.md §3.7). [`PushSubscriptions::changed`]
+    /// fires if any was dropped.
+    ///
+    /// `is_active` is the front end's credential check
+    /// ([`crate::api::Authenticator::is_active`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`PushSubscriptions::list`], and [`PushError::Database`] for a
+    /// drop that failed, in which case nothing was dropped.
+    pub async fn list_active(
+        &self,
+        front_end: &str,
+        is_active: impl Fn(CredentialId) -> bool,
+    ) -> Result<Vec<Subscription>, PushError> {
+        let (active, revoked): (Vec<_>, Vec<_>) = self
+            .list(front_end)?
+            .into_iter()
+            .partition(|s| is_active(s.credential));
+        if revoked.is_empty() {
+            return Ok(active);
+        }
+        // The turn, then the connection's lock (module write_gate).
+        let _turn = self.gate.turn().await;
+        let mut connection = self.connection();
+        let tx = self
+            .gate
+            .begin(&mut connection)
+            .map_err(|e| self.database(e))?;
+        for subscription in &revoked {
+            // Only if it still names that credential: the client may have
+            // registered the endpoint again since it was read, with a
+            // credential that is active.
+            tx.execute(
+                "DELETE FROM push_subscriptions
+                 WHERE user_id = ?1 AND front_end = ?2 AND endpoint = ?3
+                   AND json_extract(record, '$.credential') = ?4",
+                params![
+                    self.user,
+                    front_end,
+                    subscription.endpoint,
+                    subscription.credential.0
+                ],
+            )
+            .map_err(|e| self.database(e))?;
+        }
+        tx.commit().map_err(|e| self.database(e))?;
+        self.changed.notify_waiters();
+        Ok(active)
+    }
+
+    /// The subscriptions of `front_end`, by endpoint, whatever their
+    /// credential: a front end pushes only to
+    /// [`PushSubscriptions::list_active`]'s.
     ///
     /// # Errors
     ///
@@ -604,6 +712,7 @@ mod tests {
             endpoint,
             BTreeMap::from([("auth".to_owned(), "secret-auth".to_owned())]),
             serde_json::json!({"messageTags": true}),
+            CredentialId(7),
         )
     }
 
@@ -679,6 +788,83 @@ mod tests {
         );
     }
 
+    /// The regression test of bug mimid-hehk.118, in the store: only the
+    /// subscriptions of an active credential are listed, the others are
+    /// dropped, and another credential's are untouched.
+    ///
+    /// Oracle: RFC 8620 §7.2, "Should these credentials expire or be
+    /// revoked, the push subscription MUST be destroyed".
+    #[test]
+    fn a_revoked_credentials_subscriptions_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let push = open_at(&dir.path().join("mimid.sqlite"));
+        let mut lost = subscription("https://push.example/lost");
+        lost.credential = CredentialId(1);
+        let mut kept = subscription("https://push.example/kept");
+        kept.credential = CredentialId(2);
+        now(push.register(&lost)).unwrap();
+        now(push.register(&kept)).unwrap();
+        let active = |id: CredentialId| id != CredentialId(1);
+        let dropped = push.changed().notified();
+        let listed = now(push.list_active("irc", active)).unwrap();
+        assert_eq!(listed, [kept.clone()]);
+        assert_eq!(
+            push.list("irc").unwrap(),
+            [kept.clone()],
+            "dropped, not hidden"
+        );
+        // A Notified hears notify_waiters from its creation on, so it is
+        // ready now if the drop fired it.
+        let fired = now(async {
+            tokio::select! {
+                biased;
+                () = dropped => true,
+                () = std::future::ready(()) => false,
+            }
+        });
+        assert!(fired, "changed fires for the drop");
+        assert_eq!(now(push.list_active("irc", active)).unwrap(), [kept]);
+    }
+
+    /// A version 2 database's subscriptions name no credential: opening
+    /// it drops them, once, and keeps its keys (bead mimid-hehk.118).
+    #[test]
+    fn a_version_2_database_loses_its_subscriptions_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        // Version 2 as it was written: its schema, a row of its form,
+        // under FRONT_END_FILE_USER (0).
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(SCHEMA_VERSIONS).unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO schema_version (part, version) VALUES ('push', 2);
+                 INSERT INTO push_subscriptions (user_id, endpoint, front_end, record)
+                 VALUES (0, 'https://push.example/old', 'irc',
+                         '{\"endpoint\":\"https://push.example/old\",\"frontEnd\":\"irc\",\"keys\":{},\"createdAt\":1}');
+                 INSERT INTO push_keys (user_id, name, value) VALUES (0, 'vapid', x'010203');"
+            )
+            .unwrap();
+        drop(connection);
+        let push = open_at(&path);
+        assert!(push.list("irc").unwrap().is_empty());
+        assert_eq!(now(push.key("vapid", || Ok(vec![9]))).unwrap(), [1, 2, 3]);
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT version FROM schema_version WHERE part = 'push'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // Once: a subscription made after the conversion stays.
+        now(push.register(&subscription("https://push.example/new"))).unwrap();
+        drop(push);
+        assert_eq!(open_at(&path).list("irc").unwrap().len(), 1);
+    }
+
     #[test]
     fn another_schema_version_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -687,7 +873,7 @@ mod tests {
         let connection = Connection::open(&path).unwrap();
         connection
             .execute(
-                "UPDATE schema_version SET version = 3 WHERE part = 'push'",
+                "UPDATE schema_version SET version = 4 WHERE part = 'push'",
                 [],
             )
             .unwrap();

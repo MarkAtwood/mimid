@@ -210,7 +210,13 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// A credential's id: an integer never reused. An app password's is its
 /// row's, from 1; the agent token's is its row's negated
 /// ([`Login::is_operator`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// Serialized as the bare integer, as a push subscription keeps the one
+/// that registered it ([`crate::push::Subscription::credential`]).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct CredentialId(pub i64);
 
 impl std::fmt::Display for CredentialId {

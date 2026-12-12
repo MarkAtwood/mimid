@@ -1350,7 +1350,11 @@ impl Roster {
             if chat.push_store().is_some() {
                 user.tasks.push((
                     "chatPush delivery",
-                    tokio::spawn(mimid_agent_jmap::push::deliver(Arc::clone(chat), stop)),
+                    tokio::spawn(mimid_agent_jmap::push::deliver(
+                        Arc::clone(chat),
+                        Arc::clone(user.credentials.logins()) as _,
+                        stop,
+                    )),
                 ));
             }
         }

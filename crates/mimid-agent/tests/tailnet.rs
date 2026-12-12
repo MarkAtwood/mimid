@@ -88,6 +88,33 @@ async fn a_matching_node_registers_with_no_credential() {
         "{}",
         notice.raw
     );
+
+    // Bead mimid-hehk.118: a Web Push subscription ends with the
+    // credential that registered it, so a session with none cannot make
+    // one (docs/design/frontend-auth.md §3.7).
+    let keys = common::webpush::ClientKeys::new();
+    irc.send(&format!(
+        "WEBPUSH REGISTER https://push.example/x {}",
+        keys.register_keys()
+    ))
+    .await;
+    let fail = irc.until_command("FAIL").await;
+    assert_eq!(
+        fail.params[..3],
+        ["WEBPUSH", "INVALID_PARAMS", "REGISTER"],
+        "{}",
+        fail.raw
+    );
+    assert!(
+        alice
+            .pushes
+            .as_ref()
+            .unwrap()
+            .list("irc")
+            .unwrap()
+            .is_empty(),
+        "nothing was kept"
+    );
     alice.stop().await;
 }
 

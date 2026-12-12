@@ -55,6 +55,10 @@
 //! - The `unreadCount` badge is not filled. `owner_unread_count` exists
 //!   in crate-jmap and wants a ReadPosition projection this endpoint
 //!   does not keep yet (bead mimid-1wgh.11.11.1).
+//! - A subscription whose credential is no longer active is dropped, not
+//!   pushed to (RFC 8620 §7.2; bead mimid-hehk.118): at the loop's start,
+//!   on each change of the credential table, and before each message's
+//!   pushes. Until one of those, its row stays in the database.
 //! - A failing endpoint is not retried. A 404 or 410 unregisters it, as
 //!   RFC 8030 intends; any other failure is logged and the push is lost.
 
@@ -66,6 +70,7 @@ use jmap_chat_types::{Chat, ChatContact, ChatPushConfig, Message};
 use jmap_server::{Id, JmapReads, State};
 use jmap_types::StateChange;
 use mimid_agent_store::Change;
+use mimid_agent_store::api::Authenticator;
 use mimid_agent_store::push_crypto::{self, ClientKeys, SecretKey};
 use mimid_telemetry::refusals::Refusal;
 use tokio::sync::{broadcast, watch};
@@ -96,8 +101,15 @@ const VAPID_KEY: &str = "vapid";
 const MAX_BODY_BYTES: usize = 4096;
 
 /// Follows the store's change feed and pushes each new inbound message
-/// to every subscription that asked for it, until `stop`.
-pub(crate) async fn run(chat: Arc<AgentChat>, mut stop: watch::Receiver<bool>) {
+/// to every subscription that asked for it and whose credential
+/// `credentials` says is active, until `stop`. A revoked credential's
+/// subscriptions are dropped at the start, on each change of the
+/// credential table and before each message's pushes.
+pub(crate) async fn run(
+    chat: Arc<AgentChat>,
+    credentials: Arc<dyn Authenticator>,
+    mut stop: watch::Receiver<bool>,
+) {
     let Some(subscriptions) = chat.push_store().cloned() else {
         return;
     };
@@ -133,12 +145,26 @@ pub(crate) async fn run(chat: Arc<AgentChat>, mut stop: watch::Receiver<bool>) {
     let store = Arc::clone(chat.store());
     let mut feed = store.subscribe();
     let mut mark = store.last_seq();
+    // Subscribed before the first look, so a revocation in between is not
+    // missed.
+    let mut revocations = credentials.changes();
+    let mut watching = true;
+    configs(&chat, &*credentials).await;
     loop {
         tokio::select! {
             _ = stop.changed() => {
                 if *stop.borrow() {
                     return;
                 }
+            }
+            changed = revocations.changed(), if watching => {
+                // A table that went away changes no more; the check
+                // before each push still runs.
+                watching = changed.is_ok();
+                if watching {
+                    configs(&chat, &*credentials).await;
+                }
+                continue;
             }
             woken = feed.recv() => match woken {
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -162,13 +188,19 @@ pub(crate) async fn run(chat: Arc<AgentChat>, mut stop: watch::Receiver<bool>) {
             }
         }
         for key in added {
-            deliver(&chat, &client, &vapid, key.as_ref()).await;
+            deliver(&chat, &*credentials, &client, &vapid, key.as_ref()).await;
         }
     }
 }
 
 /// Builds and sends the pushes one new message calls for.
-async fn deliver(chat: &Arc<AgentChat>, client: &reqwest::Client, vapid: &SecretKey, key: &str) {
+async fn deliver(
+    chat: &Arc<AgentChat>,
+    credentials: &dyn Authenticator,
+    client: &reqwest::Client,
+    vapid: &SecretKey,
+    key: &str,
+) {
     let id = Id::from(key);
     let Some(message) = object::<Message>(chat, &id).await else {
         return;
@@ -208,7 +240,7 @@ async fn deliver(chat: &Arc<AgentChat>, client: &reqwest::Client, vapid: &Secret
     // does not read, so false.
     let owner = OwnerFlags::new(true, false);
 
-    for (subscription, config) in configs(chat).await {
+    for (subscription, config) in configs(chat, credentials).await {
         let allowed = jmap_chat_server::should_push(
             chat.as_ref(),
             chat.account_id(),
@@ -338,15 +370,29 @@ where
     }
 }
 
-/// Each stored subscription with a `chatPush` config for this account.
+/// Each stored subscription with a `chatPush` config for this account
+/// whose credential is active; the others are dropped first
+/// ([`mimid_agent_store::push::PushSubscriptions::list_active`]).
 async fn configs(
     chat: &Arc<AgentChat>,
+    credentials: &dyn Authenticator,
 ) -> Vec<(mimid_agent_store::push::Subscription, ChatPushConfig)> {
     let Some(store) = chat.push_store() else {
         return Vec::new();
     };
-    let Ok(rows) = store.list(FRONT_END) else {
-        return Vec::new();
+    let rows = match store
+        .list_active(FRONT_END, |id| credentials.is_active(id))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                name: "agent_push_subscriptions_unreadable",
+                error = &error as &dyn std::error::Error,
+                "the push subscriptions could not be read"
+            );
+            return Vec::new();
+        }
     };
     let account = chat.account_id().as_ref().to_owned();
     rows.into_iter()
