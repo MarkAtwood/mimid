@@ -472,7 +472,11 @@ it go.
   step is synchronous; the outbox writes its entry under one turn,
   lets it go, sends, and takes another to record the answer
   (agent-frontends.md §3 step 10, unchanged); the store's save awaits
-  its front ends' `before_save` before it takes the file and the turn;
+  its front ends' `before_save` before it takes the file and the turn,
+  and turns a copy of the records into rows and blob references before
+  the turn too, work in proportion to the user's history that no other
+  user's write waits for; a save with no row, self-state register or
+  delivery to write takes no turn at all (bead mimid-hehk.6);
   the sync fetches attachments between its two phases with no
   transaction open. The one new holder across several steps, the
   receive batch, is a synchronous function that returns before every
