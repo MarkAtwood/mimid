@@ -212,6 +212,29 @@ impl std::fmt::Debug for OutboxRow {
     }
 }
 
+/// [`Store::outbox_heads_to`]'s query, bound to the domain as `?1`: the
+/// domain's rooms stepped through in `outbox_by_domain_room`, each the
+/// first room after the last, then each room's lowest ID there, so every
+/// step is one seek and the queued rows behind each head are not read
+/// (bead mimid-hehk.5). The recursion ends on the NULL that `MIN` gives
+/// past the last room, which the join drops.
+const HEADS_TO: &str = "WITH RECURSIVE room(room_id) AS ( \
+       SELECT MIN(room_id) FROM outbox WHERE domain = ?1 \
+       UNION ALL \
+       SELECT (SELECT MIN(n.room_id) FROM outbox n \
+               WHERE n.domain = ?1 AND n.room_id > room.room_id) \
+       FROM room WHERE room.room_id IS NOT NULL \
+     ) \
+     SELECT o.id, o.room_id, o.domain, o.body, o.attempts, o.next_attempt_at, o.fanout_seq \
+     FROM room JOIN outbox o ON o.id = \
+       (SELECT MIN(h.id) FROM outbox h WHERE h.domain = ?1 AND h.room_id = room.room_id) \
+     ORDER BY o.id";
+
+/// [`Store::outbox_domains`]'s query: the domains whose count of queued
+/// rows, which the triggers of `migrations/0030_outbox_cap.sql` keep, is
+/// not zero, rather than a walk of every queued row (bead mimid-hehk.5).
+const DOMAINS: &str = "SELECT domain FROM outbox_depth WHERE rows > 0 ORDER BY domain";
+
 impl Store {
     /// Appends a fanout request for `domain` in the room `room_id`, due at
     /// `now_ms`, at the room's next fanout sequence, and returns its row
@@ -395,20 +418,18 @@ impl Store {
     /// Returns the head of every (room, `domain`) queue, ordered by ID:
     /// [`Store::outbox_heads`] for one destination, which is what that
     /// destination's fanout worker attempts (decision mimid-1wgh.359).
+    /// Each room's head is found by a seek in `outbox_by_domain_room`, so
+    /// the cost grows with the number of rooms queued for, not with the
+    /// rows behind their heads (bead mimid-hehk.5).
     ///
     /// # Errors
     ///
     /// As [`Store::outbox_heads`].
     pub async fn outbox_heads_to(&self, domain: &Domain) -> Result<Vec<OutboxRow>, StoreError> {
-        let rows: Vec<OutboxSqlRow> = sqlx::query_as(
-            "SELECT id, room_id, domain, body, attempts, next_attempt_at, fanout_seq \
-             FROM outbox \
-             WHERE id IN (SELECT MIN(id) FROM outbox WHERE domain = ? GROUP BY room_id) \
-             ORDER BY id",
-        )
-        .bind(domain.as_str())
-        .fetch_all(&self.reader)
-        .await?;
+        let rows: Vec<OutboxSqlRow> = sqlx::query_as(HEADS_TO)
+            .bind(domain.as_str())
+            .fetch_all(&self.reader)
+            .await?;
         rows.into_iter().map(OutboxRow::try_from).collect()
     }
 
@@ -447,17 +468,16 @@ impl Store {
     }
 
     /// Returns every destination domain with a row in the outbox, in
-    /// order: the destinations a fanout worker is needed for.
+    /// order: the destinations a fanout worker is needed for. Read from
+    /// the counts in `outbox_depth`, one row per destination ever queued
+    /// for, not from the outbox itself (bead mimid-hehk.5).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] if the query fails, and
     /// [`StoreError::Corrupt`] if a stored domain is not a valid domain.
     pub async fn outbox_domains(&self) -> Result<Vec<Domain>, StoreError> {
-        let domains: Vec<String> =
-            sqlx::query_scalar("SELECT DISTINCT domain FROM outbox ORDER BY domain")
-                .fetch_all(&self.reader)
-                .await?;
+        let domains: Vec<String> = sqlx::query_scalar(DOMAINS).fetch_all(&self.reader).await?;
         domains
             .into_iter()
             .map(|domain| {
@@ -631,6 +651,64 @@ mod tests {
         assert!(LIMITS.rearms(6, 699));
         assert!(!LIMITS.rearms(7, 0), "70% is not under 70%");
         assert!(!LIMITS.rearms(1, 700));
+    }
+
+    /// The query plan of `sql` with its parameters bound to NULL, as
+    /// SQLite's EXPLAIN QUERY PLAN details.
+    async fn plan(sql: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = Domain::try_from("a.example".to_owned()).unwrap();
+        let store = Store::open(&dir.path().join("mimid.sqlite"), &domain)
+            .await
+            .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&store.reader)
+                .await
+                .unwrap();
+        store.close().await;
+        plan.into_iter().map(|(.., detail)| detail).collect()
+    }
+
+    /// Bead mimid-hehk.5: a destination's heads are found by one seek
+    /// per room in `outbox_by_domain_room`, not by reading every queued
+    /// row of the domain and grouping them. Oracle: SQLite's own plan.
+    /// The plan is SQLite's planner's choice, so a planner change could
+    /// fail this without a change here.
+    #[tokio::test]
+    async fn heads_to_seeks_each_room_and_reads_no_backlog() {
+        let details = plan(HEADS_TO).await;
+        for seek in [
+            "SEARCH n USING COVERING INDEX outbox_by_domain_room (domain=? AND room_id>?)",
+            "SEARCH h USING COVERING INDEX outbox_by_domain_room (domain=? AND room_id=?)",
+            "SEARCH o USING INTEGER PRIMARY KEY (rowid=?)",
+        ] {
+            assert!(details.iter().any(|d| d == seek), "{seek}: {details:#?}");
+        }
+        assert!(
+            !details
+                .iter()
+                .any(|d| (d.starts_with("SCAN ") && d != "SCAN room")
+                    || d.contains("TEMP B-TREE FOR GROUP BY")),
+            "{details:#?}"
+        );
+    }
+
+    /// Bead mimid-hehk.5: the destinations are read from the counts
+    /// the triggers keep, not by walking every queued row.
+    #[tokio::test]
+    async fn domains_reads_the_counts_not_the_outbox() {
+        let details = plan(DOMAINS).await;
+        assert!(
+            !details
+                .iter()
+                .any(|d| d.contains("outbox ") || d.ends_with("outbox")),
+            "{details:#?}"
+        );
+        assert!(
+            details.iter().any(|d| d.contains("outbox_depth")),
+            "{details:#?}"
+        );
     }
 
     #[test]
