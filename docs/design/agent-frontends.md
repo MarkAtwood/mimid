@@ -1059,7 +1059,12 @@ step runs the full check list in AGENTS.md before its commit.
       of the waiting one, which may be a Commit the hub accepted and
       which is still pending in the group (bead mimid-hehk.90). Such a
       change fails until the sync has sent the waiting entry, and
-      `Store::change_members` stops at its first queued change.
+      `Store::change_members` stops at its first queued change. A room
+      made with an invite so queued (`Store::create_room`,
+      `Store::start_call`, `Store::open_direct`) is made: it is recorded
+      without the invitee, not left, and the invites after the queued
+      one are not made, the call failing with an error that names the
+      room and those not invited (bead mimid-hehk.65).
     - Restart, or a lost answer. `Agent::receive` first sends every entry
       again, oldest first, with the same bytes; it never encrypts again,
       which would use a ratchet generation twice or skip one. The provider
@@ -2737,7 +2742,12 @@ Added on 2026-11-20:
       was bead mimid-1wgh.136: it is, as a local hide the sync honours
       (Mark, 2026-11-28; `Store::hide_room`, next item). A room the agent
       is leaving keeps
-      its tombstone in both places.
+      its tombstone in both places. A room hosted here whose add of the
+      user the agent queued (bead mimid-hehk.65) has a record without
+      them until the sync has sent the Commit; `Store::open_direct` finds
+      it, while the add waits in the outbox, from a list of such rooms
+      kept in memory, so after a restart a second room can be hosted
+      before the sync sends the add.
     - **PART and destroy on a fixed room.** §5 lets a user "remove all
       its clients from the associated MLS group" but not leave the
       participant list, so §7.1's "PART leaves the room for real" cannot
@@ -2772,7 +2782,8 @@ Added on 2026-11-20:
       `one_to_one_rooms_are_made_once_and_recognised`,
       `open_direct_does_not_host_a_second_room_over_a_sync`,
       `open_direct_finds_an_accepted_room_the_records_do_not_have` and
-      `open_direct_adopts_a_one_to_one_room_deleted_here`;
+      `open_direct_adopts_a_one_to_one_room_deleted_here`; mimid-agent-store
+      `tests/outbox_answers.rs` `a_direct_room_whose_invite_is_queued_is_made_once`;
       mimid-agent `tests/groundwork.rs` `direct_chats_over_jmap` and
       `destroying_a_direct_chat_hides_it_until_the_next_message`;
       mimid-agent-store `tests/groundwork.rs`

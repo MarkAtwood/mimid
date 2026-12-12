@@ -72,6 +72,14 @@
 //!   a notice of the store's, and an unban's record comes back as it was
 //!   ([`crate::queued`]; bead mimid-7n7n.30). A refused Commit of another
 //!   kind changes no record, as none was changed for it.
+//! - A room made with an invite the agent queued ([`Store::create_room`],
+//!   [`Store::start_call`], [`Store::open_direct`]) is recorded without
+//!   the invitee, who is added when the sync reads the Commit back (bead
+//!   mimid-hehk.65); the invites after it are not made, and the call says
+//!   who was not invited. A one-to-one room so made is found again by
+//!   [`Store::open_direct`] from a list kept in memory only, so after a
+//!   restart and before the sync sends the invite a second call hosts a
+//!   second room.
 //! - Each method locks the agent for its own calls only; a front end that
 //!   needs several in a row ([`Store::change_members`]) gets them under
 //!   one lock, as [`Store::open_direct`] holds it over its look for the
@@ -780,9 +788,21 @@ impl Store {
     /// it under `key`. If an invite fails, the room is left again and
     /// nothing is recorded.
     ///
+    /// An invite the agent queued (`AgentError::UpdateQueued`: the
+    /// provider could not be reached, or its answer was lost) is not a
+    /// failure: the room is recorded, and the invitee is added when the
+    /// sync has sent the Commit and read it back (bead mimid-hehk.65). The
+    /// invites after a queued one are not made, nor tried, as in
+    /// [`Store::change_members`]: the agent builds no Commit for a room
+    /// while one waits in its outbox (bead mimid-hehk.90).
+    ///
     /// # Errors
     ///
-    /// [`ActionError::Agent`] if hosting or an invite fails.
+    /// [`ActionError::Agent`] if hosting or an invite fails. With an
+    /// invite queued and others after it, [`ActionError::Agent`] holding
+    /// [`AgentError::Invalid`], which names the room and the users not
+    /// invited: the room is then made and recorded all the same, with
+    /// [`Change::RoomAdded`].
     pub async fn create_room(
         &self,
         key: Key,
@@ -801,7 +821,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`ActionError::Agent`] if hosting or an invite fails.
+    /// Those of [`Store::create_room`].
     pub async fn create_room_with(
         &self,
         key: Key,
@@ -851,20 +871,30 @@ impl Store {
     ) -> Result<Room, ActionError> {
         let uri = agent.host_room(options).await?;
         tracing::Span::current().record("room", uri.as_str());
-        for user in invite {
-            if let Err(e) = agent.invite(&uri, user).await {
-                // Do not keep a room the caller is told was not made.
-                if let Err(leave) = agent.leave(&uri).await {
-                    // The leave failed, so the room stays; the caller
-                    // is still told the room was not made.
-                    tracing::warn!(
-                        name: "agent_half_made_room_kept",
-                        room_id = %uri,
-                        error = %leave,
-                        "a half-made room could not be left"
-                    );
+        // The invite the agent queued, as its index in `invite`; none
+        // after it is tried (bead mimid-hehk.65).
+        let mut queued = None;
+        for (index, user) in invite.iter().enumerate() {
+            match update_outcome(agent.invite(&uri, user).await) {
+                Ok(Outcome::Accepted) => {}
+                Ok(Outcome::Queued) => {
+                    queued = Some(index);
+                    break;
                 }
-                return Err(e.into());
+                Err(e) => {
+                    // Do not keep a room the caller is told was not made.
+                    if let Err(leave) = agent.leave(&uri).await {
+                        // The leave failed, so the room stays; the caller
+                        // is still told the room was not made.
+                        tracing::warn!(
+                            name: "agent_half_made_room_kept",
+                            room_id = %uri,
+                            error = %leave,
+                            "a half-made room could not be left"
+                        );
+                    }
+                    return Err(e.into());
+                }
             }
         }
         let participants = agent.participants(&uri).unwrap_or_default();
@@ -896,6 +926,24 @@ impl Store {
         self.state().insert_room(room.clone());
         self.record([Change::RoomAdded(room.key.clone())]);
         self.want_sync();
+        if let Some(index) = queued {
+            if room.direct {
+                self.queued_direct
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(room.uri.clone(), invite[index].clone());
+            }
+            let rest = &invite[index + 1..];
+            if !rest.is_empty() {
+                return Err(ActionError::Agent(AgentError::Invalid(format!(
+                    "room {} was made, and the invite of {} is queued until the provider can \
+                     be reached; not invited: {}",
+                    room.uri,
+                    invite[index],
+                    rest.join(", ")
+                ))));
+            }
+        }
         Ok(room)
     }
 
@@ -1100,7 +1148,12 @@ impl Store {
     /// fixed-membership room can exist for any unique set of
     /// participants", so there is one per pair; the hub refuses a second
     /// one it would host, and this finds the existing one. If the add
-    /// fails, the room is abandoned as [`Store::create_room`] does.
+    /// fails, the room is abandoned as [`Store::create_room`] does; an
+    /// add the agent queued is not a failure, and until the sync has sent
+    /// it, which is when the record gets `user`, a second call finds the
+    /// room by the queued add (bead mimid-hehk.65). That is kept in
+    /// memory: after a restart, until the sync sends the add, a second
+    /// call hosts a second room.
     ///
     /// # Errors
     ///
@@ -1152,7 +1205,10 @@ impl Store {
             span.record("hosted", false);
             return Ok((room, false));
         }
-        if let Some(room) = self.reveal_direct(&agent, user) {
+        if let Some(room) = self
+            .reveal_direct(&agent, user)
+            .or_else(|| self.queued_direct(&agent, user))
+        {
             span.record("room", room.uri.as_str());
             span.record("hosted", false);
             return Ok((room, false));
@@ -1230,6 +1286,41 @@ impl Store {
         let key = self.room_for(agent, &uri, &mut changes)?;
         self.record(changes);
         self.state().rooms.get(&key).cloned()
+    }
+
+    /// The one-to-one room hosted here whose invite of `user` the agent
+    /// still holds in its outbox (`Store::host`; bead mimid-hehk.65): its
+    /// record does not have `user` until the sync has sent the invite, so
+    /// [`Store::direct_room`] does not find it. `None` if there is none;
+    /// the rooms whose invite has gone, or whose record is gone or no
+    /// longer active, are dropped from the list.
+    fn queued_direct(&self, agent: &mimid_agent_core::Agent, user: &str) -> Option<Room> {
+        let waiting: BTreeSet<String> = agent
+            .backlog()
+            .ok()?
+            .outbox
+            .into_iter()
+            .map(|room| room.room)
+            .collect();
+        let state = self.state();
+        let mut queued = self
+            .queued_direct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queued.retain(|uri, _| {
+            waiting.contains(uri)
+                && state.room_of_uri(uri).is_some_and(|key| {
+                    state
+                        .rooms
+                        .get(key)
+                        .is_some_and(|room| room.status == Status::Active)
+                })
+        });
+        let (uri, _) = queued.iter().find(|(_, peer)| *peer == user)?;
+        state
+            .room_of_uri(uri)
+            .and_then(|key| state.rooms.get(key))
+            .cloned()
     }
 
     /// Makes `changes` in room `key` under one lock of the agent, in the
