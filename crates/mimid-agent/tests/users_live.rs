@@ -19,6 +19,9 @@
 //! - `users disable alice` whose client goes away while the daemon waits
 //!   to let her go: the command still runs to its end, and the daemon
 //!   holds nothing of hers (bead mimid-hehk.96);
+//! - `users disable alice` while an upload of hers has stopped sending
+//!   its body: the upload is cut with 400 and the command returns
+//!   (bead mimid-hehk.102);
 //! - `users password` through the daemon: the old password fails, the
 //!   new one works;
 //! - the endpoint's one check: no credential, a wrong token, an app
@@ -292,6 +295,53 @@ async fn a_disable_whose_client_goes_away_still_lets_the_user_go() {
         1,
         "alice's loops still run, though the table says she is disabled"
     );
+    daemon.stop().await;
+}
+
+/// A `users disable` does not wait for an upload of the user's whose
+/// body has stopped arriving (bead mimid-hehk.102): the body's read is
+/// cut, the upload answers 400, and the command returns with the daemon
+/// holding nothing of the user's, so the operator's other commands,
+/// which wait behind it, are not held up by the user's client.
+///
+/// The upload asks `Expect: 100-continue`, so hyper's `100 Continue`
+/// is the event that the handler, past the guard that holds alice's
+/// store, has begun to read the body; none of it is ever sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disable_cuts_an_upload_whose_body_has_stalled() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, live, passwords) = start(dir.path(), &["alice", "bob"], "").await;
+    let alice = Client::connect(&daemon.base(), &passwords[0]).await;
+
+    let request = format!(
+        "POST /jmap/upload/{}/ HTTP/1.1\r\nHost: {}\r\n\
+         Authorization: Bearer {}\r\nContent-Type: text/plain\r\n\
+         Expect: 100-continue\r\nContent-Length: 100\r\n\r\n",
+        alice.account, daemon.addr, passwords[0],
+    );
+    let mut upload =
+        tokio::io::BufReader::new(tokio::net::TcpStream::connect(daemon.addr).await.unwrap());
+    upload
+        .get_mut()
+        .write_all(request.as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    upload.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("HTTP/1.1 100"), "{line}");
+
+    // Before the fix this waited for the body for as long as the client
+    // chose to send none.
+    run(&live, &["disable", "alice"]).await.unwrap();
+    assert_eq!(
+        Arc::strong_count(&daemon.alice),
+        1,
+        "a task of the daemon still holds alice's store"
+    );
+    let mut rest = String::new();
+    let _ = upload.read_to_string(&mut rest).await;
+    assert!(rest.contains("HTTP/1.1 400"), "{rest:?}");
     daemon.stop().await;
 }
 

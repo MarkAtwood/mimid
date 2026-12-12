@@ -678,7 +678,12 @@ As built (bead mimid-vc8m.7.2; the daemon's `Roster`, mimid-agent's
   selects on `ConnectionGuard::closed`: IRC answers `ERROR` "the
   operator stopped this user"), refuses new guards (an IRC connection
   bound but not yet registered is refused at registration), and waits
-  for the last guard; then the user's stop, their tasks joined, the
+  for the last guard. An HTTP request still reading its body has that
+  read fail, answered 400 (`http::cut_at_close`), so a client sending
+  an upload slowly or not at all cannot hold the stop, and the
+  operator's commands behind it, for as long as it chooses (bead
+  mimid-hehk.102); a request whose body has all arrived, which may be
+  writing, is waited for. Then the user's stop, their tasks joined, the
   store's last save and its live stream closed (`Store::close`), and a
   turn of the write gate as a barrier, so a write queued before (a
   credential's last use) has committed. Each holder drops its guard
