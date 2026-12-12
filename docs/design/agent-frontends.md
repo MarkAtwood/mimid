@@ -104,6 +104,10 @@ argument parsing, UTCDate rendering (convert.rs:44) and the delegation to
 chat.json is rewritten whole, 0600, through a temporary file and a rename
 (persist.rs:319-336). JMAP state strings are `MemoryBackend` counters and
 start again after a restart, so clients resync (persist.rs:19-20).
+(Not so then: the counters started again but nothing told the runs'
+states apart, so an old `sinceState` was answered with too few changes.
+Since bead mimid-hehk.119 every state carries a run id; see §2, the
+JMAP projection.)
 
 Two couplings matter for the split:
 
@@ -273,7 +277,13 @@ change from the feed as an insert, update or destroy. `MemoryBackend`
 bumps its own state counters and change log on each write, so `/changes`,
 `CHANGE_LOG_LIMIT` (backend.rs:44) and `cannotCalculateChanges` behave as
 now. State strings still start again after a restart, as now
-(persist.rs:19-20).
+(persist.rs:19-20). Because the counters do, each state string the
+endpoint gives out is `<run>-<counter>`, with a run id made with the
+`MemoryBackend`, and a state of another run is `cannotCalculateChanges`
+for `/changes` and `/queryChanges` and `stateMismatch` for `ifInState`
+(`AgentChat::issued`; bead mimid-hehk.119). Without the run id the
+same counter value names different points in two runs, and a client's
+`/changes` from before a restart silently misses changes.
 
 Conversion is one pure function per type, record to JMAP object. A JMAP
 write hook calls the store, builds the object from the returned record
@@ -283,7 +293,11 @@ equal object and writes nothing.
 
 Later, not in this work: a `JmapReads` implementation over the store, with
 state strings from the store's sequence numbers. `/changes` would then
-survive a restart, and the second in-memory copy would go. `JmapReads` is
+survive a restart, and the second in-memory copy would go. It still needs
+a run id in its states, as now, or sequence numbers that persist across
+starts: the feed's numbers start again at each start (§3 step 6), and
+a bare number from one run would be read as a point in another
+(bead mimid-hehk.119). `JmapReads` is
 a trait, so this needs no write to crate-jmap.
 
 ### The change feed
@@ -1984,7 +1998,8 @@ Added on 2026-11-20:
       for it, since the start would date every old Message alike.
     - The objects are seeded like the others, so they are no change: a
       client's `/changes` from the states read after the start names only
-      what comes after. State strings restart at each start anyway. The
+      what comes after. A state from before the start is
+      `cannotCalculateChanges` anyway (bead mimid-hehk.119). The
       next save keeps the objects in `ext["jmap"]`, so a later start shows
       them exactly; a crash before that save makes them again, with the
       next start's dates. An INFO event,

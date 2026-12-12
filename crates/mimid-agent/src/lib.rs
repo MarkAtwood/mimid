@@ -158,8 +158,10 @@
 //! - The decrypted Chats and Messages are kept in the agent's SQLite
 //!   database `<state_dir>/mimid.sqlite` ([`DATABASE_FILE`], mode 0600),
 //!   beside the MLS state, what changed written after each change; see
-//!   mimid-agent-jmap's `persist` limits (state strings restart, so
-//!   clients resync after a restart). A `chat.json`, or a state directory
+//!   mimid-agent-jmap's `persist` limits (JMAP state strings carry the
+//!   run they came from, so after a restart a client's `/changes` from
+//!   before it is `cannotCalculateChanges` and the client resyncs). A
+//!   `chat.json`, or a state directory
 //!   of the layout before (`state.json`, `mls.sqlite`, `chat.sqlite`), is
 //!   not read.
 //! - While the server's live stream is down, incoming messages wait for

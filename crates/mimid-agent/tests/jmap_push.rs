@@ -17,7 +17,7 @@
 //!   account after all messages in the `messages` array have been
 //!   applied". So it is a state `Message/changes` accepts as
 //!   `sinceState`, and the changes since it do not include the message
-//!   the push carried.
+//!   the push carried. The same holds for a `StateChange`'s state.
 //! - §`PushSubscription` Extension: a message "excluded by
 //!   `ChatPushConfig`, mute, or block" is "still announced by a standard
 //!   `StateChange`"; §Batching and Retry: an entry that does not fit
@@ -247,7 +247,12 @@ async fn a_muted_message_is_a_state_change() {
             .await;
     assert!(answer["updated"].get(&p.chat_b).is_some(), "{answer}");
     p.send("quiet").await;
-    p.state_change("the muted message").await;
+    let push = p.state_change("the muted message").await;
+    // The state it names is one `Message/changes` takes: `call` panics
+    // on `cannotCalculateChanges` (bead mimid-hehk.119).
+    let state = &push["changed"][&p.b.account]["Message"];
+    p.b.call("Message/changes", json!({"sinceState": state}))
+        .await;
 
     let answer =
         p.b.call("Chat/set", json!({"update": {&p.chat_b: {"muted": false}}}))

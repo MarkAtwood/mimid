@@ -108,6 +108,9 @@ impl Options {
 /// crate documentation for what maps and what does not.
 pub struct AgentChat {
     pub(crate) inner: MemoryBackend,
+    /// This run of `inner`, which every state string given out starts
+    /// with ([`AgentChat::issued`]).
+    run: String,
     pub(crate) account: Id,
     pub(crate) user: String,
     /// The agent, the records and the blob store, maybe shared with other
@@ -190,6 +193,7 @@ impl AgentChat {
         }));
         Self {
             inner,
+            run: run_id(),
             account: account_id,
             user,
             store,
@@ -1473,6 +1477,50 @@ impl JmapAccounts for AgentChat {
     }
 }
 
+/// A new run id: 64 random bits in hex, or the time in nanoseconds if
+/// the OS RNG fails, which still differs from any earlier run's.
+///
+/// Not [`Store::boot`]: the counters it guards are the `MemoryBackend`'s,
+/// made with each [`AgentChat`], not with the store. It needs to be
+/// unique, not secret: a client that guesses it learns nothing and can
+/// only ask for changes of its own account.
+fn run_id() -> String {
+    let n = getrandom::u64().unwrap_or_else(|_| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    });
+    format!("{n:016x}")
+}
+
+impl AgentChat {
+    /// `state`, a state of `inner`, as a client sees it:
+    /// `<run>-<state>`, where `<run>` is this run's id ([`run_id`]).
+    ///
+    /// `inner`'s states are per-type counters that start at 0 in every
+    /// process, and a restart seeds the objects without moving them, so
+    /// the same string names different points in two runs. With the run
+    /// in it, a state from another run is no state of this one: `/changes`
+    /// and `/queryChanges` from it are `cannotCalculateChanges` (RFC 8620
+    /// §5.2, §5.6) and an `ifInState` of it is `stateMismatch` (§5.3),
+    /// since crate-jmap compares `ifInState` with what `get_state` gives.
+    /// The string stays opaque to clients, as RFC 8620 §1.2 has it.
+    fn issued(&self, state: &jmap_server::State) -> jmap_server::State {
+        // ponytail: every restart costs every client a full resync. The
+        // upgrade is states from persisted sequence numbers
+        // (docs/design/agent-frontends.md §2, the JMAP projection).
+        jmap_server::State::from(format!("{}-{state}", self.run))
+    }
+
+    /// The state of `inner` that `state` names, if this run issued it
+    /// ([`AgentChat::issued`]); `None` for another run's or a string that
+    /// does not parse.
+    fn redeemed(&self, state: &jmap_server::State) -> Option<jmap_server::State> {
+        let rest = state.as_ref().strip_prefix(self.run.as_str())?;
+        rest.strip_prefix('-').map(jmap_server::State::from)
+    }
+}
+
 /// Reads go to the object store, except a `VTCCall`, which is DERIVED
 /// from the room it is a call of rather than stored (Mark 2026-11-25;
 /// `crate::render::Render::new_call`).
@@ -1480,7 +1528,12 @@ impl JmapAccounts for AgentChat {
 /// This is why the impl is written out instead of delegating: a call has
 /// no stored object to read, so `get_objects` computes it, and the three
 /// methods that depend on a change log say they cannot calculate one.
-/// Everything else forwards unchanged.
+///
+/// It is also the one place state strings leave and enter the endpoint:
+/// every state given out is `AgentChat::issued`, and every state taken
+/// in is `AgentChat::redeemed` first (bead mimid-hehk.119). `/set`
+/// responses, `ifInState`, the EventSource and Web Push all read
+/// `get_state` here, never `inner`'s.
 impl JmapReads for AgentChat {
     async fn get_objects<O: GetObject + Send + Sync>(
         &self,
@@ -1505,9 +1558,10 @@ impl JmapReads for AgentChat {
         if O::TYPE_NAME == jmap_vtc_types::VtcCall::TYPE_NAME {
             // The live calls themselves, so the token moves when a call
             // starts or ends and a client knows to re-fetch.
-            return Ok(jmap_server::State::from(self.calls_state().as_str()));
+            return Ok(self.issued(&self.calls_state().as_str().into()));
         }
-        self.inner.get_state::<O>(caller, account_id).await
+        let state = self.inner.get_state::<O>(caller, account_id).await?;
+        Ok(self.issued(&state))
     }
 
     async fn get_changes<O: JmapObject + Send + Sync>(
@@ -1523,9 +1577,17 @@ impl JmapReads for AgentChat {
             // which is what the state token above makes it do anyway.
             return Err(jmap_server::BackendChangesError::CannotCalculate);
         }
-        self.inner
+        let since = self
+            .redeemed(params.since_state)
+            .ok_or(jmap_server::BackendChangesError::CannotCalculate)?;
+        let mut params = params;
+        params.since_state = &since;
+        let mut result = self
+            .inner
             .get_changes::<O>(caller, account_id, params)
-            .await
+            .await?;
+        result.new_state = self.issued(&result.new_state);
+        Ok(result)
     }
 
     async fn query_objects<O: jmap_server::QueryObject + Send + Sync>(
@@ -1534,9 +1596,12 @@ impl JmapReads for AgentChat {
         account_id: &Id,
         params: jmap_server::QueryParams<'_, O>,
     ) -> Result<jmap_server::QueryResult, jmap_server::BackendQueryError<MemoryError>> {
-        self.inner
+        let mut result = self
+            .inner
             .query_objects::<O>(caller, account_id, params)
-            .await
+            .await?;
+        result.query_state = self.issued(&result.query_state);
+        Ok(result)
     }
 
     async fn query_changes<O: jmap_server::QueryObject + Send + Sync>(
@@ -1546,9 +1611,18 @@ impl JmapReads for AgentChat {
         params: jmap_server::QueryChangesParams<'_, O>,
     ) -> Result<jmap_server::QueryChangesResult, jmap_server::BackendChangesError<MemoryError>>
     {
-        self.inner
+        let since = self
+            .redeemed(params.since_query_state)
+            .ok_or(jmap_server::BackendChangesError::CannotCalculate)?;
+        let mut params = params;
+        params.since_query_state = &since;
+        let mut result = self
+            .inner
             .query_changes::<O>(caller, account_id, params)
-            .await
+            .await?;
+        result.old_query_state = self.issued(&result.old_query_state);
+        result.new_query_state = self.issued(&result.new_query_state);
+        Ok(result)
     }
 }
 
