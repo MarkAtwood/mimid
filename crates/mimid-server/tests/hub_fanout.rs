@@ -922,3 +922,90 @@ async fn a_commit_refused_404_then_a_welcome_taken_is_observed() {
         }
     }
 }
+
+/// Bead mimid-hehk.5: draining a destination with several rooms'
+/// backlogs takes, each round, the head of each room's queue in ID
+/// order, as before the heads were found by a seek per room; and the
+/// destinations listed are those with rows queued. Oracle: the rounds
+/// worked out by hand from the order of enqueue, and `outbox_heads`
+/// (a separate query over every destination) filtered to the one.
+#[tokio::test]
+async fn a_destinations_backlogs_drain_one_head_per_room_in_id_order() {
+    const TWO: &str = "mimi://a.example/r/two";
+    const THREE: &str = "mimi://a.example/r/three";
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = hub_with_room(&dir.path().join("mimid.sqlite")).await;
+    for (room_id, group_id) in [(TWO, b"fanout-2"), (THREE, b"fanout-3")] {
+        let group = build_group(&GroupSpec::valid_for(&hub), group_id);
+        hub.create_room(room_id, ALICE, &group.group_info, &group.ratchet_tree)
+            .await
+            .unwrap();
+    }
+    // Room IDs sort one < three < two, the reverse of the order their
+    // first rows are queued in, so an order by room would show.
+    for (room_id, to, body) in [
+        (TWO, "b.example", "b0"),
+        (ROOM_ID, "b.example", "b1"),
+        (THREE, "b.example", "b2"),
+        (ROOM_ID, "b.example", "b3"),
+        (TWO, "b.example", "b4"),
+        (ROOM_ID, "c.example", "c0"),
+        (ROOM_ID, "b.example", "b5"),
+        (THREE, "b.example", "b6"),
+    ] {
+        store
+            .enqueue_fanout(room_id, &dom(to), body.as_bytes(), T)
+            .await
+            .unwrap();
+    }
+    let domains = |list: Vec<Domain>| -> Vec<String> {
+        list.into_iter().map(|d| d.as_str().to_owned()).collect()
+    };
+    assert_eq!(
+        domains(store.outbox_domains().await.unwrap()),
+        ["b.example", "c.example"]
+    );
+    let b = dom("b.example");
+    let mut rounds = Vec::new();
+    loop {
+        let heads = store.outbox_heads_to(&b).await.unwrap();
+        let all: Vec<OutboxRow> = heads_of(&store, &b).await;
+        assert_eq!(
+            heads.iter().map(|row| row.id).collect::<Vec<_>>(),
+            all.iter().map(|row| row.id).collect::<Vec<_>>()
+        );
+        if heads.is_empty() {
+            break;
+        }
+        rounds.push(
+            heads
+                .iter()
+                .map(|row| String::from_utf8(row.body.clone()).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let ids: Vec<u64> = heads.iter().map(|row| row.id).collect();
+        store.mark_all_delivered(&ids).await.unwrap();
+    }
+    assert_eq!(
+        rounds,
+        [vec!["b0", "b1", "b2"], vec!["b3", "b4", "b6"], vec!["b5"]]
+    );
+    assert_eq!(
+        domains(store.outbox_domains().await.unwrap()),
+        ["c.example"]
+    );
+    let c = store.outbox_heads_to(&dom("c.example")).await.unwrap();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].body, b"c0");
+    store.mark_delivered(c[0].id).await.unwrap();
+    assert!(store.outbox_domains().await.unwrap().is_empty());
+}
+
+/// [`Store::outbox_heads`] for `domain` alone.
+async fn heads_of(store: &Store, domain: &Domain) -> Vec<OutboxRow> {
+    heads(store)
+        .await
+        .into_iter()
+        .filter(|row| row.domain == *domain)
+        .collect()
+}

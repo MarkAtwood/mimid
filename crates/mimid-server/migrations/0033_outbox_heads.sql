@@ -1,0 +1,11 @@
+-- A destination's queue heads by one seek per room (bead mimid-hehk.5).
+-- `Store::outbox_heads_to` steps through the domain's rooms in this
+-- index, finding the next room after the last and that room's lowest
+-- id, so each step reads one entry; with only `outbox_by_domain`
+-- (domain, id) it read every queued row of the domain and grouped them
+-- by room, once per delivery round, which made draining a backlog
+-- quadratic in its length.
+--
+-- `outbox_by_domain` stays: `Store::outbox_depths` finds a domain's
+-- oldest row by it in one seek, which this index cannot give.
+CREATE INDEX outbox_by_domain_room ON outbox (domain, room_id, id);
