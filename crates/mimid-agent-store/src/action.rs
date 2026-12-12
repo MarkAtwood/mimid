@@ -2854,7 +2854,10 @@ impl Store {
     /// A join that fails because the Welcome cannot be joined from
     /// leaves the invite pending and records the room in the catalogue
     /// as [`crate::record::SightingKind::Lapsed`] (docs/design/room-catalogue.md
-    /// §3.3; decision mimid-1wgh.335). Nothing is sent.
+    /// §3.3; decision mimid-1wgh.335). Nothing is sent. A Welcome the
+    /// agent refuses because it names a room it cannot be for (bead
+    /// mimid-hehk.114) is sighted the same way, but the agent drops its
+    /// invite, so the next [`Store::sync`] removes the invite's record.
     ///
     /// # Errors
     ///
