@@ -626,6 +626,11 @@ pub struct Tls {
     local_ca: Option<crate::local_ca::LocalCa>,
     /// The state directory, for making a leaf again.
     state_dir: PathBuf,
+    /// With `source = "acme"`: the order failed at start and the stored
+    /// certificate is served, so [`Tls::reload_loop`] asks again after
+    /// [`crate::acme::RETRY_AFTER`] rather than at its daily tick (bead
+    /// mimid-hehk.98).
+    acme_retry_due: bool,
 }
 
 /// Whether a reload a client can ask for reads this source (bead
@@ -642,13 +647,17 @@ const fn source_stays_here(source: TlsSource) -> bool {
 
 impl Tls {
     /// Loads the first certificate for `setting`. With `tailscale`, only if
-    /// the user agreed to it for the names (decision A6).
+    /// the user agreed to it for the names (decision A6). With `acme`, a
+    /// failed order falls back to the stored certificate while it has not
+    /// expired, and [`Tls::reload_loop`] retries the order (bead
+    /// mimid-hehk.98).
     ///
     /// # Errors
     ///
     /// [`TlsError`].
     pub async fn start(setting: &TlsSetting, state_dir: &Path) -> Result<Self, TlsError> {
         let mut local_ca = None;
+        let mut acme_retry_due = false;
         let key = match setting.source {
             TlsSource::Files => {
                 let files = setting.files.as_ref().ok_or_else(|| TlsError::Pem {
@@ -678,7 +687,28 @@ impl Tls {
                 let acme = setting.acme.as_ref().ok_or_else(|| {
                     TlsError::Acme("[tls] source = \"acme\" needs [tls.acme]".to_owned())
                 })?;
-                let got = crate::acme::ensure(acme, state_dir, &setting.names).await?;
+                // §5.4: only a start with no certificate at all is
+                // refused, so a failed order (the network not up yet, a
+                // broken hook, the authority down) with a stored
+                // certificate that has not expired serves that one and
+                // retries in the reload loop (bead mimid-hehk.98).
+                let got = match crate::acme::ensure(acme, state_dir, &setting.names).await {
+                    Ok(got) => got,
+                    Err(error) => {
+                        let Some(stored) = crate::acme::unexpired(state_dir) else {
+                            return Err(error);
+                        };
+                        tracing::warn!(
+                            name: "agent_acme_start_on_stored_certificate",
+                            names = %setting.names.join(","),
+                            error = &error as &dyn std::error::Error,
+                            "the ACME order failed; the stored certificate, which has not \
+                             expired, is served and the order is retried every hour"
+                        );
+                        acme_retry_due = true;
+                        stored
+                    }
+                };
                 certified_key(
                     &got.chain_pem,
                     &got.key_pem,
@@ -706,6 +736,7 @@ impl Tls {
             config: Arc::new(config),
             local_ca,
             state_dir: state_dir.to_owned(),
+            acme_retry_due,
         })
     }
 
@@ -722,17 +753,6 @@ impl Tls {
         Arc::clone(&self.config)
     }
 
-    /// Looks for a new certificate until `stop` is true: the files when
-    /// they change, tailscaled every [`RELOAD_TAILSCALE_EVERY`]. A failure
-    /// is logged and the certificate in use kept.
-    ///
-    /// On its own cadence ([`EXPIRY_CHECK_EVERY`]) it also complains
-    /// about a certificate that is near expiry or past it, which §5.4
-    /// asks for and which is the only warning a `source = "files"` user
-    /// gets when their own certbot or `tailscale cert` timer has stopped
-    /// working. The two cadences are separate because the reload interval
-    /// is a day for every source but `files`, and §5.4 wants an ERROR
-    /// each hour once the certificate has expired.
     /// Reads the certificate again now, for a caller who asks rather
     /// than waits for [`Tls::reload_loop`]'s tick (bead
     /// mimid-1wgh.140.9); `None` when the source is one this does not
@@ -785,6 +805,21 @@ impl Tls {
         })
     }
 
+    /// Looks for a new certificate until `stop` is true: the files when
+    /// they change, tailscaled, the local CA and the ACME authority every
+    /// [`RELOAD_TAILSCALE_EVERY`]. A failure is logged and the certificate
+    /// in use kept. A failed ACME order is tried again
+    /// [`crate::acme::RETRY_AFTER`] later, as is one that failed at
+    /// [`Tls::start`] (bead mimid-hehk.98).
+    ///
+    /// On its own cadence ([`EXPIRY_CHECK_EVERY`]) it also complains
+    /// about a certificate that is near expiry or past it, which §5.4
+    /// asks for and which is the only warning a `source = "files"` user
+    /// gets when their own certbot or `tailscale cert` timer has stopped
+    /// working. The two cadences are separate because the reload interval
+    /// is a day for every source but `files` (and an hour after a failed ACME
+    /// order), and §5.4 wants an ERROR
+    /// each hour once the certificate has expired.
     pub async fn reload_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let (every, mut seen) = match self.setting.source {
             TlsSource::Files => (
@@ -805,6 +840,9 @@ impl Tls {
         // certificate was just loaded and looked at.
         reload.tick().await;
         check.tick().await;
+        if self.acme_retry_due {
+            reload.reset_after(crate::acme::RETRY_AFTER);
+        }
         let mut complaints = ExpiryLog::default();
         // §5.4's complaint is made about the certificate in use as soon
         // as it is loaded, not an hour later: a certificate that was
@@ -885,6 +923,12 @@ impl Tls {
                 // near expiry, because then a failed renewal is on its
                 // way to an outage rather than a blip.
                 Err(error) => {
+                    // A failed order is tried again within the hour, not
+                    // at the next daily tick (`acme::RETRY_AFTER`); the
+                    // daily cadence resumes from that try.
+                    if self.setting.source == TlsSource::Acme {
+                        reload.reset_after(crate::acme::RETRY_AFTER);
+                    }
                     let close = matches!(
                         self.certificates
                             .not_after()
@@ -1235,5 +1279,111 @@ mod reload_tests {
         // the pair was changed between them.
         assert!(tls.certificates.not_after().is_some(), "one is in use");
         assert!(before.is_some(), "one was in use before");
+    }
+
+    /// An `[tls] source = "acme"` setting whose authority cannot be
+    /// reached: nothing listens on port 1 of loopback, so every order
+    /// fails at once and offline, as at a boot before the network is up.
+    fn unreachable_acme(names: &[String]) -> TlsSetting {
+        TlsSetting {
+            source: TlsSource::Acme,
+            names: names.to_vec(),
+            files: None,
+            tailscale: None,
+            local_ca: None,
+            acme: Some(crate::acme::AcmeSetting {
+                directory: "https://127.0.0.1:1/directory".to_owned(),
+                contact: None,
+                dns: crate::acme::DnsMethod::Hook,
+                hook: Some(PathBuf::from("/bin/true")),
+                acme_dns: None,
+                root: None,
+            }),
+        }
+    }
+
+    /// Writes an ACME certificate and its key to `state_dir`, a 90-day
+    /// leaf with `left_days` to run, and hands back its `notAfter`. rcgen
+    /// encodes it, so the dates read back come from another
+    /// implementation.
+    fn stored_acme(state_dir: &Path, left_days: i64) -> SystemTime {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["mimid.test".to_owned()]).unwrap();
+        // Whole seconds, so the `notAfter` read back compares equal.
+        let now = time::OffsetDateTime::from_unix_timestamp(
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        )
+        .unwrap();
+        params.not_after = now + time::Duration::days(left_days);
+        params.not_before = params.not_after - time::Duration::days(90);
+        let issued = params.self_signed(&key).unwrap();
+        std::fs::write(state_dir.join(crate::acme::CERT_FILE), issued.pem()).unwrap();
+        std::fs::write(state_dir.join(crate::acme::KEY_FILE), key.serialize_pem()).unwrap();
+        SystemTime::from(params.not_after)
+    }
+
+    /// Oracle: docs/design/frontend-auth.md §5.4: only "a failed start (no
+    /// certificate at all) refuses to start". With a stored ACME
+    /// certificate past renewal but weeks from expiry, an order that
+    /// fails at start serves the stored one (bead mimid-hehk.98).
+    #[tokio::test]
+    async fn a_failing_acme_order_at_start_serves_the_stored_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["mimid.test".to_owned()];
+        let not_after = stored_acme(dir.path(), 20);
+
+        let tls = Tls::start(&unreachable_acme(&names), dir.path())
+            .await
+            .expect("the stored certificate is served while the order fails");
+        assert_eq!(tls.certificates.not_after(), Some(not_after));
+        assert!(
+            tls.acme_retry_due,
+            "the order is retried soon, not in a day"
+        );
+    }
+
+    /// Oracle: §5.4 again: an expired certificate is no certificate, so
+    /// with the order failing the start is refused as before.
+    #[tokio::test]
+    async fn a_failing_acme_order_with_an_expired_stored_certificate_refuses_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["mimid.test".to_owned()];
+        stored_acme(dir.path(), -1);
+
+        let refused = Tls::start(&unreachable_acme(&names), dir.path()).await;
+        assert!(
+            matches!(refused, Err(TlsError::Acme(_))),
+            "{:?}",
+            refused.err()
+        );
+    }
+
+    /// Oracle: §5.4's "retries with backoff": after a start that served
+    /// the stored certificate because the order failed, the reload loop
+    /// asks again [`crate::acme::RETRY_AFTER`] later rather than at its
+    /// daily tick. A fresh certificate is put on disk, which `ensure`
+    /// hands back without ordering, so the retry is seen by its swap.
+    #[tokio::test(start_paused = true)]
+    async fn the_acme_renewal_is_retried_an_hour_after_a_failed_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["mimid.test".to_owned()];
+        let stale = stored_acme(dir.path(), 20);
+        let tls = Arc::new(
+            Tls::start(&unreachable_acme(&names), dir.path())
+                .await
+                .expect("started on the stored certificate"),
+        );
+        let fresh = stored_acme(dir.path(), 80);
+        let (stop_tx, stop) = watch::channel(false);
+        let running = tokio::spawn(Arc::clone(&tls).reload_loop(stop));
+
+        let early = crate::acme::RETRY_AFTER - Duration::from_secs(1);
+        tokio::time::sleep(early).await; // clock is the event: the retry is not yet due
+        assert_eq!(tls.certificates.not_after(), Some(stale), "not retried yet");
+        tokio::time::sleep(Duration::from_secs(2)).await; // clock is the event: the retry falls due
+        assert_eq!(tls.certificates.not_after(), Some(fresh), "retried");
+
+        stop_tx.send(true).unwrap();
+        running.await.unwrap();
     }
 }

@@ -76,9 +76,14 @@
 //!   shows only as the authority failing the challenge.
 //! - **No ARI** (`instant-acme`'s `renewal_info`, which needs its `time`
 //!   feature): renewal is at [`RENEW_AFTER`] of the certificate's own
-//!   lifetime, not at the window the authority suggests. The first
-//!   attempt after a failure also waits [`RETRY_AFTER`] rather than
-//!   backing off per RFC 8555's `Retry-After`.
+//!   lifetime, not at the window the authority suggests. Each attempt
+//!   after a failure waits [`RETRY_AFTER`], fixed, rather than backing
+//!   off or following RFC 8555's `Retry-After`.
+//! - **A failed order at start is not fatal while the stored certificate
+//!   has not expired** (bead mimid-hehk.98): the agent serves it, says so
+//!   at WARN, and tries again every [`RETRY_AFTER`]. With no stored
+//!   certificate, or an expired one, the start is refused, as
+//!   frontend-auth.md §5.4 says.
 //! - **The hook is trusted completely.** It runs as the agent, with the
 //!   record name and value as arguments, and its zero exit is taken as
 //!   proof the record is live. The agent does not look up the record to
@@ -121,7 +126,8 @@ pub const RENEW_AFTER: f64 = 2.0 / 3.0;
 /// INVENTED.
 pub const ASSUMED_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
-/// How long after a failed order the next attempt is made. INVENTED.
+/// How long after a failed order the next attempt is made, whether it
+/// failed at start or in [`crate::tls::Tls::reload_loop`]. INVENTED.
 pub const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How long a DNS hook may take before it is given up on. INVENTED.
@@ -287,6 +293,26 @@ pub async fn ensure(
         "a certificate was issued by the ACME authority"
     );
     Ok(fresh)
+}
+
+/// The stored certificate and key in `state_dir`, if both can be read and
+/// the leaf has not expired: what [`crate::tls::Tls::start`] serves when
+/// [`ensure`]'s order fails, so that an agent restarted while renewal is
+/// failing starts on a certificate that is still good (frontend-auth.md
+/// §5.4: only "a failed start (no certificate at all) refuses to start";
+/// bead mimid-hehk.98). A leaf whose dates cannot be read is not served:
+/// nothing says it has not expired.
+pub(crate) fn unexpired(state_dir: &Path) -> Option<AcmeCertificate> {
+    let chain = state_dir.join(CERT_FILE);
+    let validity = leaf_validity(&chain)?;
+    // RFC 5280 §4.1.2.5: valid through `notAfter`, inclusive.
+    if SystemTime::now() > validity.not_after {
+        return None;
+    }
+    Some(AcmeCertificate {
+        chain_pem: read(&chain).ok()?,
+        key_pem: read(&state_dir.join(KEY_FILE)).ok()?,
+    })
 }
 
 /// Whether `path`'s certificate is far enough through its lifetime to ask

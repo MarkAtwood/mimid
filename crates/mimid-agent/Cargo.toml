@@ -137,6 +137,9 @@ mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 # (tests/tenant_canary.rs; bead mimid-vc8m.4).
 rusqlite = "=0.37.0"
 tempfile = "=3.23.0"
+# test-util: the paused clock of the ACME retry test in src/tls.rs (bead
+# mimid-hehk.98).
+tokio = { workspace = true, features = ["test-util"] }
 # A JMAP WebSocket client for the call-negotiation test (bead
 # mimid-1wgh.114.10): the agent's `/jmap/ws` is the only way an ephemeral
 # VTCCallSignal reaches a client, so a test of a call has to speak it. The

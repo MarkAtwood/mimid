@@ -1108,7 +1108,11 @@ listen_tls = "100.64.1.2:8448"
 - An expired certificate is still served, with an ERROR each hour,
   rather than closing the listener: clients will refuse it, and the log
   says why. A failed start (no certificate at all) refuses to start, as
-  S1 says.
+  S1 says. With `acme`, a start whose order fails while the stored
+  certificate has not expired is not a failed start: that certificate
+  is served, with a WARN, and the order retried hourly (bead
+  mimid-hehk.98). As built the retry is fixed at an hour
+  (`acme::RETRY_AFTER`), not a backoff.
 
 ## 6. Onboarding
 
