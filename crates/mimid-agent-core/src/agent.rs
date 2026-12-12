@@ -1655,7 +1655,8 @@ impl Agent {
     /// not bring it back.
     ///
     /// Nothing is sent, and only the invite here is dropped
-    /// ([`Declined::Kept`]), when the Welcome cannot be joined, and when
+    /// ([`Declined::Kept`]), when the Welcome cannot be joined or is
+    /// refused as [`Agent::join`] refuses it, and when
     /// the provider or the hub refuses the proposals (a room whose roles
     /// lack the capability); then this device's leaf stays in the group
     /// and the participant list still names the user.
@@ -1686,7 +1687,14 @@ impl Agent {
         self.require_provider("declining an invite")?;
         // A failed join is rolled back whole; the invite is dropped after.
         let room = match self.transaction(|agent| agent.join_now(number, true)).await {
-            Ok(room) => room,
+            Ok(Ok(room)) => room,
+            // Refused (bead mimid-hehk.114): the invite is dropped already.
+            Ok(Err(why)) => {
+                return Ok(Declined::Kept {
+                    room: chat_room,
+                    why: NotSent::Unusable(why),
+                });
+            }
             Err(
                 error @ (AgentError::Mls { .. }
                 | AgentError::Encoding { .. }
@@ -3396,15 +3404,23 @@ impl Agent {
     /// the device holds no secret to read it with (decision
     /// mimid-1wgh.181).
     ///
+    /// A Welcome whose group's `room_metadata.room_uri` is not the room of
+    /// the Chat it came in (decision mimid-1wgh.351), or that names a room
+    /// this device holds under another group, is refused (bead
+    /// mimid-hehk.114): the invite is dropped, nothing is joined, and an
+    /// [`Event::Problem`] says why at the next [`Agent::poll`].
+    ///
     /// # Errors
     ///
-    /// [`AgentError::NoSuchInvite`], or the MLS error of joining.
+    /// [`AgentError::NoSuchInvite`], the MLS error of joining (the invite
+    /// stays pending), or [`AgentError::Invalid`] for a refused Welcome.
     pub async fn join(&mut self, number: u64) -> Result<String, AgentError> {
         self.require_provider("joining a room")?;
         // One transaction: the held messages the join decrypts leave the
         // state as their events enter the journal.
         self.transaction(|agent| agent.join_now(number, false))
-            .await
+            .await?
+            .map_err(|why| AgentError::Invalid(format!("the invite was refused: {why}")))
     }
 
     /// Inside a transaction: joins the group of pending invite `number`
@@ -3412,7 +3428,19 @@ impl Agent {
     /// [`Agent::decline_invite`]: the room is noted in the state's
     /// `declining` list first, so no event of it is delivered, and the
     /// contacts of its members are not checked.
-    fn join_now(&mut self, number: u64, declining: bool) -> Result<String, AgentError> {
+    ///
+    /// `Ok(Err(why))` is a Welcome refused after the MLS join (bead
+    /// mimid-hehk.114): its group's `room_uri` is not the room of the Chat
+    /// it came in (decision mimid-1wgh.351 has the two equal, byte for
+    /// byte), or the room it names is one this device holds under another
+    /// group. The invite is dropped, the new group's state deleted and an
+    /// [`Event::Problem`] delivered; nothing else changes, and the caller
+    /// lets the transaction commit.
+    fn join_now(
+        &mut self,
+        number: u64,
+        declining: bool,
+    ) -> Result<Result<String, String>, AgentError> {
         let index = self
             .state
             .invites
@@ -3449,6 +3477,45 @@ impl Agent {
             chat_room.as_deref(),
         )
         .ok_or_else(|| AgentError::Invalid("the group has no room URI".to_owned()))?;
+        // Bead mimid-hehk.114: a hostile provider or peer must not put a
+        // group of its own in place of a room the user is in. A room the
+        // user has left holds no group (Agent::finish_leaving), so an
+        // invite back into it still joins.
+        let room_uri = member
+            .component(ROOM_METADATA)
+            .and_then(|data| RoomMetaData::tls_deserialize_exact(data).ok())
+            .map(|metadata| metadata.room_uri.as_str().to_owned());
+        let refusal = match (&room_uri, &chat_room) {
+            (Some(uri), Some(chat)) if uri != chat => Some(format!(
+                "its group's room_uri {uri} is not {chat}, the room it was stored for"
+            )),
+            _ if self
+                .members
+                .get(&room)
+                .is_some_and(|held| held.group_id() != member.group_id()) =>
+            {
+                Some(format!(
+                    "it names {room}, which this device holds under another group"
+                ))
+            }
+            _ => None,
+        };
+        if let Some(why) = refusal {
+            tracing::warn!(
+                name: "welcome_refused",
+                number,
+                room_id = room.as_str(),
+                reason = why.as_str(),
+                "a Welcome naming a room it cannot be for was refused"
+            );
+            forget_group(&self.identity, member);
+            self.deliver(vec![Event::Problem {
+                room: None,
+                description: format!("an invite was refused: {why}"),
+            }]);
+            self.save()?;
+            return Ok(Err(why));
+        }
         self.state
             .group_rooms
             .insert(hex::encode(member.group_id()), room.clone());
@@ -3482,7 +3549,7 @@ impl Agent {
         self.replay(&room, replay, &mut events);
         self.deliver(events);
         self.save()?;
-        Ok(room)
+        Ok(Ok(room))
     }
 
     /// Adds `room` to the state's `declining` list, which keeps at most

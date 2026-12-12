@@ -633,7 +633,11 @@ impl Store {
             // peer sends as untrusted (AGENTS.md). No test reaches this
             // case: Store::start_call invites only the parent's people
             // and our own hub refuses the rest, so it guards against
-            // another provider's.
+            // another provider's. Nor can such a Welcome take the
+            // parent's place: Agent::join refuses one whose group names
+            // a room this device holds under another group, or a room
+            // other than its Chat's (bead mimid-hehk.114; the agent's
+            // tests/welcome_room.rs).
             //
             // Asked of the AGENT and not of the store's records, which
             // lag by a pass: invites are handled before the records are

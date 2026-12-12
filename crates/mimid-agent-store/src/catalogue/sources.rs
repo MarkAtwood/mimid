@@ -96,7 +96,8 @@ pub(crate) fn sight_links(
 
 /// Whether `error`, from `Agent::join`, means the invite's Welcome cannot
 /// be joined from, whatever is tried again: the MLS join refused it, it
-/// does not decode, or it names no room (decision mimid-1wgh.335). An
+/// does not decode, it names no room (decision mimid-1wgh.335), or it
+/// names a room it cannot be for (bead mimid-hehk.114). An
 /// unreachable provider, a database or state failure, or no such invite
 /// is not that.
 pub(crate) fn welcome_unusable(error: &AgentError) -> bool {
