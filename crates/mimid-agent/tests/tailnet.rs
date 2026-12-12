@@ -434,3 +434,120 @@ async fn a_tagged_or_nameless_own_node_refuses_to_start() {
             .is_ok()
     );
 }
+
+/// `status()` with `peers` peers of about a kilobyte of JSON each, the
+/// size bead mimid-hehk.146 estimates from tailscale's `PeerStatus`.
+fn status_with_peers(peers: usize) -> serde_json::Value {
+    let mut status = status();
+    let peer_map: serde_json::Map<String, serde_json::Value> = (0..peers)
+        .map(|i| {
+            (
+                format!("nodekey:{i:064x}"),
+                json!({
+                    "ID": format!("n{i}"),
+                    "PublicKey": format!("nodekey:{i:064x}"),
+                    "HostName": format!("device-{i}"),
+                    "DNSName": format!("device-{i}.tailnet.ts.net."),
+                    "OS": "linux",
+                    "UserID": 7,
+                    "TailscaleIPs": [format!("100.64.{}.{}", i / 256, i % 256)],
+                    "Addrs": ["192.0.2.1:41641", "[2001:db8::1]:41641"],
+                    "CurAddr": "",
+                    "Relay": "fra",
+                    "Online": true,
+                    "Capabilities": vec!["https://tailscale.com/cap/file-sharing"; 8],
+                }),
+            )
+        })
+        .collect();
+    status["Peer"] = serde_json::Value::Object(peer_map);
+    status
+}
+
+/// Oracle: bead mimid-hehk.146: a whole `status` past the 64 KiB a
+/// certificate is allowed, as on a tailnet of some dozens of devices, and
+/// within [`mimid_agent::tailnet::MAX_STATUS_ANSWER`], starts identity
+/// with the owner it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_past_the_certificate_limit_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = status_with_peers(300);
+    let size = status.to_string().len();
+    assert!(
+        size > mimid_agent::tls::MAX_CERT_ANSWER && size < mimid_agent::tailnet::MAX_STATUS_ANSWER,
+        "{size}"
+    );
+    let fake = FakeTailscaled::start(dir.path(), status, Some(alices_phone())).await;
+    let setting = mimid_agent::tailnet::TailnetSetting {
+        identity: true,
+        socket: fake.socket.clone(),
+        ..mimid_agent::tailnet::TailnetSetting::default()
+    };
+    let tailnet = mimid_agent::tailnet::Tailnet::start(&setting, dir.path())
+        .await
+        .expect("a status within MAX_STATUS_ANSWER starts");
+    let matched = tailnet
+        .identify("100.64.1.9:41000".parse().unwrap())
+        .await
+        .expect("the owner read from the large status matches");
+    assert_eq!(matched.matched, "alice@github");
+}
+
+/// Oracle: bead mimid-hehk.146: a whole `status` past
+/// [`mimid_agent::tailnet::MAX_STATUS_ANSWER`] is refused, fail closed,
+/// with a text that names the way on; and with `owners` set the agent
+/// asks for this node's status alone, so the same tailnet starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_past_its_limit_is_refused_unless_owners_are_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = status_with_peers(mimid_agent::tailnet::MAX_STATUS_ANSWER / 500);
+    let size = status.to_string().len();
+    assert!(size > mimid_agent::tailnet::MAX_STATUS_ANSWER, "{size}");
+    let fake = FakeTailscaled::start(dir.path(), status, None).await;
+    let mut setting = mimid_agent::tailnet::TailnetSetting {
+        identity: true,
+        socket: fake.socket.clone(),
+        ..mimid_agent::tailnet::TailnetSetting::default()
+    };
+    let refused = mimid_agent::tailnet::Tailnet::start(&setting, dir.path())
+        .await
+        .expect_err("a status past MAX_STATUS_ANSWER is refused");
+    assert!(
+        refused.to_string().contains("set [tailnet] owners"),
+        "{refused}"
+    );
+
+    setting.owners = vec!["alice@github".to_owned()];
+    mimid_agent::tailnet::Tailnet::start(&setting, dir.path())
+        .await
+        .expect("with owners set only this node's status is asked for");
+}
+
+/// Oracle: bead mimid-hehk.146 and §4.6 ("tailscaled not answering falls
+/// back to the password rules"): a `whois` that tailscaled accepts and
+/// never answers gives up within [`mimid_agent::tailnet::WHOIS_TIMEOUT`],
+/// which is what an IRC connection awaits before its first line is read.
+/// The clock is paused, so the bound is measured, not waited for.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_whois_gives_up_within_its_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTailscaled::start(dir.path(), status(), Some(alices_phone())).await;
+    let setting = mimid_agent::tailnet::TailnetSetting {
+        identity: true,
+        socket: fake.socket.clone(),
+        ..mimid_agent::tailnet::TailnetSetting::default()
+    };
+    let tailnet = mimid_agent::tailnet::Tailnet::start(&setting, dir.path())
+        .await
+        .unwrap();
+    fake.stall_whois();
+    let asked = tokio::time::Instant::now();
+    let matched = tailnet.identify("100.64.1.9:41000".parse().unwrap()).await;
+    let waited = asked.elapsed();
+    assert_eq!(matched, None, "no answer is the password rules");
+    assert_eq!(fake.whois_calls(), 1, "tailscaled was asked");
+    assert!(
+        waited <= mimid_agent::tailnet::WHOIS_TIMEOUT,
+        "a login waited {waited:?} for a stalled whois"
+    );
+}
