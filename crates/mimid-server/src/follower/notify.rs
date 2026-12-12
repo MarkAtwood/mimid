@@ -409,6 +409,12 @@ impl Follower {
     /// held; a fill that fails, gets nothing, or is given nothing new
     /// leaves it recorded for [`Follower::probe_all`] to try again.
     ///
+    /// A hub's `outOfWindow` answer (§5.1) is not an error: the range
+    /// before its `oldestHeld` is counted as lost and given up, never
+    /// asked for again, and the part of the gap from `oldestHeld` on is
+    /// asked for in the same fill (bead mimid-hehk.48; decision
+    /// mimid-1wgh.37.104.10).
+    ///
     /// NOT CALLED FROM `/notify`. A peer's queue is head-of-line
     /// blocked (decision mimid-1wgh.6.19), so making a delivery wait on
     /// this round trip would let a slow fill stall that peer's whole
@@ -421,9 +427,7 @@ impl Follower {
     /// [`FollowerError::InvalidRequest`] if the hub's answer does not
     /// decode, [`FollowerError::Relay`] if this provider's own hub fails
     /// the request, and [`FollowerError::Peer`] for a failed or refused
-    /// request -- including the `410` of §5.1, which bead
-    /// mimid-1wgh.37.104.4's own next step turns into a recorded
-    /// unfillable gap rather than an error.
+    /// request.
     pub async fn fill_gap(&self, room_id: &str) -> Result<usize, FollowerError> {
         let filled = self.fill_gap_inner(room_id).await;
         // Whatever the attempt did, the position is worth looking at
@@ -442,14 +446,6 @@ impl Follower {
         let Some(gap_from) = at.gap_from else {
             return Ok(0);
         };
-        // Decision mimid-1wgh.37.104.10: retention only ever deletes, so
-        // a range the hub has dropped cannot come back and asking again
-        // is a request known in advance to fail. The record of what is
-        // missing is kept, because an operator asking why a room's
-        // clients resynced wants the hole's position.
-        if at.unfillable {
-            return Ok(0);
-        }
         let hub = room_hub(room_id)?;
         let Some(route) = self.catch_up_route(&hub) else {
             return Ok(0);
@@ -497,21 +493,50 @@ impl Follower {
             let answer = CatchUpResponse::decode(&body).map_err(FollowerError::InvalidRequest)?;
             // §5.1, carried as a response code and not an HTTP status, so
             // that only the hub can say it (bead mimid-1wgh.37.104.14).
-            // An answer, not a failure: retrying cannot help, and the
-            // fanout is gone for good. Record it and stop, keeping
-            // whatever earlier answers gave.
-            if matches!(answer.result, CatchUpResult::OutOfWindow { .. }) {
-                if self.store.mark_gap_unfillable(room_id).await? {
+            // An answer, not a failure: the fanout before `oldest_held`
+            // is gone for good. That range is counted and given up, and
+            // the rest of the gap, which the hub still holds, is asked
+            // for next (bead mimid-hehk.48).
+            if let CatchUpResult::OutOfWindow { oldest_held } = answer.result {
+                let wanted = from.saturating_add(1);
+                // The hub holds from `oldest_held` on, so the part of the
+                // gap from there is still to be had. One at or below
+                // what was asked contradicts the refusal, and one at or
+                // above the target leaves nothing of the gap held (0
+                // is "holds none"), so both give the whole rest up.
+                let resume = (oldest_held > wanted && oldest_held < target).then_some(oldest_held);
+                // What the follower now holds or knows lost: the target
+                // itself is held, so a gap given up whole ends below it.
+                let through = resume.map_or(target, |held| held - 1);
+                let lost_to = through.min(target.saturating_sub(1));
+                // Nothing of the gap is lost when what was asked for is
+                // already held: a gap recorded after what a fill reached
+                // that was not there (`Store::clear_gap`).
+                if lost_to < wanted {
+                    reached = Some(target);
+                    break;
+                }
+                // Decision mimid-1wgh.37.104.10: retention only ever
+                // deletes, so the dropped range is never asked for
+                // again; the store moves the gap past it in the same
+                // write that counts it.
+                if self.store.mark_gap_unfillable(room_id, through).await? {
                     tracing::warn!(
                         name: "catch_up_gap_unfillable",
                         room_id,
                         hub = %hub,
-                        gap_from,
-                        "the room's hub no longer holds the fanout this \
-                         provider missed, so its users will never see it"
+                        lost_from = wanted,
+                        lost_to,
+                        oldest_held,
+                        "the room's hub no longer holds fanout this provider \
+                         missed, so its users will never see it"
                     );
                 }
-                return Ok(recovered);
+                let Some(held) = resume else {
+                    return Ok(recovered);
+                };
+                from = held - 1;
+                continue;
             }
             // Any other refusal is not a permanent loss: a room this
             // hub will not serve us, or does not have, says nothing

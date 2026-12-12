@@ -461,7 +461,11 @@ async fn a_gap_outside_retention_is_reported_not_hidden() {
         at.unfillable,
         "the hub said it cannot be filled, and that is recorded; saw {at:?}"
     );
-    assert_eq!(at.gap_from, Some(2), "and which sequence is missing");
+    assert_eq!(
+        at.gap_from, None,
+        "and the lost range is given up, so a later loss is noticed \
+         (bead mimid-hehk.48)"
+    );
     assert_eq!(
         at.highest, 4,
         "while the room goes on: the hole does not stop later fanout"

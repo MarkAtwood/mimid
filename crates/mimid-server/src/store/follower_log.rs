@@ -147,7 +147,11 @@ pub struct FollowerPosition {
     pub highest: u64,
     /// The first sequence known missing, when a gap has been noticed.
     pub gap_from: Option<u64>,
-    /// Whether the hub has said that gap cannot be filled (§5.1).
+    /// Whether the hub has said a range this follower missed cannot be
+    /// filled (§5.1). It stays set, until the last local member leaves,
+    /// after the range is given up and `gap_from` has moved on, so it
+    /// says the room's history has a hole, not that the current gap
+    /// does (bead mimid-hehk.48).
     pub unfillable: bool,
 }
 
@@ -352,8 +356,10 @@ impl Store {
     /// ask about", exactly as it does everywhere else this column is
     /// read.
     ///
-    /// A room with an unfillable gap is left out too: nothing a probe
-    /// learns could change it (decision mimid-1wgh.37.104.10).
+    /// A room that has lost a range to the hub's retention is probed
+    /// like any other: the lost range is no longer its gap, and the
+    /// probe asks past what is held, never for that range (decision
+    /// mimid-1wgh.37.104.10; bead mimid-hehk.48).
     ///
     /// # Errors
     ///
@@ -362,8 +368,7 @@ impl Store {
     pub async fn probeable_rooms(&self) -> Result<Vec<(String, u64, bool)>, StoreError> {
         let rows: Vec<(String, i64, bool)> = sqlx::query_as(
             "SELECT room_id, highest_fanout_seq, gap_from IS NOT NULL FROM follower_room \
-             WHERE highest_fanout_seq > 0 AND gap_unfillable = 0 \
-             ORDER BY room_id",
+             WHERE highest_fanout_seq > 0 ORDER BY room_id",
         )
         .fetch_all(&self.reader)
         .await?;
@@ -405,13 +410,23 @@ impl Store {
         }))
     }
 
-    /// Records that `room_id`'s known gap cannot be filled: the hub has
-    /// said the range is older than it holds (§5.1). Returns whether
-    /// this marked it, as against finding it already marked.
+    /// Records that part of `room_id`'s known gap cannot be filled: the
+    /// hub has said that range is older than it holds (§5.1). `through`
+    /// is the last sequence the follower now holds or knows lost; the gap
+    /// is cleared, or moves to the sequence after `through` for the part
+    /// the hub still holds, as [`Store::clear_gap`] moves it. Returns
+    /// whether it recorded the loss, as against finding no gap recorded
+    /// (the last local member left while the fill ran).
     ///
-    /// Kept rather than retried, because retrying cannot help: the
-    /// fanout is gone. Surfacing it is the point of the design, since
-    /// silent loss is what it exists to remove.
+    /// The lost range is given up rather than kept as the room's gap,
+    /// because retrying cannot help -- the fanout is gone -- and a gap
+    /// left recorded keeps `note_position` from recording any later one,
+    /// which turned catch-up off for the room for every later loss
+    /// (bead mimid-hehk.48). Moving the gap past the range in the same
+    /// statement is what keeps it from being asked for again (decision
+    /// mimid-1wgh.37.104.10). `gap_unfillable` stays set until the last
+    /// local member leaves: it says the room's history has a hole, not
+    /// where the current gap is.
     ///
     /// Also counts one against the room's `gone`, which is what carries
     /// it to clients: a change in that count means a JMAP `/changes`
@@ -422,18 +437,27 @@ impl Store {
     /// unfillable gap is exactly a hole `/changes` cannot express
     /// (decision mimid-1wgh.37.104.8).
     ///
-    /// ONLY ON THE FIRST MARK, which is why this reports it: counting
-    /// one per attempt would move the cursor every time anything
-    /// retried and make every client resync forever.
+    /// ONCE PER LOST RANGE: the range is never asked for again, so it is
+    /// never counted again, and counting one per attempt would move the
+    /// cursor every time anything retried and make every client resync
+    /// forever. A range lost later is a new hole and counts again.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Sqlx`] if the write fails.
-    pub async fn mark_gap_unfillable(&self, room_id: &str) -> Result<bool, StoreError> {
+    /// [`StoreError::Sqlx`] if the write fails, and
+    /// [`StoreError::OutOfRange`] if `through` does not fit SQLite's
+    /// integer.
+    pub async fn mark_gap_unfillable(
+        &self,
+        room_id: &str,
+        through: u64,
+    ) -> Result<bool, StoreError> {
         let marked = sqlx::query(
-            "UPDATE follower_room SET gap_unfillable = 1, gone = gone + 1 \
-             WHERE room_id = ? AND gap_unfillable = 0",
+            "UPDATE follower_room SET gap_unfillable = 1, gone = gone + 1, gap_from = \
+             CASE WHEN highest_fanout_seq <= ?1 THEN NULL ELSE ?1 + 1 END \
+             WHERE room_id = ?2 AND gap_from IS NOT NULL",
         )
+        .bind(to_sql_int(through)?)
         .bind(room_id)
         .execute(&self.pool)
         .await?;
@@ -451,6 +475,9 @@ impl Store {
     /// there (bead mimid-hehk.47). One read and write, so no delivery
     /// lands between them.
     ///
+    /// `gap_unfillable` is left as it is: a range lost earlier is still
+    /// lost (bead mimid-hehk.48).
+    ///
     /// ponytail: a delivery that only moved the highest on by one leaves
     /// a gap that is not there; the next attempt asks for what the
     /// follower holds and clears it. Counting what is held would need a
@@ -463,7 +490,7 @@ impl Store {
     /// integer.
     pub async fn clear_gap(&self, room_id: &str, reached: u64) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE follower_room SET gap_unfillable = 0, gap_from = \
+            "UPDATE follower_room SET gap_from = \
              CASE WHEN highest_fanout_seq <= ?1 THEN NULL ELSE ?1 + 1 END \
              WHERE room_id = ?2",
         )

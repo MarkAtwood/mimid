@@ -46,8 +46,8 @@ pub struct ProjectionCursor {
     /// inexpressible:
     ///
     /// - an event deleted by retention, the original case;
-    /// - a room's unfillable catch-up gap, one per room, counted when
-    ///   the hub says the missing range is older than it holds
+    /// - a range of a room's fanout that catch-up cannot fill, one per
+    ///   range, counted when the hub says it is older than it holds
     ///   (docs/design/mimi-catchup.md §5.1; decision
     ///   mimid-1wgh.37.104.8;
     ///   [`Store::mark_gap_unfillable`](super::Store::mark_gap_unfillable)).
