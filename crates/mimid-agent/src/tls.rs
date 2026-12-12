@@ -676,6 +676,8 @@ impl Tls {
             }
             TlsSource::LocalCa => {
                 let ca = crate::local_ca::ensure(state_dir, &setting.names)?;
+                // At startup only, not at each reload (bead mimid-hehk.265).
+                crate::local_ca::warn_if_unexcluded(&ca, &setting.names);
                 local_ca = Some(ca.clone());
                 certified_key(
                     &ca.chain_pem,
@@ -1385,5 +1387,90 @@ mod reload_tests {
 
         stop_tx.send(true).unwrap();
         running.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod local_ca_tests {
+    use std::io::Write;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::*;
+
+    /// A `tracing` writer into a shared buffer, as `reload`'s tests have.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `Tls::start` logs for `[tls] source = "local-ca"` with `names`
+    /// and `dir` as the state directory.
+    async fn started_logs(dir: &Path, names: &[String]) -> String {
+        let log = Capture::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let setting = TlsSetting {
+            source: TlsSource::LocalCa,
+            names: names.to_vec(),
+            files: None,
+            tailscale: None,
+            local_ca: None,
+            acme: None,
+        };
+        {
+            // A current-thread runtime, so the start runs on this thread
+            // and under this subscriber.
+            let _logging = tracing::subscriber::set_default(subscriber);
+            Tls::start(&setting, dir).await.expect("started");
+        }
+        let bytes = log.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Oracle: bead mimid-hehk.265 (Mark, 2026-12-12): at startup, a
+    /// stored local CA without the exclusions of bead mimid-hehk.69 gets
+    /// a WARN naming the risk and how to remake it, and is not remade;
+    /// a CA the agent has just made gets none.
+    #[tokio::test]
+    async fn a_local_ca_without_the_exclusions_is_warned_about_at_startup() {
+        const WARNING: &str = "can sign for any website";
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["192.168.1.5".to_owned()];
+
+        let said = started_logs(dir.path(), &names).await;
+        assert!(!said.contains(WARNING), "a new CA: {said}");
+
+        // An old CA in its place, with the names file left as it was, as
+        // an agent from before the exclusions left it.
+        let (key, cert) = crate::local_ca::make_ca_before_exclusions(&names);
+        let at = |file: &str| dir.path().join(file);
+        std::fs::write(at(crate::local_ca::CA_KEY_FILE), &key).unwrap();
+        std::fs::write(at(crate::local_ca::CA_CERT_FILE), &cert).unwrap();
+        std::fs::remove_file(at(crate::local_ca::LEAF_CERT_FILE)).unwrap();
+
+        let said = started_logs(dir.path(), &names).await;
+        assert!(said.contains("WARN"), "{said}");
+        assert!(said.contains(WARNING), "{said}");
+        assert!(said.contains("delete local-ca.names"), "{said}");
+        assert_eq!(
+            std::fs::read_to_string(at(crate::local_ca::CA_CERT_FILE)).unwrap(),
+            cert,
+            "the old CA is kept, not remade"
+        );
     }
 }
