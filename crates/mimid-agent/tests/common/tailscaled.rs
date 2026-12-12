@@ -23,6 +23,8 @@ struct Answers {
     whois: Option<Value>,
     /// How many `whois` calls arrived, so a test can see the recheck.
     whois_calls: usize,
+    /// Whether `whois` is accepted and never answered.
+    whois_stalls: bool,
 }
 
 impl FakeTailscaled {
@@ -35,6 +37,7 @@ impl FakeTailscaled {
             status,
             whois,
             whois_calls: 0,
+            whois_stalls: false,
         }));
         let task = tokio::spawn({
             let answers = Arc::clone(&answers);
@@ -49,18 +52,35 @@ impl FakeTailscaled {
                         let mut request = vec![0u8; 4096];
                         let read = stream.read(&mut request).await.unwrap_or(0);
                         let head = String::from_utf8_lossy(&request[..read]).to_string();
+                        let mut stalls = false;
                         let body = {
                             let mut answers =
                                 answers.lock().unwrap_or_else(PoisonError::into_inner);
-                            if head.contains("/localapi/v0/status") {
+                            if head.contains("/localapi/v0/status?peers=false ") {
+                                // What tailscaled leaves out without
+                                // peers: `populatePeerStatusLocked` fills
+                                // both (ipn/ipnlocal/local.go).
+                                let mut status = answers.status.clone();
+                                if let Some(status) = status.as_object_mut() {
+                                    status.remove("Peer");
+                                    status.remove("User");
+                                }
+                                Some(status)
+                            } else if head.contains("/localapi/v0/status ") {
                                 Some(answers.status.clone())
                             } else if head.contains("/localapi/v0/whois") {
                                 answers.whois_calls += 1;
+                                stalls = answers.whois_stalls;
                                 answers.whois.clone()
                             } else {
                                 None
                             }
                         };
+                        if stalls {
+                            // Holds the connection open with no answer,
+                            // as a stuck tailscaled does.
+                            std::future::pending::<()>().await;
+                        }
                         let answer = match body {
                             Some(value) => {
                                 let text = value.to_string();
@@ -92,6 +112,14 @@ impl FakeTailscaled {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .whois = whois;
+    }
+
+    /// From now on `whois` is accepted and never answered.
+    pub fn stall_whois(&self) {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .whois_stalls = true;
     }
 
     pub fn whois_calls(&self) -> usize {

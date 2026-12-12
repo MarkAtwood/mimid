@@ -817,7 +817,14 @@ owner to default to, and identity stays off until `owners` is set.
 
 Anything else, including a WhoIs error or tailscaled not answering,
 falls back to the password rules of §3. A failed WhoIs never lets a
-connection in.
+connection in. "Not answering" is bounded: a WhoIs gives up after
+`WHOIS_TIMEOUT` (INVENTED: 5 s), because an IRC connection waits for
+it before its first line is read. `status` is read once at start, with
+a limit of its own (`MAX_STATUS_ANSWER`, INVENTED: 8 MiB) since it
+lists every peer; with `owners` set the agent asks
+`status?peers=false`, which is its own node alone, and only the default
+owner needs the whole status, for the peers' user profiles (bead
+mimid-hehk.146).
 
 The three exclusions:
 

@@ -74,13 +74,16 @@ pub const RELOAD_FILES_EVERY: Duration = Duration::from_secs(60);
 /// of the lifetime. INVENTED VALUE, NOT FROM SPEC (§5.2: once a day).
 pub const RELOAD_TAILSCALE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The largest LocalAPI answer read. INVENTED VALUE, NOT FROM SPEC: a key
-/// and a chain of a few certificates.
-pub const MAX_LOCALAPI_ANSWER: usize = 64 * 1024;
+/// The largest LocalAPI `cert` answer read. INVENTED VALUE, NOT FROM
+/// SPEC: a key and a chain of a few certificates. Each LocalAPI call has
+/// limits of its own that fit its answer: [`crate::tailnet`] has those
+/// of `status` and `whois` (bead mimid-hehk.146).
+pub const MAX_CERT_ANSWER: usize = 64 * 1024;
 
-/// How long a LocalAPI request may take. INVENTED VALUE, NOT FROM SPEC:
-/// tailscaled may have to get the certificate from Let's Encrypt first.
-pub const LOCALAPI_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a LocalAPI `cert` request may take. INVENTED VALUE, NOT FROM
+/// SPEC: tailscaled may have to get the certificate from Let's Encrypt
+/// first.
+pub const CERT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long before `notAfter` the certificate is complained about at WARN
 /// (§5.4, which invented the number).
@@ -345,6 +348,17 @@ pub enum TlsError {
         /// Why.
         why: String,
     },
+    /// tailscaled's answer was longer than the caller's limit for it.
+    #[error(
+        "tailscaled's LocalAPI at {}: the answer is longer than {max} octets",
+        socket.display()
+    )]
+    LocalApiTooLong {
+        /// The socket.
+        socket: PathBuf,
+        /// The limit it passed.
+        max: usize,
+    },
     /// Decision A6: the user has not agreed to `tailscale cert` for these
     /// names.
     #[error(
@@ -492,7 +506,17 @@ fn files_changed_at(files: &TlsFiles) -> Option<(SystemTime, SystemTime)> {
 /// (HTTP/1.0, so the answer is not chunked and ends with the connection).
 /// `Host: local-tailscaled.sock` and no `Origin` or `Referer`, as tailscale
 /// `client/local/local.go` sends.
-pub async fn localapi_get(socket: &Path, path: &str) -> Result<Vec<u8>, TlsError> {
+///
+/// An answer longer than `max` octets, head included, is
+/// [`TlsError::LocalApiTooLong`], and one not complete within `timeout`
+/// of the connect is [`TlsError::LocalApi`]: the caller sizes both for
+/// the answer it asks for.
+pub async fn localapi_get(
+    socket: &Path,
+    path: &str,
+    max: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, TlsError> {
     let fail = |why: String| TlsError::LocalApi {
         socket: socket.to_owned(),
         why,
@@ -508,16 +532,19 @@ pub async fn localapi_get(socket: &Path, path: &str) -> Result<Vec<u8>, TlsError
             .map_err(|e| fail(e.to_string()))?;
         let mut answer = Vec::new();
         let read = (&mut stream)
-            .take(u64::try_from(MAX_LOCALAPI_ANSWER).unwrap_or(u64::MAX) + 1)
+            .take(u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1))
             .read_to_end(&mut answer)
             .await
             .map_err(|e| fail(e.to_string()))?;
-        if read > MAX_LOCALAPI_ANSWER {
-            return Err(fail("the answer is too long".to_owned()));
+        if read > max {
+            return Err(TlsError::LocalApiTooLong {
+                socket: socket.to_owned(),
+                max,
+            });
         }
         Ok(answer)
     };
-    let answer = tokio::time::timeout(LOCALAPI_TIMEOUT, exchange)
+    let answer = tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| fail("no answer in time".to_owned()))??;
     let split = answer
@@ -537,7 +564,13 @@ pub async fn localapi_get(socket: &Path, path: &str) -> Result<Vec<u8>, TlsError
 /// The pair for `name` from tailscaled: one PEM text holding the key and
 /// the chain (`type=pair`).
 async fn load_tailscale(socket: &Path, name: &str) -> Result<CertifiedKey, TlsError> {
-    let body = localapi_get(socket, &format!("/localapi/v0/cert/{name}?type=pair")).await?;
+    let body = localapi_get(
+        socket,
+        &format!("/localapi/v0/cert/{name}?type=pair"),
+        MAX_CERT_ANSWER,
+        CERT_TIMEOUT,
+    )
+    .await?;
     certified_key(
         &body,
         &body,

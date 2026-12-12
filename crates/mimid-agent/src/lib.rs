@@ -201,7 +201,10 @@
 //!   <node>` refuses one here and closes what it has open; the real
 //!   revocation is removing the node in the tailnet, which ends its
 //!   sessions within `recheck_s`. A denial is undone only by editing
-//!   `tailnet-denied` in the state directory.
+//!   `tailnet-denied` in the state directory. A tailscaled that does not
+//!   answer holds a new IRC connection up to [`tailnet::WHOIS_TIMEOUT`],
+//!   and a tailnet of some thousands of devices starts only with
+//!   `owners` set.
 //! - With `[tls] source = "acme"` the agent orders a publicly trusted
 //!   certificate over DNS-01 and renews it (the [`acme`] module;
 //!   docs/design/frontend-auth.md §5.2 rank 2). The TXT record is

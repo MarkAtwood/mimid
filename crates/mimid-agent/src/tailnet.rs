@@ -78,6 +78,14 @@
 //!   means no match rather than an error. `AllowedIPs` beyond the node's
 //!   own `Addresses` is read as "advertises routes" (*unverified* that
 //!   this is how tailscaled always reports an exit node).
+//! - **A tailnet whose whole `status` passes [`MAX_STATUS_ANSWER`]**
+//!   (some thousands of devices) does not start with `owners` empty,
+//!   since the default owner is read from the peers' user profiles; the
+//!   start error says to set `owners`, which asks `status?peers=false`
+//!   and starts on a tailnet of any size (bead mimid-hehk.146).
+//! - **A slow tailscaled delays each IRC connection** by up to
+//!   [`WHOIS_TIMEOUT`] before the password rules apply, and closes a
+//!   session whose recheck runs out of it.
 //! - Headscale answers WhoIs the same way, with its own user names, so
 //!   `owners` is written in that form (*unverified* exact format), but it
 //!   issues no certificates: `[tls] source = "acme"` would be needed, and
@@ -98,6 +106,30 @@ pub const DEFAULT_RECHECK_SECS: u64 = 300;
 /// The least `recheck_s` accepted, so a configuration cannot make the
 /// agent ask tailscaled constantly.
 pub const MIN_RECHECK_SECS: u64 = 10;
+
+/// The largest LocalAPI `status` answer read. INVENTED VALUE, NOT FROM
+/// SPEC (bead mimid-hehk.146): with no `owners` configured the agent
+/// asks for the whole status, which lists every peer at a kilobyte or
+/// two of JSON each, so this fits a tailnet of a few thousand devices.
+/// With `owners` set it asks `status?peers=false`, which is this node
+/// alone whatever the tailnet's size.
+pub const MAX_STATUS_ANSWER: usize = 8 * 1024 * 1024;
+
+/// How long a LocalAPI `status` request may take. INVENTED VALUE, NOT
+/// FROM SPEC: tailscaled answers from memory, on this host.
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The largest LocalAPI `whois` answer read. INVENTED VALUE, NOT FROM
+/// SPEC: one node and one user profile.
+pub const MAX_WHOIS_ANSWER: usize = 64 * 1024;
+
+/// How long a LocalAPI `whois` request may take. INVENTED VALUE, NOT
+/// FROM SPEC (bead mimid-hehk.146): an IRC connection waits for this
+/// answer before its first line is read, so a tailscaled that accepts
+/// and does not answer holds each new client this long before the
+/// password rules apply (§4.6). A recheck that runs out of it closes
+/// the session, as any failed recheck does.
+pub const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The nodes the user denied, one a line, in the state directory
 /// (§4.6; bead mimid-e13m.18). INVENTED.
@@ -282,7 +314,11 @@ pub struct Tailnet {
 
 impl Tailnet {
     /// Reads LocalAPI `status` once, for the agent's own node and, with
-    /// no configured `owners`, its owner.
+    /// no configured `owners`, its owner. With `owners` set it asks
+    /// `status?peers=false`, which leaves out every peer and the `User`
+    /// map (tailscale `ipn/ipnlocal/local.go`, `populatePeerStatusLocked`
+    /// runs only when peers are wanted), so its size does not grow with
+    /// the tailnet.
     ///
     /// With `identity = false` this is never called: [`Tailnet`] exists
     /// only when identity is on.
@@ -292,9 +328,29 @@ impl Tailnet {
     /// [`TlsError::LocalApi`] if tailscaled cannot be reached or its
     /// answer cannot be read, since starting with identity on and no way
     /// to ask would serve the password rules while the operator believes
-    /// otherwise.
+    /// otherwise. A whole status longer than [`MAX_STATUS_ANSWER`] is
+    /// such an error, whose text says to set `owners`, which is how such
+    /// a tailnet goes on.
     pub async fn start(setting: &TailnetSetting, state_dir: &Path) -> Result<Self, TlsError> {
-        let status: Status = fetch(&setting.socket, "/localapi/v0/status").await?;
+        // Bead mimid-hehk.146: only the default owner needs the peers'
+        // user profiles, so only then is the whole status asked for.
+        let path = if setting.owners.is_empty() {
+            "/localapi/v0/status"
+        } else {
+            "/localapi/v0/status?peers=false"
+        };
+        let status: Status = fetch(&setting.socket, path, MAX_STATUS_ANSWER, STATUS_TIMEOUT)
+            .await
+            .map_err(|error| match error {
+                TlsError::LocalApiTooLong { socket, max } => TlsError::LocalApi {
+                    socket,
+                    why: format!(
+                        "the status is longer than {max} octets, as on a large tailnet: \
+                         set [tailnet] owners, and only this node's status is asked for"
+                    ),
+                },
+                other => other,
+            })?;
         let this = status.this.unwrap_or_default();
         let mut owners = setting.owners.clone();
         if owners.is_empty() {
@@ -363,22 +419,24 @@ impl Tailnet {
     }
 
     /// Who `peer` is, if the rules let it in with no credential; `None`
-    /// for anything else, including a LocalAPI failure.
+    /// for anything else, including a LocalAPI failure and no answer
+    /// within [`WHOIS_TIMEOUT`].
     pub async fn identify(&self, peer: SocketAddr) -> Option<TailnetPeer> {
         let path = format!("/localapi/v0/whois?addr={peer}");
-        let who: WhoIs = match fetch(&self.setting.socket, &path).await {
-            Ok(who) => who,
-            Err(error) => {
-                // Not a refusal of the connection: the password rules
-                // apply instead (§4.6).
-                tracing::debug!(
-                    peer = %peer,
-                    error = &error as &dyn std::error::Error,
-                    "tailscaled did not say who this peer is"
-                );
-                return None;
-            }
-        };
+        let who: WhoIs =
+            match fetch(&self.setting.socket, &path, MAX_WHOIS_ANSWER, WHOIS_TIMEOUT).await {
+                Ok(who) => who,
+                Err(error) => {
+                    // Not a refusal of the connection: the password rules
+                    // apply instead (§4.6).
+                    tracing::debug!(
+                        peer = %peer,
+                        error = &error as &dyn std::error::Error,
+                        "tailscaled did not say who this peer is"
+                    );
+                    return None;
+                }
+            };
         self.matches(&who)
     }
 
@@ -576,9 +634,15 @@ fn write_denied(state_dir: &Path, nodes: &[String]) -> Result<(), TlsError> {
     file.write_all(text.as_bytes()).map_err(fail)
 }
 
-/// A LocalAPI `GET` whose JSON body is `T`.
-async fn fetch<T: serde::de::DeserializeOwned>(socket: &Path, path: &str) -> Result<T, TlsError> {
-    let body = localapi_get(socket, path).await?;
+/// A LocalAPI `GET` whose JSON body is `T`, within `max` octets and
+/// `timeout`.
+async fn fetch<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    path: &str,
+    max: usize,
+    timeout: Duration,
+) -> Result<T, TlsError> {
+    let body = localapi_get(socket, path, max, timeout).await?;
     serde_json::from_slice(&body).map_err(|error| TlsError::LocalApi {
         socket: socket.to_owned(),
         why: format!("the answer to {path} could not be read: {error}"),
