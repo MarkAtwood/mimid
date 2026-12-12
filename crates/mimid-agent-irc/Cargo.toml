@@ -50,3 +50,6 @@ ulid = "=3.0.0"
 # Temporary state directories for the name store tests; the version
 # mimid-agent-store uses.
 tempfile = "=3.23.0"
+# test-util: the paused clock of the TLS flush test in src/conn.rs (bead
+# mimid-hehk.111).
+tokio = { version = "1.53.3", default-features = false, features = ["test-util"] }

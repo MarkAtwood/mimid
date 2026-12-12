@@ -808,7 +808,7 @@ impl Session {
     }
 
     /// Marks read the messages with a read rule whose lines were just
-    /// written to the client, and saves (docs/design/agent-frontends.md
+    /// written and flushed to the client ([`flush`]), and saves (docs/design/agent-frontends.md
     /// §7.22: on IRC a message is read once it reached a connected
     /// client): a burn-on-read message is deleted now, everywhere; one
     /// deleted some seconds after the read gets its deadline.
@@ -1227,17 +1227,26 @@ pub(crate) async fn run<S>(
     reader.abort();
 }
 
-/// Writes what `out` holds and empties it; false if the write failed or
-/// took longer than `within`, after which the connection is dropped.
+/// Writes what `out` holds, flushed to the transport, and empties it;
+/// false if the write failed or took longer than `within`, after which
+/// the connection is dropped.
+///
+/// The flush is what sends the end of a TLS write: tokio-rustls counts
+/// plaintext as written once its session holds it, and keeps the
+/// ciphertext a full socket would not take until `poll_flush` (bead
+/// mimid-hehk.111). Callers mark messages read only after this returns
+/// true (§7.22), so a burn-on-read message is not burnt while its line
+/// is still in the process.
 async fn flush(write: &mut (impl AsyncWrite + Unpin), out: &mut Vec<u8>, within: Duration) -> bool {
     if out.is_empty() {
         return true;
     }
     let bytes = std::mem::take(out);
-    matches!(
-        tokio::time::timeout(within, write.write_all(&bytes)).await,
-        Ok(Ok(()))
-    )
+    let write = async {
+        write.write_all(&bytes).await?;
+        write.flush().await
+    };
+    matches!(tokio::time::timeout(within, write).await, Ok(Ok(())))
 }
 
 /// Resolves at `at`, or never for `None`.
@@ -1321,5 +1330,116 @@ async fn read_lines(read: impl AsyncRead + Unpin + Send, lines: mpsc::Sender<Inc
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+    /// mimid-agent's test certificate for `localhost` and its CA
+    /// (crates/mimid-agent/tests/fixtures/tls/PROVENANCE).
+    const FIXTURES: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../mimid-agent/tests/fixtures/tls/"
+    );
+
+    fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+
+    fn server_config() -> Arc<rustls::ServerConfig> {
+        let certs = CertificateDer::pem_file_iter(format!("{FIXTURES}server.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(format!("{FIXTURES}server.key")).unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        // No TLS 1.3 session tickets: the server would write them after
+        // the client's handshake ended, into a pipe nobody reads yet, and
+        // its handshake would never end.
+        config.send_tls13_tickets = 0;
+        Arc::new(config)
+    }
+
+    fn client_config() -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(format!("{FIXTURES}ca.pem")).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    /// Regression, bead mimid-hehk.111: over TLS a line the server wrote
+    /// reaches a client that sends nothing more, even when the transport
+    /// took only part of its record at once. tokio-rustls's `poll_write`
+    /// reports the plaintext written once the session holds it, and only
+    /// `poll_flush` sends what the transport would not take; without it
+    /// the rest waited for the next line the server wrote.
+    ///
+    /// The transport is a 32-byte pipe, smaller than any reply record, so
+    /// every write leaves ciphertext behind. The clock is paused: tokio
+    /// moves it only once every task is idle, so the client's deadline
+    /// fires only if the server went idle with the line still held, and
+    /// it is shorter than the registration timeout, whose close would
+    /// flush the line and hide the fault.
+    #[test]
+    fn a_tls_reply_reaches_a_client_that_sends_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opened before the runtime: the write gate wants no async
+        // thread without a turn.
+        let logins =
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+            options.ping_after = Duration::from_secs(3600);
+            options.pong_within = Duration::from_secs(3600);
+            let lobby = Arc::new(crate::lobby::Lobby::new(&options, Arc::new(logins), None));
+            let routes = Arc::new(crate::lobby::Routes::new(lobby, Vec::new()));
+            let (client, server) = tokio::io::duplex(32);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config());
+            let connector = tokio_rustls::TlsConnector::from(client_config());
+            let server = async move { acceptor.accept(server).await.unwrap() };
+            let client = connector.connect(ServerName::try_from("localhost").unwrap(), client);
+            let (server, client) = tokio::join!(server, client);
+            let (_stop, stop) = tokio::sync::watch::channel(false);
+            let peer = "127.0.0.1:6697".parse().unwrap();
+            tokio::spawn(super::run(routes, server, peer, stop));
+
+            let mut client = BufReader::new(client.unwrap());
+            client.write_all(b"CAP LS 302\r\n").await.unwrap();
+            client.flush().await.unwrap();
+            let mut line = String::new();
+            // Well before LOGIN_WITHIN (30 s), the earliest the server
+            // writes again on its own.
+            let read = tokio::time::timeout(Duration::from_secs(10), client.read_line(&mut line));
+            assert!(
+                matches!(read.await, Ok(Ok(n)) if n > 0),
+                "the server went idle with its reply held in the TLS session; got {line:?}"
+            );
+            assert!(line.starts_with(":irc.test CAP * LS"), "{line:?}");
+        });
     }
 }
