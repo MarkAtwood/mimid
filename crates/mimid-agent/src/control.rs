@@ -196,6 +196,20 @@ pub(crate) async fn post_json(
     post(at, state_dir, path, Some(body)).await
 }
 
+/// A GET of `path` of the daemon at `at`, with the local token in
+/// `state_dir`: its JSON answer.
+///
+/// # Errors
+///
+/// [`ControlError`].
+pub(crate) async fn get_json(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    path: &str,
+) -> Result<serde_json::Value, ControlError> {
+    ask(at, state_dir, path, false).await
+}
+
 /// A POST of `body` to `path`, as [`ask`] does a GET.
 async fn post(
     at: std::net::SocketAddr,

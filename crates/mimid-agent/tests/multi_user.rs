@@ -22,7 +22,12 @@
 //! - a user who cannot be opened at start (the hub refuses their
 //!   live-stream token) is reported and not served, and the others are;
 //!   `users enable` starts them once they can be opened; a start where
-//!   no user opens fails (bead mimid-hehk.101).
+//!   no user opens fails (bead mimid-hehk.101);
+//! - `users list` asks the running daemon and shows such a user as
+//!   `not-running`; an enable whose start fails leaves the row as it was,
+//!   enabled or disabled; a token the hub says is another user's leaves
+//!   only its user out, whose credentials then reach nothing (bead
+//!   mimid-hehk.266).
 //!
 //! Oracles: the users' rows are made by `mimid_agent_core::users`, as
 //! enrolment will (bead mimid-vc8m.7), and their app passwords by the
@@ -409,16 +414,31 @@ async fn a_user_who_cannot_be_opened_keeps_no_other_user_from_being_served() {
     assert_eq!(session_status(&daemon.base(), &alice.password).await, 200);
     assert_eq!(session_status(&daemon.base(), &bob.password).await, 401);
 
-    // Once bob can be opened, `users enable` starts him in the running
-    // daemon, though his row was enabled all along.
-    set_token(&bob.tenant, &server.tokens[BOB]);
+    // `users list` asks the running daemon, and shows bob as enabled but
+    // not running (bead mimid-hehk.266).
     let mut live = config.clone();
     live.listen = Some(daemon.addr);
-    let mut out = Vec::new();
-    mimid_agent::users::users(&live, &["enable".to_owned(), "bob".to_owned()], &mut out)
-        .await
-        .unwrap();
+    assert_eq!(state_listed(&live, "alice").await, "enabled");
+    assert_eq!(state_listed(&live, "bob").await, "not-running");
+    // Offline, as the table has it: a configuration with no address to
+    // ask at.
+    assert_eq!(state_listed(&config, "bob").await, "enabled");
+
+    // An enable whose start fails leaves the row as it was: bob, enabled,
+    // stays enabled (bead mimid-hehk.266); disabled, stays disabled.
+    assert!(users(&live, &["enable", "bob"]).await.is_err());
+    assert_eq!(state_listed(&live, "bob").await, "not-running");
+    users(&live, &["disable", "bob"]).await.unwrap();
+    assert!(users(&live, &["enable", "bob"]).await.is_err());
+    assert_eq!(state_listed(&live, "bob").await, "disabled");
+    assert_eq!(session_status(&daemon.base(), &bob.password).await, 401);
+
+    // Once bob can be opened, `users enable` starts him in the running
+    // daemon.
+    set_token(&bob.tenant, &server.tokens[BOB]);
+    users(&live, &["enable", "bob"]).await.unwrap();
     assert_eq!(session_status(&daemon.base(), &bob.password).await, 200);
+    assert_eq!(state_listed(&live, "bob").await, "enabled");
     daemon.stop().await;
 
     // No user opens: the start fails.
@@ -428,6 +448,78 @@ async fn a_user_who_cannot_be_opened_keeps_no_other_user_from_being_served() {
         Daemon::start(&config).await.is_err(),
         "a daemon of no user that opens started"
     );
+}
+
+/// The hub naming another user for a token at start (the token in bob's
+/// row is alice's) leaves bob out, as any start failure does, and the
+/// others start (bead mimid-hehk.266; docs/design/multi-user-agent.md
+/// §5). bob's credentials reach nothing, and alice's identity is not
+/// served to anyone but alice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_the_hub_says_is_another_users_leaves_only_that_user_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
+        .ok()
+        .unwrap();
+    Connection::open(database(dir.path()))
+        .unwrap()
+        .execute(
+            "UPDATE users SET live_token = ?1 WHERE id = ?2",
+            rusqlite::params![server.tokens[ALICE], bob.tenant.user_id().get()],
+        )
+        .unwrap();
+    let config = table_config(
+        &server,
+        dir.path(),
+        "[irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"irc.test\"\n",
+    );
+    let daemon = Multi::start(&config).await;
+    assert_eq!(daemon.users, 1);
+    assert!(daemon.bob.is_none());
+    assert_eq!(daemon.not_started, vec![BOB.to_owned()]);
+    assert_eq!(daemon.alice.tenant(), &alice.tenant);
+    // bob's credentials: no route over JMAP or IRC, under either name.
+    assert_eq!(session_status(&daemon.base(), &bob.password).await, 401);
+    let irc = daemon.irc.unwrap();
+    assert_eq!(irc_answer(irc, &bob.password, "bob").await, "464");
+    assert_eq!(irc_answer(irc, &bob.password, "alice").await, "464");
+    // alice is served, as herself only.
+    let as_alice = Client::connect(&daemon.base(), &alice.password).await;
+    assert_eq!(
+        as_alice.session["accounts"].as_object().unwrap().len(),
+        1,
+        "{}",
+        as_alice.session
+    );
+    assert!(
+        !as_alice.session.to_string().contains(BOB),
+        "{}",
+        as_alice.session
+    );
+    let mut live = config.clone();
+    live.listen = Some(daemon.addr);
+    assert_eq!(state_listed(&live, "bob").await, "not-running");
+    daemon.stop().await;
+}
+
+/// `users <words>` as `main` runs it: what it printed.
+async fn users(config: &Config, words: &[&str]) -> Result<String, mimid_agent::users::UsersError> {
+    let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let mut out = Vec::new();
+    mimid_agent::users::users(config, &words, &mut out).await?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+/// The STATE column of `name`'s row in `users list`.
+async fn state_listed(config: &Config, name: &str) -> String {
+    let out = users(config, &["list"]).await.unwrap();
+    out.lines()
+        .find_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some(name)).then(|| words.next().unwrap().to_owned())
+        })
+        .unwrap_or_else(|| panic!("{name} not listed: {out}"))
 }
 
 #[test]

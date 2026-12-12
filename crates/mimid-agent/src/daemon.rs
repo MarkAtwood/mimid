@@ -320,14 +320,15 @@ impl Daemon {
     /// whose store cannot be built, is logged at ERROR
     /// (`agent_user_not_started`, naming the user), left out of every
     /// front end and listed by [`Daemon::not_started`]; the others are
-    /// served (bead mimid-hehk.101). A configured user is the daemon's
-    /// only one, and its failure is the start's.
+    /// served (bead mimid-hehk.101). So is one whose token the hub says is
+    /// another user's ([`AgentError::WrongUser`]; bead mimid-hehk.266). A
+    /// configured user is the daemon's only one, and its failure is the
+    /// start's.
     ///
     /// # Errors
     ///
     /// See [`StartError`]. With the users table: the first user's error
-    /// when no user can be started, and [`AgentError::WrongUser`] when
-    /// the hub names another user for any user's token.
+    /// when no user can be started.
     pub async fn start(config: &Config) -> Result<Self, StartError> {
         config.check()?;
         let token = LocalToken::load_or_create(&config.state_dir)?;
@@ -364,7 +365,7 @@ impl Daemon {
                 .await;
                 match opened {
                     Ok(agent) => agents.push(agent),
-                    Err(error) => failed.not_started(user.user_uri(), error)?,
+                    Err(error) => failed.not_started(user.user_uri(), error),
                 }
             }
             (Some(lock), agents)
@@ -388,7 +389,7 @@ impl Daemon {
             match prepare(config, &mut agent, &mut x509_logged).await {
                 Ok(()) => opened.push(agent),
                 Err(error) if config.serves_table() => {
-                    failed.not_started(agent.user(), error)?;
+                    failed.not_started(agent.user(), error);
                 }
                 Err(error) => return Err(error),
             }
@@ -655,7 +656,7 @@ impl Daemon {
             .await;
             match built {
                 Ok(user) => users.push(user),
-                Err(error) if config.serves_table() => failed.not_started(&user_uri, error)?,
+                Err(error) if config.serves_table() => failed.not_started(&user_uri, error),
                 Err(error) => return Err(error),
             }
         }
@@ -1197,23 +1198,15 @@ struct NotStarted {
 impl NotStarted {
     /// Logs that the table's user `user_uri` could not be started for
     /// `error`, and keeps it as one not started. A provider naming
-    /// another user for the token is returned instead: it stops the whole
-    /// daemon, at the start as while it serves (docs/design/
-    /// multi-user-agent.md §5; [`StopOnWrongUser`]).
-    fn not_started(&mut self, user_uri: &str, error: StartError) -> Result<(), StartError> {
-        if matches!(error, StartError::Agent(AgentError::WrongUser { .. })) {
-            return Err(error);
-        }
-        tracing::error!(
-            name: "agent_user_not_started",
-            user = %user_uri,
-            error = &error as &dyn std::error::Error,
-            "an enabled user could not be started and is not served; the others are, and \
-             `users enable` starts it once it can be opened"
-        );
+    /// another user for the token at the start is one more such error:
+    /// the agent was refused before any state of the user's was made,
+    /// so nothing runs under that identity (bead mimid-hehk.266;
+    /// docs/design/multi-user-agent.md §5). While the daemon serves it
+    /// still stops the whole daemon ([`StopOnWrongUser`]).
+    fn not_started(&mut self, user_uri: &str, error: StartError) {
+        log_not_started(user_uri, &error);
         self.uris.push(user_uri.to_owned());
         self.first.get_or_insert(error);
-        Ok(())
     }
 
     /// The users not started, or, when `none_started`, the first one's
@@ -1224,6 +1217,20 @@ impl NotStarted {
             _ => Ok(self.uris),
         }
     }
+}
+
+/// Logs at ERROR that the table's user `user_uri` could not be started
+/// for `error` and is not served: at the daemon's start, and at a `users
+/// enable` or `users add` whose start fails (bead mimid-hehk.266), which
+/// `users list` then shows as `not-running`.
+fn log_not_started(user_uri: &str, error: &(dyn std::error::Error + 'static)) {
+    tracing::error!(
+        name: "agent_user_not_started",
+        user = %user_uri,
+        error = error,
+        "a user of the table could not be started and is not served; the others are, \
+         and `users enable` starts it once it can be opened"
+    );
 }
 
 impl Roster {
@@ -1564,17 +1571,25 @@ impl Roster {
                 source: Box::new(source),
             }
         };
-        let agent = self
-            .open(&tenant, user_uri, live_token)
-            .await
-            .map_err(unfinished("making its MLS identity and KeyPackages"))?;
-        let password = crate::users::new_password(path, &tenant)
-            .await
-            .map_err(unfinished("making its app password"))?;
-        self.start_user(&mut running, agent)
-            .await
-            .map_err(|e| unfinished("starting it")(e.into()))?;
-        Ok(password)
+        let started = async {
+            let agent = self
+                .open(&tenant, user_uri, live_token)
+                .await
+                .map_err(unfinished("making its MLS identity and KeyPackages"))?;
+            let password = crate::users::new_password(path, &tenant)
+                .await
+                .map_err(unfinished("making its app password"))?;
+            self.start_user(&mut running, agent)
+                .await
+                .map_err(|e| unfinished("starting it")(e.into()))?;
+            Ok(password)
+        }
+        .await;
+        // The row is written and enabled: a user the daemon does not run.
+        if let Err(error) = &started {
+            log_not_started(user_uri, error);
+        }
+        started
     }
 
     /// Reads the credential table again, so every check sees a change
@@ -1591,7 +1606,9 @@ impl Roster {
 
     /// `users disable` and `users enable` on a running daemon: the row,
     /// then the user stopped or started. An enable whose start fails
-    /// leaves the user disabled again, and one while a `users remove` is
+    /// leaves the row as it was: a user disabled before is disabled
+    /// again, and one enabled (one the daemon could not start) stays
+    /// enabled (bead mimid-hehk.266). One while a `users remove` is
     /// under way is refused, the row unchanged: that process may have the
     /// user's MLS state open (docs/design/multi-user-agent.md §6.1; bead
     /// mimid-vc8m.7.3).
@@ -1610,7 +1627,7 @@ impl Roster {
         let mut running = self.running.lock().await;
         self.table()?;
         let path = &self.database;
-        let (tenant, _) = mimid_agent_core::users::named_at(path, name)?
+        let (tenant, user_uri) = mimid_agent_core::users::named_at(path, name)?
             .ok_or_else(|| UsersError::NoSuchUser(name.to_owned()))?;
         // Held until the user runs, or is disabled again.
         let _no_removal = if disabled {
@@ -1618,6 +1635,9 @@ impl Roster {
         } else {
             Some(crate::users::take_removal(&self.config)?)
         };
+        let was_enabled = mimid_agent_core::users::enabled_at(path)?
+            .iter()
+            .any(|user| user.tenant() == &tenant);
         let gate = WriteGate::of(path);
         gate.with_turn(|| mimid_agent_core::users::set_disabled_at(path, name, disabled))
             .await?;
@@ -1652,9 +1672,14 @@ impl Roster {
                 }
                 .await;
                 if let Err(error) = started {
-                    gate.with_turn(|| mimid_agent_core::users::set_disabled_at(path, name, true))
+                    log_not_started(&user_uri, &error);
+                    if !was_enabled {
+                        gate.with_turn(|| {
+                            mimid_agent_core::users::set_disabled_at(path, name, true)
+                        })
                         .await?;
-                    let _ = self.logins.refresh();
+                        let _ = self.logins.refresh();
+                    }
                     return Err(error);
                 }
             }
@@ -1662,6 +1687,25 @@ impl Roster {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The names of the table's enabled users this daemon does not run,
+    /// by id: those it could not start
+    /// ([`Daemon::not_started`]) and those whose start failed since, at
+    /// a `users enable` or `users add` (bead mimid-hehk.266). Read under
+    /// the roster's lock, so it does not cross a command.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::users::UsersError::ConfiguredUser`] and the database's.
+    pub(crate) async fn not_running(&self) -> Result<Vec<String>, crate::users::UsersError> {
+        let running = self.running.lock().await;
+        self.table()?;
+        Ok(mimid_agent_core::users::enabled_at(&self.database)?
+            .into_iter()
+            .filter(|user| !running.iter().any(|r| r.store.tenant() == user.tenant()))
+            .map(|user| user.name().to_owned())
+            .collect())
     }
 
     /// `users password` on a running daemon: as with none, under the

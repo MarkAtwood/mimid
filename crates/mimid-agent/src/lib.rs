@@ -223,15 +223,18 @@
 //!   authority yet cannot fetch it over TLS. There is no CRL, and the key
 //!   is ECDSA P-256 with no option for RSA.
 //! - An agent of its users table starts every enabled user it can open,
-//!   and a user it cannot (a token the hub refuses, no saved hello with
-//!   the hub out of reach, state that does not load) is logged as
-//!   `agent_user_not_started` at ERROR and not served (bead
-//!   mimid-hehk.101); the start fails only when no user opens, or when
-//!   the hub names another user for a token. Nothing retries that user
-//!   on its own: `users enable <name>` starts it on the running daemon,
-//!   and if that start fails too it disables the user, as any enable
-//!   that fails does. `users list` shows the row's state, not whether
-//!   the daemon runs the user.
+//!   and a user it cannot (a token the hub refuses or says is another
+//!   user's, no saved hello with the hub out of reach, state that does
+//!   not load) is logged as `agent_user_not_started` at ERROR and not
+//!   served (beads mimid-hehk.101, mimid-hehk.266); the start fails only
+//!   when no user opens. Nothing retries that user on its own: `users
+//!   enable <name>` starts it on the running daemon, and if that start
+//!   fails too the row stays enabled and the failure is logged as
+//!   `agent_user_not_started` again, as is an add whose start fails. `users list` shows the user as
+//!   `not-running` only when it can ask the daemon, at a `listen` address
+//!   with a port; otherwise it shows the row's state. A hub naming
+//!   another user for a token while the daemon serves still stops the
+//!   whole daemon.
 //! - The JMAP client is authenticated by the local token alone, not by
 //!   peer credentials on a Unix socket: any process that can read the
 //!   token file can act as the user. The front-end socket of
