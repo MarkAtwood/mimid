@@ -25,7 +25,9 @@
 //!    mimid-1wgh.74). At most [`MAX_OUTSTANDING`] run at once.
 //! 4. `Subscribe` is handled in the connection's own loop: `Deliver`s of
 //!    the Messages created since `since` ([`super::projection`]), then the
-//!    `Ack`; afterwards, on each change-bus event, the `Deliver`s of the
+//!    `Ack`; afterwards, on each change-bus event that concerns the
+//!    account (its user, a room it has a Chat in, or a lag), the
+//!    `Deliver`s of the
 //!    new Messages and a `Position` (decision mimid-1wgh.75), and a
 //!    `Changed` when the Chat, KeyPackage, Client or Consent state moved.
 //!    `Barrier` is handled there too: the same pass, then its `Ack`
@@ -47,14 +49,18 @@
 //!
 //! # Limitations
 //!
-//! - Every change on the bus, for any account, makes every subscribed
-//!   connection recompute its Message changes.
+//! - Every change on the bus, for any account, costs every subscribed
+//!   connection a look at it, and one that names a room costs it an
+//!   indexed lookup of whether its user has a Chat there. Only a change
+//!   that concerns the account runs the delivery step, but that step
+//!   recomputes every state the `Changed` notice watches, not only the
+//!   one the change could have moved.
 //! - A frame up to a little over [`MAX_MESSAGE_BYTES`] is read whole
 //!   before its size is checked.
 //! - A request's task is not cancelled when the connection closes; its
 //!   answer is dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -71,11 +77,15 @@ use mimid_live::{
     ErrorMessage, Keepalive, KeyPackageEntry, MAX_MESSAGE_BYTES, MAX_OUTSTANDING,
     MAX_REQUEST_BYTES, Op, Position, ProviderHello, ProviderMessage, VERSION, code,
 };
-use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::broadcast::{
+    self,
+    error::{RecvError, TryRecvError},
+};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::auth::{Account, AuthRejection};
+use super::bus::Change;
 use super::ops::{
     chat_set, client, consent, group_info, key_material, key_package, room_create,
     room_report_abuse, room_send, room_unbind, room_update,
@@ -475,11 +485,13 @@ impl Connection {
                     }
                 }
                 received = changes.recv(), if subscription.is_some() => {
-                    if matches!(received, Err(RecvError::Closed)) {
+                    let Some(concerned) = self.drain(received, &mut changes).await else {
                         return;
-                    }
-                    while matches!(changes.try_recv(), Ok(_) | Err(TryRecvError::Lagged(_))) {}
-                    if let Some(subscription) = subscription.as_mut()
+                    };
+                    #[cfg(test)]
+                    self.state.0.woken.send_modify(|woken| woken.push(concerned));
+                    if concerned
+                        && let Some(subscription) = subscription.as_mut()
                         && !self.follow(subscription).await
                     {
                         return;
@@ -487,6 +499,68 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// Takes `first` and every change already queued behind it, and says
+    /// whether any of them concerns this account, so that the delivery
+    /// step runs only then (bead mimid-hehk.3); `None` once the bus is
+    /// gone. A change concerns the account if it names its user, names a
+    /// room the user has a Chat in (one indexed lookup per distinct room;
+    /// a membership of the user's leaves a Chat behind, so the rooms of
+    /// its Messages and Chats are all among them), or is a lag of either
+    /// side. A lookup that fails counts as concerning: a pass too many
+    /// costs a few queries, a pass too few a Message.
+    async fn drain(
+        &self,
+        first: Result<Change, RecvError>,
+        changes: &mut broadcast::Receiver<Change>,
+    ) -> Option<bool> {
+        let user = self.account.user().as_str();
+        let mut concerned = false;
+        let mut rooms = BTreeSet::new();
+        let mut next = first;
+        loop {
+            match next {
+                Err(RecvError::Closed) => return None,
+                Err(RecvError::Lagged(_)) | Ok(Change::Lagged) => concerned = true,
+                Ok(
+                    Change::KeyPackages { user_uri }
+                    | Change::Consent { user_uri }
+                    | Change::ChatMetadata { user_uri },
+                ) => concerned |= user_uri == user,
+                Ok(Change::Membership { room_id, user_uri }) => {
+                    concerned |= user_uri == user;
+                    rooms.insert(room_id);
+                }
+                Ok(Change::RoomEvent { room_id, .. }) => {
+                    rooms.insert(room_id);
+                }
+            }
+            next = match changes.try_recv() {
+                Ok(change) => Ok(change),
+                Err(TryRecvError::Lagged(missed)) => Err(RecvError::Lagged(missed)),
+                // A closed bus ends the connection at the next recv.
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            };
+        }
+        if concerned {
+            return Some(true);
+        }
+        for room_id in rooms {
+            match self.state.0.store.has_chat(user, &room_id).await {
+                Ok(false) => {}
+                Ok(true) => return Some(true),
+                Err(error) => {
+                    tracing::warn!(
+                        name: "live_stream_chat_lookup_failed",
+                        error = &error as &dyn std::error::Error,
+                        "live stream: a changed room could not be looked up; following anyway"
+                    );
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
     }
 
     /// Checks the token again; `false` (after the refusal) if it fails.
@@ -1330,6 +1404,326 @@ fn uploads_in_flight() -> ErrorMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use futures_util::{SinkExt, StreamExt};
+    use mimid_live::{ClientHello, OpKind, Request};
+    use sha2::{Digest, Sha256};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    use crate::config::{BaseUrl, Domain};
+    use crate::follower::Follower;
+    use crate::follower::key_packages::KeyPackages;
+    use crate::hub::{Clock, Hub, SystemClock};
+    use crate::store::{ConsentKey, FanoutKind, NewFanout, Store};
+    use crate::stream::StreamOptions;
+
+    const ALICE: &str = "mimi://a.example/u/alice";
+    const BOB: &str = "mimi://a.example/u/bob";
+    /// A room of c.example that Alice is in.
+    const DEN: &str = "mimi://c.example/r/den";
+    /// A room of c.example that only Bob is in.
+    const OTHER: &str = "mimi://c.example/r/other";
+
+    type Socket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// a.example's stream over its own state, so that a test can publish
+    /// on its bus and read its `woken` record; Alice's token.
+    struct Stack {
+        _dir: tempfile::TempDir,
+        url: String,
+        store: Store,
+        state: StreamState,
+        token: String,
+    }
+
+    impl Stack {
+        async fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let domain = Domain::try_from("a.example".to_owned()).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_text = format!("http://{}", listener.local_addr().unwrap());
+            let base = BaseUrl::try_from(base_text.clone()).unwrap();
+            let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain)
+                .await
+                .unwrap();
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let key_packages = Arc::new(KeyPackages::new(
+                store.clone(),
+                domain.clone(),
+                Arc::clone(&clock),
+            ));
+            let follower = Arc::new(
+                Follower::new(domain.clone(), store.clone(), Arc::clone(&clock))
+                    .with_key_packages(key_packages),
+            );
+            let hub = Arc::new(
+                Hub::open(store.clone(), domain.clone(), Arc::clone(&clock))
+                    .await
+                    .unwrap(),
+            );
+            let account = store.create_account(&domain, ALICE, 1).await.unwrap();
+            let token = store.issue_token(&account, 2).await.unwrap();
+            store.create_account(&domain, BOB, 3).await.unwrap();
+            let state = super::super::state(
+                &base,
+                store.clone(),
+                hub,
+                follower,
+                StreamOptions::default(),
+            )
+            .unwrap();
+            let app = super::super::routes(state.clone());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                _dir: dir,
+                url: format!(
+                    "{}{}",
+                    base_text.replacen("http", "ws", 1),
+                    mimid_live::PATH
+                ),
+                store,
+                state,
+                token: token.expose_secret().to_string(),
+            }
+        }
+
+        /// Alice's connection, subscribed from now on.
+        async fn subscribe(&self) -> Socket {
+            let mut socket = tokio_tungstenite::connect_async(&self.url).await.unwrap().0;
+            let hello = ClientMessage::Hello(ClientHello {
+                versions: vec![VERSION],
+                token: self.token.clone(),
+                keepalive: None,
+                extra: Vec::new(),
+            });
+            send(&mut socket, &hello).await;
+            assert!(matches!(
+                receive(&mut socket, None).await,
+                Some(ProviderMessage::Hello(_))
+            ));
+            send(
+                &mut socket,
+                &request(
+                    1,
+                    Op::Subscribe {
+                        since: None,
+                        after: None,
+                        from_now: Some(true),
+                    },
+                ),
+            )
+            .await;
+            assert!(matches!(
+                receive(&mut socket, Some(OpKind::Subscribe)).await,
+                Some(ProviderMessage::Ack(_))
+            ));
+            socket
+        }
+
+        /// Stores one FanoutMessage `bytes` in `room` without announcing it,
+        /// so only a delivery step run for another reason finds it.
+        async fn store_quietly(&self, room: &str, bytes: &[u8]) {
+            let c = Domain::try_from("c.example".to_owned()).unwrap();
+            let hash: [u8; 32] = Sha256::digest(bytes).into();
+            let mut sender_msg_id = [0; 16];
+            sender_msg_id[6..].copy_from_slice(&hash[..10]);
+            self.store
+                .append_fanout(
+                    room,
+                    &c,
+                    2,
+                    &[NewFanout {
+                        bytes,
+                        hash,
+                        message_hash: Sha256::digest([b"inner ", bytes].concat()).into(),
+                        sender_msg_id,
+                        hub_timestamp: 2,
+                        kind: FanoutKind::Application,
+                        group_id: None,
+                        welcome_refs: Vec::new(),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+
+        /// Publishes `change` and waits for the connection's wake-up on it:
+        /// whether that ran the delivery step. The `woken` record is the
+        /// event; one change at a time, so each is a wake-up of its own.
+        async fn wake(
+            &self,
+            woken: &mut tokio::sync::watch::Receiver<Vec<bool>>,
+            change: Change,
+        ) -> bool {
+            let before = woken.borrow().len();
+            self.state.0.bus.publish(change);
+            let after = woken.wait_for(|w| w.len() > before).await.unwrap();
+            assert_eq!(after.len(), before + 1, "one wake-up per change");
+            after[before]
+        }
+    }
+
+    fn request(id: u64, op: Op) -> ClientMessage {
+        ClientMessage::Request(Request {
+            v: VERSION,
+            id,
+            op,
+            extra: Vec::new(),
+        })
+    }
+
+    async fn send(socket: &mut Socket, message: &ClientMessage) {
+        socket
+            .send(WsMessage::Binary(message.encode().into()))
+            .await
+            .unwrap();
+    }
+
+    /// The next message; the socket is the event.
+    async fn receive(socket: &mut Socket, kind: Option<OpKind>) -> Option<ProviderMessage> {
+        loop {
+            match socket.next().await {
+                None | Some(Ok(WsMessage::Close(_)) | Err(_)) => return None,
+                Some(Ok(WsMessage::Binary(bytes))) => {
+                    return Some(ProviderMessage::decode(&bytes, |_| kind).unwrap());
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// Bead mimid-hehk.3: a change that concerns another account, a
+    /// message in a room Alice is not in or another user's KeyPackage,
+    /// Consent, Chat metadata or membership, does not wake Alice's
+    /// delivery step; one in her room, about her, or `Lagged` does, and
+    /// delivers what it should. Oracle: the `woken` record, and the
+    /// Messages and notices docs/design/binary-live-stream.md §6 and §7
+    /// say each wake-up sends.
+    #[tokio::test]
+    async fn only_a_change_that_concerns_the_account_runs_its_delivery_step() {
+        let t = Stack::start().await;
+        let c = Domain::try_from("c.example".to_owned()).unwrap();
+        assert!(
+            t.store
+                .add_follower_member(DEN, &c, ALICE, 1, 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            t.store
+                .add_follower_member(OTHER, &c, BOB, 1, 1)
+                .await
+                .unwrap()
+        );
+        let mut socket = t.subscribe().await;
+        let mut woken = t.state.0.woken.subscribe();
+        // Found by any delivery step that runs.
+        t.store_quietly(DEN, b"m0").await;
+
+        let room = |room: &str| Change::RoomEvent {
+            room_id: room.to_owned(),
+            seq: 1,
+        };
+        let user = |user: &str| user.to_owned();
+        for unrelated in [
+            room(OTHER),
+            Change::Membership {
+                room_id: OTHER.to_owned(),
+                user_uri: user(BOB),
+            },
+            Change::KeyPackages {
+                user_uri: user(BOB),
+            },
+            Change::Consent {
+                user_uri: user(BOB),
+            },
+            Change::ChatMetadata {
+                user_uri: user(BOB),
+            },
+        ] {
+            assert!(
+                !t.wake(&mut woken, unrelated.clone()).await,
+                "{unrelated:?}"
+            );
+        }
+
+        // A message in Alice's room delivers m0, and nothing before it.
+        assert!(t.wake(&mut woken, room(DEN)).await);
+        match receive(&mut socket, None).await {
+            Some(ProviderMessage::Deliver(deliver)) => assert_eq!(deliver.fanout, b"m0"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            receive(&mut socket, None).await,
+            Some(ProviderMessage::Position(_))
+        ));
+
+        // A Consent write of Alice's is noticed.
+        let key = ConsentKey {
+            requester_uri: ALICE,
+            target_uri: BOB,
+            room_id: None,
+        };
+        t.store
+            .create_consent_record(ALICE, &key, true, None, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            t.wake(
+                &mut woken,
+                Change::Consent {
+                    user_uri: user(ALICE)
+                }
+            )
+            .await
+        );
+        match receive(&mut socket, None).await {
+            Some(ProviderMessage::Changed(changed)) => assert_eq!(changed.types, ["Consent"]),
+            other => panic!("{other:?}"),
+        }
+
+        // Changes about Alice, by user or by her room, all wake it.
+        for related in [
+            Change::KeyPackages {
+                user_uri: user(ALICE),
+            },
+            Change::ChatMetadata {
+                user_uri: user(ALICE),
+            },
+            Change::Membership {
+                room_id: OTHER.to_owned(),
+                user_uri: user(ALICE),
+            },
+            Change::Membership {
+                room_id: DEN.to_owned(),
+                user_uri: user(BOB),
+            },
+        ] {
+            assert!(t.wake(&mut woken, related.clone()).await, "{related:?}");
+        }
+
+        // Lagged: anything may have moved.
+        t.store_quietly(DEN, b"m1").await;
+        assert!(t.wake(&mut woken, Change::Lagged).await);
+        match receive(&mut socket, None).await {
+            Some(ProviderMessage::Deliver(deliver)) => assert_eq!(deliver.fanout, b"m1"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            receive(&mut socket, None).await,
+            Some(ProviderMessage::Position(_))
+        ));
+
+        // Nothing else was sent: a Barrier is answered alone.
+        send(&mut socket, &request(2, Op::Barrier)).await;
+        match receive(&mut socket, Some(OpKind::Barrier)).await {
+            Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, 2),
+            other => panic!("{other:?}"),
+        }
+    }
 
     /// Bead mimid-1wgh.177.1.27 (clean-room finding S15): the upload
     /// limit's `rateLimited` carries `retryAfter`, which

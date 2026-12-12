@@ -421,6 +421,10 @@ struct Inner {
     live_keepalive: Keepalive,
     /// The local accounts' admission ([`StreamOptions::admission`]).
     admission: Arc<crate::admission::Accounts>,
+    /// Tests only: for each change-bus wake-up of a subscribed connection,
+    /// in order, whether it ran the delivery step.
+    #[cfg(test)]
+    woken: tokio::sync::watch::Sender<Vec<bool>>,
 }
 
 /// Builds the stream router for a server reachable at `base_url`, to be
@@ -443,6 +447,25 @@ pub fn router(
     follower: Arc<Follower>,
     options: StreamOptions,
 ) -> Result<Router, HubError> {
+    Ok(routes(state(base_url, store, hub, follower, options)?))
+}
+
+/// The routes of [`router`] over `state`.
+fn routes(state: StreamState) -> Router {
+    Router::new()
+        .route(mimid_live::PATH, get(connection::get_live))
+        .route("/assets/{blobId}", get(blobs::asset))
+        .with_state(state)
+}
+
+/// The state of [`router`], which starts the forwarding tasks.
+fn state(
+    base_url: &BaseUrl,
+    store: Store,
+    hub: Arc<Hub>,
+    follower: Arc<Follower>,
+    options: StreamOptions,
+) -> Result<StreamState, HubError> {
     let hub_sender = hub.hub_sender()?;
     let bus = ChangeBus::new();
     bus.forward(follower.subscribe());
@@ -459,7 +482,7 @@ pub fn router(
         .key_material_limit
         .filter(|limit| limit.burst > 0)
         .map(|limit| rate::RateLimiter::new(limit, Arc::clone(&options.clock)));
-    let state = StreamState(Arc::new(Inner {
+    Ok(StreamState(Arc::new(Inner {
         authenticator,
         projection,
         bus,
@@ -479,9 +502,7 @@ pub fn router(
         key_material_limiter,
         live_keepalive: options.live_keepalive,
         admission: options.admission,
-    }));
-    Ok(Router::new()
-        .route(mimid_live::PATH, get(connection::get_live))
-        .route("/assets/{blobId}", get(blobs::asset))
-        .with_state(state))
+        #[cfg(test)]
+        woken: tokio::sync::watch::Sender::new(Vec::new()),
+    })))
 }

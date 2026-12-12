@@ -204,6 +204,24 @@ impl Store {
         cursor(&mut conn, user_uri).await
     }
 
+    /// Whether `user_uri` has a Chat for the room `room_id`: whether the
+    /// user was ever a member of it. One lookup on the `follower_chat`
+    /// unique index.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlx`] if the query fails.
+    pub async fn has_chat(&self, user_uri: &str, room_id: &str) -> Result<bool, StoreError> {
+        let mut conn = self.reader.acquire().await?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM follower_chat WHERE user_uri = ? AND room_id = ?)",
+        )
+        .bind(user_uri)
+        .bind(room_id)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
     /// `user_uri`'s cursor and every Chat of the user, by Chat id.
     ///
     /// # Errors
