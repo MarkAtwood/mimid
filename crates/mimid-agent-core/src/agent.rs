@@ -3146,6 +3146,8 @@ impl Agent {
     ///
     /// # Errors
     ///
+    /// [`AgentError::Invalid`], before any KeyPackage is fetched, while an
+    /// entry of `room` waits in the outbox (bead mimid-hehk.90);
     /// [`AgentError::NoKeyMaterial`] if the user has not consented or has
     /// no usable KeyPackage, [`AgentError::Refused`] if the hub refuses the
     /// Commit, [`AgentError::UpdateQueued`] if it is queued, and the
@@ -3179,6 +3181,9 @@ impl Agent {
         let required = required_capabilities(did_webvh_room);
         let request_required = RequiredCapabilities::tls_deserialize_exact(&required)
             .map_err(|e| AgentError::tls("own RequiredCapabilities", e))?;
+        // Before the KeyPackages are fetched, so a Commit that could not
+        // be built uses up none of them.
+        self.nothing_waits(room)?;
         let request = key_material_request(&self.me, user, room, &required)?;
         let response = self.provider.key_material(&request).await?;
         match response.user_status {
@@ -7562,10 +7567,32 @@ impl Agent {
         self.send_update(&entry, what, false).await
     }
 
+    /// Refuses with [`AgentError::Invalid`] while an entry of `room` waits
+    /// in the outbox, for a new Commit, which would go ahead of it while a
+    /// Commit of this device's may still be pending in the group (bead
+    /// mimid-hehk.90).
+    fn nothing_waits(&self, room: &str) -> Result<(), AgentError> {
+        let waiting = outbox::all(self.db())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .into_iter()
+            .any(|entry| entry.room == room);
+        if waiting {
+            return Err(AgentError::Invalid(format!(
+                "entries for {room} wait in the outbox and are sent first"
+            )));
+        }
+        Ok(())
+    }
+
     /// Builds a Commit with `adds`, `removes` and `updates`, left pending,
     /// as the UpdateRequest that carries it, and puts it in the outbox, in
-    /// one transaction (module outbox); returns the outbox entry. Nothing
-    /// is pending on an error.
+    /// one transaction (module outbox); returns the outbox entry. It
+    /// changes nothing on an error.
+    ///
+    /// While an entry of `room` waits in the outbox it refuses with
+    /// [`AgentError::Invalid`]: the entries of a room go in order, and
+    /// one may be a Commit the hub accepted whose answer was lost, still
+    /// pending in the group (bead mimid-hehk.90).
     fn build_commit(
         &mut self,
         room: &str,
@@ -7575,6 +7602,7 @@ impl Agent {
         what: &str,
     ) -> Result<outbox::Pending, AgentError> {
         self.require_provider(&format!("the {what} Commit"))?;
+        self.nothing_waits(room)?;
         let _timed = crate::latency::MLS_COMMIT.start();
         self.in_transaction(|agent| {
             let member = agent
@@ -7961,6 +7989,11 @@ impl Agent {
     /// journaled, and the entry leaves the outbox. `again` is for an entry
     /// an earlier attempt left: no caller is there to report the new
     /// membership, so a [`Event::MembersChanged`] is journaled too.
+    ///
+    /// A Commit already merged ([`merged_already`]) only leaves the
+    /// outbox. One neither pending nor merged is an error: the group
+    /// holds no Commit to merge, and success would leave the device in
+    /// the old epoch (bead mimid-hehk.90).
     fn commit_accepted(
         &mut self,
         entry: i64,
@@ -7976,6 +8009,22 @@ impl Agent {
             .members
             .get_mut(room)
             .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
+        if merged_already(
+            member.has_pending_commit(),
+            member.epoch(),
+            commit_epoch(&pending.wire),
+        ) {
+            // Its stored copy, not recognised as this device's, went
+            // through `Member::process`, which merged it and journaled
+            // its events (bead mimid-hehk.90).
+            tracing::info!(
+                name: "agent_commit_merged_already",
+                room_id = room,
+                "the hub accepted a Commit of this device's that its stored copy had merged"
+            );
+            self.remember_ids(room, ids);
+            return self.drop_outbox(entry);
+        }
         let metadata = member.component(ROOM_METADATA).map(<[u8]>::to_vec);
         let access = room_access(member);
         member
@@ -9847,6 +9896,33 @@ fn wants_full_tree(hubs: &std::collections::BTreeSet<String>, room: &str) -> boo
 /// (ratchet-tree-options-02 §3; beads mimid-1wgh.13.7, mimid-1wgh.46.20.7):
 /// a mimid hub rebuilds the tree from the Commits it accepts and attaches
 /// its own to the Welcomes it fans out.
+/// The epoch the Commit in UpdateRequest `wire` was built in, or `None`
+/// if `wire` is not one carrying a Commit.
+fn commit_epoch(wire: &[u8]) -> Option<u64> {
+    match UpdateRequest::tls_deserialize_exact(wire).ok()?.bundle {
+        HandshakeBundle::Commit {
+            proposal_or_commit, ..
+        } => proposal_or_commit.epoch(),
+        _ => None,
+    }
+}
+
+/// Whether this device's Commit, built in epoch `built_in`, is merged
+/// already: the group holds no pending Commit (`pending` false) and is
+/// past that epoch (`epoch`). That is so when its stored copy went
+/// through `Member::process`, not recognised as this device's (its id
+/// unknown after a lost answer, its digest past `MAX_SENT`). Nothing
+/// pending in the epoch it was built in is not merged: the Commit was
+/// lost from the group (bead mimid-hehk.90).
+///
+/// ponytail: past the epoch, not at `built_in + 1`, and not checked to be
+/// this Commit: the epoch can only have moved by this Commit or by
+/// another member's that won the epoch, and the hub's acceptance says
+/// this one did.
+fn merged_already(pending: bool, epoch: u64, built_in: Option<u64>) -> bool {
+    !pending && built_in.is_some_and(|built| epoch > built)
+}
+
 fn commit_request(bundle: &CommitBundle, tree: Option<&[u8]>) -> Result<UpdateRequest, AgentError> {
     let welcome = bundle
         .welcome
@@ -10089,6 +10165,54 @@ fn random<const N: usize>() -> Result<[u8; N], AgentError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression test for bead mimid-hehk.90: the hub's acceptance of a
+    /// Commit whose stored copy `Member::process` merged first is done,
+    /// not an error; nothing pending in the epoch it was built in is not
+    /// merged. The states are a real group's: the Commit pending, merged
+    /// by processing its own copy (RFC 9420 §12.4.2: a member's own
+    /// Commit comes back), and cleared.
+    #[test]
+    fn a_commit_its_copy_merged_is_merged_already() {
+        let identity =
+            Identity::generate(b"alice", mimi_mls::Store::open_in_memory().unwrap()).unwrap();
+        let mut member = Member::create(&identity, b"merged already", &[], &[]).unwrap();
+        member
+            .commit(&identity, &[], &[], &[], apply_commit_op)
+            .unwrap();
+        member.merge_pending_commit(&identity).unwrap();
+        let built_in = member.epoch();
+        let bundle = member
+            .commit(&identity, &[], &[], &[], apply_commit_op)
+            .unwrap();
+        let wire = encode(&commit_request(&bundle, None).unwrap()).unwrap();
+        assert_eq!(commit_epoch(&wire), Some(built_in));
+        assert!(!merged_already(true, member.epoch(), commit_epoch(&wire)));
+
+        member
+            .process(&identity, &bundle.commit, apply_commit_op)
+            .unwrap();
+        assert!(!member.has_pending_commit());
+        assert_eq!(member.epoch(), built_in + 1);
+        assert!(merged_already(
+            member.has_pending_commit(),
+            member.epoch(),
+            commit_epoch(&wire)
+        ));
+
+        // Cleared, not merged: the epoch has not moved.
+        let bundle = member
+            .commit(&identity, &[], &[], &[], apply_commit_op)
+            .unwrap();
+        let wire = encode(&commit_request(&bundle, None).unwrap()).unwrap();
+        member.clear_pending_commit(&identity).unwrap();
+        assert!(!merged_already(
+            member.has_pending_commit(),
+            member.epoch(),
+            commit_epoch(&wire)
+        ));
+        assert_eq!(commit_epoch(b"not an UpdateRequest"), None);
+    }
 
     /// A WG example of mimi-content-10 (crates/mimi-content/tests/
     /// fixtures/wg-10, with its PROVENANCE), as received from `sender`.

@@ -19,7 +19,12 @@
 //! - an entry that cannot be sent holds back its own room only: another
 //!   room's entry and an invite go on in the same sync, and the held
 //!   room's Messages wait until its entry is through, so a Message in the
-//!   epoch its Commit made is read in that epoch.
+//!   epoch its Commit made is read in that epoch;
+//! - a Commit whose answer was lost holds back the room's next Commit
+//!   (bead mimid-hehk.90): the agent refuses to build one while an entry
+//!   of the room waits, so the first stays pending and is the one merged,
+//!   and `Store::change_members` stops at its first queued change; an
+//!   invite is refused before it fetches the invitee's KeyPackage.
 //!
 //! The answers are the agent's fail points (feature `fail-points`):
 //! `ProviderHandle::answer_requests` answers an `Update` for one room with
@@ -45,7 +50,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mimid_agent_core::{Agent, AgentConfig, AgentError, Event, FailPoint, HostOptions};
-use mimid_agent_store::{InvitePolicy, Store, SyncReport};
+use mimid_agent_store::action::MemberChanges;
+use mimid_agent_store::{ActionError, InvitePolicy, Store, SyncReport};
 use mimid_live::{OpKind, code};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -61,6 +67,7 @@ use mimid_server::stream::{self, StreamOptions};
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
 const CAROL: &str = "mimi://a.example/u/carol";
+const DAVE: &str = "mimi://a.example/u/dave";
 
 /// A running server: its base URL, a token per user, and what a wait is
 /// woken by.
@@ -549,6 +556,168 @@ async fn a_held_rooms_messages_wait_for_its_entry() {
     let sent = &updates(&bob, &room_d)[earlier..];
     assert!(sent.len() >= 3, "{}", sent.len());
     assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
+}
+
+/// bob hosts a room and invites alice, who joins; bob's store has the
+/// room. Returns the room.
+async fn bobs_room_with_alice(bob: &Store, alice: &mut Agent, server: &Server) -> String {
+    alice.publish_key_packages(1).await.unwrap();
+    let room = {
+        let mut agent = bob.agent().lock().await;
+        let room = agent.host_room(&HostOptions::named("F")).await.unwrap();
+        agent.invite(&room, ALICE).await.unwrap();
+        room
+    };
+    assert_eq!(join_invite(alice, server).await, room);
+    quiet_sync(bob).await;
+    room
+}
+
+/// Asserts that bob and alice share `room`'s epoch (RFC 9420 §8.7: the
+/// epoch authenticator), alice first reading up to bob's epoch.
+async fn same_epoch(bob: &Store, alice: &mut Agent, server: &Server, room: &str) {
+    let (epoch, authenticator) = {
+        let agent = bob.agent().lock().await;
+        (
+            agent.epoch(room).unwrap(),
+            agent.epoch_authenticator(room).unwrap(),
+        )
+    };
+    until_epoch(alice, server, room, epoch).await;
+    assert_eq!(
+        alice.epoch_authenticator(room).unwrap(),
+        authenticator,
+        "bob and alice in the same epoch {epoch}"
+    );
+}
+
+/// Regression test for bead mimid-hehk.90: the hub accepts bob's Commit
+/// but its answer is lost, and bob commits again in the same room before
+/// the sync sends the first again. The second Commit used to replace the
+/// first in the group; refused by the hub (`wrongEpoch`), it was cleared,
+/// and the first, accepted again from the hub's record, merged nothing:
+/// bob stayed in the old epoch while the room went on. Now the second is
+/// refused before it is built, and the sync merges the first.
+#[tokio::test]
+async fn a_commit_waits_for_one_whose_answer_was_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let room = bobs_room_with_alice(&bob, &mut alice, &server).await;
+    let before = bob.agent().lock().await.epoch(&room).unwrap();
+    let earlier = updates(&bob, &room).len();
+    {
+        let mut agent = bob.agent().lock().await;
+        agent.fail_next(FailPoint::AfterAccepted);
+        assert!(agent.rekey(&room).await.is_err(), "the answer is lost");
+        let second = agent.rekey(&room).await;
+        assert!(
+            matches!(&second, Err(AgentError::Invalid(why)) if why.contains("outbox")),
+            "{second:?}"
+        );
+    }
+    assert_eq!(
+        updates(&bob, &room).len(),
+        earlier + 1,
+        "only the first sent"
+    );
+
+    quiet_sync(&bob).await;
+    assert_eq!(
+        bob.agent().lock().await.epoch(&room).unwrap(),
+        before + 1,
+        "the first Commit merged"
+    );
+    same_epoch(&bob, &mut alice, &server, &room).await;
+}
+
+/// Regression test for bead mimid-hehk.90: `Store::change_members` with
+/// two invites, the first Commit's answer lost. It used to go on to the
+/// second, whose Commit replaced the first in the group, and report both
+/// queued; the sync then sent the first again, which the hub refused.
+/// Now it stops at the queued change, before fetching dave's KeyPackage,
+/// and the sync finishes the first: carol is in, dave is not.
+#[tokio::test]
+async fn change_members_stops_at_a_queued_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL, DAVE]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    for user in [CAROL, DAVE] {
+        agent(&server, user, dir.path())
+            .await
+            .publish_key_packages(1)
+            .await
+            .unwrap();
+    }
+    let bob = open_bob(&server, dir.path()).await;
+    let room = bobs_room_with_alice(&bob, &mut alice, &server).await;
+    let key = bob.state().room_of_uri(&room).cloned().unwrap();
+    let earlier = updates(&bob, &room).len();
+    let fetched = bob.provider().requests(OpKind::FetchKeyMaterial);
+
+    bob.provider().fail_next_request(OpKind::Update);
+    let mut changes = MemberChanges::new();
+    changes.invite = vec![CAROL.to_owned(), DAVE.to_owned()];
+    let changed = bob.change_members(&key, &changes).await;
+    assert!(
+        matches!(&changed, Err(ActionError::Agent(AgentError::Invalid(why))) if why.contains("queued")),
+        "{changed:?}"
+    );
+    assert_eq!(
+        updates(&bob, &room).len(),
+        earlier + 1,
+        "carol's Commit only"
+    );
+    assert_eq!(
+        bob.provider().requests(OpKind::FetchKeyMaterial),
+        fetched + 1,
+        "dave's KeyPackage not fetched"
+    );
+
+    quiet_sync(&bob).await;
+    let participants = bob.agent().lock().await.participants(&room).unwrap();
+    assert!(participants.iter().any(|u| u == CAROL), "{participants:?}");
+    assert!(!participants.iter().any(|u| u == DAVE), "{participants:?}");
+    same_epoch(&bob, &mut alice, &server, &room).await;
+}
+
+/// Regression test for bead mimid-hehk.90: an invite into a room whose
+/// Commit waits in the outbox is refused before the invitee's KeyPackage
+/// is fetched, so a refused invite uses up none; the sync then finishes
+/// the waiting Commit and the invite goes through.
+#[tokio::test]
+async fn an_invite_behind_a_waiting_commit_fetches_no_key_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    agent(&server, CAROL, dir.path())
+        .await
+        .publish_key_packages(1)
+        .await
+        .unwrap();
+    let bob = open_bob(&server, dir.path()).await;
+    let room = bobs_room_with_alice(&bob, &mut alice, &server).await;
+    {
+        let mut agent = bob.agent().lock().await;
+        agent.fail_next(FailPoint::AfterAccepted);
+        assert!(agent.rekey(&room).await.is_err(), "the answer is lost");
+    }
+    let fetched = bob.provider().requests(OpKind::FetchKeyMaterial);
+    let invited = bob.agent().lock().await.invite(&room, CAROL).await;
+    assert!(
+        matches!(&invited, Err(AgentError::Invalid(why)) if why.contains("outbox")),
+        "{invited:?}"
+    );
+    assert_eq!(
+        bob.provider().requests(OpKind::FetchKeyMaterial),
+        fetched,
+        "no KeyPackage fetched"
+    );
+
+    quiet_sync(&bob).await;
+    bob.agent().lock().await.invite(&room, CAROL).await.unwrap();
+    same_epoch(&bob, &mut alice, &server, &room).await;
 }
 
 /// `status`'s last line: the KeyPackage stock `Store::backlog` reads

@@ -38,6 +38,10 @@
 //! entry was answered `rateLimited` with a `retryAfter` the stream did not
 //! wait out itself is held so until that has passed: its entries are not
 //! sent before (docs/design/binary-live-stream.md §5.6; bead mimid-xqh1).
+//! Nor is a new Commit built for a room while an entry of the room waits:
+//! it would go ahead of the waiting one, and a Commit of this device that
+//! the hub accepted with its answer lost is still pending in the group,
+//! which holds only one (bead mimid-hehk.90).
 //!
 //! # Limitations
 //!
