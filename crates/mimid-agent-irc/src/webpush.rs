@@ -14,7 +14,13 @@
 //!   replacing one with the same endpoint, and answers `WEBPUSH REGISTER
 //!   <endpoint>`; `<keys>` is in the message-tag format, with `p256dh` and
 //!   `auth` in base64url, padded or not. The endpoint must be `https`, or
-//!   `http` to a loopback address. **`WEBPUSH UNREGISTER <endpoint>`**
+//!   `http` to a loopback address. The subscription is the credential's
+//!   the connection logged in with, and lasts no longer than it does
+//!   (docs/design/frontend-auth.md §3.7): once that app password is
+//!   revoked, or that agent token replaced, nothing more is pushed to it
+//!   and it is dropped ([`PushSubscriptions::list_active`]). A connection
+//!   a tailnet node let in with no credential cannot register one.
+//!   **`WEBPUSH UNREGISTER <endpoint>`**
 //!   drops it, and is echoed whether or not there was one. Errors are
 //!   `FAIL WEBPUSH INVALID_PARAMS` or `INTERNAL_ERROR`.
 //! - **What is pushed**, to every subscription, whether or not a client is
@@ -43,6 +49,14 @@
 //!   user's display name or URI is not looked for.
 //! - Pushes are not retried; a line a push service refused is lost to
 //!   that device until it reads history.
+//! - A revoked credential's subscriptions are dropped at the front end's
+//!   start, on each change of the credential table and before each round
+//!   of pushes. Out of process (the `mimid-irc` program) the front end
+//!   knows only the revocations the agent pushed to its connection, so a
+//!   credential revoked while it was not connected to the agent still
+//!   gets pushes ([`mimid_agent_store::push`]'s limitations).
+//! - A tailnet node let in with no credential cannot register: a
+//!   subscription would have nothing to end with.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -293,6 +307,16 @@ impl Session {
         let server = self.shared.server.clone();
         match sub.as_str() {
             "REGISTER" => {
+                // Bead mimid-hehk.118: a subscription ends with its
+                // credential, so a connection with none cannot make one.
+                let Some(credential) = self.login.as_ref().map(|login| login.id) else {
+                    self.webpush_fail(
+                        "INVALID_PARAMS",
+                        &[&sub, &endpoint],
+                        "Web Push needs a login with a password",
+                    );
+                    return;
+                };
                 let Some(raw) = line.param(2) else {
                     self.webpush_fail(
                         "INVALID_PARAMS",
@@ -333,7 +357,8 @@ impl Session {
                     "messageTags": self.caps.message_tags,
                     "serverTime": self.caps.server_time,
                 });
-                let subscription = Subscription::new(FRONT_END, endpoint.clone(), keys, ext);
+                let subscription =
+                    Subscription::new(FRONT_END, endpoint.clone(), keys, ext, credential);
                 match push.subscriptions.register(&subscription).await {
                     Ok(()) => {
                         self.send(&Out::new(
@@ -530,15 +555,54 @@ fn lines_of(shared: &Shared, change: &Change) -> Option<Pushed> {
     }
 }
 
+/// The subscriptions whose credential is still active, the others
+/// dropped ([`PushSubscriptions::list_active`]); `None`, logged, if the
+/// table could not be read or written.
+async fn active(shared: &Shared, push: &WebPush) -> Option<Vec<Subscription>> {
+    let credentials = &shared.credentials;
+    match push
+        .subscriptions
+        .list_active(FRONT_END, |id| credentials.is_active(id))
+        .await
+    {
+        Ok(subscriptions) => Some(subscriptions),
+        Err(error) => {
+            tracing::warn!(
+                name: "agent_irc_push_failed",
+                error = &error as &dyn std::error::Error,
+                "the push subscriptions could not be read"
+            );
+            None
+        }
+    }
+}
+
 /// Follows the store's change feed until `stop`, pushing what
-/// [`lines_of`] gives to every subscription.
+/// [`lines_of`] gives to every subscription whose credential is active.
+/// A revoked credential's subscriptions are dropped at the start, on
+/// each change of the credential table, and before each round of pushes
+/// (docs/design/frontend-auth.md §3.7; bead mimid-hehk.118).
 pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch::Receiver<bool>) {
     let store = Arc::clone(&shared.store);
     let mut feed = store.subscribe();
     let mut mark = store.last_seq();
+    // Subscribed before the first look, so a revocation in between is
+    // not missed.
+    let mut credentials = shared.credentials.changes();
+    let mut watching = true;
+    active(&shared, &push).await;
     loop {
         tokio::select! {
             () = stopped(&mut stop) => return,
+            changed = credentials.changed(), if watching => {
+                // A table that went away changes no more; the check
+                // before each round still runs.
+                watching = changed.is_ok();
+                if watching {
+                    active(&shared, &push).await;
+                }
+                continue;
+            }
             woken = feed.recv() => match woken {
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return,
@@ -563,16 +627,8 @@ pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch
         }
         let from = lines.len().saturating_sub(MAX_PUSHES_PER_ROUND);
         let lines = &lines[from..];
-        let subscriptions = match push.subscriptions.list(FRONT_END) {
-            Ok(subscriptions) => subscriptions,
-            Err(error) => {
-                tracing::warn!(
-                    name: "agent_irc_push_failed",
-                    error = &error as &dyn std::error::Error,
-                    "the push subscriptions could not be read"
-                );
-                continue;
-            }
+        let Some(subscriptions) = active(&shared, &push).await else {
+            continue;
         };
         for subscription in subscriptions {
             let wires: Vec<(String, &'static str)> = lines

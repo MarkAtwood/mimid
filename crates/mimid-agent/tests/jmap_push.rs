@@ -37,7 +37,6 @@ mod common;
 
 use common::webpush::{ClientKeys, FakePushService};
 use common::{ALICE, BOB, Running, config, server};
-use mimid_agent_store::push::Subscription;
 use serde_json::{Value, json};
 
 const CORE: &str = "urn:ietf:params:jmap:core";
@@ -94,15 +93,9 @@ impl Pushes {
         let pushes = bob.pushes.as_ref().expect("JMAP push is on by default");
         let row = pushes.list("jmap").unwrap().pop().expect("bob's row");
         pushes.unregister("jmap", &row.endpoint).await.unwrap();
-        pushes
-            .register(&Subscription::new(
-                "jmap",
-                format!("http://{}/bob", service.addr),
-                row.keys.clone(),
-                row.ext.clone(),
-            ))
-            .await
-            .unwrap();
+        let mut row = row;
+        row.endpoint = format!("http://{}/bob", service.addr);
+        pushes.register(&row).await.unwrap();
 
         let contact = a.create("ChatContact", json!({"identity": BOB})).await;
         let chat_a = a

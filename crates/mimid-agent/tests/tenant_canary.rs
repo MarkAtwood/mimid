@@ -170,6 +170,7 @@ async fn fill(server: &common::Server, dir: &Path, user: &str, tenant: Tenant) -
         marks[4].clone(),
         BTreeMap::from([("auth".to_owned(), format!("{name}-auth"))]),
         Value::Null,
+        mimid_agent_store::credentials::CredentialId(1),
     ))
     .await
     .unwrap();

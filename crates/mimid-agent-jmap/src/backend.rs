@@ -299,15 +299,10 @@ impl AgentChat {
     /// Registers the JMAP Chat methods (`Chat/*`, `Message/*`,
     /// `ChatContact/*`, `ChatBan/*`, `Message/reportAbuse`
     /// ([`crate::report`]) and the rest of crate-jmap's set) on
-    /// `dispatcher`, served by `this`.
+    /// `dispatcher`, served by `this`. Not `PushSubscription/*`, which
+    /// are the request's credential's ([`AgentChat::register_push`]).
     pub fn register(this: &Arc<Self>, dispatcher: &mut Dispatcher<Id>) {
         jmap_chat_server::register_chat_handlers(dispatcher, Arc::clone(this));
-        // Only with a subscription store: a client should see the type
-        // as unsupported rather than as present and failing
-        // ([`AgentChat::enable_push`]).
-        if this.push.is_some() {
-            jmap_server::register_push_subscription_handlers(dispatcher, Arc::clone(this));
-        }
         crate::vtc_backend::register(this, dispatcher);
     }
 

@@ -12,6 +12,15 @@
 //! subscriptions sit beside IRC's in the agent's database under
 //! [`FRONT_END`] without a schema change.
 //!
+//! A subscription is the credential's that the request creating it
+//! logged in with (RFC 8620 §7.2): `PushSubscription/get`, `/set` update
+//! and destroy see only that credential's, and once it is revoked, or
+//! the agent token replaced, delivery drops it before it sends anything
+//! ([`mimid_agent_store::push::PushSubscriptions::list_active`]). The
+//! dispatcher's caller context is the account, not the login, so the
+//! methods are registered per request with the request's credential
+//! ([`AgentChat::register_push`]; bead mimid-hehk.118).
+//!
 //! A [`mimid_agent_store::push::Subscription`] holds the endpoint, the
 //! client's keys and a free `ext` for "the front end's own fields". The
 //! RFC 8620 properties that have nowhere else to live (`id`,
@@ -44,9 +53,11 @@ use std::sync::Arc;
 
 use jmap_chat_server::memory::MemoryError;
 use jmap_chat_types::ChatPushCapability;
-use jmap_server::{BackendSetError, SetError, SetErrorType};
+use jmap_server::{BackendSetError, Dispatcher, SetError, SetErrorType};
+use jmap_server::{DelegateJmapAccounts, DelegateJmapReads};
 use jmap_server::{PushSubscriptionBackend, StoredPushSubscription};
 use jmap_types::{Id, PushSubscription};
+use mimid_agent_store::credentials::CredentialId;
 use mimid_agent_store::push::{PushError, PushSubscriptions, Subscription};
 use serde::{Deserialize, Serialize};
 
@@ -144,13 +155,65 @@ fn set_error(error: PushError) -> BackendSetError<MemoryError> {
 
 /// Runs the delivery loop until `stop` is set: each new inbound message
 /// becomes a `ChatMessagePush` to every subscription whose `chatPush`
-/// covers the account. Returns at once when
-/// push is not enabled.
-pub async fn deliver(chat: Arc<AgentChat>, stop: tokio::sync::watch::Receiver<bool>) {
-    crate::push_deliver::run(chat, stop).await;
+/// covers the account and whose credential `credentials` says is still
+/// active; the others are dropped, at the start, on each change of the
+/// credential table and before each push (RFC 8620 §7.2). Returns at
+/// once when push is not enabled.
+pub async fn deliver(
+    chat: Arc<AgentChat>,
+    credentials: Arc<dyn mimid_agent_store::api::Authenticator>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) {
+    crate::push_deliver::run(chat, credentials, stop).await;
+}
+
+/// The `PushSubscription` methods' backend for one credential: the
+/// account's subscriptions that `credential` created, as RFC 8620 §7.2
+/// scopes them. Everything but push is [`AgentChat`]'s.
+struct PushBackend {
+    chat: Arc<AgentChat>,
+    credential: CredentialId,
+}
+
+impl DelegateJmapAccounts for PushBackend {
+    type Target = AgentChat;
+
+    fn jmap_accounts(&self) -> &AgentChat {
+        &self.chat
+    }
+}
+
+impl DelegateJmapReads for PushBackend {
+    type Target = AgentChat;
+
+    fn jmap_reads(&self) -> &AgentChat {
+        &self.chat
+    }
 }
 
 impl AgentChat {
+    /// Registers `PushSubscription/get` and `/set` on `dispatcher` for a
+    /// request that logged in with `credential`: they see and make only
+    /// that credential's subscriptions (RFC 8620 §7.2.1). Registers
+    /// nothing without a subscription store ([`AgentChat::enable_push`]),
+    /// so a client sees the type as unsupported rather than as present
+    /// and failing.
+    pub fn register_push(
+        this: &Arc<Self>,
+        credential: CredentialId,
+        dispatcher: &mut Dispatcher<Id>,
+    ) {
+        if this.push.is_some() {
+            jmap_server::register_push_subscription_handlers(
+                dispatcher,
+                Arc::new(PushBackend {
+                    chat: Arc::clone(this),
+                    credential,
+                }),
+            );
+        }
+    }
+
     /// The subscription store, when the daemon gave this endpoint one
     /// ([`AgentChat::enable_push`]). The daemon reads it to decide
     /// whether to spawn [`deliver`].
@@ -184,13 +247,22 @@ impl AgentChat {
         jmap_chat_server::validate_chat_push(extra, &caps)
     }
 
-    /// Every stored subscription of this endpoint, newest id last.
-    fn push_rows(&self) -> Result<Vec<(Subscription, Stored)>, PushError> {
+    /// Every stored subscription of this endpoint that `credential`
+    /// created, newest id last.
+    fn push_rows(
+        &self,
+        credential: CredentialId,
+    ) -> Result<Vec<(Subscription, Stored)>, PushError> {
         let Some(store) = self.push_store() else {
             return Ok(Vec::new());
         };
         let mut found = Vec::new();
         for subscription in store.list(FRONT_END)? {
+            // RFC 8620 §7.2.1: only "push subscriptions that were created
+            // using the same authentication credentials".
+            if subscription.credential != credential {
+                continue;
+            }
             // A row whose ext is not ours is skipped rather than failing
             // the call: another front end's row, or one from an older
             // shape, must not make /get fail.
@@ -228,16 +300,26 @@ impl AgentChat {
         serde_json::from_value(object).expect("the stored fields are a PushSubscription")
     }
 
-    /// The row for `id`, or `None`.
-    fn row_of(&self, id: &Id) -> Result<Option<(Subscription, Stored)>, PushError> {
+    /// The row for `id` that `credential` created, or `None`.
+    fn row_of(
+        &self,
+        credential: CredentialId,
+        id: &Id,
+    ) -> Result<Option<(Subscription, Stored)>, PushError> {
         Ok(self
-            .push_rows()?
+            .push_rows(credential)?
             .into_iter()
             .find(|(_, stored)| stored.id == id.as_ref()))
     }
 
-    /// Stores `push` under `front_end`, keeping `stored` in its `ext`.
-    async fn put(&self, push: &PushSubscription, stored: &Stored) -> Result<(), PushError> {
+    /// Stores `push` under [`FRONT_END`] as `credential`'s, keeping
+    /// `stored` in its `ext`.
+    async fn put(
+        &self,
+        credential: CredentialId,
+        push: &PushSubscription,
+        stored: &Stored,
+    ) -> Result<(), PushError> {
         let Some(store) = self.push_store() else {
             return Err(PushError::Malformed("push is not enabled".to_owned()));
         };
@@ -256,12 +338,12 @@ impl AgentChat {
         let url = push.url.clone().unwrap_or_default();
         let ext = serde_json::to_value(stored).map_err(|e| PushError::Malformed(e.to_string()))?;
         store
-            .register(&Subscription::new(FRONT_END, &url, keys, ext))
+            .register(&Subscription::new(FRONT_END, &url, keys, ext, credential))
             .await
     }
 }
 
-impl PushSubscriptionBackend for AgentChat {
+impl PushSubscriptionBackend for PushBackend {
     /// `chatPush` is gated on the capability rather than always valid, so
     /// a request that does not name it in `using` neither reads nor
     /// writes the property (draft-atwood-jmap-chat-push-00 §capability).
@@ -276,18 +358,21 @@ impl PushSubscriptionBackend for AgentChat {
         // SetError to carry it, so an unreadable row set is reported
         // as no subscriptions rather than as a broken account. The
         // failure is logged.
-        let rows = self.push_rows().unwrap_or_else(|error| {
-            tracing::warn!(
-                name: "agent_push_subscriptions_unreadable",
-                error = &error as &dyn std::error::Error,
-                "the push subscriptions could not be read"
-            );
-            Vec::new()
-        });
+        let rows = self
+            .chat
+            .push_rows(self.credential)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    name: "agent_push_subscriptions_unreadable",
+                    error = &error as &dyn std::error::Error,
+                    "the push subscriptions could not be read"
+                );
+                Vec::new()
+            });
         Ok(rows
             .iter()
             .map(|(subscription, stored)| StoredPushSubscription {
-                subscription: Self::as_jmap(subscription, stored),
+                subscription: AgentChat::as_jmap(subscription, stored),
                 expected_code: stored.expected_code.clone(),
             })
             .collect())
@@ -300,7 +385,8 @@ impl PushSubscriptionBackend for AgentChat {
     ) -> Result<StoredPushSubscription, BackendSetError<Self::Error>> {
         // The extension properties are validated here, in the same call
         // as the store, as the trait requires.
-        self.check_chat_push(&new.extra)
+        self.chat
+            .check_chat_push(&new.extra)
             .map_err(BackendSetError::SetError)?;
         let expected_code = code().map_err(set_error)?;
         let stored = Stored {
@@ -312,14 +398,18 @@ impl PushSubscriptionBackend for AgentChat {
             verified: false,
             extra: new.extra.clone(),
         };
-        self.put(&new, &stored).await.map_err(set_error)?;
+        self.chat
+            .put(self.credential, &new, &stored)
+            .await
+            .map_err(set_error)?;
         // The handler echoes the id from what the backend returns.
-        let subscription = Self::as_jmap(
+        let subscription = AgentChat::as_jmap(
             &Subscription::new(
                 FRONT_END,
                 new.url.clone().unwrap_or_default(),
                 BTreeMap::new(),
                 serde_json::Value::Null,
+                self.credential,
             ),
             &stored,
         );
@@ -334,14 +424,17 @@ impl PushSubscriptionBackend for AgentChat {
         _caller: &Self::CallerCtx,
         sub: PushSubscription,
     ) -> Result<PushSubscription, BackendSetError<Self::Error>> {
-        self.check_chat_push(&sub.extra)
+        self.chat
+            .check_chat_push(&sub.extra)
             .map_err(BackendSetError::SetError)?;
         let Some(id) = sub.id.clone() else {
             return Err(BackendSetError::SetError(Box::new(SetError::new(
                 SetErrorType::NotFound,
             ))));
         };
-        let Some((previous, mut stored)) = self.row_of(&id).map_err(set_error)? else {
+        let Some((previous, mut stored)) =
+            self.chat.row_of(self.credential, &id).map_err(set_error)?
+        else {
             return Err(BackendSetError::SetError(Box::new(SetError::new(
                 SetErrorType::NotFound,
             ))));
@@ -360,14 +453,17 @@ impl PushSubscriptionBackend for AgentChat {
         // The url is immutable, which the handler has already checked, so
         // the row keeps its key; drop the old one if it moved anyway.
         if Some(&previous.endpoint) != sub.url.as_ref()
-            && let Some(store) = self.push_store()
+            && let Some(store) = self.chat.push_store()
         {
             store
                 .unregister(FRONT_END, &previous.endpoint)
                 .await
                 .map_err(set_error)?;
         }
-        self.put(&sub, &stored).await.map_err(set_error)?;
+        self.chat
+            .put(self.credential, &sub, &stored)
+            .await
+            .map_err(set_error)?;
         Ok(sub)
     }
 
@@ -376,12 +472,13 @@ impl PushSubscriptionBackend for AgentChat {
         _caller: &Self::CallerCtx,
         id: &Id,
     ) -> Result<(), BackendSetError<Self::Error>> {
-        let Some((subscription, _)) = self.row_of(id).map_err(set_error)? else {
+        let Some((subscription, _)) = self.chat.row_of(self.credential, id).map_err(set_error)?
+        else {
             return Err(BackendSetError::SetError(Box::new(SetError::new(
                 SetErrorType::NotFound,
             ))));
         };
-        let Some(store) = self.push_store() else {
+        let Some(store) = self.chat.push_store() else {
             return Err(BackendSetError::SetError(Box::new(SetError::new(
                 SetErrorType::NotFound,
             ))));

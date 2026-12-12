@@ -562,7 +562,17 @@ Revoking a credential:
 - closes every JMAP WebSocket it opened, with its own header or through
   a ticket it minted, with a Close of 1008 Policy Violation and the
   reason `credential revoked` (RFC 8887 §4.2);
-- makes its outstanding WebSocket tickets fail when presented (§4.2).
+- makes its outstanding WebSocket tickets fail when presented (§4.2);
+- ends the Web Push subscriptions registered with it, IRC's
+  `soju.im/webpush` and JMAP's `PushSubscription` (RFC 8620 §7.2: "the
+  push subscription MUST be destroyed"): each subscription keeps the id
+  of the credential its client logged in with, and a front end drops
+  those whose credential is no longer active at its start, on each
+  change of the table and before each round of pushes, so nothing more
+  is pushed to the device, and a revocation the CLI made while the agent
+  was down is caught as well (mimid-agent-store `push::list_active`;
+  bead mimid-hehk.118). Out of process, `mimid-irc` learns only the
+  revocations the agent pushes to its connection.
 
 Every connection and session therefore records which credential opened
 it. That id is the one new thing each front end has to carry.

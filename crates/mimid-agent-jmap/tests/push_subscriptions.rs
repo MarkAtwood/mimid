@@ -20,6 +20,7 @@ use std::sync::Arc;
 use jmap_server::{Dispatcher, Id, JmapRequest, State};
 use mimid_agent_core::{Agent, AgentConfig};
 use mimid_agent_jmap::{AgentChat, Options};
+use mimid_agent_store::credentials::CredentialId;
 use mimid_agent_store::push::{PushSubscriptions, Subscription};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -136,6 +137,7 @@ impl Client {
         );
         let mut dispatcher = Dispatcher::new();
         AgentChat::register(&chat, &mut dispatcher);
+        AgentChat::register_push(&chat, CredentialId(1), &mut dispatcher);
         Self {
             chat,
             dispatcher,
@@ -294,6 +296,7 @@ async fn the_two_front_ends_do_not_see_each_others_subscriptions() {
             "https://push.example/irc-one",
             BTreeMap::new(),
             Value::Null,
+            CredentialId(1),
         ))
         .await
         .unwrap();

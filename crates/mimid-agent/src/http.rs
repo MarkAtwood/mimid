@@ -480,7 +480,6 @@ impl Listener {
                     push,
                 )?;
                 Some(Jmap {
-                    dispatcher: dispatcher(chat, credentials, &account),
                     chat: Arc::clone(chat),
                     session,
                     capabilities: allowed_capabilities(chat.vtc_options().enabled, push),
@@ -554,7 +553,6 @@ pub(crate) struct Endpoint {
 /// The JMAP Chat front end's part of the endpoint.
 pub(crate) struct Jmap {
     pub(crate) chat: Arc<AgentChat>,
-    pub(crate) dispatcher: Dispatcher<Id>,
     /// The Session as it starts, without the account's `systemChatId`
     /// and `ownIdentity`, which [`Jmap::current`] adds.
     pub(crate) session: Value,
@@ -742,15 +740,28 @@ fn jmap_off() -> Response {
 
 /// A dispatcher with `Core/echo`, mimid-agent-jmap's methods over `chat`,
 /// and the agent's own `AppPassword` methods over `credentials` for
-/// account `account`.
+/// account `account`; with `PushSubscription/*` as `credential`'s, the
+/// login the request or socket came with (RFC 8620 §7.2; bead
+/// mimid-hehk.118), and without them when no credential was checked.
+///
+/// Built for each request and each WebSocket, because the push methods
+/// are the login's and the dispatcher's caller context names only the
+/// account.
+// ponytail: a few dozen handler registrations per JMAP request. If that
+// shows in a profile, cache one dispatcher per credential and drop it on
+// `Credentials::changes()`.
 pub(crate) fn dispatcher(
     chat: &Arc<AgentChat>,
     credentials: &Arc<Credentials>,
     account: &Id,
+    credential: Option<CredentialId>,
 ) -> Dispatcher<Id> {
     let mut dispatcher = Dispatcher::new();
     dispatcher.register(CORE_ECHO, Arc::new(Echo));
     AgentChat::register(chat, &mut dispatcher);
+    if let Some(credential) = credential {
+        AgentChat::register_push(chat, credential, &mut dispatcher);
+    }
     // The agent's own methods, over the same credential table every
     // front end checks logins against (bead mimid-e13m.6).
     crate::app_password::register(credentials, account, &mut dispatcher);
@@ -1826,6 +1837,7 @@ fn problem(error: JmapError) -> Response {
 /// `POST /jmap/api`.
 async fn post_api(
     State(endpoint): State<Arc<Endpoint>>,
+    login: Option<axum::Extension<Login>>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -1862,13 +1874,10 @@ async fn post_api(
         .method_calls
         .iter()
         .any(|call| call.name == "Chat/set" || call.name == "Message/set");
-    let response = jmap
-        .dispatcher
-        .dispatch(
-            request,
-            jmap.chat.account_id().clone(),
-            jmap.current().1.as_str().into(),
-        )
+    let account = jmap.chat.account_id().clone();
+    let credential = login.map(|axum::Extension(login)| login.id);
+    let response = dispatcher(&jmap.chat, &endpoint.credentials, &account, credential)
+        .dispatch(request, account, jmap.current().1.as_str().into())
         .await;
     // No receiver only means no stream is open.
     let _ = endpoint.changes.send(());
@@ -2082,12 +2091,16 @@ async fn websocket(
             _ => Message::Close(None),
         })
     });
-    // A dispatcher of this connection's own: registration is routing
-    // rather than state, and the shared one is held by value in
-    // `Jmap` for the HTTP path.
+    // A dispatcher of this connection's own, its push methods the
+    // opening credential's ([`dispatcher`]).
     let account = chat.account_id().clone();
     let handler = Arc::new(DispatcherHandler::new(
-        Arc::new(dispatcher(&chat, &credentials, &account)),
+        Arc::new(dispatcher(
+            &chat,
+            &credentials,
+            &account,
+            revoked.credential,
+        )),
         account,
         move || state.as_str().into(),
     ));
