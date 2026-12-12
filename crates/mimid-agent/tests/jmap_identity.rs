@@ -16,6 +16,9 @@
 //! - bob's daemon and alice's bare BasicCredential devices: a device is
 //!   verified by its fingerprint, every refusal names its property, and
 //!   a new device drops the summary to `unverified`.
+//! - The same, with alice's first device verified: an edit and a
+//!   retraction by her second, unverified device move the Message's
+//!   `senderDeviceId` and `senderTrust`, and `Message/changes` lists it.
 //!
 //! Oracles: each code and fingerprint is computed here from the users'
 //! own SCIDs and keys with `mimid_agent_core::fingerprint` (checked
@@ -753,6 +756,113 @@ async fn devices_verify_by_fingerprint_and_a_new_one_drops_the_summary() {
     assert_eq!(updated["trust"], "providerVouched", "{answer}");
     assert_eq!(updated["devices"][&a1_device]["verified"], false);
     assert_eq!(updated["devices"][&a2_device]["trust"], "providerVouched");
+
+    drop((a1, a2));
+    bob.stop().await;
+}
+
+/// Regression test for bead mimid-hehk.270: an edit and a retraction
+/// from a device of alice's that bob has not verified move the Message's
+/// `senderDeviceId` and `senderTrust` to that device, as the store's
+/// record does (bead mimid-hehk.126), and `Message/changes` lists the
+/// Message, so a client that already had it sees the mark. alice's
+/// first device is verified by its fingerprint and sends both messages;
+/// her second, `unverified` (as in the test above), edits one and
+/// retracts the other. Without the fix the Message kept `verified` and
+/// the first device's Id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unverified_devices_edit_or_retraction_moves_the_messages_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let bob = Running::start(&config(&server, BOB, dir, "bob", "")).await;
+    let b = bob.client().await.using(&[TRUST]);
+
+    let mut a1 = device(&server, ALICE, dir, "alice-1").await;
+    let room = room_with(&mut a1, "edits", BOB, &server, &bob).await;
+    let (a1_device, a1_fingerprint) = device_of(a1.signature_public_key(), ALICE);
+    let of_alice = contact_until("alice's device", &bob, &b, ALICE, |c| {
+        c["devices"].get(&a1_device).is_some()
+    })
+    .await;
+    let alice_id = of_alice["id"].as_str().unwrap().to_owned();
+    let verified = format!("devices/{a1_device}/verified");
+    let echo = format!("devices/{a1_device}/verifiedFingerprint");
+    let answer = update(
+        &b,
+        &alice_id,
+        json!({&verified: true, &echo: a1_fingerprint}),
+    )
+    .await;
+    assert_eq!(
+        answer["updated"][&alice_id]["trust"], "verified",
+        "{answer}"
+    );
+
+    let edited = a1.send_text(&room, "to edit").await.unwrap();
+    let retracted = a1.send_text(&room, "to retract").await.unwrap();
+    message_until(&bob, &b, "to edit").await;
+    let to_retract = message_until(&bob, &b, "to retract").await;
+    let retract_id = to_retract["id"].as_str().unwrap().to_owned();
+    for body in ["to edit", "to retract"] {
+        let m = message(&b, body).await;
+        assert_eq!(m["senderTrust"], "verified", "{m}");
+        assert_eq!(m["senderDeviceId"], json!(a1_device), "{m}");
+    }
+
+    a1.join_own_rooms().await.unwrap();
+    let mut a2 = device(&server, ALICE, dir, "alice-2").await;
+    join_own_room(&mut a2, &room, &server).await;
+    let (a2_device, _) = device_of(a2.signature_public_key(), ALICE);
+    let two = contact_until("alice's second device", &bob, &b, ALICE, |c| {
+        c["devices"].get(&a2_device).is_some()
+    })
+    .await;
+    assert_eq!(two["devices"][&a2_device]["trust"], "unverified", "{two}");
+    let since = b.call("Message/get", json!({"ids": []})).await["state"].clone();
+
+    // The edit: the text shown is the second device's, so is the trust.
+    a2.send_edit(&room, &edited.message_id, "edited by two", false)
+        .await
+        .unwrap();
+    let m = message_until(&bob, &b, "edited by two").await;
+    assert_eq!(m["senderTrust"], "unverified", "{m}");
+    assert_eq!(m["senderDeviceId"], json!(a2_device), "{m}");
+    let changes = b
+        .call("Message/changes", json!({"sinceState": since}))
+        .await;
+    assert!(
+        changes["updated"]
+            .as_array()
+            .unwrap()
+            .contains(&m["id"].clone()),
+        "{changes}"
+    );
+
+    // The retraction.
+    let since = changes["newState"].clone();
+    a2.send_retraction(&room, &retracted.message_id, false)
+        .await
+        .unwrap();
+    let m = common::until_probe("the retraction", &bob.store, || async {
+        b.get("Message", Some(vec![retract_id.as_str()]))
+            .await
+            .into_iter()
+            .find(|m| m["deletedForAll"] == true)
+    })
+    .await;
+    assert_eq!(m["senderTrust"], "unverified", "{m}");
+    assert_eq!(m["senderDeviceId"], json!(a2_device), "{m}");
+    let changes = b
+        .call("Message/changes", json!({"sinceState": since}))
+        .await;
+    assert!(
+        changes["updated"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(retract_id)),
+        "{changes}"
+    );
 
     drop((a1, a2));
     bob.stop().await;

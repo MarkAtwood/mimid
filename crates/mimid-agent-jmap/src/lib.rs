@@ -140,7 +140,8 @@
 //!   summary (`trust`), whether the owner verified the code
 //!   (`verified`), and the contact's devices now (`devices`), each with
 //!   its fingerprint, trust and `verified`; each received Message
-//!   carries the sending device and its trust as they were at arrival
+//!   carries the sending device and its trust as they were at arrival,
+//!   or at an edit or retraction from another device
 //!   (`senderDeviceId`, `senderTrust`); the account capability carries
 //!   the owner's own half and devices (`ownIdentity`, this device marked
 //!   `isThisDevice`). `ChatContact/set` sets `verified`, or a device's

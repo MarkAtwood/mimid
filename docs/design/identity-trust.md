@@ -686,12 +686,14 @@ As built:
   | `provider` | `providerVouched` |
 
 - **Message**: `senderDeviceId` the record's `senderClient`, and
-  `senderTrust` its snapshot mapped, both made with the Message and
-  never rewritten (§5.3). A known gap (bead mimid-hehk.126): an edit or
-  retraction that moves the record's pair (§5.3) is not sent as a
-  change, so a client that made the Message keeps the first version's
-  trust, and a JMAP Reaction has no trust property to carry a
-  reaction's.
+  `senderTrust` its snapshot mapped, never rewritten by a verification
+  (§5.3). An edit or retraction that moves the record's pair (§5.3,
+  bead mimid-hehk.126) moves both properties with the content, in the
+  same Message change (mimid-agent-jmap `project`'s `MESSAGE_CONTENT`;
+  bead mimid-hehk.270), so a client that made the Message sees the
+  edit's mark in `Message/changes`, as a fresh `Message/get` shows it.
+  The draft calls both immutable (Uncertainties 10). A JMAP Reaction
+  has no trust property to carry a reaction's.
 - **`ownIdentity`** in the account capability: the user's own half, and
   their devices now, this device `isThisDevice`. The Session's state
   moves with it.
@@ -819,3 +821,15 @@ where there is an encoding, a PROVENANCE file.
 9. **agent-frontends.md §2's record list** named Person and Notice
    fields only. Settled: it has the Client record, the new Person and
    Message fields and every notice kind (bead mimid-7n7n.10.8).
+10. **The draft's `senderTrust` after an edit.** draft-atwood-jmap-chat-00
+    §Message gives `senderDeviceId` and `senderTrust` as "immutable,
+    server-set" and the trust as the device's "when the message
+    arrived", "never rewritten". Its reason is verification (rewriting
+    would put every message of a contact in `Message/changes`); an edit
+    from another device is new content from that device, and keeping
+    the first version's trust would show an unverified device's text
+    under a verified mark. Open: the JMAP front end moves both with the
+    edit (§6.2, bead mimid-hehk.270), against the word "immutable",
+    until Mark amends the draft to say an edit or retraction from
+    another device sets them to that device's (as §5.3's rule), and
+    adds a Reaction trust property, which a reaction's own mark needs.

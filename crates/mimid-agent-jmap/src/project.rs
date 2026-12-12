@@ -27,7 +27,7 @@
 //! |---|---|---|
 //! | Person, and the Client records of their devices | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt`, `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified`, `devices` ([`crate::trust`]) |
 //! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `members` (a group Chat), `messageExpirySeconds`; the Chat's id is the room record's key |
-//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`; `senderDeviceId`, `senderTrust` (made only: the snapshot at arrival) |
+//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`, `senderDeviceId`, `senderTrust` (the record's snapshot, which an edit or retraction from another device moves: docs/design/identity-trust.md §5.3, bead mimid-hehk.270) |
 //! | System Chat (bead mimid-7n7n.28) | Chat, kind `direct`, and the ChatContact it names, the server (`identity` the provider URI, `reachable` false) | all, made only; both destroyed with the record |
 //! | Pending invite (decision mimid-1wgh.333) | Chat, kind `group`, under `record::invite_key`, the owner its one member with `membership` `invited` | all, made only; destroyed when the invite is gone, unless accepting it made the room whose Chat it becomes |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
@@ -182,8 +182,11 @@ fn patch_of(existing: &Value, desired: &Value, keys: &[&str]) -> Map<String, Val
     patch
 }
 
-/// The Message properties the store owns after the message is made.
-const MESSAGE_CONTENT: [&str; 9] = [
+/// The Message properties the store owns after the message is made:
+/// the content, and the sending device and its trust, which an edit or
+/// a retraction from another device moves (bead mimid-hehk.270;
+/// docs/design/identity-trust.md §5.3, §6.2).
+const MESSAGE_CONTENT: [&str; 11] = [
     "reactions",
     "body",
     "bodyType",
@@ -193,6 +196,8 @@ const MESSAGE_CONTENT: [&str; 9] = [
     "editHistory",
     "deletedAt",
     "deletedForAll",
+    "senderDeviceId",
+    "senderTrust",
 ];
 
 /// The Message properties a sent message's delivery owns: rewritten when
@@ -1012,6 +1017,7 @@ impl JmapExt {
                 );
                 if let Value::Object(desired) = &mut desired {
                     desired.extend(shown_content(&message));
+                    desired.extend(crate::trust::sender_props(&message));
                     desired.insert("reactions".to_owned(), reactions);
                     if settled {
                         desired.extend(delivery_json(&message));
