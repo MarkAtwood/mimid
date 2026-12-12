@@ -17,6 +17,10 @@
 //!   kept, `rooms` lists it as closed, and every later protocol request
 //!   for it is answered as for a room not hosted here (INVENTED, NOT FROM
 //!   SPEC; decision mimid-1wgh.374);
+//! - `drop-proposals <roomId>`: drops every pending proposal of the room's
+//!   current epoch, for a room whose pending proposals no Commit can
+//!   carry; members' clients have to discard their copies before they
+//!   can commit (INVENTED, NOT FROM SPEC; decision mimid-1wgh.378);
 //! - `users`: every account; `add-user <userUri>`: create one;
 //!   `token <userUri> [name]`: issue a bearer token for it, optionally
 //!   named (one token per device, so that one can be revoked alone);
@@ -103,7 +107,7 @@ use crate::local::LocalToken;
 pub enum AdminError {
     /// The command line is not a known command with its argument.
     #[error(
-        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | close-room <roomId> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | peers | peers forget <domain> [<kind>] | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
+        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | close-room <roomId> | drop-proposals <roomId> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | peers | peers forget <domain> [<kind>] | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
     )]
     Usage,
     /// The answer could not be written to the file asked for.
@@ -150,6 +154,9 @@ enum Command {
     /// `close-room <roomId>`: close an abandoned room (decision
     /// mimid-1wgh.374).
     CloseRoom(String),
+    /// `drop-proposals <roomId>`: drop the room's pending proposals
+    /// (decision mimid-1wgh.378).
+    DropProposals(String),
     Users,
     AddUser(String),
     Token {
@@ -245,6 +252,7 @@ impl Command {
                 ban: c == "ban",
             }),
             [c, room] if c == "close-room" => Ok(Self::CloseRoom(room.clone())),
+            [c, room] if c == "drop-proposals" => Ok(Self::DropProposals(room.clone())),
             [c] if c == "users" => Ok(Self::Users),
             [c, user] if c == "add-user" => Ok(Self::AddUser(user.clone())),
             [c, user] if c == "token" => Ok(Self::Token {
@@ -353,6 +361,9 @@ pub async fn run(
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({ "user": user, "ban": ban }).to_string()),
         Command::CloseRoom(room) => client.post(format!("{base}/rooms/{}/close", segment(room))),
+        Command::DropProposals(room) => {
+            client.post(format!("{base}/rooms/{}/drop-proposals", segment(room)))
+        }
         Command::Users => client.get(format!("{base}/users")),
         Command::AddUser(user) => client
             .post(format!("{base}/users"))
@@ -505,6 +516,10 @@ mod tests {
             Command::CloseRoom("mimi://a.example/r/one".to_owned())
         );
         assert_eq!(
+            Command::parse(&args(&["drop-proposals", "mimi://a.example/r/one"])).unwrap(),
+            Command::DropProposals("mimi://a.example/r/one".to_owned())
+        );
+        assert_eq!(
             Command::parse(&args(&["peers", "forget", "b.example"])).unwrap(),
             Command::PeersForget {
                 peer: "b.example".to_owned(),
@@ -521,6 +536,8 @@ mod tests {
         for bad in [
             &["close-room"][..],
             &["close-room", "mimi://a.example/r/one", "extra"][..],
+            &["drop-proposals"][..],
+            &["drop-proposals", "mimi://a.example/r/one", "extra"][..],
             &["peers", "forget"][..],
             &["peers", "b.example"][..],
             &["peers", "forget", "b.example", "franks", "x"][..],

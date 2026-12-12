@@ -341,6 +341,27 @@ impl Store {
             .await
     }
 
+    /// Deletes the pending proposals of `epoch` in `room_id`, for an
+    /// operator's drop of them (decision mimid-1wgh.378). Returns how many
+    /// there were.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `epoch` exceeds `i64::MAX`, and
+    /// [`StoreError::Sqlx`] if the delete fails.
+    pub async fn drop_pending_proposals(
+        &self,
+        room_id: &str,
+        epoch: u64,
+    ) -> Result<u64, StoreError> {
+        let done = sqlx::query("DELETE FROM pending_proposal WHERE room_id = ? AND epoch = ?")
+            .bind(room_id)
+            .bind(to_sql_int(epoch)?)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
     /// The pending proposals of `epoch` in `room_id`, in the order they
     /// were accepted, exactly as received.
     ///

@@ -176,21 +176,27 @@
 //!   minimums: in a room with a role whose
 //!   `minimum_active_participants_constraint` is above zero, the last
 //!   member's leave is refused on arrival (step 11), so the room keeps a
-//!   member and is never logged abandoned; its last members cannot leave,
-//!   and the operator closes it the same way.
+//!   member and is never logged abandoned. Its last members cannot leave
+//!   and `close-room` refuses it, as a room with a member who could
+//!   commit; it ends only if its members lower the minimum.
 //! - A proposal is judged with the epoch's pending ones only by the checks
 //!   above. A room already outside a limit of step 11 before the request
 //!   (a role's minimum not yet met at creation, say) is not refused a
 //!   proposal for it; its Commits are still held to the limit (decision
-//!   mimid-1wgh.377). There is no operator command yet to drop pending
-//!   proposals (bead mimid-hehk.46, step 3). Proposals stored before
-//!   these checks existed are not judged again at restart: a room whose
-//!   stored ones break a rule of step 10 cannot commit them, and now
-//!   refuses every new proposal too.
+//!   mimid-1wgh.377). Proposals stored before these checks existed are
+//!   not judged again at restart: a room whose stored ones break a rule
+//!   of step 10 cannot commit them, and refuses every new proposal too,
+//!   until the operator drops them with `mimid admin drop-proposals`
+//!   ([`Hub::drop_pending_proposals`]; decision mimid-1wgh.378). Members
+//!   are not told; a Commit that includes a dropped proposal is refused
+//!   as not valid MLS, since the hub no longer holds it, so their clients
+//!   have to discard their copies first.
 //! - The hub's own removal of a user ([`Hub::remove_user`], and the
 //!   room-policy-04 §5 cascade) goes through the same checks, so it is
 //!   refused where it would take a role below its minimum, or where the
-//!   user's leave is already pending.
+//!   user's leave is already pending. The operator's way out of the
+//!   second is to drop the pending proposals and ask again; of the first
+//!   there is none at the hub: the room's members lower the minimum.
 //! - The hub never staples proposals to an external Commit (decision
 //!   mimid-1wgh.6.4), so `externalProposals` in its fanout is always
 //!   empty.

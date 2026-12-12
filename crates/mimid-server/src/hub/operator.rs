@@ -25,6 +25,29 @@
 //! parent-dependent rooms, and cannot (decision mimid-1wgh.111). What a
 //! removal was asked for is in its log event, so an operator reading the
 //! log does not find a removal nobody asked them for ([`Cause`]).
+//!
+//! # Dropping the pending proposals
+//!
+//! [`Hub::drop_pending_proposals`] drops every pending proposal of a
+//! room's current epoch (INVENTED, NOT FROM SPEC; decision
+//! mimid-1wgh.378), for a room whose pending proposals no Commit can
+//! carry. A removal is judged with the epoch's pending proposals (bead
+//! mimid-hehk.46), so it is refused while the user's own leave is
+//! pending, and a leave that stops the room's Commits can block it for
+//! good. The operator's way out: drop the pending set, then
+//! [`Hub::remove_user`] again; or, for a room whose pending proposals
+//! remove every member, [`Hub::close_room`]. A removal that takes a role
+//! below its minimum participants or active participants is refused with
+//! or without pending proposals (room-policy-04 §8.1.2; decision
+//! mimid-1wgh.377), so the last member of a role with an active minimum
+//! is not removed this way: the room's members lower the minimum first.
+//!
+//! # Limitations
+//!
+//! - Members are not told of a drop, and their clients keep the dropped
+//!   proposals. A Commit that includes one is refused; a client has to
+//!   discard its cached proposals for the epoch before it can commit.
+//!   mimid's own agent does not yet (bead mimid-hehk.252).
 
 use mimi_mls::member::AppDataUpdate;
 use mimi_mls::tls_codec::{Deserialize, Serialize};
@@ -199,5 +222,46 @@ impl Hub {
             );
         }
         Ok(response)
+    }
+
+    /// Drops every pending proposal of the hosted room `room_id`'s
+    /// current epoch: deletes them from the store and rebuilds the room
+    /// from its snapshot, as at restart, so that the next Commit need not
+    /// include them (INVENTED, NOT FROM SPEC; decision mimid-1wgh.378).
+    /// This is the way out for a room stuck behind proposals no Commit
+    /// can carry, those stored before the hub refused them on arrival
+    /// among them (bead mimid-hehk.46). Returns the epoch and how many
+    /// were dropped; with none pending, nothing changes.
+    ///
+    /// Members are not told. Their clients still hold the dropped
+    /// proposals, and a Commit that includes one by reference is refused
+    /// as not valid MLS, since the hub no longer holds it: a client must
+    /// discard its cached proposals for the epoch and commit without
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::NoSuchRoom`] if the room is not hosted here (a closed
+    /// room included), [`HubError::Store`] if the store fails, and the
+    /// errors of a rebuild, after which the room is out of the hub as
+    /// after any failed rebuild (decision mimid-1wgh.6.58).
+    pub async fn drop_pending_proposals(&self, room_id: &str) -> Result<(u64, u64), HubError> {
+        let _gate = self.gate.read().await;
+        let mut held = self.hold(room_id).await?;
+        let room = held.get()?;
+        let epoch = room.observer.epoch();
+        if room.pending.is_empty() {
+            return Ok((epoch, 0));
+        }
+        let dropped = self.store.drop_pending_proposals(room_id, epoch).await?;
+        super::restore_room(self, &mut held, room_id).await?;
+        tracing::info!(
+            name: "pending_proposals_dropped",
+            room_id,
+            epoch,
+            dropped,
+            "pending proposals dropped by the operator"
+        );
+        Ok((epoch, dropped))
     }
 }
