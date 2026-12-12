@@ -1029,7 +1029,11 @@ accept it without a warning.
    certificate in its state directory, and a server certificate from
    it for the names the user gives (a LAN name, an IP address). The CA
    carries an X.509 name constraint for exactly those names, so a phone
-   that trusts it trusts nothing else it might sign. The user installs
+   that trusts it trusts nothing else it might sign. Because a permitted
+   subtree constrains only its own name form (RFC 5280 §4.2.1.10), the
+   forms the names lack are excluded whole: with no DNS name among them,
+   every DNS name (an empty dNSName); with no IPv4 or no IPv6 address,
+   0.0.0.0/0 or ::/0 (bead mimid-hehk.69). The user installs
    the CA on each phone (§6.6). The leaf is renewed by the agent
    itself, every 60 days for a 90-day certificate (INVENTED), well
    under Apple's 825-day limit for TLS server certificates (from
@@ -1481,7 +1485,11 @@ the note first recommended, the item says so.
 - Whether Goguma (Flutter) and FluffyChat on Android trust a
   user-installed CA; whether Monal and Siskin accept one once the iOS
   profile is fully trusted; whether every client honours the local CA's
-  name constraints.
+  name constraints. webpki (and mozilla::pkix, which it comes from)
+  honours them and treats an excluded empty dNSName as every DNS name
+  (tested); Go's crypto/x509, OpenSSL and Chromium's verifier do too
+  (from their sources, not run); Apple's and Android's verifiers are
+  not checked.
 - Apple's 825-day certificate limit under a user-installed root, and
   the iOS menu names in §6.6 (from memory).
 - That `tailscale cert` warns about CT logs when turned on (from
