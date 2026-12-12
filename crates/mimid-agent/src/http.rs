@@ -1079,6 +1079,10 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
     }
     let mut response = if let Some(routes) = routes {
         use tower::ServiceExt as _;
+        let request = match &held {
+            Some(held) => request.map(|body| cut_at_close(body, held.closing())),
+            None => request,
+        };
         let response = match routes.oneshot(request).await {
             Ok(response) => response,
             Err(never) => match never {},
@@ -1655,6 +1659,41 @@ async fn upload(
         })),
     )
         .into_response()
+}
+
+/// `body`, whose next read fails once the user's stop has begun
+/// (`closing` true; `Connections::close`). The stop waits for the
+/// user's requests in flight, and a request whose client sends its body
+/// slowly or not at all would otherwise hold it, and the operator's
+/// other commands behind it, for as long as that client chose (bead
+/// mimid-hehk.102): its read now ends with an error, which the handler
+/// answers 400. A body read to its end before then is not touched, so a
+/// request past its body, which may be writing, is still waited for.
+fn cut_at_close(body: Body, closing: watch::Receiver<bool>) -> Body {
+    use axum::body::HttpBody as _;
+    if body.is_end_stream() {
+        return body;
+    }
+    let data = body.into_data_stream();
+    Body::from_stream(futures_util::stream::unfold(
+        Some((data, closing)),
+        |state| async move {
+            let (mut data, mut closing) = state?;
+            let stopping = async {
+                // An error means the Connections is gone, a close too.
+                let _ = closing.wait_for(|closing| *closing).await;
+            };
+            let chunk = tokio::select! {
+                biased;
+                () = stopping => None,
+                chunk = tokio_stream::StreamExt::next(&mut data) => Some(chunk),
+            };
+            match chunk {
+                None => Some((Err(axum::Error::new("the user is being stopped")), None)),
+                Some(chunk) => chunk.map(|chunk| (chunk, Some((data, closing)))),
+            }
+        },
+    ))
 }
 
 /// Why [`read_capped`] read no body.

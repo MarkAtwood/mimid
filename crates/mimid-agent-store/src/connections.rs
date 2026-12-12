@@ -193,8 +193,11 @@ impl Connections {
     /// Tells every guard's holder to end ([`ConnectionGuard::closed`]),
     /// refuses every guard from now on, and returns once the last guard
     /// held is dropped: the user's connections are closed and its
-    /// requests in flight have finished. For good: a user started again
-    /// gets a new store.
+    /// requests in flight have finished. The wait has no bound of its
+    /// own: each holder must end at [`ConnectionGuard::closed`] or end on
+    /// its own soon (the agent's HTTP requests have a body read still
+    /// under way fail; bead mimid-hehk.102). For good: a user started
+    /// again gets a new store.
     pub async fn close(&self) {
         self.closing.send_replace(true);
         let mut held = self.held.subscribe();
