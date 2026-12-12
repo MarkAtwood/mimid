@@ -113,6 +113,13 @@
 //!   this device knows, left ones included. Rooms hosted before the
 //!   default roles held `canAddOwnClient` refuse new devices. Messages
 //!   from before the join are not readable on the new device.
+//! - Proposals a hub's operator dropped (decision mimid-1wgh.378) are
+//!   discarded only after a Commit of this device's that includes them is
+//!   refused: the agent then asks the hub for the epoch's pending
+//!   proposals (protocol-07 §5.6) and discards the stored ones it does not
+//!   list. The refused change is not made again; the user's next one is.
+//!   A list with a proposal that is not a PublicMessage of the epoch
+//!   discards nothing.
 //! - [`Agent::leave`] removes every device of the user (room-policy-04
 //!   §8.1.2); there is no leaving on one device only. The Removes of the
 //!   other devices are proposals of this device, so a room whose roles

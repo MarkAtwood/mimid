@@ -7743,6 +7743,9 @@ impl Agent {
             }
         })
         .await?;
+        if entry.kind == outbox::Kind::Commit && !lost_race {
+            self.discard_dropped_proposals(&entry.room).await;
+        }
         if again {
             Ok(())
         } else {
@@ -7750,6 +7753,83 @@ impl Agent {
                 what: format!("{what} in {}", entry.room),
                 reason,
             })
+        }
+    }
+
+    /// After the hub refused a Commit of `room` other than for its epoch:
+    /// if proposals are stored, asks the hub for the epoch's pending
+    /// proposals (protocol-07 §5.6, signed with the identity's key, which
+    /// a member's leaf entitles to the answer) and discards the stored
+    /// ones it does not list ([`Member::discard_proposals_not_held`]), so
+    /// the next Commit does not include by reference one an operator
+    /// dropped at the hub (decisions mimid-1wgh.378 and
+    /// mimid-1wgh.379). The refusal itself is not read for this: what is
+    /// discarded is what the hub's list leaves out, nothing else. Best
+    /// effort: a failure is logged and the proposals kept.
+    ///
+    /// ponytail: the refused change is not retried; the user's next one
+    /// goes without the dropped proposals. Upgrade path: build the Commit
+    /// again in [`Agent::commit`] when this discarded any.
+    async fn discard_dropped_proposals(&mut self, room: &str) {
+        let Some(member) = self.members.get(room) else {
+            return;
+        };
+        if member.pending_proposals().map_or(true, |p| p.is_empty()) {
+            return;
+        }
+        let (group_id, epoch) = (member.group_id().to_vec(), member.epoch());
+        let held = match self.fetch_group_info(room, RequestKey::Identity).await {
+            Ok(Opened { tbe, .. }) => {
+                let same = encode(&tbe.group_info).is_ok_and(|info| {
+                    group_info_group_id(&info).is_ok_and(|id| id == group_id)
+                        && group_info_epoch(&info).is_ok_and(|e| e == epoch)
+                });
+                // Another epoch's list says nothing of this one's: a
+                // Commit that moved the room on clears the proposals
+                // when it is read.
+                if !same {
+                    return;
+                }
+                tbe.pending_proposals
+            }
+            Err(failure) => {
+                let error = failure.into_error();
+                tracing::debug!(
+                    name: "agent_pending_proposals_unknown",
+                    room_id = room,
+                    error = &error as &dyn std::error::Error,
+                    "the hub's pending proposals could not be fetched; the stored ones are kept"
+                );
+                return;
+            }
+        };
+        let held: Vec<&[u8]> = held.iter().map(|p| p.proposal.as_bytes()).collect();
+        let discarded = self
+            .transaction(|agent| {
+                let member = agent
+                    .members
+                    .get_mut(room)
+                    .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
+                member
+                    .discard_proposals_not_held(&agent.identity, &held)
+                    .map_err(|e| AgentError::mls("discarding dropped proposals", e))
+            })
+            .await;
+        match discarded {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(
+                name: "agent_dropped_proposals_discarded",
+                room_id = room,
+                epoch,
+                count,
+                "stored proposals the hub no longer holds were discarded"
+            ),
+            Err(error) => tracing::debug!(
+                name: "agent_pending_proposals_unknown",
+                room_id = room,
+                error = &error as &dyn std::error::Error,
+                "the hub's pending proposals could not be read; the stored ones are kept"
+            ),
         }
     }
 

@@ -186,3 +186,40 @@ async fn the_next_member_commits_a_leave_the_first_has_not() {
     .await;
     common::assert_agreement(&room, &bob, &carol);
 }
+
+/// An operator drops the room's pending proposals at the hub (decision
+/// mimid-1wgh.378) after bob's agent stored them. bob's Commit of them is
+/// refused, as one including a proposal the hub no longer holds; his
+/// agent then asks the hub for the epoch's pending proposals
+/// (protocol-07 §5.6) and discards the ones the hub does not list, so
+/// his next change is accepted. Before the fix every later Commit of
+/// his included them and was refused (bead mimid-hehk.252).
+#[tokio::test]
+async fn after_the_hub_drops_the_pending_proposals_the_next_change_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    let room = room_of(&server, &mut alice, &mut [&mut bob]).await;
+    let epoch = bob.epoch(&room).unwrap();
+
+    alice.leave(&room).await.unwrap();
+    let (_, dropped) = server.hub.drop_pending_proposals(&room).await.unwrap();
+    assert!(dropped > 0, "alice's leave was pending");
+
+    // bob stores alice's proposals and, the first eligible committer,
+    // commits them at once; the hub refuses that Commit.
+    poll_until(&mut bob, &server, |e| {
+        matches!(e, Event::Proposal { room: r, .. } if *r == room).then_some(())
+    })
+    .await;
+    assert_eq!(bob.epoch(&room).unwrap(), epoch, "the hub refused it");
+
+    bob.rekey(&room).await.unwrap();
+    assert_eq!(bob.epoch(&room).unwrap(), epoch + 1);
+    assert_eq!(
+        bob.participants(&room).unwrap(),
+        [ALICE, BOB],
+        "the dropped leave is not committed"
+    );
+}

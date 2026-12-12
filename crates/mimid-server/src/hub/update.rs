@@ -190,7 +190,8 @@
 //!   ([`Hub::drop_pending_proposals`]; decision mimid-1wgh.378). Members
 //!   are not told; a Commit that includes a dropped proposal is refused
 //!   as not valid MLS, since the hub no longer holds it, so their clients
-//!   have to discard their copies first.
+//!   have to discard their copies first; mimid's agent does after such a
+//!   refusal, from the pending proposals of the hub's §5.6 answer.
 //! - The hub's own removal of a user ([`Hub::remove_user`], and the
 //!   room-policy-04 §5 cascade) goes through the same checks, so it is
 //!   refused where it would take a role below its minimum, or where the

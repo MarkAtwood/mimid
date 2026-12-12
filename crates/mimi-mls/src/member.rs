@@ -110,6 +110,9 @@
 //!   not leave the proposal out, although RFC 9420 §12.4 lets a committer
 //!   include only the proposals that form a valid list (decision
 //!   mimid-1wgh.4.65).
+//! - [`Member::discard_proposals_not_held`] can read only PublicMessage
+//!   proposals of the current epoch, so a hub's list with any other entry
+//!   discards nothing.
 //! - A member holds one pending Commit: [`Member::commit`] refuses while
 //!   one is pending, and the caller merges or clears it first (bead
 //!   mimid-hehk.90).
@@ -173,8 +176,8 @@ use openmls::prelude::{
     AppDataDictionary, AppDataDictionaryExtension, BasicCredential, ContentType, Credential,
     Extension, Extensions, ExternalCommitBuilderError, GroupContext, GroupId, KeyPackageIn,
     LeafNode, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
-    ProcessMessageError, ProcessedMessage, ProcessedMessageContent, ProposalStore, ProtocolVersion,
-    PublicGroup, RatchetTreeIn,
+    ProcessMessageError, ProcessedMessage, ProcessedMessageContent, ProposalStore, ProtocolMessage,
+    ProtocolVersion, PublicGroup, RatchetTreeIn,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize, Serialize};
@@ -2181,6 +2184,81 @@ impl Member {
         self.group
             .clear_pending_commit(identity.provider().storage())
             .map_err(|e| MemberError::Merge(e.into()))
+    }
+
+    /// Discards every stored proposal that is not among `held`, the
+    /// TLS-encoded `MLSMessage`s of the proposals the hub says are pending
+    /// in this epoch (protocol-07 §5.6 `pending_proposals`), so that the
+    /// next [`Member::commit`] does not include by reference a proposal
+    /// the hub has dropped (decisions mimid-1wgh.379 and
+    /// mimid-1wgh.378). Returns how many were discarded.
+    ///
+    /// Each of `held` is validated as [`Member::process`] would, to learn
+    /// its ProposalRef (RFC 9420 §5.2), and nothing is stored or merged.
+    /// Only PublicMessage proposals of the current epoch can be validated
+    /// again: a PrivateMessage cannot be decrypted twice. If any of `held`
+    /// fails, nothing is discarded, since a stored proposal that matches
+    /// it could not be told apart from one the hub dropped.
+    ///
+    /// A hub that leaves out a proposal it still holds makes this member
+    /// discard it; its next Commit then omits it, which the hub could
+    /// refuse anyway, and which RFC 9420 §12.4 lets a committer do.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Decode`] or [`MemberError::UnexpectedMessage`]
+    /// for an entry of `held` that is not a PublicMessage proposal,
+    /// [`MemberError::Process`] for one that fails MLS validation, for
+    /// example one of another epoch, [`MemberError::Merge`] if the
+    /// proposal store cannot be written, and [`MemberError::OutOfSync`] if
+    /// the member is out of sync.
+    pub fn discard_proposals_not_held(
+        &mut self,
+        identity: &Identity,
+        held: &[&[u8]],
+    ) -> Result<usize, MemberError> {
+        self.check_identity(identity)?;
+        self.check_in_sync()?;
+        let provider = &identity.provider();
+        let mut kept = Vec::with_capacity(held.len());
+        for bytes in held {
+            let message = match MlsMessageIn::tls_deserialize_exact(bytes)
+                .map_err(|e| MemberError::Decode(e.into()))?
+                .try_into_protocol_message()
+            {
+                // A PublicMessage is validated without any change to the
+                // group: no secret is used up.
+                Ok(message @ ProtocolMessage::PublicMessage(_))
+                    if message.content_type() == ContentType::Proposal =>
+                {
+                    message
+                }
+                _ => return Err(MemberError::UnexpectedMessage),
+            };
+            let processed = self
+                .group
+                .process_message(provider, message)
+                .map_err(|e| MemberError::Process(e.into()))?;
+            match processed.into_content() {
+                ProcessedMessageContent::ProposalMessage(proposal)
+                | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
+                    kept.push(proposal.proposal_reference_ref().clone());
+                }
+                _ => return Err(MemberError::UnexpectedMessage),
+            }
+        }
+        let dropped: Vec<_> = self
+            .group
+            .pending_proposals()
+            .map(|stored| stored.proposal_reference_ref().clone())
+            .filter(|reference| !kept.contains(reference))
+            .collect();
+        for reference in &dropped {
+            self.group
+                .remove_pending_proposal(provider.storage(), reference)
+                .map_err(|e| MemberError::Merge(e.into()))?;
+        }
+        Ok(dropped.len())
     }
 
     /// Processes one TLS-encoded `MLSMessage` carrying a PublicMessage or
