@@ -734,7 +734,7 @@ step runs the full check list in AGENTS.md before its commit.
      itself after the next save that writes (or with no database):
      `forget_room` queues the room, and `Store::blobs_in_use` adds each
      front end's `Frontend::named_blobs` (JMAP: blob ids in
-     `ext["jmap"]`), and every blob a sync fetched that no saved
+     `ext["jmap"]`, not inside `metadata` or `privateMetadata`), and every blob a sync fetched that no saved
      record names yet (bead mimid-hehk.66). A failed save keeps the
      room queued for the next one; a restart loses the queue, and the
      quota cleans up later.

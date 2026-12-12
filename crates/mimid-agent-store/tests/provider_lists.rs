@@ -505,7 +505,7 @@ async fn a_send_completes_while_an_upload_is_held() {
     let room = bob.new_key();
     bob.create_room(room.clone(), "r", &[]).await.unwrap();
     sync(&bob).await;
-    let blob = bob.blobs().unwrap().put(b"a file").unwrap();
+    let blob = bob.put_blob(b"a file").unwrap();
     let mut held = bob.provider().hold_next(OpKind::Upload);
     let uploading = tokio::spawn({
         let bob = Arc::clone(&bob);

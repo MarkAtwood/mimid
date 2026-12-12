@@ -168,10 +168,13 @@ impl Client {
     /// An upload as the daemon's upload route makes it, at `now`.
     async fn upload(&self, content: &[u8], now: SystemTime) -> Result<BlobInfo, BlobError> {
         let referenced = self.chat.referenced_blobs().await.unwrap();
-        self.chat
+        let info = self
+            .chat
             .blobs()
             .unwrap()
-            .put_upload(content, &referenced, now)
+            .put_upload(content, &referenced, now)?;
+        self.chat.store().record_upload(info.id.as_ref(), now);
+        Ok(info)
     }
 
     fn has(&self, blob: &BlobInfo) -> bool {

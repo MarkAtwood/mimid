@@ -964,7 +964,7 @@ async fn attachments_are_checked_against_the_blob_store_and_limits() {
         .as_str()
         .unwrap()
         .to_owned();
-    let blob = alice.chat.blobs().unwrap().put(b"abc").unwrap();
+    let blob = alice.chat.store().put_blob(b"abc").unwrap();
     let blob_id = blob.id.as_ref().to_owned();
     let message = |attachments: Vec<Value>| json!({"chatId": chat, "body": "a file", "sentAt": SENT_AT, "attachments": attachments});
 
@@ -1102,7 +1102,7 @@ async fn attachments_travel_sealed_and_arrive_whole() {
         .to_owned();
 
     let content: Vec<u8> = (0..=255u8).cycle().take(100_000).collect();
-    let blob = alice.chat.blobs().unwrap().put(&content).unwrap();
+    let blob = alice.chat.store().put_blob(&content).unwrap();
     let attachment = json!({
         "blobId": blob.id, "filename": "data.bin", "contentType": "application/x-test",
         "size": content.len(), "sha256": sha256_hex(&content),
@@ -1150,7 +1150,7 @@ async fn attachments_travel_sealed_and_arrive_whole() {
 
     // Two attachments with no text; the stored octets of the second are
     // altered before bob fetches them.
-    let other = alice.chat.blobs().unwrap().put(b"abc").unwrap();
+    let other = alice.chat.store().put_blob(b"abc").unwrap();
     let abc = abc_attachment(other.id.as_ref(), 3, SHA256_ABC);
     alice
         .create(
@@ -1229,7 +1229,7 @@ async fn a_failed_attachment_fetch_is_retried_until_it_arrives() {
         .to_owned();
     let (alice, chat_a) = (&alice, &chat_a);
     let send = |content: &'static [u8], name: &'static str| {
-        let blob = alice.chat.blobs().unwrap().put(content).unwrap();
+        let blob = alice.chat.store().put_blob(content).unwrap();
         let attachment = json!({
             "blobId": blob.id, "filename": name, "contentType": "text/plain",
             "size": content.len(), "sha256": sha256_hex(content),

@@ -11,7 +11,10 @@
 //! `ChatContact/get` show alice's and nothing of bob's, and a request
 //! naming bob's account is refused as an unknown account; over IRC,
 //! `LIST` and `CHATHISTORY` show alice's, and bob's credential is no
-//! login under alice's nick. The store the daemon serves alice from shows
+//! login under alice's nick. A blob of bob's own, by its id, is not found
+//! for alice by JMAP's download, `BlobGet`, `BlobInfo`, a send or a JMAP
+//! Message's attachment, while hers and her uploads are (bead
+//! mimid-hehk.67). The store the daemon serves alice from shows
 //! alice's records, blob references and peers only; the credential table
 //! and the push subscriptions, opened as alice, show hers only. A
 //! credential of one user's yields that user's `Tenant` only.
@@ -48,7 +51,8 @@ use std::sync::Arc;
 use common::irc::Irc;
 use common::{ALICE, BOB, Client, server};
 use mimid_agent_core::{Agent, AgentConfig, Tenant};
-use mimid_agent_store::action::OutgoingFile;
+use mimid_agent_store::action::{ActionError, OutgoingFile};
+use mimid_agent_store::api::StoreApi;
 use mimid_agent_store::blobs::BlobStore;
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::db::Database;
@@ -121,10 +125,9 @@ async fn fill(server: &common::Server, dir: &Path, user: &str, tenant: Tenant) -
     let name = user.rsplit('/').next().unwrap();
     let marks = markers(name);
     let store = open(server, dir, user, &tenant).await;
-    let blobs = store.blobs().unwrap();
-    let shared = blobs.put(SHARED_FILE).unwrap().id.to_string();
-    let own = blobs
-        .put(format!("{name}'s own file").as_bytes())
+    let shared = store.put_blob(SHARED_FILE).unwrap().id.to_string();
+    let own = store
+        .put_blob(format!("{name}'s own file").as_bytes())
         .unwrap()
         .id
         .to_string();
@@ -447,6 +450,180 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     only_mine("IRC", &everything.join("\n"), &[mine[1]], &bob);
     drop(irc);
     assert_eq!(irc_answer(irc_addr, &bob.secret, "alice").await, "464");
+
+    // A blob by its id, which is the SHA-256 of its content (bead
+    // mimid-hehk.67): alice reads her own file and the one both sent, and
+    // bob's own is not found by any path, so she can neither fetch it nor
+    // learn that someone here holds that file. What she uploads is hers
+    // to read, and not bob's.
+    let download = |who: &Client, blob: &str| {
+        let url = format!(
+            "{}/jmap/download/{}/{blob}/f.txt",
+            daemon.base(),
+            who.account
+        );
+        let request = who.http.get(url).bearer_auth(&who.token);
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(
+        download(&client, &alice.own_blob).await,
+        200,
+        "her own file"
+    );
+    assert_eq!(
+        download(&client, &alice.shared_blob).await,
+        200,
+        "the shared file"
+    );
+    assert_eq!(
+        download(&client, &bob.own_blob).await,
+        404,
+        "bob's file by download"
+    );
+    for (blob, mine) in [(&alice.own_blob, true), (&bob.own_blob, false)] {
+        let got = StoreApi::blob_get(&*store, blob).await.unwrap();
+        let info = StoreApi::blob_info(&*store, blob).await.unwrap();
+        assert_eq!(got.is_some(), mine, "BlobGet of {blob}");
+        assert_eq!(info.is_some(), mine, "BlobInfo of {blob}");
+    }
+    let room = store.state().room_of_uri(&alice.room_uri).cloned().unwrap();
+    let sent = store
+        .send(
+            store.new_key(),
+            &room,
+            "with bob's file",
+            &[OutgoingFile::new(
+                bob.own_blob.clone(),
+                "text/plain",
+                "x.txt",
+            )],
+        )
+        .await;
+    assert!(
+        matches!(sent, Err(ActionError::NoSuchBlob(ref id)) if *id == bob.own_blob),
+        "a send naming bob's file: {sent:?}"
+    );
+    let bobs_file = b"bob's own file";
+    let created = client
+        .call(
+            "Message/set",
+            json!({"create": {"m": {
+                "chatId": chats["list"][0]["id"].clone(), "body": "with bob's file",
+                "sentAt": "2026-12-12T00:00:00Z",
+                "attachments": [{
+                    "blobId": bob.own_blob, "filename": "x.txt", "contentType": "text/plain",
+                    "size": bobs_file.len(), "sha256": &bob.own_blob[1..],
+                }],
+            }}}),
+        )
+        .await;
+    assert_eq!(
+        created["notCreated"]["m"]["type"], "invalidProperties",
+        "a JMAP Message naming bob's file: {created}"
+    );
+    assert_eq!(
+        created["notCreated"]["m"]["properties"],
+        json!(["attachments"]),
+        "{created}"
+    );
+    let uploaded = client
+        .http
+        .post(format!("{}/jmap/upload/{}/", daemon.base(), client.account))
+        .bearer_auth(&client.token)
+        .body(&b"alice's upload"[..])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), 201);
+    let uploaded: Value = serde_json::from_slice(&uploaded.bytes().await.unwrap()).unwrap();
+    let uploaded = uploaded["blobId"].as_str().unwrap();
+    assert_eq!(download(&client, uploaded).await, 200, "her upload");
+    assert_eq!(
+        download(&bobs_client, uploaded).await,
+        404,
+        "her upload, as bob"
+    );
+    // An upload is the uploader's for RFC 8620 §6's hour, unless a message
+    // names it; a blob no one uploaded or names is no one's.
+    let aged = store.blobs().unwrap().put(b"an old upload").unwrap();
+    let aged = aged.id.as_ref();
+    assert!(!store.may_read_blob(aged), "a blob put by no one");
+    let age = mimid_agent_store::blobs::MIN_UNREFERENCED_AGE;
+    store.record_upload(aged, std::time::SystemTime::now() - age);
+    assert!(!store.may_read_blob(aged), "an upload an hour old");
+    store.record_upload(aged, std::time::SystemTime::now());
+    assert!(store.may_read_blob(aged), "the same uploaded again");
+
+    // What the JMAP front end keeps in `ext` grants a read past the
+    // upload's hour, since each id was checked when it was written: a
+    // thumbnail named with her upload stays hers. One of bob's, named as
+    // a thumbnail or an avatar, is refused. (Free-form `metadata`, which
+    // names nothing, the daemon does not take: it does not offer
+    // urn:ietf:params:jmap:metadata.)
+    let upload = |content: &'static [u8]| {
+        let request = client
+            .http
+            .post(format!("{}/jmap/upload/{}/", daemon.base(), client.account))
+            .bearer_auth(&client.token)
+            .body(content);
+        async move {
+            let answer = request.send().await.unwrap();
+            assert_eq!(answer.status(), 201);
+            let answer: Value = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+            answer["blobId"].as_str().unwrap().to_owned()
+        }
+    };
+    let file = upload(b"a picture").await;
+    let thumbnail = upload(b"its thumbnail").await;
+    let chat = chats["list"][0]["id"].clone();
+    let with_thumbnail = |thumbnail: &str| {
+        json!({"create": {"m": {
+            "chatId": chat, "body": "a picture", "sentAt": "2026-12-12T00:00:00Z",
+            "attachments": [{
+                "blobId": file, "filename": "p.txt", "contentType": "text/plain",
+                "size": 9, "sha256": &file[1..], "thumbnailBlobId": thumbnail,
+            }],
+        }}})
+    };
+    let created = client.call("Message/set", with_thumbnail(&thumbnail)).await;
+    assert!(created["created"]["m"].is_object(), "{created}");
+    let refused = client
+        .call("Message/set", with_thumbnail(&bob.own_blob))
+        .await;
+    assert_eq!(
+        refused["notCreated"]["m"]["type"], "invalidProperties",
+        "bob's file as a thumbnail: {refused}"
+    );
+    assert_eq!(
+        refused["notCreated"]["m"]["properties"],
+        json!(["attachments"]),
+        "{refused}"
+    );
+    let chat_id = chat.as_str().unwrap();
+    let answer = client
+        .call(
+            "Chat/set",
+            json!({"update": {chat_id: {"avatarBlobId": bob.own_blob}}}),
+        )
+        .await;
+    assert!(
+        answer["notUpdated"]
+            .as_object()
+            .is_some_and(|o| o.contains_key(chat_id)),
+        "bob's file as an avatar: {answer}"
+    );
+    store.save().await.unwrap();
+    store.record_upload(&thumbnail, std::time::SystemTime::now() - age);
+    assert_eq!(
+        download(&client, &thumbnail).await,
+        200,
+        "her thumbnail, past its upload's hour"
+    );
+    assert_eq!(
+        download(&client, &bob.own_blob).await,
+        404,
+        "bob's file, after all that"
+    );
     drop((client, bobs_client));
     drop(store);
     daemon.stop().await;

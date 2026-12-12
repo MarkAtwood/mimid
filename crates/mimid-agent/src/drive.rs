@@ -466,12 +466,11 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 .decode(content)
                 .map_err(|error| format!("the content is not base64: {error}"))?;
             // The blob store is the agent's own: a file goes in it
-            // first, and the message names the blob. `put` refuses
-            // content over MAX_ATTACHMENT_LEN.
-            let blobs = store
-                .blobs()
-                .ok_or_else(|| "this agent has no blob store".to_owned())?;
-            let info = blobs.put(&content).map_err(|error| error.to_string())?;
+            // first, as the user's upload, and the message names the
+            // blob. `put` refuses content over MAX_ATTACHMENT_LEN.
+            let info = store
+                .put_blob(&content)
+                .map_err(|error| error.to_string())?;
             let file = mimid_agent_store::action::OutgoingFile::new(
                 info.id.clone(),
                 media_type(&name),

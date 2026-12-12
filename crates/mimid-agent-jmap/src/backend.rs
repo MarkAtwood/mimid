@@ -283,6 +283,21 @@ impl AgentChat {
             .map_err(|e| crate::PersistError::Store(e.to_string()))
     }
 
+    /// `invalidProperties` on the property of `object` (a create or a
+    /// patch) that names a blob the user may not read, or `None`: what
+    /// `ext["jmap"]` keeps grants a read ([`Store::may_read_blob`]), so
+    /// no id goes in unchecked (bead mimid-hehk.67).
+    fn unreadable_blob(&self, object: &serde_json::Map<String, Value>) -> Option<SetError> {
+        let property = crate::persist::unreadable_blob(&self.store, object)?;
+        Some(
+            set_error(
+                SetErrorType::InvalidProperties,
+                format!("{property} names a blob this account does not have"),
+            )
+            .with_properties([property]),
+        )
+    }
+
     /// The blob store, if there is one: the daemon serves uploads and
     /// downloads from it.
     pub fn blobs(&self) -> Option<&BlobStore> {
@@ -484,6 +499,9 @@ impl AgentChat {
             .as_object()
             .and_then(|object| crate::writable::CHAT.refusal(object))
         {
+            return Err(BackendSetError::SetError(Box::new(refusal)));
+        }
+        if let Some(refusal) = value.as_object().and_then(|o| self.unreadable_blob(o)) {
             return Err(BackendSetError::SetError(Box::new(refusal)));
         }
         if value["kind"] == "direct" {
@@ -719,6 +737,10 @@ impl AgentChat {
                 )
                 .with_properties([property]),
             )));
+        }
+        let value = serde_json::to_value(&message).map_err(serde_failure)?;
+        if let Some(refusal) = value.as_object().and_then(|o| self.unreadable_blob(o)) {
+            return Err(BackendSetError::SetError(Box::new(refusal)));
         }
         let expiry = requested_expiry(&message)?;
         if let Some(call) = requested_call(&message)? {
@@ -1694,6 +1716,10 @@ impl ChatStore for AgentChat {
         if let Some(refusal) = refused_property::<O>(&patch)? {
             return Err(BackendSetError::SetError(Box::new(refusal)));
         }
+        let value = serde_json::to_value(&patch).map_err(serde_failure)?;
+        if let Some(refusal) = value.as_object().and_then(|o| self.unreadable_blob(o)) {
+            return Err(BackendSetError::SetError(Box::new(refusal)));
+        }
         match O::TYPE_NAME {
             "Chat" => {
                 // An invited Chat: may_update_chat let through only
@@ -2119,7 +2145,8 @@ impl ChatSettings for AgentChat {
 
 impl ChatResolvers for AgentChat {
     /// The size and digest of a blob in the store, which crate-jmap
-    /// compares with the Attachment; a blob the store does not have is
+    /// compares with the Attachment; a blob the store does not have, or
+    /// that the user may not read ([`Store::may_read_blob`]), is
     /// `invalidProperties` on `attachments`.
     async fn attachment_blob(
         &self,
@@ -2135,6 +2162,11 @@ impl ChatResolvers for AgentChat {
         let Some(blobs) = self.store.blobs().filter(|_| *account_id == self.account) else {
             return refused(no_blob(None));
         };
+        // Another user's blob is one the store does not have (bead
+        // mimid-hehk.67).
+        if !self.store.may_read_blob(blob_id.as_ref()) {
+            return refused(no_blob(Some(blob_id.as_ref())));
+        }
         match blobs.info(blob_id.as_ref()) {
             Ok(Some(info)) => Ok(Ok(Some(AttachmentBlob::new(info.size, info.sha256)))),
             Ok(None) => refused(no_blob(Some(blob_id.as_ref()))),

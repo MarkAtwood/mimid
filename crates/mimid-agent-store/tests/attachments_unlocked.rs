@@ -408,6 +408,9 @@ async fn a_message_sent_and_deleted_while_a_fetch_is_held_stays_deleted() {
 struct Seen {
     added: Mutex<Vec<(Key, usize)>>,
     changed: Mutex<Vec<Key>>,
+    /// For each message added, whether the user may read every one of
+    /// its attachments (`Store::may_read_blob`) before the save.
+    readable: Mutex<Vec<bool>>,
 }
 
 impl Frontend for Seen {
@@ -419,12 +422,15 @@ impl Frontend for Seen {
         for change in changes {
             match change {
                 Change::MessageAdded(key) => {
-                    let attachments = store
+                    let blobs: Vec<String> = store
                         .state()
                         .messages
                         .get(key)
-                        .map_or(0, |m| m.attachments.len());
-                    self.added.lock().unwrap().push((key.clone(), attachments));
+                        .map(|m| m.attachments.iter().map(|a| a.blob_id.clone()).collect())
+                        .unwrap_or_default();
+                    let readable = blobs.iter().all(|id| store.may_read_blob(id));
+                    self.readable.lock().unwrap().push(readable);
+                    self.added.lock().unwrap().push((key.clone(), blobs.len()));
                 }
                 Change::MessageChanged(key) => self.changed.lock().unwrap().push(key.clone()),
                 _ => {}
@@ -438,7 +444,9 @@ impl Frontend for Seen {
 /// whose record already has its attachment, which the IRC front end
 /// needs: it renders a message once, when it is added
 /// (docs/design/agent-frontends.md §4). Fetched between the sync's
-/// phases, the attachment is put in the record in the second.
+/// phases, the attachment is put in the record in the second. The front
+/// ends are told of it before the save that writes it, and the user may
+/// read it then (bead mimid-hehk.67): a front end may ask for it at once.
 #[tokio::test]
 async fn a_received_message_is_added_once_with_its_attachment() {
     let dir = tempfile::tempdir().unwrap();
@@ -463,6 +471,10 @@ async fn a_received_message_is_added_once_with_its_attachment() {
         .collect();
     assert_eq!(added, [1], "one MessageAdded, with the attachment");
     assert!(!seen.changed.lock().unwrap().contains(&message));
+    assert!(
+        seen.readable.lock().unwrap().iter().all(|r| *r),
+        "an attachment the user may not read before its save"
+    );
 }
 
 /// A crash between the sync's phases, after the attachment was fetched

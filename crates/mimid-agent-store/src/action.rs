@@ -2089,7 +2089,8 @@ impl Store {
     }
 
     /// The content of `files` from the blob store, as the agent sends
-    /// them and as the message records them. Each blob is touched first,
+    /// them and as the message records them; a blob the user may not read
+    /// ([`Store::may_read_blob`]) is [`ActionError::NoSuchBlob`]. Each blob is touched first,
     /// so it is not evicted while it is sent, before the message that
     /// names it is recorded (decision mimid-1wgh.68).
     fn read_files(
@@ -2104,6 +2105,10 @@ impl Store {
         let mut outgoing = Vec::with_capacity(files.len());
         let mut attachments = Vec::with_capacity(files.len());
         for file in files {
+            // Another user's blob is no such blob (bead mimid-hehk.67).
+            if !self.may_read_blob(&file.blob_id) {
+                return Err(ActionError::NoSuchBlob(file.blob_id.clone()));
+            }
             blobs.touch(&file.blob_id, now)?;
             let content = blobs
                 .get(&file.blob_id)?
