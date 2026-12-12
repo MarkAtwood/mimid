@@ -154,6 +154,23 @@ macro_rules! message_columns {
     };
 }
 
+/// The events at or below seq `?2` that a membership of the user bound
+/// to `?1` with an id above `?3` reveals, in seq order: the second set of
+/// [`Store::projection_message_changes`]. The `room_id IN` term only
+/// restates the `EXISTS`, so that SQLite reads the new memberships' rooms
+/// through `follower_event_by_room` rather than every retained event of
+/// the provider (bead mimid-hehk.2).
+const REVEALED_BY_NEWER_MEMBERSHIPS: &str = concat!(
+    "SELECT e.message_id FROM follower_event e \
+     WHERE e.room_id IN (SELECT room_id FROM follower_member WHERE user_uri = ?1 AND id > ?3) \
+       AND e.seq <= ?2 AND EXISTS (SELECT 1 FROM follower_member n \
+       WHERE n.user_uri = ?1 AND n.room_id = e.room_id AND n.id > ?3 \
+         AND e.seq >= n.since_seq AND (n.left_seq IS NULL OR e.seq < n.left_seq)) \
+     AND ",
+    visible!(),
+    " ORDER BY e.seq"
+);
+
 async fn cursor(
     conn: &mut SqliteConnection,
     user_uri: &str,
@@ -428,20 +445,18 @@ impl Store {
         // A deletion may have taken the newest events: the follower's
         // cursor never goes back.
         current.seq = current.seq.max(since.seq);
-        let mut created: Vec<String> = sqlx::query_scalar(concat!(
-            "SELECT e.message_id FROM follower_event e \
-             WHERE e.seq <= ?2 AND EXISTS (SELECT 1 FROM follower_member n \
-               WHERE n.user_uri = ?1 AND n.room_id = e.room_id AND n.id > ?3 \
-                 AND e.seq >= n.since_seq AND (n.left_seq IS NULL OR e.seq < n.left_seq)) \
-             AND ",
-            visible!(),
-            " ORDER BY e.seq"
-        ))
-        .bind(user_uri)
-        .bind(to_sql_int(since.seq)?)
-        .bind(to_sql_int(since.member)?)
-        .fetch_all(&mut *tx)
-        .await?;
+        // With no newer membership there is nothing for the query to find,
+        // and it is the usual case of a live follow (bead mimid-hehk.2).
+        let mut created: Vec<String> = if since.member == current.member {
+            Vec::new()
+        } else {
+            sqlx::query_scalar(REVEALED_BY_NEWER_MEMBERSHIPS)
+                .bind(user_uri)
+                .bind(to_sql_int(since.seq)?)
+                .bind(to_sql_int(since.member)?)
+                .fetch_all(&mut *tx)
+                .await?
+        };
         let room = match max_changes {
             Some(max) => match max.checked_sub(created.len() as u64) {
                 Some(room) => Some(room),
@@ -483,5 +498,45 @@ impl Store {
             new_cursor,
             has_more,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Domain;
+
+    /// The query for memberships newer than the client's position reads
+    /// only their rooms' events, by `follower_event_by_room`, not the
+    /// whole follower log by seq (bead mimid-hehk.2). Oracle: SQLite's own
+    /// query plan.
+    #[tokio::test]
+    async fn newer_memberships_read_only_their_rooms() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = Domain::try_from("a.example".to_owned()).unwrap();
+        let store = Store::open(&dir.path().join("mimid.sqlite"), &domain)
+            .await
+            .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {REVEALED_BY_NEWER_MEMBERSHIPS}"
+        )))
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        store.close().await;
+        let details: Vec<&str> = plan.iter().map(|(.., detail)| detail.as_str()).collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("SEARCH e USING INDEX follower_event_by_room")),
+            "{details:#?}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|d| d.starts_with("SEARCH e USING INTEGER PRIMARY KEY")
+                    || d.starts_with("SCAN e")),
+            "{details:#?}"
+        );
     }
 }
