@@ -104,6 +104,8 @@ pub struct Multi {
     pub alice: Arc<Store>,
     pub bob: Option<Arc<Store>>,
     pub users: usize,
+    /// The users of the table the daemon could not start.
+    pub not_started: Vec<String>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
 }
@@ -115,6 +117,7 @@ impl Multi {
         let alice = Arc::clone(daemon.store_of(ALICE).expect("alice runs"));
         let bob = daemon.store_of(BOB).map(Arc::clone);
         let users = daemon.stores().count();
+        let not_started = daemon.not_started().to_vec();
         let addr = daemon.local_addr().unwrap();
         let https = daemon.https_addr();
         let irc = daemon.irc_addr();
@@ -130,6 +133,7 @@ impl Multi {
             alice,
             bob,
             users,
+            not_started,
             stop,
             task,
         }

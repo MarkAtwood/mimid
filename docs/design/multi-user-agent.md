@@ -335,6 +335,21 @@ As built (bead mimid-vc8m.6):
   a table with no enabled user is refused at start
   (`StartError::NoUsers`). A disabled row (`users.disabled`) is not run
   and its credentials are no login. The users are read at start only.
+- **A user who cannot be started** (bead mimid-hehk.101): an enabled
+  user whose agent cannot be opened at start (the hub refuses their
+  token, or there is no saved hello with the hub out of reach, as after
+  a `users add` that stopped after the row) or whose store cannot be
+  built is logged at ERROR as `agent_user_not_started` with their URI
+  and why, is not served (a login of theirs finds no routes, 401), and
+  is named in the `agent_listening` line's `not_started`
+  (`Daemon::not_started`); the others start. One person's broken
+  account is not everyone's outage. The start fails only when no user
+  starts, with the first one's error, as a configured user's failure
+  ends it; or when the hub names another user for a token, below.
+  Nothing retries the user on its own: `users enable <name>` on the
+  running daemon starts an enabled user it does not run, and, as any
+  enable whose start fails, disables the user if it fails again.
+  `users list` reads the rows and shows `enabled` for such a user.
 - **One lock, N agents.** The daemon takes the state directory's lock
   once (`StateLock::take_dir`) and opens each user's agent under it
   (`Agent::open_for_held`). Each user has its own `Agent`, `Store`,
@@ -342,7 +357,8 @@ As built (bead mimid-vc8m.6):
   its own `Credentials` over the one `Logins`, its own push
   subscriptions and its own JMAP `AgentChat`. A provider that names
   another user for one user's live-stream token stops the whole daemon,
-  as it does with one. The did:webvh log watch is the one user's, so it
+  as it does with one, and fails the start when the hello at start
+  says so. The did:webvh log watch is the one user's, so it
   runs only with a configured user.
 - **Routing, one place per front end.** The listeners are shared and a
   login picks the store: for HTTP, `http::Listener` holds one router per

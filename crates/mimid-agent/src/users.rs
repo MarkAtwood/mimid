@@ -57,7 +57,9 @@
 //!   delete-user <uri>` removes it before the name is added again. Once
 //!   the row is written the user is enrolled: a failure to make the MLS
 //!   identity or publish KeyPackages is reported, and the daemon makes
-//!   both at its next start.
+//!   both at its next start; if it cannot then either, it logs the user
+//!   as `agent_user_not_started` and serves the others (bead
+//!   mimid-hehk.101), and `users enable <name>` tries again.
 //! - `password` replaces the enrolment password only: the user's own app
 //!   passwords (made through the system Chat or `*mimid`) are kept.
 //! - Through a daemon, the command asks the address in `listen`; a
