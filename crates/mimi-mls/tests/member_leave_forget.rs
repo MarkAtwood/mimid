@@ -249,3 +249,110 @@ fn forgetting_with_another_identity_is_refused() {
         "{result:?}"
     );
 }
+
+/// alice stores bob's and carol's leave proposals; returns them.
+fn bob_and_carol_leave(group: &mut Group) -> (Vec<u8>, Vec<u8>) {
+    let bob_leave = group.bob.1.propose_self_remove(&group.bob.0).expect("bob");
+    let carol_leave = carol_leaves(group, false);
+    let (alice, alice_group) = &mut group.alice;
+    for proposal in [&bob_leave, &carol_leave] {
+        alice_group
+            .process(alice, proposal, no_components)
+            .expect("alice stores it");
+    }
+    assert_eq!(alice_group.pending_proposals().unwrap().len(), 2);
+    (bob_leave, carol_leave)
+}
+
+/// The hub dropped carol's proposal and still holds bob's (decision
+/// mimid-1wgh.378): alice discards carol's only, and her Commit then
+/// removes bob alone. Oracle: bob's own group follows the Commit
+/// (so it is valid) and finds itself removed, carol stays.
+#[test]
+fn proposals_the_hub_does_not_hold_are_discarded() {
+    let mut group = group();
+    let (bob_leave, _) = bob_and_carol_leave(&mut group);
+    let (alice, alice_group) = &mut group.alice;
+    assert_eq!(
+        alice_group
+            .discard_proposals_not_held(alice, &[&bob_leave])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        alice_group.pending_proposals().unwrap(),
+        [PendingProposal {
+            sender: Sender::Member(1),
+            removes: Some(1),
+        }]
+    );
+    // Nothing more to discard while the hub still lists bob's.
+    assert_eq!(
+        alice_group
+            .discard_proposals_not_held(alice, &[&bob_leave])
+            .unwrap(),
+        0
+    );
+    let bundle = alice_group
+        .commit(alice, &[], &[], &[], no_components)
+        .expect("alice commits bob's leave");
+    alice_group.merge_pending_commit(alice).expect("merge");
+    let (bob, bob_group) = &mut group.bob;
+    match bob_group.process(bob, &bundle.commit, no_components) {
+        Ok(Incoming::Commit(summary)) => {
+            assert!(summary.self_removed);
+            assert_eq!(summary.removed, [1]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An empty list from the hub discards every stored proposal.
+#[test]
+fn an_empty_list_discards_every_stored_proposal() {
+    let mut group = group();
+    bob_and_carol_leave(&mut group);
+    let (alice, alice_group) = &mut group.alice;
+    assert_eq!(
+        alice_group.discard_proposals_not_held(alice, &[]).unwrap(),
+        2
+    );
+    assert!(alice_group.pending_proposals().unwrap().is_empty());
+}
+
+/// An entry alice cannot read as a proposal of this epoch (garbage, a
+/// truncated or tampered proposal, a Commit) discards nothing: a stored
+/// proposal it might match cannot be told apart from a dropped one.
+#[test]
+fn an_unreadable_entry_discards_nothing() {
+    let mut group = group();
+    // A Commit of carol's in this epoch, which alice never processes.
+    let (carol, carol_group) = &mut group.carol;
+    let commit = carol_group
+        .commit(carol, &[], &[], &[], no_components)
+        .expect("carol's Commit")
+        .commit;
+    carol_group.clear_pending_commit(carol).expect("clear");
+    let (bob_leave, carol_leave) = bob_and_carol_leave(&mut group);
+    let (alice, alice_group) = &mut group.alice;
+    let mut truncated = bob_leave.clone();
+    truncated.pop();
+    let mut tampered = carol_leave.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    for (what, entry) in [
+        ("garbage", &[0u8, 1, 2][..]),
+        ("truncated", &truncated[..]),
+        ("tampered", &tampered[..]),
+        ("a Commit", &commit[..]),
+    ] {
+        let result = alice_group.discard_proposals_not_held(alice, &[&bob_leave, entry]);
+        assert!(result.is_err(), "{what}: {result:?}");
+        assert_eq!(alice_group.pending_proposals().unwrap().len(), 2, "{what}");
+    }
+    let result = group.bob.1.discard_proposals_not_held(alice, &[]);
+    assert!(
+        matches!(result, Err(MemberError::WrongIdentity)),
+        "{result:?}"
+    );
+}

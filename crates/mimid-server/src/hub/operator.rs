@@ -47,7 +47,11 @@
 //! - Members are not told of a drop, and their clients keep the dropped
 //!   proposals. A Commit that includes one is refused; a client has to
 //!   discard its cached proposals for the epoch before it can commit.
-//!   mimid's own agent does not yet (bead mimid-hehk.252).
+//!   mimid's own agent does so after its first such Commit is refused:
+//!   it fetches the epoch's pending proposals (protocol-07 §5.6) and
+//!   discards the ones not listed (decision mimid-1wgh.379), so the
+//!   first change a member makes after a drop is refused and the next
+//!   one goes through.
 
 use mimi_mls::member::AppDataUpdate;
 use mimi_mls::tls_codec::{Deserialize, Serialize};
