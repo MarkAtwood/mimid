@@ -501,6 +501,7 @@ impl Store {
             self.tend_self_rooms(&mut agent, &mut report).await;
             // Shown, then saved and acknowledged in one transaction.
             self.record(std::mem::take(&mut changes));
+            self.fetched_recorded();
             self.save_acknowledging(Some((&mut agent, receipt)))
                 .await
                 .map_err(SyncError::Save)?;
@@ -525,6 +526,7 @@ impl Store {
         drop(agent);
         if self.retry_attachments(&mut report, &mut changes).await {
             self.record(changes);
+            self.fetched_recorded();
             self.save().await.map_err(SyncError::Save)?;
         }
         let span = tracing::Span::current();

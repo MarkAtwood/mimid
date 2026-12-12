@@ -525,3 +525,99 @@ async fn a_crash_between_the_phases_redelivers_without_a_second_blob() {
     assert_eq!(blobs_on_disk(dir.path()), 1);
     assert_eq!(bob.pending_attachments(), 0);
 }
+
+/// Bead mimid-hehk.66 (regression): a blob a sync has fetched between its
+/// phases, and no saved record names yet, outlives a save meanwhile that
+/// deletes a chat holding the same file. Before, that save took what is in
+/// use from the records alone, and the blob, stored before the chat was
+/// deleted, went; the sync then saved a message naming a missing blob.
+///
+/// Oracle: the blob store's file, read after the deleting save, and the
+/// message's attachments after the sync.
+#[tokio::test]
+async fn a_blob_fetched_and_not_yet_saved_outlives_a_deleted_chat_that_held_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, _) = alice_with_bob(&server, dir.path(), &bob).await;
+    // A second room, holding the file first.
+    let other = alice.host_room(&HostOptions::named("s")).await.unwrap();
+    alice.invite(&other, BOB).await.unwrap();
+    let mut watch = server.changes.watch(&bob);
+    let other_key = watch
+        .until("bob to join the second room", async || {
+            bob.sync().await.unwrap();
+            match bob.state().room_of_uri(&other) {
+                Some(key) => Outcome::Ready(key.clone()),
+                None => Outcome::Waiting,
+            }
+        })
+        .await;
+    alice
+        .send_message(&other, "first copy", &[file(b"shared")])
+        .await
+        .unwrap();
+    let first_copy = sync_until_stored(&server, &bob, "first copy").await;
+    let shared = bob.state().messages[&first_copy].attachments[0]
+        .blob_id
+        .clone();
+
+    // The same file again in the first room, then another: the fetch of
+    // the second is held, so the sync waits between its phases with the
+    // shared file stored again and no record naming it yet.
+    let mut first = bob.provider().hold_next(OpKind::FetchAsset);
+    alice
+        .send_message(&uri, "second copy", &[file(b"shared"), file(b"other")])
+        .await
+        .unwrap();
+    let syncing: Syncing = tokio::spawn({
+        let bob = Arc::clone(&bob);
+        let mut watch = server.changes.watch(&bob);
+        async move {
+            loop {
+                let report = bob.sync().await?;
+                if message_of(&bob, "second copy").is_some() {
+                    return Ok(report);
+                }
+                watch.again("bob to store the second copy").await;
+            }
+        }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, first.reached())
+        .await
+        .expect("the sync to fetch the shared file");
+    let mut second = bob.provider().hold_next(OpKind::FetchAsset);
+    first.release();
+    tokio::time::timeout(ANSWERS_WITHIN, second.reached())
+        .await
+        .expect("the sync to fetch the other file");
+
+    let forgotten = bob.forget_room(&other_key).await.expect("the second room");
+    assert!(forgotten.removed.blobs.contains(&shared), "{forgotten:?}");
+    bob.save().await.unwrap();
+    assert!(
+        bob.blobs().unwrap().get(&shared).unwrap().is_some(),
+        "the deleting save took the blob the sync had fetched"
+    );
+
+    second.release();
+    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+        .await
+        .expect("the sync")
+        .unwrap()
+        .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let message = message_of(&bob, "second copy").expect("the message");
+    let attachments = bob.state().messages[&message].attachments.clone();
+    assert_eq!(attachments.len(), 2);
+    for attachment in &attachments {
+        assert!(
+            bob.blobs()
+                .unwrap()
+                .get(&attachment.blob_id)
+                .unwrap()
+                .is_some(),
+            "{attachment:?}"
+        );
+    }
+}

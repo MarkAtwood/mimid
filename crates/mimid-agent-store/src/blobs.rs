@@ -30,7 +30,10 @@
 //! The attachments of a chat deleted here are deleted at once
 //! ([`BlobStore::delete_if_unreferenced`], through
 //! [`crate::Store::delete_blobs`]), except the user's own uploads younger
-//! than [`MIN_UNREFERENCED_AGE`] (docs/design/agent-frontends.md §7.9).
+//! than [`MIN_UNREFERENCED_AGE`] (docs/design/agent-frontends.md §7.9),
+//! and except a blob a sync has fetched that no saved record names yet:
+//! the sync holds it as in use until its save, for every store in the
+//! process that opens this directory (bead mimid-hehk.66).
 //!
 //! # Limitations
 //!
@@ -44,8 +47,11 @@
 //!   thread.
 //! - A blob read back is checked against its id; a file changed on disk is
 //!   an error, not repaired.
+//! - The holds of fetched blobs are known only within one process, by the
+//!   directory's path as each store was opened with: another process, or
+//!   a store that names the directory by another path, does not see them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 #[cfg(unix)]
@@ -84,6 +90,43 @@ const ID_PREFIX: char = 's';
 
 /// Distinguishes the temporary files of concurrent writes.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// The blobs held by a [`Held`], by path, with how many holds each has:
+/// those a sync fetched that no saved record names yet. Process-wide,
+/// since every user's store in the daemon opens the shared directory on
+/// its own (bead mimid-hehk.66).
+///
+/// ponytail: one global lock and a scan of every hold per
+/// [`BlobStore::held`]; there are at most a round's attachments per user.
+/// A process outside the daemon (`mimid-agent users remove`) cannot see
+/// them, and keeps young files by [`MIN_UNREFERENCED_AGE`] instead.
+static HELD: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+/// Locks [`HELD`].
+fn held_map() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, usize>> {
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps one blob counted as in use ([`BlobStore::held`]) until dropped:
+/// what [`BlobStore::put_held`] gives with a blob a record will name only
+/// once it is saved.
+#[derive(Debug)]
+pub(crate) struct Held {
+    path: PathBuf,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut held = held_map();
+        if let Some(count) = held.get_mut(&self.path) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.path);
+            }
+        }
+    }
+}
 
 /// Why the blob store failed.
 #[derive(Debug, thiserror::Error)]
@@ -304,6 +347,41 @@ impl BlobStore {
         self.write(content, SystemTime::now())
     }
 
+    /// [`BlobStore::put`], with the blob held ([`BlobStore::held`]) until
+    /// the [`Held`] is dropped: for a received attachment, which a record
+    /// names only from the save after it is stored (bead mimid-hehk.66).
+    ///
+    /// Held before it is written, so a deletion that missed the hold
+    /// began before the write and finds the file's time later than its
+    /// cut-off ([`BlobStore::delete_if_unreferenced`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`BlobStore::put`]; the hold is then dropped.
+    pub(crate) fn put_held(&self, content: &[u8]) -> Result<(BlobInfo, Held), BlobError> {
+        if content.len() > MAX_ATTACHMENT_LEN {
+            return Err(BlobError::TooLarge { len: content.len() });
+        }
+        let sha256: [u8; 32] = Sha256::digest(content).into();
+        let path = self.dir.join(blob_id(&sha256));
+        *held_map().entry(path.clone()).or_default() += 1;
+        let held = Held { path };
+        let _writing = self.lock();
+        Ok((self.write_digest(content, sha256, SystemTime::now())?, held))
+    }
+
+    /// The ids of this directory's blobs held now ([`BlobStore::put_held`]),
+    /// by any store in this process: blobs a sync fetched that no saved
+    /// record names yet, which a deletion counts as in use
+    /// (`Store::blobs_in_use`).
+    pub(crate) fn held(&self) -> BTreeSet<String> {
+        held_map()
+            .keys()
+            .filter(|path| path.parent() == Some(self.dir.as_path()))
+            .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+            .collect()
+    }
+
     /// Stores `content` uploaded at `now` as an unreferenced blob, and
     /// returns its id, size and digest. `referenced` is every blob id a
     /// stored object names. If the unreferenced blobs would then exceed
@@ -455,7 +533,17 @@ impl BlobStore {
         if content.len() > MAX_ATTACHMENT_LEN {
             return Err(BlobError::TooLarge { len: content.len() });
         }
-        let sha256: [u8; 32] = Sha256::digest(content).into();
+        self.write_digest(content, Sha256::digest(content).into(), now)
+    }
+
+    /// [`BlobStore::write`] of `content`, at most [`MAX_ATTACHMENT_LEN`]
+    /// octets, whose SHA-256 is `sha256`. The caller holds the lock.
+    fn write_digest(
+        &self,
+        content: &[u8],
+        sha256: [u8; 32],
+        now: SystemTime,
+    ) -> Result<BlobInfo, BlobError> {
         let id = blob_id(&sha256);
         let info = BlobInfo {
             id: BlobId(id.clone()),
@@ -956,6 +1044,33 @@ mod tests {
         let far = SystemTime::now() + mins(24 * 60);
         store.put_upload(b"", &referenced, far).unwrap();
         assert!(stray.exists());
+    }
+
+    /// Bead mimid-hehk.66: a hold counts for every store open on the
+    /// directory (each user's store in the daemon opens its own), none
+    /// on another, and lasts until its last guard is dropped.
+    #[test]
+    fn a_held_blob_is_held_for_every_store_on_its_directory_until_dropped() {
+        let (_other_dir, other) = store();
+        let (dir, store) = store();
+        let same = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let (info, first) = store.put_held(b"held").unwrap();
+        let id = BTreeSet::from([info.id.to_string()]);
+        assert!(has(&store, &info));
+        assert_eq!(same.held(), id);
+        assert!(other.held().is_empty());
+        let (_, second) = same.put_held(b"held").unwrap();
+        drop(first);
+        assert_eq!(store.held(), id, "one guard left");
+        drop(second);
+        assert!(store.held().is_empty());
+        // A refused put holds nothing.
+        let too_large = vec![0; MAX_ATTACHMENT_LEN + 1];
+        assert!(matches!(
+            store.put_held(&too_large),
+            Err(BlobError::TooLarge { .. })
+        ));
+        assert!(store.held().is_empty());
     }
 
     /// Oracle: docs/design/agent-frontends.md §7.9 and RFC 8620 §6: a
