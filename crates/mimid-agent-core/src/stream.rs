@@ -949,6 +949,12 @@ struct FailPoints {
 /// ([`keep`]), as [`Stream::reconnections`] lists them, so a test can
 /// time the delays from the loss the task saw rather than from when it
 /// cut the connection, and wait for the loss to be seen.
+///
+/// A loss is listed only if the task looks before a sync has opened a
+/// new connection: a call made while the connection is down opens one at
+/// once, and if it does so first, the task finds a live connection and
+/// has nothing to pace. A test that waits for a `Lost` keeps the stream
+/// refused until it has seen one.
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -962,7 +968,8 @@ pub enum Reconnection {
     },
     /// A delay ran out and the sync was woken.
     Woke {
-        /// When.
+        /// When, read before the sync was woken: whatever the sync it
+        /// woke did came after this.
         at: tokio::time::Instant,
         /// The delay drawn before it is woken again, if the connection
         /// stays down.
@@ -1274,12 +1281,15 @@ async fn keep(link: Arc<Link>) {
                 if link.closed.load(Ordering::SeqCst) {
                     return;
                 }
+                // Read before the wake, so that whatever the sync it wakes
+                // does comes after `now` (the test's `Woke` step), however
+                // late this task runs again (bead mimid-hehk.262).
+                let now = tokio::time::Instant::now();
                 // The sync this wakes opens the connection, or learns it
                 // cannot; while it stays down, again after the next delay.
                 link.wake.notify_one();
                 failures = failures.saturating_add(1);
                 let next = RECONNECT.delay(failures, None);
-                let now = tokio::time::Instant::now();
                 due = now + next;
                 #[cfg(feature = "fail-points")]
                 link.points.reconnected(Reconnection::Woke { at: now, next });

@@ -132,6 +132,17 @@ async fn start(
     (daemon, live, passwords)
 }
 
+/// `live` serving at a port of its own choosing, for a daemon started
+/// after the one it names has stopped: that one's port was let go when
+/// it stopped, and another test may have bound it since (bead
+/// mimid-hehk.262). A command run with `live` afterwards does not reach
+/// the new daemon.
+fn anywhere(live: &Config) -> Config {
+    let mut config = live.clone();
+    config.listen = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    config
+}
+
 fn tenant(dir: &Path, name: &str) -> Tenant {
     mimid_agent_core::users::named_at(&database(dir), name)
         .unwrap()
@@ -382,7 +393,7 @@ async fn another_users_rows_are_untouched() {
         Err(UsersError::NoSuchUser(name)) if name == "bob"
     ));
 
-    let daemon = Multi::start(&live).await;
+    let daemon = Multi::start(&anywhere(&live)).await;
     until_probe("bob's Removes committed", &daemon.alice, || async {
         (at_hub(&server, &shared).await.0 == [ALICE]).then_some(())
     })
@@ -726,7 +737,7 @@ async fn an_enable_while_a_removal_is_under_way_is_refused() {
             ),
             "{edit:?}"
         );
-        let again = Multi::start(&live).await;
+        let again = Multi::start(&anywhere(&live)).await;
         assert_eq!(again.users, 1);
 
         faulty.go.notify_one();
