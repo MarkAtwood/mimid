@@ -16,6 +16,9 @@
 //!   room bob makes with her arrives at the hub; bob is unaffected;
 //!   `users enable alice` then lets her log in, and her sync picks up
 //!   that room;
+//! - `users disable alice` whose client goes away while the daemon waits
+//!   to let her go: the command still runs to its end, and the daemon
+//!   holds nothing of hers (bead mimid-hehk.96);
 //! - `users password` through the daemon: the old password fails, the
 //!   new one works;
 //! - the endpoint's one check: no credential, a wrong token, an app
@@ -241,6 +244,54 @@ async fn a_user_disabled_is_let_go_at_once_and_enabled_again() {
         Err(UsersError::NoSuchUser(name)) if name == "carol"
     ));
     drop((alice_irc, bob_irc, bob_events));
+    daemon.stop().await;
+}
+
+/// A `users disable` whose client goes away mid-command (Ctrl-C of the
+/// CLI) still runs to its end (bead mimid-hehk.96): the daemon lets the
+/// user go, so nothing of the daemon's keeps alice's loops running.
+///
+/// The hold is a guard of alice's own: the daemon's stop waits for it,
+/// and its `closed` is the event that the command is under way. The
+/// client then half-closes; hyper, which takes EOF as the connection's
+/// end, closes the socket, and that EOF at the client is the event that
+/// the request's handler was dropped. Only then is the guard let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disable_whose_client_goes_away_still_lets_the_user_go() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, live, _) = start(dir.path(), &["alice", "bob"], "").await;
+    let guard = daemon.alice.connections().hold().unwrap();
+
+    let body = r#"{"name":"alice"}"#;
+    let request = format!(
+        "POST /mimid/users/disable HTTP/1.1\r\nHost: {}\r\n\
+         Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        daemon.addr,
+        daemon.token().trim(),
+        body.len(),
+    );
+    let mut client = tokio::net::TcpStream::connect(daemon.addr).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    // The daemon has begun the stop: it waits for the guard now.
+    guard.closed().await;
+    // The client goes away; the server's end of the socket is the event
+    // that hyper dropped the handler.
+    client.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    let _ = client.read_to_end(&mut rest).await;
+    assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+    drop(guard);
+
+    // A second disable waits its turn behind the first, so once it
+    // returns the first has run to its end, or was cut short.
+    run(&live, &["disable", "alice"]).await.unwrap();
+    assert_eq!(
+        Arc::strong_count(&daemon.alice),
+        1,
+        "alice's loops still run, though the table says she is disabled"
+    );
     daemon.stop().await;
 }
 

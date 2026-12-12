@@ -644,7 +644,12 @@ As built (bead mimid-vc8m.7.2; the daemon's `Roster`, mimid-agent's
   admitted with), and one shared list of every store (attachment links,
   the reload). `Roster` is the one place that adds a user to all of
   them or takes one out of all, under an async mutex held for the whole
-  command, so commands apply one at a time. Each user has a stop of its
+  command, so commands apply one at a time. The endpoint runs each
+  command on a task of its own (`users::to_the_end`), so a client that
+  goes away mid-command (Ctrl-C of the CLI, which makes hyper drop the
+  handler) loses only the answer: a change cut short would have left a
+  user out of the list with its loops still running, or served but not
+  in the list (bead mimid-hehk.96). Each user has a stop of its
   own, raised by the daemon's, which ends its runner, change feed,
   chatPush and IRC Web Push tasks; a user started later is built as at
   start, with the invite setting a reload may have changed.

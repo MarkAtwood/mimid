@@ -172,7 +172,9 @@ pub(crate) struct Roster {
     sync_interval: Duration,
     key_packages: u32,
     /// The users running, once the daemon serves. Held across a whole
-    /// change, so the operator's commands apply one at a time.
+    /// change, so the operator's commands apply one at a time. A change
+    /// cut short leaves this list wrong, so its callers run each on a
+    /// task of its own (`users::to_the_end`; bead mimid-hehk.96).
     running: tokio::sync::Mutex<Vec<User>>,
 }
 
