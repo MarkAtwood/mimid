@@ -103,11 +103,25 @@
 //!
 //! Then, for the request as a whole:
 //!
-//! 10. Room policy must allow its proposals together with the pending
+//! 10. Its proposals and the pending ones must make a list a Commit can
+//!     carry (RFC 9420 §12.2), as
+//!     [`Observer::check_stored_proposals`](mimi_mls::observer::Observer::check_stored_proposals)
+//!     judges it: no two Update, Remove or SelfRemove proposals for one
+//!     leaf (OpenMLS's committer would leave one out, and the Commit be
+//!     refused for omitting it), a ReInit only alone, no key of an Add or
+//!     Update already in the tree or in another proposal, and with the
+//!     `did_webvh` rules enforced each Update a successor of the leaf it
+//!     replaces.
+//! 11. Room policy must allow its proposals together with the pending
 //!     ones ([`policy::authorize_pending`]): one participant-list change
-//!     per user, and an Add of a client of an unlisted user only with its
-//!     proposer's list addition of the user.
-//! 11. In one transaction the request is logged, every proposal is stored
+//!     per user, an Add of a client of an unlisted user only with its
+//!     proposer's list addition of the user, no `roles_list` or
+//!     `preauth_list` update with a participant change it may not share a
+//!     Commit with, and the room as they leave it within `max_clients`,
+//!     `multi_device`, `max_users` and every role's minimum and maximum
+//!     participants (room-policy-04 §5, §8.1.1, §8.1.2), unless the pending
+//!     ones alone already break one (decision mimid-1wgh.377).
+//! 12. In one transaction the request is logged, every proposal is stored
 //!     as pending with its `hub_accepted_time`, and one FanoutMessage
 //!     carrying them all, as received, is enqueued for the member domains
 //!     and the origin (protocol-07 §5.5).
@@ -158,13 +172,25 @@
 //!   ([`Hub::close_room`]; decision mimid-1wgh.374), which keeps its rows
 //!   and answers every later request for it as for a room not hosted
 //!   here. This is how a room ends that its creator left after an invite
-//!   was refused.
+//!   was refused. It is reached only where the leaves keep every role's
+//!   minimums: in a room with a role whose
+//!   `minimum_active_participants_constraint` is above zero, the last
+//!   member's leave is refused on arrival (step 11), so the room keeps a
+//!   member and is never logged abandoned; its last members cannot leave,
+//!   and the operator closes it the same way.
 //! - A proposal is judged with the epoch's pending ones only by the checks
-//!   above. Others that no Commit could include are still accepted and
-//!   stop the room's Commits until an operator steps in: two Removes of one
-//!   leaf, an Update with a Remove of its leaf, an Update reusing an
-//!   encryption key, Adds past `max_clients` (bead mimid-hehk.46, its
-//!   later steps).
+//!   above. A room already outside a limit of step 11 before the request
+//!   (a role's minimum not yet met at creation, say) is not refused a
+//!   proposal for it; its Commits are still held to the limit (decision
+//!   mimid-1wgh.377). There is no operator command yet to drop pending
+//!   proposals (bead mimid-hehk.46, step 3). Proposals stored before
+//!   these checks existed are not judged again at restart: a room whose
+//!   stored ones break a rule of step 10 cannot commit them, and now
+//!   refuses every new proposal too.
+//! - The hub's own removal of a user ([`Hub::remove_user`], and the
+//!   room-policy-04 §5 cascade) goes through the same checks, so it is
+//!   refused where it would take a role below its minimum, or where the
+//!   user's leave is already pending.
 //! - The hub never staples proposals to an external Commit (decision
 //!   mimid-1wgh.6.4), so `externalProposals` in its fanout is always
 //!   empty.
@@ -1226,7 +1252,7 @@ fn welcome_fanout(
     .map_err(HubError::Encode)
 }
 
-/// Runs the proposal steps 3 to 10 of the module documentation.
+/// Runs the proposal steps 3 to 11 of the module documentation.
 fn stage_proposals(
     hub: &Hub,
     room: &mut Room,
@@ -1424,7 +1450,22 @@ fn stage_proposals(
         });
     }
     // protocol-07 §2: the next Commit must include these with the pending
-    // ones (decision mimid-1wgh.6.5); bead mimid-hehk.46.
+    // ones (decision mimid-1wgh.6.5), so the list they make must be one a
+    // Commit can carry (RFC 9420 §12.2; bead mimid-hehk.46).
+    if let Err(error) = room.observer.check_stored_proposals(&room.mls_store) {
+        tracing::debug!(
+            room_id,
+            error = &error as &dyn std::error::Error,
+            "proposal refused with the pending proposals"
+        );
+        return refuse_with(
+            room_id,
+            "a proposal is not valid MLS",
+            Reason::of_mls(&error),
+            &error,
+            true,
+        );
+    }
     if let Err(denied) = policy::authorize_pending(&state, &room.policy_pending, &policy_pending) {
         tracing::debug!(
             room_id,

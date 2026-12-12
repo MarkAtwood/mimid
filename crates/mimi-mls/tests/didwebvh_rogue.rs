@@ -511,6 +511,63 @@ fn a_forked_credential_is_not_a_successor() {
     });
 }
 
+/// Bead mimid-hehk.89: the rogue sends, on its own, an Update whose leaf
+/// carries the forked credential. Verified alone it is a valid log
+/// ([`Observer::process_proposal`] stores it), but every Commit including
+/// it fails as `a_forked_credential_is_not_a_successor` does, which
+/// [`Observer::check_stored_proposals`] finds before any Commit. A
+/// proposal of the rogue's current credential passes it.
+#[test]
+fn a_standalone_update_that_is_not_a_successor_is_found() {
+    for successor in [true, false] {
+        let mut room = room();
+        let mut fork = AliceLog {
+            log: room.alice.log.prefix(1).expect("v1"),
+            key: UpdateKey::from_seed(&[0x41; 32]),
+        };
+        fork.set(&[room.rogue.public_key()]);
+        let credential = if successor {
+            room.alice.credential()
+        } else {
+            fork.credential()
+        };
+        let proposal = {
+            let Rogue {
+                provider,
+                signer,
+                group,
+            } = &mut room.rogue;
+            let leaf = LeafNodeParameters::builder()
+                .with_credential_with_key(CredentialWithKey {
+                    credential: openmls_credential(&credential),
+                    signature_key: signer.to_public_vec().into(),
+                })
+                .build();
+            let (message, _) = group
+                .as_mut()
+                .expect("joined")
+                .propose_self_update(&*provider, signer, leaf)
+                .expect("OpenMLS builds the proposal");
+            message.tls_serialize_detached().expect("encode")
+        };
+        room.hub
+            .process_proposal(&room.hub_store, &proposal)
+            .expect("valid on its own");
+        let checked = room.hub.check_stored_proposals(&room.hub_store);
+        if successor {
+            checked.expect("a successor");
+        } else {
+            assert!(
+                matches!(
+                    checked,
+                    Err(ObserverError::DidWebvh(DidWebvhError::NotASuccessor))
+                ),
+                "{checked:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn adding_a_ghost_device_is_refused() {
     let mut room = room();

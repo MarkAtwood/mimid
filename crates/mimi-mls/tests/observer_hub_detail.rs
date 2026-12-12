@@ -692,3 +692,92 @@ fn random_arrays_differ() {
     let b: [u8; 32] = label::random_array().expect("random");
     assert_ne!(a, b);
 }
+
+/// What the pinned OpenMLS does when two proposals in one epoch apply to
+/// the same leaf (RFC 9420 §12.2: "multiple Update and/or Remove proposals
+/// that apply to the same leaf" make the list invalid, and the committer
+/// "SHOULD prefer any Remove received"), as bead mimid-hehk.46 asked to
+/// establish. The committer is a mimi-mls Member (an OpenMLS `MlsGroup`,
+/// which the agents commit with); the hub's view is the Observer.
+///
+/// OpenMLS's committer keeps one of the two, the Remove, and leaves the
+/// other out of the Commit, which the Observer accepts as valid. So a hub
+/// that requires every pending proposal in the next Commit (protocol-07
+/// §2) refuses every Commit once both are pending, and
+/// [`Observer::check_stored_proposals`] finds the second when it is
+/// stored, so the hub can refuse it on arrival.
+#[test]
+fn openmls_committer_keeps_one_proposal_per_leaf() {
+    use mimi_mls::member::Member;
+    use mimi_mls::{Identity, KeyPackageKind};
+    let member = |name: &[u8]| Identity::generate(name, Store::open_in_memory().expect("store"));
+    for case in ["two Removes", "an Update and a Remove"] {
+        let alice = member(ALICE).expect("alice");
+        let bob = member(BOB).expect("bob");
+        let carol = member(CAROL).expect("carol");
+        let mut alice_group = Member::create(&alice, b"group", &[], &[]).expect("create");
+        let bundle = alice_group
+            .commit(
+                &alice,
+                &[
+                    &bob.key_package(KeyPackageKind::OneTime).expect("bob"),
+                    &carol.key_package(KeyPackageKind::OneTime).expect("carol"),
+                ],
+                &[],
+                &[],
+                no_components,
+            )
+            .expect("adds");
+        alice_group.merge_pending_commit(&alice).expect("merge");
+        let tree = alice_group.ratchet_tree().expect("tree");
+        let welcome = bundle.welcome.expect("Welcome");
+        let mut bob_group = Member::join_welcome(&bob, &welcome, Some(&tree))
+            .expect("bob")
+            .member;
+        let mut carol_group = Member::join_welcome(&carol, &welcome, Some(&tree))
+            .expect("carol")
+            .member;
+        let store = Store::open_in_memory().expect("store");
+        let ObserverStart { mut observer, .. } =
+            Observer::from_group_info(&store, &bundle.group_info, Some(&tree)).expect("hub");
+        let bob_leaf = 1;
+        // bob's own proposal for his leaf, then carol's Remove of it.
+        let first = match case {
+            "two Removes" => bob_group
+                .propose_remove(&bob, bob_leaf)
+                .expect("bob's Remove"),
+            _ => bob_group
+                .propose_credential_update(&bob)
+                .expect("bob's Update"),
+        };
+        let second = carol_group
+            .propose_remove(&carol, bob_leaf)
+            .expect("carol's Remove");
+        let mut references = Vec::new();
+        for (index, proposal) in [&first, &second].into_iter().enumerate() {
+            let detail = observer.process_proposal(&store, proposal).expect("stored");
+            references.push(reference(&detail).expect("by reference"));
+            // The check a hub runs to refuse the second on arrival.
+            let checked = observer.check_stored_proposals(&store);
+            assert_eq!(
+                checked.is_err(),
+                index == 1,
+                "{case}, proposal {index}: {checked:?}"
+            );
+            alice_group
+                .process(&alice, proposal, no_components)
+                .expect("alice stores it");
+        }
+        let commit = alice_group
+            .commit(&alice, &[], &[], &[], no_components)
+            .expect("OpenMLS builds the Commit")
+            .commit;
+        let detail = stage(&mut observer, &store, &commit);
+        let included: Vec<Vec<u8>> = detail.proposals.iter().filter_map(reference).collect();
+        assert_eq!(
+            included,
+            [references[1].clone()],
+            "{case}: carol's Remove only"
+        );
+    }
+}

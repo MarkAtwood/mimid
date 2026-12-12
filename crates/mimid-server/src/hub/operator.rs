@@ -68,7 +68,10 @@ impl Hub {
     /// Removes `user` from the hosted room `room_id`, or with `ban` bans
     /// them (role 1), by the hub's own proposals: see the module docs.
     /// Returns the TLS-encoded `UpdateRoomResponse` the hub gave its own
-    /// proposals, as [`Hub::update`] does.
+    /// proposals, as [`Hub::update`] does. They are judged as any member's
+    /// are, so the answer is `notAllowed` where the removal would take a
+    /// role below its minimum (room-policy-04 §8.1.2; decision
+    /// mimid-1wgh.377) or the user's leave is already pending.
     ///
     /// # Errors
     ///

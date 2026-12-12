@@ -28,6 +28,12 @@
 //!   standalone Add and Update proposals, and the tree given to
 //!   [`Observer::from_group_info`] are refused if a leaf misses a required
 //!   component (decisions mimid-krmn.6, mimid-krmn.7).
+//! - [`Observer::process_proposal`] validates a standalone proposal alone.
+//!   The rules RFC 9420 §12.2 sets for a Commit's proposal list, and the
+//!   key uniqueness OpenMLS checks a Commit for, are judged over the
+//!   stored proposals only by [`Observer::check_stored_proposals`], which
+//!   the caller runs; written out here, since OpenMLS's own check is not
+//!   public, so it can drift from OpenMLS's.
 //! - PrivateMessages cannot be processed; the hub forwards them unread.
 //! - A SemiPrivateMessage is read only by [`Observer::process_as`];
 //!   [`Observer::process_proposal`] takes PublicMessages alone. As for a
@@ -388,6 +394,11 @@ pub enum ObserverError {
     /// A structure could not be TLS-encoded.
     #[error("cannot encode an MLS structure")]
     Encode(#[source] ErrorSource),
+    /// The proposals stored in this epoch make every Commit that includes
+    /// them all invalid (RFC 9420 §12.2), for the reason given
+    /// ([`Observer::check_stored_proposals`]).
+    #[error("the pending proposals cannot all be committed: {0}")]
+    ProposalListInvalid(&'static str),
     /// The draft-atwood-mls-didwebvh-credential-00 rules refused the input
     /// (see [`Observer::enforce_did_webvh`]). The group state is unchanged.
     #[error("refused by the did_webvh rules")]
@@ -1205,6 +1216,135 @@ impl Observer {
         }
         let mut members = self.group.members().peekable();
         Ok(members.peek().is_some() && members.all(|member| removed.contains(&member.index.u32())))
+    }
+
+    /// Checks the proposals stored in this epoch as the validation of a
+    /// Commit that includes them all by reference would, for the rules a
+    /// standalone proposal is not checked by when it arrives (bead
+    /// mimid-hehk.46; RFC 9420 §12.2):
+    ///
+    /// - no two Update, Remove or SelfRemove proposals apply to one leaf
+    ///   ("multiple Update and/or Remove proposals that apply to the same
+    ///   leaf"). OpenMLS's committer keeps one of them and leaves the
+    ///   other out, so a Commit cannot include both;
+    /// - a ReInit is the only proposal ("a ReInit proposal together with
+    ///   any other proposal");
+    /// - the keys that must be unique: the signature keys of Adds against
+    ///   each other and the members a Remove among them does not remove,
+    ///   the encryption keys of Adds and Updates against each other and
+    ///   those members, and the init keys of Adds against each other and
+    ///   every encryption key. This is OpenMLS's own Commit check
+    ///   (`validate_key_uniqueness`, ValSem101 to ValSem104 and ValSem110),
+    ///   which is not public, written out over the same sets;
+    /// - while the `did_webvh` rules are enforced, each Update's leaf is a
+    ///   valid successor of the leaf it replaces, as a Commit's leaves are.
+    ///
+    /// A hub that requires every stored proposal in the next Commit
+    /// (protocol-07 §2) calls this after storing new ones, and drops them
+    /// if it fails.
+    ///
+    /// # Errors
+    ///
+    /// [`ObserverError::ProposalListInvalid`] for a broken list rule,
+    /// [`ObserverError::DidWebvh`] for an Update that is not a successor,
+    /// and [`ObserverError::Merge`] if the proposals cannot be read from
+    /// `store`.
+    pub fn check_stored_proposals(&self, store: &Store) -> Result<(), ObserverError> {
+        let queued = self
+            .group
+            .queued_proposals(store.provider().storage())
+            .map_err(|e| ObserverError::Merge(e.into()))?;
+        let invalid = |rule| Err(ObserverError::ProposalListInvalid(rule));
+        if queued.len() > 1
+            && queued
+                .iter()
+                .any(|(_, queued)| matches!(queued.proposal(), OpenMlsProposal::ReInit(_)))
+        {
+            return invalid("a ReInit with another proposal");
+        }
+        let mut touched = std::collections::HashSet::new();
+        let mut removed = std::collections::HashSet::new();
+        for (_, queued) in &queued {
+            let leaf = match (queued.proposal(), queued.sender()) {
+                (OpenMlsProposal::Remove(remove), _) => {
+                    removed.insert(remove.removed());
+                    remove.removed()
+                }
+                (
+                    OpenMlsProposal::Update(_) | OpenMlsProposal::SelfRemove,
+                    openmls::prelude::Sender::Member(index),
+                ) => *index,
+                _ => continue,
+            };
+            if !touched.insert(leaf) {
+                return invalid("two Update or Remove proposals for one leaf");
+            }
+        }
+        let mut signature_keys = std::collections::HashSet::new();
+        let mut encryption_keys = std::collections::HashSet::new();
+        let mut init_keys = std::collections::HashSet::new();
+        for member in self.group.members() {
+            if !removed.contains(&member.index) {
+                signature_keys.insert(member.signature_key);
+                encryption_keys.insert(openmls::treesync::EncryptionKey::from(
+                    member.encryption_key,
+                ));
+            }
+        }
+        let adds = queued
+            .iter()
+            .filter_map(|(_, queued)| match queued.proposal() {
+                OpenMlsProposal::Add(add) => Some(add.key_package()),
+                _ => None,
+            });
+        for key_package in adds.clone() {
+            if !signature_keys.insert(key_package.leaf_node().signature_key().as_slice().to_vec()) {
+                return invalid("a signature key is not unique");
+            }
+        }
+        let new_encryption_keys = adds
+            .clone()
+            .map(|key_package| key_package.leaf_node().encryption_key().clone())
+            .chain(
+                queued
+                    .iter()
+                    .filter_map(|(_, queued)| match queued.proposal() {
+                        OpenMlsProposal::Update(update) => {
+                            Some(update.leaf_node().encryption_key().clone())
+                        }
+                        _ => None,
+                    }),
+            );
+        for key in new_encryption_keys {
+            if !encryption_keys.insert(key) {
+                return invalid("a encryption key is not unique");
+            }
+        }
+        for key_package in adds {
+            let key =
+                openmls::treesync::EncryptionKey::from(key_package.hpke_init_key().key().clone());
+            if encryption_keys.contains(&key) || !init_keys.insert(key) {
+                return invalid("a init key is not unique");
+            }
+        }
+        if let Some(code_points) = self.did_webvh {
+            for (_, queued) in &queued {
+                if let (OpenMlsProposal::Update(update), openmls::prelude::Sender::Member(index)) =
+                    (queued.proposal(), queued.sender())
+                    && let Some(old) = self.group.leaf(*index)
+                {
+                    crate::didwebvh::check_update_successor(
+                        code_points,
+                        crate::didwebvh::shared(),
+                        old,
+                        update.leaf_node(),
+                        *index,
+                    )
+                    .map_err(ObserverError::DidWebvh)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The current members whose credential is `did_webvh`, as (leaf index,
