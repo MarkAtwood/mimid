@@ -1054,7 +1054,12 @@ step runs the full check list in AGENTS.md before its commit.
       `queued`; bead mimid-7n7n.30); an unban so refused brings its ban
       record back as it was, reason and all, when the sync finds the
       room still holds the user banned. Other refused Commits changed no
-      record and change none.
+      record and change none. While a room's entry waits, the agent
+      builds no other Commit for that room: the new one would go ahead
+      of the waiting one, which may be a Commit the hub accepted and
+      which is still pending in the group (bead mimid-hehk.90). Such a
+      change fails until the sync has sent the waiting entry, and
+      `Store::change_members` stops at its first queued change.
     - Restart, or a lost answer. `Agent::receive` first sends every entry
       again, oldest first, with the same bytes; it never encrypts again,
       which would use a ratchet generation twice or skip one. The provider

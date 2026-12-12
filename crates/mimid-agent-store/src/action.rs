@@ -228,6 +228,20 @@ fn update_outcome(result: Result<(), AgentError>) -> Result<Outcome, AgentError>
     }
 }
 
+/// Fails, when a change of [`Store::change_members`] was queued
+/// (`outcome`), before the next change in `uri`: its Commit could not go
+/// until the queued one has (bead mimid-hehk.90), and an invite would
+/// first use up one of the invitee's KeyPackages.
+fn after_queued(outcome: Outcome, uri: &str) -> Result<(), ActionError> {
+    if outcome == Outcome::Queued {
+        return Err(ActionError::Agent(AgentError::Invalid(format!(
+            "a change to {uri} is queued until the provider can be reached; the changes after \
+             it were not made"
+        ))));
+    }
+    Ok(())
+}
+
 /// Why a write was not made. Nothing was sent, except where a variant
 /// says otherwise.
 #[derive(Debug, thiserror::Error)]
@@ -1231,7 +1245,11 @@ impl Store {
     /// one stay made. A change the agent queued is not an error: the
     /// result is then [`Outcome::Queued`], and the records change when
     /// the sync reads it back; a leave leaves the room's record active
-    /// until then.
+    /// until then. A change after a queued one is not made, nor tried:
+    /// the agent builds no Commit for a room while one waits in its outbox
+    /// (bead mimid-hehk.90). The call then fails with
+    /// [`ActionError::Agent`] holding [`AgentError::Invalid`], which says
+    /// so, and the queued changes before it stand.
     pub async fn change_members(
         &self,
         key: &str,
@@ -1245,12 +1263,15 @@ impl Store {
         let result = async {
             let mut outcome = Outcome::Accepted;
             for user in &changes.invite {
+                after_queued(outcome, &uri)?;
                 outcome = outcome.and(update_outcome(agent.invite(&uri, user).await)?);
             }
             for user in &changes.remove {
+                after_queued(outcome, &uri)?;
                 outcome = outcome.and(update_outcome(agent.remove(&uri, user).await)?);
             }
             for (user, role) in &changes.roles {
+                after_queued(outcome, &uri)?;
                 let index = match (role, role.index_in(&RoomRoles::of(&agent, &uri))) {
                     (_, Ok(index)) => index,
                     // An open room's member role, or the agent's error.
@@ -1265,6 +1286,7 @@ impl Store {
                 outcome = outcome.and(update_outcome(agent.change_role(&uri, user, index).await)?);
             }
             if changes.leave {
+                after_queued(outcome, &uri)?;
                 self.check_leave(&agent, &uri)?;
                 let left = update_outcome(agent.leave(&uri).await)?;
                 // A queued leave: the sync makes the record leaving once

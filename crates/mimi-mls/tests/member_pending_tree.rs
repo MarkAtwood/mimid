@@ -4,6 +4,12 @@
 //! A hub that keeps a room's tree seeds it from that GroupInfo and tree
 //! (Haven mimi-hubd, bead mimid-1wgh.46.20.3), so the tree must be the
 //! next epoch's, not the current one.
+//!
+//! Also the one pending Commit a member holds (bead mimid-hehk.90): a
+//! second Commit is refused while one is pending, since staging it would
+//! discard the first, which the hub may already have accepted; and a merge
+//! with nothing pending fails, so a caller never records a Commit it lost
+//! as merged.
 
 use mimi_mls::member::{ComponentOp, Member, MemberError};
 use mimi_mls::{ErrorSource, Identity, KeyPackageKind, Store};
@@ -52,4 +58,52 @@ fn pending_ratchet_tree_needs_a_pending_commit() {
         group.pending_ratchet_tree(&alice),
         Err(MemberError::Commit(_))
     ));
+}
+
+/// Regression test for bead mimid-hehk.90: OpenMLS's commit builder
+/// replaces a pending Commit without a word. The second Commit is refused
+/// and the first stays pending, unchanged: its tree is the one that merges.
+#[test]
+fn a_second_commit_is_refused_while_one_is_pending() {
+    let alice = identity(b"alice");
+    let mut group = Member::create(&alice, b"room-two-commits", &[], &[]).expect("create");
+    let bob = identity(b"bob");
+    let bob_key_package = bob
+        .key_package(KeyPackageKind::OneTime)
+        .expect("KeyPackage");
+    group
+        .commit(&alice, &[&bob_key_package], &[], &[], no_components)
+        .expect("first commit");
+    assert!(group.has_pending_commit());
+    let first = group.pending_ratchet_tree(&alice).expect("pending tree");
+
+    let second = group.commit(&alice, &[], &[], &[], no_components);
+    assert!(
+        matches!(second, Err(MemberError::Commit(_))),
+        "{:?}",
+        second.err()
+    );
+    assert_eq!(
+        group.pending_ratchet_tree(&alice).expect("pending tree"),
+        first,
+        "the first Commit stays pending"
+    );
+
+    group.merge_pending_commit(&alice).expect("merge");
+    assert!(!group.has_pending_commit());
+    assert_eq!(group.ratchet_tree().expect("tree after"), first);
+}
+
+/// Regression test for bead mimid-hehk.90: OpenMLS merges nothing and
+/// returns success when no Commit is pending; the member says so instead,
+/// and its epoch does not move.
+#[test]
+fn merge_without_a_pending_commit_fails() {
+    let alice = identity(b"alice");
+    let mut group = Member::create(&alice, b"room-nothing-pending", &[], &[]).expect("create");
+    assert!(!group.has_pending_commit());
+    let epoch = group.epoch();
+    let merged = group.merge_pending_commit(&alice);
+    assert!(matches!(merged, Err(MemberError::Merge(_))), "{merged:?}");
+    assert_eq!(group.epoch(), epoch);
 }

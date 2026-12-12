@@ -764,11 +764,12 @@ fn mimi_member_adds_mimi_key_package() {
 }
 
 /// Asserts that the group is still alice alone in epoch 0, with no Commit
-/// left pending: merging with nothing pending changes nothing.
+/// left pending: a merge then fails and changes nothing.
 fn assert_alone_in_epoch_0(group: &mut Member, alice: &Identity) {
-    group
-        .merge_pending_commit(alice)
-        .expect("nothing is pending");
+    assert!(matches!(
+        group.merge_pending_commit(alice),
+        Err(MemberError::Merge(_))
+    ));
     assert_eq!(group.epoch(), 0);
     assert_eq!(group.members(), vec![(0, b"alice".to_vec())]);
 }

@@ -110,6 +110,9 @@
 //!   not leave the proposal out, although RFC 9420 §12.4 lets a committer
 //!   include only the proposals that form a valid list (decision
 //!   mimid-1wgh.4.65).
+//! - A member holds one pending Commit: [`Member::commit`] refuses while
+//!   one is pending, and the caller merges or clears it first (bead
+//!   mimid-hehk.90).
 //! - The only size limit on an AppDataUpdate `update` or on component data
 //!   is tls_codec's: at most 2^30 - 1 bytes per vector. The caller bounds
 //!   the size of each message it passes in. mls-extensions-11 §4.7 notes
@@ -1598,7 +1601,10 @@ impl Member {
     ///
     /// The Commit is pending until [`Member::process`] sees it come back
     /// from the hub, or [`Member::merge_pending_commit`] is called. If the
-    /// hub rejects it, call [`Member::clear_pending_commit`].
+    /// hub rejects it, call [`Member::clear_pending_commit`]. While one is
+    /// pending no other is built: staging a second would discard the
+    /// first, which the hub may have accepted already (bead
+    /// mimid-hehk.90).
     ///
     /// # Errors
     ///
@@ -1612,7 +1618,8 @@ impl Member {
     /// state for a component its `app_components` list does not name,
     /// [`MemberError::InvalidComponentsList`] if the new GroupContext's
     /// `safe_aad` or `app_components` data is malformed, and
-    /// [`MemberError::Commit`] if OpenMLS cannot build the Commit, and
+    /// [`MemberError::Commit`] if OpenMLS cannot build the Commit or a
+    /// Commit of this member's is pending, and
     /// [`MemberError::OutOfSync`] if the member is out of sync. The group
     /// state is unchanged on error.
     pub fn commit<E>(
@@ -1628,6 +1635,13 @@ impl Member {
     {
         self.check_identity(identity)?;
         self.check_in_sync()?;
+        // OpenMLS's commit builder replaces a pending Commit without a word
+        // (bead mimid-hehk.90).
+        if self.group.pending_commit().is_some() {
+            return Err(MemberError::Commit(
+                "a Commit of this member is pending; it is merged or cleared first".into(),
+            ));
+        }
         let provider = &identity.provider();
 
         let key_packages = adds
@@ -2125,16 +2139,31 @@ impl Member {
             .collect()
     }
 
+    /// Whether a Commit of this member's is pending: built by
+    /// [`Member::commit`] and not yet merged or cleared.
+    #[must_use]
+    pub fn has_pending_commit(&self) -> bool {
+        self.group.pending_commit().is_some()
+    }
+
     /// Merges this member's pending Commit, after the hub accepted it.
     ///
     /// # Errors
     ///
-    /// Returns [`MemberError::Merge`] if the merge fails, for example after
-    /// this member was removed, and [`MemberError::OutOfSync`] if the member
-    /// is out of sync: the hub then ordered another Commit in its place.
+    /// Returns [`MemberError::Merge`] if no Commit is pending (OpenMLS
+    /// would merge nothing and succeed, and the caller record a Commit it
+    /// lost as made; bead mimid-hehk.90) or the merge fails, for example
+    /// after this member was removed, and [`MemberError::OutOfSync`] if
+    /// the member is out of sync: the hub then ordered another Commit in
+    /// its place.
     pub fn merge_pending_commit(&mut self, identity: &Identity) -> Result<(), MemberError> {
         self.check_identity(identity)?;
         self.check_in_sync()?;
+        if self.group.pending_commit().is_none() {
+            return Err(MemberError::Merge(
+                "no Commit of this member is pending".into(),
+            ));
+        }
         self.group
             .merge_pending_commit(&identity.provider())
             .map_err(|e| MemberError::Merge(e.into()))
