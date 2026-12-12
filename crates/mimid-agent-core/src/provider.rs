@@ -939,21 +939,21 @@ impl Provider {
         self.stream().ok("Client/set", op).await.map(drop)
     }
 
-    /// Has the server host `room_id` from `group_info` and `tree`: the
-    /// room's id.
+    /// Has the server host `room_id` from `group_info` and `tree`. The
+    /// answer carries no room ID (docs/design/binary-live-stream.md
+    /// §8.4): the room is the one asked for.
     pub async fn create_room(
         &self,
         room_id: &str,
         group_info: &[u8],
         tree: &[u8],
-    ) -> Result<String, AgentError> {
+    ) -> Result<(), AgentError> {
         let op = Op::CreateRoom {
             room: room_id.to_owned(),
             group_info: group_info.to_vec(),
             ratchet_tree: tree.to_vec(),
         };
-        self.stream().ok("Room/create", op).await?;
-        Ok(room_id.to_owned())
+        self.stream().ok("Room/create", op).await.map(drop)
     }
 
     /// Unbinds the account's Chat for `room`: the account has left the

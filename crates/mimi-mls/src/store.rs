@@ -153,6 +153,34 @@ impl Store {
         &self.connection
     }
 
+    /// The IDs of the groups this store's owner holds state for, in no
+    /// particular order: what a caller compares with its own record of
+    /// the groups it uses, to find state nothing names any more (bead
+    /// mimid-hehk.107). Read from OpenMLS's group table, whose keys are
+    /// the group IDs as this store's codec writes them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StoreRead`] if the table cannot be read or holds a
+    /// key that does not decode as a group ID.
+    pub fn group_ids(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT DISTINCT group_id FROM openmls_group_data WHERE owner = ?1")
+            .map_err(|e| Error::StoreRead(e.into()))?;
+        let keys = statement
+            .query_map([self.owner.as_slice()], |row| row.get::<_, Vec<u8>>(0))
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|e| Error::StoreRead(e.into()))?;
+        keys.iter()
+            .map(|key| {
+                <JsonCodec as Codec>::from_slice::<openmls::prelude::GroupId>(key)
+                    .map(|id| id.as_slice().to_vec())
+                    .map_err(|e| Error::StoreRead(e.into()))
+            })
+            .collect()
+    }
+
     pub(crate) fn provider(&self) -> Provider<'_> {
         Provider {
             crypto: &self.crypto,
@@ -293,6 +321,32 @@ mod tests {
             Member::load(&carol, group_id).is_err(),
             "carol loaded a group"
         );
+    }
+
+    /// [`Store::group_ids`] lists each group of its owner once, whatever
+    /// the number of rows OpenMLS keeps for it, none of another owner's,
+    /// and not a group once it is deleted.
+    #[test]
+    fn group_ids_lists_the_owners_groups() {
+        let db = TempDb::new("group-ids");
+        let alice = Identity::generate(b"alice", db.store_for(b"alice")).unwrap();
+        let bob = Identity::generate(b"bob", db.store_for(b"bob")).unwrap();
+        assert!(alice.store().group_ids().unwrap().is_empty());
+        let first = Member::create(&alice, b"first group", &[], &[]).unwrap();
+        let _second = Member::create(&alice, &[0xff, 0x00, 0x7f], &[], &[]).unwrap();
+        let _bobs = Member::create(&bob, b"first group", &[], &[]).unwrap();
+        let _only_bobs = Member::create(&bob, b"bob alone", &[], &[]).unwrap();
+        let mut ids = alice.store().group_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![b"first group".to_vec(), vec![0xff, 0x00, 0x7f]]);
+        first.delete(&alice).unwrap();
+        assert_eq!(
+            alice.store().group_ids().unwrap(),
+            vec![vec![0xff, 0x00, 0x7f]]
+        );
+        let mut bobs = bob.store().group_ids().unwrap();
+        bobs.sort();
+        assert_eq!(bobs, vec![b"bob alone".to_vec(), b"first group".to_vec()]);
     }
 
     /// [`Store::from_connection`] is the empty owner: what it stores,
