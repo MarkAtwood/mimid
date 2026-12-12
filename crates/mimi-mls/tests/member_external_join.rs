@@ -513,6 +513,30 @@ fn hostile_group_info_and_tree_are_rejected_without_writing_state() {
         .expect("the GroupInfo's own tree is used");
 }
 
+/// Bead mimid-hehk.122: OpenMLS's external Commit builder does not refuse
+/// a group ID its store holds, and storing the join writes over that
+/// group. The join refuses a group the identity's store holds, before
+/// anything is written, and joins once that group is deleted.
+#[test]
+fn a_group_already_in_the_store_is_refused_without_writing_state() {
+    let (bob, _dave, _) = mls_rs_pair(SUITE_1, None);
+    let info = group_info(&bob, true, true);
+    let (carol, path) = file_identity("carol-existing");
+    let first = Member::join_external(&carol, &info, None)
+        .expect("first join")
+        .member;
+    let before = store_bytes(&path);
+    assert_rejected(
+        Member::join_external(&carol, &info, None),
+        |e| matches!(e, MemberError::GroupAlreadyExists),
+        &path,
+        &before,
+        "a group the store holds",
+    );
+    first.delete(&carol).expect("delete the first join's group");
+    Member::join_external(&carol, &info, None).expect("joins once the old group is deleted");
+}
+
 #[test]
 fn group_on_another_ciphersuite_is_rejected_without_writing_state() {
     let (bob, _dave, _) = mls_rs_pair(SUITE_3, None);
@@ -724,7 +748,8 @@ fn refused_observer_stores_nothing() {
 /// Decision mimid-1wgh.4.55: a join by an identity whose signature key is
 /// already in the group is a resync (RFC 9420 §12.4.3.2), allowed but
 /// reported. carol joins at leaf 2; bob removes dave, freeing leaf 1; carol
-/// joins again with the same signature key. Her new leaf goes at leaf 1,
+/// deletes her state of the group and joins again with the same signature
+/// key. Her new leaf goes at leaf 1,
 /// so mls-rs's roster after the Commit shows independently that leaf 2 was
 /// removed.
 #[test]
@@ -733,7 +758,7 @@ fn resync_reports_the_removed_leaf() {
     let carol = Identity::generate(b"carol", Store::open_in_memory().expect("in-memory store"))
         .expect("generate identity");
     let ExternalJoin {
-        member: _first,
+        member: first,
         commit_bundle: bundle,
         resync_removed,
         ..
@@ -749,6 +774,8 @@ fn resync_reports_the_removed_leaf() {
         .expect("commit");
     bob.apply_pending_commit().expect("bob merges");
 
+    // The store must not hold the group (bead mimid-hehk.122).
+    first.delete(&carol).expect("delete the old state");
     let ExternalJoin {
         member,
         commit_bundle: bundle,

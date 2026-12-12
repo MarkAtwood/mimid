@@ -4035,7 +4035,9 @@ impl Agent {
     /// `noSuchRoom`; the provider's errors ([`AgentError::Method`] for a
     /// room it cannot reach); [`AgentError::Malformed`],
     /// [`AgentError::Mls`] or [`AgentError::Encoding`] for an answer that
-    /// fails a check; [`AgentError::NotPermitted`] naming `canOpenJoin`
+    /// fails a check, [`AgentError::Malformed`] among them for a group ID
+    /// that is another room's this device holds (bead mimid-hehk.122);
+    /// [`AgentError::NotPermitted`] naming `canOpenJoin`
     /// when the user is not a participant and role 0 does not hold it, or
     /// names no non-zero target role; [`AgentError::Invalid`] for pending
     /// proposals in the room, or a pending invite of this device to its
@@ -4399,7 +4401,10 @@ impl Agent {
     /// pass tried: a self room the comparison of self-room.md §4.3 does
     /// not keep over it is not joined (bead mimid-36b2), and one it keeps
     /// becomes `kept`. A rejoin is of a room this device is in, and is
-    /// never passed over. The error comes with what it means for the room.
+    /// never passed over. A GroupInfo whose group ID is that of another
+    /// room this device holds, or that a join waiting in the outbox makes,
+    /// is refused before anything is stored or queued (bead
+    /// mimid-hehk.122). The error comes with what it means for the room.
     async fn join_opened(
         &mut self,
         room: &str,
@@ -4421,12 +4426,55 @@ impl Agent {
             ))));
         }
         let group_info = encode(&tbe.group_info).map_err(never)?;
+        let group_id = group_info_group_id(&group_info).map_err(never)?;
         // Checked before joining, so a pending invite's group gets no
         // state from this.
-        if invited.contains(&group_info_group_id(&group_info).map_err(never)?) {
+        if invited.contains(&group_id) {
             return Err(skip(AgentError::Invalid(format!(
                 "this device has a pending invite to {room}"
             ))));
+        }
+        // Bead mimid-hehk.122: the hub writes the GroupInfo, and another
+        // room's group ID is in the clear in its MLS framing. Joined, that
+        // group would be written over, deleted if the hub refused the
+        // Commit and mapped to this room if it accepted it; so it is
+        // refused before anything is stored or queued. A rejoin's group
+        // is this room's.
+        let hex_id = hex::encode(&group_id);
+        let mut elsewhere = self
+            .members
+            .iter()
+            .find(|(held, member)| held.as_str() != room && member.group_id() == group_id)
+            .map(|(held, _)| held.clone())
+            .or_else(|| {
+                self.state
+                    .group_rooms
+                    .get(&hex_id)
+                    .filter(|held| held.as_str() != room)
+                    .cloned()
+            });
+        if elsewhere.is_none() {
+            elsewhere = outbox::all(self.db())
+                .map_err(|e| later(self.dir.database_error("reading the outbox", e)))?
+                .into_iter()
+                .find(|entry| {
+                    entry.room != room
+                        && matches!(&entry.finish,
+                            Some(outbox::Finish::Join { group_id, .. }) if *group_id == hex_id)
+                })
+                .map(|entry| entry.room);
+        }
+        if let Some(held) = elsewhere {
+            tracing::warn!(
+                name: "external_join_refused",
+                room_id = room,
+                held = held.as_str(),
+                "a GroupInfo carrying the group ID of another room this device holds was refused"
+            );
+            return Err(never(AgentError::malformed(
+                "GroupInfo/fetch",
+                format!("the group is that of {held}, another room this device holds"),
+            )));
         }
         let group_info = [GROUP_INFO_HEADER.as_slice(), &group_info].concat();
         // self-room.md §4.2: a self room requires its marker of every leaf
@@ -8088,7 +8136,9 @@ impl Agent {
     /// entry `entry`, or it cannot be sent, for `reason`. A Commit is
     /// cleared from its group, and the group an external Commit made is
     /// deleted; proposals leave nothing to undo here. The entry leaves the
-    /// outbox.
+    /// outbox. That group is the one the join made: the external join
+    /// refuses a group ID the MLS store holds, and a rejoin deletes its
+    /// room's old group first (bead mimid-hehk.122).
     ///
     /// The external Commit of a rejoin ([`Agent::resync`],
     /// [`Agent::recover_gaps`]) replaced the room's old group when it was

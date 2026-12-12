@@ -505,6 +505,11 @@ pub enum MemberError {
     /// The store holds no group with the requested group id.
     #[error("no stored group has this group id")]
     GroupNotFound,
+    /// The store holds a group with the group ID of the GroupInfo given
+    /// to an external join, which storing the join would write over (bead
+    /// mimid-hehk.122).
+    #[error("a stored group has this group id already")]
+    GroupAlreadyExists,
     /// The stored group could not be read or decoded.
     #[error("cannot load the group from the MLS state database")]
     Load(#[source] ErrorSource),
@@ -1285,7 +1290,10 @@ impl Member {
     /// does. The new leaf is built exactly as [`Member::create`] builds the
     /// creator's, and goes at the leftmost free leaf. If the group already
     /// has a leaf with this identity's signature key, the Commit also
-    /// removes it (a "resync" Commit, RFC 9420 §12.4.3.2).
+    /// removes it (a "resync" Commit, RFC 9420 §12.4.3.2). The store must
+    /// not hold the group: a member resyncing deletes its old state first
+    /// ([`Member::delete`]), since storing the join would write over it
+    /// (bead mimid-hehk.122).
     ///
     /// A resync is allowed but reported (decision mimid-1wgh.4.55): RFC 9420
     /// §12.4.3.2 notes that it lets anyone holding a member's signature
@@ -1309,6 +1317,9 @@ impl Member {
     /// [`MemberError::MissingRatchetTree`] if no tree is available,
     /// [`MemberError::InvalidGroupInfo`] if the GroupInfo or tree fails
     /// validation or the group does not use ciphersuite 1,
+    /// [`MemberError::GroupAlreadyExists`] if the store holds a group with
+    /// the GroupInfo's group ID, [`MemberError::Load`] if the store cannot
+    /// be read for it,
     /// [`MemberError::MissingExternalPub`] if the GroupInfo lacks
     /// `external_pub`, [`MemberError::InvalidComponentsList`],
     /// [`MemberError::MissingSafeAadComponent`] or
@@ -1434,6 +1445,15 @@ impl Member {
             .map(|tree| (tree, group_info.clone()));
 
         let provider = &identity.provider();
+        // OpenMLS refuses a group ID its store holds when creating a group
+        // and when joining by Welcome, but not here, and finalize writes
+        // the new group over the stored one (bead mimid-hehk.122).
+        if MlsGroup::load(provider.storage(), group_info.group_context().group_id())
+            .map_err(|e| MemberError::Load(e.into()))?
+            .is_some()
+        {
+            return Err(MemberError::GroupAlreadyExists);
+        }
         let rand = provider.rand();
         let config = MlsGroupJoinConfig::builder()
             .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
