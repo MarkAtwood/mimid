@@ -29,7 +29,11 @@
 //! every DNS name; no IPv4 or IPv6 address, all of that family), because
 //! a permitted subtree constrains only its own form (bead mimid-hehk.69).
 //! So a device that trusts it trusts nothing else it might sign for a
-//! TLS server. Whether every client honours name constraints is
+//! TLS server. Its extended key usage is serverAuth alone, so a verifier
+//! that applies a CA's key usage to what it signs (Windows, Apple,
+//! OpenSSL's purpose checks; *from their documentation and sources, not
+//! run*) does not take it for S/MIME or code signing either (bead
+//! mimid-hehk.265). Whether every client honours name constraints is
 //! *unverified* (webpki does, tested below); the constraint costs nothing
 //! and the clients that do honour it are the point.
 //!
@@ -49,7 +53,10 @@
 //!
 //! - **A CA made before the excluded subtrees were added lacks them**,
 //!   and is remade only when `[tls] names` changes: delete [`NAMES_FILE`]
-//!   to remake it, then install the new one on each device.
+//!   to remake it, then install the new one on each device. The agent
+//!   says so in a WARN at each start (`warn_if_unexcluded`) and never
+//!   remakes it by itself (bead mimid-hehk.265). Such a CA also lacks the
+//!   extended key usage, and nothing warns about that alone.
 //! - **Only the DNS-name and IP-address forms are excluded**; see
 //!   `excluded` for why the mailbox and URI forms are not.
 //! - **Renewal looks at the leaf's `notAfter`** ([`crate::validity`]),
@@ -219,8 +226,9 @@ pub fn ensure(state_dir: &Path, names: &[String]) -> Result<LocalCa, TlsError> {
     })
 }
 
-/// The CA: name-constrained to `names`, allowed to sign certificates and
-/// nothing else, with a path length of 0 so it cannot make another CA.
+/// The CA: name-constrained to `names`, for TLS servers only (its extended
+/// key usage), allowed to sign certificates and nothing else, with a path
+/// length of 0 so it cannot make another CA.
 fn make_ca(names: &[String]) -> Result<(String, String), TlsError> {
     let key = KeyPair::generate().map_err(ca_failed)?;
     let mut params = CertificateParams::default();
@@ -245,6 +253,12 @@ fn make_ca(names: &[String]) -> Result<(String, String), TlsError> {
         permitted_subtrees: names.iter().map(|name| subtree(name)).collect(),
         excluded_subtrees: excluded(names),
     });
+    // RFC 5280 §4.2.1.12 puts an extended key usage in end-entity
+    // certificates; on a CA it is the constraint Windows, Apple and
+    // OpenSSL's purpose checks apply to everything under it, so a stolen
+    // key cannot vouch for an S/MIME or code-signing certificate there
+    // (bead mimid-hehk.265). webpki ignores it on a trust anchor.
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.use_authority_key_identifier_extension = false;
     let (not_before, not_after) = validity(CA_VALID_DAYS)?;
     params.not_before = not_before;
@@ -347,9 +361,10 @@ fn subtree(name: &str) -> GeneralSubtree {
 ///
 /// ponytail: rfc822Name, URI and the other forms are not excluded. A TLS
 /// client checks only DNS names and addresses, and RFC 5280 gives no
-/// "every mailbox" or "every URI" subtree to exclude; a mail client that
-/// trusts this CA for S/MIME is the ceiling, and an extended key usage on
-/// the CA is the upgrade.
+/// "every mailbox" or "every URI" subtree to exclude. The CA's extended
+/// key usage (serverAuth only) is what keeps an S/MIME client from
+/// trusting it, in the verifiers that apply a CA's key usage to its
+/// leaves; one that does not is the ceiling.
 fn excluded(names: &[String]) -> Vec<GeneralSubtree> {
     let ips: Vec<IpAddr> = names.iter().filter_map(|n| n.parse().ok()).collect();
     let mut excluded = Vec::new();
@@ -363,6 +378,70 @@ fn excluded(names: &[String]) -> Vec<GeneralSubtree> {
         excluded.push(GeneralSubtree::IpAddress(CidrSubnet::V6([0; 16], [0; 16])));
     }
     excluded
+}
+
+/// Whether the CA certificate `ca_der` lacks an exclusion [`excluded`]
+/// gives a CA made today for `names`, or name constraints at all: a CA
+/// made before bead mimid-hehk.69 (bead mimid-hehk.265). A certificate
+/// that cannot be read counts as lacking them, since nothing shows it
+/// has them.
+///
+/// Read with x509-cert rather than by comparing with what rcgen writes,
+/// so the question is what the stored certificate says.
+fn lacks_exclusions(ca_der: &[u8], names: &[String]) -> bool {
+    use x509_cert::der::Decode;
+    use x509_cert::ext::pkix::constraints::name::NameConstraints as Nc;
+    use x509_cert::ext::pkix::name::GeneralName;
+
+    // Each subtree as its GeneralName tag (RFC 5280 §4.2.1.6: dNSName
+    // [2], iPAddress [7]) and its content octets.
+    let wanted = excluded(names).into_iter().map(|tree| match tree {
+        GeneralSubtree::DnsName(name) => (2, name.into_bytes()),
+        GeneralSubtree::IpAddress(CidrSubnet::V4(addr, mask)) => (7, [addr, mask].concat()),
+        GeneralSubtree::IpAddress(CidrSubnet::V6(addr, mask)) => (7, [addr, mask].concat()),
+        // `excluded` makes only the two forms above.
+        other => (0, format!("{other:?}").into_bytes()),
+    });
+    let Some(nc) = x509_cert::Certificate::from_der(ca_der)
+        .ok()
+        .and_then(|cert| cert.tbs_certificate.extensions)
+        .and_then(|exts| {
+            exts.into_iter()
+                .find(|e| e.extn_id == x509_cert::der::oid::db::rfc5280::ID_CE_NAME_CONSTRAINTS)
+        })
+        .and_then(|e| Nc::from_der(e.extn_value.as_bytes()).ok())
+    else {
+        return true;
+    };
+    let stored: Vec<(u8, Vec<u8>)> = nc
+        .excluded_subtrees
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|tree| match tree.base {
+            GeneralName::DnsName(name) => Some((2, name.as_str().as_bytes().to_vec())),
+            GeneralName::IpAddress(ip) => Some((7, ip.as_bytes().to_vec())),
+            _ => None,
+        })
+        .collect();
+    wanted.into_iter().any(|tree| !stored.contains(&tree))
+}
+
+/// Logs a WARN when the stored CA in `ca` lacks the exclusions a CA made
+/// today for `names` carries ([`lacks_exclusions`]; bead mimid-hehk.265).
+/// The agent asks once, at startup ([`crate::tls::Tls::start`]), and does
+/// not remake the CA: that would make every device install it again.
+pub(crate) fn warn_if_unexcluded(ca: &LocalCa, names: &[String]) {
+    if lacks_exclusions(&ca.ca_der, names) {
+        tracing::warn!(
+            name: "agent_local_ca_unexcluded",
+            names = %names.join(", "),
+            "the local certificate authority was made before the name forms its names lack \
+             were excluded, so it can sign for any website in those forms; if local-ca.key \
+             leaks, every device that installed it trusts such a certificate. To remake it, \
+             delete local-ca.names in the state directory and restart, then install the new \
+             authority on each device (`mimid-agent <config> setup ca`)"
+        );
+    }
 }
 
 /// Now, and `days` from now, as rcgen wants them.
@@ -655,6 +734,40 @@ trait Pipe: Sized {
 
 impl<T> Pipe for T {}
 
+/// A CA as `make_ca` made it before bead mimid-hehk.69: the permitted
+/// subtrees with no excluded ones, and no extended key usage. For the
+/// tests here and in [`crate::tls`] that a stored one is noticed.
+#[cfg(test)]
+pub(crate) fn make_ca_before_exclusions(names: &[String]) -> (String, String) {
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::default();
+    params.distinguished_name = {
+        let mut dn = DistinguishedName::new();
+        dn.push(
+            DnType::CommonName,
+            format!("mimid local CA for {}", names[0]),
+        );
+        dn.push(DnType::OrganizationName, "mimid-agent");
+        dn
+    };
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    params.name_constraints = Some(NameConstraints {
+        permitted_subtrees: names.iter().map(|name| subtree(name)).collect(),
+        excluded_subtrees: Vec::new(),
+    });
+    params.use_authority_key_identifier_extension = false;
+    let (not_before, not_after) = validity(CA_VALID_DAYS).unwrap();
+    params.not_before = not_before;
+    params.not_after = not_after;
+    let cert = params.self_signed(&key).unwrap();
+    (key.serialize_pem(), cert.pem())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,7 +809,13 @@ mod tests {
     /// [`CA_KEY_FILE`] could serve. Signing with the real CA key is the
     /// point: a leaf from another CA would be refused for having the wrong
     /// issuer, which proves nothing about the constraint.
-    fn rogue_leaf(dir: &Path, names: &[String], ca_pem: &[u8], name: &str) -> Vec<u8> {
+    fn rogue_leaf(
+        dir: &Path,
+        names: &[String],
+        ca_pem: &[u8],
+        name: &str,
+        eku: ExtendedKeyUsagePurpose,
+    ) -> Vec<u8> {
         let ca_key_pem = std::fs::read(dir.join(CA_KEY_FILE)).unwrap();
         let ca_key = KeyPair::from_pem(&String::from_utf8_lossy(&ca_key_pem)).unwrap();
         let mut ca_params = CertificateParams::default();
@@ -723,7 +842,7 @@ mod tests {
             dn
         };
         params.subject_alt_names = vec![san(name).unwrap()];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.extended_key_usages = vec![eku];
         params.use_authority_key_identifier_extension = true;
         let (not_before, not_after) = validity(LEAF_VALID_DAYS).unwrap();
         params.not_before = not_before;
@@ -751,7 +870,13 @@ mod tests {
         );
 
         // A rogue leaf: the same authority, a name it must not vouch for.
-        let rogue = rogue_leaf(dir.path(), &names, &ca.ca_pem, "bank.example");
+        let rogue = rogue_leaf(
+            dir.path(),
+            &names,
+            &ca.ca_pem,
+            "bank.example",
+            ExtendedKeyUsagePurpose::ServerAuth,
+        );
         assert!(
             !verifies(&ca.ca_pem, &rogue, "bank.example"),
             "the name constraint refuses a name the authority was not made for"
@@ -781,7 +906,13 @@ mod tests {
                 verifies(&ca.ca_pem, &ca.chain_pem, made_for),
                 "{made_for}: the permitted name verifies"
             );
-            let leaf = rogue_leaf(dir.path(), &names, &ca.ca_pem, rogue);
+            let leaf = rogue_leaf(
+                dir.path(),
+                &names,
+                &ca.ca_pem,
+                rogue,
+                ExtendedKeyUsagePurpose::ServerAuth,
+            );
             assert!(
                 !verifies(&ca.ca_pem, &leaf, rogue),
                 "a CA made for {made_for} vouched for {rogue}"
@@ -849,6 +980,122 @@ mod tests {
         let (permitted, excluded) = read(&["chat.example.org", "192.168.1.5", "::1"]);
         assert_eq!(permitted.len(), 3);
         assert!(excluded.is_empty(), "every form is listed: {excluded:?}");
+    }
+
+    /// The extended key usages of the first certificate in `pem`, as
+    /// dotted OIDs, read by x509-cert rather than by rcgen, which wrote
+    /// them; empty when it has none.
+    fn ekus(pem: &[u8]) -> Vec<String> {
+        use rustls::pki_types::pem::PemObject;
+        use x509_cert::der::Decode;
+        let der = rustls::pki_types::CertificateDer::from_pem_slice(pem).unwrap();
+        let cert = x509_cert::Certificate::from_der(&der).unwrap();
+        cert.tbs_certificate
+            .extensions
+            .unwrap_or_default()
+            .into_iter()
+            .find(|e| e.extn_id == x509_cert::der::oid::db::rfc5280::ID_CE_EXT_KEY_USAGE)
+            .map(|e| {
+                x509_cert::ext::pkix::ExtendedKeyUsage::from_der(e.extn_value.as_bytes())
+                    .unwrap()
+                    .0
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Oracle: bead mimid-hehk.265 (Mark, 2026-12-12): new CAs carry
+    /// ExtendedKeyUsage serverAuth (RFC 5280 §4.2.1.12,
+    /// id-kp-serverAuth 1.3.6.1.5.5.7.3.1), and so does the leaf. webpki
+    /// still accepts the agent's own leaf under it, and refuses a leaf
+    /// the CA's key signed, for a name the CA covers, for another
+    /// purpose: what a server verifier asks of a leaf.
+    #[test]
+    fn the_authority_and_its_leaf_are_for_tls_servers_only() {
+        const SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["chat.example.org".to_owned()];
+        let ca = ensure(dir.path(), &names).unwrap();
+        assert_eq!(ekus(&ca.ca_pem), [SERVER_AUTH], "the CA's purposes");
+        assert_eq!(ekus(&ca.chain_pem), [SERVER_AUTH], "the leaf's purposes");
+        assert!(
+            verifies(&ca.ca_pem, &ca.chain_pem, "chat.example.org"),
+            "the agent's leaf verifies under a CA limited to serverAuth"
+        );
+        for other in [
+            ExtendedKeyUsagePurpose::ClientAuth,
+            ExtendedKeyUsagePurpose::EmailProtection,
+            ExtendedKeyUsagePurpose::CodeSigning,
+        ] {
+            let leaf = rogue_leaf(
+                dir.path(),
+                &names,
+                &ca.ca_pem,
+                "chat.example.org",
+                other.clone(),
+            );
+            assert!(
+                !verifies(&ca.ca_pem, &leaf, "chat.example.org"),
+                "a {other:?} leaf was taken for a server"
+            );
+        }
+    }
+
+    /// Oracle: bead mimid-hehk.265: a stored CA from before bead
+    /// mimid-hehk.69 lacks the exclusions for the forms its names lack,
+    /// and is noticed; a CA made now is not, nor an old one whose names
+    /// cover every form, which never needed an exclusion; and one with
+    /// no name constraints at all is.
+    #[test]
+    fn a_ca_made_before_the_exclusions_is_noticed() {
+        use rustls::pki_types::pem::PemObject;
+        let der = |pem: &str| {
+            rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes())
+                .unwrap()
+                .as_ref()
+                .to_vec()
+        };
+        for made_for in [
+            &["chat.example.org"][..],
+            &["192.168.1.5"],
+            &["2001:db8::5"],
+            &["chat.example.org", "192.168.1.5"],
+        ] {
+            let names: Vec<String> = made_for.iter().map(|n| (*n).to_owned()).collect();
+            let dir = tempfile::tempdir().unwrap();
+            let now = ensure(dir.path(), &names).unwrap();
+            assert!(
+                !lacks_exclusions(&now.ca_der, &names),
+                "{names:?}: made now"
+            );
+            let (_, old) = make_ca_before_exclusions(&names);
+            assert!(
+                lacks_exclusions(&der(&old), &names),
+                "{names:?}: made before"
+            );
+        }
+
+        let every_form: Vec<String> = ["chat.example.org", "192.168.1.5", "::1"]
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect();
+        let (_, old) = make_ca_before_exclusions(&every_form);
+        assert!(
+            !lacks_exclusions(&der(&old), &every_form),
+            "nothing to exclude"
+        );
+
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        let unconstrained = params.self_signed(&key).unwrap();
+        assert!(
+            lacks_exclusions(unconstrained.der(), &every_form),
+            "no name constraints at all"
+        );
+        assert!(lacks_exclusions(b"not a certificate", &every_form));
     }
 
     /// Oracle: §5.2 rank 4: an IP address among the names becomes an

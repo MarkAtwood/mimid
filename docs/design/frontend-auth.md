@@ -1033,7 +1033,13 @@ accept it without a warning.
    subtree constrains only its own name form (RFC 5280 §4.2.1.10), the
    forms the names lack are excluded whole: with no DNS name among them,
    every DNS name (an empty dNSName); with no IPv4 or no IPv6 address,
-   0.0.0.0/0 or ::/0 (bead mimid-hehk.69). The user installs
+   0.0.0.0/0 or ::/0 (bead mimid-hehk.69). A CA made before that
+   lacks the exclusions and is not remade, since every phone would have
+   to install it again: the agent logs a WARN at each start naming the
+   risk and the remedy (delete `local-ca.names`, then reinstall; bead
+   mimid-hehk.265). The CA's extended key usage is serverAuth alone, so
+   a verifier that applies a CA's key usage to what it signs does not
+   take it for S/MIME or code signing (bead mimid-hehk.265). The user installs
    the CA on each phone (§6.6). The leaf is renewed by the agent
    itself, every 60 days for a 90-day certificate (INVENTED), well
    under Apple's 825-day limit for TLS server certificates (from
@@ -1493,7 +1499,10 @@ the note first recommended, the item says so.
   honours them and treats an excluded empty dNSName as every DNS name
   (tested); Go's crypto/x509, OpenSSL and Chromium's verifier do too
   (from their sources, not run); Apple's and Android's verifiers are
-  not checked.
+  not checked. Likewise which verifiers apply the CA's serverAuth-only
+  extended key usage to its leaves: Windows, Apple and OpenSSL's purpose
+  checks are said to (from their documentation and sources, not run);
+  webpki does not on a trust anchor, and checks only the leaf's.
 - Apple's 825-day certificate limit under a user-installed root, and
   the iOS menu names in §6.6 (from memory).
 - That `tailscale cert` warns about CT logs when turned on (from
