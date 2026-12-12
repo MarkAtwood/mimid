@@ -8458,8 +8458,9 @@ impl Agent {
     /// signed with this device's leaf key, which the hub answers because
     /// the Commit that made the leaf is merged (`group_info.rs` step 4 of
     /// mimid-server's hub), and makes the Welcome an invite with that tree,
-    /// with an [`Event::InviteArrived`]. A Welcome that cannot be fetched
-    /// for now (the server unreachable or unavailable) waits for the next
+    /// with an [`Event::InviteArrived`]. A Welcome whose fetch may pass
+    /// later (no answer, or one whose [`AgentError::request_outcome`] is
+    /// not [`RequestOutcome::Refused`]) waits for the next
     /// [`Agent::receive`]; one that cannot be used becomes an
     /// [`Event::Problem`] and is dropped.
     async fn fetch_trees(&mut self) -> Result<(), AgentError> {
@@ -8516,7 +8517,7 @@ impl Agent {
 
     /// The ratchet tree for `welcome` (decision mimid-1wgh.81), stored in
     /// a Chat bound to `chat_room` if the server named one, or the error
-    /// and whether it may pass (the server unreachable or unavailable).
+    /// and whether it may pass if asked again ([`Agent::fetch_trees`]).
     ///
     /// `&mut self`, though it changes nothing: the agent is not `Sync`, so
     /// only a unique borrow may be held across the request's await.
@@ -8540,8 +8541,15 @@ impl Agent {
             .fetch_group_info(&room, RequestKey::Identity)
             .await
             .map_err(|failure| match failure {
+                // Only a definite refusal drops the Welcome: no answer,
+                // `serverFail`, `serverUnavailable`, `rateLimited` and
+                // `unauthorized` may pass later (decision mimid-1wgh.349;
+                // bead mimid-hehk.116).
+                // ponytail: no ceiling on tries; a Welcome whose fetch
+                // never passes is asked for again on every receive. Add a
+                // count to `awaiting_tree` if that ever costs.
                 FetchFailure::Provider(e) => {
-                    let passing = may_pass(&e);
+                    let passing = e.request_outcome() != RequestOutcome::Refused;
                     (e, passing)
                 }
                 other => never(other.into_error()),
@@ -10058,16 +10066,6 @@ fn room_of_group(
                 .ok()
                 .filter(|r| IdentifierUri::new(r).is_ok())
         })
-}
-
-/// Whether a failed request may succeed if made again later: the server
-/// could not be reached or said it is unavailable.
-fn may_pass(error: &AgentError) -> bool {
-    match error {
-        AgentError::Stream { .. } => true,
-        AgentError::Method { kind, .. } => kind == "serverUnavailable",
-        _ => false,
-    }
 }
 
 /// The epoch of a TLS-encoded GroupInfo: its GroupContext (RFC 9420 §8.1)
