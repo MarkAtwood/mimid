@@ -52,6 +52,12 @@
 //!   (`no-such-room`) if the room is not stored here; `409`
 //!   (`room-not-abandoned`) if a member is left who could commit, and
 //!   nothing changes; `409` (`room-closed`) if it is closed already.
+//! - `POST /local/v1/rooms/{roomId}/drop-proposals`: drops every pending
+//!   proposal of the room's current epoch ([`Hub::drop_pending_proposals`];
+//!   INVENTED, NOT FROM SPEC; decision mimid-1wgh.378). `200` with
+//!   `{"roomId", "epoch", "dropped"}`, `dropped` 0 if none was pending;
+//!   `404` (`no-such-room`) if the room is not hosted here, a closed one
+//!   included.
 //! - `GET /local/v1/users`: every account, as `{"users": [{"user",
 //!   "accountId", "createdAt"}, ...]}` ordered by user URI, `createdAt` in
 //!   milliseconds (bead mimid-1wgh.47.3).
@@ -256,6 +262,10 @@ pub fn router_with_signer(
         .route("/local/v1/rooms/{room_id}", get(get_room))
         .route("/local/v1/rooms/{room_id}/remove", post(remove_user))
         .route("/local/v1/rooms/{room_id}/close", post(close_room))
+        .route(
+            "/local/v1/rooms/{room_id}/drop-proposals",
+            post(drop_proposals),
+        )
         .route("/local/v1/users", post(create_user).get(list_users))
         .route(
             "/local/v1/users/{user}/tokens",
@@ -945,6 +955,34 @@ async fn close_room(State(hub): State<Arc<Hub>>, Path(room_id): Path<String>) ->
                 room_id,
                 error = &error as &dyn std::error::Error,
                 "operator close failed"
+            );
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal-error")
+        }
+    }
+}
+
+/// `POST /local/v1/rooms/{roomId}/drop-proposals`: drops the room's
+/// pending proposals ([`Hub::drop_pending_proposals`]; decision
+/// mimid-1wgh.378). INVENTED, NOT FROM SPEC.
+async fn drop_proposals(State(hub): State<Arc<Hub>>, Path(room_id): Path<String>) -> Response {
+    let dropping = crate::hub::to_completion({
+        let (hub, room_id) = (Arc::clone(&hub), room_id.clone());
+        async move { hub.drop_pending_proposals(&room_id).await }
+    });
+    match dropping.await {
+        Ok((epoch, dropped)) => Json(serde_json::json!({
+            "roomId": room_id,
+            "epoch": epoch,
+            "dropped": dropped,
+        }))
+        .into_response(),
+        Err(HubError::NoSuchRoom) => problem(StatusCode::NOT_FOUND, "no-such-room"),
+        Err(error) => {
+            tracing::error!(
+                name: "local_drop_proposals_failed",
+                room_id,
+                error = &error as &dyn std::error::Error,
+                "operator drop of pending proposals failed"
             );
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal-error")
         }
