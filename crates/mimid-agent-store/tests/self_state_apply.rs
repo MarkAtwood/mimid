@@ -465,6 +465,48 @@ async fn with_the_self_room_off_nothing_is_queued() {
     assert!(store.self_state().is_empty());
 }
 
+/// Decision mimid-1wgh.258: an entry merged from another device while
+/// the user renames the contact here does not undo the rename, whichever
+/// comes first (bead mimid-hehk.273). The merge read which keys this
+/// device had ops pending for, and later wrote the record: a rename that
+/// landed between the two was overwritten by the older entry, and the
+/// record showed it until the rename's own echo came back.
+///
+/// Each trial starts the two together from a barrier on two threads; the
+/// gap between the read and the write was wide enough that before the
+/// fix every run failed, mostly at its first trial. A pass cannot prove
+/// the race is gone, only that this many tries did not find it.
+#[tokio::test]
+async fn a_rename_made_while_an_entry_is_merged_is_kept() {
+    const TRIALS: u64 = 5_000;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let store = open(&server, dir.path(), true).await;
+    let dave = store.new_key();
+    store.add_person(dave.clone(), DAVE, None);
+    let barrier = std::sync::Barrier::new(2);
+    for trial in 0..TRIALS {
+        // Nothing of this device's pending: the op of the trial before
+        // has been sent and come back.
+        store.state().self_state_queue.clear();
+        let mine = format!("mine {trial}");
+        let theirs = contact(DAVE, Some(&format!("theirs {trial}")));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                let _ = store.apply_self_state(v(10_000 + trial, 1), std::slice::from_ref(&theirs));
+            });
+            barrier.wait();
+            assert!(store.rename_person(&dave, Some(mine.clone())));
+        });
+        assert_eq!(
+            person(&store, DAVE).and_then(|(name, _)| name),
+            Some(mine),
+            "trial {trial}"
+        );
+    }
+}
+
 /// `[3, n]`: an UnknownOp of kind 3, deterministically encoded (RFC 8949
 /// §4.2.1, the shortest form of `n`).
 fn unknown(n: usize) -> Vec<u8> {

@@ -79,7 +79,8 @@ pub trait Frontend: Send + Sync {
 /// of them ([`Frontend::before_save`], [`Store::subscribe`]).
 ///
 /// Lock order: the sync lock ([`Store::sync`] only), then the agent
-/// lock, then the state lock. The state lock is a `std::sync::Mutex`,
+/// lock, then the self-state turn (`Store::self_state_turn`), then the
+/// state lock. The state lock is a `std::sync::Mutex`,
 /// never held across an await (docs/design/agent-frontends.md §2); the
 /// feed's lock is taken last and alone. The invite policy's lock ([`Store::invite_policy`]) is outside
 /// that order: it is taken and dropped in one expression, holds no other
@@ -135,6 +136,8 @@ pub struct Store {
     file: Mutex<Option<Database>>,
     /// Held through each save, so saves are one at a time.
     save_lock: AsyncMutex<()>,
+    /// [`Store::self_state_turn`]'s lock.
+    self_state_turn: Mutex<()>,
     /// The front ends whose `ext` each save brings up to date.
     frontends: Mutex<Vec<Arc<dyn Frontend>>>,
     /// The changes not yet published, and the log of those that were.
@@ -302,6 +305,7 @@ impl Store {
             keys: Mutex::new(ulid::Generator::new()),
             file: Mutex::new(None),
             save_lock: AsyncMutex::new(()),
+            self_state_turn: Mutex::new(()),
             frontends: Mutex::new(Vec::new()),
             feed: Mutex::new(Feed::default()),
             published: broadcast::channel(FEED_WAKEUPS).0,
@@ -1226,6 +1230,23 @@ pub struct RecordCounts {
     pub invites_pending: usize,
     /// Where the change feed stands ([`Store::last_seq`]).
     pub change_feed_at: u64,
+}
+
+impl Store {
+    /// Held through a user action that queues a self-state op (the
+    /// record's change and the op queued for it) and through the
+    /// application of a merged self-state message (which keys this device
+    /// has ops pending for, and the records written from that), so that
+    /// neither runs inside the other: an action that landed between the
+    /// merge's look at the pending keys and its write was undone by an
+    /// older entry (decision mimid-1wgh.258; bead mimid-hehk.273).
+    /// A `std::sync::Mutex`, never held across an await.
+    // ponytail: one lock per store for every key, so a large snapshot's
+    // application holds up a rename of any contact for its length; the
+    // upgrade is a lock per self-state key.
+    pub(crate) fn self_state_turn(&self) -> MutexGuard<'_, ()> {
+        lock(&self.self_state_turn)
+    }
 }
 
 /// Locks `mutex`, through a poisoning: what it guards is a list a panic

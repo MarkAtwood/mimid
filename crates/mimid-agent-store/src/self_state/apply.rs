@@ -41,6 +41,9 @@
 //! way). The wait also ends when the hub refuses the message
 //! (`Event::Unsent`), leaving the record as it is, and when `[self_room]
 //! enabled` is off.
+//! A user action that queues an op and the application of a merged
+//! message take turns (`Store::self_state_turn`; bug mimid-hehk.273),
+//! so an action made while a merge is applied is not undone by it.
 //!
 //! A contact entry from another device that replaces a name this device
 //! migrated raises the account-level notice of
@@ -100,6 +103,9 @@ impl Store {
     /// device's, applies the table's entry for each key whose last op it
     /// carried.
     pub(crate) fn apply_merged(&self, merged: &Merged, message_id: &mimi_content::MessageId) {
+        // No user action between the pending keys read here and the
+        // records written below (bead mimid-hehk.273).
+        let _turn = self.self_state_turn();
         let settled = self.state().ops_echoed(message_id);
         let pending = self.state().pending_keys();
         let mut last: Vec<&VersionedEntry> = Vec::new();

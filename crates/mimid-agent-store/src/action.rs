@@ -2575,6 +2575,9 @@ impl Store {
     /// (docs/design/self-room.md §5.3), the contact and its name go to the
     /// user's other devices ([`crate::self_state::queue`]).
     pub fn add_person(&self, key: Key, user: &str, display_name: Option<String>) -> Person {
+        // The record and its op together, against a merge's application
+        // (Store::self_state_turn).
+        let _turn = self.self_state_turn();
         let person = self.add_person_here(key, user, display_name, false);
         self.queue_self_state(Op::Contact(Contact {
             user: person.user.clone(),
@@ -2621,6 +2624,9 @@ impl Store {
     /// person. With a self room, a name that changed goes to the user's
     /// other devices (docs/design/self-room.md §5.3).
     pub fn rename_person(&self, key: &str, display_name: Option<String>) -> bool {
+        // The record and its op together, against a merge's application
+        // (Store::self_state_turn).
+        let _turn = self.self_state_turn();
         let Some((user, changed)) = self.rename_person_here(key, display_name.clone()) else {
             return false;
         };
@@ -2663,6 +2669,9 @@ impl Store {
     /// goes to the user's other devices, which drop what that person
     /// sends from when it reaches them (docs/design/self-room.md §5.3).
     pub fn block_person(&self, key: &str, blocked: bool) -> bool {
+        // The record and its op together, against a merge's application
+        // (Store::self_state_turn).
+        let _turn = self.self_state_turn();
         let Some((user, changed)) = self.block_person_here(key, blocked) else {
             return false;
         };
@@ -2704,6 +2713,9 @@ impl Store {
     /// to the other devices, which keep the block the same way; no Block
     /// op is sent.
     pub fn forget_person(&self, key: &str) -> Option<Person> {
+        // The record and its op together, against a merge's application
+        // (Store::self_state_turn).
+        let _turn = self.self_state_turn();
         let person = self.forget_person_here(key)?;
         self.queue_self_state(Op::Contact(Contact {
             user: person.user.clone(),
