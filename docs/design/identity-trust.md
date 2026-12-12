@@ -509,6 +509,21 @@ snapshot, never rewritten: a message that arrived from a changed device
 stays marked after the user accepts. Recomputing on every decision would
 also put every message of the person in the change feed.
 
+An edit or a retraction is new content from a device of its own, which
+may not be the one that sent the message (bead mimid-hehk.126): another
+device of the same account, such as one a dishonest provider added, can
+edit a message that a verified device sent. `apply_replacement` takes
+the edit's own snapshot, and the message takes its `senderClient` and
+`senderTrust` unless the message's is marked worse
+(`action::identity::changed_by`: marked over unmarked, then `changed`,
+`certificateUnverified`, `unverified`). So the mark is never escaped by
+editing, and never lost by a later edit from a verified device; the
+cost is one pair per message, not one per revision, so the edit history
+does not say which device wrote each version. A reaction keeps its own
+device's snapshot in `Reaction.senderTrust`. All three are taken when
+the content arrives and never rewritten by a later verification, as
+above.
+
 ### 5.4 Refresh and the new-device notice
 
 `refresh_clients` (sync.rs:1199-1244) already walks every leaf of every
@@ -599,6 +614,14 @@ received message also carries the server tag `reviewcommit.com/trust`
 with the trust value (Uncertainties 5). Notices stay server NOTICEs
 (render.rs:856-868).
 
+The same goes for every line that shows content from a device (bead
+mimid-hehk.126): an edit's `(edited) ` line, after the prefix; the
+retraction's REDACT (the tag) or server NOTICE (prefix and tag); a
+reaction's TAGMSG (the tag) or ACTION line (the prefix), live and
+replayed by chathistory; and a Web Push of a message (the prefix). The
+trust is the record's after §5.3's rule for edits, and the reaction's
+own. A take-back of a reaction carries none: its record is gone.
+
 ### 6.2 JMAP
 
 Without spec changes (built by bead mimid-7n7n.10.8):
@@ -664,7 +687,11 @@ As built:
 
 - **Message**: `senderDeviceId` the record's `senderClient`, and
   `senderTrust` its snapshot mapped, both made with the Message and
-  never rewritten (§5.3).
+  never rewritten (§5.3). A known gap (bead mimid-hehk.126): an edit or
+  retraction that moves the record's pair (§5.3) is not sent as a
+  change, so a client that made the Message keeps the first version's
+  trust, and a JMAP Reaction has no trust property to carry a
+  reaction's.
 - **`ownIdentity`** in the account capability: the user's own half, and
   their devices now, this device `isThisDevice`. The Session's state
   moves with it.

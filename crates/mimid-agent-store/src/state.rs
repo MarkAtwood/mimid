@@ -987,6 +987,7 @@ mod tests {
                 mimi_id: Octets([6; 32]),
                 in_reply_to: Octets([1; 32]),
                 accepted_at: 3_500,
+                sender_trust: None,
             },
         ));
 

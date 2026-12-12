@@ -25,6 +25,7 @@ mod common;
 use std::path::Path;
 
 use common::irc::{Irc, Msg};
+use common::webpush::{ClientKeys, FakePushService};
 use common::{ALICE, BOB, Server, server};
 use mimid_agent::Config;
 use mimid_agent_core::fingerprint::{device_fingerprint, user_half};
@@ -395,6 +396,126 @@ async fn a_new_device_in_several_shared_rooms_is_one_service_notice() {
             .collect()
     };
     assert_eq!(stored, [true], "one, in the system Chat");
+
+    drop(irc);
+    bob.stop().await;
+}
+
+/// Regression test for bead mimid-hehk.126: the lines for an edit, a
+/// reaction and a retraction from a device of alice's that bob has not
+/// verified carry the mark its new message would, though the messages
+/// they change came from her verified device. Without message-redaction
+/// the retraction is the server's NOTICE; without the fix the edit was
+/// `(edited) <text>` with no prefix and no tag. A Web Push of the same
+/// device's message naming bob carries the prefix too (oracle for the
+/// push: soju.im/webpush, the body one IRC line, as in irc_v2.rs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unverified_devices_edit_reaction_and_retraction_are_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let bob = common::Running::start(&config(&server, dir)).await;
+    let mut a1 = device(&server, dir, "alice-1").await;
+    let one = room_with_bob(&mut a1, "one", &bob).await;
+    let (mut irc, burst) = Irc::register(
+        bob.irc.unwrap(),
+        &bob.token(),
+        "bob",
+        &["message-tags", "server-time", "soju.im/webpush"],
+    )
+    .await;
+    let nick = burst
+        .iter()
+        .find(|m| m.command == "001")
+        .expect("001")
+        .params[0]
+        .clone();
+    let mut service = FakePushService::start(201).await;
+    let endpoint = format!("http://{}/push/bob-phone", service.addr);
+    let keys = ClientKeys::new();
+    irc.send(&format!(
+        "WEBPUSH REGISTER {endpoint} {}",
+        keys.register_keys()
+    ))
+    .await;
+    irc.until_command("WEBPUSH").await;
+    let trust = |m: &Msg| m.tags.get("reviewcommit.com/trust").cloned();
+
+    let key = mimid_agent_core::fingerprint::client_id(a1.signature_public_key()).to_string();
+    common::until_store("alice's first device's record", &bob.store, |s| {
+        s.state().clients.contains_key(&key)
+    })
+    .await;
+    assert!(bob.store.verify_client(&key).await.unwrap());
+    let edited = a1.send_text(&one, "to edit").await.unwrap();
+    let reacted = a1.send_text(&one, "to react to").await.unwrap();
+    let retracted = a1.send_text(&one, "to retract").await.unwrap();
+    let last = line_of(&mut irc, "to retract").await;
+    assert_eq!(trust(&last).as_deref(), Some("verified"), "{}", last.raw);
+
+    a1.join_own_rooms().await.unwrap();
+    let mut a2 = device(&server, dir, "alice-2").await;
+    join_own_room(&server, &mut a2, &one).await;
+
+    a2.send_edit(&one, &edited.message_id, "edited by two", false)
+        .await
+        .unwrap();
+    let edit = line_of(&mut irc, "edited by two").await;
+    assert_eq!(
+        edit.text(),
+        "[unverified device] (edited) edited by two",
+        "{}",
+        edit.raw
+    );
+    assert_eq!(trust(&edit).as_deref(), Some("unverified"), "{}", edit.raw);
+
+    a2.send_reaction(&one, &reacted.message_id, "+1")
+        .await
+        .unwrap();
+    let react = irc
+        .until("the reaction", |m| {
+            m.command == "TAGMSG" && m.tags.contains_key("+draft/react")
+        })
+        .await;
+    assert_eq!(
+        trust(&react).as_deref(),
+        Some("unverified"),
+        "{}",
+        react.raw
+    );
+
+    a2.send_retraction(&one, &retracted.message_id, false)
+        .await
+        .unwrap();
+    let retraction = irc
+        .until("the retraction", |m| {
+            m.command == "NOTICE" && m.text().ends_with("retracted a message")
+        })
+        .await;
+    assert!(
+        retraction.text().starts_with("[unverified device] "),
+        "{}",
+        retraction.raw
+    );
+    assert_eq!(
+        trust(&retraction).as_deref(),
+        Some("unverified"),
+        "{}",
+        retraction.raw
+    );
+
+    // The first message pushed: nothing before named bob.
+    a2.send_text(&one, &format!("{nick}: from two"))
+        .await
+        .unwrap();
+    let pushed = service.next().await;
+    let line = Msg::parse(&String::from_utf8(keys.decrypt(&pushed.body)).unwrap());
+    assert_eq!(
+        line.text(),
+        format!("[unverified device] {nick}: from two"),
+        "{}",
+        line.raw
+    );
 
     drop(irc);
     bob.stop().await;

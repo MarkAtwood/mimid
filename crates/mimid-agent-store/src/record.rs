@@ -447,6 +447,13 @@ pub struct Reaction {
     /// The hub's acceptance time of the reaction's message, in
     /// milliseconds.
     pub accepted_at: u64,
+    /// What the store knew of the device that sent the reaction when it
+    /// arrived, as [`Message::sender_trust`] is for a message
+    /// (docs/design/identity-trust.md §5.3; bead mimid-hehk.126): a
+    /// snapshot, never rewritten. `None` for one this device sent, and
+    /// for one whose sender's binding was not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_trust: Option<SenderTrust>,
 }
 
 /// The key of an extension a message carries (mimi-content-10 §4.3
@@ -939,7 +946,8 @@ pub struct Message {
     pub kept_frank: Option<KeptFrank>,
     /// The device that sent it, a [`Client`] key
     /// ([`mimid_agent_core::fingerprint::client_id`] of the sending
-    /// leaf's key), for a received message; `None` for one this device
+    /// leaf's key), for a received message, or the device of an edit or
+    /// retraction whose trust it took ([`Message::sender_trust`]); `None` for one this device
     /// sent, a notice, and one journaled before the key was kept
     /// (docs/design/identity-trust.md §5.1). That record holds the
     /// device's trust now, which a front end should prefer for display
@@ -947,10 +955,13 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_client: Option<Key>,
     /// What the store knew of that device when the message arrived
-    /// ([`SenderTrust::of`]): a snapshot, never rewritten, so a message
-    /// from a changed device stays marked after the user accepts or
-    /// verifies (docs/design/identity-trust.md §5.3; decision
-    /// mimid-1wgh.208). `None` where [`Message::sender_client`] is, and
+    /// ([`SenderTrust::of`]): a snapshot, never rewritten by a
+    /// verification, so a message from a changed device stays marked
+    /// after the user accepts or verifies (docs/design/identity-trust.md
+    /// §5.3; decision mimid-1wgh.208). A received edit or retraction
+    /// from another device puts its own snapshot here unless this one is
+    /// marked worse, so editing never escapes the mark (bead
+    /// mimid-hehk.126). `None` where [`Message::sender_client`] is, and
     /// for a message journaled before its sender's binding was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_trust: Option<SenderTrust>,

@@ -2291,6 +2291,7 @@ impl Store {
                     mimi_id: Octets(sent.message_id.0),
                     in_reply_to: Octets(target.0),
                     accepted_at: sent.accepted_at,
+                    sender_trust: None,
                 },
             );
             sent.keep(&mut state, message, || Undo::Reaction);

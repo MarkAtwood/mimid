@@ -297,7 +297,9 @@ impl Session {
             if self.caps.event_playback && self.caps.message_tags {
                 for r in &m.record.reactions {
                     let who = self.shared.names().identity(&r.sender);
-                    let mut out = Out::new(&who.mask(), "TAGMSG", vec![m.target.clone()])
+                    let mut out = Out::new(&who.mask(), "TAGMSG", vec![m.target.clone()]);
+                    out.tags.extend(crate::identity::trust_tag(r.sender_trust));
+                    let mut out = out
                         .tag("+draft/react", &crate::render::one_line_data(&r.reaction))
                         .tag("+draft/reply", &m.record.sender_msg_id);
                     out.tags.extend(every.iter().cloned());

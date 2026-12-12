@@ -467,9 +467,12 @@ fn message_line(shared: &Shared, m: &Message) -> Option<Pushed> {
     if !direct && !replies_to_me && !mentions(&m.body, &me.nick) {
         return None;
     }
+    // The mark a marked message's first line has (docs/design/
+    // identity-trust.md §6.1; bead mimid-hehk.126).
+    let prefix = crate::identity::trust_prefix(m.sender_trust);
     let mut text = match first.strip_prefix("/me ") {
-        Some(action) => format!("\x01ACTION {action}\x01"),
-        None => first.clone(),
+        Some(action) => format!("\x01ACTION {prefix}{action}\x01"),
+        None => format!("{prefix}{first}"),
     };
     if text.len() > MAX_TEXT {
         let mut end = MAX_TEXT;

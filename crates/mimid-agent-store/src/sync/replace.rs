@@ -54,11 +54,15 @@ impl Store {
     /// sender changes the message `replaces` resolves to; one by anyone
     /// else is refused and reported in `report.problems`; one of a message
     /// not stored here, or already deleted, is listed in `report.skipped`.
+    /// Unless `sent_here`, the message then names the edit's device and
+    /// its trust where that is marked no less than the message's
+    /// ([`crate::action::identity::changed_by`]; bead mimid-hehk.126).
     pub(crate) fn apply_replacement(
         &self,
         room: &str,
         replaces: &MessageId,
         received: &ReceivedMessage,
+        sent_here: bool,
         report: &mut SyncReport,
         changes: &mut Vec<Change>,
     ) {
@@ -123,6 +127,25 @@ impl Store {
         };
         let at = received.accepted_at;
         let key = stored.key.clone();
+        // What a front end marks the message with is now the edit's or
+        // retraction's device too, not only the first version's
+        // (docs/design/identity-trust.md §5.3; bead mimid-hehk.126).
+        if !sent_here {
+            let edit = crate::action::identity::snapshot(
+                &state,
+                &received.sender,
+                &received.sender_key,
+                received.sender_binding.as_ref(),
+            );
+            let (client, trust) = crate::action::identity::changed_by(
+                (stored.sender_client.clone(), stored.sender_trust),
+                edit,
+            );
+            if let Some(message) = state.messages.get_mut(&key) {
+                message.sender_client = client;
+                message.sender_trust = trust;
+            }
+        }
         match replacement {
             Replacement::Retraction => {
                 state.retract_message(&key, at);
