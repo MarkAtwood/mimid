@@ -13,6 +13,10 @@
 //! always sends `Origin` on the upgrade, and no `Authorization`);
 //! draft-atwood-jmap-vtc-wss-00 §`VTCStreamEnable` and §`VTCCallSignal`.
 //!
+//! The socket lasts no longer than its credential (bug mimid-hehk.95;
+//! docs/design/frontend-auth.md §3.7): revoking the password or replacing
+//! the token that opened it, or that minted its ticket, closes it.
+//!
 //! Offline: daemons and a test provider in this process.
 
 #![forbid(unsafe_code)]
@@ -358,6 +362,158 @@ async fn a_ticket_upgrade_is_refused_unless_everything_holds() {
         .body(())
         .unwrap();
     tokio_tungstenite::connect_async(request).await.unwrap();
+
+    alice.stop().await;
+}
+
+/// The upgrade a client that can set headers sends: `authorization` in
+/// `Authorization`, no `Origin`, no ticket.
+async fn open_with(daemon: &Running, authorization: &str) -> Stream {
+    let url = daemon.base().replacen("http://", "ws://", 1) + "/jmap/ws";
+    let request = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(&url)
+        .header("Host", daemon.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        )
+        .header("Sec-WebSocket-Protocol", "jmap")
+        .header("Authorization", authorization)
+        .body(())
+        .unwrap();
+    tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+
+/// Sends a `Core/echo` request on `socket` and returns what comes back
+/// first: `Ok` with the `Response`, or `Err` with the Close frame's code
+/// and reason (`None` if the socket ended without one). No deadline: the
+/// agent always answers one or the other.
+async fn echo(socket: &mut Stream) -> Result<Value, Option<(u16, String)>> {
+    let sent = socket
+        .send(Message::Text(
+            json!({
+                "@type": "Request",
+                "id": "probe",
+                "using": ["urn:ietf:params:jmap:core"],
+                "methodCalls": [["Core/echo", {"probe": 1}, "c0"]],
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    if sent.is_err() {
+        return Err(None);
+    }
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["@type"] == json!("Response") {
+                    return Ok(value);
+                }
+            }
+            Some(Ok(Message::Close(frame))) => {
+                return Err(frame.map(|f| (u16::from(f.code), f.reason.to_string())));
+            }
+            Some(Ok(_)) => {}
+            None | Some(Err(_)) => return Err(None),
+        }
+    }
+}
+
+/// The regression test of bug mimid-hehk.95: revoking an app password
+/// closes the sockets it opened, with its own header and through a ticket
+/// it minted, and leaves a socket of another password working.
+///
+/// Oracles: docs/design/frontend-auth.md §3.7 (a revocation ends what the
+/// credential opened); RFC 8887 §4.2 (1008 Policy Violation when the
+/// credentials go). The revocation is the daemon's own table's, which
+/// ticks its change signal before `revoke` returns, so a request sent
+/// after it must meet the Close: an answer is the bug, seen rather than
+/// waited out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn revoking_a_password_closes_the_sockets_it_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&browser_config(&server, ALICE, dir.path(), "any")).await;
+    let (_, phone) = alice.credentials.add("phone", "test").await.unwrap();
+    let (_, laptop) = alice.credentials.add("laptop", "test").await.unwrap();
+
+    let mut by_header = open_with(&alice, &format!("Bearer {}", phone.shown())).await;
+    let (status, body) = ask_ticket(&alice, Some(&format!("Bearer {}", phone.shown()))).await;
+    assert_eq!(status, 200, "{body}");
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    let mut by_ticket = open(&alice, &format!("?ticket={ticket}"), Some(APP))
+        .await
+        .unwrap();
+    let mut other = open_with(&alice, &format!("Bearer {}", laptop.shown())).await;
+    // All three answer while the password stands.
+    for socket in [&mut by_header, &mut by_ticket, &mut other] {
+        echo(socket).await.unwrap();
+    }
+
+    alice.credentials.revoke("phone", "test").await.unwrap();
+    let closed = Err(Some((1008, "credential revoked".to_owned())));
+    assert_eq!(
+        echo(&mut by_header).await,
+        closed,
+        "the socket the revoked password opened must close, not answer"
+    );
+    assert_eq!(
+        echo(&mut by_ticket).await,
+        closed,
+        "the socket a ticket of the revoked password opened must close, not answer"
+    );
+    let answer = echo(&mut other)
+        .await
+        .expect("another password's socket stays open");
+    assert_eq!(
+        answer["methodResponses"],
+        json!([["Core/echo", {"probe": 1}, "c0"]])
+    );
+
+    alice.stop().await;
+}
+
+/// Replacing the agent token (`rotate-token`) closes the sockets the old
+/// token opened, with its header and through a ticket it minted (bug
+/// mimid-hehk.95; docs/design/frontend-auth.md §3.4, §3.7). The new
+/// token is set on the daemon's own table, as the CLI's write is read
+/// back by it, so the signal has ticked before the probe is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn rotating_the_token_closes_the_sockets_it_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&browser_config(&server, ALICE, dir.path(), "any")).await;
+    let mut by_header = open_with(&alice, &format!("Bearer {}", alice.token())).await;
+    let ticket = ticket(&alice).await;
+    let mut by_ticket = open(&alice, &format!("?ticket={ticket}"), Some(APP))
+        .await
+        .unwrap();
+    echo(&mut by_header).await.unwrap();
+    echo(&mut by_ticket).await.unwrap();
+
+    // On the blocking pool: the write waits for the write gate by
+    // blocking, as the CLI's does.
+    let logins = Arc::clone(alice.credentials.logins());
+    tokio::task::spawn_blocking(move || logins.set_operator_token(b"a-new-agent-token"))
+        .await
+        .unwrap()
+        .unwrap();
+    let closed = Err(Some((1008, "credential revoked".to_owned())));
+    assert_eq!(
+        echo(&mut by_header).await,
+        closed,
+        "the old token's socket must close, not answer"
+    );
+    assert_eq!(
+        echo(&mut by_ticket).await,
+        closed,
+        "the socket of the old token's ticket must close, not answer"
+    );
 
     alice.stop().await;
 }

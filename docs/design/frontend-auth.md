@@ -559,6 +559,9 @@ Revoking a credential:
 - deletes its XMPP FAST tokens;
 - drops it from the Bearer cache, so the next JMAP request gets 401 and
   any open EventSource stream for it is closed;
+- closes every JMAP WebSocket it opened, with its own header or through
+  a ticket it minted, with a Close of 1008 Policy Violation and the
+  reason `credential revoked` (RFC 8887 §4.2);
 - makes its outstanding WebSocket tickets fail when presented (§4.2).
 
 Every connection and session therefore records which credential opened

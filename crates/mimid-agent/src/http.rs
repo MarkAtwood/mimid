@@ -1983,8 +1983,15 @@ impl Params {
 /// both checked by [`guard`] (decision mimid-1wgh.195). RFC 8887 §4 also
 /// allows a token in the subprotocol; the agent does not take one, so no
 /// credential travels in a header that proxies log as routine.
+///
+/// The socket lasts no longer than that credential: revoking it, or
+/// replacing the agent token, closes the socket with 1008 Policy
+/// Violation (docs/design/frontend-auth.md §3.7; RFC 8887 §4.2). A
+/// ticket's socket hangs on the credential that minted the ticket, the
+/// [`Login`] [`guard`] put on the request.
 async fn get_websocket(
     State(endpoint): State<Arc<Endpoint>>,
+    login: Option<axum::Extension<Login>>,
     upgrade: axum::extract::WebSocketUpgrade,
 ) -> Response {
     let Some(jmap) = &endpoint.jmap else {
@@ -1998,6 +2005,12 @@ async fn get_websocket(
     };
     let chat = Arc::clone(&jmap.chat);
     let credentials = Arc::clone(&endpoint.credentials);
+    // Subscribed before the upgrade, so a revocation between the check
+    // that let the request in and the socket's first poll still ticks.
+    let revoked = Revoked {
+        credential: login.map(|axum::Extension(login)| login.id),
+        changes: credentials.changes(),
+    };
     let state = jmap.current().1;
     upgrade
         .protocols(["jmap"])
@@ -2007,7 +2020,7 @@ async fn get_websocket(
             // Bead mimid-vc8m.7.2: the daemon stopping the user closes
             // the socket; the place goes last, after the user's chat.
             tokio::select! {
-                () = websocket(chat, credentials, state, socket) => {}
+                () = websocket(chat, credentials, state, revoked, socket) => {}
                 () = place.closed() => tracing::info!(
                     name: "agent_session_user_stopped",
                     front_end = "jmap-websocket",
@@ -2018,18 +2031,29 @@ async fn get_websocket(
         })
 }
 
+/// What a JMAP WebSocket watches to close when its credential is revoked:
+/// the credential that opened it (`None` when no credential check ran),
+/// and the table's change signal, subscribed before the upgrade.
+struct Revoked {
+    credential: Option<CredentialId>,
+    changes: watch::Receiver<u64>,
+}
+
 /// One JMAP WebSocket connection: the dispatcher behind
 /// [`jmap_websocket::server::Connection`], with the call-signal stream
-/// as its extension while the VTC surface is on.
+/// as its extension while the VTC surface is on, until the client goes
+/// away or the credential in `revoked` stops being active, which sends a
+/// Close of 1008 Policy Violation (docs/design/frontend-auth.md §3.7).
 async fn websocket(
     chat: Arc<AgentChat>,
     credentials: Arc<Credentials>,
     state: String,
+    revoked: Revoked,
     socket: axum::extract::ws::WebSocket,
 ) {
     use axum::extract::ws::Message;
     use futures_util::{SinkExt, StreamExt};
-    use jmap_websocket::server::{Connection, DispatcherHandler, Inbound, Outbound};
+    use jmap_websocket::server::{CloseCode, Connection, DispatcherHandler, Inbound, Outbound};
 
     let (sink, source) = socket.split();
     // axum's frames in, the crate's frames out. A binary frame is not
@@ -2077,11 +2101,45 @@ async fn websocket(
         connection =
             connection.with_extension(mimid_agent_jmap::call_signal_stream(Arc::clone(&chat)));
     }
-    if let Err(error) = connection.run(Box::pin(inbound), Box::pin(outbound)).await {
-        tracing::debug!(
-            error = &error as &dyn std::error::Error,
-            "the JMAP WebSocket closed"
+    let close = connection.close_handle();
+    // Checked once now, then at every change: a revocation before the
+    // upgrade finished is not missed. The Close is the connection's to
+    // send, so this branch asks for it and waits for `run` to end.
+    let watch_revoked = async {
+        let Revoked {
+            credential: Some(id),
+            mut changes,
+        } = revoked
+        else {
+            return std::future::pending().await;
+        };
+        while credentials.is_active(id) {
+            if changes.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+        tracing::info!(
+            name: "agent_session_revoked",
+            front_end = "jmap-websocket",
+            credential = %id,
+            "a JMAP WebSocket closed: its credential was revoked"
         );
+        close.close(CloseCode::POLICY_VIOLATION, "credential revoked");
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        // First, so a frame that arrives after a revocation finds the
+        // Close already asked for rather than being answered.
+        biased;
+        () = watch_revoked => {}
+        result = connection.run(Box::pin(inbound), Box::pin(outbound)) => {
+            if let Err(error) = result {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "the JMAP WebSocket closed"
+                );
+            }
+        }
     }
 }
 
