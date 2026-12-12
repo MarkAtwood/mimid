@@ -29,6 +29,12 @@
 //! - **A failed delivery mid-batch** (`FailPoint::BatchFailure`): the
 //!   deliveries before it commit to the journal, it does not, and the
 //!   next sync stores every message once.
+//! - **A save's walk of the history is outside the turn** (bead
+//!   mimid-hehk.6): the blobs bob's records and front ends name are
+//!   gathered while his task does not hold the turn (oracle: the gate's
+//!   `held_here`, asked from inside `Frontend::named_blobs`), and the
+//!   change is still written; a save with nothing to write takes no turn
+//!   and completes at its first poll while another thread holds it.
 //!
 //! None of it waits on a clock: the server's announcements, the gate's
 //! queue (`WriteGate::until_waiting`) and the threads' joins are the
@@ -38,8 +44,10 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -48,7 +56,7 @@ use mimid_agent_core::{
     Agent, AgentConfig, DATABASE_FILE, FailPoint, HostOptions, StateLock, Tenant, WorldAccess,
 };
 use mimid_agent_store::credentials::Credentials;
-use mimid_agent_store::{InvitePolicy, Store, SyncError};
+use mimid_agent_store::{Change, Frontend, InvitePolicy, State, Store, SyncError};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -484,4 +492,120 @@ async fn a_failed_delivery_mid_batch_keeps_the_ones_before_it_and_repeats_nothin
     }
     assert_eq!(stored(&bob, "before"), 1);
     assert_eq!(journal_rows(&shared.path(), &shared.bob), 0);
+}
+
+/// A front end that records, each time a save asks which blobs it names
+/// (`Frontend::named_blobs`), whether the asking task holds the file's
+/// write turn.
+struct TurnWatch {
+    gate: Arc<WriteGate>,
+    under_turn: Mutex<Vec<bool>>,
+}
+
+impl Frontend for TurnWatch {
+    fn before_save<'a>(
+        &'a self,
+        _store: &'a Store,
+        _changes: &'a [Change],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn named_blobs(&self, _state: &State) -> BTreeSet<String> {
+        self.under_turn.lock().unwrap().push(self.gate.held_here());
+        BTreeSet::new()
+    }
+}
+
+/// bob's records in the user's `meta` row `ext`, read from a connection
+/// of the test's.
+fn saved_ext(path: &Path, user: &Tenant) -> String {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT record FROM meta WHERE user_id = ?1 AND key = 'ext'",
+            [user.user_id().get()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// A save walks bob's history (the blobs his records and front ends name,
+/// and the rows it serializes) before it takes the file's write turn,
+/// which every other user's write waits at, and still writes what
+/// changed (bead mimid-hehk.6). Oracle: the gate's own record of who
+/// holds the turn, asked from inside the walk.
+#[tokio::test]
+async fn a_save_walks_the_history_before_it_takes_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB, CAROL]).await;
+    let shared = Shared::make(&server, dir.path()).await;
+    let bob = shared.open(&server, BOB, &shared.bob).await;
+    let gate = WriteGate::of(&shared.path());
+    let watch = Arc::new(TurnWatch {
+        gate: Arc::clone(&gate),
+        under_turn: Mutex::default(),
+    });
+    bob.add_frontend(Arc::clone(&watch) as Arc<dyn Frontend>);
+
+    bob.state()
+        .ext
+        .insert("turn-test".to_owned(), serde_json::json!(1));
+    let before = gate.commits();
+    bob.save().await.unwrap();
+
+    assert_eq!(*watch.under_turn.lock().unwrap(), [false]);
+    assert_eq!(gate.commits() - before, 1, "the change is written");
+    assert!(saved_ext(&shared.path(), &shared.bob).contains("turn-test"));
+    assert_eq!(gate.refused(), 0);
+}
+
+/// A save with nothing to write (no record changed, no delivery to
+/// acknowledge, no self-state register) takes no turn at all, so it does
+/// not wait behind another user's write: with the turn held by another
+/// thread, the save completes at its first poll. Before bead mimid-hehk.6
+/// it queued for the turn, and every idle sync round of every user did.
+#[tokio::test]
+async fn a_save_with_nothing_to_write_does_not_wait_for_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB, CAROL]).await;
+    let shared = Shared::make(&server, dir.path()).await;
+    let bob = shared.open(&server, BOB, &shared.bob).await;
+    // Whatever opening left to write is written now.
+    bob.save().await.unwrap();
+
+    let gate = WriteGate::of(&shared.path());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, holding) = std::sync::mpsc::channel::<()>();
+    let other = {
+        let gate = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            let turn = gate.enter();
+            held.send(()).unwrap();
+            released.recv().unwrap();
+            drop(turn);
+        })
+    };
+    holding.recv().unwrap();
+    let before = gate.commits();
+    let polled = {
+        let mut save = std::pin::pin!(bob.save());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        save.as_mut().poll(&mut cx)
+    };
+    release.send(()).unwrap();
+    other.join().unwrap();
+    assert!(
+        matches!(polled, std::task::Poll::Ready(Ok(()))),
+        "the idle save waited for the turn another writer held: {polled:?}"
+    );
+    assert_eq!(gate.commits(), before);
+
+    // A change after it still waits its turn and is written.
+    bob.state()
+        .ext
+        .insert("after-idle".to_owned(), serde_json::json!(1));
+    bob.save().await.unwrap();
+    assert!(saved_ext(&shared.path(), &shared.bob).contains("after-idle"));
+    assert_eq!(gate.refused(), 0);
 }

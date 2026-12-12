@@ -13,7 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use crate::action::ForgottenRoom;
 use crate::blobs::BlobStore;
 use crate::change::Change;
-use crate::db::{Database, FileError};
+use crate::db::{Database, FileError, Prepared};
 use crate::feed::{Feed, Stale, TooOld};
 use crate::record::{Key, RoomStatus};
 use crate::state::State;
@@ -418,7 +418,10 @@ impl Store {
     /// 1. every registered [`Frontend`] is handed the changes and brings
     ///    its `ext` up to date ([`Frontend::before_save`]);
     /// 2. the records are copied and written, in one transaction
-    ///    ([`Database::save`]), unless a front end failed;
+    ///    ([`Database::save`]), unless a front end failed; the copy is
+    ///    turned into rows before the database file's write gate, which
+    ///    other users' writes wait at, and when no row, self-state
+    ///    register or delivery has anything to write, nothing is begun;
     /// 3. the changes get their sequence numbers in the log and the
     ///    subscribers are woken ([`Store::subscribe`]), whether or not the
     ///    write succeeded: the records in memory hold them, and the next
@@ -473,51 +476,14 @@ impl Store {
                 result = Err(FileError::Frontend(e));
             }
         }
-        // The turn before the file's lock, which a writer takes under it
-        // (`mimid_agent_core::write_gate`), and only with a database:
-        // without one, the agent's acknowledgement takes its own.
-        let turn = if result.is_ok() && self.has_database() {
-            Some(self.gate.turn().await)
-        } else {
-            None
-        };
         let mut acknowledge = None;
-        if result.is_ok() {
-            let state = self.has_database().then(|| self.state().clone());
-            // Taken before the file's lock: the front ends' part reads the
-            // state (Frontend::named_blobs).
-            let own_blobs = self.has_database().then(|| self.own_blobs());
-            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            if let (Some(file), Some(own_blobs)) = (file.as_mut(), own_blobs) {
-                file.set_blob_refs(own_blobs);
-            }
-            let user = self.tenant.user_id();
-            // The self-state registers a delivery changed commit with its
-            // records and its acknowledgement, or none of them do and the
-            // delivery comes again, to merge again (self_state::receive).
-            let mut self_state = self.self_state();
-            result = match (file.as_mut(), state, delivered) {
-                (Some(file), Some(state), Some((agent, receipt))) => file
-                    .save_with(&state, |tx| {
-                        crate::db::write_self_state(tx, user, &self_state)?;
-                        agent
-                            .acknowledge_in(receipt, tx)
-                            .map_err(FileError::Acknowledge)
-                    })
-                    .map(|_| self_state.written()),
-                (Some(file), Some(state), None) => file
-                    .save_with(&state, |tx| {
-                        crate::db::write_self_state(tx, user, &self_state).map(|_| ())
-                    })
-                    .map(|_| self_state.written()),
-                (_, _, Some(delivered)) => {
-                    acknowledge = Some(delivered);
-                    Ok(())
-                }
-                _ => Ok(()),
-            };
+        if result.is_ok() && !self.has_database() {
+            // Without a database the agent's acknowledgement takes its
+            // own turn.
+            acknowledge = delivered;
+        } else if result.is_ok() {
+            result = self.write(delivered).await;
         }
-        drop(turn);
         if let Some((agent, receipt)) = acknowledge {
             result = agent
                 .acknowledge(receipt)
@@ -536,6 +502,66 @@ impl Store {
             lock(&self.unsaved).extend(unsaved);
         }
         result
+    }
+
+    /// The write of [`Store::save_acknowledging`], with a database:
+    /// the records, this user's blob references, the self-state
+    /// registers and the acknowledgement of `delivered`, in one
+    /// transaction.
+    ///
+    /// The rows and the blobs the records name are worked out first,
+    /// from a copy of the records, before the turn of the file's write
+    /// gate (`mimid_agent_core::write_gate`), at which every other user's
+    /// writes wait: that work is in proportion to this user's history
+    /// (bead mimid-hehk.6). With nothing to write (no row differs from
+    /// the last save, no self-state register changed, no delivery) no
+    /// turn is taken at all.
+    async fn write(&self, delivered: Option<(&mut Agent, Receipt)>) -> Result<(), FileError> {
+        let (prepared, own_blobs) = {
+            let state = self.state().clone();
+            // From the same copy: the front ends' part reads the state
+            // (Frontend::named_blobs).
+            let own_blobs = self.own_blobs_in(&state);
+            (Prepared::of(&state)?, own_blobs)
+        };
+        let unchanged = {
+            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            file.as_mut().is_none_or(|file| {
+                file.set_blob_refs(own_blobs);
+                file.is_saved(&prepared)
+            })
+        };
+        let self_state_unchanged = {
+            let self_state = self.self_state();
+            let (changed, watermark) = self_state.changes();
+            changed.is_empty() && !watermark
+        };
+        if unchanged && self_state_unchanged && delivered.is_none() {
+            return Ok(());
+        }
+        // The turn before the file's lock, which a writer takes under it.
+        let _turn = self.gate.turn().await;
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(file) = file.as_mut() else {
+            return Ok(());
+        };
+        let user = self.tenant.user_id();
+        // The self-state registers a delivery changed commit with its
+        // records and its acknowledgement, or none of them do and the
+        // delivery comes again, to merge again (self_state::receive).
+        let mut self_state = self.self_state();
+        match delivered {
+            Some((agent, receipt)) => file.save_with(prepared, |tx| {
+                crate::db::write_self_state(tx, user, &self_state)?;
+                agent
+                    .acknowledge_in(receipt, tx)
+                    .map_err(FileError::Acknowledge)
+            }),
+            None => file.save_with(prepared, |tx| {
+                crate::db::write_self_state(tx, user, &self_state).map(|_| ())
+            }),
+        }
+        .map(|_| self_state.written())
     }
 
     /// Moves the blobs this sync fetched ([`Store::fetched`]) to those the
@@ -793,15 +819,19 @@ impl Store {
     /// ([`Store::referenced_blobs`], and each [`Frontend::named_blobs`]):
     /// this user's `blob_refs` rows.
     fn own_blobs(&self) -> BTreeSet<String> {
-        let mut ids = self.referenced_blobs();
+        self.own_blobs_in(&self.state())
+    }
+
+    /// [`Store::own_blobs`] of `state`.
+    fn own_blobs_in(&self, state: &State) -> BTreeSet<String> {
         let frontends = self
             .frontends
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let state = self.state();
+        let mut ids = referenced_blobs_of(state);
         for frontend in &frontends {
-            ids.extend(frontend.named_blobs(&state));
+            ids.extend(frontend.named_blobs(state));
         }
         ids
     }
@@ -814,11 +844,7 @@ impl Store {
     /// names.
     #[must_use]
     pub fn referenced_blobs(&self) -> BTreeSet<String> {
-        self.state()
-            .messages
-            .values()
-            .flat_map(|m| m.attachments.iter().map(|a| a.blob_id.clone()))
-            .collect()
+        referenced_blobs_of(&self.state())
     }
 
     /// Whether this user may read blob `id`: a message of the user's
@@ -1206,4 +1232,13 @@ pub struct RecordCounts {
 /// cannot leave half changed.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`Store::referenced_blobs`] of `state`.
+fn referenced_blobs_of(state: &State) -> BTreeSet<String> {
+    state
+        .messages
+        .values()
+        .flat_map(|m| m.attachments.iter().map(|a| a.blob_id.clone()))
+        .collect()
 }

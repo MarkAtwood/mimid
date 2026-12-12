@@ -67,7 +67,12 @@
 //! # Limitations
 //!
 //! - Each save serializes every record to find what changed: no disk work
-//!   for what did not, but CPU in proportion to the history.
+//!   for what did not, but CPU in proportion to the history, spent on a
+//!   copy of the records (`Prepared`) before the save takes the file's
+//!   write gate, so other users' writes do not wait for it (bead
+//!   mimid-hehk.6). [`Database`] keeps the JSON of every row as last
+//!   written, beside the records the store holds: the history is in
+//!   memory more than once, and more during a save.
 //! - A row holds its record as JSON, so the database is not meant to be
 //!   queried by field; the columns beside it are for reading the file by
 //!   hand.
@@ -449,6 +454,30 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
     Ok(rows)
 }
 
+/// What a save of a [`State`] writes, worked out from the state alone:
+/// every row ([`rows_of`]) and the catalogue. Made before the save takes
+/// the file's write gate, so the CPU it costs, in proportion to the
+/// history, is not spent while every other writer of the file waits
+/// (bead mimid-hehk.6).
+pub(crate) struct Prepared {
+    rows: Rows,
+    catalogue: Catalogue,
+}
+
+impl Prepared {
+    /// `state`'s rows and catalogue.
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Malformed`] if a record cannot be encoded.
+    pub(crate) fn of(state: &State) -> Result<Self, FileError> {
+        Ok(Self {
+            rows: rows_of(state)?,
+            catalogue: state.catalogue.clone(),
+        })
+    }
+}
+
 /// The store's SQLite database, one user's rows of it (see the module
 /// documentation).
 pub struct Database {
@@ -752,11 +781,22 @@ impl Database {
     /// [`FileError::Malformed`] if a record cannot be encoded. Nothing is
     /// then written.
     pub fn save(&mut self, state: &State) -> Result<usize, FileError> {
-        self.save_with(state, |_| Ok(()))
+        self.save_with(Prepared::of(state)?, |_| Ok(()))
     }
 
-    /// [`Database::save`], with `also` run in the same transaction after
-    /// the rows are written and before the commit (the agent's
+    /// Whether `prepared` and the blobs set last
+    /// ([`Database::set_blob_refs`]) are what was last read or written,
+    /// so that a save of them would write no row. Reads no file.
+    pub(crate) fn is_saved(&self, prepared: &Prepared) -> bool {
+        self.saved == prepared.rows
+            && self.saved_catalogue == prepared.catalogue
+            && self.saved_blob_refs == self.blob_refs
+    }
+
+    /// [`Database::save`] of a state already turned into rows
+    /// ([`Prepared::of`], which needs no database and so no turn of the
+    /// write gate), with `also` run in the same transaction after the
+    /// rows are written and before the commit (the agent's
     /// acknowledgement, `Agent::acknowledge_in`). Crate-private: `also` is
     /// handed the transaction, a connection to every user's rows
     /// (docs/design/multi-user-agent.md §3).
@@ -767,10 +807,10 @@ impl Database {
     /// then written.
     pub(crate) fn save_with(
         &mut self,
-        state: &State,
+        prepared: Prepared,
         also: impl FnOnce(&Transaction<'_>) -> Result<(), FileError>,
     ) -> Result<usize, FileError> {
-        let rows = rows_of(state)?;
+        let Prepared { rows, catalogue } = prepared;
         let empty = BTreeMap::new();
         let path = self.path.clone();
         let database = |source| FileError::Database {
@@ -817,14 +857,12 @@ impl Database {
                 }
             }
         }
-        written += write_catalogue(&tx, self.user, &self.saved_catalogue, &state.catalogue)?;
+        written += write_catalogue(&tx, self.user, &self.saved_catalogue, &catalogue)?;
         written += write_blob_refs(&tx, self.user, &self.saved_blob_refs, &self.blob_refs)?;
         also(&tx)?;
         tx.commit().map_err(database)?;
         self.saved = rows;
-        if self.saved_catalogue != state.catalogue {
-            self.saved_catalogue = state.catalogue.clone();
-        }
+        self.saved_catalogue = catalogue;
         if self.saved_blob_refs != self.blob_refs {
             self.saved_blob_refs = self.blob_refs.clone();
         }
@@ -1399,15 +1437,17 @@ mod tests {
                 base: None,
             })],
         );
-        let failed = db.save_with(&state, |tx| {
+        let failed = db.save_with(Prepared::of(&state).unwrap(), |tx| {
             write_self_state(tx, user, &table)?;
             Err(FileError::Malformed("the caller's own failure".to_owned()))
         });
         assert!(matches!(failed, Err(FileError::Malformed(_))));
         assert!(db.load_self_state().unwrap().is_empty());
         assert_eq!(table.changes().0.len(), 1);
-        db.save_with(&state, |tx| write_self_state(tx, user, &table).map(|_| ()))
-            .unwrap();
+        db.save_with(Prepared::of(&state).unwrap(), |tx| {
+            write_self_state(tx, user, &table).map(|_| ())
+        })
+        .unwrap();
         table.written();
         let back = db.load_self_state().unwrap();
         assert_eq!(
