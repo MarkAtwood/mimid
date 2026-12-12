@@ -27,9 +27,14 @@
 //! # Limitations
 //!
 //! - A Message made before this mapping existed keeps the object it was
-//!   made with, without `senderDeviceId` or `senderTrust`: both are
-//!   immutable, and its record's snapshot is shown only on Messages made
-//!   since.
+//!   made with, without `senderDeviceId` or `senderTrust`, until a
+//!   change of its content rewrites them with the rest
+//!   (the projection, `project`).
+//! - The draft calls `senderDeviceId` and `senderTrust` immutable, and
+//!   an edit or retraction from another device moves both, as the
+//!   record's pair moves (bead mimid-hehk.270;
+//!   docs/design/identity-trust.md §6.2, Uncertainties 10). A Reaction
+//!   carries no trust: the draft has no property for it.
 //! - `ownIdentity` is computed when the Session is: with no sync yet in
 //!   the process, it has no code and no devices.
 //! - A ChatContact's rendering walks every Client record for its
@@ -189,7 +194,9 @@ pub fn own_identity(state: &State) -> Value {
 }
 
 /// A Message's `senderDeviceId` and `senderTrust` (§Message), from the
-/// snapshot its record took at arrival; null for each one absent.
+/// snapshot its record took at arrival, or at the edit or retraction
+/// that moved it (docs/design/identity-trust.md §5.3); null for each
+/// one absent.
 #[must_use]
 pub fn sender_props(message: &record::Message) -> Map<String, Value> {
     let mut props = Map::new();
