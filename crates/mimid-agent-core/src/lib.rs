@@ -122,6 +122,12 @@
 //!   group, for good. A self room that cannot be made is tried again
 //!   after a wait of a minute to an hour, kept in memory only, so each
 //!   restart tries at once (bead mimid-hehk.107).
+//! - [`Agent::receive`] records a Message handled by its Chat's last
+//!   handled id, so a catch-up's state writes do not grow with the
+//!   backlog (bead mimid-hehk.7). A Message whose provider names no Chat
+//!   for it, which a provider keeping to docs/design/binary-live-stream.md
+//!   §6.1 does not send, still adds an entry to a list kept until the
+//!   receive ends, and each save writes the whole list.
 //! - Proposals a hub's operator dropped (decision mimid-1wgh.378) are
 //!   discarded only after a Commit of this device's that includes them is
 //!   refused: the agent then asks the hub for the epoch's pending
