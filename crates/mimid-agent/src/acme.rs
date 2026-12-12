@@ -76,12 +76,14 @@
 //!   shows only as the authority failing the challenge.
 //! - **No ARI** (`instant-acme`'s `renewal_info`, which needs its `time`
 //!   feature): renewal is at [`RENEW_AFTER`] of the certificate's own
-//!   lifetime, not at the window the authority suggests. Each attempt
-//!   after a failure waits [`RETRY_AFTER`], fixed, rather than backing
-//!   off or following RFC 8555's `Retry-After`.
+//!   lifetime, not at the window the authority suggests. A failed order
+//!   is tried again on [`RETRY`]'s schedule (an hour, doubling with each
+//!   failure in a row up to a day, reset by a success; bead
+//!   mimid-hehk.267), not at RFC 8555's `Retry-After`, and without
+//!   jitter.
 //! - **A failed order at start is not fatal while the stored certificate
 //!   has not expired** (bead mimid-hehk.98): the agent serves it, says so
-//!   at WARN, and tries again every [`RETRY_AFTER`]. With no stored
+//!   at WARN, and tries again on [`RETRY`]'s schedule. With no stored
 //!   certificate, or an expired one, the start is refused, as
 //!   frontend-auth.md §5.4 says.
 //! - **The hook is trusted completely.** It runs as the agent, with the
@@ -103,6 +105,7 @@ use instant_acme::{
     Account, AccountCredentials, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus,
     RetryPolicy,
 };
+use mimid_agent_core::backoff::Backoff;
 use serde::Deserialize;
 
 use crate::tls::TlsError;
@@ -127,8 +130,21 @@ pub const RENEW_AFTER: f64 = 2.0 / 3.0;
 pub const ASSUMED_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 /// How long after a failed order the next attempt is made, whether it
-/// failed at start or in [`crate::tls::Tls::reload_loop`]. INVENTED.
+/// failed at start or in [`crate::tls::Tls::reload_loop`]; each further
+/// failure in a row doubles the wait, up to [`RETRY_MAX`] ([`RETRY`]).
+/// INVENTED (Mark, 2026-12-12; bead mimid-hehk.267).
 pub const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// The longest wait between failed orders: a day, the reload loop's own
+/// cadence. INVENTED (Mark, 2026-12-12; bead mimid-hehk.267).
+pub const RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The schedule of retries after failed orders: the wait after `n`
+/// failures in a row is `RETRY.ceiling(n)`, [`RETRY_AFTER`] doubled
+/// `n - 1` times, at most [`RETRY_MAX`].
+// ponytail: the ceiling, not `Backoff::delay`'s jitter: one agent asks
+// its own authority for its own names, so there is no herd to spread.
+pub const RETRY: Backoff = Backoff::new(RETRY_AFTER, RETRY_MAX);
 
 /// How long a DNS hook may take before it is given up on. INVENTED.
 pub const HOOK_WITHIN: Duration = Duration::from_secs(120);
@@ -684,6 +700,17 @@ mod tests {
     /// renewed long after it had expired, which is the bug this reads
     /// the dates to avoid: Let's Encrypt's six-day profile needs renewing
     /// after four days, not after sixty.
+    /// Oracle: Mark's decision of 2026-12-12 (bead mimid-hehk.267): an
+    /// hour, doubling, at most a day.
+    #[test]
+    fn failed_orders_wait_an_hour_doubling_up_to_a_day() {
+        let hours: Vec<u64> = (1..=7)
+            .map(|failures| RETRY.ceiling(failures).as_secs() / 3600)
+            .collect();
+        assert_eq!(hours, [1, 2, 4, 8, 16, 24, 24]);
+        assert_eq!(RETRY.ceiling(u32::MAX), RETRY_MAX);
+    }
+
     #[test]
     fn renewal_is_two_thirds_through_the_certificate_s_own_lifetime() {
         let dir = tempfile::tempdir().unwrap();
