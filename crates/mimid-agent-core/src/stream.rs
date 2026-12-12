@@ -7,7 +7,13 @@
 //! - One connection for everything but attachments, opened at
 //!   [`Stream::open`] and again on the next call after it failed.
 //!   Requests share it; each waits for its `Ack` or `Error` (decision
-//!   mimid-1wgh.74). [`Stream::offline`] opens none: the agent started
+//!   mimid-1wgh.74) for at most [`TIMEOUT`], a `Subscribe` for as long
+//!   as its replay keeps arriving, until [`TIMEOUT`] passes with no
+//!   `Deliver`: the provider answers it only after the whole replay. A
+//!   late `Ack` or `Error` of a request that timed out is dropped and
+//!   the connection kept, a `Subscribe` `Ack`'s position still going to
+//!   the feed after the replay it covers (bead mimid-hehk.138).
+//!   [`Stream::offline`] opens none: the agent started
 //!   from the hello it saved, its provider out of reach, and the first
 //!   call or reconnection delay opens one (bead mimid-7n7n.18; decision
 //!   mimid-1wgh.211).
@@ -78,6 +84,13 @@
 //!   it has stopped reading is noticed only when a request times out.
 //! - Requests outstanding when the connection fails get an error; they
 //!   are not sent again.
+//! - A request that timed out is not withdrawn: the provider may still
+//!   act on it, and the caller learns only that it timed out. Its ID is
+//!   kept until its answer arrives, for the connection's life if none
+//!   does.
+//! - A `Subscribe` whose provider keeps sending `Deliver`s is waited for
+//!   without limit; only the keepalive and the gap between `Deliver`s
+//!   bound it.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -101,7 +114,8 @@ use crate::backoff::Backoff;
 use crate::provider::Fetched;
 use crate::uri::normalized_uri;
 
-/// How long one request, or the hello, may take.
+/// How long one request, or the hello, may take; for a `Subscribe`, how
+/// long its replay may go without a `Deliver` (bead mimid-hehk.138).
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Frames queued for the writer.
@@ -169,6 +183,9 @@ struct Feed {
     /// position of a subscription from the start.
     cursor: Option<String>,
     items: VecDeque<Item>,
+    /// When the last `Deliver` arrived, so a `Subscribe` whose replay is
+    /// still arriving is not timed out (bead mimid-hehk.138).
+    delivered_at: Option<tokio::time::Instant>,
 }
 
 type Answer = Result<AckResult, ErrorMessage>;
@@ -253,6 +270,13 @@ struct Shared {
     /// the idle tolerance (bead mimid-1wgh.177.1.41).
     last_heard: Mutex<Option<tokio::time::Instant>>,
     pending: Mutex<HashMap<u64, (OpKind, oneshot::Sender<Answer>)>>,
+    /// The requests that timed out, by ID, so their late `Ack` or
+    /// `Error` is recognised and dropped rather than ending the
+    /// connection (bead mimid-hehk.138). ponytail: an ID stays until its
+    /// answer comes, so a provider that never answers grows this by one
+    /// entry per timeout for the connection's life; the keepalive ends
+    /// such a connection.
+    given_up: Mutex<HashMap<u64, OpKind>>,
     feed: Mutex<Feed>,
     alive: AtomicBool,
     /// The stream's notices, which `Changed` and the `Subscribe` `Ack`
@@ -420,6 +444,7 @@ impl Connection {
         let shared = Arc::new(Shared {
             last_heard: Mutex::new(None),
             pending: Mutex::default(),
+            given_up: Mutex::default(),
             feed: Mutex::default(),
             alive: AtomicBool::new(true),
             notices: Arc::clone(notices),
@@ -546,6 +571,7 @@ impl Connection {
             shared: Arc::new(Shared {
                 last_heard: Mutex::new(None),
                 pending: Mutex::default(),
+                given_up: Mutex::default(),
                 feed: Mutex::default(),
                 alive: AtomicBool::new(false),
                 notices: Arc::clone(notices),
@@ -583,11 +609,16 @@ impl Connection {
         lock(&self.shared.pending).clear();
     }
 
-    /// Sends `op` and waits for its answer.
+    /// Sends `op` and waits for its answer, for at most [`TIMEOUT`]; a
+    /// `Subscribe` waits on while its replay arrives, until [`TIMEOUT`]
+    /// passes with no `Deliver`, the provider sending nothing else
+    /// before the replay's `Ack` (bead mimid-hehk.138). A request that
+    /// times out is remembered, so its late answer is dropped.
     async fn call(&self, what: &str, op: Op) -> Result<Answer, AgentError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (answer, waiting) = oneshot::channel();
-        lock(&self.shared.pending).insert(id, (op.kind(), answer));
+        let kind = op.kind();
+        let (answer, mut waiting) = oneshot::channel();
+        lock(&self.shared.pending).insert(id, (kind, answer));
         // The reader marks the connection dead before it fails what is
         // outstanding, so a request entered after that is seen here and
         // not left for nothing to answer until the timeout (bead
@@ -607,13 +638,29 @@ impl Connection {
             lock(&self.shared.pending).remove(&id);
             return Err(stream_error(what, "the connection is closed"));
         }
-        match tokio::time::timeout(TIMEOUT, waiting).await {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(_)) => Err(stream_error(what, "the connection closed")),
-            Err(_) => {
-                lock(&self.shared.pending).remove(&id);
-                Err(stream_error(what, "timed out"))
+        let mut deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            if let Ok(answer) = tokio::time::timeout_at(deadline, &mut waiting).await {
+                return answer.map_err(|_| stream_error(what, "the connection closed"));
             }
+            let replaying = (kind == OpKind::Subscribe)
+                .then(|| lock(&self.shared.feed).delivered_at)
+                .flatten()
+                .map(|at| at + TIMEOUT)
+                .filter(|silence| *silence > deadline);
+            if let Some(silence) = replaying {
+                deadline = silence;
+                continue;
+            }
+            let Some((kind, _)) = lock(&self.shared.pending).remove(&id) else {
+                // Answered, or failed with the connection, as the clock
+                // ran out: that outcome is already in `waiting`.
+                return waiting
+                    .await
+                    .map_err(|_| stream_error(what, "the connection closed"));
+            };
+            lock(&self.shared.given_up).insert(id, kind);
+            return Err(stream_error(what, "timed out"));
         }
     }
 }
@@ -621,7 +668,8 @@ impl Connection {
 /// Handles one frame from the server; `false` if the connection ends.
 fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
     let decoded = ProviderMessage::decode(bytes, |id| {
-        lock(&shared.pending).get(&id).map(|(kind, _)| *kind)
+        let pending = lock(&shared.pending).get(&id).map(|(kind, _)| *kind);
+        pending.or_else(|| lock(&shared.given_up).get(&id).copied())
     });
     let message = match decoded {
         Ok(message) => message,
@@ -644,7 +692,14 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
     };
     match message {
         ProviderMessage::Ack(ack) => {
-            let Some((kind, answer)) = lock(&shared.pending).remove(&ack.id) else {
+            // A request that timed out is answered to nobody; a
+            // `Subscribe`'s position still goes to the feed, which kept
+            // its replay (bead mimid-hehk.138).
+            let pending = lock(&shared.pending).remove(&ack.id);
+            let Some((kind, answer)) = pending
+                .map(|(kind, answer)| (kind, Some(answer)))
+                .or_else(|| Some((lock(&shared.given_up).remove(&ack.id)?, None)))
+            else {
                 return true;
             };
             if kind == OpKind::Subscribe
@@ -658,13 +713,24 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
                 shared.notices.mark_all();
                 wake.notify_one();
             }
-            let _ = answer.send(Ok(ack.result));
+            if let Some(answer) = answer {
+                let _ = answer.send(Ok(ack.result));
+            }
             true
         }
         ProviderMessage::Error(error) => match error.id {
             Some(id) => {
-                if let Some((_, answer)) = lock(&shared.pending).remove(&id) {
-                    let _ = answer.send(Err(error));
+                let pending = lock(&shared.pending).remove(&id);
+                match pending {
+                    Some((_, answer)) => drop(answer.send(Err(error))),
+                    // The server keeps no subscription after an Error,
+                    // as `subscribe` records for one answered in time.
+                    None => {
+                        let given_up = lock(&shared.given_up).remove(&id);
+                        if given_up == Some(OpKind::Subscribe) {
+                            lock(&shared.feed).subscribed = false;
+                        }
+                    }
                 }
                 true
             }
@@ -674,11 +740,14 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
             }
         },
         ProviderMessage::Deliver(deliver) => {
-            lock(&shared.feed).items.push_back(Item::Deliver {
+            let mut feed = lock(&shared.feed);
+            feed.items.push_back(Item::Deliver {
                 id: deliver.message_id,
                 chat: deliver.chat_id,
                 fanout: deliver.fanout,
             });
+            feed.delivered_at = Some(tokio::time::Instant::now());
+            drop(feed);
             wake.notify_one();
             true
         }
@@ -2336,5 +2405,185 @@ pub(crate) mod tests {
             }
         }
         assert!(!stream.reached());
+    }
+
+    /// A connection over no socket, for tests that drive time with
+    /// Tokio's paused clock: the receiver gets what the agent sends, and
+    /// the test hands the provider's frames to [`read`].
+    fn bare_connection() -> (Arc<Connection>, mpsc::Receiver<Out>) {
+        let (out, sent) = mpsc::channel(OUT_BUFFER);
+        let connection = Connection {
+            shared: Arc::new(Shared {
+                last_heard: Mutex::new(None),
+                pending: Mutex::default(),
+                given_up: Mutex::default(),
+                feed: Mutex::default(),
+                alive: AtomicBool::new(true),
+                notices: Arc::new(Notices::all()),
+            }),
+            out,
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(None),
+        };
+        (Arc::new(connection), sent)
+    }
+
+    /// The request the agent sent next on a [`bare_connection`].
+    async fn sent_request(sent: &mut mpsc::Receiver<Out>) -> Request {
+        let Some(Out::Frame(frame)) = sent.recv().await else {
+            panic!("the agent sent no request")
+        };
+        match ClientMessage::decode(&frame) {
+            Ok(ClientMessage::Request(request)) => request,
+            other => panic!("not a request: {other:?}"),
+        }
+    }
+
+    /// `Op` on `connection`, called from a task of its own.
+    fn spawn_call(
+        connection: &Arc<Connection>,
+        op: Op,
+    ) -> tokio::task::JoinHandle<Result<Answer, AgentError>> {
+        let connection = Arc::clone(connection);
+        tokio::spawn(async move { connection.call("test", op).await })
+    }
+
+    fn subscribe_op() -> Op {
+        Op::Subscribe {
+            since: None,
+            after: None,
+            from_now: None,
+        }
+    }
+
+    fn deliver_message(n: u32) -> ProviderMessage {
+        ProviderMessage::Deliver(mimid_live::Deliver {
+            v: VERSION,
+            message_id: format!("m{n}"),
+            chat_id: "c".to_owned(),
+            fanout: vec![1, 2, 3],
+            extra: Vec::new(),
+        })
+    }
+
+    /// Bead mimid-hehk.138: the provider answers `Subscribe` only after
+    /// the whole replay, so a replay that takes longer than [`TIMEOUT`]
+    /// in all, but never goes [`TIMEOUT`] without a `Deliver`, is waited
+    /// for. Before the fix the call timed out at [`TIMEOUT`], the
+    /// connection ended at the late `Ack`, and the next sync started the
+    /// same replay again.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_waits_while_its_replay_arrives() {
+        let (connection, mut sent) = bare_connection();
+        let wake = Notify::new();
+        let start = tokio::time::Instant::now();
+        let call = spawn_call(&connection, subscribe_op());
+        let id = sent_request(&mut sent).await.id;
+        for n in 0..3 {
+            tokio::time::sleep(TIMEOUT * 2 / 3).await; // clock is the event: a slow replay's gap between Delivers
+            assert!(read(
+                &connection.shared,
+                &deliver_message(n).encode(),
+                &wake
+            ));
+        }
+        let state = AckResult::Subscribe {
+            state: "1.3.0".to_owned(),
+        };
+        assert!(read(
+            &connection.shared,
+            &ack(id, state.clone()).encode(),
+            &wake
+        ));
+        let answer = call.await.unwrap().expect("the Subscribe was waited for");
+        assert_eq!(answer.unwrap(), state);
+        assert_eq!(
+            start.elapsed(),
+            TIMEOUT * 2,
+            "the replay took longer than one TIMEOUT"
+        );
+        assert_eq!(lock(&connection.shared.feed).items.len(), 4);
+    }
+
+    /// Bead mimid-hehk.138: a replay that goes [`TIMEOUT`] without a
+    /// `Deliver` still times out, [`TIMEOUT`] after the last one; its
+    /// late `Ack` neither ends the connection nor is lost: the position
+    /// goes to the feed after the replay it covers.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_replay_times_out_and_its_late_ack_is_kept() {
+        const GAP: Duration = Duration::from_secs(10);
+        let (connection, mut sent) = bare_connection();
+        let wake = Notify::new();
+        let start = tokio::time::Instant::now();
+        let call = spawn_call(&connection, subscribe_op());
+        let id = sent_request(&mut sent).await.id;
+        tokio::time::sleep(GAP).await; // clock is the event: the replay's first Deliver comes late
+        assert!(read(
+            &connection.shared,
+            &deliver_message(0).encode(),
+            &wake
+        ));
+        let error = call.await.unwrap().expect_err("a silent replay times out");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert_eq!(start.elapsed(), GAP + TIMEOUT);
+        let state = AckResult::Subscribe {
+            state: "1.1.0".to_owned(),
+        };
+        assert!(
+            read(&connection.shared, &ack(id, state).encode(), &wake),
+            "a late Ack ended the connection"
+        );
+        let feed = lock(&connection.shared.feed);
+        assert!(matches!(
+            feed.items.iter().collect::<Vec<_>>()[..],
+            [Item::Deliver { .. }, Item::Position(state)] if state == "1.1.0"
+        ));
+        assert!(lock(&connection.shared.given_up).is_empty());
+    }
+
+    /// Bead mimid-hehk.138: any other request still times out after
+    /// [`TIMEOUT`] in all, `Deliver`s or not, and its late `Ack` or
+    /// `Error` is dropped without ending the connection, which before
+    /// the fix failed every other request outstanding on it. A late
+    /// `Error` for a `Subscribe` leaves the connection unsubscribed, as
+    /// one in time does. An `Ack` of an ID never sent still ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_to_a_request_that_timed_out_is_dropped() {
+        let (connection, mut sent) = bare_connection();
+        let wake = Notify::new();
+        let start = tokio::time::Instant::now();
+        let barrier = spawn_call(&connection, Op::Barrier);
+        let barrier_id = sent_request(&mut sent).await.id;
+        lock(&connection.shared.feed).subscribed = true;
+        let subscribe = spawn_call(&connection, subscribe_op());
+        let subscribe_id = sent_request(&mut sent).await.id;
+        tokio::time::sleep(TIMEOUT / 2).await; // clock is the event: a Deliver halfway, which moves no Barrier's timeout
+        assert!(read(
+            &connection.shared,
+            &deliver_message(0).encode(),
+            &wake
+        ));
+        assert!(barrier.await.unwrap().is_err());
+        assert_eq!(start.elapsed(), TIMEOUT);
+        assert!(subscribe.await.unwrap().is_err());
+        assert_eq!(start.elapsed(), TIMEOUT * 3 / 2);
+        assert!(
+            read(
+                &connection.shared,
+                &ack(barrier_id, AckResult::Done).encode(),
+                &wake
+            ),
+            "a late Ack ended the connection"
+        );
+        let error =
+            ProviderMessage::Error(ErrorMessage::new(Some(subscribe_id), code::SERVER_FAIL));
+        assert!(read(&connection.shared, &error.encode(), &wake));
+        assert!(!lock(&connection.shared.feed).subscribed);
+        assert!(lock(&connection.shared.given_up).is_empty());
+        assert!(!read(
+            &connection.shared,
+            &ack(barrier_id, AckResult::Done).encode(),
+            &wake
+        ));
     }
 }
