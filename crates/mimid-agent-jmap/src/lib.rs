@@ -362,7 +362,9 @@
 //! - Without [`AgentChat::persisted`] the store is in memory: after a
 //!   restart, `sync` makes new Chats (with new ids) for the rooms the
 //!   agent is in, without earlier Messages. With it, objects come back
-//!   under their ids (see `persist` for its limits).
+//!   under their ids (see `persist` for its limits), but state strings
+//!   are the run's own: after a restart a client's `/changes` from before
+//!   it is `cannotCalculateChanges` and the client resyncs.
 //! - `/set` methods on Chats and Messages hold the agent while they send,
 //!   so they wait for a running `sync` and for the hub.
 //! - Accepting a contact's changed identity without verifying it, and

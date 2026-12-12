@@ -30,8 +30,12 @@
 //!
 //! - Each save rebuilds every record's `ext["jmap"]` and encodes every
 //!   record to find what changed, though it writes only that.
-//! - State strings start again after a restart, so a client's `/changes`
-//!   from before the restart is `cannotCalculateChanges` and it resyncs.
+//! - The change log is in memory and starts empty at each start, so a
+//!   restart costs every client a full resync: its `/changes` and
+//!   `/queryChanges` from a state of the run before are
+//!   `cannotCalculateChanges`, and an `ifInState` of one is
+//!   `stateMismatch`. Every state string carries the run it came from
+//!   (`AgentChat::issued` in the backend; bead mimid-hehk.119).
 //! - A `VTCCall` is kept whole, not as what the record does not render
 //!   (`call_object`), so a call room's `ext["jmap"]` is larger than
 //!   another record's by about the size of one call object.

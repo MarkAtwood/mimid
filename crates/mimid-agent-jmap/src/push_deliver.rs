@@ -216,8 +216,9 @@ async fn deliver(
     // §ChatMessagePush `state`: "The server MUST set this field to the
     // post-delivery state", the account's Message state, read here,
     // after the message was stored.
+    // Through the endpoint, not its MemoryBackend, so the state is one
+    // `Message/changes` takes (bead mimid-hehk.119).
     let state = match chat
-        .inner
         .get_state::<Message>(chat.account_id(), chat.account_id())
         .await
     {
