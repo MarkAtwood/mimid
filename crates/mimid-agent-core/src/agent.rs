@@ -7223,11 +7223,12 @@ impl Agent {
     }
 
     /// Handles server Message `id` (`body`) from its FanoutMessage number
-    /// `from` on, inside the caller's transaction: its events go to the
-    /// journal and it is marked handled. When proposals may make this agent
-    /// commit them, it stops there: the events so far are journaled, the
-    /// position is kept in the state, and it returns the room and how many
-    /// FanoutMessages are handled.
+    /// `from` on, inside the caller's transaction: its events are
+    /// delivered and it is marked handled, for [`Agent::batch_step`]'s
+    /// save after it to write with the journal, once per delivery. When
+    /// proposals may make this agent commit them, it stops there: the
+    /// events so far are delivered, the position is kept in the state,
+    /// and it returns the room and how many FanoutMessages are handled.
     fn handle_message(
         &mut self,
         id: &str,
@@ -7249,7 +7250,6 @@ impl Agent {
                         if let Some(room) = self.incoming(fanout, chat_room.clone(), &mut events) {
                             self.deliver(events);
                             self.state.in_progress = Some((id.to_owned(), i + 1));
-                            self.save()?;
                             return Ok(Some((room, i + 1)));
                         }
                     }
@@ -7270,22 +7270,30 @@ impl Agent {
                 "fail point: after handling a Message, before its journal entries".to_owned(),
             ));
         }
-        // Its events and that it was handled.
+        // Its events and that it was handled: by its Chat's last handled
+        // id, which `handle_fetched` skips anything at or below, so a
+        // catch-up does not grow a list of every Message it handled
+        // (bead mimid-hehk.7). Only a Message of no Chat goes in
+        // `handled`.
+        // ponytail: a provider that names no Chat for its Messages (none
+        // does that keeps to binary-live-stream.md §6.1, where `chatId`
+        // names one) still grows `handled` by one per Message until the
+        // end of the receive, so its catch-up stays quadratic; the
+        // upgrade is a table row per handled id.
         self.deliver(events);
-        self.state.mark_handled(chat, id);
-        if !chat.is_empty()
-            && self
-                .state
-                .last_handled
-                .get(chat)
-                .is_none_or(|last| id > last.as_str())
+        if chat.is_empty() {
+            self.state.mark_handled(chat, id);
+        } else if self
+            .state
+            .last_handled
+            .get(chat)
+            .is_none_or(|last| id > last.as_str())
         {
             self.state
                 .last_handled
                 .insert(chat.to_owned(), id.to_owned());
         }
         self.state.in_progress = None;
-        self.save()?;
         Ok(None)
     }
 

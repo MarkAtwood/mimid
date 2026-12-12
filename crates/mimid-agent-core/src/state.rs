@@ -258,11 +258,19 @@ pub(crate) struct State {
     /// The JMAP Message state read up to, or none before the first poll.
     #[serde(default)]
     pub message_state: Option<String>,
-    /// The Messages after `message_state` already handled, each by its
-    /// Chat and id: a poll interrupted part way does not handle them
-    /// twice. A `messageId` is unique within its Chat only
-    /// (docs/design/binary-live-stream.md §6.1 rule 7, §6.7; bead
-    /// mimid-1wgh.177.1.26). Read through [`State::was_handled`].
+    /// The Messages after `message_state` already handled that
+    /// `last_handled` does not cover, each by its Chat and id: a poll
+    /// interrupted part way does not handle them twice. A `messageId` is
+    /// unique within its Chat only (docs/design/binary-live-stream.md
+    /// §6.1 rule 7, §6.7; bead mimid-1wgh.177.1.26). Read through
+    /// [`State::was_handled`].
+    ///
+    /// Only a Message of no Chat is added: one of a Chat is recorded by
+    /// moving `last_handled`, so a catch-up writes a state of the same
+    /// size after each Message rather than one that grows by an entry per
+    /// Message (bead mimid-hehk.7). A state saved before holds an entry
+    /// for every Message, and those still count until the next receive
+    /// that reaches its end clears the list.
     #[serde(default)]
     pub handled: Vec<Handled>,
     /// The Message being handled when this agent committed a leave from
