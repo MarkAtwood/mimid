@@ -667,6 +667,82 @@ async fn chathistory_pages_channels_and_queries() {
     bob.stop().await;
 }
 
+/// mimid-agent-irc's `MAX_MESSAGE_LINES`, private to that crate.
+const MAX_MESSAGE_LINES: usize = 100;
+
+/// A received message of more lines than an IRC window should hold is
+/// shown as `MAX_MESSAGE_LINES` lines and a NOTICE from the server
+/// saying how much was left out, live and again through CHATHISTORY
+/// (bead mimid-hehk.104). Oracle: the bead's bound, and the octets left
+/// out counted here by hand: 8000 lines of `a`, line breaks not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_of_many_lines_is_cut_short_live_and_in_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Running::start(&with_irc(config(&server, BOB, dir.path(), "any"))).await;
+    let (_a, mut b) = history_scene(&alice, &bob, 1).await;
+    let room = room_of_body(&alice, "channel 0").unwrap();
+    // 16000 octets, under mimid's own MAX_TEXT_LEN, so alice's agent
+    // sends it; a modified peer could send 4 MiB.
+    let many = "a\n".repeat(8000);
+    for text in [many.as_str(), "after"] {
+        alice
+            .store
+            .send(alice.store.new_key(), &room, text, &[])
+            .await
+            .unwrap();
+    }
+    let notice = format!(
+        "the rest of this message is too long to show here ({} octets)",
+        8000 - MAX_MESSAGE_LINES
+    );
+    let check = |lines: &[Msg]| {
+        assert_eq!(lines.len(), MAX_MESSAGE_LINES + 2, "{} lines", lines.len());
+        assert!(
+            lines[..MAX_MESSAGE_LINES]
+                .iter()
+                .all(|m| m.source == ALICE_MASK && m.text() == "a")
+        );
+        let cut = &lines[MAX_MESSAGE_LINES];
+        assert_eq!(
+            (cut.command.as_str(), cut.text()),
+            ("NOTICE", notice.as_str()),
+            "{}",
+            cut.raw
+        );
+        assert_eq!(lines[MAX_MESSAGE_LINES + 1].text(), "after");
+    };
+
+    // Live: everything to #h up to alice's next message.
+    let mut live = Vec::new();
+    loop {
+        let m = b.line().await;
+        if m.params.first().map(String::as_str) != Some("#h") {
+            continue;
+        }
+        let last = m.source == ALICE_MASK && m.text() == "after";
+        live.push(m);
+        if last {
+            break;
+        }
+    }
+    check(&live);
+    drop(b);
+
+    let mut b = register(
+        &bob,
+        &["message-tags", "server-time", "batch", "draft/chathistory"],
+    )
+    .await;
+    b.send("CHATHISTORY LATEST #h * 2").await;
+    let (_, lines) = batch(&mut b, "chathistory").await;
+    check(&lines);
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
 /// Goguma's reconnect (goguma 5aa7baa5 `lib/client_controller.dart:483-581`,
 /// `:1197-1289`): its CAP set and SASL PLAIN, then after 422 `CHATHISTORY
 /// TARGETS` between the last message it had and the 422, and `BETWEEN`

@@ -21,6 +21,7 @@
 //! | Notice of the agent's | NOTICE from the server, with the notice's text; an identity notice gains a line naming the service command that acts on it (`crate::identity::notice_hint`). One about a room goes to its channel. One of the system Chat, about the account, the agent or a person (`NoticeKind::is_account_level`), is a NOTICE from the `*mimid` service nick to the user's own nick (`crate::system`; bead mimid-7n7n.28) |
 //! | Sender trust (docs/design/identity-trust.md §6.1) | `[changed identity] `, `[certificate unverified] ` or `[unverified device] ` before the first line of a marked message; `reviewcommit.com/trust=<trust>` on the first line of every received message that has one |
 //! | Pending invite | `:<inviter> INVITE <nick> #<channel>`, the channel the room will have (§7.13); `&invite-<number>` if its Welcome could not be read |
+//! | Message of more than [`MAX_MESSAGE_LINES`] lines (bead mimid-hehk.104) | Its first [`MAX_MESSAGE_LINES`] lines, then a NOTICE from the server to the same target, `the rest of this message is too long to show here (<n> octets)`, live, edited and from CHATHISTORY |
 //! | Message too large for a frame of the agent's socket (out of process only; decision mimid-1wgh.330) | NOTICE from the server to its channel, `a message too large to show here (<size> octets)`; for a query, to the user's own nick with `, in the query with <nick>`; for the system Chat, from the service to the user's own nick. Once per message per connection |
 //!
 //! A front end is told of its own writes too: the user's own message comes
@@ -41,6 +42,14 @@
 //!   `not a web link` too; the front end only does not mark them as links.
 //! - A reply to a message not stored here carries no `+draft/reply` and
 //!   no nick.
+//! - A message is shown as at most [`MAX_MESSAGE_LINES`] lines; the rest
+//!   is only counted, and is read in another front end. The NOTICE saying
+//!   so goes to the message's target, which for the user's own message in
+//!   a query is the other user's nick, where a client may show it oddly.
+//! - Where tags would leave a line less than [`MIN_PIECE_ROOM`] octets
+//!   of text, the message's lines go without `account`, then
+//!   `+draft/reply`, the trust tag, `time` and `msgid`, as needed
+//!   ([`SHED_TAGS`]).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -59,6 +68,59 @@ use crate::names::{Identity, SERVICE_NICK};
 /// is shown as; its size follows (decision mimid-1wgh.330). INVENTED,
 /// NOT FROM SPEC.
 pub(crate) const TOO_LARGE: &str = "a message too large to show here";
+
+/// The most IRC lines one message is shown as, live, edited or from
+/// CHATHISTORY; a last NOTICE from the server, [`CUT_SHORT`], says how
+/// much was left out. INVENTED, NOT FROM SPEC: IRC presentation (bead
+/// mimid-hehk.104).
+///
+/// Nothing bounds a received text but the hub's request body (4 MiB):
+/// mimid's own sender stops at `mimid_agent_core::MAX_TEXT_LEN` (16 KiB),
+/// a modified peer does not, and a body of one-character lines would
+/// otherwise be two million PRIVMSGs queued at once in the agent that
+/// holds every user's MLS state. 100 shows whole any text of mimid's
+/// own without line breaks, which at the [`MIN_PIECE_ROOM`] floor is 82
+/// lines (16384 / 200), and a paste of up to 100 lines; past that an IRC
+/// window is the wrong place to read it, and the whole text is still in
+/// the store for any other front end.
+pub(crate) const MAX_MESSAGE_LINES: usize = 100;
+
+/// What the line after [`MAX_MESSAGE_LINES`] says, the octets of text
+/// left out following, as [`TOO_LARGE`] is worded. INVENTED, NOT FROM
+/// SPEC.
+pub(crate) const CUT_SHORT: &str = "the rest of this message is too long to show here";
+
+/// The least room for text one line of a message is given. INVENTED,
+/// NOT FROM SPEC: IRC presentation (bead mimid-hehk.104).
+///
+/// Tags count in the 512 octets here ([`crate::conn::Wire::room_for`]),
+/// and with account-tag and message-tags an account URI of
+/// [`crate::names::MAX_ACCOUNT`] octets of `;`, escaped to twice that,
+/// beside a long hostmask, `msgid`, the trust tag, `+draft/reply` and
+/// `time`, leaves no room at all, so the text would go one character a
+/// line. Below this floor the optional tags are left off the message's
+/// lines ([`SHED_TAGS`]). 200 is what is left, with room to spare, when
+/// only `batch` stays on an ACTION from the longest hostmask to the
+/// longest channel name (236 octets: 512 less `@batch=b<u64::MAX> `, a
+/// hostmask of 30, 64 and 64 octets, ` PRIVMSG `, 64 octets of channel,
+/// ` :`, CR-LF and the ACTION's delimiters, as the test
+/// `the_longest_tags_still_leave_the_floor` works out).
+pub(crate) const MIN_PIECE_ROOM: usize = 200;
+
+/// The tags left off a message's lines, in this order, until the room
+/// reaches [`MIN_PIECE_ROOM`]. A judgement call: `account` first, the
+/// longest and the one a client can learn again from WHOIS or
+/// extended-join; then the reply and trust marks, which are
+/// annotations; then `time` and last `msgid`, which a client uses to
+/// order and deduplicate. `batch` is never left off: a line out of its
+/// CHATHISTORY batch would read as a live one.
+const SHED_TAGS: [&str; 5] = [
+    "account",
+    "+draft/reply",
+    crate::identity::TRUST_TAG,
+    "time",
+    "msgid",
+];
 
 /// Milliseconds since the UNIX epoch, now.
 pub(crate) fn now_ms() -> u64 {
@@ -1009,7 +1071,8 @@ impl Session {
     /// (§7.24); a notice of the agent's as a NOTICE from the server. The
     /// first line carries `msgid` and `+draft/reply`, every line `time`
     /// with server-time, `every` (a `batch` tag) and, from a sender with
-    /// account-tag, `account`.
+    /// account-tag, `account`. At most [`MAX_MESSAGE_LINES`] lines and a
+    /// NOTICE saying how much was left out ([`text_lines`]).
     pub(crate) fn message_lines(
         &mut self,
         m: &MessageShown,
@@ -1028,7 +1091,6 @@ impl Session {
             tags.push(("+draft/reply".to_owned(), reply.clone()));
         }
         let time = m.record.accepted_at;
-        let mut lines = Vec::new();
         // A keyed call announced elsewhere is a server NOTICE naming who
         // started it and saying this client cannot join, not the plain
         // line (bead mimid-1wgh.114.6 item 1). A stock IRC client has no
@@ -1046,44 +1108,25 @@ impl Session {
                 let mut from_sender = every.to_vec();
                 from_sender.extend(account_tag(sender, self.caps.account_tag));
                 let every: &[(String, String)] = &from_sender;
-                let mut tags = Some(tags);
                 // The mark goes on the message's first line, whichever
                 // that is (docs/design/identity-trust.md §6.1).
-                let mut prefix = crate::identity::trust_prefix(m.record.sender_trust);
+                let prefix = crate::identity::trust_prefix(m.record.sender_trust);
+                let mut bodies = Vec::new();
                 if !m.record.body.is_empty() {
                     let body = match &m.reply_nick {
                         Some(nick) => reply_text(nick, &m.record.body),
                         None => m.record.body.clone(),
                     };
-                    let body = match m.record.on_behalf_of() {
+                    bodies.push(match m.record.on_behalf_of() {
                         Some(o) => via_text(&o, &sender.nick, &body),
                         None => body,
-                    };
-                    lines.extend(self.text_lines(
-                        &mask,
-                        "PRIVMSG",
-                        &m.target,
-                        &body,
-                        std::mem::take(&mut prefix),
-                        tags.take().unwrap_or_default(),
-                        every,
-                        time,
-                    ));
+                    });
                 }
-                // Each call as an ACTION line of its own (§7.24); the
-                // first line of the message carries its tags.
-                for call in &m.record.calls {
-                    lines.extend(self.text_lines(
-                        &mask,
-                        "PRIVMSG",
-                        &m.target,
-                        &format!("/me {}", call.text()),
-                        std::mem::take(&mut prefix),
-                        tags.take().unwrap_or_default(),
-                        every,
-                        time,
-                    ));
-                }
+                // Each call as an ACTION line of its own (§7.24).
+                bodies.extend(m.record.calls.iter().map(|c| format!("/me {}", c.text())));
+                text_lines(
+                    self, &mask, "PRIVMSG", &m.target, &bodies, prefix, tags, every, time,
+                )
             }
             None => {
                 // A notice of the system Chat is the service's
@@ -1109,12 +1152,19 @@ impl Session {
                     Some(hint) => format!("{}\n{hint}", m.record.body),
                     None => m.record.body.clone(),
                 };
-                lines.extend(
-                    self.text_lines(&server, "NOTICE", &m.target, &body, "", tags, every, time),
-                );
+                text_lines(
+                    self,
+                    &server,
+                    "NOTICE",
+                    &m.target,
+                    &[body],
+                    "",
+                    tags,
+                    every,
+                    time,
+                )
             }
         }
-        lines
     }
 
     /// `:<sender> REDACT <target> <msgid>` (draft/message-redaction): the
@@ -1199,11 +1249,12 @@ impl Session {
                 Some(sender) => account_tag(sender, self.caps.account_tag),
                 None => Vec::new(),
             };
-            for out in self.text_lines(
+            for out in text_lines(
+                self,
                 &source,
                 "PRIVMSG",
                 &m.target,
-                &m.record.body,
+                std::slice::from_ref(&m.record.body),
                 "(edited) ",
                 tags,
                 &every,
@@ -1283,74 +1334,6 @@ impl Session {
         }
     }
 
-    /// `body` as `command` lines from `source` to `target`, split on line
-    /// breaks and to fit the line limit, `prefix` before the first. Only
-    /// the first line carries `tags`; every line carries `every` and, with
-    /// server-time, `time`.
-    #[allow(clippy::too_many_arguments)]
-    fn text_lines(
-        &self,
-        source: &str,
-        command: &str,
-        target: &str,
-        body: &str,
-        prefix: &str,
-        tags: Vec<(String, String)>,
-        every: &[(String, String)],
-        time: u64,
-    ) -> Vec<Out> {
-        let text = data(body);
-        // A body is split into one line per piece, so a piece after the
-        // first begins a body of its own on the wire and would frame a
-        // CTCP there: `no_dcc` runs on every piece, not only the first.
-        let lines: Vec<String> = text
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .flat_map(|l| l.split('\r'))
-            .filter(|l| !l.is_empty())
-            .map(no_dcc)
-            .collect();
-        let mut common: Vec<(String, String)> = every.to_vec();
-        if self.caps.server_time {
-            common.push(("time".to_owned(), server_time(time)));
-        }
-        let mut out_lines = Vec::new();
-        let mut first = true;
-        for (i, line) in lines.iter().enumerate() {
-            let (action, line) = match line.strip_prefix("/me ") {
-                Some(rest) if i == 0 && command == "PRIVMSG" => (true, rest),
-                _ => (false, line.as_str()),
-            };
-            let content = if i == 0 {
-                format!("{prefix}{line}")
-            } else {
-                (*line).to_owned()
-            };
-            let mut probe = Out::new(source, command, vec![target.to_owned(), String::new()]);
-            probe.tags.clone_from(&tags);
-            probe.tags.extend(common.iter().cloned());
-            let mut room = self.room_for(&probe);
-            if action {
-                room = room.saturating_sub("\x01ACTION \x01".len());
-            }
-            for piece in split_text(&content, room) {
-                let text = if action {
-                    format!("\x01ACTION {piece}\x01")
-                } else {
-                    piece.to_owned()
-                };
-                let mut out = Out::new(source, command, vec![target.to_owned(), text]);
-                if first {
-                    out.tags.clone_from(&tags);
-                }
-                out.tags.extend(common.iter().cloned());
-                out_lines.push(out);
-                first = false;
-            }
-        }
-        out_lines
-    }
-
     /// Shows the pending invites not shown yet as INVITE lines to the
     /// channel name each room will have, or to `&invite-<number>` if its
     /// Welcome could not be read (§7.13).
@@ -1392,6 +1375,114 @@ impl Session {
     }
 }
 
+/// `bodies` as `command` lines from `source` to `target`, each split on
+/// line breaks and to fit the line limit, `prefix` before the first line.
+/// Only the first line carries `tags`; every line carries `every` and,
+/// with server-time, `time`. A body whose first line starts `/me ` is an
+/// ACTION, for PRIVMSG.
+///
+/// At most [`MAX_MESSAGE_LINES`] lines in all, then a NOTICE from the
+/// server to `target`, with `every` and `time`: [`CUT_SHORT`] and the
+/// octets of text not shown, line breaks not counted. What is left out
+/// is counted, never copied or split. Where the tags would leave a line
+/// less than [`MIN_PIECE_ROOM`] octets of text, those of [`SHED_TAGS`]
+/// are left off every line of the message, in that order, until it has
+/// that much (bead mimid-hehk.104).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_lines(
+    wire: &impl Wire,
+    source: &str,
+    command: &str,
+    target: &str,
+    bodies: &[String],
+    prefix: &str,
+    mut tags: Vec<(String, String)>,
+    every: &[(String, String)],
+    time: u64,
+) -> Vec<Out> {
+    let mut common: Vec<(String, String)> = every.to_vec();
+    if wire.caps().server_time {
+        common.push(("time".to_owned(), server_time(time)));
+    }
+    let action_len = "\x01ACTION \x01".len();
+    // The room an ACTION would leave, the least any line of the message
+    // has: `tags` are counted on every line, as the first line's.
+    let room_with = |tags: &[(String, String)], common: &[(String, String)]| {
+        let mut probe = Out::new(source, command, vec![target.to_owned(), String::new()]);
+        probe.tags = tags.iter().chain(common).cloned().collect();
+        wire.room_for(&probe)
+    };
+    for shed in SHED_TAGS {
+        if room_with(&tags, &common).saturating_sub(action_len) >= MIN_PIECE_ROOM {
+            break;
+        }
+        tags.retain(|(key, _)| key != shed);
+        common.retain(|(key, _)| key != shed);
+    }
+    let room = room_with(&tags, &common);
+    let mut out_lines = Vec::new();
+    let mut left_out = 0;
+    for body in bodies {
+        let text = data(body);
+        let lines = text
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .flat_map(|l| l.split('\r'))
+            .filter(|l| !l.is_empty());
+        for (i, line) in lines.enumerate() {
+            if out_lines.len() >= MAX_MESSAGE_LINES {
+                left_out += line.len();
+                continue;
+            }
+            // A body is split into one line per piece, so a piece after
+            // the first begins a body of its own on the wire and would
+            // frame a CTCP there: `no_dcc` runs on every piece, not only
+            // the first.
+            let line = no_dcc(line);
+            let (action, line) = match line.strip_prefix("/me ") {
+                Some(rest) if i == 0 && command == "PRIVMSG" => (true, rest),
+                _ => (false, line.as_str()),
+            };
+            let content = if out_lines.is_empty() {
+                format!("{prefix}{line}")
+            } else {
+                line.to_owned()
+            };
+            let room = if action {
+                room.saturating_sub(action_len)
+            } else {
+                room
+            };
+            // The floor holds by MIN_PIECE_ROOM's arithmetic; the `max` is
+            // only so that `split_text` can never be given less.
+            for piece in split_text(&content, room.max(MIN_PIECE_ROOM)) {
+                if out_lines.len() >= MAX_MESSAGE_LINES {
+                    left_out += piece.len();
+                    continue;
+                }
+                let text = if action {
+                    format!("\x01ACTION {piece}\x01")
+                } else {
+                    piece.to_owned()
+                };
+                let mut out = Out::new(source, command, vec![target.to_owned(), text]);
+                if out_lines.is_empty() {
+                    out.tags.clone_from(&tags);
+                }
+                out.tags.extend(common.iter().cloned());
+                out_lines.push(out);
+            }
+        }
+    }
+    if left_out > 0 {
+        let text = format!("{CUT_SHORT} ({left_out} octets)");
+        let mut out = Out::new(wire.server(), "NOTICE", vec![target.to_owned(), text]);
+        out.tags = common;
+        out_lines.push(out);
+    }
+    out_lines
+}
+
 /// What a connection keeps of `record` once it showed it.
 pub(crate) fn shown_now(record: &Message) -> ShownMessage {
     ShownMessage {
@@ -1416,6 +1507,54 @@ fn latest_ref(record: &Message) -> Option<mimid_agent_store::convert::MessageRef
 mod tests {
     use super::*;
     use crate::names::{CHANNELLEN, MAX_ACCOUNT, NICKLEN};
+
+    /// A client with `caps`, for [`text_lines`].
+    struct Client {
+        caps: crate::conn::Caps,
+        out: Vec<u8>,
+    }
+
+    impl Wire for Client {
+        fn server(&self) -> &str {
+            "mimid.invalid"
+        }
+        fn target(&self) -> String {
+            "alice-a".to_owned()
+        }
+        fn caps(&self) -> &crate::conn::Caps {
+            &self.caps
+        }
+        fn out(&mut self) -> &mut Vec<u8> {
+            &mut self.out
+        }
+        fn peer(&self) -> std::net::SocketAddr {
+            std::net::SocketAddr::from(([127, 0, 0, 1], 1))
+        }
+        fn set_closing(&mut self) {}
+    }
+
+    fn client(caps: crate::conn::Caps) -> Client {
+        Client {
+            caps,
+            out: Vec::new(),
+        }
+    }
+
+    /// [`text_lines`] of `bodies` from bob to `#c`, no tags.
+    fn plain_lines(bodies: &[String]) -> Vec<Out> {
+        let c = client(crate::conn::Caps::default());
+        text_lines(
+            &c,
+            &bob().mask(),
+            "PRIVMSG",
+            "#c",
+            bodies,
+            "",
+            vec![],
+            &[],
+            0,
+        )
+    }
 
     fn bob() -> Identity {
         Identity {
@@ -1689,5 +1828,182 @@ mod tests {
             topic_of(&room(Some("a\r\nb\x01"), Some("lobby"))),
             format!("a  b\u{2401} | lobby | {uri}")
         );
+    }
+
+    /// Oracle: §4's mapping, one PRIVMSG per line of the text, and IRC's
+    /// own CR-LF framing, written out by hand: an ordinary message of a
+    /// few lines is shown as it always was, its tags on the first line
+    /// and `time` on each (bead mimid-hehk.104).
+    #[test]
+    fn an_ordinary_message_of_a_few_lines_is_shown_whole() {
+        let wire: Vec<String> = plain_lines(&["hello\nworld\r\n\nthird".to_owned()])
+            .iter()
+            .map(|o| o.to_wire(true))
+            .collect();
+        assert_eq!(
+            wire,
+            [
+                ":bob-a!bob@a.example PRIVMSG #c hello\r\n",
+                ":bob-a!bob@a.example PRIVMSG #c world\r\n",
+                ":bob-a!bob@a.example PRIVMSG #c third\r\n",
+            ]
+        );
+        let c = client(crate::conn::Caps {
+            message_tags: true,
+            server_time: true,
+            ..crate::conn::Caps::default()
+        });
+        let wire: Vec<String> = text_lines(
+            &c,
+            &bob().mask(),
+            "PRIVMSG",
+            "#c",
+            &["/me waves\nand goes".to_owned(), "/me call: x".to_owned()],
+            "[unverified device] ",
+            vec![("msgid".to_owned(), "M".to_owned())],
+            &[],
+            1_500,
+        )
+        .iter()
+        .map(|o| o.to_wire(true))
+        .collect();
+        let at = "time=1970-01-01T00:00:01.500Z";
+        assert_eq!(
+            wire,
+            [
+                format!(
+                    "@msgid=M;{at} :bob-a!bob@a.example PRIVMSG #c \
+                     :\x01ACTION [unverified device] waves\x01\r\n"
+                ),
+                format!("@{at} :bob-a!bob@a.example PRIVMSG #c :and goes\r\n"),
+                format!("@{at} :bob-a!bob@a.example PRIVMSG #c :\x01ACTION call: x\x01\r\n"),
+            ]
+        );
+    }
+
+    /// Oracle: bead mimid-hehk.104: one received message is at most
+    /// [`MAX_MESSAGE_LINES`] lines and one NOTICE from the server saying
+    /// how many octets of text were left out, however it is made long:
+    /// many short lines, one long line, or calls after a long text. The
+    /// count of what is left out is worked out here by hand.
+    #[test]
+    fn a_message_of_many_lines_is_cut_short_with_a_notice() {
+        let notice = |out: &Out, left: usize| {
+            assert_eq!(out.source, "mimid.invalid");
+            assert_eq!(out.command, "NOTICE");
+            assert_eq!(
+                out.params,
+                ["#c".to_owned(), format!("{CUT_SHORT} ({left} octets)")]
+            );
+        };
+        // 8192 lines of `a`, 16 KiB: one of mimid's own longest.
+        let lines = plain_lines(&["a\n".repeat(8192)]);
+        assert_eq!(lines.len(), MAX_MESSAGE_LINES + 1, "{} lines", lines.len());
+        for out in &lines[..MAX_MESSAGE_LINES] {
+            assert_eq!(out.params, ["#c", "a"]);
+        }
+        notice(&lines[MAX_MESSAGE_LINES], 8192 - MAX_MESSAGE_LINES);
+
+        // One line of 64 KiB, split to fit.
+        let long = "b".repeat(64 * 1024);
+        let lines = plain_lines(std::slice::from_ref(&long));
+        assert_eq!(lines.len(), MAX_MESSAGE_LINES + 1, "{} lines", lines.len());
+        let shown: usize = lines[..MAX_MESSAGE_LINES]
+            .iter()
+            .map(|o| o.params[1].len())
+            .sum();
+        notice(&lines[MAX_MESSAGE_LINES], long.len() - shown);
+
+        // The cap is the message's, its calls counted in: those past it
+        // are left out and counted as the text they are.
+        let lines = plain_lines(&["c\n".repeat(MAX_MESSAGE_LINES), "/me call: x".to_owned()]);
+        assert_eq!(lines.len(), MAX_MESSAGE_LINES + 1);
+        notice(&lines[MAX_MESSAGE_LINES], "/me call: x".len());
+
+        // Exactly at the cap: no notice.
+        let lines = plain_lines(&["d\n".repeat(MAX_MESSAGE_LINES)]);
+        assert_eq!(lines.len(), MAX_MESSAGE_LINES);
+        assert!(lines.iter().all(|o| o.command == "PRIVMSG"));
+    }
+
+    /// Oracle: ircv3-message-tags.md's escaping (`;` as `\:`) and the
+    /// 512-octet line this front end charges tags to
+    /// ([`crate::conn::Wire::room_for`]), worked out by hand: every
+    /// hostmask part, the channel and the account at its limit, the
+    /// account all `;`, and every tag on. Each line still fits, still
+    /// carries `batch`, and gives every piece but a line's last at least
+    /// [`MIN_PIECE_ROOM`] octets of text, the optional tags having been
+    /// left off rather than the text cut a character a line (bead
+    /// mimid-hehk.104).
+    #[test]
+    fn the_longest_tags_still_leave_the_floor() {
+        let c = client(crate::conn::Caps {
+            message_tags: true,
+            account_tag: true,
+            server_time: true,
+            batch: true,
+            ..crate::conn::Caps::default()
+        });
+        let who = Identity {
+            uri: String::new(),
+            nick: "n".repeat(NICKLEN),
+            user: "u".repeat(64),
+            host: "h".repeat(64),
+        };
+        let channel = format!("#{}", "c".repeat(CHANNELLEN - 1));
+        let every = vec![
+            ("batch".to_owned(), format!("b{}", u64::MAX)),
+            ("account".to_owned(), ";".repeat(MAX_ACCOUNT)),
+        ];
+        let tags = vec![
+            ("msgid".to_owned(), "0".repeat(26)),
+            (
+                crate::identity::TRUST_TAG.to_owned(),
+                "certificate-unverified".to_owned(),
+            ),
+            ("+draft/reply".to_owned(), "1".repeat(26)),
+        ];
+        // MIN_PIECE_ROOM's arithmetic: with only `batch` left, an ACTION
+        // here has this much room.
+        let mut probe = Out::new(&who.mask(), "PRIVMSG", vec![channel.clone(), String::new()]);
+        probe.tags = every[..1].to_vec();
+        assert_eq!(c.room_for(&probe) - "\x01ACTION \x01".len(), 236);
+        for body in ["x".repeat(2_000), format!("/me {}", "x".repeat(2_000))] {
+            let lines = text_lines(
+                &c,
+                &who.mask(),
+                "PRIVMSG",
+                &channel,
+                std::slice::from_ref(&body),
+                "",
+                tags.clone(),
+                &every,
+                0,
+            );
+            assert!(
+                lines.len() <= 2_000 / MIN_PIECE_ROOM + 1,
+                "{} lines",
+                lines.len()
+            );
+            for (i, out) in lines.iter().enumerate() {
+                let wire = out.to_wire(true);
+                assert!(
+                    wire.len() <= crate::line::MAX_LINE,
+                    "{} octets: {wire}",
+                    wire.len()
+                );
+                assert!(out.tags.iter().any(|(k, _)| k == "batch"), "{wire}");
+                let text = out.params[1]
+                    .trim_start_matches("\x01ACTION ")
+                    .trim_end_matches('\x01');
+                if i + 1 < lines.len() {
+                    assert!(
+                        text.len() >= MIN_PIECE_ROOM,
+                        "{} octets: {wire}",
+                        text.len()
+                    );
+                }
+            }
+        }
     }
 }
