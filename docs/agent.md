@@ -418,7 +418,7 @@ For a user with neither a domain nor a tailnet. The agent makes its own certific
 
 In the state directory: `local-ca.key` (0600) and `local-ca.pem`, the authority; `local-ca-leaf.key` (0600) and `local-ca-leaf.pem`, the listener's; `local-ca.names`, what they were made for.
 
-- **The authority is name-constrained** to exactly the `[tls] names`, as DNS-name and IP-address permitted subtrees with a path length of 0. A device that trusts it trusts nothing else it could sign — not another name, and not another authority under it.
+- **The authority is name-constrained** to exactly the `[tls] names`, as DNS-name and IP-address permitted subtrees with a path length of 0, and the name forms the names lack are excluded whole: with only addresses it can sign for no DNS name, and with only DNS names for no address. A device that trusts it trusts nothing else it could sign for a server — not another name, and not another authority under it. An authority made before the exclusions were added lacks them, and is remade only when `[tls] names` changes: delete `local-ca.names` to remake it, then install the new one.
 - **The certificate lasts 90 days** and is made again once it is 60 days into that life, judged by its own `notAfter` so that a certificate copied in with a fresh timestamp is still renewed when it is due. The authority lasts 10 years and nothing renews it: at that point the agent makes a new one and you install it again.
 - **The certificate is kept** across restarts, not made fresh each time, because Goguma and Conversations remember the one they first saw and would ask again otherwise.
 - **Changing `[tls] names` remakes both**, since neither the constraint nor the certificate would cover the new names, and you install the new authority.

@@ -24,10 +24,14 @@
 //! | [`NAMES_FILE`] | 0644 | the names both were made for |
 //!
 //! **The CA is name-constrained** (RFC 5280 §4.2.1.10) to exactly the
-//! `[tls] names`, as DNS-name and IP-address permitted subtrees, so a
-//! device that trusts it trusts nothing else it might sign. Whether every
-//! client honours name constraints is *unverified*; the constraint costs
-//! nothing and the clients that do honour it are the point.
+//! `[tls] names`, as DNS-name and IP-address permitted subtrees, with the
+//! forms the names lack excluded whole (no DNS name among them excludes
+//! every DNS name; no IPv4 or IPv6 address, all of that family), because
+//! a permitted subtree constrains only its own form (bead mimid-hehk.69).
+//! So a device that trusts it trusts nothing else it might sign for a
+//! TLS server. Whether every client honours name constraints is
+//! *unverified* (webpki does, tested below); the constraint costs nothing
+//! and the clients that do honour it are the point.
 //!
 //! The leaf lasts [`LEAF_VALID_DAYS`] days and is made again once it is
 //! [`RENEW_AFTER_DAYS`] days into that life, well inside Apple's limit
@@ -43,6 +47,11 @@
 //!
 //! # Limitations
 //!
+//! - **A CA made before the excluded subtrees were added lacks them**,
+//!   and is remade only when `[tls] names` changes: delete [`NAMES_FILE`]
+//!   to remake it, then install the new one on each device.
+//! - **Only the DNS-name and IP-address forms are excluded**; see
+//!   `excluded` for why the mailbox and URI forms are not.
 //! - **Renewal looks at the leaf's `notAfter`** ([`crate::validity`]),
 //!   falling back to the file's age for a leaf that cannot be read. A
 //!   leaf copied in with an old timestamp is therefore judged by what it
@@ -234,7 +243,7 @@ fn make_ca(names: &[String]) -> Result<(String, String), TlsError> {
     // that it can sign only these names.
     params.name_constraints = Some(NameConstraints {
         permitted_subtrees: names.iter().map(|name| subtree(name)).collect(),
-        excluded_subtrees: Vec::new(),
+        excluded_subtrees: excluded(names),
     });
     params.use_authority_key_identifier_extension = false;
     let (not_before, not_after) = validity(CA_VALID_DAYS)?;
@@ -322,6 +331,38 @@ fn subtree(name: &str) -> GeneralSubtree {
         // this name needs.
         Err(_) => GeneralSubtree::DnsName(name.to_owned()),
     }
+}
+
+/// The name forms `names` lacks, excluded whole (bead mimid-hehk.69).
+///
+/// RFC 5280 §4.2.1.10: a permitted subtree constrains only its own form,
+/// and "if no name of the type is in the certificate, the certificate is
+/// acceptable", so a CA permitted only addresses could sign for any DNS
+/// name, and one permitted only DNS names for any address. An empty
+/// dNSName matches every DNS name, and 0.0.0.0/0 and ::/0 every address.
+/// Address families are excluded separately: RFC 5280 makes iPAddress one
+/// form, and webpki, Go and OpenSSL refuse an address of the family no
+/// permitted subtree names, but excluding the other family costs nothing
+/// for a verifier that does not.
+///
+/// ponytail: rfc822Name, URI and the other forms are not excluded. A TLS
+/// client checks only DNS names and addresses, and RFC 5280 gives no
+/// "every mailbox" or "every URI" subtree to exclude; a mail client that
+/// trusts this CA for S/MIME is the ceiling, and an extended key usage on
+/// the CA is the upgrade.
+fn excluded(names: &[String]) -> Vec<GeneralSubtree> {
+    let ips: Vec<IpAddr> = names.iter().filter_map(|n| n.parse().ok()).collect();
+    let mut excluded = Vec::new();
+    if ips.len() == names.len() {
+        excluded.push(GeneralSubtree::DnsName(String::new()));
+    }
+    if !ips.iter().any(IpAddr::is_ipv4) {
+        excluded.push(GeneralSubtree::IpAddress(CidrSubnet::V4([0; 4], [0; 4])));
+    }
+    if !ips.iter().any(IpAddr::is_ipv6) {
+        excluded.push(GeneralSubtree::IpAddress(CidrSubnet::V6([0; 16], [0; 16])));
+    }
+    excluded
 }
 
 /// Now, and `days` from now, as rcgen wants them.
@@ -650,15 +691,55 @@ mod tests {
                 .is_ok()
     }
 
+    /// A leaf for `name`, signed with the key of the CA `ensure` made in
+    /// `dir` for `names`, followed by that CA: what a thief of
+    /// [`CA_KEY_FILE`] could serve. Signing with the real CA key is the
+    /// point: a leaf from another CA would be refused for having the wrong
+    /// issuer, which proves nothing about the constraint.
+    fn rogue_leaf(dir: &Path, names: &[String], ca_pem: &[u8], name: &str) -> Vec<u8> {
+        let ca_key_pem = std::fs::read(dir.join(CA_KEY_FILE)).unwrap();
+        let ca_key = KeyPair::from_pem(&String::from_utf8_lossy(&ca_key_pem)).unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.distinguished_name = {
+            let mut dn = DistinguishedName::new();
+            dn.push(
+                DnType::CommonName,
+                format!("mimid local CA for {}", names[0]),
+            );
+            dn.push(DnType::OrganizationName, "mimid-agent");
+            dn
+        };
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let issuer = Issuer::new(ca_params, ca_key);
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name = {
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, name);
+            dn
+        };
+        params.subject_alt_names = vec![san(name).unwrap()];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        let (not_before, not_after) = validity(LEAF_VALID_DAYS).unwrap();
+        params.not_before = not_before;
+        params.not_after = not_after;
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        let mut chain = cert.pem().into_bytes();
+        chain.extend_from_slice(ca_pem);
+        chain
+    }
+
     /// Oracle: docs/design/frontend-auth.md §5.2 rank 4: "The CA carries
     /// an X.509 name constraint for exactly those names, so a phone that
     /// trusts it trusts nothing else it might sign."
     ///
     /// The test signs a leaf for a name the CA was NOT made for, using
-    /// the CA's own key, and a path verifier must refuse it. Signing with
-    /// the real CA key is the point: a leaf from another CA would be
-    /// refused for having the wrong issuer, which proves nothing about
-    /// the constraint.
+    /// the CA's own key, and a path verifier must refuse it.
     #[test]
     fn the_authority_cannot_vouch_for_a_name_outside_its_constraint() {
         let dir = tempfile::tempdir().unwrap();
@@ -670,47 +751,104 @@ mod tests {
         );
 
         // A rogue leaf: the same authority, a name it must not vouch for.
-        let rogue = {
-            let ca_key_pem = std::fs::read(dir.path().join(CA_KEY_FILE)).unwrap();
-            let ca_key = KeyPair::from_pem(&String::from_utf8_lossy(&ca_key_pem)).unwrap();
-            let mut ca_params = CertificateParams::default();
-            ca_params.distinguished_name = {
-                let mut dn = DistinguishedName::new();
-                dn.push(
-                    DnType::CommonName,
-                    format!("mimid local CA for {}", names[0]),
-                );
-                dn.push(DnType::OrganizationName, "mimid-agent");
-                dn
-            };
-            ca_params.key_usages = vec![
-                KeyUsagePurpose::KeyCertSign,
-                KeyUsagePurpose::CrlSign,
-                KeyUsagePurpose::DigitalSignature,
-            ];
-            let issuer = Issuer::new(ca_params, ca_key);
-            let key = KeyPair::generate().unwrap();
-            let mut params = CertificateParams::default();
-            params.distinguished_name = {
-                let mut dn = DistinguishedName::new();
-                dn.push(DnType::CommonName, "bank.example");
-                dn
-            };
-            params.subject_alt_names = vec![san("bank.example").unwrap()];
-            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-            params.use_authority_key_identifier_extension = true;
-            let (not_before, not_after) = validity(LEAF_VALID_DAYS).unwrap();
-            params.not_before = not_before;
-            params.not_after = not_after;
-            let cert = params.signed_by(&key, &issuer).unwrap();
-            let mut chain = cert.pem().into_bytes();
-            chain.extend_from_slice(&ca.ca_pem);
-            chain
-        };
+        let rogue = rogue_leaf(dir.path(), &names, &ca.ca_pem, "bank.example");
         assert!(
             !verifies(&ca.ca_pem, &rogue, "bank.example"),
             "the name constraint refuses a name the authority was not made for"
         );
+    }
+
+    /// Oracle: RFC 5280 §4.2.1.10: a permitted subtree restricts only
+    /// its own name form ("If no name of the type is in the certificate,
+    /// the certificate is acceptable"), so a CA made for addresses alone
+    /// must exclude every DNS name, and one made for DNS names alone
+    /// every address, or a stolen CA key signs for any website (bead
+    /// mimid-hehk.69). webpki, the path verifier, must refuse both.
+    #[test]
+    fn the_authority_cannot_vouch_for_a_name_form_it_was_not_made_for() {
+        for (made_for, rogue) in [
+            ("192.168.1.5", "bank.example"),
+            ("192.168.1.5", "2001:db8::1"),
+            ("2001:db8::5", "bank.example"),
+            ("2001:db8::5", "10.0.0.1"),
+            ("chat.example.org", "10.0.0.1"),
+            ("chat.example.org", "2001:db8::1"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let names = vec![made_for.to_owned()];
+            let ca = ensure(dir.path(), &names).unwrap();
+            assert!(
+                verifies(&ca.ca_pem, &ca.chain_pem, made_for),
+                "{made_for}: the permitted name verifies"
+            );
+            let leaf = rogue_leaf(dir.path(), &names, &ca.ca_pem, rogue);
+            assert!(
+                !verifies(&ca.ca_pem, &leaf, rogue),
+                "a CA made for {made_for} vouched for {rogue}"
+            );
+        }
+    }
+
+    /// The name constraints extension the CA carries, read by x509-cert
+    /// rather than by rcgen, which wrote it: critical, `names` as
+    /// permitted subtrees, and the forms `names` lacks excluded whole
+    /// (RFC 5280 §4.2.1.10: an empty dNSName matches every DNS name,
+    /// 0.0.0.0/0 and ::/0 every address).
+    #[test]
+    fn the_constraint_excludes_exactly_the_forms_the_names_lack() {
+        use x509_cert::der::{Decode, DecodePem};
+        use x509_cert::ext::pkix::constraints::name::NameConstraints as Nc;
+        use x509_cert::ext::pkix::name::GeneralName;
+
+        fn read(names: &[&str]) -> (Vec<String>, Vec<String>) {
+            let dir = tempfile::tempdir().unwrap();
+            let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            let ca = ensure(dir.path(), &names).unwrap();
+            let cert = x509_cert::Certificate::from_pem(&ca.ca_pem).unwrap();
+            let ext = cert
+                .tbs_certificate
+                .extensions
+                .unwrap()
+                .into_iter()
+                .find(|e| e.extn_id == x509_cert::der::oid::db::rfc5280::ID_CE_NAME_CONSTRAINTS)
+                .expect("the CA carries name constraints");
+            assert!(ext.critical, "the name constraints are critical");
+            let nc = Nc::from_der(ext.extn_value.as_bytes()).unwrap();
+            let show =
+                |trees: Option<Vec<x509_cert::ext::pkix::constraints::name::GeneralSubtree>>| {
+                    trees
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| {
+                            assert_eq!(t.minimum, 0);
+                            assert!(t.maximum.is_none());
+                            match t.base {
+                                GeneralName::DnsName(d) => format!("dns:{}", d.as_str()),
+                                GeneralName::IpAddress(ip) => format!("ip:{}", hex(ip.as_bytes())),
+                                other => panic!("unexpected form {other:?}"),
+                            }
+                        })
+                        .collect()
+                };
+            (show(nc.permitted_subtrees), show(nc.excluded_subtrees))
+        }
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        let v4_all = format!("ip:{}", "00".repeat(8));
+        let v6_all = format!("ip:{}", "00".repeat(32));
+
+        let (permitted, excluded) = read(&["chat.example.org"]);
+        assert_eq!(permitted, ["dns:chat.example.org"]);
+        assert_eq!(excluded, [v4_all.clone(), v6_all.clone()]);
+
+        let (permitted, excluded) = read(&["192.168.1.5"]);
+        assert_eq!(permitted, [format!("ip:c0a80105{}", "ff".repeat(4))]);
+        assert_eq!(excluded, ["dns:".to_owned(), v6_all.clone()]);
+
+        let (permitted, excluded) = read(&["chat.example.org", "192.168.1.5", "::1"]);
+        assert_eq!(permitted.len(), 3);
+        assert!(excluded.is_empty(), "every form is listed: {excluded:?}");
     }
 
     /// Oracle: §5.2 rank 4: an IP address among the names becomes an
