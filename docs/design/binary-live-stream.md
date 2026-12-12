@@ -702,7 +702,12 @@ ended or the request timed out, may send it again on a new connection.
 - The other requests are safe to repeat, or fail visibly
   (`alreadyExists`, `notFound`) when repeated.
 
-mimid's agent times out a request, and the hello, after 30 seconds.
+mimid's agent times out a request, and the hello, after 30 seconds; a
+`Subscribe` after 30 seconds with no `Deliver`, since its `Ack` comes
+only after the whole replay (Section 6.2). It drops a late `Ack` or
+`Error` of a request it timed out without closing the connection, and
+still takes a late `Subscribe` `Ack`'s position after the replay it
+covers (bead mimid-hehk.138).
 
 ## 6. Receiving Messages
 
@@ -826,6 +831,13 @@ The provider:
 From then on the connection is subscribed (Section 6.3). A
 `Subscribe` answered with an `Error` leaves the connection
 unsubscribed.
+
+The provider sends nothing during the replay that says how far it has
+got. A replay to a long-offline client, or of everything after
+`cannotResume`, may take minutes, and a client that times the
+`Subscribe` out in total, then subscribes again from the same position,
+never catches up. mimid's agent times it out only once 30 seconds pass
+with no `Deliver` (Appendix B; bead mimid-hehk.138).
 
 `Ack` fields:
 
@@ -2640,7 +2652,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | CBOR nesting depth | 16 | decision mimid-1wgh.76 |
 | Outstanding requests | 16 per connection | decision mimid-1wgh.78 |
 | Hello deadline | 10 s | decision mimid-1wgh.73 |
-| Client request timeout | 30 s (mimid's agent) | |
+| Client request timeout | 30 s (mimid's agent); for `Subscribe`, 30 s with no `Deliver` (Section 6.2); a late answer to a request that timed out is dropped, the connection kept | bead mimid-hehk.138 |
 | Idle period of the agent's connection for attachments | 30 s (mimid's agent; Section 4.6) | decision mimid-1wgh.184 |
 | Reopening the agent's connection for attachments after a failed open | after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s with each failed open in a row; transfers meanwhile fail without opening (mimid's agent) | bead mimid-1wgh.177.1.40.8 |
 | Reopening the agent's connection after it was lost | a sync woken after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s (`RETRY_MIN`, `RETRY_MAX`) while no connection is open, back to 1 s after losing a connection the provider spoke on after its hello; a request in between opens one at once (mimid's agent) | bead mimid-1wgh.177.1.13 |
