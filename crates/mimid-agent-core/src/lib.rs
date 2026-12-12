@@ -113,6 +113,15 @@
 //!   this device knows, left ones included. Rooms hosted before the
 //!   default roles held `canAddOwnClient` refuse new devices. Messages
 //!   from before the join are not readable on the new device.
+//! - [`Agent::host_room`] does not go through the outbox: a Room/create
+//!   whose answer is lost is not sent again, because a hub that has the
+//!   room refuses it a second time (docs/design/binary-live-stream.md
+//!   §8.4 condition 5) and the provider keeps no record of it to answer
+//!   from. Its group is kept, and the room taken up when the account's
+//!   Chats list it; one the hub never got stays recorded, with its
+//!   group, for good. A self room that cannot be made is tried again
+//!   after a wait of a minute to an hour, kept in memory only, so each
+//!   restart tries at once (bead mimid-hehk.107).
 //! - Proposals a hub's operator dropped (decision mimid-1wgh.378) are
 //!   discarded only after a Commit of this device's that includes them is
 //!   refused: the agent then asks the hub for the epoch's pending

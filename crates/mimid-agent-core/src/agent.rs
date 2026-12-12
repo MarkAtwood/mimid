@@ -124,6 +124,17 @@ const TEXT_PLAIN: &str = "text/plain;charset=utf-8";
 /// mimid-1wgh.214.
 pub const LEAVE_COMMIT_STAGGER: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long [`Agent::join_known_own_rooms`] waits before it tries again
+/// to make a self room that could not be made: a minute after the first
+/// failure, doubling with each failure in a row, at most an hour (with
+/// equal jitter, [`crate::backoff`]). INVENTED, NOT FROM SPEC (bead
+/// mimid-hehk.107): without it, a server that refuses the room is asked
+/// again at every sync.
+const SELF_ROOM_RETRY: crate::backoff::Backoff = crate::backoff::Backoff::new(
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(60 * 60),
+);
+
 /// What [`Agent::open`] needs.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -1203,6 +1214,13 @@ pub struct Agent {
     /// memory only: after a restart the entries go at the first sync,
     /// and a provider still limiting answers `rateLimited` again.
     outbox_not_before: BTreeMap<String, tokio::time::Instant>,
+    /// How many times in a row the self room could not be made, and when
+    /// it may be tried again ([`SELF_ROOM_RETRY`], on the clock of
+    /// [`Agent::now`]); none after it was made or before it was tried.
+    // ponytail: in memory only, so a restart tries at once and starts
+    // the wait over; one Room/create per restart is the ceiling. Keep
+    // it in State if restarts ever come often enough to matter.
+    self_room_retry: Option<(u32, tokio::time::Instant)>,
     /// What [`crate::backlog::BacklogReader`] reads of the agent's
     /// memory: the not-before times above and how often each outbox
     /// entry was sent again. Locked only to update or copy it.
@@ -1232,9 +1250,9 @@ pub enum FailPoint {
     /// in the outbox, before it is sent: as a crash before the provider
     /// has it.
     BeforeSend,
-    /// After the provider accepted an outgoing message, Commit, proposals
-    /// or external Commit, before its answer is handled: as a crash that
-    /// loses the answer.
+    /// After the provider accepted an outgoing message, Commit, proposals,
+    /// external Commit or Room/create, before its answer is handled: as a
+    /// crash that loses the answer.
     AfterAccepted,
     /// In [`Agent::invite_details`], before the Welcome is staged: as a
     /// Welcome that cannot be read.
@@ -1475,11 +1493,13 @@ impl Agent {
             binding_generation: 0,
             self_room_enabled: false,
             outbox_not_before: BTreeMap::new(),
+            self_room_retry: None,
             published: Arc::default(),
             #[cfg(feature = "fail-points")]
             clock_ahead: std::time::Duration::ZERO,
         };
         agent.load_members();
+        agent.transaction(Self::sweep_unnamed_groups).await?;
         agent.save_hello().await?;
         if let Some(path) = config.did_webvh.log_file.as_deref() {
             let credential = read_did_webvh_files(path, config.did_webvh.witness_file.as_deref())?;
@@ -1550,6 +1570,82 @@ impl Agent {
                 }]),
             }
         }
+    }
+
+    /// Deletes, once at open, the state of every MLS group of this user
+    /// that nothing of the agent's names (bead mimid-hehk.107): no room,
+    /// past or present (`group_rooms`, and a room's URI, the group ID of
+    /// a state from before `group_rooms`), no Room/create waiting for its
+    /// answer (`creating`), no external Commit in the outbox, no pending
+    /// invite or Welcome. Such a group is never read again: a failed
+    /// Room/create left one behind before this bead, at every sync. A
+    /// group that cannot be loaded is left as it is, and nothing is
+    /// deleted if any record naming a group cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the outbox cannot be read, and
+    /// [`AgentError::Mls`] if the groups cannot be listed.
+    fn sweep_unnamed_groups(&mut self) -> Result<(), AgentError> {
+        let stored = self
+            .identity
+            .store()
+            .group_ids()
+            .map_err(|e| AgentError::mls("listing the stored groups", e))?;
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let outbox =
+            outbox::all(self.db()).map_err(|e| self.dir.database_error("reading the outbox", e))?;
+        let hex_named = self
+            .state
+            .group_rooms
+            .keys()
+            .chain(self.state.creating.values())
+            .chain(outbox.iter().filter_map(|entry| match &entry.finish {
+                Some(outbox::Finish::Join { group_id, .. }) => Some(group_id),
+                _ => None,
+            }))
+            .map(hex::decode)
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(mut named) = hex_named.map(std::collections::BTreeSet::from_iter) else {
+            tracing::warn!(
+                name: "group_sweep_skipped",
+                "a record naming an MLS group is not hex; no group is deleted"
+            );
+            return Ok(());
+        };
+        named.extend(self.state.rooms.keys().map(|room| room.as_bytes().to_vec()));
+        named.extend(
+            self.members
+                .values()
+                .map(|member| member.group_id().to_vec()),
+        );
+        // ponytail: an invite holds no group until it is joined, which
+        // records the room in the same transaction; named anyway.
+        named.extend(self.invited_groups());
+        let mut deleted = 0_usize;
+        for group_id in stored.into_iter().filter(|id| !named.contains(id)) {
+            match Member::load(&self.identity, &group_id) {
+                Ok(member) => {
+                    forget_group(&self.identity, member);
+                    deleted += 1;
+                }
+                Err(error) => tracing::warn!(
+                    name: "unnamed_group_kept",
+                    error = &error as &dyn std::error::Error,
+                    "an MLS group nothing names cannot be loaded; it is kept"
+                ),
+            }
+        }
+        if deleted > 0 {
+            tracing::info!(
+                name: "unnamed_groups_deleted",
+                count = deleted,
+                "deleted the state of MLS groups nothing names"
+            );
+        }
+        Ok(())
     }
 
     /// The state directory's lock, held as long as this agent and every
@@ -2883,9 +2979,12 @@ impl Agent {
     /// identity never published one, one is published first.
     ///
     /// The group, its first Commit and the merge commit together, in one
-    /// transaction that closes before Room/create. A Room/create that
-    /// fails leaves that group in the database with no room naming it, so
-    /// nothing reads it again.
+    /// transaction that closes before Room/create, with a record that the
+    /// room's Room/create waits for its answer. A Room/create the server
+    /// refuses, or asks for later, deletes the group (decision
+    /// mimid-1wgh.349). One with no answer keeps it, since the hub may
+    /// have the room: the next [`Agent::join_own_rooms`] whose Chats list
+    /// the room takes it up (bead mimid-hehk.107).
     ///
     /// # Errors
     ///
@@ -3110,24 +3209,65 @@ impl Agent {
                 let tree = member
                     .ratchet_tree()
                     .map_err(|e| AgentError::mls("the ratchet tree", e))?;
+                // Bead mimid-hehk.107: the group is recorded with the room
+                // it is for until the answer is handled, so a lost answer
+                // or a crash leaves it named.
+                agent
+                    .state
+                    .creating
+                    .insert(room.clone(), hex::encode(&group_id));
                 Ok((member, bundle.group_info, tree))
             })
             .await?;
         drop(timed);
-        let hosted = self.provider.create_room(&room, &group_info, &tree).await?;
-        if hosted != room {
-            return Err(AgentError::malformed(
-                "Room/create",
-                format!("answered roomId {hosted}, not {room}"),
-            ));
+        let hosted = self.provider.create_room(&room, &group_info, &tree).await;
+        #[cfg(feature = "fail-points")]
+        let hosted = hosted.and_then(|()| self.fail_at(FailPoint::AfterAccepted));
+        match hosted {
+            Ok(()) => {}
+            // Bead mimid-hehk.107: the hub does not have the room
+            // (decision mimid-1wgh.349), so its group is of no use.
+            Err(e) if e.request_outcome() != RequestOutcome::Unknown => {
+                self.transaction(|agent| {
+                    forget_group(&agent.identity, member);
+                    agent.state.creating.remove(&room);
+                    Ok(())
+                })
+                .await?;
+                return Err(e);
+            }
+            // The hub may have it: the group stays, named in
+            // State::creating, and the room is taken up when the
+            // account's Chats list it (Agent::take_up_created). Room/create
+            // is not sent again: a hub that has the room refuses it
+            // (docs/design/binary-live-stream.md §8.4 condition 5).
+            Err(e) => {
+                tracing::info!(
+                    name: "room_create_unanswered",
+                    room_id = room.as_str(),
+                    error = &e as &dyn std::error::Error,
+                    "Room/create got no answer; the room is kept until the account's Chats \
+                     say whether the hub has it"
+                );
+                return Err(e);
+            }
         }
         tracing::Span::current().record("room", room.as_str());
-        self.state
-            .group_rooms
-            .insert(hex::encode(&group_id), room.clone());
-        self.members.insert(room.clone(), member);
+        self.take_up_room(&room, hex::encode(&group_id), member);
+        self.save_now().await?;
+        Ok(room)
+    }
+
+    /// Records `room`, hosted by its hub with this device's group
+    /// `member`, whose ID is `group_id` (hex), as a room this device is
+    /// in, and no longer as one whose Room/create waits for its answer.
+    /// The caller saves.
+    fn take_up_room(&mut self, room: &str, group_id: String, member: Member) {
+        self.state.creating.remove(room);
+        self.state.group_rooms.insert(group_id, room.to_owned());
+        self.members.insert(room.to_owned(), member);
         self.state.rooms.insert(
-            room.clone(),
+            room.to_owned(),
             Room {
                 status: RoomStatus::Active,
                 out_of_sync: None,
@@ -3135,8 +3275,58 @@ impl Agent {
                 left_self_room: false,
             },
         );
-        self.save_now().await?;
-        Ok(room)
+    }
+
+    /// Takes up each room whose Room/create got no answer
+    /// ([`State::creating`]) that `chats`, the account's Chats, list: the
+    /// provider makes a room's Chat when it hosts it
+    /// (docs/design/binary-live-stream.md §8.4), so the hub has it, with
+    /// the group this device made (bead mimid-hehk.107). One whose group
+    /// cannot be loaded is forgotten.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::State`] if the state cannot be saved.
+    async fn take_up_created(
+        &mut self,
+        chats: &[crate::provider::OwnChat],
+    ) -> Result<(), AgentError> {
+        let hosted: Vec<(String, String)> = self
+            .state
+            .creating
+            .iter()
+            .filter(|(room, _)| chats.iter().any(|chat| chat.room == **room))
+            .map(|(room, group_id)| (room.clone(), group_id.clone()))
+            .collect();
+        if hosted.is_empty() {
+            return Ok(());
+        }
+        for (room, group_id) in hosted {
+            let member = hex::decode(&group_id)
+                .map_err(|e| e.to_string())
+                .and_then(|id| Member::load(&self.identity, &id).map_err(|e| e.to_string()));
+            match member {
+                Ok(member) => {
+                    tracing::info!(
+                        name: "created_room_taken_up",
+                        room_id = room.as_str(),
+                        "a room whose Room/create got no answer is hosted; taken up"
+                    );
+                    self.take_up_room(&room, group_id, member);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        name: "created_room_not_taken_up",
+                        room_id = room.as_str(),
+                        error = error.as_str(),
+                        "a room whose Room/create got no answer is hosted, but its group \
+                         cannot be loaded"
+                    );
+                    self.state.creating.remove(&room);
+                }
+            }
+        }
+        self.save_now().await
     }
 
     /// Adds `user` to `room`: their KeyPackages through KeyMaterial/fetch
@@ -3694,6 +3884,7 @@ impl Agent {
         chats: Vec<crate::provider::OwnChat>,
         outcome: &mut OwnRoomsJoined,
     ) -> Result<(), AgentError> {
+        self.take_up_created(&chats).await?;
         self.record_acceptance(&chats).await?;
         // A room whose external Commit is waiting in the outbox for an
         // answer is finished by the next Agent::receive, never joined again.
@@ -3781,7 +3972,9 @@ impl Agent {
     /// which is how the user's other devices find the room (§4.2); it is
     /// recorded for this room by the next pass, as for every room this
     /// device makes (`record_acceptance`). A room that cannot be made is
-    /// logged and tried again at the next pass.
+    /// logged and tried again at the first pass after a wait
+    /// ([`SELF_ROOM_RETRY`]) that doubles with each failure in a row
+    /// (bead mimid-hehk.107).
     ///
     /// # Errors
     ///
@@ -3800,6 +3993,11 @@ impl Agent {
         if waiting {
             return Ok(());
         }
+        if let Some((_, not_before)) = self.self_room_retry
+            && self.now() < not_before
+        {
+            return Ok(());
+        }
         match self.host_room(&HostOptions::self_room()).await {
             Ok(room) => {
                 tracing::info!(
@@ -3807,13 +4005,21 @@ impl Agent {
                     room_id = room.as_str(),
                     "made this user's self room"
                 );
+                self.self_room_retry = None;
                 outcome.self_room_created = Some(room);
             }
-            Err(error) => tracing::warn!(
-                name: "self_room_not_created",
-                error = &error as &dyn std::error::Error,
-                "could not make this user's self room; trying again at the next pass"
-            ),
+            Err(error) => {
+                let failures = self.self_room_retry.map_or(0, |(n, _)| n).saturating_add(1);
+                let wait = SELF_ROOM_RETRY.delay(failures, None);
+                self.self_room_retry = Some((failures, self.now() + wait));
+                tracing::warn!(
+                    name: "self_room_not_created",
+                    error = &error as &dyn std::error::Error,
+                    failures,
+                    wait_s = wait.as_secs(),
+                    "could not make this user's self room; trying again after the wait"
+                );
+            }
         }
         Ok(())
     }
@@ -7181,6 +7387,17 @@ impl Agent {
     #[doc(hidden)]
     pub fn outbox_not_before(&self, room: &str) -> Option<tokio::time::Instant> {
         self.outbox_not_before.get(room).copied()
+    }
+
+    /// Test only: when [`Agent::join_known_own_rooms`] may next try to
+    /// make the self room after it could not ([`SELF_ROOM_RETRY`]), on
+    /// the clock of [`Agent::now`]; `None` if nothing holds it back
+    /// (feature `fail-points`).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn self_room_not_before(&self) -> Option<tokio::time::Instant> {
+        self.self_room_retry.map(|(_, at)| at)
     }
 
     /// Test only: [`Agent::now`], the clock the outbox's not-before times

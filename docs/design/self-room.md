@@ -330,6 +330,14 @@ decision mimid-1wgh.246. With the option off, no room is made or
 joined, and a self room the device is already in stays hidden with its
 messages dropped (decision mimid-1wgh.245).
 
+A self room that cannot be made (the server refuses `CreateRoom`, or
+the answer is lost) is tried again at the first pass after a wait: a
+minute after the first failure, doubling with each failure in a row, at
+most an hour, kept in memory only (bead mimid-hehk.107). A refused
+`CreateRoom` deletes the group it was made with; one whose answer was
+lost keeps it, and the room is taken up when the account's Chats list
+it, since the provider makes the room's Chat when it hosts it.
+
 ### 4.2 Finding it on a new device
 
 Almost nothing new to build. A new device's `join_own_rooms` already

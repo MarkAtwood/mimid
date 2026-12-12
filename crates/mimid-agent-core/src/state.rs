@@ -246,6 +246,15 @@ pub(crate) struct State {
     /// random 16-octet group ID (docs/design/binary-live-stream.md §8.4).
     #[serde(default)]
     pub group_rooms: BTreeMap<String, String>,
+    /// Rooms this device sent Room/create for whose answer did not come
+    /// (lost, `serverFail`, or a crash before it), each with its MLS
+    /// group ID (hex): written with the group, in its transaction, and
+    /// removed when the room is taken up or refused. The hub may host
+    /// the room, so its group is kept, and the room is taken up when the
+    /// account's Chats list it ([`crate::Agent::join_own_rooms`]; bead
+    /// mimid-hehk.107).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub creating: BTreeMap<String, String>,
     /// The JMAP Message state read up to, or none before the first poll.
     #[serde(default)]
     pub message_state: Option<String>,
@@ -404,6 +413,7 @@ impl State {
             && self.key_packages.is_empty()
             && self.rooms.is_empty()
             && self.group_rooms.is_empty()
+            && self.creating.is_empty()
             && self.invites.is_empty()
             && self.held.is_empty()
             && self.awaiting_tree.is_empty()
@@ -833,6 +843,7 @@ impl StateDir {
             key_package_state: None,
             signature_key_bound: false,
             group_rooms: BTreeMap::new(),
+            creating: BTreeMap::new(),
             message_state: None,
             handled: Vec::new(),
             in_progress: None,
