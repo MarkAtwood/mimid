@@ -33,7 +33,10 @@
 //!
 //! - A page is at most [`mimid_agent_store::history::MAX_HISTORY_PAGE`]
 //!   messages (ISUPPORT `CHATHISTORY`); each command reads the room's
-//!   records whole, and `TARGETS` every room's.
+//!   records whole, and `TARGETS` every room's. Each message is at most
+//!   `crate::render::MAX_MESSAGE_LINES` lines and a NOTICE, as live, so
+//!   a page queues at most 101 000 lines (about 50 MB at 512 octets)
+//!   before any is written.
 //! - Messages shown from history count as read, as live ones do
 //!   (§7.22).
 //! - Attachments are not shown (§7.4), here as live.
