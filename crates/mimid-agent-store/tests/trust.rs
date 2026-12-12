@@ -752,3 +752,98 @@ async fn reachability_transitions_in_one_millisecond_are_each_told() {
         "{notices:#?}"
     );
 }
+
+/// Regression test for bead mimid-hehk.126: an edit, a reaction and a
+/// retraction from a device of alice's that bob has not verified are
+/// marked by that device's trust, not by the trust of the message they
+/// change. alice's first device is verified; her second sends the edit,
+/// the reaction and the retraction of the first device's messages, and
+/// each record they change is `unverified` and names the second device.
+/// The first device editing the second's message after that keeps the
+/// mark: an edit never makes a message less marked.
+#[tokio::test]
+async fn an_edit_reaction_or_retraction_carries_its_own_devices_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let changes = server.changes.clone();
+    let mut a1 = device(&server, ALICE, dir.path(), "alice-1").await;
+    let bob = store(&server, BOB, dir.path(), "bob").await;
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(1)
+        .await
+        .unwrap();
+    let room = a1.host_room(&HostOptions::named("r")).await.unwrap();
+    a1.invite(&room, BOB).await.unwrap();
+    received(&bob, &changes, &mut a1, &room, "hello").await;
+    until_store(&bob, &changes, |s| {
+        s.state().clients.contains_key(&key_of(&a1))
+    })
+    .await;
+    assert!(bob.verify_client(&key_of(&a1)).await.unwrap());
+    let edited = a1.send_text(&room, "to edit").await.unwrap();
+    let reacted = a1.send_text(&room, "to react to").await.unwrap();
+    let retracted = a1.send_text(&room, "to retract").await.unwrap();
+    until_store(&bob, &changes, |s| message(s, "to retract").is_some()).await;
+    for body in ["to edit", "to react to", "to retract"] {
+        assert_eq!(
+            message(&bob, body).unwrap().sender_trust,
+            Some(SenderTrust::Verified),
+            "{body}"
+        );
+    }
+
+    a1.join_own_rooms().await.unwrap();
+    let mut a2 = device(&server, ALICE, dir.path(), "alice-2").await;
+    join_own_room(&mut a2, &room, &changes).await;
+
+    // The edit: the record shows the second device's text, so its trust.
+    a2.send_edit(&room, &edited.message_id, "edited by two", false)
+        .await
+        .unwrap();
+    until_store(&bob, &changes, |s| message(s, "edited by two").is_some()).await;
+    let m = message(&bob, "edited by two").unwrap();
+    assert_eq!(m.sender_trust, Some(SenderTrust::Unverified));
+    assert_eq!(m.sender_client, Some(key_of(&a2)));
+
+    // The reaction: its own record keeps its device's trust.
+    a2.send_reaction(&room, &reacted.message_id, "+1")
+        .await
+        .unwrap();
+    until_store(&bob, &changes, |s| {
+        message(s, "to react to").is_some_and(|m| !m.reactions.is_empty())
+    })
+    .await;
+    let m = message(&bob, "to react to").unwrap();
+    assert_eq!(m.reactions[0].sender_trust, Some(SenderTrust::Unverified));
+    assert_eq!(
+        m.sender_trust,
+        Some(SenderTrust::Verified),
+        "the message's own"
+    );
+
+    // The retraction.
+    let key = message(&bob, "to retract").unwrap().key;
+    a2.send_retraction(&room, &retracted.message_id, false)
+        .await
+        .unwrap();
+    until_store(&bob, &changes, |s| {
+        s.state().messages[&key].deleted.is_some()
+    })
+    .await;
+    let m = bob.state().messages[&key].clone();
+    assert_eq!(m.sender_trust, Some(SenderTrust::Unverified));
+    assert_eq!(m.sender_client, Some(key_of(&a2)));
+
+    // The verified device editing it again does not take the mark away.
+    // It reads the second device's join first, or its epoch is old.
+    a1.poll().await.unwrap();
+    a1.send_edit(&room, &edited.message_id, "edited by one", false)
+        .await
+        .unwrap();
+    until_store(&bob, &changes, |s| message(s, "edited by one").is_some()).await;
+    let m = message(&bob, "edited by one").unwrap();
+    assert_eq!(m.sender_trust, Some(SenderTrust::Unverified));
+    assert_eq!(m.sender_client, Some(key_of(&a2)));
+}

@@ -19,7 +19,7 @@
 //! | Reaction (§7.27) | TAGMSG from the reacting user, `+draft/react` and `+draft/reply`; without message-tags an ACTION `reacted <reaction> to <nick>` |
 //! | Reaction taken back | TAGMSG with `+draft/unreact`; without message-tags an ACTION `took back <reaction> from <nick>` |
 //! | Notice of the agent's | NOTICE from the server, with the notice's text; an identity notice gains a line naming the service command that acts on it (`crate::identity::notice_hint`). One about a room goes to its channel. One of the system Chat, about the account, the agent or a person (`NoticeKind::is_account_level`), is a NOTICE from the `*mimid` service nick to the user's own nick (`crate::system`; bead mimid-7n7n.28) |
-//! | Sender trust (docs/design/identity-trust.md §6.1) | `[changed identity] `, `[certificate unverified] ` or `[unverified device] ` before the first line of a marked message; `reviewcommit.com/trust=<trust>` on the first line of every received message that has one |
+//! | Sender trust (docs/design/identity-trust.md §6.1) | `[changed identity] `, `[certificate unverified] ` or `[unverified device] ` before the first line of a marked message, an edit's `(edited) `, a retraction NOTICE's text and a reaction's ACTION; `reviewcommit.com/trust=<trust>` on the first line of every received message, edit, REDACT, retraction NOTICE and reaction TAGMSG that has one (bead mimid-hehk.126) |
 //! | Pending invite | `:<inviter> INVITE <nick> #<channel>`, the channel the room will have (§7.13); `&invite-<number>` if its Welcome could not be read |
 //! | Message of more than [`MAX_MESSAGE_LINES`] lines (bead mimid-hehk.104) | Its first [`MAX_MESSAGE_LINES`] lines, then a NOTICE from the server to the same target, `the rest of this message is too long to show here (<n> octets)`, live, edited and from CHATHISTORY |
 //! | Message too large for a frame of the agent's socket (out of process only; decision mimid-1wgh.330) | NOTICE from the server to its channel, `a message too large to show here (<size> octets)`; for a query, to the user's own nick with `, in the query with <nick>`; for the system Chat, from the service to the user's own nick. Once per message per connection |
@@ -1082,10 +1082,8 @@ impl Session {
         // A server tag, so before the client-only one: "Any server-sent
         // tags attached to messages MUST be included before client-only
         // tags" (~/PROJECT/IETF/specs/ircv3-message-tags.md).
-        if m.sender.is_some()
-            && let Some(value) = m.record.sender_trust.and_then(crate::identity::trust_value)
-        {
-            tags.push((crate::identity::TRUST_TAG.to_owned(), value));
+        if m.sender.is_some() {
+            tags.extend(crate::identity::trust_tag(m.record.sender_trust));
         }
         if let Some(reply) = &m.reply_to {
             tags.push(("+draft/reply".to_owned(), reply.clone()));
@@ -1180,8 +1178,11 @@ impl Session {
             vec![m.target.clone(), m.record.sender_msg_id.clone()],
         );
         // A command from a user, so it carries the sender's `account`
-        // ([`account_tag`]).
+        // ([`account_tag`]), and the trust of the device that retracted
+        // it (docs/design/identity-trust.md §6.1; bead mimid-hehk.126).
         if let Some(sender) = &m.sender {
+            out.tags
+                .extend(crate::identity::trust_tag(m.record.sender_trust));
             out.tags.extend(account_tag(sender, self.caps.account_tag));
         }
         out
@@ -1189,14 +1190,29 @@ impl Session {
 
     /// The NOTICE that says the sender of `m` retracted it: from the
     /// server, `+draft/reply` naming it, with `every` (a `batch` tag).
+    /// From a user, it carries the mark and the tag of the message's
+    /// trust, which is the retracting device's where that is marked
+    /// (docs/design/identity-trust.md §6.1; bead mimid-hehk.126).
     pub(crate) fn retraction_line(&self, m: &MessageShown, every: &[(String, String)]) -> Out {
-        let nick = m.sender.as_ref().map_or(SERVICE_NICK, |s| s.nick.as_str());
+        let (nick, prefix, trust) = match &m.sender {
+            Some(s) => (
+                s.nick.as_str(),
+                crate::identity::trust_prefix(m.record.sender_trust),
+                crate::identity::trust_tag(m.record.sender_trust),
+            ),
+            None => (SERVICE_NICK, "", None),
+        };
         let mut out = Out::new(
             &self.shared.server,
             "NOTICE",
-            vec![m.target.clone(), format!("{nick} retracted a message")],
-        )
-        .tag("+draft/reply", &m.record.sender_msg_id);
+            vec![
+                m.target.clone(),
+                format!("{prefix}{nick} retracted a message"),
+            ],
+        );
+        // A server tag, so before the client-only one (message_lines).
+        out.tags.extend(trust);
+        let mut out = out.tag("+draft/reply", &m.record.sender_msg_id);
         out.tags.extend(every.iter().cloned());
         out
     }
@@ -1237,10 +1253,22 @@ impl Session {
                     ulid::Ulid::from_parts(edited_at, u128::from_be_bytes(random)).to_string()
                 })
                 .unwrap_or_else(|| m.record.sender_msg_id.clone());
-            let tags = vec![
-                ("msgid".to_owned(), msgid),
-                ("+draft/reply".to_owned(), m.record.sender_msg_id.clone()),
-            ];
+            // The mark and the tag as a new message has them, of the
+            // trust the edit left (docs/design/identity-trust.md §6.1;
+            // bead mimid-hehk.126): an unverified device's edit of a
+            // verified device's message is marked.
+            let mut tags = vec![("msgid".to_owned(), msgid)];
+            if m.sender.is_some() {
+                tags.extend(crate::identity::trust_tag(m.record.sender_trust));
+            }
+            tags.push(("+draft/reply".to_owned(), m.record.sender_msg_id.clone()));
+            let prefix = match &m.sender {
+                Some(_) => format!(
+                    "{}(edited) ",
+                    crate::identity::trust_prefix(m.record.sender_trust)
+                ),
+                None => "(edited) ".to_owned(),
+            };
             let source = match &m.sender {
                 Some(sender) => sender.mask(),
                 None => self.shared.server.clone(),
@@ -1255,7 +1283,7 @@ impl Session {
                 "PRIVMSG",
                 &m.target,
                 std::slice::from_ref(&m.record.body),
-                "(edited) ",
+                &prefix,
                 tags,
                 &every,
                 edited_at,
@@ -1291,7 +1319,13 @@ impl Session {
             if (!known && r.accepted_at < self.connected_at) || (own && !self.caps.echo_message) {
                 continue;
             }
-            lines.push((r.sender.clone(), r.reaction.clone(), true, r.accepted_at));
+            lines.push((
+                r.sender.clone(),
+                r.reaction.clone(),
+                true,
+                r.accepted_at,
+                r.sender_trust,
+            ));
         }
         let now: BTreeSet<&str> = m.record.reactions.iter().map(|r| r.key.as_str()).collect();
         let gone: Vec<Key> = seen
@@ -1302,10 +1336,13 @@ impl Session {
             .collect();
         for key in gone {
             if let Some((sender, reaction)) = seen.reactions.remove(&key) {
-                lines.push((sender, reaction, false, now_ms()));
+                lines.push((sender, reaction, false, now_ms(), None));
             }
         }
-        for (sender, reaction, added, at) in lines {
+        // A reaction carries the mark and the tag of its own device's
+        // trust (docs/design/identity-trust.md §6.1; bead mimid-hehk.126);
+        // a take-back none, its reaction's record being gone.
+        for (sender, reaction, added, at, trust) in lines {
             let who = self.shared.names().identity(&sender);
             let reaction = one_line_data(&reaction);
             let time = self.caps.server_time.then(|| server_time(at));
@@ -1315,12 +1352,14 @@ impl Session {
                 } else {
                     "+draft/unreact"
                 };
-                Out::new(&who.mask(), "TAGMSG", vec![m.target.clone()])
-                    .tag(tag, &reaction)
+                let mut out = Out::new(&who.mask(), "TAGMSG", vec![m.target.clone()]);
+                out.tags.extend(crate::identity::trust_tag(trust));
+                out.tag(tag, &reaction)
                     .tag("+draft/reply", &m.record.sender_msg_id)
             } else {
+                let prefix = crate::identity::trust_prefix(trust);
                 let text = if added {
-                    format!("\x01ACTION reacted {reaction} to {target}\x01")
+                    format!("\x01ACTION {prefix}reacted {reaction} to {target}\x01")
                 } else {
                     format!("\x01ACTION took back {reaction} from {target}\x01")
                 };

@@ -672,9 +672,71 @@ pub(crate) fn snapshot(
     (Some(client), Some(trust))
 }
 
+/// The sending device and trust a message keeps when an edit or a
+/// retraction whose own [`snapshot`] is `edit` changes it, the message
+/// having `message` (bead mimid-hehk.126): the edit's, unless its trust
+/// is `None` or the message's is marked worse. Worse is
+/// [`SenderTrust::is_marked`] against not, and among the marked the
+/// order of the variants (`changed`, `certificateUnverified`,
+/// `unverified`); an unmarked trust is replaced by the edit's, since the
+/// text shown is the edit's.
+pub(crate) fn changed_by(
+    message: (Option<Key>, Option<SenderTrust>),
+    edit: (Option<Key>, Option<SenderTrust>),
+) -> (Option<Key>, Option<SenderTrust>) {
+    // ponytail: one pair per message, not one per revision, so a message
+    // marked once stays marked after a later edit from a verified device,
+    // and its edit history does not say which device wrote each version.
+    // Per-revision trust in `record::Revision` is the upgrade.
+    let rank = |trust: Option<SenderTrust>| match trust {
+        Some(SenderTrust::Changed) => 0,
+        Some(SenderTrust::CertificateUnverified) => 1,
+        Some(SenderTrust::Unverified) => 2,
+        _ => 3,
+    };
+    if edit.1.is_some() && rank(edit.1) <= rank(message.1) {
+        edit
+    } else {
+        message
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`changed_by`] row by row: the edit's pair unless its trust is
+    /// unknown or the message's is marked worse (bead mimid-hehk.126).
+    #[test]
+    fn an_edit_takes_the_message_to_the_worse_mark() {
+        use SenderTrust::{CertificateUnverified, Changed, Pinned, Provider, Unverified, Verified};
+        let pair = |c: &str, t| (Some(c.to_owned()), t);
+        for (message, edit, kept) in [
+            (Some(Verified), Some(Unverified), "edit"),
+            (Some(Verified), Some(Provider), "edit"),
+            (Some(Pinned), Some(Verified), "edit"),
+            (None, Some(Pinned), "edit"),
+            (Some(Unverified), Some(Unverified), "edit"),
+            (Some(Unverified), Some(Changed), "edit"),
+            (Some(Unverified), Some(CertificateUnverified), "edit"),
+            (Some(Unverified), Some(Verified), "message"),
+            (Some(Changed), Some(Unverified), "message"),
+            (Some(CertificateUnverified), Some(Unverified), "message"),
+            (Some(Verified), None, "message"),
+            (Some(Changed), None, "message"),
+        ] {
+            let want = if kept == "edit" {
+                pair("e", edit)
+            } else {
+                pair("m", message)
+            };
+            assert_eq!(
+                changed_by(pair("m", message), pair("e", edit)),
+                want,
+                "{message:?} edited by {edit:?}"
+            );
+        }
+    }
     use crate::identity_view::{Scids, view};
 
     const ME: &str = "mimi://a.example/u/me";

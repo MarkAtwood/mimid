@@ -14,7 +14,9 @@
 //! `unverified` ([`SenderTrust::is_marked`]) gets [`trust_prefix`] on its
 //! first line, because a stock client shows nothing else. With
 //! `message-tags`, every received message that carries a trust also
-//! carries it as the server tag [`TRUST_TAG`].
+//! carries it as the server tag [`TRUST_TAG`]. So do an edit's line, a
+//! retraction's, a reaction's and a Web Push body (the prefix only),
+//! each with the trust of the device that sent it (bead mimid-hehk.126).
 //!
 //! # Limitations
 //!
@@ -22,7 +24,11 @@
 //!   mimid-1wgh.208): a line replayed by chathistory after the user
 //!   verified the device still carries the trust it arrived with. The
 //!   device's trust now is what `identity` and `devices` show.
-//! - A Web Push body carries no prefix.
+//! - A take-back of a reaction carries no mark: the reaction's record,
+//!   which held its trust, is gone when it is shown.
+//! - A message keeps one trust, not one per version: once an edit marked
+//!   it, a later edit from a verified device is still marked
+//!   (mimid-agent-store `action::identity::changed_by`).
 
 use mimid_agent_store::record::{NoticeKind, SenderTrust};
 
@@ -58,6 +64,13 @@ pub(crate) fn trust_value(trust: SenderTrust) -> Option<String> {
         Ok(serde_json::Value::String(value)) => Some(value),
         _ => None,
     }
+}
+
+/// [`TRUST_TAG`] with the value of `trust`, if there is one.
+pub(crate) fn trust_tag(trust: Option<SenderTrust>) -> Option<(String, String)> {
+    trust
+        .and_then(trust_value)
+        .map(|value| (TRUST_TAG.to_owned(), value))
 }
 
 /// The line an agent notice about `kind` gains on IRC: the exact service

@@ -131,7 +131,9 @@
 //!   pin, its certificate's anchors or the user's own verification
 //!   starts `[changed identity] `, `[certificate unverified] ` or
 //!   `[unverified device] `; with message-tags every received message
-//!   carries `reviewcommit.com/trust=<trust>`. The service's `identity`,
+//!   carries `reviewcommit.com/trust=<trust>`; an edit, a retraction
+//!   and a reaction are marked by their own device's trust (bead
+//!   mimid-hehk.126). The service's `identity`,
 //!   `devices`, `verify`, `unverify` and `accept` show and change it.
 //! - **Reactions** (§7.27): shown as TAGMSG with `+draft/react` under
 //!   message-tags, else as a short ACTION line; a TAGMSG with

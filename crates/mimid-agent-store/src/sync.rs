@@ -1856,12 +1856,14 @@ impl Store {
                 Some(target) => {
                     self.apply_unreaction(&target, replaces, &received, report, changes);
                 }
-                None => self.apply_replacement(&room, replaces, &received, report, changes),
+                None => {
+                    self.apply_replacement(&room, replaces, &received, sent_here, report, changes)
+                }
             }
             return;
         }
         if let Some(reactions) = received.reactions() {
-            self.store_reactions(&room, reactions, &received, report, changes);
+            self.store_reactions(&room, reactions, &received, sent_here, report, changes);
             return;
         }
         // docs/design/agent-frontends.md §7.20, §7.22; decision
@@ -2046,12 +2048,14 @@ impl Store {
     /// the reaction message's `senderMsgId` ([`Reaction::key`]). A
     /// reaction to a message not stored here, or to one retracted, is
     /// listed in `report.skipped`, and one past
-    /// [`MAX_REACTIONS_PER_MESSAGE`] in `report.problems`.
+    /// [`MAX_REACTIONS_PER_MESSAGE`] in `report.problems`. Each keeps its
+    /// device's trust ([`Reaction::sender_trust`]), none when `sent_here`.
     fn store_reactions(
         &self,
         room: &str,
         reactions: Vec<String>,
         received: &ReceivedMessage,
+        sent_here: bool,
         report: &mut SyncReport,
         changes: &mut Vec<Change>,
     ) {
@@ -2092,6 +2096,18 @@ impl Store {
             self.person_for(&mut state, &received.sender, changes);
         }
         let base = sender_msg_id(received.accepted_at, &received.message_id);
+        // The reacting device's trust, as a message's (bead mimid-hehk.126).
+        let sender_trust = if sent_here {
+            None
+        } else {
+            crate::action::identity::snapshot(
+                &state,
+                &received.sender,
+                &received.sender_key,
+                received.sender_binding.as_ref(),
+            )
+            .1
+        };
         let mut added = false;
         for (n, reaction) in reactions.into_iter().enumerate() {
             let held = state.messages.get(&target).map_or(0, |m| m.reactions.len());
@@ -2115,6 +2131,7 @@ impl Store {
                     mimi_id: Octets(received.message_id.0),
                     in_reply_to: Octets(in_reply_to.0),
                     accepted_at: received.accepted_at,
+                    sender_trust,
                 },
             );
         }
