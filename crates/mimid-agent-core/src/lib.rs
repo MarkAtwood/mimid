@@ -93,7 +93,11 @@
 //!   (a mimid hub sends one when the tree does not fit the Welcome's
 //!   FanoutMessage, decision mimid-1wgh.81) becomes an invite only once
 //!   [`Agent::receive`] has fetched the tree from the room's hub with
-//!   GroupInfo/fetch. The hub serves only its current epoch's tree, so a
+//!   GroupInfo/fetch. A fetch the provider did not answer, or answered
+//!   `serverFail`, `serverUnavailable`, `rateLimited` or `unauthorized`,
+//!   is made again at each later receive, with no limit on the tries; only
+//!   another error, or a tree that cannot be used, drops the Welcome. The
+//!   hub serves only its current epoch's tree, so a
 //!   Welcome whose room has had another Commit before the fetch cannot be
 //!   used: it becomes an [`Event::Problem`], and the user has to be
 //!   invited again. Welcomes with `httpsUrl` or `outOfBand` become invites

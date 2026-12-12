@@ -226,6 +226,47 @@ async fn oversized_welcome_is_joined_with_the_fetched_tree() {
     .await;
 }
 
+/// Bead mimid-hehk.116: a tree fetch the provider answers `rateLimited`
+/// (with a `retryAfter` the stream does not wait out), `serverFail` or
+/// `unauthorized` keeps the Welcome for the next receive, which fetches
+/// the tree and makes the invite; none of them drops it with a
+/// `Problem`, which `poll_until` would panic on. One code per device of
+/// bob's, each answered once in place of the provider.
+#[cfg(feature = "fail-points")]
+#[tokio::test]
+async fn a_tree_fetch_answered_retry_later_or_server_fail_keeps_the_welcome() {
+    use mimid_live::{OpKind, code};
+
+    let probe = scene(None).await;
+    let full_len = stored_welcome(&probe.server, &probe.room).await.len();
+    drop(probe);
+
+    let Scene {
+        _dir,
+        server,
+        mut bobs,
+        room,
+        ..
+    } = scene(Some(full_len - 1)).await;
+    let answers = [
+        (code::RATE_LIMITED, Some(60)),
+        (code::SERVER_FAIL, None),
+        (code::UNAUTHORIZED, None),
+    ];
+    for (bob, (code, retry_after)) in bobs.iter_mut().zip(answers) {
+        let provider = bob.provider_handle();
+        provider.answer_requests_after(OpKind::FetchGroupInfo, None, code, retry_after, 1);
+        let number = poll_until(bob, &server, |e| match e {
+            Event::InviteArrived { number } => Some(*number),
+            _ => None,
+        })
+        .await;
+        // The answered fetch and the one that got the tree.
+        assert_eq!(provider.requests(OpKind::FetchGroupInfo), 2, "{code}");
+        assert_eq!(bob.join(number).await.unwrap(), room, "{code}");
+    }
+}
+
 /// Bead mimid-7n7n.41.16: a room whose GroupInfo and tree are longer than
 /// the hub sends (decision mimid-1wgh.81) is a look-up's `TooLarge`,
 /// which the agent knows by the live stream's `tooLarge` alone.
