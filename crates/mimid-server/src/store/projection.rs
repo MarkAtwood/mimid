@@ -68,16 +68,6 @@ pub struct ChatRow {
     pub hub_domain: String,
     /// When the Chat was made, milliseconds since the UNIX epoch.
     pub created_at: u64,
-    /// How many of the room's events the user may see.
-    pub message_count: u64,
-    /// The arrival time of the latest of them.
-    pub last_received_at: Option<u64>,
-    /// The highest seq among them.
-    pub last_seq: Option<u64>,
-    /// The id of the user's first membership of the room.
-    pub first_member: u64,
-    /// The id of the user's latest membership of the room.
-    pub last_member: u64,
     /// Whether the user is a member of the room now.
     pub bound: bool,
     /// The leaving number of the user's latest leaving of the room, or 0
@@ -212,11 +202,6 @@ impl Store {
             String,
             String,
             i64,
-            i64,
-            Option<i64>,
-            Option<i64>,
-            i64,
-            i64,
             bool,
             Option<i64>,
             Option<String>,
@@ -224,18 +209,8 @@ impl Store {
         );
         let mut tx = self.reader.begin().await?;
         let at = cursor(&mut tx, user_uri).await?;
-        let rows: Vec<Row> = sqlx::query_as(concat!(
+        let rows: Vec<Row> = sqlx::query_as(
             "SELECT c.chat_id, c.room_id, r.hub_domain, c.created_at, \
-               (SELECT COUNT(*) FROM follower_event e WHERE e.room_id = c.room_id AND ",
-            visible!(),
-            "), (SELECT MAX(e.received_at) FROM follower_event e WHERE e.room_id = c.room_id AND ",
-            visible!(),
-            "), (SELECT MAX(e.seq) FROM follower_event e WHERE e.room_id = c.room_id AND ",
-            visible!(),
-            "), (SELECT MIN(n.id) FROM follower_member n \
-                 WHERE n.user_uri = ?1 AND n.room_id = c.room_id), \
-               (SELECT MAX(n.id) FROM follower_member n \
-                 WHERE n.user_uri = ?1 AND n.room_id = c.room_id), \
                EXISTS (SELECT 1 FROM follower_member n \
                  WHERE n.user_uri = ?1 AND n.room_id = c.room_id AND n.left_at IS NULL), \
                (SELECT MAX(n.left_mod) FROM follower_member n \
@@ -243,8 +218,8 @@ impl Store {
                m.value, m.modseq \
              FROM follower_chat c JOIN follower_room r ON r.room_id = c.room_id \
              LEFT JOIN chat_private_metadata m ON m.chat_id = c.chat_id \
-             WHERE c.user_uri = ?1 ORDER BY c.chat_id"
-        ))
+             WHERE c.user_uri = ?1 ORDER BY c.chat_id",
+        )
         .bind(user_uri)
         .fetch_all(&mut *tx)
         .await?;
@@ -257,11 +232,6 @@ impl Store {
                     room_id,
                     hub_domain,
                     created_at,
-                    count,
-                    last_at,
-                    last_seq,
-                    first,
-                    last,
                     bound,
                     last_left,
                     private_metadata,
@@ -272,11 +242,6 @@ impl Store {
                         room_id,
                         hub_domain,
                         created_at: from_sql_int(created_at)?,
-                        message_count: from_sql_int(count)?,
-                        last_received_at: last_at.map(from_sql_int).transpose()?,
-                        last_seq: last_seq.map(from_sql_int).transpose()?,
-                        first_member: from_sql_int(first)?,
-                        last_member: from_sql_int(last)?,
                         bound,
                         last_left: last_left.map(from_sql_int).transpose()?.unwrap_or(0),
                         private_metadata,
