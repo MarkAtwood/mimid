@@ -1116,9 +1116,12 @@ listen_tls = "100.64.1.2:8448"
   says why. A failed start (no certificate at all) refuses to start, as
   S1 says. With `acme`, a start whose order fails while the stored
   certificate has not expired is not a failed start: that certificate
-  is served, with a WARN, and the order retried hourly (bead
-  mimid-hehk.98). As built the retry is fixed at an hour
-  (`acme::RETRY_AFTER`), not a backoff.
+  is served, with a WARN, and the order retried with the backoff below
+  (bead mimid-hehk.98).
+- With `acme`, the backoff after a failed order, at start or later, is
+  an hour, doubling with each failure in a row, at most a day, and a
+  success resets it (`acme::RETRY`; INVENTED, Mark 2026-12-12, bead
+  mimid-hehk.267).
 
 ## 6. Onboarding
 

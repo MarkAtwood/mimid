@@ -629,7 +629,8 @@ pub struct Tls {
     /// With `source = "acme"`: the order failed at start and the stored
     /// certificate is served, so [`Tls::reload_loop`] asks again after
     /// [`crate::acme::RETRY_AFTER`] rather than at its daily tick (bead
-    /// mimid-hehk.98).
+    /// mimid-hehk.98), counting that failure as the first of its backoff
+    /// ([`crate::acme::RETRY`]; bead mimid-hehk.267).
     acme_retry_due: bool,
 }
 
@@ -705,7 +706,8 @@ impl Tls {
                             names = %setting.names.join(","),
                             error = &error as &dyn std::error::Error,
                             "the ACME order failed; the stored certificate, which has not \
-                             expired, is served and the order is retried every hour"
+                             expired, is served and the order is retried in an hour, \
+                             backing off to daily"
                         );
                         acme_retry_due = true;
                         stored
@@ -812,15 +814,17 @@ impl Tls {
     /// [`RELOAD_TAILSCALE_EVERY`]. A failure is logged and the certificate
     /// in use kept. A failed ACME order is tried again
     /// [`crate::acme::RETRY_AFTER`] later, as is one that failed at
-    /// [`Tls::start`] (bead mimid-hehk.98).
+    /// [`Tls::start`] (bead mimid-hehk.98); each further failure in a row
+    /// doubles the wait up to a day, and a success resets it
+    /// ([`crate::acme::RETRY`]; bead mimid-hehk.267).
     ///
     /// On its own cadence ([`EXPIRY_CHECK_EVERY`]) it also complains
     /// about a certificate that is near expiry or past it, which §5.4
     /// asks for and which is the only warning a `source = "files"` user
     /// gets when their own certbot or `tailscale cert` timer has stopped
     /// working. The two cadences are separate because the reload interval
-    /// is a day for every source but `files` (and an hour after a failed ACME
-    /// order), and §5.4 wants an ERROR
+    /// is a day for every source but `files` (and from an hour up to a
+    /// day after a failed ACME order), and §5.4 wants an ERROR
     /// each hour once the certificate has expired.
     pub async fn reload_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let (every, mut seen) = match self.setting.source {
@@ -842,8 +846,11 @@ impl Tls {
         // certificate was just loaded and looked at.
         reload.tick().await;
         check.tick().await;
-        if self.acme_retry_due {
-            reload.reset_after(crate::acme::RETRY_AFTER);
+        // ACME orders failed in a row, which set the wait before the
+        // next (`acme::RETRY`); a success sets it back to zero.
+        let mut acme_failures = u32::from(self.acme_retry_due);
+        if acme_failures > 0 {
+            reload.reset_after(crate::acme::RETRY.ceiling(acme_failures));
         }
         let mut complaints = ExpiryLog::default();
         // §5.4's complaint is made about the certificate in use as soon
@@ -905,6 +912,7 @@ impl Tls {
             };
             match loaded {
                 Ok(key) => {
+                    acme_failures = 0;
                     self.certificates.swap(key);
                     tracing::info!(
                         name: "agent_certificate_renewed",
@@ -925,11 +933,13 @@ impl Tls {
                 // near expiry, because then a failed renewal is on its
                 // way to an outage rather than a blip.
                 Err(error) => {
-                    // A failed order is tried again within the hour, not
-                    // at the next daily tick (`acme::RETRY_AFTER`); the
-                    // daily cadence resumes from that try.
+                    // A failed order is tried again after an hour,
+                    // doubling with each failure in a row up to a day
+                    // (`acme::RETRY`); the daily cadence resumes from
+                    // the try that succeeds.
                     if self.setting.source == TlsSource::Acme {
-                        reload.reset_after(crate::acme::RETRY_AFTER);
+                        acme_failures = acme_failures.saturating_add(1);
+                        reload.reset_after(crate::acme::RETRY.ceiling(acme_failures));
                     }
                     let close = matches!(
                         self.certificates
@@ -1384,6 +1394,58 @@ mod reload_tests {
         assert_eq!(tls.certificates.not_after(), Some(stale), "not retried yet");
         tokio::time::sleep(Duration::from_secs(2)).await; // clock is the event: the retry falls due
         assert_eq!(tls.certificates.not_after(), Some(fresh), "retried");
+
+        stop_tx.send(true).unwrap();
+        running.await.unwrap();
+    }
+
+    /// Oracle: Mark's decision of 2026-12-12 (bead mimid-hehk.267): a
+    /// failed ACME renewal is retried after [`crate::acme::RETRY_AFTER`],
+    /// the wait doubling with each failure in a row and reset by a
+    /// success. Each fresh certificate put on disk is handed back by
+    /// `ensure` without ordering, so a retry is seen by its swap; a stale
+    /// one makes `ensure` order, which fails.
+    #[tokio::test(start_paused = true)]
+    async fn failed_acme_renewals_back_off_and_a_success_resets_the_wait() {
+        const HOUR: Duration = Duration::from_secs(60 * 60);
+        const MINUTE: Duration = Duration::from_secs(60);
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["mimid.test".to_owned()];
+        let stale = stored_acme(dir.path(), 20);
+        let tls = Arc::new(
+            Tls::start(&unreachable_acme(&names), dir.path())
+                .await
+                .expect("started on the stored certificate"),
+        );
+        let (stop_tx, stop) = watch::channel(false);
+        let running = tokio::spawn(Arc::clone(&tls).reload_loop(stop));
+
+        // The first retry, an hour after the failed start, fails too.
+        tokio::time::sleep(HOUR + MINUTE).await; // clock is the event: the first retry has failed
+        assert_eq!(tls.certificates.not_after(), Some(stale));
+        let fresh = stored_acme(dir.path(), 80);
+        // The second waits two hours, not one.
+        tokio::time::sleep(HOUR).await; // clock is the event: a fixed hour's retry would be past
+        assert_eq!(
+            tls.certificates.not_after(),
+            Some(stale),
+            "the second retry waits two hours"
+        );
+        tokio::time::sleep(HOUR).await; // clock is the event: the second retry falls due
+        assert_eq!(tls.certificates.not_after(), Some(fresh), "retried");
+
+        // After that success the daily check finds a stale certificate
+        // again and fails; the wait starts over at an hour.
+        stored_acme(dir.path(), 20);
+        tokio::time::sleep(RELOAD_TAILSCALE_EVERY).await; // clock is the event: the daily check fails
+        assert_eq!(tls.certificates.not_after(), Some(fresh));
+        let fresher = stored_acme(dir.path(), 85);
+        tokio::time::sleep(HOUR).await; // clock is the event: the reset wait of an hour falls due
+        assert_eq!(
+            tls.certificates.not_after(),
+            Some(fresher),
+            "a success resets the wait"
+        );
 
         stop_tx.send(true).unwrap();
         running.await.unwrap();
