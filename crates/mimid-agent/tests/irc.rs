@@ -2115,6 +2115,11 @@ async fn within_a_few(irc: &mut Irc, what: &str, want: impl Fn(&Msg) -> bool) ->
 /// store has published before it reads the line, rather than taking
 /// whichever of the two its loop happens to pick. Twenty rounds, each a
 /// coin toss before the fix.
+///
+/// Each rename's self-state echo is applied by the agent's sync while the
+/// next rename is made, which is how this caught a merge undoing a
+/// rename made during it (bead mimid-hehk.273;
+/// mimid-agent-store's `a_rename_made_while_an_entry_is_merged_is_kept`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_saved_before_a_line_is_shown_before_its_answer() {
     let dir = tempfile::tempdir().unwrap();

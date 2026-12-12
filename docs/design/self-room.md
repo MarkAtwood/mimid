@@ -656,7 +656,14 @@ store does today, and a burn-on-read message cannot be unread anyway.
   the message (`Event::Unsent`), the record left as it is, and when
   `[self_room] enabled` is off. Cost: a key whose echo never comes keeps
   later entries for it from other devices off the records until this
-  device makes another op for it and that op's echo comes.
+  device makes another op for it and that op's echo comes. A user
+  action that queues an op and the application of a merged message take
+  turns (`Store::self_state_turn`; bug mimid-hehk.273): the merge reads
+  which keys are pending and writes the records in one turn, and an
+  action changes its record and queues its op in one, so an action made
+  while a merge is applied is never undone by an older entry. Cost: a
+  large snapshot's application holds up the user's block, rename, add
+  or forget of any contact for its length.
 - The queue is coalesced per sync round (decision mimid-1wgh.260, bug
   mimid-pdcx; not reviewed by Mark). Before a round sends, each run of
   queued ops keeps only each key's last op, and those are packed into as
