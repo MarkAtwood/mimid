@@ -709,3 +709,57 @@ async fn rewriting_the_same_record_does_not_authorize_removing_a_member_without_
 fn a() -> mimid_server::config::Domain {
     mimid_server::config::Domain::try_from("a.example".to_owned()).unwrap()
 }
+
+/// From bead mimid-hehk.89: the rogue proposes, on its own, an Update whose
+/// leaf trades its `did_webvh` credential for a BasicCredential naming
+/// dave. Room policy sees the same user, but the leaf is not a valid
+/// successor of the one it replaces, so every Commit that includes it
+/// fails the did_webvh rules (`NotASuccessor`). The hub refuses it on
+/// arrival, nothing is stored, and the rogue's next Commit is accepted.
+#[tokio::test]
+async fn an_update_that_is_not_a_successor_is_refused_on_arrival() {
+    let logs = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let Room { mut rogue, .. } = room(&hub).await;
+    let proposal = {
+        let Rogue {
+            provider,
+            signer,
+            group,
+        } = &mut rogue;
+        let group = group.as_mut().unwrap();
+        let leaf = LeafNodeParameters::builder()
+            .with_credential_with_key(CredentialWithKey {
+                credential: openmls::prelude::BasicCredential::new(DAVE.to_vec()).into(),
+                signature_key: signer.to_public_vec().into(),
+            })
+            .build();
+        let (message, _) = group.propose_self_update(&*provider, signer, leaf).unwrap();
+        // The rogue keeps no copy, so that its own Commit below holds none.
+        group.clear_pending_proposals(provider.storage()).unwrap();
+        message.tls_serialize_detached().unwrap()
+    };
+    let request = proposal_request(&proposal, &[]);
+    let db = connect(&path).await;
+    let before = counts(&db).await;
+    let refused = hub.update(ROOM_ID, &a(), &request).await.unwrap();
+    assert_not_allowed(logs, &refused, "a proposal is not valid MLS");
+    let (_, description) = response(&refused);
+    assert!(description.contains("successor"), "{description:?}");
+    assert_eq!(counts(&db).await, before, "nothing stored");
+    db.close().await;
+
+    let commit = rogue.commit(None, None, None, &[]);
+    let accepted = hub.update(ROOM_ID, &a(), &commit).await.unwrap();
+    assert!(
+        matches!(
+            response(&accepted).0,
+            mimi_protocol::UpdateResult::Success { .. }
+        ),
+        "{:?}",
+        response(&accepted)
+    );
+    close_hub(store, hub).await;
+}

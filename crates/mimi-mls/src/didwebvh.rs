@@ -444,6 +444,26 @@ fn did_leaves(
     Ok(out)
 }
 
+/// Whether the LeafNode `new` of a standalone Update proposal, from the
+/// member at `index`, is a valid successor of the leaf `old` it replaces,
+/// judged by [`did_leaves`] as a Commit including the Update would judge
+/// it (bead mimid-hehk.46). [`check_proposal`] verifies `new` alone.
+pub(crate) fn check_update_successor(
+    code_points: CodePoints,
+    cache: &LogCache,
+    old: &LeafNode,
+    new: &LeafNode,
+    index: LeafNodeIndex,
+) -> Result<(), DidWebvhError> {
+    let leaf = ResultingLeaf {
+        leaf: new,
+        index: Some(index),
+        replaces: Some(old),
+        changed: true,
+    };
+    did_leaves(code_points, cache, &[leaf]).map(drop)
+}
+
 fn as_rule_leaves<'a>(
     leaves: &'a [ResultingLeaf<'a>],
     logs: &'a [(usize, Arc<VerifiedLog>)],

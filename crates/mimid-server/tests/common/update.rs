@@ -200,6 +200,18 @@ pub async fn mls_rs_room(
     room_id: &str,
     group_id: &[u8],
 ) -> MlsRsRoom<impl MlsConfig + use<>> {
+    mls_rs_room_with(hub, room_id, group_id, roles_list(), base_room_policy()).await
+}
+
+/// [`mls_rs_room`], with `roles` as the room's `roles_list` and `base` as
+/// its `base_room_policy`.
+pub async fn mls_rs_room_with(
+    hub: &Hub,
+    room_id: &str,
+    group_id: &[u8],
+    roles: Vec<u8>,
+    base: Vec<u8>,
+) -> MlsRsRoom<impl MlsConfig + use<>> {
     let key = *hub.signature_public_key();
     let mut extensions = ExtensionList::new();
     extensions
@@ -208,7 +220,7 @@ pub async fn mls_rs_room(
             SignaturePublicKey::from(key.to_vec()),
         )]))
         .unwrap();
-    let components = components(hub, &members_list(&[ALICE, BOB, CAROL]));
+    let components = components_with(hub, &members_list(&[ALICE, BOB, CAROL]), roles, base);
     let entries: Vec<(u16, &[u8])> = components
         .iter()
         .map(|(id, data)| (*id, data.as_slice()))

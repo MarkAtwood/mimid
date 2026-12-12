@@ -22,8 +22,12 @@
 //! - [`authorize_pending`]: the commit-level rules below that no committer
 //!   could satisfy for proposals sent on their own, judged with the
 //!   epoch's pending ones, which the next Commit must all include: one
-//!   participant-list change per user, and an added client's user added
-//!   to the list by the Add's own proposer (bead mimid-hehk.46).
+//!   participant-list change per user, an added client's user added to
+//!   the list by the Add's own proposer, no `roles_list` or `preauth_list`
+//!   update with a participant change, and the room they leave within
+//!   `max_clients`, `multi_device`, `max_users` and each role's minimum
+//!   and maximum participants, a leave or kick below a minimum included
+//!   (bead mimid-hehk.46; decision mimid-1wgh.377).
 //! - [`authorize_send`]: a listed participant whose role holds
 //!   `canSendMessage` (room-policy-04 §8.3).
 //! - [`authorize_key_material`]: a listed participant whose role holds
@@ -914,13 +918,35 @@ fn authorize_removal_proposal(
 ///   with that proposer's list addition of the user, pending or in `new`,
 ///   before or after the Add (room-policy-04 §8.1.1 "the holder";
 ///   decisions mimid-1wgh.6.21, mimid-1wgh.6.45). [`authorize_proposal`]
-///   has already refused one for a listed user.
+///   has already refused one for a listed user;
+/// - no `roles_list` update with a participant change, and no
+///   `preauth_list` update with a change other than a removal
+///   (room-policy-04 §3, §4; decision mimid-1wgh.6.40), by
+///   the helper [`authorize_commit`] checks them with;
+/// - the room as the proposals leave it keeps the limits
+///   [`authorize_commit`] checks a Commit's result against, with the same
+///   helper: its clients (the members' less those a Remove or SelfRemove
+///   removes, plus those an Add adds) within `max_clients` and, unless
+///   `multi_device`, one per user; its non-banned participants within
+///   `max_users` (room-policy-04 §5; decision mimid-1wgh.6.41); and each
+///   role's minimum and maximum participants and active participants
+///   (room-policy-04 §8.1.1, §8.1.2, §8.6), under the `base_room_policy`
+///   and `roles_list` a pending update sets. §8.1.2 authorizes a leave,
+///   removal or kick only if the minimums "are satisfied", so a committer
+///   promoting someone inline does not make it valid. This rule refuses
+///   the request only when the pending proposals alone keep the limits,
+///   so that a room already outside them, which no proposal put there,
+///   can still collect the proposals that bring it back (decision
+///   mimid-1wgh.377). As with an unlisted user's client above, a
+///   proposal is refused unless its repair is already pending or in
+///   `new`.
 ///
 /// Every proposal in `pending` and `new` must have passed
 /// [`authorize_proposal`]. Their origin is [`Origin::ByReference`]; an
 /// inline one, which is never pending, is skipped. When `new` holds no
-/// Add and no participant_list update, nothing is checked: the pending
-/// proposals were judged by these rules when they arrived.
+/// Add, Remove, SelfRemove, participant_list update or update of a policy
+/// component, nothing is checked: the pending proposals were judged by
+/// these rules when they arrived, and the rest change none of them.
 ///
 /// # Errors
 ///
@@ -930,19 +956,41 @@ pub fn authorize_pending(
     pending: &[Proposal],
     new: &[Proposal],
 ) -> Result<(), Denied> {
-    let judged = |proposal: &Proposal| {
+    let removes = new.iter().any(|proposal| {
         matches!(
             proposal.kind,
-            ProposalKind::Add { .. }
-                | ProposalKind::AppDataUpdate {
-                    component_id: PARTICIPANT_LIST,
-                    op: AppDataOp::Update(_),
-                }
+            ProposalKind::Remove { .. } | ProposalKind::SelfRemove
         )
+    });
+    let judged = |proposal: &Proposal| match &proposal.kind {
+        ProposalKind::Add { .. } => true,
+        ProposalKind::AppDataUpdate {
+            component_id,
+            op: AppDataOp::Update(_),
+        } => *component_id == PARTICIPANT_LIST || policy_capability(*component_id).is_some(),
+        _ => false,
     };
-    if !new.iter().any(judged) {
+    if new.iter().any(judged) {
+        authorize_pending_changes(state, pending, new)?;
+    } else if !removes {
         return Ok(());
     }
+    // Decision mimid-1wgh.377: refused only if the pending proposals alone
+    // keep the limits.
+    match pending_occupancy(state, pending.iter().chain(new)) {
+        Err(denied) if pending_occupancy(state, pending.iter()).is_ok() => Err(denied),
+        _ => Ok(()),
+    }
+}
+
+/// The rules of [`authorize_pending`] for the changes to the participant
+/// list, the policy components and the clients added, run when `new` holds
+/// one.
+fn authorize_pending_changes(
+    state: &RoomState,
+    pending: &[Proposal],
+    new: &[Proposal],
+) -> Result<(), Denied> {
     // ponytail: replays every pending list update for each request, so
     // O(pending) per arrival, bounded by the hub's cap on pending
     // proposals. Upgrade path: keep the ParticipantListCommit beside the
@@ -950,6 +998,8 @@ pub fn authorize_pending(
     let mut list = ParticipantListCommit::new(state.participants.clone());
     let mut added_by = HashMap::new();
     let mut additions = Vec::new();
+    let mut changes = Vec::new();
+    let mut replaced = BTreeMap::new();
     for (index, proposal) in pending.iter().chain(new).enumerate() {
         let Origin::ByReference(sender) = &proposal.origin else {
             continue;
@@ -960,7 +1010,18 @@ pub fn authorize_pending(
                 component_id: PARTICIPANT_LIST,
                 op: AppDataOp::Update(bytes),
             } => {
-                apply_list_update(&mut list, &mut added_by, &proposer, bytes)?;
+                changes.extend(apply_list_update(
+                    &mut list,
+                    &mut added_by,
+                    &proposer,
+                    bytes,
+                )?);
+            }
+            ProposalKind::AppDataUpdate {
+                component_id,
+                op: AppDataOp::Update(bytes),
+            } if policy_capability(*component_id).is_some() => {
+                replaced.insert(*component_id, bytes);
             }
             ProposalKind::Add { user } if index >= pending.len() && *user != proposer => {
                 additions.push((proposer, user));
@@ -974,6 +1035,166 @@ pub fn authorize_pending(
         .any(|(proposer, user)| !added_by_proposer(&added_by, user, proposer))
     {
         return Err(Denied::ClientNotAuthorized);
+    }
+    check_policy_mix(&replaced, &changes)
+}
+
+/// The limits of [`check_occupancy`] for the room as `proposals`, all by
+/// reference, would leave it, for [`authorize_pending`]. A proposal that
+/// fails to apply here was refused by the caller's earlier checks; it is
+/// reported as that error. The clients of a user the proposals take off
+/// the list, or ban, are not counted: room-policy-04 §8.1.2 requires
+/// their removal in the same Commit, which [`authorize_commit`] checks
+/// (decision mimid-1wgh.377).
+fn pending_occupancy<'a>(
+    state: &RoomState,
+    proposals: impl Iterator<Item = &'a Proposal>,
+) -> Result<(), Denied> {
+    let mut list = ParticipantListCommit::new(state.participants.clone());
+    let mut added_by = HashMap::new();
+    let mut replaced = BTreeMap::new();
+    let mut removed_leaves = HashSet::new();
+    let mut added_clients: Vec<&[u8]> = Vec::new();
+    let mut changes = Vec::new();
+    for proposal in proposals {
+        let Origin::ByReference(sender) = &proposal.origin else {
+            continue;
+        };
+        match &proposal.kind {
+            ProposalKind::AppDataUpdate {
+                component_id: PARTICIPANT_LIST,
+                op: AppDataOp::Update(bytes),
+            } => {
+                let (proposer, _) = state.sender(sender)?;
+                changes.extend(apply_list_update(
+                    &mut list,
+                    &mut added_by,
+                    &proposer,
+                    bytes,
+                )?);
+            }
+            ProposalKind::AppDataUpdate {
+                component_id,
+                op: AppDataOp::Update(bytes),
+            } if policy_capability(*component_id).is_some() => {
+                replaced.insert(*component_id, bytes);
+            }
+            ProposalKind::Add { user } => added_clients.push(user),
+            ProposalKind::Remove { leaf_index } => {
+                removed_leaves.insert(*leaf_index);
+            }
+            ProposalKind::SelfRemove => {
+                if let ProposalSender::Member { leaf_index } = sender {
+                    removed_leaves.insert(*leaf_index);
+                }
+            }
+            _ => {}
+        }
+    }
+    let roles = match replaced.get(&ROLES_LIST) {
+        Some(bytes) => decode::<RoleData>(ROLES_LIST, bytes)?,
+        None => state.roles.clone(),
+    };
+    let base = match replaced.get(&BASE_ROOM_POLICY) {
+        Some(bytes) => decode::<BaseRoomPolicy>(BASE_ROOM_POLICY, bytes)?,
+        None => state.base.clone(),
+    };
+    let gone: HashSet<&[u8]> = changes
+        .iter()
+        .filter(|change| {
+            change.target_role_index == NO_ROLE_INDEX
+                || is_banned_in(&roles, change.target_role_index)
+        })
+        .map(|change| change.user.as_slice())
+        .collect();
+    let mut clients: HashMap<Vec<u8>, u32> = HashMap::new();
+    let members = state
+        .members
+        .iter()
+        .filter(|(leaf_index, _)| !removed_leaves.contains(leaf_index))
+        .map(|(_, user)| user.as_slice());
+    for user in members.chain(added_clients) {
+        if !gone.contains(user) {
+            *clients.entry(user.to_vec()).or_default() += 1;
+        }
+    }
+    check_occupancy(&base, &roles, &list.into_list(), &clients)
+}
+
+/// The limits on the room a Commit leaves, `list` and `clients` (counted
+/// per user), which [`authorize_commit`] and, through
+/// [`pending_occupancy`], [`authorize_pending`] both check:
+/// [`check_client_limits`]; room-policy-04 §5 `max_users`, the
+/// participants of no banned role (decision mimid-1wgh.6.41); and each
+/// role's minimum and maximum participants and active participants
+/// (§8.1, §8.6), by [`RoleData::check_constraints`].
+fn check_occupancy(
+    base: &BaseRoomPolicy,
+    roles: &RoleData,
+    list: &ParticipantListData,
+    clients: &HashMap<Vec<u8>, u32>,
+) -> Result<(), Denied> {
+    check_client_limits(base, clients)?;
+    let users = count(
+        list.participants
+            .iter()
+            .filter(|entry| !is_banned_in(roles, entry.role_index))
+            .count(),
+    );
+    if let Some(maximum) = base.max_users
+        && users > maximum
+    {
+        return Err(Denied::TooManyUsers {
+            maximum,
+            actual: users,
+        });
+    }
+    roles
+        .check_constraints(&After { list, clients })
+        .map_err(Denied::Constraint)
+}
+
+/// room-policy-04 §3: a `roles_list` update is not valid "in the same
+/// commit as any Participant List change"; §4: nor a `preauth_list`
+/// update, "except for user removals" (decision mimid-1wgh.6.40).
+/// `replaced` holds the policy components updated, `changes` the
+/// participant changes, of one Commit or of the pending proposals.
+fn check_policy_mix<T>(
+    replaced: &BTreeMap<ComponentID, T>,
+    changes: &[ParticipantChange],
+) -> Result<(), Denied> {
+    if replaced.contains_key(&ROLES_LIST) && !changes.is_empty() {
+        return Err(Denied::PolicyMixedWithParticipantChange(ROLES_LIST));
+    }
+    if replaced.contains_key(&PREAUTH_LIST)
+        && changes
+            .iter()
+            .any(|change| change.target_role_index != NO_ROLE_INDEX)
+    {
+        return Err(Denied::PolicyMixedWithParticipantChange(PREAUTH_LIST));
+    }
+    Ok(())
+}
+
+/// room-policy-04 §5: the room's `clients`, counted per user, within
+/// `base`'s `max_clients` and, unless `multi_device`, one per user
+/// (decision mimid-1wgh.6.41).
+fn check_client_limits(
+    base: &BaseRoomPolicy,
+    clients: &HashMap<Vec<u8>, u32>,
+) -> Result<(), Denied> {
+    let total_clients =
+        u32::try_from(clients.values().map(|&n| u64::from(n)).sum::<u64>()).unwrap_or(u32::MAX);
+    if let Some(maximum) = base.max_clients
+        && total_clients > maximum
+    {
+        return Err(Denied::TooManyClients {
+            maximum,
+            actual: total_clients,
+        });
+    }
+    if !bool::from(base.multi_device) && clients.values().any(|&n| n > 1) {
+        return Err(Denied::MultiDevice);
     }
     Ok(())
 }
@@ -1248,19 +1469,7 @@ pub fn authorize_commit(state: &RoomState, commit: &Commit) -> Result<PolicyOutc
         }
     }
 
-    // room-policy-04 §3: not valid "in the same commit as any Participant
-    // List change"; §4: "... except for user removals"; decision
-    // mimid-1wgh.6.40
-    if replaced.contains_key(&ROLES_LIST) && !changes.is_empty() {
-        return Err(Denied::PolicyMixedWithParticipantChange(ROLES_LIST));
-    }
-    if replaced.contains_key(&PREAUTH_LIST)
-        && changes
-            .iter()
-            .any(|change| change.target_role_index != NO_ROLE_INDEX)
-    {
-        return Err(Denied::PolicyMixedWithParticipantChange(PREAUTH_LIST));
-    }
+    check_policy_mix(&replaced, &changes)?;
 
     let roles = match replaced.get(&ROLES_LIST) {
         Some(bytes) => decode::<RoleData>(ROLES_LIST, bytes)?,
@@ -1357,39 +1566,8 @@ pub fn authorize_commit(state: &RoomState, commit: &Commit) -> Result<PolicyOutc
         return Err(Denied::RemovedUserKeepsClients);
     }
 
-    // room-policy-04 §5; decision mimid-1wgh.6.41
-    let total_clients =
-        u32::try_from(clients.values().map(|&n| u64::from(n)).sum::<u64>()).unwrap_or(u32::MAX);
-    if let Some(maximum) = base.max_clients
-        && total_clients > maximum
-    {
-        return Err(Denied::TooManyClients {
-            maximum,
-            actual: total_clients,
-        });
-    }
-    let users = count(
-        after_list
-            .participants
-            .iter()
-            .filter(|entry| !is_banned_in(&roles, entry.role_index))
-            .count(),
-    );
-    if let Some(maximum) = base.max_users
-        && users > maximum
-    {
-        return Err(Denied::TooManyUsers {
-            maximum,
-            actual: users,
-        });
-    }
-    if !bool::from(base.multi_device) && clients.values().any(|&n| n > 1) {
-        return Err(Denied::MultiDevice);
-    }
-
-    roles
-        .check_constraints(&after)
-        .map_err(Denied::Constraint)?;
+    // room-policy-04 §5, §8.1, §8.6; decision mimid-1wgh.6.41
+    check_occupancy(&base, &roles, &after_list, &clients)?;
 
     let mut new_data = replaced;
     if list_updated {

@@ -113,6 +113,8 @@ struct Room {
     alice: Identity,
     alice_group: Member,
     dave: Dave,
+    /// The KeyPackage dave's client joined with, whose keys its leaf holds.
+    dave_key_package: KeyPackage,
 }
 
 /// mls-extensions-11 §5 `ComponentsList` with an empty `component_ids<V>`:
@@ -164,6 +166,27 @@ async fn room(hub: &Hub, group_id: &[u8], with_metadata: bool) -> Room {
 
 /// [`room`], with `safe_aad` as the room's `safe_aad` component.
 async fn room_with(hub: &Hub, group_id: &[u8], with_metadata: bool, safe_aad: &[u8]) -> Room {
+    room_of(
+        hub,
+        group_id,
+        with_metadata,
+        safe_aad,
+        roles_list(),
+        base_room_policy(),
+    )
+    .await
+}
+
+/// [`room_with`], with `roles` as the room's `roles_list` and `base` as
+/// its `base_room_policy`.
+async fn room_of(
+    hub: &Hub,
+    group_id: &[u8],
+    with_metadata: bool,
+    safe_aad: &[u8],
+    roles: Vec<u8>,
+    base: Vec<u8>,
+) -> Room {
     let key = *hub.signature_public_key();
     let alice = Identity::generate(ALICE, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
     let senders = [ExternalSender {
@@ -180,16 +203,16 @@ async fn room_with(hub: &Hub, group_id: &[u8], with_metadata: bool, safe_aad: &[
                 .tls_serialize_detached()
                 .unwrap(),
         ),
-        (ROLES_LIST, roles_list()),
-        (BASE_ROOM_POLICY, base_room_policy()),
+        (ROLES_LIST, roles),
+        (BASE_ROOM_POLICY, base),
     ];
     if with_metadata {
         components.push((ROOM_METADATA, ROOM_ID_METADATA.to_vec()));
     }
     let mut alice_group = Member::create(&alice, group_id, &senders, &components).unwrap();
 
-    let (key_package, provider, signer) = openmls_key_package(DAVE);
-    let key_package = key_package.tls_serialize_detached().unwrap();
+    let (dave_key_package, provider, signer) = openmls_key_package(DAVE);
+    let key_package = dave_key_package.tls_serialize_detached().unwrap();
     let bundle = alice_group
         .commit(&alice, &[&key_package], &[], &[], no_components)
         .unwrap();
@@ -217,6 +240,7 @@ async fn room_with(hub: &Hub, group_id: &[u8], with_metadata: bool, safe_aad: &[
     Room {
         alice,
         alice_group,
+        dave_key_package,
         dave: Dave {
             group,
             provider,
@@ -771,5 +795,133 @@ async fn proposals_past_the_pending_cap_are_refused() {
         .map(Vec::as_slice)
         .collect();
     alice_commits(&hub, &mut room, &pending, list_apply(&added), NOW + 1).await;
+    close_hub(store, hub).await;
+}
+
+// --- Bead mimid-hehk.46, step 2 ---------------------------------------------
+
+const POLICY_WITH_PARTICIPANT_CHANGE: (&str, &str) = (
+    "a proposal is refused by room policy",
+    "policy-with-participant-change",
+);
+const NOT_VALID_MLS: (&str, &str) = ("a proposal is not valid MLS", "invalid-mls");
+
+/// [`roles_list`] with the member role also holding
+/// `canChangeRoleDefinitions` (room-policy-04 §8.6).
+fn roles_changeable() -> Vec<u8> {
+    use mimi_room_policy::{Capability, RoleData};
+    let mut roles = RoleData::tls_deserialize_exact(roles_list()).unwrap();
+    for role in &mut roles.roles {
+        if role.role_index == ROLE_MEMBER {
+            role.role_capabilities
+                .push(Capability::CAN_CHANGE_ROLE_DEFINITIONS);
+        }
+    }
+    roles.tls_serialize_detached().unwrap()
+}
+
+/// Way 6 of bead mimid-hehk.46: a `roles_list` update "is not valid in the
+/// same commit as any Participant List change" (room-policy-04 §3), so
+/// with dave's list addition of carol pending, his roles_list update is
+/// refused, as is the pair in one request. alice's Commit of the list
+/// addition is accepted.
+#[tokio::test]
+async fn roles_list_update_with_a_participant_change_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = room_of(
+        &hub,
+        b"group-roles-mixed",
+        false,
+        &FRANK_AAD_ONLY,
+        roles_changeable(),
+        base_room_policy(),
+    )
+    .await;
+    let roles = room.dave.propose(&update(ROLES_LIST, &roles_changeable()));
+    let listing = room.dave.propose(&add_users(&[CAROL]));
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&roles, &[&listing]),
+        POLICY_WITH_PARTICIPANT_CHANGE,
+    )
+    .await;
+    assert_accepted(&hub, &proposal_request(&listing, &[]), NOW).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&roles, &[]),
+        POLICY_WITH_PARTICIPANT_CHANGE,
+    )
+    .await;
+    alice_commits(&hub, &mut room, &[&listing], list_apply(&[CAROL]), NOW + 1).await;
+    close_hub(store, hub).await;
+}
+
+/// From bead mimid-hehk.89: a proposal whose keys a member's leaf already
+/// holds makes every Commit invalid (RFC 9420 §12.2: an Add of "a client
+/// already in the group"; OpenMLS's key-uniqueness check, which also
+/// covers an Update reusing an encryption key). dave proposes an Add of
+/// the KeyPackage his own client joined with; the hub refuses it on
+/// arrival, and alice's next Commit is accepted.
+#[tokio::test]
+async fn add_of_keys_already_in_the_tree_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let mut room = room(&hub, b"group-key-reuse", false).await;
+    let key_package = room.dave_key_package.clone();
+    let add = room.dave.propose_add(&key_package);
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&add, &[]),
+        NOT_VALID_MLS,
+    )
+    .await;
+    alice_commits(&hub, &mut room, &[], no_components, NOW).await;
+    close_hub(store, hub).await;
+}
+
+/// Bead mimid-hehk.46, step 2: with `max_users` 2 and alice and dave
+/// listed, dave's list addition of carol would put every Commit over the
+/// maximum (room-policy-04 §5, §8.1.1; decision mimid-1wgh.377), so it is
+/// refused on arrival; alice's next Commit is accepted.
+#[tokio::test]
+async fn list_addition_past_max_users_is_refused() {
+    use mimi_room_policy::BaseRoomPolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    let base = BaseRoomPolicy {
+        max_users: Some(2),
+        ..base_policy()
+    }
+    .tls_serialize_detached()
+    .unwrap();
+    let mut room = room_of(
+        &hub,
+        b"group-max-users",
+        false,
+        &FRANK_AAD_ONLY,
+        roles_list(),
+        base,
+    )
+    .await;
+    let listing = room.dave.propose(&add_users(&[CAROL]));
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&listing, &[]),
+        ("a proposal is refused by room policy", "too-many-users"),
+    )
+    .await;
+    alice_commits(&hub, &mut room, &[], no_components, NOW).await;
     close_hub(store, hub).await;
 }
