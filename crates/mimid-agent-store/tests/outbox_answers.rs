@@ -24,7 +24,11 @@
 //!   (bead mimid-hehk.90): the agent refuses to build one while an entry
 //!   of the room waits, so the first stays pending and is the one merged,
 //!   and `Store::change_members` stops at its first queued change; an
-//!   invite is refused before it fetches the invitee's KeyPackage.
+//!   invite is refused before it fetches the invitee's KeyPackage;
+//! - a room whose first invite's answer was lost is made, once (bead
+//!   mimid-hehk.65): it is recorded, a second `Store::open_direct` finds
+//!   the one-to-one room, and `Store::create_room` invites no one after
+//!   the queued invite and says so.
 //!
 //! The answers are the agent's fail points (feature `fail-points`):
 //! `ProviderHandle::answer_requests` answers an `Update` for one room with
@@ -51,6 +55,7 @@ use std::sync::Arc;
 
 use mimid_agent_core::{Agent, AgentConfig, AgentError, Event, FailPoint, HostOptions};
 use mimid_agent_store::action::MemberChanges;
+use mimid_agent_store::record::RoomStatus;
 use mimid_agent_store::{ActionError, InvitePolicy, Store, SyncReport};
 use mimid_live::{OpKind, code};
 use mimid_server::config::{BaseUrl, Domain};
@@ -717,6 +722,94 @@ async fn an_invite_behind_a_waiting_commit_fetches_no_key_package() {
 
     quiet_sync(&bob).await;
     bob.agent().lock().await.invite(&room, CAROL).await.unwrap();
+    same_epoch(&bob, &mut alice, &server, &room).await;
+}
+
+/// The active one-to-one rooms bob's records have, by URI.
+fn direct_rooms(bob: &Store) -> Vec<String> {
+    bob.state()
+        .rooms
+        .values()
+        .filter(|room| room.direct && room.status == RoomStatus::Active)
+        .map(|room| room.uri.clone())
+        .collect()
+}
+
+/// Regression test for bead mimid-hehk.65: the answer to the Commit that
+/// invites alice into bob's new one-to-one room is lost. `Store::host`
+/// used to take the queued invite for a failure, try to leave (which the
+/// pending Commit refuses) and report an error, and the room appeared
+/// after the sync anyway; a second `open_direct` hosted a second room for
+/// the pair. Now the first is made and recorded, the second finds it, and
+/// the sync adds alice to that one room.
+#[tokio::test]
+async fn a_direct_room_whose_invite_is_queued_is_made_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    alice.publish_key_packages(2).await.unwrap();
+    let bob = open_bob(&server, dir.path()).await;
+
+    bob.provider().fail_next_request(OpKind::Update);
+    let (room, new) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
+    assert!(new);
+    assert_eq!(updates(&bob, &room.uri).len(), 1, "the invite was sent");
+    let (again, new) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
+    assert!(!new, "the room whose invite is queued is found");
+    assert_eq!(again.key, room.key);
+
+    quiet_sync(&bob).await;
+    assert_eq!(join_invite(&mut alice, &server).await, room.uri);
+    quiet_sync(&bob).await;
+    assert_eq!(direct_rooms(&bob), std::slice::from_ref(&room.uri));
+    assert_eq!(bob.direct_room(ALICE), Some(room.key));
+    same_epoch(&bob, &mut alice, &server, &room.uri).await;
+}
+
+/// Regression test for bead mimid-hehk.65: `Store::create_room` with two
+/// invitees, the first invite's answer lost. The room is made and
+/// recorded; as in `Store::change_members`, the invite after the queued
+/// one is not tried (bead mimid-hehk.90), and the error says who was not
+/// invited. The sync then adds alice, and carol is not in the room.
+#[tokio::test]
+async fn create_room_stops_at_a_queued_invite() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    alice.publish_key_packages(1).await.unwrap();
+    agent(&server, CAROL, dir.path())
+        .await
+        .publish_key_packages(1)
+        .await
+        .unwrap();
+    let bob = open_bob(&server, dir.path()).await;
+    let fetched = bob.provider().requests(OpKind::FetchKeyMaterial);
+
+    bob.provider().fail_next_request(OpKind::Update);
+    let created = bob
+        .create_room(bob.new_key(), "G", &[ALICE.to_owned(), CAROL.to_owned()])
+        .await;
+    assert!(
+        matches!(&created, Err(ActionError::Agent(AgentError::Invalid(why)))
+            if why.ends_with(&format!("not invited: {CAROL}"))),
+        "{created:?}"
+    );
+    assert_eq!(
+        bob.provider().requests(OpKind::FetchKeyMaterial),
+        fetched + 1,
+        "carol's KeyPackage not fetched"
+    );
+    let rooms: Vec<_> = bob.state().rooms.values().cloned().collect();
+    assert_eq!(rooms.len(), 1, "the room is recorded: {rooms:?}");
+    let room = rooms[0].uri.clone();
+    assert_eq!(rooms[0].name.as_deref(), Some("G"));
+
+    quiet_sync(&bob).await;
+    assert_eq!(join_invite(&mut alice, &server).await, room);
+    let participants = bob.agent().lock().await.participants(&room).unwrap();
+    assert!(participants.iter().any(|u| u == ALICE), "{participants:?}");
+    assert!(!participants.iter().any(|u| u == CAROL), "{participants:?}");
+    assert_eq!(bob.state().rooms.len(), 1);
     same_epoch(&bob, &mut alice, &server, &room).await;
 }
 
