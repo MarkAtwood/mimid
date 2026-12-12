@@ -20,7 +20,9 @@
 //! Which failures may pass: the live stream to the server failed or timed
 //! out, or the server answered `serverFail`, `serverUnavailable` or
 //! `rateLimited` (it, the provider or the hub behind it was down or
-//! busy), or the blob store could not be written. Everything else is final.
+//! busy) or `unauthorized` (the token failed, which a new one mends, as
+//! `AgentError::request_outcome` reads it; bead mimid-hehk.264), or the
+//! blob store could not be written. Everything else is final.
 //!
 //! The ExternalPart holds the attachment's key, so it is never logged; it
 //! lives only in the 0600 plaintext store, which already holds the
@@ -72,11 +74,12 @@ pub fn may_pass(error: &AgentError) -> bool {
     match error {
         // The stream to the server failed or timed out.
         AgentError::Stream { .. } => true,
-        // The server, or the provider it asked, failed or was busy: the
-        // codes the server gives where a 5xx, 408 or 429 came back.
+        // The server, or the provider it asked, failed or was busy (the
+        // codes the server gives where a 5xx, 408 or 429 came back), or
+        // the token failed, which a new one mends (bead mimid-hehk.264).
         AgentError::Method { kind, .. } => matches!(
             kind.as_str(),
-            "serverFail" | "serverUnavailable" | "rateLimited"
+            "serverFail" | "serverUnavailable" | "rateLimited" | "unauthorized"
         ),
         _ => false,
     }
@@ -275,24 +278,26 @@ mod tests {
         assert_eq!(retry_after(&limited), Some(90));
     }
 
+    /// Bead mimid-hehk.264 (regression): `unauthorized` may pass, as a
+    /// new token mends it (`AgentError::request_outcome`); before, it
+    /// was final and a transient credential problem lost the attachment.
     #[test]
-    fn only_unreachable_and_server_side_failures_may_pass() {
+    fn only_unreachable_server_side_and_unauthorized_failures_may_pass() {
         let refused = |kind: &str| AgentError::Method {
             method: "FetchAsset".into(),
             kind: kind.into(),
             description: String::new(),
             retry_after: None,
         };
-        for passing in ["serverFail", "serverUnavailable", "rateLimited"] {
+        for passing in [
+            "serverFail",
+            "serverUnavailable",
+            "rateLimited",
+            "unauthorized",
+        ] {
             assert!(may_pass(&refused(passing)), "{passing}");
         }
-        for fin in [
-            "invalidArguments",
-            "unauthorized",
-            "forbidden",
-            "notFound",
-            "tooLarge",
-        ] {
+        for fin in ["invalidArguments", "forbidden", "notFound", "tooLarge"] {
             assert!(!may_pass(&refused(fin)), "{fin}");
         }
         assert!(may_pass(&AgentError::Stream {
