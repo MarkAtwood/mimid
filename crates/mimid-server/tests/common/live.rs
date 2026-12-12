@@ -160,10 +160,20 @@ impl Live {
     /// their Message ids and FanoutMessage bytes, and the state the `Ack`
     /// gives.
     pub async fn subscribe(&mut self, since: Option<&str>) -> (Vec<(String, Vec<u8>)>, String) {
+        self.subscribe_with(since.map(str::to_owned), None).await
+    }
+
+    /// [`Live::subscribe`] with `after` (Chat id to the last Message id
+    /// the client has in it; findings log F12).
+    pub async fn subscribe_with(
+        &mut self,
+        since: Option<String>,
+        after: Option<std::collections::BTreeMap<String, String>>,
+    ) -> (Vec<(String, Vec<u8>)>, String) {
         let state = match self
             .ok(Op::Subscribe {
-                since: since.map(str::to_owned),
-                after: None,
+                since,
+                after,
                 from_now: None,
             })
             .await

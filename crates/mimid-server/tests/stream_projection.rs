@@ -767,6 +767,99 @@ async fn rows_deleted_out_of_band_are_answered_cleanly() {
     f.close().await;
 }
 
+/// Bead mimid-hehk.4: a Subscribe with `after` delivers, in log order,
+/// every Message of a Chat it does not name and, in a Chat it names, those
+/// whose id sorts after the one given (docs/design/binary-live-stream.md
+/// §6.2; findings log F12), now that the bound is in the query: nothing
+/// when every Chat is at its last Message, everything when `after` is
+/// empty or names an id before every Message, and the same past an id no
+/// longer stored. Oracle: the ids read from the database and the order
+/// they were appended in.
+#[tokio::test]
+async fn a_replay_after_delivers_what_follows_each_chat_s_id() {
+    use std::collections::BTreeMap;
+
+    let f = fixture().await;
+    f.join(DEN, ALICE, 1, JOINED).await;
+    f.join(PATIO, ALICE, 1, JOINED).await;
+    let mut seqs = Vec::new();
+    for (room, bytes) in [
+        (DEN, b"d1"),
+        (PATIO, b"p1"),
+        (DEN, b"d2"),
+        (PATIO, b"p2"),
+        (DEN, b"d3"),
+    ] {
+        seqs.push(f.append(room, RECEIVED, bytes).await);
+    }
+    let mut id = Vec::new();
+    for seq in &seqs {
+        id.push(f.message_id(*seq).await);
+    }
+    let (d1, p1, d2, p2, d3) = (&id[0], &id[1], &id[2], &id[3], &id[4]);
+    let (den, patio) = (f.chat_id(ALICE, DEN).await, f.chat_id(ALICE, PATIO).await);
+    let (all, state) = f.everything(f.alice().await).await;
+    assert_eq!(all, id);
+
+    let replay = |after: Vec<(&str, &str)>| {
+        let after: BTreeMap<String, String> = after
+            .into_iter()
+            .map(|(chat, id)| (chat.to_owned(), id.to_owned()))
+            .collect();
+        async {
+            let mut alice = f.alice().await;
+            let (delivered, position) = alice.subscribe_with(None, Some(after)).await;
+            assert_eq!(position, state, "the position does not depend on after");
+            ids(&delivered)
+        }
+    };
+    assert_eq!(replay(vec![]).await, id, "an empty after is everything");
+    assert_eq!(
+        replay(vec![(&den, "0")]).await,
+        id,
+        "an id before every Message is everything"
+    );
+    assert_eq!(
+        replay(vec![(&den, d3), (&patio, p2)]).await,
+        Vec::<String>::new(),
+        "every Chat at its last Message is nothing"
+    );
+    assert_eq!(
+        replay(vec![(&den, d2)]).await,
+        [p1.clone(), p2.clone(), d3.clone()],
+        "past d2 in den, all of patio"
+    );
+    assert_eq!(
+        replay(vec![(&den, d1), (&patio, p1), ("no such chat", "0")]).await,
+        [d2.clone(), p2.clone(), d3.clone()],
+        "a Chat id that names no Chat is passed over"
+    );
+    // An id between two Messages of a Chat, and the same id once deleted:
+    // the next of that Chat on.
+    assert_eq!(
+        replay(vec![(&den, p1)]).await,
+        [p1.clone(), d2.clone(), p2.clone(), d3.clone()]
+    );
+    let db = operator(&f.path).await;
+    sqlx::query("DELETE FROM follower_event WHERE seq = ?")
+        .bind(i64::try_from(seqs[2]).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    let (_, state) = f.everything(f.alice().await).await;
+    let mut alice = f.alice().await;
+    let after = BTreeMap::from([(den.clone(), d2.clone())]);
+    let (delivered, position) = alice.subscribe_with(None, Some(after)).await;
+    assert_eq!(position, state);
+    assert_eq!(
+        ids(&delivered),
+        [p1.clone(), p2.clone(), d3.clone()],
+        "past the deleted d2"
+    );
+    f.close().await;
+}
+
 /// Decision mimid-1wgh.82: the sweep deletes what the hub accepted a
 /// retention ago, in batches, from both logs, and nothing newer. Oracle:
 /// the counts written here.

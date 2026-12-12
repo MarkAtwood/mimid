@@ -29,6 +29,11 @@
 //!   refusal a SetError's `type`, `properties` and `description`;
 //!   decision mimid-1wgh.79), since the stream's codes were defined as
 //!   those.
+//! - A `Subscribe`'s replay is read in one query, and all its Messages,
+//!   bodies included, are in memory before the first `Deliver` goes out.
+//!   Only what the client lacks is read (past `since`, or past each
+//!   Chat's id in `after`; bead mimid-hehk.4), but a long-offline client,
+//!   or one subscribing with neither, costs memory in proportion to that.
 
 pub mod auth;
 pub mod blobs;

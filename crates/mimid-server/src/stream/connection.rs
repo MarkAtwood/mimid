@@ -740,7 +740,8 @@ impl Connection {
     /// `Ok(None)` after an `Error` answer, or `Err(())` if the client is
     /// gone. Without `since`, every Message, except in a Chat named in
     /// `after` the Messages up to the id given for it (findings log F12:
-    /// ids sort in the order the Messages were stored, F2). With
+    /// ids sort in the order the Messages were stored, F2), the bound
+    /// applied in the query (bead mimid-hehk.4). With
     /// `fromNow`, none: the position is the account's current one, read
     /// in the same transaction as an empty list of Messages (§6.2; bead
     /// mimid-1wgh.177.1.38).
@@ -755,28 +756,18 @@ impl Connection {
             ErrorMessage::new(Some(id), code::SERVER_FAIL)
         };
         let replay = match start {
-            Start::Now => projection.messages(&self.account, Some(&[])).await,
+            Start::Now => projection.messages(&self.account, &[]).await,
             Start::Replay(after) => {
                 projection
-                    .messages(&self.account, None)
+                    .messages_after(&self.account, &after.unwrap_or_default())
                     .await
-                    .map(|(state, mut rows)| {
-                        if let Some(after) = after {
-                            rows.retain(|row| {
-                                after
-                                    .get(&row.chat_id)
-                                    .is_none_or(|last| row.message_id > *last)
-                            });
-                        }
-                        (state, rows)
-                    })
             }
             Start::Since(since) => match projection
                 .message_changes_since(&self.account, &since, None, false)
                 .await
             {
                 Ok(Some(changes)) => projection
-                    .messages(&self.account, Some(&changes.created))
+                    .messages(&self.account, &changes.created)
                     .await
                     .map(|(_, rows)| (changes.new_state, rows)),
                 Ok(None) => {
@@ -872,10 +863,7 @@ impl Connection {
             }
         };
         if !changes.created.is_empty() {
-            let rows = match projection
-                .messages(&self.account, Some(&changes.created))
-                .await
-            {
+            let rows = match projection.messages(&self.account, &changes.created).await {
                 Ok((_, rows)) => rows,
                 Err(error) => {
                     tracing::error!(

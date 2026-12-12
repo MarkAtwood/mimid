@@ -4,6 +4,8 @@
 //! which `crate::stream::projection` turns into what a subscription
 //! delivers.
 
+use std::collections::BTreeMap;
+
 use sqlx::SqliteConnection;
 
 use super::{Store, StoreError, from_sql_int, to_sql_int};
@@ -167,6 +169,26 @@ const REVEALED_BY_NEWER_MEMBERSHIPS: &str = concat!(
        WHERE n.user_uri = ?1 AND n.room_id = e.room_id AND n.id > ?3 \
          AND e.seq >= n.since_seq AND (n.left_seq IS NULL OR e.seq < n.left_seq)) \
      AND ",
+    visible!(),
+    " ORDER BY e.seq"
+);
+
+/// The [`MessageTuple`]s of the user bound to `?1` after the Message ids
+/// in the JSON object `?2`, keyed by Chat id, in seq order: in a Chat it
+/// names, those whose id sorts after the one given; in any other, all.
+///
+/// Ids increase with seq across the whole log (decision
+/// mimid-1wgh.12.31), so "id after `v`" is "seq after the seq of the
+/// greatest stored id not after `v`", or after 0 if there is none. That
+/// seq is one seek of `follower_event_message_id`, and the seq bound lets
+/// SQLite read each room from it on through `follower_event_by_room`
+/// rather than every Message of the account (bead mimid-hehk.4). It holds
+/// for an id no longer stored, too, since it compares with what is.
+const MESSAGES_AFTER: &str = concat!(
+    message_columns!(),
+    "WHERE e.seq > COALESCE((SELECT x.seq FROM follower_event x \
+       WHERE x.message_id <= (SELECT a.value FROM json_each(?2) a WHERE a.key = c.chat_id) \
+       ORDER BY x.message_id DESC LIMIT 1), 0) AND ",
     visible!(),
     " ORDER BY e.seq"
 );
@@ -339,8 +361,7 @@ impl Store {
     }
 
     /// `user_uri`'s cursor and the Messages the user may see among `ids`,
-    /// in seq order; ids of other or unknown Messages are left out. With no
-    /// `ids`, up to `limit` of all the user's Messages.
+    /// in seq order; ids of other or unknown Messages are left out.
     ///
     /// # Errors
     ///
@@ -350,39 +371,61 @@ impl Store {
     pub async fn projection_messages(
         &self,
         user_uri: &str,
-        ids: Option<&[String]>,
-        limit: u32,
+        ids: &[String],
+    ) -> Result<(ProjectionCursor, Vec<MessageRow>), StoreError> {
+        let ids =
+            serde_json::to_string(ids).map_err(|_| StoreError::Corrupt("ids do not serialize"))?;
+        self.messages_query(
+            user_uri,
+            concat!(
+                message_columns!(),
+                "WHERE e.message_id IN (SELECT value FROM json_each(?2)) AND ",
+                visible!(),
+                " ORDER BY e.seq"
+            ),
+            ids,
+        )
+        .await
+    }
+
+    /// `user_uri`'s cursor and every Message the user may see, in seq
+    /// order, except in a Chat named in `after` (Chat id to Message id)
+    /// those whose id does not sort after the one given: the replay of a
+    /// live-stream `Subscribe` without `since` (docs/design/binary-live-stream.md
+    /// §6.2; findings log F12). Only the rows past `after` are read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::projection_messages`].
+    pub async fn projection_messages_after(
+        &self,
+        user_uri: &str,
+        after: &BTreeMap<String, String>,
+    ) -> Result<(ProjectionCursor, Vec<MessageRow>), StoreError> {
+        let after = serde_json::to_string(after)
+            .map_err(|_| StoreError::Corrupt("after does not serialize"))?;
+        self.messages_query(user_uri, MESSAGES_AFTER, after).await
+    }
+
+    /// The cursor and the rows of `query`, binding `user_uri` to `?1` and
+    /// `json` to `?2`, in one transaction.
+    async fn messages_query(
+        &self,
+        user_uri: &str,
+        query: &'static str,
+        json: String,
     ) -> Result<(ProjectionCursor, Vec<MessageRow>), StoreError> {
         let mut tx = self.reader.begin().await?;
         let at = cursor(&mut tx, user_uri).await?;
-        let rows: Vec<MessageTuple> = match ids {
-            Some(ids) => {
-                let ids = serde_json::to_string(ids)
-                    .map_err(|_| StoreError::Corrupt("ids do not serialize"))?;
-                sqlx::query_as(concat!(
-                    message_columns!(),
-                    "WHERE e.message_id IN (SELECT value FROM json_each(?2)) AND ",
-                    visible!(),
-                    " ORDER BY e.seq"
-                ))
-                .bind(user_uri)
-                .bind(ids)
-                .fetch_all(&mut *tx)
-                .await?
-            }
-            None => {
-                sqlx::query_as(concat!(
-                    message_columns!(),
-                    "WHERE ",
-                    visible!(),
-                    " ORDER BY e.seq LIMIT ?2"
-                ))
-                .bind(user_uri)
-                .bind(limit)
-                .fetch_all(&mut *tx)
-                .await?
-            }
-        };
+        // ponytail: one fetch_all, so a replay's rows are all in memory
+        // before the first is sent; bounded now by what the client lacks,
+        // not by the account's history. Paging by seq would need each page
+        // read against the first page's cursor.
+        let rows: Vec<MessageTuple> = sqlx::query_as(query)
+            .bind(user_uri)
+            .bind(json)
+            .fetch_all(&mut *tx)
+            .await?;
         tx.commit().await?;
         let messages = rows
             .into_iter()
@@ -554,6 +597,44 @@ mod tests {
                 .iter()
                 .any(|d| d.starts_with("SEARCH e USING INTEGER PRIMARY KEY")
                     || d.starts_with("SCAN e")),
+            "{details:#?}"
+        );
+    }
+
+    /// A replay with `after` reads each room of the account from the seq
+    /// past the id given for its Chat, by a range of
+    /// `follower_event_by_room`, the bound found by a seek of
+    /// `follower_event_message_id`; not every Message of the account
+    /// (bead mimid-hehk.4). Oracle: SQLite's own query plan.
+    #[tokio::test]
+    async fn a_replay_after_reads_only_the_rows_past_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = Domain::try_from("a.example".to_owned()).unwrap();
+        let store = Store::open(&dir.path().join("mimid.sqlite"), &domain)
+            .await
+            .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {MESSAGES_AFTER}"
+        )))
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        store.close().await;
+        let details: Vec<&str> = plan.iter().map(|(.., detail)| detail.as_str()).collect();
+        assert!(
+            details.contains(&"SEARCH e USING INDEX follower_event_by_room (room_id=? AND seq>?)"),
+            "{details:#?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("SEARCH x USING") && d.contains("follower_event_message_id")),
+            "{details:#?}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|d| d.starts_with("SCAN e") || d.starts_with("SCAN x")),
             "{details:#?}"
         );
     }
