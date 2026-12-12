@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.196",
+  "title": "agent-core agent.rs: error lists leave out Queued and NotReached, and name State for a failed save that is Database",
+  "description": "Skill (api-documentation-quality-in-rust): \"For a function or method returning `Result`, document error conditions specific to that item.\"\n\nIn mimid-agent-core/src/agent.rs, 141 of 164 public Result functions in the crate have an `# Errors` section, but many of the sections that matter most leave out an outcome the caller must treat differently. Counted by a script comparing variants built in each body with those in its doc, then reading the bodies.\n\n1. `AgentError::Queued { message_id, cause }` is not named by `send_content` (5244). Its doc says only \"An error reaching the server leaves the message in the outbox\". The other errors listed are refusals; this one is a message that will go. A caller that treats every `Err` as a failure sends it twice. Inherited by send_text 4745, send_call_signal 4801, send_edit 4838, send_edit_with 4857, send_retraction 4885, send_reaction 4906, send_unreaction 4950, send_message 5004, send_message_with 5026, send_uploaded_with 5059, send_session_link 5133, send_content_with 5266. Issue mimid-hehk.65 is this same mistake made by a caller of the Commit side.\n\n2. `NotReached` (opened from the saved hello, provider out of reach) is missing from mint_key_packages 2823, publish_key_packages 2797, host_room 2894, invite 3151, join 3402, leave 5413, remove_own_clients 5495, set_room_subject 2464, set_room_access 2557, kick 6125 and remove, ban, unban, change_role beside it, rekey 7185.\n\n3. A failed save is `AgentError::Database` (`Agent::save`, 7211), but the docs say `AgentError::State` \"if the state cannot be saved\": 1983, 3581 (inherited by 3606), 3758, 3834, 5953.\n\n4. Single omissions:\n   - `invite`: `Invalid` for a URI that is no user's, for an existing participant, for an X.509 failure, and for the refusal when the invitee's SCID differs from the pin. That last one is a security refusal a front end should show.\n   - `leave`: `Invalid` for a fixed-membership room, for a user not in the participant list, and for a removal still being sent.\n   - `rekey`: `UpdateQueued`. `host_room`: `CredentialTypeNotAccepted`.\n   - allow 6313, deny 6322, request_consent 6332, cancel_consent 6344: only \"The server's refusal\", not an unreachable server.\n   - mimid-agent-store: `unreact` (action.rs:2196) omits its `Outcome::Queued`; `PushSubscriptions::register` (push.rs:455) omits `PushError::Malformed`.\n   - mimid-agent: `open_credentials` (cli.rs:116) omits `CliError::NoConfiguredUser`.\n\nBefore (send_content):\n    /// [`AgentError::NoSuchRoom`], encoding or MLS errors, and the hub's\n    /// refusal. An error reaching the server leaves the message in the\n    /// outbox: ...\nAfter:\n    /// - [`AgentError::Queued`] if the server was not reached or its answer\n    ///   was lost. The message is in the outbox and the next\n    ///   [`Agent::receive`] sends it: do not send it again.\n    /// - [`AgentError::NoSuchRoom`], an encoding or MLS error, or the hub's\n    ///   refusal: the message is not sent.\n\nFix: item 3 is mechanical; the others need a look at each body, but no design decision. Where one line covers many methods, state `NotReached` and `Queued` once on `AgentError` and link to it.\n\nConfidence: high for the places listed; the list may not be complete.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:27.573776329Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:27.573776329Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.196",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:27.674590164Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

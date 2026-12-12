@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.87",
+  "title": "CI: nothing checks the pinned cryptographic dependencies against published advisories",
+  "description": "Where: .github/workflows/ci.yml; no deny.toml or audit configuration in the repository.\n\nTrigger: an advisory is published for a locked dependency.\n\nWhat goes wrong: nothing says so. The workspace pins a large cryptographic and TLS stack by exact version and git revision (openmls, hpke-rs, libcrux, aws-lc-rs, ring, rustls, rsa, ed25519-dalek 2 and 3, hickory, sqlx), so a fix never arrives by itself either, and the AGENTS.md check list has no step for it.\n\nWhat I checked: grepped the workflows for audit and deny, and looked for a configuration file: none. Of the versions locked today I know of one open advisory, from memory and without the database: rsa 0.9.10, RUSTSEC-2023-0071 (the Marvin timing attack on private-key operations). It comes in only through pkix-path, which verifies signatures and holds no RSA private key, so it does not apply here, and an ignore entry should say that.\n\nSuggested fix: `cargo deny check advisories` (or `cargo audit`) as a CI job, scheduled weekly as well as on push, with the rsa exception and its reason.\n\nConfidence: high that there is no check; the advisory list needs the live database.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:11.470489912Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:11.470489912Z",
+  "labels": [
+    "review",
+    "crypto-security",
+    "algorithm"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.87",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:11.54154133Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

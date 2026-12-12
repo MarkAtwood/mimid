@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.111",
+  "title": "mimid-agent-irc conn: TLS writes are never flushed, so output stalls and burn-on-read messages burn unsent",
+  "description": "**Where.** crates/mimid-agent-irc/src/conn.rs `flush` (about 1232): `write.write_all(\u0026bytes)` under a timeout, never `write.flush()`. Callers then run `session.read_delivered()` (conn.rs 815).\n\n**Trigger.** A client on `listen_tls` whose socket buffer fills while a burst, a CHATHISTORY page or a batch of messages is written: a phone on a slow link.\n\n**What goes wrong.** tokio-rustls 0.26.6 `Stream::poll_write` (src/common/mod.rs) returns `Ready(Ok(n))` when the plaintext is taken into the rustls session but `write_io` would block. So `write_all` completes with ciphertext still held in the session, and `poll_flush` is what sends it. Nothing calls that. `poll_read` does not write either. Two results:\n\n1. The end of the output stays in the agent until the next line is written, at worst the keepalive PING. A client waiting for the end of a chathistory BATCH looks hung.\n2. `read_delivered` marks those messages read although they have not left the process. A burn-on-read message is expired by `Store::mark_read` at once, everywhere; if the connection then drops, the user never saw it. docs/design/agent-frontends.md §7.22 says a message is read once it reached a connected client.\n\nPlain TCP is not affected.\n\n**What I checked.** Read `poll_write`, `poll_flush` and `poll_shutdown` in the pinned tokio-rustls 0.26.6 source. No `flush()` on the IRC write half anywhere in the crate (the only one is in dcc.rs). `tokio::io::split` passes calls through. No bead covers it.\n\n**Suggested fix.** In `flush`, `write_all` then `write.flush()` inside the same timeout. Regression test: a TLS client that stops reading until the server's socket is full, then reads, and must get the whole output with no further line sent.\n\n**Confidence.** High (read in the code of both sides; not reproduced).\n",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:11.746397979Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:11.746397979Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.111",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:11.820039871Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

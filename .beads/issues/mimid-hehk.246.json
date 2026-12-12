@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.246",
+  "title": "mls-didwebvh, mimi-mls, mimid-server: 16 named limits have no test at or past the value",
+  "description": "Skill: AGENTS.md \"Test hostile input: values at and past every limit\" and \"Every size, depth and count limit is a named constant, enforced at parse time\".\n\nOne issue for the pattern. Counted by listing every MAX_/MIN_ constant in src and looking for its name, then its value, in unit and integration tests. Most limits have tests at and past the value. These do not:\n\nmls-didwebvh (4)\n- src/heads.rs:16,22,26,30: MAX_HEADS, MAX_AUTHORIZED_KEYS, MAX_SCID_LENGTH (46), MAX_VERSION_ID_LENGTH (67).\n\nmimi-mls (3)\n- src/x509.rs:93 MIN_RSA_BITS: no fixture has a smaller key. The server's pkix tests have rsa1024.pem; this crate's do not.\n- src/x509.rs:98 MAX_PATH_ATTEMPTS, the bound on path building over a peer's certificates.\n- src/x509.rs:102 MAX_TRUST_STORE_CERTIFICATES.\n\nmimid-server (9)\n- src/provider_auth.rs:151 MAX_SIGNATURES_TRIED: each one tried can cost a DNS lookup, so an unauthenticated request chooses the number.\n- src/provider_auth/nonce.rs:25 MAX_NONCES, and which entry is dropped when it is full.\n- src/provider_auth/dane.rs:72 MAX_TLSA_RECORDS.\n- src/retry_hint.rs:56,62 MAX_HELD_RETRY_HINTS, MAX_HELD_ANSWER_LEN.\n- src/connections.rs:99 MAX_TRACKED_SOURCES.\n- src/admission.rs:155 MAX_TRACKED_PEERS.\n- src/hub/assets.rs:46 MAX_ASSET_LEN.\n- src/hub/update.rs:691 MAX_ERROR_DESCRIPTION_LEN, cut at a character boundary.\n\nTested past the value but not at it: MAX_NONCE_LEN (nonce.rs) and MAX_CHAIN_LEN (pkix_tests.rs). For these an off-by-one that refuses the largest legal value gets through.\n\nBugs that would get through: taking every signature in place of `.take(MAX_SIGNATURES_TRIED)`; a nonce cache that evicts the newest entry, so a replay is accepted once it is full; a limit off by one in either direction.\n\nWorked example, heads.rs. Before: `hostile_values_are_refused` has no length case. After: the same hand-encoded head with a scid of 46 octets decodes and re-encodes to the same bytes, and with 47 is refused.\n\nSuggested fix: mechanical for the length limits. For the large maps (65,536 and 100,000 entries), judgement: take the cap as a constructor argument in the test, or fill the real one if that is quick.\n\nWhat I checked: limits reached through configuration with small values (blob quotas, outbox, admission queues, idle and retention minimums) are tested and are not in this list. mimid-hehk.63 is about the sizing of the nonce cache, not about its tests. The stream's own limits are in a separate issue.\n\nConfidence: high that no test names or reaches them; medium that the list is complete.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:11.546554062Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:11.546554062Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.246",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:11.66736034Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

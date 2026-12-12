@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.135",
+  "title": "agent-jmap push: the user's own messages from another device get no StateChange, though the docs say they do",
+  "description": "Where: crates/mimid-agent-jmap/src/push_deliver.rs:175-180, against its own Limitations (lines 45-51) and docs/agent.md:662.\n\nTrigger: The user sends from a second device. This agent stores the message with the user as sender.\n\nWhat goes wrong: The sender id of the user's own message is the accountId, and there is no ChatContact with that id, so the lookup gives None and deliver() returns before the loop over subscriptions. The branch that answers should_push's Ok(false) with a StateChange is never reached for this case. A sleeping client is not told that its history changed. The same return covers a message whose sender's ChatContact a client has destroyed.\n\nWhat I checked: Render::known_id and sender_of (render.rs) give the accountId for the user; ChatContacts are keyed by minted person keys. tests/jmap_push.rs covers a muted Chat and an entry too large, not an own message.\n\nSuggested fix: When the sender is the account, or has no ChatContact, send state_change to each subscription instead of returning. Add the test.\n\nConfidence: high\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:34.181601452Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:34.181601452Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.135",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:34.246105357Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

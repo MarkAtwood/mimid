@@ -1,0 +1,6 @@
+{"id":"01a26667-f04b-733a-abfd-4887b7e3b547","issue_id":"mimid-hehk.116","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:40:17.483212008Z"}
+{"id":"01a26667-f04e-75ea-a7ff-29c4f775ba62","issue_id":"mimid-hehk.116","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:40:17.48638818Z"}
+{"id":"01a26667-f051-7013-8927-02392c901d4f","issue_id":"mimid-hehk.116","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:40:17.489005272Z"}
+{"id":"01a26667-f053-7a40-b0a3-b517b6b79872","issue_id":"mimid-hehk.116","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: idiomatic-rust","created_at":"2026-12-11T18:40:17.491672274Z"}
+{"id":"01a26667-f056-7335-9df0-9a10d81cebac","issue_id":"mimid-hehk.116","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: error-handling","created_at":"2026-12-11T18:40:17.494210779Z"}
+{"id":"01a269d9-12b8-701a-bdc3-5892989513f9","issue_id":"mimid-hehk.116","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main): fetch_tree keeps the Welcome unless request_outcome is Refused (decision mimid-1wgh.349); may_pass removed.","created_at":"2026-12-12T10:42:43.512009785Z"}

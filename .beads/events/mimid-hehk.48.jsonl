@@ -1,0 +1,4 @@
+{"id":"01a26665-7ab2-70d0-b44b-78bef7c72c61","issue_id":"mimid-hehk.48","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:37:36.306054171Z"}
+{"id":"01a26665-7ab5-7a5b-92d3-219965b00c6c","issue_id":"mimid-hehk.48","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:37:36.309679566Z"}
+{"id":"01a26665-7ab8-7779-94b2-9d6fbce66bba","issue_id":"mimid-hehk.48","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:37:36.312490579Z"}
+{"id":"01a26988-e6a2-7322-b6fb-e0774dab3d4b","issue_id":"mimid-hehk.48","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main): outOfWindow counts the lost range once and moves gap_from past it (or to oldest_held); later gaps and probes work again. Decision amendment filed as a human bead.","created_at":"2026-12-12T09:15:09.346206872Z"}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.201",
+  "title": "frontend-client: an action's late answer can put a deleted record back into the mirror",
+  "description": "Where: crates/mimid-frontend-client/src/mirror.rs:174-189 (adopt) and its caller in api.rs.\n\nTrigger: A front end sends a message (or bans, joins, and so on). Another front end deletes that record before the first caller's task handles its answer. The connection task has by then applied both the add and the delete.\n\nWhat goes wrong: adopt() puts the record in whenever its key is absent. Absent may mean not yet seen, or already deleted, and adopt cannot tell. A deleted message, lifted ban or forgotten room comes back and stays until the next full reload, with no change published for it.\n\nWhat I checked: put() is called with no sequence number. The caller's task and the run task share only the state lock. The other direction is right: adopt never overwrites a newer record.\n\nSuggested fix: Keep the keys deleted since each outstanding request was sent, or compare the answer's feed position with `at` if the agent gives one; skip adopt when the key was deleted.\n\nConfidence: medium: the race is certain by reading, its frequency is low\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:29.768331788Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:29.768331788Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.201",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:29.870855832Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

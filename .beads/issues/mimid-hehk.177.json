@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.177",
+  "title": "agent http.rs: agent_login is logged at INFO for every JMAP request over TLS, not for every login",
+  "description": "**Where:** crates/mimid-agent/src/http.rs:1055-1057 (`guard`) and 1390-1403 (`login_succeeded`).\n\n**Trigger:** A JMAP client uses the agent over `[jmap] listen_tls` from another device. Ordinary use is enough.\n\n**What goes wrong:** `agent_login` is written at INFO for every HTTP request from an address that is not loopback: each API call, upload, download and poll. One phone gives thousands of \"JMAP login\" lines a day, which hide the first use of a credential from a new address, the thing the event is for. docs/design/frontend-auth.md 7.2 asks for INFO on a login and for TRACE on \"A JMAP request authenticated from the cache\".\n\n**What I checked:** `guard` calls `login_succeeded` on each request with no cache test. credentials.rs:1280 does write the TRACE event for a cache hit, so a cached request writes both. The design lists no exception for JMAP over TLS.\n\n**Suggested fix:** Write the INFO event once per credential and source address per window, or only when the Bearer cache misses; the rest at TRACE.\n\n**Confidence:** high\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:09.256755746Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:09.256755746Z",
+  "labels": [
+    "review",
+    "correctness",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.177",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:09.385981923Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

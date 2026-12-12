@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.84",
+  "title": "mimid-agent token.rs and acme.rs: a crash between two writes leaves an empty token or a mismatched key, and no later start recovers",
+  "description": "Where: crates/mimid-agent/src/token.rs:61-73 (`LocalToken::load_or_create`) and crates/mimid-agent/src/acme.rs:282-283 (`ensure`).\n\nTrigger: a crash, a power loss or a full disk between the two steps; for the token, also an RNG failure.\n\nWhat goes wrong:\n- The token file is made with `create_new` and then filled. If the agent dies in between, an empty `agent-token` stays, every later start takes the AlreadyExists branch and fails with TokenError::Malformed until someone deletes the file by hand. A second process that reads it in that window (mimid-irc's credential_file, `mimid-agent ... do`) sees an empty token.\n- acme writes the new chain, then the new key. If it dies in between at a renewal, the new chain sits beside the old key; `past_renewal` looks at the chain alone and calls it fresh, so `ensure` returns the mismatched pair at every start, TLS cannot start, and no new order is made for two thirds of the certificate's life.\n\nWhat I checked: `LocalToken::replace`, in the same file, already writes a temporary file and renames it, so the pattern exists. `ensure` compares neither the key with the leaf nor the two files' times.\n\nSuggested fix: `load_or_create` through the same temporary file and rename (hard link, or rename without replace, to keep the create-once rule). For acme, write both to temporary files and rename the key first, and order a new certificate when the key does not match the leaf.\n\nConfidence: high on the code; the window is small.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:10.805431482Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:10.805431482Z",
+  "labels": [
+    "review",
+    "crypto-security",
+    "key-lifecycle"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.84",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:10.889883825Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "id": "mimid-hehk.95",
+  "title": "agent http.rs: a JMAP WebSocket stays open, with full access, after its credential is revoked",
+  "description": "**Where:** crates/mimid-agent/src/http.rs, `get_websocket` (about 1981-2014). Compare the EventSource loop at about 2250-2262.\n\n**Trigger:** a client has `/jmap/ws` open with an app password (or a ticket it minted). The user revokes that password because the device is lost, or runs `rotate-token`.\n\n**What goes wrong:** the socket stays open, with every JMAP method and push over it, until the client closes it or the agent stops. Its task ends only on the socket's own end or `place.closed()` (the operator disabling the user). It never takes the request's Login and never follows `Credentials::changes()`. `AppPassword/set` is among the methods, so the holder can mint a fresh password after being revoked.\n\nfrontend-auth.md §3.7 says a revocation ends what the credential opened; IRC, EventSource and the front-end socket each do this. docs/agent.md lists IRC and EventSource only, and does not say the WebSocket is left out.\n\n**What I checked:** `websocket()` gets the credentials only to build the dispatcher for AppPassword. The only revocation test for the socket (tests/jmap_ws_ticket.rs) covers a ticket used after the revocation. No bead tracks it.\n\n**Suggested fix:** take `Extension\u003cLogin\u003e` in `get_websocket` and select on `credentials.changes()` with `is_active`, as the EventSource does, subscribing before the upgrade and checking once after. Test: revoke, then the socket closes.\n\n**Confidence:** high.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:22.892861394Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T05:35:05.602884348Z",
+  "started_at": "2026-12-12T04:49:24.50180995Z",
+  "closed_at": "2026-12-12T05:35:05.602884348Z",
+  "close_reason": "Fixed: /jmap/ws follows Credentials::changes() and closes with 1008 when the opening (or ticket-minting) credential is revoked or rotated. Merged into main.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.95",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:22.966038108Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

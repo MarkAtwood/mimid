@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.86",
+  "title": "clients/c: memset before free of buffers holding a credential is removed by the optimiser",
+  "description": "Where: clients/c/src/conn.c:190, :204 and clients/c/src/message.c:1071, :1077, :1086: `memset(p, 0, n); free(p);`.\n\nTrigger: any optimised build. clients/c/README.md:288 gives `cc -std=c99 -O2`.\n\nWhat goes wrong: a memset whose object is freed next is a dead store, and gcc and clang remove it at -O2. The hello's credential (the agent token or an app password) then stays in freed heap memory, through the encoded body, the frame and the output buffer. conn.c:42-56 `reserve` also grows the buffer with realloc, which can leave an uncleared copy behind. The library means to clear these: the message.c and conn.c calls are there for nothing else, and the header says built byte strings and consumed output \"are zeroed, since a credential may be among them\".\n\nWhat I checked: `mfe_value_free` (value.c:192) does it right with a volatile loop, so the author knew of the problem and the other five sites were missed. The memset in `mfe_conn_consumed` is not dead, because the buffer lives on. The tests run under ASan and cannot see this.\n\nSuggested fix: move value.c's volatile loop to a helper in internal.h and use it at the five sites and, with malloc and copy, in `reserve`.\n\nConfidence: high by the language rule and known compiler behaviour; I did not disassemble a build.\n",
+  "notes": "From the C client reviewer: mfe_message_free (clients/c/src/message.c:832-843) frees the decoded hello with no memset at all, so fixing the listed sites is not enough.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:11.260343825Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:50.245638721Z",
+  "labels": [
+    "review",
+    "crypto-security",
+    "key-lifecycle"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.86",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:11.35171386Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

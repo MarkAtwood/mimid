@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.129",
+  "title": "agent store connections.rs: a guard can be granted after close() has returned",
+  "description": "**Where:** crates/mimid-agent-store/src/connections.rs: `hold` and `admit` (the `is_closed()` check, then `guard()` adds to `held`) against `close`.\n\n**Trigger:** a request or connection arrives on one worker thread at the moment another runs `close()` for that user, between the check and the increment.\n\n**What goes wrong:** `hold` reads closing = false; `close` sets it, reads held = 0 and returns; `hold` then adds one and grants a guard. `stop_user` goes on to stop the loops and answer the operator while a request still uses the store. That breaks the stated guarantee (\"nothing of the daemon's touches the user's rows once this returns\"), which `users remove` relies on when it opens the user's MLS state in another process.\n\n**What I checked:** they are two separate `watch` channels with nothing held across both. `detach` runs first, but `guard` in http.rs fetches the route before it calls `hold`, so a request already past the route lookup reaches this window.\n\n**Suggested fix:** take the guard first and then check `closing`, dropping the guard if it is set. With close setting the flag before it reads the count, one of the two always sees the other.\n\n**Confidence:** high that the window exists; it is very short.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:28.226176522Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:47.82374998Z",
+  "closed_at": "2026-12-11T18:42:47.82374998Z",
+  "close_reason": "Duplicate of mimid-hehk.70",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.129",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:28.300749726Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.26",
+  "title": "agent-store queued.rs: a queued retraction keeps the text of a message that has expired or been deleted",
+  "description": "Where: crates/mimid-agent-store/src/queued.rs:97-101 (`Undo::Retraction { before }`), state.rs:379 (`expire_message`), 520 (`remove_room_leaving`), 355 (`delete_message`); saved by db.rs:345 as the meta row `queuedChanges`.\n\nTrigger: the user retracts a message while the provider is unreachable, so the retraction is queued with the whole content kept for the undo. The message then reaches its expiry, or the user deletes the message or the whole chat, before the hub has answered.\n\nWhat goes wrong: the record goes, but the `QueuedChange` keeps the body, edit history, attachments and kept frank in plaintext in mimid.sqlite until the hub answers. A device that stays offline keeps the text of an expired or deleted message for as long as that lasts. The kept copy is of no use: queued.rs says a queued change whose message was deleted here is dropped when the hub answers, with no undo. That limitation does not say that the content stays on disk.\n\nAlso `Store::referenced_blobs` (store.rs:762) does not count the attachments kept in `before`, so the blob quota may evict them, and an undone retraction then names files that are gone.\n\nWhat I checked: all uses of `queued_changes`; only `change_sent` and `undo_refused` remove entries. `expire_message` does clean `pending_attachments`, so the omission looks accidental. expiry.rs's Limitations do not mention it.\n\nSuggested fix: in `delete_message` and `remove_room_leaving`, drop the queued changes of the messages removed; count `before.attachments` in `referenced_blobs`.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:09.371999745Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:09.371999745Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.26",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:09.434037353Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

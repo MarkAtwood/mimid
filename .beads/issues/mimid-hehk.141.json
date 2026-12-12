@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.141",
+  "title": "mls-didwebvh config.rs: is_grease also matches 0xFAFA, so CodePoints::new refuses a private-use credential type",
+  "description": "Where: crates/mls-didwebvh/src/config.rs:38-42, `is_grease`, used by `CodePoints::new` (line 66).\n\nThe doc gives RFC 9420 §13.5's range correctly: \"0x0A0A, 0x1A1A, ..., 0xEAEA\". The code matches every value whose two bytes are equal and end in A, so it also matches 0xFAFA.\n\nTrigger: `CodePoints::new(0xFAFA, ..)`.\n\nWhat goes wrong: the credential type is refused as a GREASE value. RFC 9420 §13.5 says: \"(The value 0xFAFA falls within the private use range.)\" It is a legitimate private-use code point, which is the kind this configuration exists to take.\n\nWhat I checked: rfc9420.txt:5177-5178 in the local specs; the other use, for `heads_component`, only applies below 0x8000, so it is not affected; the unit test covers 0x0a0a and 0xeaea and not 0xfafa. The default 0x0008 is unaffected. `is_grease` in crates/mimi-mls/tests/key_package_mls_rs.rs is a separate test helper.\n\nSuggested fix: add `\u0026\u0026 high != 0xfa`, with a regression test that 0xFAFA is accepted.\n\nConfidence: high. Impact is low: only a deployment that picks 0xFAFA meets it.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:39.027644847Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:39.027644847Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.141",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:39.148653783Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

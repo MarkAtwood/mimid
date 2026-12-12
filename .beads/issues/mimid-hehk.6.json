@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.6",
+  "title": "agent store: every save rebuilds, clones and serializes the whole history, partly under the write gate all users share",
+  "description": "**Where:** crates/mimid-agent-store/src/store.rs `save_acknowledging`; src/db.rs `rows_of` and `save_with`; crates/mimid-agent-jmap/src/persist.rs `JmapExt::before_save` and `keep_objects`.\n\n**Trigger:** ordinary use. A save follows every sync round, whether or not it brought anything (so at least every `sync_interval_ms`, 30 s by default, and after each live-stream frame), and every send, reaction, read mark, rename and IRC or JMAP write.\n\n**What goes wrong:** the module documentation of db.rs admits that a save serializes every record, \"CPU in proportion to the history\". The cost is larger than that says, in three ways.\n\n1. With JMAP on, the default, `before_save` first copies every JMAP object out of the MemoryBackend, turns each into a JSON value, renders every record again, and parses each result back into its type to compare it (`kept` -\u003e `laid_over::\u003cT\u003e`). persist.rs lists the rebuild as a limitation, not its price. Then `save_acknowledging` clones the whole `State`, walks every message for its blobs (`own_blobs`), and `rows_of` serializes everything.\n2. The clone, the blob walk and `rows_of` run after `self.gate.turn().await`, so they hold the write gate of the database file. In a multi-user agent every other user's send, receive and save waits for one user's history to be serialized. `save_with` calls `rows_of` before `gate.begin`, which looks as if it were outside the turn; the turn its caller already holds makes it not so.\n3. `Database::saved` keeps the JSON of every row for the life of the process beside the `State`, and the JMAP backend keeps each object too: three copies of the history in memory, five during a save.\n\nNothing deletes old messages unless they carry an expiry, so the history only grows. I could not build, so this is an estimate: at 20 to 50 us a message for the JMAP pass and 5 to 10 us for the clone and serialization, 10,000 messages is 0.3 to 0.6 s of CPU per save and 100,000 is several seconds, per received or sent message, on a runtime thread, with the user's agent lock held during a sync.\n\n**What I checked:** no early return when there are no changes; `save_lock` serializes saves but does not coalesce them; mimid-q13m (load test of the multi-user agent) is open but lists the SQLite writer and MLS state as suspects, not this.\n\n**Suggested fix, cheapest first:** return early when there is no change, no delivery and nothing dirty; compute the clone and rows before taking the turn; then have `before_save` and `rows_of` look only at the records named in `changes` plus a set of dirty keys, and keep a hash per row in `saved` instead of its text. Some writes change a record without a `Change` (`fill_roles`, `ext`), so the dirty set has to be kept by `State`, not derived from the feed.\n\n**Confidence:** high on what runs and where; medium on the figures.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:35:49.309061397Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T14:00:54.657509103Z",
+  "closed_at": "2026-12-12T14:00:54.657509103Z",
+  "close_reason": "Fixed the cross-user part (merged on main): a save serializes its rows before the shared write turn and skips the turn when nothing changed. Per-save CPU/memory redesign filed as a follow-up.",
+  "labels": [
+    "review",
+    "efficiency"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.6",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:35:49.374879829Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

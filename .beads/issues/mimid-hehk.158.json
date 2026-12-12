@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.158",
+  "title": "agent-store runner.rs: agent_sync_problem writes a WARN per message, undoing the rate limit of agent_message_discarded",
+  "description": "**Where:** crates/mimid-agent-store/src/runner.rs:668-670 (`log_report`); crates/mimid-agent-store/src/sync.rs:1869-1889.\n\n**Trigger:** Any member of a room the user is in sends many messages that the agent discards (already expired, say) or reports as a problem.\n\n**What goes wrong:** `agent_message_discarded` is rate limited through `Refusal`, with the comment \"One line per window, however many a sender submits (bead mimid-sami)\". The same branch then pushes the fact to `report.problems`, and `log_report` writes one WARN `agent_sync_problem` per entry. Ten thousand such messages still write ten thousand WARN lines, and the first is logged twice. The other problems a sender can cause have no limit at all: sync/replace.rs:85, 98, 132; sync/attachments.rs:103, 110, 127, 290; and every `Event::Problem` of mimid-agent-core agent.rs:8715-8720 (not mimi-content, a senderUri or roomUri that does not match, no frank).\n\nSkill rule: \"Before adding an event on a request, input item, retry, or other potentially unbounded path, evaluate how many events attacker-controlled or worst-case traffic can produce.\"\n\n**What I checked:** `report.problems` has no cap where it is logged. The closed bead mimid-sami meant to bound exactly this case; its limit covers the first event only.\n\n**Suggested fix:** In `log_report`, write one WARN per report with a count and the first few problems, or pass it through `Refusal`. Keep `report.problems` whole for the user's notice.\n\n**Confidence:** high\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:53.027222817Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:53.027222817Z",
+  "labels": [
+    "review",
+    "correctness",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.158",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:53.107737642Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

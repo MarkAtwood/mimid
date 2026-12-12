@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.80",
+  "title": "mimid-server danger sql: sqlx logs the statement that the route promises is never recorded",
+  "description": "Where: crates/mimid-server/src/local.rs:595-612 (`danger_sql`: \"What is never recorded is the statement itself: the operator may have typed a verifier or a key into it, and a log is no place for one\"), crates/mimid-server/src/store/dump.rs:237 (`sqlx::raw_sql`), crates/mimid-server/src/store/mod.rs, `Store::open_with` (the connect options never touch statement logging).\n\nTrigger: `mimid admin ... danger sql \"UPDATE ... SET secret = x'..'\"` when (a) it takes a second or more, e.g. on a large table or with a slow disk; or (b) the server logs at debug, by RUST_LOG or SIGUSR2; or (c) the statement has a syntax error.\n\nWhat goes wrong: (a) sqlx 0.9 logs a statement over 1 s at WARN with the whole SQL in `db.statement` (\"slow statement: execution time exceeded alert threshold\"), so at the default level it reaches the log and any OpenTelemetry collector. (b) sqlx logs every statement's SQL at DEBUG. (c) `store_failure` logs the SQLite error, which quotes the offending token (`near \"...\": syntax error`), and a mistyped blob literal is such a token.\n\nWhat I checked: sqlx-core 0.9.0 connection.rs:197-206 (defaults: DEBUG, WARN after 1 s) and logger.rs `finish`; sqlx-sqlite connection/execute.rs:32 puts every query, raw_sql included, through QueryLogger. No `log_statements`, `log_slow_statements` or `disable_statement_logging` in the workspace. mimid-telemetry's SECRET_BEARING_TARGETS caps only tungstenite. Other queries bind their values, which sqlx does not log, so this one statement is the exposure.\n\nSuggested fix: in `run_statement`, a connection with statement logging disabled, or disable it in the store's options and keep mimid's own spans. Map a `danger sql` failure to its SQLite code without the quoted token, or send the detail to the caller only. A canary test at `sqlx=debug`.\n\nConfidence: high on (a) and (b); medium on how much of a key (c) shows.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:09.938054967Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:09.938054967Z",
+  "labels": [
+    "review",
+    "crypto-security",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.80",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:10.032642797Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

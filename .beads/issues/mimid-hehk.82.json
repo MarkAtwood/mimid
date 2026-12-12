@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.82",
+  "title": "Secret files named in the configuration (key_file, token_file, admin_token_file, credential_file) are read without a mode check",
+  "description": "Where: crates/mimid-server/src/provider_auth.rs:1088 (`read_signing_seed`, `[provider_auth] key_file`); crates/mimid-agent/src/daemon.rs:1688 (`read_server_token`, `token_file`); crates/mimid-agent/src/users.rs about 815 (`admin_token_file`); crates/mimid-agent/src/token.rs:74-83 (an existing `agent-token`); and the `credential_file` of crates/mimid-irc.\n\nTrigger: the operator makes one of these files under umask 022, e.g. `echo $SEED \u003e key`, or restores it from a backup that lost its modes.\n\nWhat goes wrong: every local account can read the provider's signing seed or a bearer token, and mimid starts without a word. The same programs refuse a world-readable database and warn about a group-readable one because of the keys inside (mimid-server's store; `mimid_agent_core::file_mode`, whose own rule is that it \"bites on a path that already exists, which someone chose or copied there\"). Moving the seed out of the database into `key_file` therefore loses the protection the database had.\n\nWhat I checked: none of the readers stat the file. `file_mode::check` is called for the state directory, database, lock and blobs only. docs/operating.md:157 tells the operator to write the seed mode 0600, but nothing notices when they did not.\n\nSuggested fix: the same check at these reads (a warning is enough for tokens; the seed should follow the database's rule, with its override).\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:10.359388791Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:10.359388791Z",
+  "labels": [
+    "review",
+    "crypto-security",
+    "storage"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.82",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:10.441511546Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

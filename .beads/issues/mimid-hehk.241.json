@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.241",
+  "title": "agent frontend_socket: closing a connection aborts its requests in flight, though documented to run to their end; a half-made room is left behind",
+  "description": "**Where**\n- crates/mimid-agent/src/frontend_socket/connection.rs:676: `tasks.abort_all();` when `serve` ends\n- crates/mimid-agent/src/frontend_socket/mod.rs:124, `# Limitations`: \"A front end's requests are not cancelled when it closes: one already handed to the store runs to its end.\"\n\n**Trigger**\nA front end's connection ends while one of its requests is running: it exits, restarts, sends a malformed frame, or its credential is revoked.\n\n**What goes wrong**\nThe code does the opposite of the documentation. `request::run` is the task in the `JoinSet`, and nothing inside it is spawned apart, so `abort_all` cuts the store's action at its next await.\n\nMost actions are built so that a cut between awaits is consistent (the outbox). An action of several steps is not. `CreateRoom` with invitees runs `Store::host` (crates/mimid-agent-store/src/action.rs:831): `host_room` makes the room, then each `invite` is awaited, and a failure leaves the room again (\"Do not keep a room the caller is told was not made\"). An abort between two invites skips that cleanup and the later invites. The room stays with some of its people, and the next sync makes a record for it. The front end, told the connection ended, may create it again.\n\nThe save after the action is cut too, which is one more way to lose changes from the feed (mimid-hehk.21, whose description relies on this limitation as true).\n\n**What I checked**\n- `abort_all` is the only end of these tasks, and it runs on every way out of `serve`, not only at a stop.\n- Both the line of documentation and the abort came in the same commit, a56484fd.\n- JMAP's HTTP handler has the same cut when its client disconnects, since hyper drops the handler, but promises nothing.\n\n**Suggested fix**\nMake the code do what is documented: let store actions run to their end (spawned apart, holding the connection's guard so that a user's stop waits for them), and abort only `Load` and `Subscribe`.\n\n**Confidence**\nHigh that requests are aborted and the documentation is wrong. High for `CreateRoom`, read from the code and not run.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:06.915485999Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:06.915485999Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "async"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.241",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:07.000712923Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.207",
+  "title": "server and agent-core: 16 DEBUG events have names, against mimid-telemetry's policy",
+  "description": "**Where:** mimid-agent-core: agent.rs:7658, catalogue/sources.rs:149, self_state/apply.rs:212, read_timer.rs:272, receive.rs:159 and 187, snapshot.rs:435. mimid-server: http.rs:863, hub/fanout.rs:1093, peer.rs:390, 398, 903 and 927, retry_hint.rs:202, 215 and 251.\n\n**Trigger:** Reading or querying the log by event name.\n\n**What goes wrong:** mimid-telemetry's policy and the skill agree: \"Leave debug-like and trace-like events unnamed, and assign explicit stable identities to every `info`, `warn`, and `error` event\". The policy allows three named DEBUG sweeps. There are 16 more: 7 in the agent's crates and 9 in mimid-server. Each looks like an identity an operator may rely on. The other half of the rule is kept everywhere: none of the 438 INFO, WARN and ERROR sites is unnamed.\n\n**What I checked:** Counted with a script over every event macro outside test code. The documentation also says \"either binary\", though there are three now. No test checks the policy.\n\n**Suggested fix:** Before: `tracing::debug!(name: \"agent_outbox_not_yet\", ...)`. After: the same without `name:`. Mechanical, after checking that no test looks for the name. A rule in mimid-test-rules would keep both halves.\n\n**Confidence:** high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:37.396153466Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:37.396153466Z",
+  "labels": [
+    "review",
+    "readability",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.207",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:37.538388677Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

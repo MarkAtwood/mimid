@@ -1,0 +1,4 @@
+{"id":"01a26668-3a67-7a34-a803-1e0a9157a962","issue_id":"mimid-hehk.138","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:40:36.455670027Z"}
+{"id":"01a26668-3a69-7888-b07c-8ca7a32d7d5c","issue_id":"mimid-hehk.138","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:40:36.457560075Z"}
+{"id":"01a26668-3a6b-786a-aeac-0fb38bf9ee43","issue_id":"mimid-hehk.138","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:40:36.45955278Z"}
+{"id":"01a269ef-6591-70b6-99f5-33a03cae8d36","issue_id":"mimid-hehk.138","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main): Subscribe times out after 30 s without a Deliver, not 30 s in total; late answers to timed-out requests are dropped without ending the connection.","created_at":"2026-12-12T11:07:06.513048213Z"}

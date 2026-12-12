@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.150",
+  "title": "agent-store db.rs: a full disk while writing blob references, self-state or the catalogue is reported as a malformed store",
+  "description": "Skill: `error-handling-in-rust` (structured errors should let the caller choose, and the message should say what failed).\n\n**Where.** `crates/mimid-agent-store/src/db.rs:917` (`write_blob_refs`), `:1041` (`write_self_state`), `:1223` (`write_catalogue`). Three closures, used by every statement in those functions:\n\n```rust\nlet sql = |e: rusqlite::Error| malformed(format!(\"writing the catalogue: {e}\"));\n```\n\n**What goes wrong.** Any SQLite failure in these writes, such as a full disk, a read-only file system or an I/O error, becomes `FileError::Malformed`, whose text is \"the plaintext store is malformed: writing the catalogue: database or disk is full\". The store is not malformed. The operator is told the data is damaged when the disk is full, which invites the wrong repair (restoring or deleting the database). `mimid-agent-jmap/src/persist.rs:114` carries the same variant on as `PersistError::Malformed`. The SQLite error is also flattened to text, so its code is lost. The same failure in the records' own tables gives `FileError::Database` (`db.rs:780` and following).\n\n**What I checked.** No caller branches on `Malformed` against `Database` today outside tests, so no behaviour changes beyond the message: hence severity 3. `write_self_state` documents it (\"`FileError::Malformed` if SQLite fails\"), so it was seen, but no reason is given.\n\n**Suggested fix.** Pass the functions the `error()` closure the `Database` methods use, or return `rusqlite::Result` and let the caller, which holds the path, map it. Mechanical.\n\nTwo smaller cases of the same kind, to fix along the way: an OS random number failure is reported as `PushError::Malformed` (`mimid-agent-jmap/src/push.rs:123`), and as `ScramError::Malformed`, which blames the client with `invalid-encoding`, though `ScramError::Unavailable` exists (`mimid-agent-store/src/credentials.rs:1323`).\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:47.018039948Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:47.018039948Z",
+  "labels": [
+    "review",
+    "readability",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.150",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:47.100259892Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

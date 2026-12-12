@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.16",
+  "title": "mimi-mls: Member::delete never checks the identity, so the wrong one silently deletes another user's group state",
+  "description": "## Where\ncrates/mimi-mls/src/member.rs:2467 `Member::delete`\n\n## Trigger\nA caller passes an `Identity` that does not own this member's leaf, with two identities in the same group: for example a program running several users who share a room, each with a store of its own. A programming mistake by the caller; no remote party can cause it.\n\n## What goes wrong\nThe module doc promises \"Passing an identity that does not own the group's leaf fails with `MemberError::WrongIdentity`\". Every other method that takes `\u0026Identity` and writes (`commit`, `send`, `process`, `propose_*`, `merge_pending_commit`, `clear_pending_commit`, `set_padding`, `export_secret`, ...) starts with `self.check_identity(identity)?`. `delete` does not. It calls `self.group.delete(identity.provider().storage())`, and OpenMLS keys group state by group ID, so it deletes the other user's state of the same group, returns `Ok(())`, and leaves its own in place. Group secrets cannot be recovered; that user must rejoin. The one method without the check is the only irreversible one.\n\n## What I checked\n- The only caller, `forget_group` in crates/mimid-agent-core/src/agent.rs:9165, is given the agent's own identity, so nothing in mimid triggers this today. That is why this is P2, not higher.\n- `Member` borrows nothing from its identity, so the type system does not prevent the mix-up.\n- The `# Errors` section lists only `Merge`, so the exception is not documented.\n\n## Suggested fix\n`self.check_identity(identity)?;` as the first line, `WrongIdentity` in `# Errors`, and a test with two identities in one group that asserts the second's state survives.\n\n## Confidence\nHigh\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:36:59.222713993Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:36:59.222713993Z",
+  "labels": [
+    "review",
+    "api-contract",
+    "defensive"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.16",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:36:59.29198527Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

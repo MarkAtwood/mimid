@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.193",
+  "title": "agent front-end logins: a failure of the check is logged as a wrong credential",
+  "description": "**Where:** crates/mimid-agent/src/frontend_socket/connection.rs, the hello's check (`spawn_blocking(check_hello).await.ok().flatten()`), and request.rs `Op::Login`, the same; crates/mimid-frontend-client/src/api.rs:119-143 (`check_plain_from`) with crates/mimid-agent-irc/src/register.rs:451-485.\n\n**Trigger:** The check itself fails: its task panics, or mimid-irc cannot reach the agent while a user logs in.\n\n**What goes wrong:** Skill rule: \"Distinguish a correct credential rejection from a failure of the authentication system\". Here both become `None`, so the log says `agent_login_failed reason=\"no-such-credential\"` about a correct password, and `agent_login_slowed` may follow. The operator is sent to look for a wrong password or an attack while the agent is down. The client side does write `frontend_client_login_unchecked`, at INFO.\n\n**What I checked:** That an unreachable agent counts against the source is decision mimid-1wgh.301, and this is not about that. `agent_is_down()` is available where the IRC event is written.\n\n**Suggested fix:** Give the IRC event its own reason (\"agent-unreachable\"), and log a `JoinError` at ERROR with its source instead of `.ok()`. Raise `frontend_client_login_unchecked` to WARN.\n\n**Confidence:** high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:24.696292863Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:24.696292863Z",
+  "labels": [
+    "review",
+    "correctness",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.193",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:24.806882998Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

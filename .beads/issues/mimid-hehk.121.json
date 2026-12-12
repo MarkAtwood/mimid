@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.121",
+  "title": "agent https.rs: the TLS accept loop spins and floods the log when out of file descriptors",
+  "description": "**Where:** crates/mimid-agent/src/https.rs `accept_loop`, the `Err(error)` arm: WARN then `continue`.\n\n**Trigger:** the process reaches its file descriptor limit (EMFILE) while a connection waits on `[jmap] listen_tls`, `[frontend] listen_tls` or `[frontend] websocket`.\n\n**What goes wrong:** the pending connection stays in the kernel's queue and the socket stays readable, so `accept` fails again at once. The loop runs as fast as it can, taking a core and writing a WARN each turn, which can also fill the disk the databases are on. It lasts until a descriptor is freed.\n\n**What I checked:** tcp::accept passes the error straight back. The front-end Unix socket sleeps ACCEPT_ERROR_PAUSE (100 ms) in the same place for this reason, and axum's own TcpListener sleeps a second. The WARN is not rate limited.\n\n**Suggested fix:** sleep the same pause in this arm.\n\n**Confidence:** high.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:22.275059751Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:48.428568724Z",
+  "closed_at": "2026-12-11T18:42:48.428568724Z",
+  "close_reason": "Duplicate of mimid-hehk.123",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.121",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:22.348891931Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

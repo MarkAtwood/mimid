@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.221",
+  "title": "agent-jmap docs: rustdoc on the wrong items, and persist.rs describes VTCCall storage that no longer exists",
+  "description": "Where: crates/mimid-agent-jmap/src/backend.rs:205-245; project.rs, project_invites and destroy_unheld; persist.rs:35-48 and 194-197.\n\nTrigger: Reading the documentation.\n\nWhat goes wrong: (1) with_blobs's documentation, its Errors section included, sits on enable_push, and with_blobs has none. (2) destroy_unheld's documentation opens project_invites's. (3) persist.rs's Limitations describe a kept VTCCall, call_object and a stale call after a run with vtc off, and a comment names AgentChat::restore_calls. Neither function exists, and calls have been derived from their rooms since 2026-11-25. A maintainer would look for behaviour that is not there.\n\nWhat I checked: grep over crates finds call_object and restore_calls only in those comments. vtc_backend.rs and Render::new_call say nothing is stored.\n\nSuggested fix: Move the two comments and delete the stale bullets.\n\nConfidence: high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:50.281904988Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:50.281904988Z",
+  "labels": [
+    "review",
+    "docs",
+    "maintainer-burden"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.221",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:50.390997307Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

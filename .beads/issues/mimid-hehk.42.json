@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.42",
+  "title": "workspace manifests: git revisions and exact versions are repeated per crate instead of in [workspace.dependencies]",
+  "description": "Where: crate-jmap's rev in crates/mimid-agent/Cargo.toml:30-34 and :110-112, crates/mimid-agent-jmap/Cargo.toml:25-40, crates/mls-didwebvh/Cargo.toml:14. crate-pkix's in crates/mimi-mls/Cargo.toml:23 and crates/mimid-server/Cargo.toml:49-50. mls-rs's in mimi-mls, mimid-agent-jmap and mimid-server. Also repeated in five or more crates: base64, getrandom, reqwest, rusqlite, rustls, tokio-rustls, tokio-tungstenite, tempfile, ulid.\n\nTrigger: a version bump that misses one manifest.\n\nWhat goes wrong: two revisions of one git crate are different types to the compiler, so the result is a confusing type error where the crates meet, or, where they do not meet (mls-didwebvh's jmap-did-types), a silent second copy. Comments stand in for the link between manifests and one is already wrong: mimid-agent-jmap/Cargo.toml:24 says \"The crate-jmap revision mimid-server uses\", and mimid-server uses no crate-jmap.\n\nWhat I checked: all the revisions and pins agree today. ed25519-dalek is at both 2.2.0 and 3.0.0, which is deliberate: each manifest says it follows what OpenMLS or jmap-did-types brings in.\n\nSuggested fix: move the shared git dependencies and pins to the root [workspace.dependencies], which the workspace already uses for other crates, and let each crate add its own features.\n\nConfidence: high on the facts; how much to move is a judgment.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:30.769366739Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:30.769366739Z",
+  "labels": [
+    "review",
+    "workspace-api",
+    "features",
+    "maintainer-burden"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.42",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:30.850395391Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

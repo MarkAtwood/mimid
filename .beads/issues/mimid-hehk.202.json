@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.202",
+  "title": "mimid-agent, mimid-agent-irc rustdoc: states authentication and listener rules the code does not have",
+  "description": "Skill (api-documentation-quality): \"Every behavioral or semantic claim must be supported by\" evidence, and \"Re-read the result as a set of promises.\"\n\nThe crate and module docs of mimid-agent describe the authentication of an earlier, one-user, token-only agent. Someone auditing or configuring it from rustdoc gets the wrong rules. AGENTS.md's boundary table and the code agree with each other; these docs do not.\n\ncrates/mimid-agent/src/lib.rs:\n- \"every request, on every path, must carry a credential\". `http::guard` (http.rs:967) asks for none on `GET /attachment/...` and, with the local CA, `GET /mimid/ca...`; CORS preflights carry none; `/jmap/ws` may carry a ticket; `/mimid/frontend` is not behind this guard at all.\n- line 95: \"`Basic \u003cbase64(any-username:secret)\u003e`\". `Logins::check_bearer` refuses an app password when the username is neither empty nor its user's name.\n- line 223, Limitations: \"The JMAP client is authenticated by the local token alone\". App passwords work.\n- line 28: IRC clients \"give the local token as the server password\". SASL PLAIN, SCRAM-SHA-256 and app passwords work too, and lines further down say so.\n- line 1: \"one user's MIMI rooms\". The daemon serves every enabled user.\n- line 22: with JMAP off the listener \"serves only the did:webvh log endpoint\". It also serves state, sync, do, users, attachments and the CA page.\n- line 277: IRC has \"channels only, ... no history\". There are queries and chathistory.\n\ncrates/mimid-agent/src/http.rs module doc:\n- step 3: a credential \"on every path but an attachment link's\". The CA page is exempt too.\n- the route list has no `/jmap/ws`, `/mimid/ca...` or `/mimid/users/...`.\n- \"every route but the did:webvh log and the state answer `404`\" with JMAP off. `/mimid/sync`, `/mimid/do` and attachment links do not.\n\ncrates/mimid-agent/src/config.rs: 201, IRC clients give \"the agent's local token\"; 530, \"The loopback address the IRC server listens on\", though any address is allowed (decision mimid-1wgh.92).\n\ncrates/mimid-agent/src/tailnet.rs:84: `[tls] source = \"acme\"` \"is not built (bead mimid-e13m.8)\". It is (acme.rs), and the bead is closed.\n\ncrates/mimid-agent-irc/src/lib.rs: line 12, \"`IrcFrontEnd::bind` listens on a loopback address\" (any); line 21, \"Each connection is the same user\" (the login picks the user); the capability list lacks `draft/metadata-2` and `userhost-in-names`, which `CAPS` (register.rs:69) has.\ncrates/mimid-agent-irc/src/register.rs:10: \"The last PASS must have been the local token, or the client gets 464\". An app password or SASL registers as well.\n\nBefore (lib.rs): \"every request, on every path, must carry a credential\"\nAfter: \"every request must carry a credential, except the paths listed in [`http`], step 3\", with the rule and its exceptions kept in that one place.\n\nFix: needs judgement, small. Prefer deleting the second copies in lib.rs and linking to http.rs and mimid-agent-irc. I did not check every sentence of these long module docs.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:32.922618732Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:32.922618732Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.202",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:33.02274528Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

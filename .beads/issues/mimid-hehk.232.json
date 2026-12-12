@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.232",
+  "title": "mimid-server provider_auth tests: the test that a bad signature does not use up a nonce fails at the digest, before any signature or nonce check",
+  "description": "Where: crates/mimid-server/src/provider_auth/tests.rs:620-630 (`a_bad_signature_does_not_record_its_nonce`); the code is crates/mimid-server/src/provider_auth.rs, `verify_signatures`.\n\nSkill: test-quality, the counterexample challenge.\n\nTrigger: the test's doc says \"A nonce is checked only after the signature verifies, so a forged request reusing a real nonce does not use it up\". The test sends the real headers with another body. `verify_signatures` checks the content digest first and returns `Refusal::Digest` before it looks at any signature or nonce. The test's own comment says so.\n\nWhat goes wrong: no test covers the documented property. Moving `nonces.check_and_record` ahead of `httpsig::verify` keeps every test green.\n\nBug that would get through: an unauthenticated sender who knows or guesses a nonce in flight could use it up, so the peer's real request is refused as a replay. The sender could also fill the 65,536-entry cache with forged nonces and evict live ones, which reopens replay.\n\nWhat I checked: the order of the checks in `verify_signatures`; the other nonce tests (nonce.rs unit tests, and the replay test just above), none of which sends a bad signature with a good digest. The shipped order is right today.\n\nSuggested fix (mechanical): send a correct digest and the real nonce with a signature by another key under the same keyid, assert `Refusal::Signature`, then assert that the real request is accepted.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:56.490971331Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:56.490971331Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.232",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:56.583740545Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

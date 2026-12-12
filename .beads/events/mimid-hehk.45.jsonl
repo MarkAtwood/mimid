@@ -1,0 +1,4 @@
+{"id":"01a26665-7897-7a16-a803-7f10bc2b1885","issue_id":"mimid-hehk.45","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:37:35.767661986Z"}
+{"id":"01a26665-7899-7e24-8e49-82170c104d4e","issue_id":"mimid-hehk.45","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:37:35.76992754Z"}
+{"id":"01a26665-789b-7e99-b8c8-d7886b061732","issue_id":"mimid-hehk.45","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:37:35.771957382Z"}
+{"id":"01a26665-e422-7b21-bc94-60a9c0828b5e","issue_id":"mimid-hehk.45","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Duplicate of mimid-hehk.25; its extra evidence is in that bead's notes","created_at":"2026-12-11T18:38:03.298730294Z"}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.72",
+  "title": "agent-store dump: --to writes key material into an existing file with its old mode, and empties it before checking the command",
+  "description": "Where: crates/mimid-agent-store/src/dump.rs:401 (`create`), called at 225 in `dump` before the command is looked at.\n\nTrigger: `mimid-agent \u003cconfig\u003e dump \u003ctable\u003e --to \u003cfile\u003e` where `\u003cfile\u003e` already exists.\n\nWhat goes wrong:\n1. `OpenOptions::mode(0o600)` applies only to a file the call creates. An existing file keeps its mode, so key material (`push_keys`, `credentials`, any OpenMLS table) goes into, say, a 0644 file. The module documentation says such a table \"is written to the file `--to` names, created 0600\", and `create`'s says \"A new file at `path`, readable by its owner alone, since a dump may carry key material\". A symlink at `path` is followed, which matters in a shared directory such as /tmp.\n2. The file is truncated before the command, the table, the user or the blob id is checked. `dump credentails --to backup.json` (a typo) empties an earlier dump and then reports that there is no such table.\n\nWhat I checked: nothing after `create` sets the mode, and nothing warns. tests/dump.rs checks that a table needs `--to`, not the file's mode or what happens to an existing one. No bead mentions it.\n\nSuggested fix: `create_new(true)` instead of `create(true).truncate(true)`, so an existing path is refused, which settles the mode, the symlink and the truncation together.\n\nConfidence: high.\n",
+  "notes": "Also found as mimid-hehk.79 (closed as a duplicate). The server's admin dump --to has the same fault: mimid-hehk.61. local_ca::write_secret already sets the mode on an existing file.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:08.196998614Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:15.538426238Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.72",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:08.295055712Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

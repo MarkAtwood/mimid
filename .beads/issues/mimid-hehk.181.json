@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.181",
+  "title": "frontend-client: a reload whose connection drops before Subscribe is answered never runs on_reload and never wakes subscribers",
+  "description": "Where: crates/mimid-frontend-client/src/lib.rs, reload() and begin().\n\nTrigger: The agent restarts, or the feed goes TooOld. The client's Load succeeds and the connection then ends before Subscribe is answered; the same happens when MAX_RELOADS is reached.\n\nWhat goes wrong: reload() replaces the mirror, sets shared.at to the new (boot, seq) and calls feed.gap() before `link.subscribe(seq).await?`. On an error it returns. The reconnect then sees the same boot, resumes from `at` by Subscribe, and neither ChangeHook::on_reload nor ticks.send happens for the state swapped in. The documentation promises that on_reload runs for each completed load before subscribers see it. mimid-irc names people and rooms there and prunes its tables, so new rooms and people stay without names and its sessions do not learn of the gap until some later change.\n\nWhat I checked: begin() resumes whenever the saved boot matches. Nothing records that a reload is still owed. Decision mimid-1wgh.286 item 4 and the trait's documentation describe the intended order. No bead matches on_reload.\n\nSuggested fix: Set shared.at only after the hook has run, or keep a 'reload owed' flag with the keys and settle it in begin().\n\nConfidence: high; the window is short\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:10.505349315Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:10.505349315Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.181",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:10.630406342Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

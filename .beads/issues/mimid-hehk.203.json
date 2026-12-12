@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.203",
+  "title": "server and agent: failure events do not say which account, room or user they are about",
+  "description": "**Where:** Server live stream: stream/connection.rs:905 `live_stream_request_failed`, 676, 761, 791, 807 `live_stream_*_failed`; the `client_op_failed`, `consent_op_failed`, `key_package_op_failed`, `key_material_failed`, `chat_accepted_failed`, `room_op_failed` and `room_create_failed` events under stream/ops; hub/state.rs:269 `member_domain_missing`.\nAgent core: agent.rs:2348 `did_webvh_scid_changed`, 8321 and 8329 `agent_tree_fetch_*`, 8610 `room_gap_found`, 9064 `member_removed_without_app_data_update`, 9166 `group_state_not_deleted`; x509.rs:136; stream.rs:1119 `agent_provider_hello_changed`.\nAgent store: runner.rs `agent_sync_failed`, `agent_sync_problem`, `agent_key_packages_*`; credentials.rs `agent_credential_added` and `_revoked`.\n\n**Trigger:** Any of these failures, at the default `info` filter.\n\n**What goes wrong:** The event does not say whom or what it is about. The account, room or user is only a field of a `debug_span`, which the default filter turns off. `live_stream_request_failed` at ERROR names neither the account nor the operation. The agent serves several users since mimid-vc8m, and of about 120 INFO, WARN and ERROR events in mimid-agent-core and mimid-agent-store, 2 have a user field; so `agent_sync_failed` does not tell the operator whose sync failed, and `agent_credential_revoked credential=\"phone\"` fits every user with a phone. `agent_provider_hello_changed` reports 2 of the 7 members that can trigger it. `agent_login_slowed` leaves out the count of failures that frontend-auth.md 7.2 asks for.\n\n**What I checked:** I counted fields over an extraction of every event site, and looked for an INFO span around the per-user loops and found none. With one user the agent's part does no harm.\n\n**Suggested fix:** In the agent, one `info_span!(\"user\", user = %...)` around each user's loops, and a user on the credential events. On the server, the account and the operation on the connection's failures. Mostly mechanical; first decide whether the user URI may be in the agent's log by default (`agent_listening` and `agent_connection_cap_reached` already have it).\n\n**Confidence:** high\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:34.071573027Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:34.071573027Z",
+  "labels": [
+    "review",
+    "risk",
+    "maintainer-burden",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.203",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:34.168903627Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

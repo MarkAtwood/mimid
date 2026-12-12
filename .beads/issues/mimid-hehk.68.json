@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.68",
+  "title": "agent-store credentials: two overlapping reloads can make a revoked app password active again",
+  "description": "Where: crates/mimid-agent-store/src/credentials.rs:942-1063 (`Logins::reload`), with `refresh` at 1082.\n\nTrigger: two threads in `reload` at once, one of them after a revoke. `reload` runs from every uncached credential check (`refresh_quietly`), the daemon's timed refresh, `AppPassword/get` and `/set`, and each create or revoke. The check reloads whenever another connection has committed to mimid.sqlite, which is after almost any sync or save, so the first thread is easy to come by.\n\nWhat goes wrong: `reload` reads the rows under the connection's lock, drops that lock (`drop(connection)`), builds the rows, and only then takes `loaded` and stores them.\n1. Thread A reads the rows while password P is active, and drops the lock.\n2. Thread B revokes P on the same connection and reloads: `loaded` has P revoked, the cache is purged and `changes` ticks.\n3. Thread A stores its older rows over B's. P is active again.\n\nThe next `refresh()` does not repair it: `PRAGMA data_version` does not move for a connection's own commits, so A's rows carry the current version and look fresh. P logs in, and `is_active` answers true to the sessions that the revocation should have closed, until some other connection commits to the file and a refresh follows. On an idle agent that can be long. The same race can hide a password just made, so `Credentials::create` answers `NoSuch` after committing it.\n\nWhat I checked: nothing serializes `reload` (`loaded`, `cache` and `connection` are separate mutexes, and the write gate covers writers only). The bearer cache is checked against `loaded`, so it does not help. The database is right throughout: a restart or any later reload fixes it.\n\nSuggested fix: keep the connection's lock until `loaded` is stored. No path takes `connection` while holding `loaded` in the lines I read; check the others when doing it.\n\nConfidence: high on the interleaving; the window is microseconds, so it is rare.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:07.307056735Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:07.307056735Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.68",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:07.382304676Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

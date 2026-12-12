@@ -1,0 +1,29 @@
+{
+  "id": "mimid-hehk.179",
+  "title": "mimid-server fanout.rs, mimi-mls rfc9420.rs: four Panics sections describe panics no caller can cause",
+  "description": "Where:\n- crates/mimid-server/src/hub/fanout.rs:677 (`Fanout::with_batching`): \"If called after [`Fanout::spawn`] or with a clone of the state shared, which cannot happen: `spawn` consumes the value.\"\n- fanout.rs:692 (`with_retry_policy`): \"As [`Fanout::with_batching`], which cannot happen.\"\n- fanout.rs:707 (`with_posture`): \"As [`Fanout::with_batching`].\"\n- crates/mimi-mls/src/wire/rfc9420.rs:118 (`as_openmls`, pub(crate)): \"Never: the stored bytes decoded as an `HpkeCiphertext` to get here\".\n\nThe skill: `# Panics` is for a panic a permitted caller can trigger; a panic on a private invariant must not be documented. Four places of the nine `# Panics` sections in non-test code of these crates, from a grep for the heading. The other five name a real condition.\n\nBefore:\n\n    /// # Panics\n    ///\n    /// As [`Fanout::with_batching`], which cannot happen.\n\nAfter: no section. The `expect` message already states the invariant.\n\nWhat goes wrong: a heading that warns every caller about something none of them can cause. It makes the real sections easier to skip.\n\nFix: mechanical.\n\nConfidence: high on the facts; the rule is the skill's.\n",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:09.909460107Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:32.004576884Z",
+  "closed_at": "2026-12-11T18:41:32.004576884Z",
+  "close_reason": "Duplicate of mimid-hehk.144: the same four Panics sections",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.179",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:09.991265932Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

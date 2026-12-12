@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.236",
+  "title": "mimid-server live stream: the outstanding-request, concurrent-upload and hello-deadline limits have no test",
+  "description": "Where: crates/mimid-server/src/stream/connection.rs:606 (MAX_OUTSTANDING), :90 and :255 (HELLO_TIMEOUT); crates/mimid-server/src/stream/mod.rs:137 (MAX_CONCURRENT_UPLOAD) and :333-385 (InFlight and its guard).\n\nSkill: AGENTS.md \"Test hostile input: values at and past every limit\".\n\nTrigger: three limits on what one client can hold have no test on the provider.\n- `mimid_live::MAX_OUTSTANDING`, 16 requests per connection. The agent's front-end socket has such a test (crates/mimid-agent/tests/frontend_socket.rs:460); the provider has none.\n- `MAX_CONCURRENT_UPLOAD`, 4 per account. The one unit test, `the_upload_limit_says_when_to_retry_and_which_limit`, checks the error's wording and never reaches the limit.\n- `HELLO_TIMEOUT`, 10 s for the whole hello. The comment says why it is one deadline and not one per read (a client sending only Pings would hold the connection); nothing tests it.\n\nBugs that would get through:\n- `outstanding` is decremented by hand on three paths (over the limit, refused by the account's queue, answered). Losing the decrement on the refused path makes a connection answer rateLimited for good after 16 refusals.\n- An InFlight guard that is not dropped on a failed upload stops the account's uploads until restart.\n- Moving the deadline into the read loop lets a client with no token hold a connection with Pings.\n\nWhat I checked: grep of the tests for the names, for rateLimited (the matches are the account queue and the keyMaterial rate, not these) and for the hello timeout. The shipped code is right on all three today.\n\nSuggested fix (needs some judgement): hold a room with `Hub::hold_room_for_test` while 16 Sends wait, require rateLimited on the 17th, release, and require the 18th to be answered; a unit test of InFlight at and past the limit and after a drop; the hello deadline with tokio's paused clock, the client sending Pings.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:02.459449034Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:02.459449034Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.236",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:02.569804286Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

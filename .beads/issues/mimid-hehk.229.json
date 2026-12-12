@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.229",
+  "title": "mls-didwebvh dif_suite.rs: 10 of the 22 negative logs are empty files, so their scenarios test nothing",
+  "description": "Where: crates/mls-didwebvh/tests/dif_suite.rs:79-101 (`negative_scenarios`), and the fixtures under crates/mls-didwebvh/tests/fixtures/dif-didwebvh-test-suite/negative-*.\n\nSkill: test-quality, the counterexample challenge (\"smallest plausible contract violation that could still compile and pass\").\n\nTrigger: 10 of the 22 vendored negative logs hold no log. For negative-path-traversal-did, negative-lowercase-pct-port-ip, negative-fragment-leaks-into-domain, negative-pct-encoded-traversal and negative-pct-encoded-ip-host, ts/did.jsonl is 0 bytes and rust/did.jsonl is a single newline. Upstream, these five scenarios test the DID string given to a resolver, not a log.\n\nWhat goes wrong: the test asserts only `result.is_err()`, so these ten pass because the log is empty or a line is malformed. They would pass if every DID check were deleted. Of the other 12, only negative-versiontime-future checks the reason; the rest also pass on any unrelated refusal. The reader believes that path traversal, a fragment in the domain and a percent-encoded IP host in a did:webvh are tested. The Node vectors cover a percent-encoded IDN and a port in the domain only.\n\nBug that would get through: a change to the DID parsing that accepts `did:webvh:SCID:example.com:..%2Fx` or an IP host as a log's `state.id`.\n\nWhat I checked: file sizes (find -size -2c gives exactly these ten, of 22); that PROVENANCE's hashes match, so the files are as upstream published them; vectors.json for the same cases. verify_resume_tests.rs counts the suite's logs (`\u003e= 80`), and that count includes the empty ones.\n\nSuggested fix (needs judgement): skip the five scenarios by name with the reason, assert the LogError of each remaining scenario, and add five logs with a hostile `state.id` to the Node vector generator. A one-line guard that each log used is not blank would stop a recurrence.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:55.778001128Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:55.778001128Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.229",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:55.866311259Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

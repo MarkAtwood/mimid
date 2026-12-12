@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.214",
+  "title": "agent-store blobs.rs is_media_type: a semicolon in a quoted parameter is refused, though documented as allowed",
+  "description": "Where: crates/mimid-agent-store/src/blobs.rs:644 (`is_media_type`); callers mimid-agent/src/http.rs:1607, 1697, 1764 and mimid-agent-store/src/sync/attachments.rs:225.\n\nTrigger: a media type with a semicolon inside a quoted parameter value, for example `text/plain; name=\"a;b.txt\"`.\n\nWhat goes wrong: the doc says a value may be \"a quoted string of printable characters without `\"` or `\\`\". A semicolon is one, but the function splits the whole text at `;` before it looks at quotes, so the value is cut in two and the type is refused. An upload or a received attachment so labelled is stored under the fallback type, and the client shows it as an unknown file.\n\nWhat I checked: read the function and its callers; each treats false as \"use the fallback\". No check accepts a bad type, so this is not a security problem.\n\nSuggested fix: split at semicolons outside quotes, with a test for that value; or state in the doc that a semicolon in a quoted value is refused.\n\nConfidence: high on behaviour, low on how often such a type is seen.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:44.012025867Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:44.012025867Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.214",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:44.11566741Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

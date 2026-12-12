@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.211",
+  "title": "workspace log fields: the same thing has several keys, and peer and credential each mean two things",
+  "description": "**Where:** Across mimid-server, mimid-agent, mimid-agent-core, mimid-agent-store, mimid-agent-irc and mimid-agent-jmap; the places are given below.\n\n**Trigger:** An operator filters or joins the log on a field.\n\n**What goes wrong:** Skill rule: \"Reuse the same key for the same concept throughout the relevant logging domain.\"\n\n- A provider's domain is `peer` in most server events, `domain` in hub/fanout.rs, `hub` in follower/notify.rs, and `from` or `target_domain` elsewhere. `peer` is also a socket address (server net.rs:234, 290, and every agent front end).\n- A room is `room_id` in events (about 130 sites) and `room` in the spans of agent-core and agent-store.\n- A wait is `retry_after_s`, `retry_after`, `retry_in_ms`, `retry_ms`, `wait_ms` or `in_ms`.\n- `credential` is a name (mimid-agent-irc conn.rs:1177) and a number (http.rs:2254).\n- A session closed by revocation is `agent_session_revoked`, or `frontend_socket_credential_revoked` on the front-end socket (connection.rs:637).\n- The same push failure is WARN `agent_jmap_push_unreachable` and INFO `agent_irc_push_failed`, and the second name covers five causes.\n- `agent_credentials_unreadable` is both WARN and ERROR; what asked for a reload is `signal` or `asked_by`; `front_end` holds a product, a transport or the front end's own name.\n\n**What I checked:** Counted from an extraction of every event and span site outside test code. mimid-telemetry's policy covers event names and not field names, so nothing documented is broken.\n\n**Suggested fix:** List the field names in mimid-telemetry's logging.rs beside the event-name policy, then rename. Before: `hub = %domain`. After: `peer = %domain`. The renames are mechanical; choosing between `peer` as a domain and as an address needs judgement, and operators' saved queries change.\n\n**Confidence:** high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:39.482364523Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:39.482364523Z",
+  "labels": [
+    "review",
+    "readability",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.211",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:39.613093014Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

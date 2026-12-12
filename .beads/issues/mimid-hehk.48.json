@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.48",
+  "title": "server follower: one unfillable gap turns catch-up off for the room, for later losses too",
+  "description": "Where\ncrates/mimid-server/src/store/follower_log.rs: note_position, probeable_rooms (361), mark_gap_unfillable (431); crates/mimid-server/src/follower/notify.rs:435-455 and 480-495.\n\nTrigger\nA hub answers outOfWindow once for a followed room: this provider was away longer than the hub's message_retention_secs.\n\nWhat goes wrong\nFrom then on, catch-up is off for that room, for new losses too.\n- gap_from stays set, so note_position never records another gap (it needs recorded.is_none()) and no fill starts.\n- fill_gap returns at once on `unfillable`.\n- probeable_rooms leaves the room out.\nEvery later missed fanout, such as one the hub's outbox shed (decision mimid-1wgh.360, which relies on catch-up to make shedding lossless), is lost without any signal: `gone` is counted only on the first mark. The state resets only when the last local member leaves the room.\nAlso, a gap that is only partly out of the window is given up whole. The answer's oldest_held says what is still there, and it is ignored.\n\nWhat I checked\nDecision mimid-1wgh.37.104.10 decides not to ask again for the SAME range, and says so (\"a range a hub has dropped cannot come back\"). It does not consider later gaps. The comment on probeable_rooms, \"nothing a probe learns could change it\", is true of the old gap only. tests/follower_catchup.rs an_unfillable_room_is_not_probed_or_refilled pins the exclusion with no new fanout in between. clear_gap has one caller, which an unfillable room does not reach.\n\nSuggested fix\nKeep the unfillable range as a record of its own (from, to), and set gap_from back to NULL so that new gaps and probes work; count `gone` once per lost range. Ask again from oldest_held - 1 for the part the hub still has. This amends decision .10's mechanism, not its rule.\n\nConfidence: high.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:36.302588414Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T09:15:09.293694138Z",
+  "closed_at": "2026-12-12T09:15:09.293694138Z",
+  "close_reason": "Fixed (merged on main): outOfWindow counts the lost range once and moves gap_from past it (or to oldest_held); later gaps and probes work again. Decision amendment filed as a human bead.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.48",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:36.373933911Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

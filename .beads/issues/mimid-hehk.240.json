@@ -1,0 +1,29 @@
+{
+  "id": "mimid-hehk.240",
+  "title": "mimi-mls member.rs: Limitations says the crate cannot reach its database connection; Store::connection exists",
+  "description": "Where: crates/mimi-mls/src/member.rs, module `# Limitations` (about lines 146-150): \"The out-of-sync mark is not stored: the OpenMLS SQLite storage gives this crate no access to its database connection.\"\n\n`Store` now owns the connection: `Store::from_connection`, `Store::connection` (src/store.rs:152) and the crate docs (\"a caller that keeps its own tables in the same database can make its writes and OpenMLS's commit together\"). The reason given is no longer true.\n\nTrigger: a reader deciding how to persist the mark.\n\nWhat goes wrong: the doc hides that the caller can write the mark in the same transaction as the group state, which is what a caller persisting it needs to know.\n\nWhat I checked: store.rs, and the crate-level limitation in lib.rs, which states the same contract without the stale reason. The contract itself (the caller persists and restores the mark) still holds; decision mimid-1wgh.4.61 settles it.\n\nSuggested fix: drop the reason, and point to `Store::connection` for writing the mark in OpenMLS's transaction.\n\nConfidence: high.\n",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:03.929798115Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:49.874883699Z",
+  "closed_at": "2026-12-11T18:42:49.874883699Z",
+  "close_reason": "Duplicate of mimid-hehk.19",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.240",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:04.067617735Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

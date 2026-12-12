@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.127",
+  "title": "agent-jmap push: revoking an app password leaves its push subscriptions delivering decrypted messages to the revoked device",
+  "description": "Where: crates/mimid-agent-jmap/src/push.rs:88-112 (Stored has no credential), 316-345 (list_push_subscriptions ignores the caller's credential), push_deliver.rs:345-372 (configs).\n\nTrigger: A phone logs in with an app password and registers a PushSubscription with chatPush. The phone is lost and the user revokes its app password (CLI, IRC or AppPassword/set).\n\nWhat goes wrong: Nothing connects a subscription to the credential that made it, and no revocation path touches push rows. Each later message from someone else is still encrypted to the lost phone's keys and pushed with sender, Chat and bodySnippet. It never stops by itself, because expires is not honoured either (mimid-hehk.77). The operator is told the sessions end; the content feed does not. RFC 8620 section 7.2: should the credentials expire or be revoked, \"the push subscription MUST be destroyed by the JMAP server\". PushSubscription/get must also return only subscriptions made with the same credentials; here every app password of the user sees and can destroy all of them.\n\nWhat I checked: Every caller of PushSubscriptions::unregister (a client's destroy and a 404 or 410 only); credentials.rs and app_password.rs, which do nothing with push; the Limitations of push.rs and push_deliver.rs, which do not mention it; crate-jmap's trait documentation, which lists this MUST as the consumer's. No bead tracks it. IRC's webpush rows look to have the same gap (crates/mimid-agent-irc/src/webpush.rs), outside my scope.\n\nSuggested fix: Keep the CredentialId in Stored, drop a subscription on delivery when its credential is no longer active, and delete its rows on the credential-change signal. Scope list, update and destroy to the calling credential. Add a test that a revoked password's subscription gets no further push.\n\nConfidence: high\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:27.788489971Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T06:47:51.817775453Z",
+  "closed_at": "2026-12-12T06:47:51.817775453Z",
+  "close_reason": "Fixed by the mimid-hehk.118 change (same store fix): JMAP push subscriptions dropped when their credential is revoked; /get, update, destroy scoped to the caller's credential.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.127",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:27.857798412Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.194",
+  "title": "mimid-agent-irc conn: a credential revoked while registering still gets the whole burst",
+  "description": "**Where.** crates/mimid-agent-irc/src/conn.rs about 1089-1115.\n\n**Trigger.** A credential is revoked after its SASL login is accepted and before registration ends, which the client controls by holding back `CAP END` for up to `LOGIN_WITHIN` (30 s).\n\n**What goes wrong.** `session.burst(asked)` queues the whole burst (every room, its members, topics, pending invites and the system notices not seen yet) before `is_active(login.id)` is checked. `close` only appends the ERROR line, and the next `flush` writes it all, so a revoked credential still gets the burst. The burst also moves the login's system-notice mark.\n\nThe comment above `credentials.changes()` says a revocation while the connection registers is not missed. It is not missed, but it is acted on after the data is queued.\n\n**What I checked.** The lobby loop does not watch the credential changes; `attach` checks the user, not the credential; `close` does not clear `out`.\n\n**Suggested fix.** Check `is_active` before `burst`.\n\n**Confidence.** High. Low impact: a window of at most 30 s, and no message text in the burst.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:25.459278068Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:25.459278068Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.194",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:25.584511135Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

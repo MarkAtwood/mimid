@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.20",
+  "title": "mls-didwebvh controller: a DidLog cannot be reopened from did.jsonl, so no device can be added or revoked after a restart",
+  "description": "## Where\ncrates/mls-didwebvh/src/controller.rs `DidLog`: built only by `create` and `create_also_known_as`; changed by `append`; `prefix` cuts one already held\n\n## Trigger\nA controller (the program holding the user's update keys) writes a log with `DidLog`, publishes `did_log()`, exits, and later has to add or revoke a device.\n\n## What goes wrong\nThere is no public way to make a `DidLog` from existing `did.jsonl` bytes, so `append` cannot be reached after a restart. Revoking a lost device (draft §Revoking a Device) is the case where that matters, and it normally comes long after the log was created. The caller must replay every past entry with the same inputs, secret update keys included, or write its own entry hashing, JCS and proof code, which is what the module exists to provide. Neither the module docs nor the crate's `# Limitations` say so; the module presents itself as \"the controller side\".\n\n## What I checked\n- `checked(lines)` already does everything needed: it verifies the log and builds the value. It is private.\n- The callers are tests and tools/interop/didwebvh-controller, which build the whole log in one run, so none of them meets this.\n- Bead mimid-1wgh.4.81.5, which built the module, lists witnesses and HTTP publishing as not done, and not this.\n- The agent does not write logs, so mimid's own programs are not affected.\n\n## Suggested fix\nA `DidLog::from_did_log(\u0026[u8]) -\u003e Result\u003cSelf, ControllerError\u003e` over `checked`, so a log with no witness file can be reopened, with a create, reopen, append test. If the module is meant for tests only, say so in `# Limitations` instead.\n\n## Confidence\nHigh that it is missing; medium that it was not intended.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:01.132324751Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:01.132324751Z",
+  "labels": [
+    "review",
+    "api-contract",
+    "underspecified"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.20",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:01.213485118Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

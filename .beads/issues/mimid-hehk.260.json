@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.260",
+  "title": "agent-store save: per-save CPU and memory still grow with the user's whole history (follow-up of hehk.6)",
+  "description": "Follow-up of mimid-hehk.6 (landed: rows built before the shared write turn; idle saves skip it). Remaining: each save still clones the State, rebuilds rows_of, own_blobs and JMAP before_save over the whole history, and Database::saved keeps every row's JSON. Redesign: State keeps a set of changed keys (including writes without a Change, e.g. fill_roles, ext); rows_of/own_blobs/before_save/keep_objects look only at those; Database::saved keeps a hash per row.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T14:00:54.830433735Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T14:00:54.830433735Z",
+  "labels": [
+    "performance",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.260",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T14:00:54.8933219Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

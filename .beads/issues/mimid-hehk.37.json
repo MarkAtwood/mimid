@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.37",
+  "title": "tools/interop/people/mi/build_corpus.py: one mailing list at its cap stops the lists after it from being fetched",
+  "description": "Where: tools/interop/people/mi/build_corpus.py:591-593 (`build_lists`).\n\nTrigger: one list's stored text reaches its share of the byte cap.\n\nWhat goes wrong: the cap branch does `return`, which leaves the loop over LISTS as well as the one over messages. The lists after it get nothing, on this run and every later one, because the first list hits its cap again at the same UID. The cap is divided per list, so one being full should not affect another.\n\nWhat I checked: `last_uid` is not advanced for the message that did not fit, so the next run stops at the same place. The report names only the list that is full.\n\nSuggested fix: leave only the current list's loops, for example by moving the body for one list into a function that returns.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:29.857131784Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:29.857131784Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.37",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:29.922775309Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

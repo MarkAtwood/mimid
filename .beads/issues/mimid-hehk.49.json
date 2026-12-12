@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.49",
+  "title": "server catch-up: the answer has no byte limit, so a backlog over 4 MiB can never be recovered and costs the hub up to 1 GiB",
+  "description": "Where\ncrates/mimid-server/src/hub/catchup.rs:100-127; crates/mimid-server/src/store/log.rs:155 (fanout_since, bounded by rows only); crates/mimid-server/src/peer.rs:190 (response_limit); crates/mimid-server/src/follower/notify.rs (fill and probe always ask for CATCH_UP_LIMIT, 256).\n\nTrigger\nThe fanouts a follower missed add up to more than 4 MiB within the next 256. Five messages of 1 MiB do it, and any member may send them; 256 messages averaging over 16 KiB do too.\n\nWhat goes wrong\nThe hub answers with up to 256 whole fanouts and no byte limit. The requester reads at most MAX_BODY_LEN (4 MiB) and fails with ResponseTooLarge. It asks again with the same limit, so every later probe from that position fails the same way. The backlog is never recovered over HTTP until retention removes it, and then it is reported as lost.\nThe hub also loads, decodes and encodes the whole answer in memory: 256 fanouts of up to about 4 MiB is of the order of 1 GiB for one small request, which an authenticated peer entitled to the room may repeat.\n\nWhat I checked\ndocs/design/mimi-catchup.md section 5 lets a hub return fewer than asked, so a byte limit needs no wire change, and caught_up() already makes the follower ask again. No limit in CatchUpResponse or the store. A room hosted by this provider's own hub is asked in process and is not affected by the reader's cap.\n\nSuggested fix\nStop adding entries once the next would take the answer past MAX_BODY_LEN, and read rows in a stream or with a running length sum. A single fanout is close to the limit itself (request cap plus framing), so always return at least one entry and give the catchUp response a limit that fits one maximal fanout.\n\nConfidence: high on the code path; medium on how common such backlogs are.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:36.495709262Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:36.495709262Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.49",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:36.553724721Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

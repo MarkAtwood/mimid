@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.24",
+  "title": "agent-store sync.rs: BanLifted of an expired ban is lost when the same sync fails to receive",
+  "description": "Where: crates/mimid-agent-store/src/sync.rs:361-367 and 384-386; sync/bans.rs:206-207.\n\nTrigger: a timed ban expires and needs no unban sent (the user has left the room, or the room no longer holds the ban), and the same sync's `agent.receive()` fails, as every sync does while the provider is down. Also an unban that succeeds just before the connection fails.\n\nWhat goes wrong: `expire_bans` removes the Ban record at once and pushes `Change::BanLifted` into the sync's local `changes`. `agent.receive().await?`, or the `?` on `accept_invites`, then returns and drops the Vec. The record is gone, so no later sync makes the Change again, and every front end shows the ban until it reads the records again. `set_invites` has the same exposure only after its own last `?`, so it is safe.\n\nWhat I checked: the success path records `changes` at sync.rs:503; neither early return does. `mirror_bans` compares the room with the records and does not emit for a record already gone.\n\nSuggested fix: `self.record` the changes of `expire_bans` before `receive`. It is the same local Vec as in the finding on dropped syncs, and recording each change as it is made fixes both.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:09.013395125Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:09.013395125Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.24",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:09.083823421Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

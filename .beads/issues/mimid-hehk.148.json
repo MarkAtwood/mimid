@@ -1,0 +1,29 @@
+{
+  "id": "mimid-hehk.148",
+  "title": "mimid-agent-irc listen.rs: the accept loops spin and flood the log when the process is out of file descriptors",
+  "description": "**Where:** crates/mimid-agent-irc/src/listen.rs:646 (TLS) and 662 (plain), `agent_irc_accept_failed`. mimid-hehk.29 (server) and mimid-hehk.121 (agent HTTPS) are the same defect in other loops.\n\n**Trigger:** The process, the agent or mimid-irc, runs out of file descriptors. On a listener bound to more than loopback, anyone who can reach it can cause that by opening connections; accepted IRC connections and IRC TLS handshakes are spawned with no limit that I found.\n\n**What goes wrong:** The connection stays in the listen queue, so accept fails again at once. Each turn writes a WARN, as fast as a worker can go, until a descriptor is free. The disk the log fills is usually the one that holds the state directory.\n\n**What I checked:** tokio does not back off on accept errors. The front-end Unix and plain TCP listeners do pause, with `ACCEPT_ERROR_PAUSE` (frontend_socket/mod.rs:193 and 592, net.rs:151), so the remedy is in the same crate. The IRC loop's error arm only logs and goes round again.\n\n**Suggested fix:** Wait `ACCEPT_ERROR_PAUSE` after a failed accept in both arms, still selecting on stop.\n\n**Confidence:** high on the loop; medium on how easily a remote party reaches the descriptor limit\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:45.341570116Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:48.71832421Z",
+  "closed_at": "2026-12-11T18:42:48.71832421Z",
+  "close_reason": "Duplicate of mimid-hehk.123",
+  "labels": [
+    "review",
+    "correctness",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.148",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:45.44921993Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

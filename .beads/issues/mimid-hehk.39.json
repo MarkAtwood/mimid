@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.39",
+  "title": "AGENTS.md crate map: no rows for mimid-agent-core and mimid-agent-jmap, and its dependency rule does not match the table",
+  "description": "Where: AGENTS.md, the \"Crate map\" section (the table starts near line 66).\n\nTrigger: an agent or reviewer checks a change to either crate against the table.\n\nWhat goes wrong: both crates are workspace members and README.md lists them, but the table has no row for them, so neither has an \"Owns\" or a \"Must not\" rule. mimid-agent-core is the larger gap: it holds the MLS state and the outbox that the mimid-agent row still claims. Also, \"Dependencies point down this table, never up\" is not true as written in either direction: mimi-protocol depends on mimi-mls, above it, and mimid-frontend-ctest has dev-dependencies on crates below it.\n\nWhat I checked: every manifest under crates/. I found no dependency cycle or wrong edge; the text is what is out of date.\n\nSuggested fix: add the two rows, move the outbox and MLS text to mimid-agent-core's, and state the rule as \"a crate depends only on rows above it\", reordering if needed.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:30.241649261Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:30.241649261Z",
+  "labels": [
+    "review",
+    "workspace-api",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.39",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:30.303025362Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

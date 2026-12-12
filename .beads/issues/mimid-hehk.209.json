@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.209",
+  "title": "clients/c mfe_conn_next: after MFE_ENOMEM the frame is lost and the connection goes on",
+  "description": "Where: clients/c/src/conn.c:532-548.\n\nTrigger: An allocation fails while a received frame is decoded or matched.\n\nWhat goes wrong: The frame has been taken from the buffer and is freed, but the state becomes ST_FAILED only for MFE_EPROTO. The next call reads the following frame, so a Changed or an Answer is missed without a sign and the caller's mirror is wrong from then on.\n\nWhat I checked: mimidfe.h says a connection is unusable after an error; the code does not enforce it for this one.\n\nSuggested fix: Set ST_FAILED on every error after mfe_frames_next has given a frame.\n\nConfidence: high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:38.669435482Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:38.669435482Z",
+  "labels": [
+    "review",
+    "c-standards",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.209",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:38.817339904Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

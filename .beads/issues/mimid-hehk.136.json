@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.136",
+  "title": "mimid-server, mimi-mls, mls-didwebvh: causes dropped from errors, so a bad PEM file and a missing one read the same",
+  "description": "**The rule.** error-handling-in-rust asks that an error keep its cause as a source. These drop it with `map_err(|_| ...)`, or flatten it to a `String`, though nothing about secrecy calls for that.\n\n**The one that misleads an operator.** `crates/mimid-server/src/provider_auth/pkix.rs:116`: `PkixConfigError::Pem { path }` discards the PEM reader's error, so a missing file, a permission error, malformed PEM and a file with no certificate (`:119`) all read the same at startup. `TlsError::Pem` (`tls.rs:184`) does the same job and keeps its source.\n```rust\n.map_err(|_| PkixConfigError::Pem { path: path.to_owned() })?\n.map_err(|source| PkixConfigError::Pem { path: path.to_owned(), source })?\n```\nThe empty-file case then needs its own variant.\n\n**Random-generator failures dropped (mimid-server).** `HubError::KeyGeneration` (`hub/keys.rs:55,135,136,140`, `hub/group_info.rs:189`), `StoreError::Random` and `AccountStoreError::Random` (`store/blobs.rs:150`, `store/accounts.rs:206,264,267,501`), `httpsig::Error::Random` (`provider_auth.rs:1175`).\n\n**Flattened to a String.** mimi-mls: `ChainProblem::Untrusted` (`x509.rs:199,582`). mls-didwebvh: `IJsonError` (`json.rs:128,142`). mimid-server: `TxtLookupError::Failed` (`provider_auth/dns.rs:80,136,177`), `Refusal::CertificatePath` (`provider_auth/dane.rs`, `provider_auth/pkix.rs:202`).\n\n**Counted** by grep for `map_err(|_|` and `to_string()` in error constructors over non-test code, then reading each. Left out on purpose: `tls_codec::Error`'s own String variants (the dependency's type); cryptographic failures collapsed to one variant; parsers whose variant already says what was wrong.\n\n**Fix.** The PEM case is mechanical and worth doing alone. The rest needs judgement: some of these types derive `Clone` and `PartialEq`, which a source may not allow.\n\n**Confidence.** High for PEM; the rest is hygiene.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:34.91791708Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:34.91791708Z",
+  "labels": [
+    "review",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.136",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:34.991854306Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

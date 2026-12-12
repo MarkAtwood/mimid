@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.137",
+  "title": "agent reload: a user started during a REHASH keeps the old invites setting until restart",
+  "description": "**Where:** crates/mimid-agent/src/daemon.rs `Roster::build` (reads `reload.invites().await` first) and `try_attach` (pushes the store to `stores` last); crates/mimid-agent/src/reload.rs `reload`.\n\n**Trigger:** `invites` is changed and REHASH or SIGHUP is sent while `users add` or `users enable` is between those two steps. Opening the store's database and attaching lie between, so it is a window of real work rather than instructions.\n\n**What goes wrong:** the reload sets the policy on every store in `stores`, records the new value as running and reports it applied. The user being started was not in the list and keeps the old value. Later reloads see no difference and do nothing. Tightening `invites` from `any` to `from-allowed` so leaves one user still joining rooms from strangers until a restart, while REHASH said it was in use.\n\n**What I checked:** `reload` holds its own `running` mutex, not the Roster's, and `build` releases it at once. Nothing sets the policy again after `attach`.\n\n**Suggested fix:** after the store is in `stores`, read `reload.invites()` again and set it; or have the reload take the Roster's lock.\n\n**Confidence:** high for the race, low likelihood.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:35.66385171Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:35.66385171Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.137",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:35.733609792Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

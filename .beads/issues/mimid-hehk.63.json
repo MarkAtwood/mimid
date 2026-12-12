@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.63",
+  "title": "server: the nonce cache and the peer-observation table are sized for configured peers, but with DNS keys any domain owner can fill them",
+  "description": "**Where:** crates/mimid-server/src/provider_auth/nonce.rs:11-17 and 24-26 (`MAX_NONCES`); crates/mimid-server/src/store/peer_observation.rs:8-13 (`MAX_OBSERVED_PEERS`).\n\n**Trigger:** DNS keys are accepted (`dns_keys`). Someone who owns one domain publishes keys under many names of it and sends signed requests from each.\n\n**What goes wrong:** both limits are argued from a small, trusted set of peers. nonce.rs says entries \"come from keys this server trusts\"; peer_observation.rs says their number \"is the configured peers times the catalogue\". With DNS keys, `check` itself notes \"a provider with a DNS key can be anyone\".\n- Nonces: the cache is one for all providers and is recorded before admission. 65,536 signed requests inside the window evict the oldest entries of other providers, and a captured request from one of them can then be replayed while its `created` is still accepted: another KeyPackage is consumed.\n- Observations: 1024 names that are each seen doing something recorded fill the table. A genuine peer seen first after that gets no row, and its franking pin is kept in memory only, so after a restart `learn` accepts unfranked messages from it again.\n\n**What I checked:** the nonce module does say that eviction \"can only let an old replay through\", and the pin's loss is logged. What is not stated is that a stranger can cause both. A replay also needs a copy of the signed request, which TLS protects, so the first effect is mostly a weakened second line of defence.\n\n**Suggested fix:** bound nonces per provider, evicting from the provider that holds most, and let configured peers have rows whatever the table holds. At least correct the two comments.\n\n**Confidence:** high on the code; low on practical impact.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:48.920534493Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:48.920534493Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.63",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:48.978875598Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

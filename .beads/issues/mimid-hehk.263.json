@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.263",
+  "title": "Decide: show users the daemon could not start; retry or keep enabled? (from hehk.101)",
+  "description": "From mimid-hehk.101 (landed): Daemon::start now starts the users it can and logs agent_user_not_started for the rest (Daemon::not_started). 1) users list reads only database rows, so a not-started user still shows enabled; show the daemon's running set (new operator endpoint or a status the daemon writes)? 2) No automatic retry: users enable or a restart. An enable whose start fails disables the user (existing behaviour); should a user that was enabled but failed at start stay enabled instead? 3) WrongUser at start still stops the whole daemon per multi-user-agent.md §5; confirm.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T15:46:20.763653093Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T15:46:20.763653093Z",
+  "labels": [
+    "human",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.263",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T15:46:20.837246082Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

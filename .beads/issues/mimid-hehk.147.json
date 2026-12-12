@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.147",
+  "title": "agent core stream: a blocked write stops the keepalive, so a dead connection is noticed only when TCP gives up",
+  "description": "**Where:** crates/mimid-agent-core/src/stream.rs, the writer task (458-497) and `Connection::call` (606-617).\n\n**Trigger:** the network path to the provider goes dead (no RST) while the socket's send buffer is full or fills, for example during an attachment upload.\n\n**What goes wrong:** `sink.send(...).await` runs inside the arm of the `select!`, so while a write is blocked the keepalive prober is not polled and never declares the connection dead. A request's timeout does not close the connection either. Each request then fails after 30 s, with the agent's lock held where the caller holds it, until the kernel gives up the TCP connection, which can take about 15 minutes. `self.out.send(...)` has no timeout at all once the queue is full. The keepalive is there to notice this within two probes.\n\n**What I checked:** nothing else in the module sets `alive` false for a silent peer. The Limitations mention only a provider that states no keepalive pair. mimid-hehk.27 is the same mistake at the server's end, in other code.\n\n**Suggested fix:** bound each write by the idle tolerance, and end the connection when it passes.\n\n**Confidence:** medium-high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:44.45411251Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:44.45411251Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.147",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:44.582369316Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

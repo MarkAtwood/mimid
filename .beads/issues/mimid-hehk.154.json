@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.154",
+  "title": "server chat_set, local get_user: stored JSON that does not parse is not reported",
+  "description": "**Where.**\n- `crates/mimid-server/src/stream/ops/chat_set.rs:89`, `change()`: a stored `privateMetadata` that does not parse gives `Refusal::new(\"serverFail\")` with the parse error dropped and nothing logged here. `:100` does the same for a failed encode.\n- `crates/mimid-server/src/local.rs:702`, `get_user`: stored attributes that do not parse are shown as `{}` with a 200.\n\n**Trigger.** A row damaged or hand-edited. The code's own comment says \"The schema stores only JSON objects\", so this is corruption, not input.\n\n**What goes wrong.** In the first, the user is refused every change to that Chat and the operator has no line saying why; the refusal does not name the row. In the second, the operator is told that the user has no attributes. Setting one for the same user then fails with `StoreError::Corrupt(\"an account's attributes are not a JSON object\")` (`store/accounts.rs`, `set_attribute`), so the two commands disagree.\n\n**What I checked.** `server_fail`, used by the neighbouring operations, logs the error and gives the same answer to the client. No data is overwritten in either case.\n\n**Suggested fix.** Return the failure through `server_fail` in `chat_set.rs`, and as `StoreError::Corrupt` through `store_failure` in `get_user`.\n\n**Confidence.** High for the code path; it needs a corrupt row, so severity is low.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:49.232059134Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:49.232059134Z",
+  "labels": [
+    "review",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.154",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:49.307173169Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.153",
+  "title": "agent-jmap persist: membership changes made while JMAP was off leave Chat.members wrong after it is on again",
+  "description": "Where: crates/mimid-agent-jmap/src/persist.rs:126-143 (seed, Kept) and 183-260; render.rs Render::room, which renders no members.\n\nTrigger: Run with [jmap] on, then with it off (an IRC-only run) while people join, leave or are removed or change role, then on again.\n\nWhat goes wrong: Render::room leaves members out, so the whole list lives in ext[\"jmap\"] from the last save with JMAP on. At the next start it is laid over the record unchanged. Someone removed meanwhile is still shown as a member, someone added is missing, and roles are old, until some later change of that room. crate-jmap also judges the owner's admin authority and push membership from this list, so moderation may be refused or offered wrongly. A queued send has the same problem: deliveryState \"pending\" is kept in ext, and if the hub took the message during the JMAP-off run it reads pending for good.\n\nWhat I checked: docs/design/agent-frontends.md section 7.11 says records with ext[\"jmap\"] keep their exact rendering; it does not mention that record changes made while JMAP was off are then hidden. Nothing in load_records compares with the record, and Store::sync publishes a RoomChanged only for an event or a record that differs. tests/jmap_seed.rs covers only records made while JMAP was off, not ones changed then. name, edits and reactions are safe, being rendered from the record.\n\nSuggested fix: In seed_records, after laying ext over, recompute a group Chat's members with Render::members(room, kept members) and a Message's delivery fields from the record.\n\nConfidence: high\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:48.991287094Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:48.991287094Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.153",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:49.084768064Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

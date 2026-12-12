@@ -1,0 +1,4 @@
+{"id":"01a26668-188f-7653-83bd-6dfbba8b83d3","issue_id":"mimid-hehk.127","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:40:27.791415209Z"}
+{"id":"01a26668-1892-72aa-bd6a-b3164f0e9907","issue_id":"mimid-hehk.127","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:40:27.794175144Z"}
+{"id":"01a26668-1894-7d3b-bed0-b4576584b796","issue_id":"mimid-hehk.127","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:40:27.796867589Z"}
+{"id":"01a26902-0d0e-7e2b-8457-b74bdce7825f","issue_id":"mimid-hehk.127","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed by the mimid-hehk.118 change (same store fix): JMAP push subscriptions dropped when their credential is revoked; /get, update, destroy scoped to the caller's credential.","created_at":"2026-12-12T06:47:51.822929533Z"}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.188",
+  "title": "mimid-agent-irc names: a room forgotten while mimid-irc was away keeps its channel name, and JOIN of it is silent",
+  "description": "**Where.** crates/mimid-agent-irc/src/names.rs `Names::load` (706) and `Names::prune` (about 1112); listen.rs `RemoteNames::on_reload` (about 213). Out of process only.\n\n**Trigger.** mimid-irc loses its connection to the agent, a room is forgotten meanwhile, and the mirror is loaded again. Later the user types `/join` with that room's old channel name.\n\n**What goes wrong.** Bead mimid-wmdj.1.12 drops the forgotten room's rows from `irc.sqlite`, but not its entries in the in-memory `channels` and `rooms`: `load` only adds and `prune` touches only the name store. `join_one` then finds the key with `room_of`, calls `show_room`, which finds no such room and no view, and returns. The client gets no JOIN and no error, and the name cannot be used for a new room until mimid-irc restarts. The live path (`Change::RoomForgotten` to `room_forgotten`) does clear the maps.\n\n**What I checked.** `load`, `prune`, `room_forgotten`, `join_one`, `show_room`; tests/irc_names_prune.rs is about the database rows.\n\n**Suggested fix.** In `prune`, call `room_forgotten` (and `person_forgotten`) for each key in memory that is neither in the load nor in the state.\n\n**Confidence.** High on the code; the trigger is rare.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:19.816892621Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:19.816892621Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.188",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:19.907352312Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

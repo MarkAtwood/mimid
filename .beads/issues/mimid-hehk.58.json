@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.58",
+  "title": "server delete_account: rooms_left counts every open room on the provider, not the deleted user's",
+  "description": "**Where:** crates/mimid-server/src/store/accounts.rs:1108-1112 and 1053-1055.\n\n**Trigger:** every `mimid admin delete-user`.\n\n**What goes wrong:** `rooms_left` is documented as \"Rooms this provider still hosts that the user was in\". The query is `SELECT count(*) FROM room WHERE closed_at IS NULL`, every open room on the provider, whoever is in it. The admin answer gives it as `left.hostedRooms`. The handler's comment says this is \"the part an operator has to act on separately\": on a provider with 40 rooms, deleting a user who was in none reports 40 rooms to clean up.\n\n**What I checked:** the value reaches the JSON unchanged (local.rs `delete_user`). docs/operating.md names the field without defining it.\n\n**Suggested fix:** count the open hosted rooms joined to `follower_member` for this user with `left_at IS NULL`, taken before anything is deleted, with a test that has a room the user is not in.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:47.933521544Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:47.933521544Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.58",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:48.011871006Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

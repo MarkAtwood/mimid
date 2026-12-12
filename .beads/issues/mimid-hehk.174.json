@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.174",
+  "title": "mimid-agent, agent-store tests: messages race their own expiry time and seven suites assert short time bounds, so they fail or hang under load",
+  "description": "Skill rule (test-quality): report tests that \"add avoidable flakiness\". AGENTS.md: \"Tests wait on events, never on clocks\"; .config/nextest.toml: \"Nothing in the suite is timed against it\" (load).\n\n## Where\nExpiry races. A message must reach bob before its own `senderExpiresAt`, a few seconds away and cut down to the second:\n- mimid-agent/tests/disappearing.rs:152 (6 s, two more messages posted first), :244 (4 s, `a_deletion_due_while_stopped_happens_at_start`), :276 (5 s, `across_two_providers`)\n- mimid-agent-store/tests/expiry.rs:803 (1.2 s, `a_wait_for_a_message_past_its_time_fails`)\n\nUpper bounds on elapsed time:\n- mimid-agent/tests/jmap_network.rs:474: a whole HTTP exchange in under `FIRST_DELAY`, 1 s\n- mimid-agent-store/tests/groundwork.rs:1404: `join_within(200 ms)` must abort only the sync loop, so the expiry loop must have been scheduled and ended within 200 ms\n- mimid-agent/tests/push.rs:223 and :282, 30 s; frontend_client.rs:478, 5 s\n- `ANSWERS_WITHIN`, 10 s: mimid-agent-core/tests/provider_handle.rs:25, mimid-agent-store/tests/provider_lists.rs:370 and attachments_unlocked.rs:47. The same waits elsewhere use 60 to 300 s.\n\nCounted by reading every `timeout(`, `elapsed()` and `now_ms() +` in the test directories of the crates in scope.\n\n## Trigger\nA loaded machine. The nextest configuration says load near 150 has been seen.\n\n## What goes wrong\n- disappearing.rs: a message that arrives past its time is never stored, so `message(..)` waits on `until_probe`, which has no bound, until nextest kills the test after ten minutes. The failure names no cause. 4 s cut to the second leaves 3 to 4 s for an encrypt, a fanout, a sync and a JMAP read; 5 s leaves 4 to 5 s across two providers.\n- expiry.rs:803: if the send itself is late it fails with other words, and `should_panic(expected = ..)` fails.\n- The bounds fail with nothing wrong in the code.\n\n## What I checked\nThis race was fixed in mimid-agent-store's other expiry tests (closed beads mimid-1wgh.177.1.33, mimid-1wgh.177.1.36 and mimid-67e0.4); expiry.rs:492 now measures how long a send takes and scales the deadline. The fix did not reach these tests. They are not mimid-ufw7, mimid-x7bc, mimid-ceii or mimid-m9zy. mimid-test-rules does not see them, because it looks for `sleep`.\n\n## Suggested fix\n- disappearing.rs: give the first test a time far ahead and drive the deletion with the store's `expire_due(now)`, or measure and scale as expiry.rs:492 does. For the test with bob stopped, scale the deadline the same way, and make the wait for the message fail when its time has passed, as `sync_until_stored` does.\n- expiry.rs:803: scale as its sibling does.\n- jmap_network.rs: assert on the limiter's answer, not the clock.\n- The rest: one named bound of 60 s or more, used only to turn a hang into a message.\n\nBefore: `let at = from_now(4_000);`\nAfter: `let at = from_now((4 * took).max(4_000));`, with `took` measured on a message already sent.\n\nNeeds judgement for disappearing.rs; the others are mechanical.\n\n## Confidence\nHigh on the race. I ran nothing, so how often it fails is not known.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:07.133735752Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:07.133735752Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.174",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:07.264885063Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

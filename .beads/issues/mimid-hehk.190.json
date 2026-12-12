@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.190",
+  "title": "agent-core use_did_webvh_credential: a failed save keeps the new log in memory, so a retry says unchanged and never offers it, though documented as nothing changed",
+  "description": "Where: crates/mimid-agent-core/src/agent.rs:1950 (doc), 1983 (`Agent::use_did_webvh_credential`); the same code shape and promise at 4285 (`refresh_did_webvh_log`).\n\nTrigger: the controller publishes a new did:webvh log (for example one that revokes a device), and `save_now()` fails, for instance because the disk is full.\n\nWhat goes wrong: the doc says \"[`AgentError::State`] if it cannot be saved. Nothing is changed then.\" By then `identity.set_did_webvh_credential(..)` has run and `state.did_webvh_credential` is set in memory; neither is put back. A caller that retries with the same log, as the doc invites, compares it with the identity's credential, finds it equal and returns `unchanged: true`. The log is then never offered to the rooms by this path, so the Commits with the record change and the Removes of the revoked devices are not sent. A revoked device stays a member.\nAlso: the second `save_now()`, at the end, can fail after Commits went out, which is not \"nothing changed\"; and a failed save is `AgentError::Database`, not `State` (see `Agent::save`, 7211).\n\nWhat I checked: read both bodies and `save`. No rollback. A later Commit of this device's for another reason may carry the new leaf, which limits how long it lasts; a restart before a successful save goes back to the old credential, and then the log is taken properly.\n\nSuggested fix: restore the previous credential in both places when the first save fails, or make `unchanged` depend on the saved credential. Then correct the doc: what holds after a failed first save, what holds after a failed last one, and the `Database` variant. Regression test: fail the save, retry, require an offer.\n\nConfidence: high on the code path; medium on the effect in practice.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:21.509098387Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:21.509098387Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.190",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:21.587242272Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

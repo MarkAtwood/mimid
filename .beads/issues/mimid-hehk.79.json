@@ -1,0 +1,29 @@
+{
+  "id": "mimid-hehk.79",
+  "title": "agent-store dump.rs: dump --to over an existing file keeps its mode, so key material can stay world-readable",
+  "description": "Where: crates/mimid-agent-store/src/dump.rs:401-414 `create`, which opens with `.create(true).truncate(true).mode(0o600)`.\n\nTrigger: the operator exports a table holding key material to a path that already exists with a looser mode, e.g. a second `mimid-agent \u003cconfig\u003e dump \u003ctable\u003e --to keys.json` over a file once copied or made under umask 022, or a file or symlink another user put in a shared directory such as /tmp.\n\nWhat goes wrong: `mode` applies only when the file is made. An existing 0644 file is truncated and filled with the agent's private keys and stays world-readable; one owned by another user is theirs to read; a symlink is followed. The comment promises the opposite: \"A new file at `path`, readable by its owner alone, since a dump may carry key material\". The key-material gate exists so that keys land only in a private file.\n\nWhat I checked: no later set_permissions or fstat. The server's `dump --to` has the same fault: mimid-hehk.61. `local_ca::write_secret` sets the mode on an existing file, so the right pattern is in the tree. A symlink in a sticky /tmp owned by someone else is refused by `fs.protected_symlinks` where that is on (most distributions); an existing loose file is not covered by it.\n\nSuggested fix: `create_new(true)` and an error naming the file if it exists, which is also what the comment says; or write a temporary file 0600 beside it and rename. A test with an existing 0644 file.\n\nConfidence: high.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:09.73079902Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:15.844524168Z",
+  "closed_at": "2026-12-11T18:42:15.844524168Z",
+  "close_reason": "Duplicate of mimid-hehk.72",
+  "labels": [
+    "review",
+    "crypto-security",
+    "storage"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.79",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:09.801738585Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

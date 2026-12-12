@@ -1,0 +1,30 @@
+{
+  "id": "mimid-hehk.114",
+  "title": "agent core join_now: a Welcome naming a room the user is in replaces that room's group",
+  "description": "**Where:** crates/mimid-agent-core/src/agent.rs `join_now` (3415-3486), `room_of_group` (9854-9868).\n\n**Trigger:** a hostile provider or peer that knows the URI of a room the user is in, and whose Welcome is joined: accepted by the user, let in by the `invites` policy (default `from-allowed`, so the inviter must be an allowed contact; `any` needs nothing), declined by the user (`decline_invite` also runs `join_now`), or a call Welcome naming a parent room the user is in, which crates/mimid-agent-store/src/sync.rs (640-655) joins whatever the policy is.\n\n**What goes wrong:** the room is taken from the group's own `room_metadata.room_uri`, in preference to the roomId of the Chat the Welcome came in. The two are not compared, and nothing checks whether this device already holds that room with another group. `members.insert(room, member)` and `rooms.insert(room, Active)` then replace the existing room's group. The attacker's group speaks as the victim's existing room: its members and messages appear there. The real group's messages no longer reach a live member, and messages the user sends to the room are encrypted to the attacker's group. `group_rooms` then maps two group IDs to one room, and after a restart `load_members` picks one by the order of the hex IDs.\n\n**What I checked:** the external-join path has the check that is missing here (`check_external_join`, room_uri must be the room asked for). Decision mimid-1wgh.351 makes an honest hub enforce room_uri, but a hostile hub does not, and the user's own provider cannot see it inside the encrypted Welcome. `accept_invites` in the store has no such check. OpenMLS refuses only a duplicate group ID, and this one differs.\n\n**Suggested fix:** after the join and inside the transaction, refuse the Welcome (drop the invite, `Event::Problem`) when room_uri and the Chat's room are both present and differ, or when the room is already held with another group ID.\n\n**Confidence:** high on the code; not run.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:14.972975857Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T03:43:56.768457221Z",
+  "started_at": "2026-12-12T03:06:23.704910195Z",
+  "closed_at": "2026-12-12T03:43:56.768457221Z",
+  "close_reason": "Fixed: join_now refuses a Welcome whose room_uri differs from its Chat's room or whose room is held under another group; decline no longer deletes the real group. Merged into main.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.114",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:15.039780486Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

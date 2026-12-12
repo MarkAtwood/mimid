@@ -1,0 +1,30 @@
+{
+  "id": "mimid-hehk.109",
+  "title": "agent-store service/moderation.rs ban_word: a ban reason whose first word ends in a non-ASCII letter panics, and drops the IRC connection",
+  "description": "**Where.** `crates/mimid-agent-store/src/service/moderation.rs:83` (`ban_word`), called by `service::parse` at `crates/mimid-agent-store/src/service.rs:1078`.\n\n```rust\nlet shaped = word.len() \u003e= 2\n    \u0026\u0026 word[..word.len() - 1].bytes().all(|b| b.is_ascii_digit())\n```\n\n**Trigger.** The user sends the service a `ban` whose reason has a first word ending in a non-ASCII character: `ban #room bob café`, `ban #room bob «spam»`, `ban #room bob スパム`. `word.len() - 1` is then inside a character, and the string slice panics. It needs no peer and no unusual configuration, only a user who does not write in ASCII. (A word that has the non-ASCII character elsewhere, such as `naïve`, is fine.)\n\n**What goes wrong.** The ban is not made and nothing says why. The slice is evaluated before the digits check, so every such word panics.\n- IRC in the agent's process (`mimid-agent-irc/src/service.rs:203`) and out of it (`:336`, which parses before it asks the agent): the panic ends the connection's task, so the user is disconnected.\n- JMAP system Chat (`mimid-agent-jmap/src/command.rs:267`): the request is recorded first (`backend.rs`, `system_command`), then the handler panics, so the Message is kept with no answer and the HTTP request gets no response.\n- Front-end protocol `Service` (`service.rs:1822`): the request's task panics and the front end waits for an answer that never comes (filed separately: the panicked request is neither answered nor logged).\n\nThis is also a breach of the AGENTS.md rule against panics on a path socket input can reach. The lint-style search for `unwrap` and `expect` does not see it, because it is a slice.\n\n**What I checked.** `service::parse` limits the length of the text only. `words.next()` yields whole `str` words with no ASCII check. The tests at `service/tests.rs:606-642` have ASCII words only. No `catch_unwind` is on any of the three paths. I also read every other string slice in the nine agent-side crates that takes text from a client or peer: the others cut on a character boundary, or check `is_ascii` first, except `groups.rs` `decode_hex`, which is filed separately.\n\n**Suggested fix.** Work on bytes, which needs no boundary: `matches!(word.as_bytes().split_last(), Some((unit, digits)) if !digits.is_empty() \u0026\u0026 digits.iter().all(u8::is_ascii_digit) \u0026\u0026 b\"smhdwSMHDW\".contains(unit))`. Regression test first: `ban #c bob café` parses as a ban with reason `café`.\n\n**Confidence:** high (by reading; not run, as the review is read-only).\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:10.037292644Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:55.013393454Z",
+  "closed_at": "2026-12-11T18:41:55.013393454Z",
+  "close_reason": "Duplicate of mimid-hehk.64",
+  "labels": [
+    "review",
+    "correctness",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.109",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:10.1134157Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

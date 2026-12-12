@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.184",
+  "title": "agent http.rs download: a user can fetch another user's blob by its id",
+  "description": "**Where:** crates/mimid-agent/src/http.rs `download` (about 1676-1693).\n\n**Trigger:** in an agent of several users, one user asks `/jmap/download/\u003cown account\u003e/\u003cblobId\u003e/x` with the id of a blob only another user's records name.\n\n**What goes wrong:** the account is checked but the blob is not: `blobs.get(\u0026blob_id)` reads the one directory all users share. The module's documentation says \"any other account or blob is 404\", and multi-user-agent.md §2.3 keeps `blob_refs(user_id, hash)` to say whose a blob is. The id is the SHA-256 of the content, so it cannot be guessed. What it gives is an answer to \"does anyone here hold this exact file\", and the content of any blob whose id leaks (a log, a screenshot, a `do messages` output).\n\n**What I checked:** the dispatcher's isolation does not cover this route. tests/tenant_canary.rs checks references and rows, not a cross-user download. No decision or Limitation records the choice.\n\n**Suggested fix:** answer 404 unless the user's records or their own recent uploads name the blob; or record in §2.3 that the hash is the capability.\n\n**Confidence:** high on the behaviour; the severity is low.\n",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:15.357320156Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:49.010035183Z",
+  "closed_at": "2026-12-11T18:42:49.010035183Z",
+  "close_reason": "Duplicate of mimid-hehk.67",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.184",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:15.473967424Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

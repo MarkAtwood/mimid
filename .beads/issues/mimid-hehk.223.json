@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.223",
+  "title": "agent crates: some doc comments tell the code's history in place of the contract",
+  "description": "Skill (api-documentation-quality): \"Document observable behavior, not implementation details\"; docs state the present contract, and history belongs in the commit or the bead (AGENTS.md \"One home per rule\" says why a reading won goes in a decision bead).\n\nMost docs in these crates give a bead id and move on, which is fine. A few spend the caller's time on what the code used to do. Found by searching the docs for \"used to\", \"no longer\", \"before bead\", \"was ... until\" and \"Mark 20\", then reading; so this is a sample, and not a full count.\n\n- mimid-agent-store/src/action.rs:931 `start_call_with`\n- mimid-agent-store/src/db.rs:156 `SCHEMA_VERSION`: a changelog of every version\n- mimid-agent-store/src/action.rs:1159 `reveal_direct` (private)\n- mimid-agent-jmap/src/render.rs:320 `new_call`: \"the announcement that used to carry them is gone\"\n- mimid-agent-core/src/agent.rs:7160 `rekey`, 7239 `in_transaction` (private)\n- mimid-agent-core/src/state.rs:59 `DATABASE_FILE`: \"It was `agent.sqlite` until ...\"\n\nBefore (start_call_with, whose contract is the last sentence only):\n    /// NOTHING IS ANNOUNCED. Starting a call used to post a message into\n    /// the parent chat, carrying the call room's URI, media kinds and\n    /// subject in a private-use mimi-content extension, so that ... Mark\n    /// removed it 2026-11-25 as machinery out of proportion to its job. So\n    /// the only trace of a call outside its own room is the MLS invite ...\nAfter:\n    /// Nothing is posted in the parent chat: the only trace of a call\n    /// outside its own room is the MLS invite into that room (decision\n    /// mimid-1wgh.128).\n\nFix: needs light judgement; keep any sentence that says what an old database or client will meet (`DATABASE_FILE` and `SCHEMA_VERSION` may need one).\n\nConfidence: high on the places, and it is a matter of taste how far to go.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:51.776208358Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:51.776208358Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.223",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:51.862435837Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

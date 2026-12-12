@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.222",
+  "title": "docs/agent.md and mimid-agent rustdoc: say HTTP Basic takes any username, but an app password with another username is refused",
+  "description": "**Where**\n\n- docs/agent.md:531: \"`Authorization: Basic \u003cbase64(any-username:credential)\u003e`, where the credential is the agent token or an app password. With Basic the username is ignored: the agent serves one user, so the secret alone picks the credential\".\n- crates/mimid-agent/src/lib.rs:92-96: \"every request, on every path, must carry a credential ... or `Authorization: Basic \u003cbase64(any-username:secret)\u003e`\".\n\n**Trigger**\n\nA user sets up a \"username and password\" client from docs/agent.md, with an app password and any username of their choice.\n\n**What goes wrong**\n\nThe login is refused with 401. With an app password, a Basic username that is not empty must be the user's name, octet for octet: `username_is` in crates/mimid-agent-store/src/credentials.rs:449, called by `Logins::check_plain` and `Logins::check_bearer`. The 401 gives no reason, and each try counts against the source in `credentials::limits`, so retrying makes it slower. The statement is true only for the agent token.\n\nThe rustdoc sentence is also wrong about \"every path\": attachment links are checked by their MAC, `/jmap/ws` can take a ticket, and the `/mimid/ca` pages take no credential (AGENTS.md, security table).\n\n**What I checked**\n\n- The header docs of crates/mimid-agent/src/http.rs and AGENTS.md state the real rule, so this is not an intended change of behaviour.\n- docs/design/frontend-auth.md §3.5 and §4.2 also begin with \"any username\", but each is followed by an \"as built since bead mimid-vc8m.5\" correction, so those are fine.\n- No test or other code path accepts another name with an app password. tests/front_end_auth.rs:228 covers the agent token only.\n\n**Suggested fix**\n\nIn both places: with an app password `\u003cname\u003e.\u003csecret\u003e`, the username is `\u003cname\u003e` or empty; with the agent token it is not compared. Drop \"the agent serves one user\". Mechanical.\n\n**Confidence:** high.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:51.016431435Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:43:14.24962619Z",
+  "closed_at": "2026-12-11T18:43:14.24962619Z",
+  "close_reason": "Duplicate of mimid-hehk.212 item 1",
+  "labels": [
+    "review",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.222",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:51.120494792Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

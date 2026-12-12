@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.208",
+  "title": "agent store: no index of a room's messages, so a history page, a read mark and each CHATHISTORY target walk every message of every room",
+  "description": "**Where:** crates/mimid-agent-store/src/history.rs:120-130 (`page`), mimid-agent-irc/src/history.rs:358-404 (`targets`), mimid-agent-irc/src/markread.rs:104-112, mimid-agent-store/src/self_state/queue.rs:163-172 (`read_op`), self_state/apply.rs:318-332 (`apply_read`), self_state/migrate.rs:152, expiry.rs:368 and :381. The missing index: `Indexes` in mimid-agent-store/src/state.rs:143.\n\n**Trigger:** ordinary use of a client with a long history. Goguma sends `CHATHISTORY TARGETS` and one `CHATHISTORY` per target at every connect, and `MARKREAD` as the user reads.\n\n**What goes wrong:** `State` has no index from a room to its messages, so each of these walks every message of every room. `page` also sorts all the room's messages to return one page, or one message. `targets` calls `page` once per room, so one TARGETS costs rooms times all messages, and each call holds the store's state lock, which the sync and the other front ends need. The `# Limitations` entry of history.rs says \"every message of the room looked at once per page\", which understates it: it is every message the agent keeps.\n\nSize at which it hurts (estimated from the code, not measured): 50 rooms and 100,000 messages make 5 million record visits for one TARGETS, some hundreds of milliseconds at each phone reconnect. A few thousand messages do not show.\n\n**What I checked:** the callers of `Store::history`; that no front end caches the latest message of a room; `read_op` is called for each read mark when reads are shared, and by `migrate` once per read position. mimid-hehk.6 is about saves, not reads.\n\n**Suggested fix:** one `BTreeMap\u003c(room key, accepted_at, seq), message key\u003e` in `Indexes`, kept where `message_of_ref` is kept. `page`, `targets`, `read_op` and `apply_read` become range reads. Correct the Limitations entry if it is left as it is.\n\n**Confidence:** high on the complexity, medium on the timings.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:38.258640759Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:38.258640759Z",
+  "labels": [
+    "review",
+    "efficiency"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.208",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:38.39798355Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

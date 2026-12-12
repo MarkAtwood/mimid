@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.76",
+  "title": "agent-store tickets: one user can use up the WebSocket tickets of every user on the agent",
+  "description": "Where: crates/mimid-agent-store/src/credentials/tickets.rs:64-68 (`MAX_TICKETS`) and `mint`; the route is mimid-agent/src/http.rs:1465 (`post_ws_ticket`).\n\nTrigger: an agent with several users where one user's browser client mints tickets in a loop without using them (a reconnect loop that fails after the mint, or a hostile user). 64 mints in 30 seconds are enough.\n\nWhat goes wrong: the 64 tickets are the whole agent's. While they are outstanding every other user's mint is answered 429, so no browser of theirs can open the JMAP WebSocket, for as long as the loop runs. The value is justified by one user's devices (\"every one of MAX_ACTIVE devices reconnecting at once\"), which dates from the single-user agent. The connection cap was made per user for this reason (\"the other users are unaffected\").\n\nWhat I checked: `mint` has the `Login`, so it knows the user; it counts all outstanding tickets. The route has no other limit of its own. It logs the refusal at DEBUG only.\n\nSuggested fix: count the outstanding tickets of the login's user against the cap.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:09.052638601Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:09.052638601Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.76",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:09.1409562Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

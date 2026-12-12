@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.75",
+  "title": "Web Push senders: a failed push logs the whole endpoint URL, which the store treats as a secret",
+  "description": "Where: crates/mimid-agent-irc/src/webpush.rs:230-235 (INFO `agent_irc_push_failed`) and crates/mimid-agent-jmap/src/push_deliver.rs:438-444 (WARN `agent_jmap_push_unreachable`): `error = \u0026error as \u0026dyn Error` with a `reqwest::Error`.\n\nTrigger: any push that fails below HTTP: the network is down, DNS fails, the push service times out. No attacker needed; it happens every time a laptop sleeps.\n\nWhat goes wrong: `reqwest::Error`'s Display ends in \" for url (\u003cthe whole endpoint\u003e)\". A push endpoint URL is a capability: anyone holding it can push to that device's service, and it identifies the device. So the log, and the OpenTelemetry export when `[telemetry]` is on, gets it at default levels. Both call sites take care to log only `host`, and crates/mimid-agent-store/src/push.rs says \"The endpoint is a capability to push to the device; the keys decrypt. Neither is shown.\" (`Subscription`'s Debug).\n\nWhat I checked: reqwest 0.13.5 src/error.rs:257-302 writes the URL; nothing in the workspace calls `without_url()`. The encrypted body and the keys are not exposed, and pushes to a service that checks VAPID are limited to the key the subscription was bound to, which lowers the impact (IRC's clients do bind it).\n\nSuggested fix: `error.without_url()` before logging, at both sites, and a canary test that a failed push leaves the endpoint's path out of the captured log.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:08.829707774Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:08.829707774Z",
+  "labels": [
+    "review",
+    "crypto-security",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.75",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:08.914833505Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

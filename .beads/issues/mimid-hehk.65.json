@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.65",
+  "title": "agent-store action: a room create whose invite Commit is only queued is reported as failed, then made anyway, and a retry makes a second room",
+  "description": "Where: crates/mimid-agent-store/src/action.rs `Store::host` (the `for user in invite` loop after `agent.host_room`), reached from `create_room_with`, `start_call_with` and `open_direct`. Core side: crates/mimid-agent-core/src/agent.rs `invite`, `send_update` (about 7560), `leave` (5413).\n\nTrigger: creating a room, a call or a first private message when the invite Commit gets no answer, or is answered `serverUnavailable` or `rateLimited` (provider restart, connection loss or rate limit in the seconds between `Room/create` and the Commit). `Agent::invite` then returns `AgentError::UpdateQueued`: the Commit stays in the outbox and the next sync sends the same bytes (decision mimid-1wgh.349).\n\nWhat goes wrong: `host` treats every error of `invite` as \"the room was not made\". It calls `agent.leave`, which cannot work: the group has the invite's pending Commit, and OpenMLS `leave_group` starts with `is_operational()?`, which refuses with `PendingCommit`. The room stays (`agent_half_made_room_kept`), and the caller gets an error.\n- The next sync sends the Commit. The invitee is added and gets the room. `reconcile_rooms` makes a record for it, so the room the user was told had failed appears.\n- A user who retries gets a second room with the same people. For a private message, `reveal_direct` looks for `user` among the participants, which the unmerged Commit has not changed, so the retry hosts a second one-to-one room for the pair.\n- Invitees after the failing one are never invited, and nothing says so.\n\nEvery other change in action.rs goes through `update_outcome`, whose comment says a queued update \"is not an error, as the agent sends it again\". The module documentation says the same.\n\nWhat I checked: `update_outcome` (action.rs ~213) is not used in `host`. `UpdateQueued` has no other handling on this path. mimid-2pwx (closed) is about a keyMaterial refusal, where nothing is queued, and does not cover this. I found no test that creates a room with the Commit's answer lost: provider_down.rs takes the provider down only after the room exists.\n\nSuggested fix: in `host`, treat `UpdateQueued` as success: record the room and go on. A further invite on a group with a pending Commit fails, so either stop there and report the users not yet invited, or retry them after the sync. Regression test: lose the answer to the first Commit after `Room/create`, then retry `open_direct` and expect one room.\n\nConfidence: high that the error is mishandled and that `leave` fails on the pending Commit; medium on what the hub answers to the second one-to-one room.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:06.696009563Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T10:20:34.783999017Z",
+  "closed_at": "2026-12-12T10:20:34.783999017Z",
+  "close_reason": "Fixed (merged on main): Store::host treats a queued first invite as made, stops at it naming the users not invited, and open_direct finds a queued direct room.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.65",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:06.764888559Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.185",
+  "title": "agent core send_content_with: a new message overtakes the room's earlier queued messages and Commits",
+  "description": "**Where:** crates/mimid-agent-core/src/agent.rs `send_content_with` (5252-5383).\n\n**Trigger:** a room has an entry waiting in the outbox (an earlier send or Commit whose answer was lost, or a `retryAfter` still running), and the user sends another message before the next sync.\n\n**What goes wrong:** the new message is sent to the provider at once, without looking at the room's waiting entries. It overtakes an earlier message that is still queued, so the room shows the two in the wrong order. If the waiting entry is a Commit that the hub did accept, the new message is encrypted in the epoch before it. It also ignores the room's `outbox_not_before`.\n\n**What I checked:** decision mimid-1wgh.349 says that ordering matters within a room, and `finish_outbox` holds the room's later entries for that reason; only the direct path does not. The Limitations of outbox.rs do not mention it.\n\n**Suggested fix:** when the room has an earlier outbox entry, insert the message and return `AgentError::Queued` without sending it, and let the next sync send the room's entries in order.\n\n**Confidence:** high on the ordering; I did not check what the hub answers to the message of the older epoch.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:16.789462235Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:16.789462235Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.185",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:16.883693988Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

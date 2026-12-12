@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.28",
+  "title": "agent-store queued.rs: the refusal notice quotes a disappearing message and never expires",
+  "description": "Where: crates/mimid-agent-store/src/queued.rs:347 (`change_refused_notice(refused, reaction, \u0026message.body)`), notice.rs:540, sync.rs:1349 (a notice is stored with the default, empty expiry).\n\nTrigger: the user's queued edit, reaction, take-back or retraction of a disappearing message (the sender's `expires`, burn on read, or delete after read) is refused by the hub when it is sent again.\n\nWhat goes wrong: the notice stored in the room quotes the first 40 characters of the message's body (`NOTICE_EXCERPT_CHARS`) and has no expiry. When the message is deleted at its time, the quote stays in the history of that room. A short message survives whole.\n\nWhat I checked: `expiry::deadline` gives a notice a deadline only from the room's own `message_expiry_seconds`, never from the message it is about; `expire` deletes only the message named; `NoticeKind::ChangeRefused` does hold the message's key, but nothing uses it on expiry. Neither expiry.rs's nor queued.rs's Limitations mention it.\n\nSuggested fix: quote nothing when the message has a `MessageExpiry`, as is done now for \"a message without text\".\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:09.729255681Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:09.729255681Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.28",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:09.786723284Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

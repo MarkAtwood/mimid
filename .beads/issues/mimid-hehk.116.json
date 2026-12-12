@@ -1,0 +1,30 @@
+{
+  "id": "mimid-hehk.116",
+  "title": "agent core fetch_trees: a Welcome is dropped for good when the provider answers its tree fetch rateLimited, serverFail or unauthorized",
+  "description": "**Where.** `crates/mimid-agent-core/src/agent.rs:9872` (`may_pass`), used at `:8378` in `fetch_tree`; the Welcome is dropped in `fetch_trees` at `:8325-8344`.\n\n```rust\nfn may_pass(error: \u0026AgentError) -\u003e bool {\n    match error {\n        AgentError::Stream { .. } =\u003e true,\n        AgentError::Method { kind, .. } =\u003e kind == \"serverUnavailable\",\n        _ =\u003e false,\n    }\n}\n```\n\n**Trigger.** A Welcome arrives with the RatchetTreeOption `distributionService` (the hub sends one when the tree makes the Welcome too large, `mimid-server/src/hub/update.rs:1155`), so the agent must fetch the tree. The provider answers that `FetchGroupInfo` with:\n- `rateLimited`, after the stream's 3 waits or at once when `retryAfter` is over 30 s (`provider.rs` `rate_limited_wait`). The provider's admission queue gives this for any request of a busy account (`mimid-server/src/stream/connection.rs:639`);\n- `serverFail`, for example a database error at the provider; or\n- `unauthorized`, for a token revoked and not yet replaced.\n\n**What goes wrong.** Each is classed as final. The agent logs `agent_tree_fetch_failed`, reports an `Event::Problem`, removes the Welcome from `awaiting_tree` and saves. The invite is gone for good: the user is a member of the group as everyone else sees it, and cannot join until somebody removes and invites them again. Large rooms are the ones that use `distributionService`, so they are the ones affected.\n\n**Why this is a misclassification and not a choice.** Three places in the agent answer \"may this request pass if made again\", and they disagree:\n\n| Place | `serverUnavailable` | `rateLimited` | `serverFail` | `unauthorized` |\n|---|---|---|---|---|\n| `AgentError::request_outcome` (`error.rs`; decision mimid-1wgh.349, bead mimid-xqh1) | again | again | not known | again |\n| `mimid-agent-store/src/retry.rs:71` `may_pass` (attachments) | again | again | again | final |\n| `agent.rs:9872` `may_pass` (Welcomes) | again | final | final | final |\n\n`join_external`, which makes the same request through the same `fetch_group_info`, treats every `FetchFailure::Provider` as `NotJoined::Later` (`agent.rs:3909-3911`). The doc comment of `fetch_trees` says a Welcome is dropped only when it \"cannot be used\". `may_pass` dates from 2026-11-21 (fb5d3477), before the other two rules were settled.\n\nRelated: the same table shows an attachment fetch answered `unauthorized` is given up for good, though mimid-xqh1 reads that code as \"a new token mends it\". `retry.rs:289-296` tests for that, so it may be meant; worth deciding together.\n\n**What I checked.** The provider's own retry covers only `rateLimited`, for at most three waits. Nothing else keeps the Welcome: `awaiting_tree` is the only copy, and the delivery position has moved past it. No test in `mimid-agent-core` exercises a failed tree fetch with these codes. Not covered by mimid-3hoq (the protocol question) or any open bead I found.\n\n**Suggested fix.** Delete the private `may_pass` and keep the Welcome unless `e.request_outcome() == RequestOutcome::Refused`. Consider a ceiling on tries so a Welcome that never resolves does not stay for ever. Regression test with the existing `answer_requests_after` fail point: `rateLimited` with `retry_after` 60, then success, must give `InviteArrived`.\n\n**Confidence:** high for the code path; medium for how often a provider answers so in practice.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:17.479701756Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T10:42:43.444382912Z",
+  "closed_at": "2026-12-12T10:42:43.444382912Z",
+  "close_reason": "Fixed (merged on main): fetch_tree keeps the Welcome unless request_outcome is Refused (decision mimid-1wgh.349); may_pass removed.",
+  "labels": [
+    "review",
+    "correctness",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.116",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:17.551869198Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

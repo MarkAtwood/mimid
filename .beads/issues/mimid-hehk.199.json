@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.199",
+  "title": "server and agent: INFO and WARN events that another party drives have no rate limit",
+  "description": "**Where:** Server: stream/rate.rs:110 `rate_limited`; follower/notify.rs:347 `fanout_group_mismatch`, 557 `catch_up_did_not_advance`, 762 `catch_up_failed`; hub/catchup.rs:81 `catch_up_out_of_window`; hub/abuse.rs:150, 166, 178, 199 `abuse_report_*`; peer.rs:790 `identifier_query_not_found_as_404`; relay.rs:286 and hub/key_material.rs:215 `key_material_peer_divergence`; http.rs:983 `peer_provider_failed`.\nAgent: frontend_socket/connection.rs:271 `frontend_socket_refused`; mimid-agent-core agent.rs:8610 `room_gap_found`, x509.rs:136 `x509_certificate_unverified`; mimid-agent-jmap `agent_jmap_push_refused` and `_unreachable`; mimid-agent-irc webpush.rs `agent_irc_push_*`; mimid-agent-store `frontend_record_too_large`.\n\n**Trigger:** Depends on the event: a peer provider, a room member, a local user's client or, for `frontend_socket_refused` on a TLS listener, anyone at all before any credential (a hello that times out or does not parse).\n\n**What goes wrong:** Skill rule: \"Before adding an event on a request, input item, retry, or other potentially unbounded path, evaluate how many events attacker-controlled or worst-case traffic can produce.\" These are about 20 event names at INFO or above, 11 in mimid-server and the rest in the agent's crates, with one line per request, message or connection and no limit. The two worst: `rate_limited` writes a line for each call over the rate limit, so the limiter spares the database and not the log; `catch_up_out_of_window` is written before the check that the caller may ask for the room.\n\n**What I checked:** I extracted every event in the workspace and kept those at INFO or above that another party drives and that go through neither `Refusal` nor `Deviations`. Left out, as per-traffic by design (mimid-67e0.2): `message_accepted`, `commit_accepted`, `fanout_accepted`. The closed bead mimid-sami did the same work for 14 kinds and did not name these.\n\n**Suggested fix:** The facility exists. Before: `tracing::info!(name: \"rate_limited\", ...)`. After: `if let Some(suppressed) = Refusal::RateLimited.count() { tracing::info!(name: \"rate_limited\", suppressed, ...) }`, with a new variant. Mechanical for the server's; the push events and `frontend_record_too_large` need judgement, since once per subscription or record may be better.\n\n**Confidence:** high that they are unlimited; medium on which matter in practice\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:29.358612954Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:29.358612954Z",
+  "labels": [
+    "review",
+    "risk",
+    "maintainer-burden",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.199",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:29.436618045Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

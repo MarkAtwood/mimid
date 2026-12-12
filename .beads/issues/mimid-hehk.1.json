@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.1",
+  "title": "server live stream: every change recounts all of a user's retained events, for three ChatRow fields nothing reads",
+  "description": "**Where:** crates/mimid-server/src/store/projection.rs `projection_chats` (the three `SELECT COUNT(*) / MAX(received_at) / MAX(seq) FROM follower_event e WHERE e.room_id = c.room_id AND visible` subqueries); reached from stream/connection.rs `follow` -\u003e `notices` -\u003e stream/states.rs `notices` -\u003e `Projection::chat_state` -\u003e `chats`.\n\n**Trigger:** ordinary use. Every stored event (and every KeyPackage, Consent or membership change) makes each subscribed live-stream connection run `follow`, which ends by recomputing the Chat state with this query.\n\n**What goes wrong:** the query reads every retained event of every room the user is in, three times, with two correlated EXISTS per row. Its results (`ChatRow::message_count`, `last_received_at`, `last_seq`) are read by nothing: `Projection::chats` uses only chat_id, room_id, hub_domain, bound, last_left and the metadata columns, and the Chat state string was changed to leave the seq out (beads mimid-1wgh.177.1.27, .39). So the whole cost is wasted.\n\nMeasured with Python's SQLite 3.45 on the real migrations, 100,000 events of 700 octets in 20 rooms, one user in all 20, warm cache: 330 to 370 ms per call. The time grows linearly with the retained history (7 days by default, unbounded with `message_retention_secs = \"unlimited\"`). The store has four read connections (`READ_CONNECTIONS`), so 20 connected agents at that size need about 20 x 0.37 / 4 = 1.8 s of every reader for each message any room receives. Past roughly one message a second the live stream falls behind and every other read waits for a connection.\n\n**What I checked:** grep for the three fields outside store/projection.rs finds no reader in src or tests. The bus drains its queue before each `follow`, so bursts coalesce, which bounds the backlog but not the cost per pass. No ANALYZE is run; with it the plan and the time are the same. No open bead tracks it (mimid-1wgh.6.86 to .88 are big rooms, retention and hub memory).\n\n**Suggested fix:** delete the three subqueries and the three `ChatRow` fields. Two fields more, `first_member` and `last_member`, are unread as well.\n\n**Confidence:** high for the wasted query and its growth; the timings are from a synthetic database, not the server.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:35:48.428424102Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T13:15:51.444225503Z",
+  "closed_at": "2026-12-12T13:15:51.444225503Z",
+  "close_reason": "Fixed (merged on main): removed five unread ChatRow fields and their per-Chat subqueries.",
+  "labels": [
+    "review",
+    "efficiency"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.1",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:35:48.483861865Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

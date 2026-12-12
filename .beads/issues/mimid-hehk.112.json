@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.112",
+  "title": "server hub room_summaries: a failed read of closed rooms is answered as no such room",
+  "description": "**Where.** `Hub::room_summaries`, `crates/mimid-server/src/hub/mod.rs:963-1000`; callers `crates/mimid-server/src/local.rs:504` (`list_rooms`) and `:511` (`get_room`).\n\n**Trigger.** `store.closed_rooms()` fails (I/O error, undecodable row) while an operator lists rooms or asks for one closed room.\n\n**What goes wrong.** The error is logged at WARN (`closed_rooms_unread`) and replaced with an empty list. Asking for a closed room then answers 404 `no-such-room`, and the list answers 200 without any closed room. The operator is told something false, not that the question could not be answered. One undecodable closed row hides every closed room if `closed_rooms` fails as a whole.\n\n**What I checked.** The other local routes that read the store answer 500 through `store_failure`, so this is the exception. The function's rustdoc does not mention the fallback: it promises \"every hosted room and every closed one\". The log line is the only sign.\n\n**Suggested fix.** Return `Result\u003cVec\u003cRoomSummary\u003e, HubError\u003e` with `?`, and have both callers answer 500 as their neighbours do. This removes code from `room_summaries`.\n\n**Confidence.** High, by reading; not run.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:12.600381174Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:12.600381174Z",
+  "labels": [
+    "review",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.112",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:12.669138142Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

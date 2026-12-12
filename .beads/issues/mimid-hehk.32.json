@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.32",
+  "title": "server hub: admin_statement keeps serving the old rooms when the rebuild fails, where its doc promises none",
+  "description": "**Where:** crates/mimid-server/src/hub/mod.rs `Hub::admin_statement` (about l.1355): `self.rooms.replace(rebuild_rooms(..).await?)`.\n\n**Trigger:** an operator runs a statement through `POST /local/v1/danger/sql` that commits but leaves a room that does not rebuild (a damaged or missing snapshot, for example).\n\n**What goes wrong:** the `?` returns before `replace`, so the hub keeps serving every room from the memory of before the statement. The doc comment promises the opposite: that a rebuild refusal \"leaves this hub with no rooms until the write is undone\", and that an operator \"cannot leave a running server disagreeing with its own database\". A room the statement changed goes on from its old epoch, and the next accepted Commit overwrites what the operator wrote.\n\n**What I checked:** `Store::run_statement` commits its transaction before returning; `rooms.replace` is the only place the registry is replaced; the caller only reports the error. Only an operator can reach it, and they see `HubError::Rebuild`.\n\n**Suggested fix:** on a rebuild error, replace the registry with an empty one and then return the error, as documented. Or rebuild inside the statement's transaction and roll back, so a bad statement changes nothing; the doc comment then says that.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:12.491202602Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:12.491202602Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.32",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:12.547895621Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

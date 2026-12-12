@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.162",
+  "title": "mimid-agent-irc register: every PASS line runs a key derivation that no failure count sees",
+  "description": "**Where.** crates/mimid-agent-irc/src/register.rs `unregistered`, the `PASS` arm (about 397-412); sasl.rs `authenticate` (`*`, and the SCRAM client-first at 124).\n\n**Trigger.** An unauthenticated client pipelines `PASS x.y` lines and never sends NICK or USER.\n\n**What goes wrong.** Every PASS runs `check_plain` at once: one PBKDF2 derivation of 4096 iterations, inline on a tokio worker (`Logins`' `Authenticator` wraps it in `std::future::ready`). Only the last result is kept, and a failure is counted only when registration ends. A connection that sends thousands and then QUITs counts as no failed login, is never slowed and never logged. With the 32 unauthenticated places, or 8 from one source, that can keep the agent's worker threads busy for `LOGIN_WITHIN`, and the source can reconnect at once. Out of process each PASS is also a request over the front-end socket.\n\nRelated, in the same accounting: the failure is counted under `login_name`, which a later SCRAM client-first overwrites. `PASS victim.guess`, a SCRAM client-first naming another user, `AUTHENTICATE *`, then NICK and USER tests the guess against `victim` and counts it against the other name. The per-source count still applies, and app password secrets are long and random, so this matters less.\n\n**What I checked.** `login_failed` and the limiter; `AUTHENTICATE *` returns to idle without setting `sasl_failures`; `check_plain` has no cache. SASL PLAIN does count and slow each failure. Beads for PASS: none.\n\n**Suggested fix.** Keep the PASS parameter and check it once in `try_register`, which also uses the name it carries.\n\n**Confidence.** High on the flow; CPU cost not measured.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:56.32175173Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:56.32175173Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.162",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:56.422307246Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

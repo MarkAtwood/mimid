@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.243",
+  "title": "mimid-server consent and chat metadata: no test uses a record id that belongs to another account",
+  "description": "Where: crates/mimid-server/src/store/consent_record.rs:139-145 (by_id) and :220-226 (destroy); crates/mimid-server/src/store/projection.rs:304-322 (update_chat_private_metadata); tests/stream_consent.rs:318-395, tests/stream_rooms.rs:857.\n\nSkill: AGENTS.md \"Each check has a test showing a wrong identity is rejected\"; test-quality, untested contract.\n\nTrigger: UpdateConsent, DestroyConsent and SetChatAccepted name a record by an id the client supplies. That the record is the caller's own rests on one `owner_uri = ?` or `user_uri = ?` in each query. The refusal tests use the id \"nope\", which no one has. No test uses the id of a record that another account holds.\n\nWhat goes wrong: dropping the owner condition from any of the three queries passes every test.\n\nBug that would get through: a local user who learns another user's consent id could turn that user's revoke into a grant, so that the user's KeyPackages are handed out, or could delete the decision.\n\nWhat I checked: the store's unit tests for consent_record (one owner's ids only) and tests/stream_*.rs. The sister operations do have the test: `delete_only_removes_the_users_own_key_packages` in store/key_packages.rs, and \"not eve's\" in store/clients.rs. The ids are random, so the bug would need a leaked id as well. The shipped queries are right.\n\nSuggested fix (mechanical): in `a_request_and_a_decision_reach_the_other_local_user` both alice's and bob's ids are at hand. Have bob update and destroy alice's id, require notFound, and require alice's record unchanged. The same for SetChatAccepted with carol and alice's chat id.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:08.63735511Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:08.63735511Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.243",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:08.746513266Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.88",
+  "title": "agent-store credentials: equal-cost checks and logins only the check can make are worth defending",
+  "description": "Where: crates/mimid-agent-store/src/credentials.rs (`check_plain`, `scram_start`, `Login::checked`), credentials/tickets.rs, and action.rs `open_direct`.\n\nWhat is good, and worth keeping when this is next simplified:\n- A login that names an unknown user costs the same derivation and gets the same answer as a wrong password, and a SCRAM start for an unknown name gets a salt that is stable for that name (an HMAC under a kept secret), so names cannot be enumerated by time, answer or repetition. A right password under another username is refused the same way.\n- A `Login` can be made only by a check of the table, and carries the `Tenant` that opens the user's store. A WebSocket ticket can be minted only from a `Login`, is single use, is kept as a hash, and is checked against the credential again when redeemed.\n- `open_direct` looks for the one-to-one room and hosts it under one hold of the agent's lock, which is what keeps a pair at one room.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:16.027302486Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:16.027302486Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.88",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:16.090934599Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.261",
+  "title": "Decide: remake or warn about local CAs made before the name-form exclusions; add EKU serverAuth? (from hehk.69)",
+  "description": "From mimid-hehk.69 (landed): new local CAs exclude the DNS/IPv4/IPv6 forms their names lack. 1) Existing CAs are not remade: they stay unconstrained in the missing form until [tls] names changes or local-ca.names is deleted (then every device must reinstall). Detect at startup and remake, log a warning, or document only (current)? Relevant to the dokr redeploy if it uses local-ca. 2) Add EKU serverAuth to the CA so it cannot sign S/MIME or code-signing certs? 3) Apple/Android handling of an empty excluded dNSName is unverified (frontend-auth.md §11).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T14:41:42.087528429Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T14:41:42.087528429Z",
+  "labels": [
+    "human",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.261",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T14:41:42.151290782Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

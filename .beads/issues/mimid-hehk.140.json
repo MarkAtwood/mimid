@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.140",
+  "title": "agent frontend_socket connection.rs: a request whose task panics is never answered, keeps its slot and is not logged",
+  "description": "**Where.**\n- `crates/mimid-agent/src/frontend_socket/connection.rs:634`: `Some(_) = tasks.join_next(), if !tasks.is_empty() =\u003e {}`. The tasks are the requests `dispatch` spawns (`:716`).\n- The same discard of a connection task's `JoinError`: `frontend_socket/mod.rs:573` and `:597`, `frontend_socket/net.rs:133` and `:166`, `mimid-agent-irc/src/listen.rs:668` and `:671`.\n\n**Trigger.** A bug makes a request's task panic. This is not hypothetical: `ban #room bob café` sent as `Service` does it today (filed separately in this epic).\n\n**What goes wrong.**\n1. The request is never answered. `Ctx::finish` is what sends the answer and takes the id out of `outstanding`, and it does not run. `mimid-frontend-client`'s `Link::request` has no timeout: it waits until the connection closes, holding one of its request slots. The connection itself stays healthy, so nothing ends the wait. `docs/design/agent-frontend-protocol.md` gives every request an answer.\n2. The id stays in `outstanding`, so each such request uses up one of `flow::MAX_OUTSTANDING` for the life of the connection; when they are gone, every request is answered `rateLimited`.\n3. The `JoinError` is thrown away, so the structured log says nothing. The workspace installs no panic hook, so only the default hook's plain text reaches standard error, outside the JSON format and the telemetry. The agent's other tasks are logged as `agent_task_panicked` (`mimid-agent-store/src/runner.rs:350`, `mimid-agent/src/daemon.rs:995` and following), so an operator watching for that event misses these.\n\n**What I checked.** `join_next` yields `Err(JoinError)` for a panic, and the pattern `Some(_)` takes it. Nothing in `request::run` uses a drop guard. The lists `outstanding`, `seen` and `uploads` recover from poisoning with `into_inner`, so the connection goes on as described.\n\n**Suggested fix.** In `dispatch`, have the task return its id and catch the panic at the join: on `Some(Err(error))` with `is_panic()`, log `agent_task_panicked` and answer the id with `serverFail` (`JoinSet::join_next_with_id` gives the task's id for a small map). For the connection loops, log the panic through one shared helper. This is reporting a bug, not recovering from one: the skill is clear that catching a panic does not make an operation non-panicking.\n\n**Confidence:** high for the behaviour; severity 2 because it needs another bug to trigger it.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:38.199709976Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:38.199709976Z",
+  "labels": [
+    "review",
+    "correctness",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.140",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:38.302069909Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

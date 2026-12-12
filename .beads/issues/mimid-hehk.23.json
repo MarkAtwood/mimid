@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.23",
+  "title": "agent-store sync/attachments.rs: a retry puts a file back on a message retracted during its fetch",
+  "description": "Where: crates/mimid-agent-store/src/sync/attachments.rs:275-281 (`retry_attachments`); state.rs:411 (`retract_message`); action.rs:2109 (`retract`).\n\nTrigger: a message of the user's own, sent from another device, has an attachment this device could not fetch at first. The user retracts the message here while the retry's fetch is on its way. The fetch runs without the agent's lock, so `Store::retract` can complete during it.\n\nWhat goes wrong: `retract_message` clears the attachments and the `pending_attachments` entry but keeps the record, with `deleted` set. When the fetch ends, `state.messages.get_mut(\u0026entry.message)` is `Some`, and the file is pushed onto the retracted message. Whether the entry is still in `pending_attachments` is looked up only afterwards. The record of a message deleted for everyone then names the file again for good: the blob counts as referenced, so the quota never evicts it, and the IRC attachment list (mimid-agent-irc service.rs:692, no `deleted` check) offers it for download. JMAP is not affected, because its retraction patch empties `attachments`. The function's documentation claims the opposite: \"an entry gone from the list meanwhile stays gone\".\n\nWhat I checked: a peer's retraction cannot race, since only a sync applies it and the sync lock is held; a local delete or an expiry removes the record, which the code handles. `editable` does not require this device to have sent the message. tests/attachments_unlocked.rs covers delete, not retract.\n\nSuggested fix: before adding the attachment, require that the entry is still in `pending_attachments`; if not, drop the outcome, the error arm's report included.\n\nConfidence: high on the race, low on how often it happens.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:08.826234193Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:08.826234193Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.23",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:08.899809804Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

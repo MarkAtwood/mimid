@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.262",
+  "title": "test hang: mimid-agent push a_refused_stream_is_tried_again_after_growing_delays hangs under load",
+  "description": "Seen 2026-12-12 in the hehk.98 full check run: futex wait at ~1% CPU, stderr ended 'waiting for a refusal after wake 2: 0 of 1 so far'; killed. Passed 3/3 alone and on the full rerun. Its waits after the 30 s bound have no limit. Related but different symptom: closed mimid-67e0.6. Also seen once in the hehk.252 run: mimid-agent users_remove another_users_rows_are_untouched failed binding 127.0.0.1:34567 (address in use) — a fixed port in a test.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T15:26:22.314177221Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T16:16:29.64496161Z",
+  "closed_at": "2026-12-12T16:16:29.64496161Z",
+  "close_reason": "Fixed (merged on main): push test keeps the stream refused until the loss is seen (96/96 hung before, 288/288 passed after under load); keep records a wake before notifying; users_remove restarts bind port 0.",
+  "labels": [
+    "test",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.262",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T15:26:22.380654962Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

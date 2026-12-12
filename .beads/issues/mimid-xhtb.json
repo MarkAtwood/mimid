@@ -1,0 +1,27 @@
+{
+  "id": "mimid-xhtb",
+  "title": "mimi-mls: emls as a second MLS backend, chosen at build time, beside OpenMLS",
+  "description": "Let mimid build its MLS layer on either OpenMLS (today) or emls (../emls, github MarkAtwood/crate-emls), chosen at build time by a cargo feature, and run the fixture and interop tests against both.\n\nWhy: a second, independent MLS implementation inside mimid's own test suite is the kind of independent oracle AGENTS.md asks for, and running both would show where mimid depends on OpenMLS behaviour rather than on RFC 9420 and the drafts. It also leaves the door open to moving off the patched OpenMLS fork.\n\nHow tied to OpenMLS mimid is today (2026-12-11):\n- On paper, one crate: AGENTS.md lets only mimi-mls use OpenMLS; the rest get MLS through mimi_mls::wire and mimi_mls::member::ComponentOp, or use OpenMLS only as a test dependency.\n- In practice it leaks: OpenMLS and rusqlite types are in mimi-mls's public API (mimid-hehk.18).\n- A patched fork, with the draft extensions on. Some of its behaviour is relied on in detail, such as the external-commit builder and pending-commit handling (mimid-hehk.90 and mimid-hehk.122 turn on exactly how it behaves).\n- Storage is the deepest tie: OpenMLS's SQLite storage shares one connection and transaction with the agent's journal, outbox and records, which is what lets a sync's records and its acknowledgement commit together (mimid-hehk.30). A backend must write its state in the caller's transaction.\n- Drafts beyond RFC 9420: mls-extensions-11 (components, AppDataUpdate, safe AAD), SemiPrivateMessage, ratchet-tree-options, the did:webvh credential rules, x509.\n- The hub too: its Observer, which follows room state without being a member, is in mimi-mls on OpenMLS.\n\nemls (read 2026-12-11, its README): sans-I/O, no_std with alloc; storage is a list of record writes and deletes the caller applies, so writing them in mimid's own SQLite transaction looks possible by design; it has emls-extensions, emls-didwebvh and x509 crates. Version 0.x and not yet externally reviewed. How much of what mimid uses it covers has not been checked.\n",
+  "design": "Plan (no sub-issues until this is next on the critical path and Mark approves the plan, per AGENTS.md):\n\n1. Make mimi-mls's public API library-neutral: no OpenMLS or rusqlite types in it (mimid-hehk.18). Worth doing anyway.\n2. Put the operations mimid uses behind an internal interface in mimi-mls: member, observer, commit, join (Welcome and external), process, and storage inside a caller-given transaction.\n3. Build each backend behind a cargo feature (build time, not run time), OpenMLS the default; run the existing fixture and interop tests against both.\n\nOrder: step 1 now; step 2 only once emls covers the extensions mimid uses. First task of step 2: list what mimid uses (the mimi-mls surface and the OpenMLS fork's patches) against what emls has.\n\nCost: every MLS feature built and tested twice, and the two backends can drift. Each backend difference found is either a bug in one of them or a spec ambiguity, which becomes a decision bead (or a wg bead) as AGENTS.md says.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T19:03:47.638931183Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T19:03:47.638931183Z",
+  "labels": [
+    "mls",
+    "architecture"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb",
+      "depends_on_id": "mimid-hehk.18",
+      "type": "blocks",
+      "created_at": "2026-12-11T19:04:05.276415998Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

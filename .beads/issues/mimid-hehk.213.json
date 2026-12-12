@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.213",
+  "title": "mimid-test-rules: a cfg with any not(...) is skipped, and polling without sleep is not seen or listed as a limit",
+  "description": "Where: crates/mimid-test-rules/src/lib.rs:376-390 (test_cfg) and the Limitations.\n\nTrigger: #[cfg(all(test, not(windows)))] on a test module; or a test that polls with interval().tick(), yield_now() or a short recv_timeout().\n\nWhat goes wrong: test_cfg returns false for any cfg text that holds \"not(\", so a module under all(test, not(x)) is not checked, though the comment says it looks for test outside a not(...). Separately the checker looks for sleep alone, while the rule in AGENTS.md is that tests wait on events and never on clocks. mimid-agent-store/tests/lock_latency.rs:463-473 spins on try_lock with yield_now and passes unseen. The Limitations list macro and renamed sleeps but not these, so a green run says more than it proves.\n\nWhat I checked: No cfg of the first kind is in the tree now. The interval in mimid-server/tests/live_stream.rs:1218 is a load generator, not a poll. The tree under tools/ is outside the check, which the module does say.\n\nSuggested fix: Blank the balanced not(...) groups and search what is left. Name the other polling shapes in the Limitations.\n\nConfidence: high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:43.269268082Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:43.269268082Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.213",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:43.352045169Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

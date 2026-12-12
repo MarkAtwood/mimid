@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.220",
+  "title": "server and agent core: a ponytail ceiling that no longer exists, and two doc comments on the wrong function",
+  "description": "Three comments that mislead a reader:\n\n1. crates/mimid-server/src/stream/projection.rs:44-45 and :135-138 (a `# Limitations` entry and a `ponytail:` comment): the Chat state reads room names \"under the hub's single room lock, so it waits behind hub writes\". Bead mimid-1wgh.6.85 gave each room its own lock, and `Hub::room_texts` takes each named room's slot in turn. The ceiling the comment names is gone; what is left is a wait for the slowest of the user's own hosted rooms.\n2. crates/mimid-server/src/stream/connection.rs:865: \"An operation error as an `Error` (decision mimid-1wgh.79)\" is the first line of `account_refused`'s doc comment. It belongs to `op_error` below, which has none.\n3. crates/mimid-agent-core/src/state.rs:1095-1097: the doc of `private_dir` (\"Creates `dir` (and missing parents) with mode 0700 ...\") runs into that of `make_private_dir`, and `private_dir` has none.\n\n2 and 3 have the shape of a function inserted between a doc comment and its item, which no lint catches for private items.\n\n**What goes wrong:** 1 sends a later optimiser after a lock that is not there. 2 and 3 are confusion only.\n\n**What I checked:** read `room_texts`, the registry's slots and the items after each comment.\n\n**Suggested fix:** rewrite 1; move the line in 2 and the two lines in 3 to their functions.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:48.081063268Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:48.081063268Z",
+  "labels": [
+    "review",
+    "readability"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.220",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:48.173325303Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

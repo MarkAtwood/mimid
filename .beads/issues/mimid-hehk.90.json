@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.90",
+  "title": "mimi-mls Member::commit: a second Commit silently replaces a pending one, so a lost answer can fork the device from the room",
+  "description": "## Where\n\n- crates/mimi-mls/src/member.rs:1598 `Member::commit` (and `stage_commit`, :1779)\n- crates/mimid-agent-core/src/agent.rs:7454 `build_commit`, :7849 `commit_accepted`\n- crates/mimid-agent-store/src/action.rs `change_members` (the loops over `invite`, `remove`, `roles`)\n\n## Trigger\n\nThe answer to a Commit is lost (the connection drops after the hub accepted it). `Agent::commit` returns `UpdateQueued`, the Commit stays pending in the group and its entry stays in the outbox. Before the next sync resends it, the same room gets another Commit from this device.\n\n`Store::change_members` does this by itself: it treats `UpdateQueued` as success and goes on to the next invite, removal or role change in the same call. So does a user who invites someone, or sets the subject, right after a timeout.\n\n## What goes wrong\n\n`Member::commit` never checks for a pending Commit. It uses `commit_builder()`, and OpenMLS's `stage_commit` there assigns `group_state = PendingCommit(..)` without the `is_operational` check that its convenience calls (`add_members`, `propose_*`) make. The first Commit's staged state is overwritten, in memory and in the database, and its epoch secrets are gone. Then, with C1 accepted by the hub:\n\n- If C2 also gets no answer: the next sync resends C1, the hub gives the recorded acceptance, and `commit_accepted` calls `merge_pending_commit`, which merges C2. The device is in an epoch made by C2; the rest of the room is in the one made by C1, under the same number.\n- If C2 is answered `wrongEpoch`: `update_refused` clears the pending state. C1 is then resent and accepted, and `merge_pending_commit` with nothing pending returns Ok. The device stays in the old epoch and records success.\n\nEither way the device is forked from the room: it can read nothing sent to it, and nobody can read it. The change is reported as made. Nothing marks the group out of sync: the fanned-out copy of C1, which would have shown the mismatch, is skipped as the device's own by its message id, and a later Commit fails its membership tag, which by decision mimid-1wgh.4.60 does not mark the group.\n\n## What I checked\n\n- `outbox::all` is consulted before a leave, a join, `abandon_self_room` and in `waiting_rank` (the committing of others' proposals), but not in `build_commit`, `invite`, `remove`, `change_role`, `set_room_subject`, `rekey` or `offer_credential`.\n- `finish_outbox` runs only in `Agent::receive`. A new Commit is sent at once, ahead of the older outbox entry of its room.\n- OpenMLS 0.9.2 at the pinned revision: no `is_operational` in commit_builder.rs; `merge_pending_commit` on `Operational` is `Ok(())`.\n- The outbox's module docs say order matters within a room; they do not mention this.\n- mimid-agent-store/tests/outbox_answers.rs queues joins, never two Commits in one room.\n- No bead found for it. Not run: this is from reading the code.\n\n## Suggested fix\n\n`Member::commit` returns an error when `self.group.pending_commit().is_some()`, as `forget_later_epochs` already does. In the agent, `build_commit` refuses (or first runs `finish_outbox` for the room) when the room has an outbox entry, and `change_members` stops at the first queued change. Also make `Member::merge_pending_commit` fail when nothing is pending, so that this can never again be recorded as success. Regression test first: two Commits in one room with the first answer lost.\n\n## Confidence\n\nHigh\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:20.980986508Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T09:55:43.217901449Z",
+  "closed_at": "2026-12-12T09:55:43.217901449Z",
+  "close_reason": "Fixed (merged on main): Member::commit refuses while a Commit is pending; merge with nothing pending fails; build_commit and invite refuse while the room's outbox has entries; change_members stops at the first queued change.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.90",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:21.055793116Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

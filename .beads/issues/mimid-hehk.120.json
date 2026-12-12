@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.120",
+  "title": "mimid-server: seven error reports print only the outermost message, so the cause is lost",
+  "description": "**The rule.** error-handling-in-rust: \"assume that the reporting boundary traverses source chains\". Error types here follow it: messages do not repeat their source. So a site that renders only `Display` loses the cause. Most log sites pass `\u0026error as \u0026dyn Error`, and `mimid-telemetry/src/logging.rs` (`record_error`) then writes an `error.sources` field.\n\n**Where (7 places, all in mimid-server).** Counted by grep for `%error`/`%e` in non-test sources of the nine library and server crates, plus a read of `to_string()` and `anyhow!` uses in `main.rs`:\n- `follower/notify.rs:625` (`catch_up_probe_sweep_failed`), `:732` (`catch_up_probe_failed`), `:765` (`catch_up_failed`)\n- `main.rs:731` and `:751`, the `query_error` of the SIGUSR1 state dump\n- `main.rs:216`, `anyhow!(\"generating the request-signing key: {e}\")`\n- `net.rs:290`, \"connection ended with an error\", DEBUG\n\n**What goes wrong.** `catch_up_failed` says only that the room's hub refused or failed a request, without which status, timeout or TLS error. The state dump's `query_error` is \"database error\", since that is all `StoreError::Sqlx` displays, at the moment an operator is asking what is wrong. mimid-hehk.47 and .48 are catch-up failures of the kind these lines should explain.\n\n**Before / after.**\n```rust\n%error,\nerror = \u0026error as \u0026dyn std::error::Error,\n```\nFor `main.rs:216`, use `.context(\"generating the request-signing key\")`, or wrap the error so that it stays a source. For `query_error`, keep the error and record it as `\u0026dyn Error`.\n\n**What I checked.** Errors sent to clients and peers are deliberately terse and are not counted. `stream::error_chain` already exists for text that must carry the chain.\n\n**Fix.** Mechanical, except `query_error`, which needs the closure's type changed.\n\n**Confidence.** High.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:21.437323435Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:21.437323435Z",
+  "labels": [
+    "review",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.120",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:21.514802102Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.219",
+  "title": "server notify.rs and others: errors recorded flat lose their cause",
+  "description": "**Where:** crates/mimid-server/src/follower/notify.rs:623, 729 and 762, net.rs:290; mimid-agent-core agent.rs:3271; mimid-agent-store action.rs:846; mimid-agent-jmap project.rs:707 and 727; mimid-agent didwebvh.rs:386; crates/mimid-frontend-client/src/api.rs:130 and 853.\n\n**Trigger:** Any of these failures.\n\n**What goes wrong:** The error is recorded with `%error` or `?error`, not as `\u0026error as \u0026dyn std::error::Error`, so the `error.sources` chain that mimid-telemetry's policy describes is lost. It matters most in notify.rs: `FollowerError` prints \"database error\", \"the room's hub refused or failed a request\" or \"keyMaterial failed\", and has the cause only as its source, so the event says that catch-up failed and never why. 11 places, against about 190 that do it right.\n\n**What I checked:** Found with a script over every `error` field. I checked that `FollowerError` has its cause as a source; I did not check each of the other types, and some may have none. The two reload events (mimid-agent reload.rs:130, mimid-irc reload.rs:63) are flat on purpose, because a TOML error can quote a password; leave them.\n\n**Suggested fix:** Before: `error = %error`. After: `error = \u0026error as \u0026dyn std::error::Error`. Mechanical.\n\n**Confidence:** high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:47.858232846Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:47.858232846Z",
+  "labels": [
+    "review",
+    "readability",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.219",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:47.943835722Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

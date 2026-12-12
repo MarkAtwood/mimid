@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.258",
+  "title": "Decide: tree-fetch retry ceiling, and whether an attachment fetch answered unauthorized is final (from hehk.116)",
+  "description": "From mimid-hehk.116 (landed). 1) A Welcome awaiting its tree is now retried on every receive while the fetch answer is not Refused, with no ceiling: a token never replaced costs one GroupInfo request per receive forever. Add a try count in awaiting_tree? 2) mimid-agent-store retry.rs:71 gives up an attachment fetch answered unauthorized for good (test retry.rs:289-296), while AgentError::request_outcome and bead mimid-xqh1 read unauthorized as 'a new token mends it'. Intended?",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T10:42:43.626664086Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T10:42:43.626664086Z",
+  "labels": [
+    "human",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.258",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T10:42:43.700395734Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

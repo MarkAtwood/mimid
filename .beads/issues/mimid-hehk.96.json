@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.96",
+  "title": "agent users endpoint: a users command interrupted by the client leaves a user's loops running untracked",
+  "description": "**Where:** crates/mimid-agent/src/users.rs `post_add`, `set`, `post_password` (each awaits the Roster inside the handler); crates/mimid-agent/src/daemon.rs `set_disabled` (about 1536-1541), `stop_user`, `start_user`, `add_user`, `start_loops` (\"user stop\" task, about 1312).\n\n**Trigger:** Ctrl-C (or a kill) of `mimid-agent \u003cconfig\u003e users disable \u003cname\u003e` while the daemon waits for the user's requests or sync to finish. hyper sees the connection end and drops the handler's future, and the Roster's work with it.\n\n**What goes wrong:** `set_disabled` has already done `running.remove(at)` and passed the User to `stop_user`. Dropped at `connections().close().await`, the User goes without `user.stop` ever being raised. The \"user stop\" task holds an Arc of that sender, so the receivers see nothing, and dropping the JoinHandles only detaches the loops. The sync loop, expiry loop and live stream of a user the table says is disabled keep running, and no list in the daemon names them.\n\nThen:\n\n- A second `users disable` finds no such user running and answers success at once.\n- `users remove` trusts that answer and opens the user's MLS state in its own process, beside the loops still writing it.\n- `users enable` starts a second agent over the same MLS rows.\n\nTwo owners of one MLS state can reuse or lose ratchet and epoch state. A cancelled `add` or `enable` inside `attach` can also leave a user served but not in `running`, so it cannot be disabled.\n\n**What I checked:** nothing spawns the Roster calls. hyper 1.12's half_close is off by default and axum 0.8.9 does not set it, so `mid_message_detect_eof` ends the connection on EOF. `Runner` has no Drop. `open_for_held` takes the shared state lock, which does not stop a second agent for one tenant. tests/users_live.rs has no cancelled request.\n\n**Suggested fix:** run each operator command in `tokio::spawn` and await its handle in the handler, so a command once begun runs to its end. Test: drop the request while a held guard blocks the stop, release it, and see the user's loops end.\n\n**Confidence:** high for the cancellation and the loops left running; medium for damage to MLS state, which depends on what follows.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:23.088326201Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T15:02:02.637294921Z",
+  "closed_at": "2026-12-12T15:02:02.637294921Z",
+  "close_reason": "Fixed (merged on main): operator users commands run on their own task (to_the_end middleware), so a dropped request cannot cancel one half-way.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.96",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:23.151629544Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

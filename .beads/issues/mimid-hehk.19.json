@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.19",
+  "title": "mimi-mls docs: safe_export_secret names the wrong error, and other error lists and limitations no longer match the code",
+  "description": "## Where\ncrates/mimi-mls/src/member.rs and identity.rs, public docs that no longer match the code:\n1. member.rs:2735 `Member::safe_export_secret`: `# Errors` says a secret \"already consumed\" is `MemberError::Export`. The code returns `MemberError::SecretConsumed` for exactly that case.\n2. member.rs `Member::commit`, `join_welcome`, `process` and `send`: `# Errors` leave out variants the code returns: `WrongIdentity` (commit, process, send), and `DidWebvh` and `X509` (commit, join_welcome, process).\n3. member.rs:145-148, module `# Limitations`: \"... gives this crate no access to its database connection\", as the reason the caller must persist the out-of-sync mark. `Store` has owned the connection since mimid-1vul.10 (store.rs, `Store::connection`).\n4. identity.rs:134-138, the `ponytail:` comment on `ExtraComponentsKey`: \"the OpenMLS SQLite provider owns the database's only connection ... Upgrade path: a mimi-mls table once `Store` can reach its connection\". It can now, so the stated ceiling is gone and the workaround (extras kept in OpenMLS's signature-key storage) is no longer forced.\n5. semiprivate.rs `SemiPrivateMessage::from_openmls`: \"no caller of this type can hold\" an application message. `content_type` is a public field, so a caller can.\n\n## Trigger\nAn implementer writes error handling, or plans a change, from the docs.\n\n## What goes wrong\nItem 1 is the one that bites: `SecretConsumed` was split out because it is the one failure a new epoch fixes (bead mimid-1wgh.129). A caller who follows the docs matches `Export`, misses the retryable case and treats it as permanent or as unknown. Item 2 hides the refusals that mean \"this peer's credential is bad\" from a caller deciding whether to report them. Items 3 and 4 send the next maintainer around a limit that no longer exists.\n\n## What I checked\nEach claim against the code at e68e0429. Other methods in the same file document their errors fully, so these are omissions, not a convention. The enums are `#[non_exhaustive]`, so correcting the docs breaks no one.\n\n## Suggested fix\nCorrect the five doc passages. Whether to move the extras and the out-of-sync mark into a mimi-mls table is a separate question.\n\n## Confidence\nHigh\n",
+  "notes": "Also found independently as mimid-hehk.240, closed as a duplicate; read its description for further evidence.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:36:59.799209921Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:49.68436607Z",
+  "labels": [
+    "review",
+    "api-contract",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.19",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:36:59.860712322Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

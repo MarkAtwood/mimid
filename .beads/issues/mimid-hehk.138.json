@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.138",
+  "title": "agent core stream: a Subscribe replay longer than 30 s is cut off and started again for ever",
+  "description": "**Where:** crates/mimid-agent-core/src/stream.rs `TIMEOUT` (105), `Connection::call` (610-617), `read` (628-643); crates/mimid-server/src/stream/connection.rs `subscribe`.\n\n**Trigger:** a user whose replay takes more than 30 s to arrive: long offline, a slow link, a first start with history, or a replay after `cannotResume`. Also any other request answered after 30 s.\n\n**What goes wrong:** the server answers `Subscribe` only after it has sent every `Deliver` of the replay, and the agent gives the whole request 30 s. On the timeout the agent forgets the request ID. The late `Ack` then decodes as an unknown request, which `read` treats as a reason to end the connection. The Messages received so far are discarded with the connection, the next sync subscribes from the same position, and the same happens again. Such an agent never catches up.\n\nFor other requests, one late answer ends the connection and fails every other request outstanding on it.\n\n**What I checked:** `subscribe` sends no Position or other progress during the replay, only Delivers and then the Ack. binary-live-stream.md Appendix B lists the 30 s client timeout but says nothing about a replay. The Limitations of stream.rs do not mention it. No open bead covers it (mimid-hehk.4 is the cost on the server).\n\n**Suggested fix:** time `Subscribe` out on silence (no frame for 30 s) rather than in total, and ignore an Ack or Error for a request that was given up, by remembering the IDs that timed out.\n\n**Confidence:** high on the mechanism; medium on how often a replay takes so long.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:36.453123047Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T11:07:06.368942774Z",
+  "closed_at": "2026-12-12T11:07:06.368942774Z",
+  "close_reason": "Fixed (merged on main): Subscribe times out after 30 s without a Deliver, not 30 s in total; late answers to timed-out requests are dropped without ending the connection.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.138",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:36.553074553Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.54",
+  "title": "server live stream: answers waiting for a client that does not read are not counted, so one user can make the server hold them without limit",
+  "description": "**Where:** crates/mimid-server/src/stream/connection.rs:613-661 (the request task in `frame`).\n\n**Trigger:** any user with a valid token whose client sends requests and does not read the answers.\n\n**What goes wrong:** the task lowers `outstanding` and gives back the account's admission place (lines 658-659) before `sender.send(\u0026answer).await`. Once the 64-frame queue and the socket buffer are full, each finished task waits there holding its whole answer, counted by nothing. The connection's loop keeps reading frames, sees `outstanding` below MAX_OUTSTANDING (16), and starts more. The number of waiting tasks and their answers has no bound. An answer can be large: FetchAsset up to 16 MiB, ListKeyPackages, FetchGroupInfo. A loop of FetchAsset on one uploaded blob takes 16 MiB of server memory per small request until the process is killed. The keepalive does not end it: a client that still sends frames counts as heard.\n\n**What I checked:** OUT_BUFFER bounds only what is already queued. The account's admission gate bounds requests being run, not answered. Errors of refused requests go through the loop itself, which does wait, but only the refused ones. The module's Limitations do not mention it.\n\n**Suggested fix:** lower `outstanding` after the answer is queued, so a client that does not read gets `rateLimited`, or waits, at 16. The admission place can still be given back first.\n\n**Confidence:** high on the code; the memory figure is arithmetic.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:47.198693939Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:47.198693939Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.54",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:47.261933583Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

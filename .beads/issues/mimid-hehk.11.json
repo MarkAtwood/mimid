@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.11",
+  "title": "mimid-live cbor: decoding reserves many times the frame size, and an unauthenticated hello may be 8 MiB",
+  "description": "**Where:** crates/mimid-live/src/cbor.rs, `Reader::length` and the array and map branches of `Reader::item`; crates/mimid-server/src/stream/connection.rs:103-108 (`get_live`) and :267 (`hello`).\n\n**Trigger:** anyone who can open `/mimid/live`, before authentication. The first frame is about 8 MiB and holds an array (as an unknown member, say) of one-octet items. Nested arrays that each declare as many items as octets remain also work, even when the frame then fails as truncated.\n\n**What goes wrong:**\n- `length` bounds a count by the octets left, and its comment says nothing is allocated for a count the input cannot hold. But `Vec::with_capacity(n)` reserves n * size_of::\u003cValue\u003e() octets, and a `Value` is 24 octets or more. An 8 MiB frame of one-octet items becomes about 200 MiB or more of live memory. Maps reserve about as much again for `entries` and `keys`.\n- Each of the `MAX_DEPTH` (16) nested headers can reserve that again before any item is read: over 3 GiB of address space for one 8 MiB frame. Those pages are mostly untouched, so this fails only where address space or commit is limited, but there a failed reservation aborts the process.\n- The WebSocket layer takes up to `MAX_MESSAGE_BYTES` (16 MiB) per connection before the hello, although a `ClientHello` needs a few KiB. Decision mimid-1wgh.365 bounds what one source can hold before authentication at 64 bodies of 4 MiB (256 MiB); the live stream is outside that limit, and 256 connections may each buffer 16 MiB.\n\n**What I checked:** the tests `a_huge_count_allocates_nothing` and `huge_declared_lengths_fail_without_allocating` use counts far over the octets left, so they do not cover a count that just fits. The module's Limitations admit a frame is read whole before its size is checked, but not the decode's amplification or that this happens before authentication. docs/design/binary-live-stream.md §3.5 sets the hello's ceiling at `maxRequestBytes` as a MAY, and does not ask for that much.\n\n**Suggested fix:** do not pre-reserve from the count (use `Vec::new()`, or cap the reservation at a small constant). Limit the total items in one frame by a named constant. Refuse a hello over a small named limit (64 KiB, say) before decoding it; the design note would state that limit.\n\n**Confidence:** high on the code; medium on the effect in practice, since the memory is freed when the hello is refused and concurrent decodes are limited by the worker threads.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:35:54.937016267Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:35:54.937016267Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.11",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:35:55.009841149Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

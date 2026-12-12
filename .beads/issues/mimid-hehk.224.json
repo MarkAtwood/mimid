@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.224",
+  "title": "server, agent, mimid-irc: failures that leave no event, among them an invalid RUST_LOG",
+  "description": "**Where:** crates/mimid-agent-jmap/src/push_deliver.rs:426-428; the log filter in main.rs of mimid-server, mimid-agent and mimid-irc; startup in the same files; crates/mimid-agent/src/frontend_socket/request.rs:112-165, 938 and 1773; crates/mimid-agent-core/src/agent.rs:6877 and 7326 (ROLLBACK) and 8046 (`clear_pending_commit`); crates/mimid-agent/src/daemon.rs:1558.\n\n**Trigger:** The named operation fails.\n\n**What goes wrong:** The failure leaves no event, or a false one:\n\n- push_deliver.rs logs that the subscription is dropped, then discards the result of dropping it. If that failed, the log is wrong. IRC's webpush.rs:217 logs the same failure.\n- A `RUST_LOG` that does not parse silently becomes `info` in all three binaries, while a bad `MIMID_LOG_FORMAT` stops the start. An operator who mistypes the filter gets no sign of it.\n- An error that ends startup after the subscriber is installed goes out through `?`: it is printed, but no event is in the JSON log or the export, and `telemetry.shutdown()` is skipped, so records still buffered may be lost, those about the failure among them.\n- A front-end request answered `ServerFail` logs nothing at the agent, so only the front end knows of a failing database.\n- The results of two ROLLBACKs, a `clear_pending_commit` and a `logins.refresh()` are thrown away, the last where `refresh_logins()` would log it.\n\n**What I checked:** Read each place. The printed startup error does reach stderr, so that case is about the structured outputs only. I did not check that each exporter loses its batch when dropped without a shutdown.\n\n**Suggested fix:** Log each where it is discarded (about ten places, mechanical). Report an invalid `RUST_LOG` as `MIMID_LOG_FORMAT` is reported. For startup, run the fallible part in an inner function, log its error under one name, then shut telemetry down.\n\n**Confidence:** high on the discarded results; medium on lost export records\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:52.997641008Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:52.997641008Z",
+  "labels": [
+    "review",
+    "correctness",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.224",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:53.082822428Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

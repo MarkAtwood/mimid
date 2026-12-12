@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.228",
+  "title": "Worth defending: the server's group commit answers only after the COMMIT, with a savepoint per job",
+  "description": "**Where:** crates/mimid-server/src/store/group.rs (bead mimid-1wgh.6.85), used by the hub's accept paths.\n\n**Worth defending:** writes from concurrent requests share one transaction and one fsync, and this costs nothing in correctness:\n\n- each job runs in its own savepoint, so one that fails is answered with its own error and the others go on;\n- a caller is answered only after the COMMIT, with `synchronous = FULL`, so \"accepted means durable\" holds;\n- a group whose commit fails answers every job `NotCommitted`, as if each had failed alone;\n- a job is queued while the room's lock is held and awaited after the lock is let go, so a room's writes keep its order without one fsync per message holding the room. A repeat that arrives in between is told to retry (bead mimid-1wgh.6.94).\n\nUnder no load a group is one job, with no timer and no added delay.\n\n**Do not** add a batching delay, answer before the COMMIT, await the write under the room lock, or lower `synchronous`, to make a benchmark look better.\n\n**What I checked:** group.rs, hub/submit.rs and the order of queue, unlock and await there. The known open side of it, a caller that goes away while its write is under way, is mimid-hehk.25 and not an argument against the design.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:55.561625651Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:55.561625651Z",
+  "labels": [
+    "review",
+    "praise"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.228",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:55.644416465Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

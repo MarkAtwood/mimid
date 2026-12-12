@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.195",
+  "title": "frontend-client: a CredentialRevoked received just before the agent closes the connection is dropped",
+  "description": "Where: crates/mimid-frontend-client/src/lib.rs serve() (biased select: changes.recv() returning None returns before pushed.revoked is read).\n\nTrigger: The app password the front end itself connects with is revoked. The agent sends CredentialRevoked and then closes.\n\nWhat goes wrong: Both channels close together when the reader ends. The select is biased and looks at changes first, so it returns on None with the id still queued in pushed.revoked. is_active() keeps answering true for it, and a user's session on mimid-irc that logged in with that password stays open, reading the mirror, while the client cannot reconnect. An operator who revoked a password sees its session survive.\n\nWhat I checked: The agent's order in crates/mimid-agent/src/frontend_socket (check_revocations, then close). That revocations made while the link is down are not seen is decided (mimid-1wgh.286 item 7); this one was delivered and lost.\n\nSuggested fix: When either channel ends, drain pushed.revoked with try_recv before returning; or read revoked before changes.\n\nConfidence: medium-high\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:26.795373652Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:26.795373652Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.195",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:26.863174455Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.106",
+  "title": "agent shutdown: one half-sent HTTP request keeps the daemon from ever exiting",
+  "description": "**Where:** crates/mimid-agent/src/daemon.rs `Daemon::serve` (three `with_graceful_shutdown` at about 952, 962 and 978, none with a deadline); crates/mimid-agent/src/main.rs `shutdown_signal` (takes the first signal only).\n\n**Trigger:** at SIGTERM or SIGINT, one HTTP connection has sent part of a request (a few octets of a request line, or a body that stalls). On `[jmap] listen_tls` or the CA bootstrap listener that peer needs no credential.\n\n**What goes wrong:** axum waits for every connection to finish. hyper closes a connection at shutdown only if it has read nothing yet or is idle, so one with a partial head is waited for with no limit. The daemon stops listening but never exits: `roster.shutdown()` and the telemetry flush, which come after, do not run. A second Ctrl-C does nothing, because the installed handler keeps SIGINT from its default action and nothing reads the second one. Under systemd the stop ends in SIGKILL after its timeout, 90 s by default.\n\n**What I checked:** axum 0.8.9's serve sets no Timer, so hyper's default 30 s header timeout is off (\"has default, but no timer set\"). In hyper 1.12 `disable_keep_alive` closes only with an empty read buffer. TlsListener bounds the handshake, not what follows. No bead found; mimid-ufw7 is about mimid-server.\n\n**Suggested fix:** after the stop, give the listeners a fixed grace (named constant) and then drop them, and let a second signal end the process.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:05.823760552Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:05.823760552Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.106",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:05.88592161Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

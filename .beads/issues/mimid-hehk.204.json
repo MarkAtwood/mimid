@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.204",
+  "title": "mimid-agent-irc webpush: pushes of two saves are not ordered, so a read marker can overtake its message",
+  "description": "**Where.** crates/mimid-agent-irc/src/webpush.rs `run` (577-589).\n\n**Trigger.** Two saves close together: a message arrives and, moments later, is read on another device.\n\n**What goes wrong.** Each round of changes spawns one task per subscription that sends its lines in order, but the tasks of different rounds do not wait for each other. A `MARKREAD` pushed by the second round can reach the push service before the first round's message, for instance while the first is slow or has several lines. The phone then clears nothing, and afterwards shows a notification for a message already read. The comment says \"In order, per subscription\".\n\n**What I checked.** `run` and `push`; nothing serializes pushes to one endpoint. A push service may reorder too, so this only removes the agent's share.\n\n**Suggested fix.** One sender task per subscription fed by a bounded queue, or await the round before taking the next.\n\n**Confidence.** High on the code; low impact.\n",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:34.904453076Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:01.855690357Z",
+  "closed_at": "2026-12-11T18:42:01.855690357Z",
+  "close_reason": "Duplicate of mimid-hehk.131, per its own reviewer",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.204",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:34.993770119Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

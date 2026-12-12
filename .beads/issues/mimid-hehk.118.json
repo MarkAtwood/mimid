@@ -1,0 +1,30 @@
+{
+  "id": "mimid-hehk.118",
+  "title": "mimid-agent-irc webpush: a revoked app password's push subscription keeps receiving message text",
+  "description": "**Where.** crates/mimid-agent-irc/src/webpush.rs `WEBPUSH REGISTER` and `run`; crates/mimid-agent-store/src/push.rs `Subscription` (152) and its `# Limitations`.\n\n**Trigger.** A phone with its own app password registers for Web Push (Goguma does at every connection; `webpush` is on by default). The phone is lost, and the user revokes its password.\n\n**What goes wrong.** The revocation closes its IRC connections and refuses new logins, but the subscription it registered stays. `Subscription` does not record which credential made it, and nothing in revocation touches the push tables. The agent goes on sending that phone the text of every private message, mention and reply, encrypted to keys the phone holds, until the push service answers 404 or 410. The user has no way to see or drop it: no service command or CLI lists subscriptions, and `UNREGISTER` needs the endpoint URL. The same holds for anyone who briefly had a password: one `WEBPUSH REGISTER` outlives it.\n\npush.rs's limitation says \"one whose device is lost stays until then\". It does not say that message text keeps flowing after revocation. docs/design/frontend-auth.md §3.7 lists what revoking a credential ends, and push is not in the list, neither as ended nor as left.\n\n**What I checked.** `Subscription`'s fields; no caller of `unregister` outside the WEBPUSH command and the 404/410 path in this crate; grep of mimid-agent's and the store's revocation code for push (nothing); beads for \"push\", \"webpush\" and \"revok\" (none open). The push table is shared with JMAP's chatPush; I did not check whether JMAP has the same gap.\n\n**Suggested fix.** Store the credential id with the subscription and drop or skip subscriptions whose credential is no longer active; add it to frontend-auth.md §3.7. Subscriptions already stored have no id: drop them once, since clients register again at each connection.\n\n**Confidence.** High.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:19.732715524Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T06:47:51.576021284Z",
+  "started_at": "2026-12-12T05:35:28.10964208Z",
+  "closed_at": "2026-12-12T06:47:51.576021284Z",
+  "close_reason": "Fixed: subscriptions record their CredentialId; list_active drops inactive ones at start, on change ticks and before each round (IRC and JMAP). Follow-ups mimid-hehk.254, .255.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.118",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:19.807941183Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

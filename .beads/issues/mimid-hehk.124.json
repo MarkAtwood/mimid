@@ -1,0 +1,29 @@
+{
+  "id": "mimid-hehk.124",
+  "title": "agent: about 150 places show or record only the outer error, and for sync problems the cause reaches no log",
+  "description": "Skill: `error-handling-in-rust`. The error types follow the rule \"Prefer an outer message that adds context while exposing the underlying error through `source()`\". That rule holds only with its condition, \"assume that the reporting boundary traverses source chains\", and most boundaries in the agent other than the log do not: they format the outer error with `{error}` or `.to_string()`. The reason is then dropped.\n\n**What the user sees.**\n- `mimid: saving failed: the plaintext store database /…/mimid.sqlite` (`mimid-agent-irc/src/conn.rs:807`): `FileError::Database`, with \"disk is full\" in the source.\n- `#room: not sent: encrypting` (`service/rooms.rs:224`): `AgentError::Mls { what, source }`.\n- `cannot process a message: the MLS message is invalid` (`mimid-agent-core/src/agent.rs:8817`): `MemberError::Process(#[source] …)`. OpenMLS's reason is in the source.\n\n**Where it is worse: the cause is in no log either.** `Event::Problem.description` is a `String`, `SyncReport::problems` is a `Vec\u003cString\u003e`, and `runner.rs:669` logs that text. Nothing logs the error itself at `agent.rs:8817`, `:8545`, `:8557`, `:8263` or `:1549`, in `mimid-agent-store/src/sync.rs:354,405,566,664,689`, in `sync/attachments.rs:217,224`, in `self_state/queue.rs:438,465` or in `self_state/snapshot.rs:493,522,553,566`. So a message that fails to decrypt for an interoperability reason leaves a record that says only that it is invalid. For a reference implementation that is the question a tester most needs answered.\n\n**How many.** About 150 places, found with a search for `{error}`, `{e}` and `.to_string()` on errors in non-test code, then sorted by reading which error type each one formats. Places whose error has no hidden source (serde, hex, `RemoteError`, plain I/O) are left out. By crate: mimid-agent-core about 23, mimid-agent-store about 57 (42 in `service/`), mimid-agent about 29 (23 in `drive.rs`), mimid-agent-irc about 27, mimid-agent-jmap about 16, mimid-frontend-client and mimid-irc 0.\n- core: `agent.rs` 1549, 1698, 1736, 2056, 2269, 3217, 3229, 3693, 3695, 4580, 4583, 8263, 8338, 8545, 8557, 8817, 8949; `groups.rs` 62, 65, 69, 75, 105.\n- store: every `Err(error) =\u003e caller.say(\u0026format!(\"… {error}\"))` in `service.rs` and `service/*.rs`, and the sync sites above.\n- agent: `drive.rs` (every `map_err(|error| error.to_string())`), `control.rs:88`, `frontend_socket/request.rs:161` and `:1773`, `cli.rs:122` (the token file's I/O error is lost: \"cannot read the server token from X\", without \"permission denied\"), `acme.rs:561` (reqwest's `Display` does not include its cause either).\n- irc: `command.rs`, every `{error}` between 1207 and 3671; `conn.rs` 806, 838; `service.rs` 154, 888, 1003.\n- jmap: `backend.rs` 1370, 1441, 2064, 2072; `vtc_backend.rs` 276-430; `sync.rs:69`; `push.rs:97` (`set_error`).\n\nThe types concerned: `AgentError` (`Mls`, `Encoding`, `Database`, `State`, `OldSchema`), `ActionError`, `FileError`, `BlobError`, `PushError`, `CredentialError`, `StartError`, `mimi_mls` errors.\n\n**The right form is here already, three times, privately:** `mimid-agent/src/users.rs:784` `chain`, `mimid-agent/src/didwebvh.rs:205` `reason` (the same function), and the text `mimi-mls` keeps in `OutOfSync::reason` (\"followed by its causes\").\n\n**Before / after.**\n```rust\nErr(error) =\u003e caller.say(\u0026format!(\"{room}: not sent: {error}\")),\n// one public `with_causes(\u0026dyn Error) -\u003e String` in mimid-agent-core, replacing the two private copies\nErr(error) =\u003e caller.say(\u0026format!(\"{room}: not sent: {}\", with_causes(\u0026error))),\n```\n\n**Mechanical or judgement.** Mechanical, with two exceptions:\n- `mimid-agent/src/reload.rs:132` and `:138` must stay as they are. The source of `ConfigError::Parse` quotes the configuration line, which can hold a password; the comment there says so.\n- Text sent to a *peer or hub* must not gain causes. I found none among the places above: all go to the agent's own user, its log or its operator.\n\nStart with the `Event::Problem` and `SyncReport::problems` sites, where the cause is lost altogether.\n\nNot covered by any bead I found. `Frontend::before_save` returning `Result\u003c_, String\u003e` (`FileError::Frontend(String)`) loses the cause the same way. The skill prefers `anyhow::Error` for such an extension point and AGENTS.md keeps `anyhow` to binaries, so a boxed source, as `AgentError` uses, is the form that fits both.\n\n**Confidence:** high for the pattern; the counts are to within a few places.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:26.008185006Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:26.008185006Z",
+  "labels": [
+    "review",
+    "risk",
+    "maintainer-burden",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.124",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:26.098299644Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.3",
+  "title": "server live stream: every connection re-reads its state for every change on the provider, its own or not",
+  "description": "**Where:** crates/mimid-server/src/stream/connection.rs `Connection::run` (the `changes.recv()` arm) and `follow`; stream/bus.rs `Change`.\n\n**Trigger:** any change on the provider: an event stored in any room, a KeyPackage published or claimed by any user, a Consent write by any user.\n\n**What goes wrong:** `Change` carries the room or the user it is about, and the connection throws it away (`while matches!(changes.try_recv(), ...)`), so every subscribed connection runs a full `follow`: a token check, the Message changes, and four state strings, at least six queries and, for a user with hosted rooms, the room lock of each of them (`Hub::room_texts`). The work per message is proportional to the connected users, not to the room's members. With C connections and M messages a second it is C x M passes over four read connections: at 500 connected agents and 10 messages a second, 5,000 passes a second for messages that mostly concern a handful of users.\n\nTwo separate issues make each pass far dearer than it need be (the unused aggregates in `projection_chats` and the unscoped scan in `projection_message_changes`); with those fixed this is what is left.\n\n**What I checked:** nothing upstream filters: `ChangeBus` is one broadcast channel and `forward*` publish everything. The bus's documentation states lag and missed wake-ups as limitations, not this.\n\n**Suggested fix:** when draining, keep whether any change names this user or is `Lagged`, or names a room the account has a Chat in. `follower_chat (user_uri, room_id)` is indexed, so one lookup per distinct room answers it; a set kept in `Subscription`, refreshed on `Membership` for this user, needs none. Skip `follow` otherwise. The notices need recomputing only for the kind that changed.\n\n**Confidence:** high that it happens; medium on the size at which it hurts once the two queries are fixed.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:35:48.78183326Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:35:48.78183326Z",
+  "labels": [
+    "review",
+    "efficiency"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.3",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:35:48.83844215Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

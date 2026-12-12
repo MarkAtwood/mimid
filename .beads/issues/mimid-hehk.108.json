@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.108",
+  "title": "agent frontend_socket: a front end that stops reading can hang the daemon's stop and users disable for ever",
+  "description": "**Where**\n- crates/mimid-agent/src/frontend_socket/connection.rs, `serve` (about lines 608-684): `ctx.send(..).await` inside the `select!` arms for a bad frame, a second hello and revocations, and in `dispatch` (about line 712)\n- crates/mimid-agent/src/frontend_socket/request.rs:283 `check_revocations`, which also sends\n- crates/mimid-agent/src/frontend_socket/mod.rs:597 and net.rs:166: `while connections.join_next().await.is_some() {}` with no deadline\n\n**Trigger**\nAn authenticated front end stops reading, so the writer task blocks in its socket write and the 64-frame `OUT_QUEUE` fills. Then one of: it sends a malformed frame, a second hello, or a request whose id is outstanding or past the limit; or a credential it was told of is revoked. A front end that hangs or is suspended (SIGSTOP) while the user revokes a password is enough.\n\n**What goes wrong**\n`serve` waits in `send` for a place in the full queue. Inside an arm, the `select!` no longer polls `stop` or `user_stopped`. `admit` aborts the writer at a stop only after `serve` has returned, so nothing frees the queue.\n- Daemon stop: the listener waits for the connection for ever, and the daemon waits for the listener. It ends only by SIGKILL.\n- `users disable` and `users remove`: `Connections::close` waits for this connection's place for ever, with the roster's lock held, so every other `users` command hangs too.\n\n**What I checked**\n- `admit` says \"a front end that no longer reads would hold its writer, and the daemon's shutdown, for ever\" and handles that for its own wait. The wait inside `serve` is not covered.\n- Request tasks are not the problem: `serve` aborts them.\n- There is no write timeout in `Output::write` and no deadline in `Daemon::serve`'s joins.\n- mimid-hehk.102 is the same unbounded wait reached by a stalled upload. Its fix, in the HTTP guard, does not cover this.\n\n**Suggested fix**\nRace the whole of `serve`'s loop against `stop` and `user_stopped` from outside, as `admit` does for the hello, or make `serve`'s own sends `try_send` and close the connection when the queue is full.\n\n**Confidence**\nHigh. Read from the code, not run.\n",
+  "notes": "Also found independently as mimid-hehk.113, closed as a duplicate; read its description for further evidence.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:08.117415575Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:47.93569081Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "async"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.108",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:08.198577363Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

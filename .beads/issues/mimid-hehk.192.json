@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.192",
+  "title": "agent do, dump live, dump sync: always 401 with several users; a listen of 127.0.0.2 serves nobody",
+  "description": "**Where:** crates/mimid-agent/src/http.rs `Listener::route`; crates/mimid-agent/src/control.rs `with` (always sends the agent token, always to 127.0.0.1 or [::1]).\n\n**Trigger and what goes wrong:**\n\n1. With two or more enabled users, `do ...`, `dump live` and `dump sync` always fail with 401. They present the operator's token, which is then no user's, and none of them has a `--user` or takes an app password. docs/agent.md describes `do` with no such limit, and `dump sync` is the documented way to settle a crashed outbox.\n2. With `listen` on another loopback address, such as 127.0.0.2, which the configuration accepts, every one of them and every `users` command asks 127.0.0.1 and finds nothing. The Host check also refuses 127.0.0.2 as a name, so that listener serves nobody.\n\n**What I checked:** `dump state` and `danger out-of-sync` did get `--user`. multi-user-agent.md says the operator's token is refused on user routes and does not mention these commands.\n\n**Suggested fix:** for 1, `--user` with an operator-guarded route for `sync` and `state`, after the `do` file access bug is fixed; or say in the docs that they need one user. For 2, refuse any `listen` the Host check will not accept.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:23.897598556Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:23.897598556Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.192",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:24.009912184Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

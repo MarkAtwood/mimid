@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.187",
+  "title": "agent: error codes are compared as string literals, and Debug output is put in error messages",
+  "description": "Skill: `error-handling-in-rust`: \"Choose the finest detail level plausibly useful to calling code\", and \"`Debug`-string formats are not ordinarily part of a crate's API contract\".\n\n**1. Codes are strings, compared with literals.** The live stream's error codes have named constants (`mimid_live::code`), and `error.rs` and `lookup.rs` use them. These places spell the code out, 9 in all, counted by a search for comparisons on `kind`, `reason` and `code`:\n- `mimid-agent-core/src/agent.rs:9875`, `mimid-agent-store/src/retry.rs:77`, `mimid-agent-jmap/src/report.rs:218`.\n- `mimid-agent-store/src/self_state/queue.rs:455` and `snapshot.rs:559`: `AgentError::Refused { reason, .. } if reason == \"epochTooOld\"`.\n- `mimid-frontend-client/src/api.rs:134`, `:365`, `:932`, and `mimid-irc/src/lib.rs:287`, on the front-end protocol's `ErrorCode` names.\n\nThe `Refused` pair rests on a field whose documentation says \"The response code *and description*\". It works because `provider.rs:1141` puts only the code there; `lookup.rs:133` puts a `Debug` string in the same field. Anyone who makes the field match its documentation breaks the self room's resend silently: the change would be dropped as refused rather than sent again in the new epoch.\n\nThis is the kind of drift behind the dropped Welcome filed in this epic (`may_pass`, the first place listed).\n\nSuggested: `Refused { what, code, … }`, with the code apart from any text; constants for the comparisons; and one classifier, `AgentError::request_outcome`, where the question is whether to try again.\n\n**2. `Debug` output in text a person reads.** 11 places format an error with `{e:?}` into an `AgentError` message: `agent.rs` 2501, 9138, 9929; `lookup.rs:227`; `provider.rs` 181, 189, 196, 1005, 1040; `error.rs:343` (`AgentError::tls`); and `mimid-agent-jmap/src/sync.rs:39`. `agent.rs:9138` tells the user `\"x\" is not a URI: …` with the type's `Debug` form, where `agent.rs:6497` uses `{e}` for the same error type.\n\nSuggested: `{e}` wherever the type has `Display`. Where it has none, say what was wrong and leave the `Debug` form out.\n\nBoth are mechanical except the change to `Refused`, whose constructors need a look each. A convention miss today, hence severity 3.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:18.984502329Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:18.984502329Z",
+  "labels": [
+    "review",
+    "maintainer-burden",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.187",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:19.084726818Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

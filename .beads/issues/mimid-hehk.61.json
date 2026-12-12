@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.61",
+  "title": "server admin.rs: dump --to leaves an existing file's mode, so key material can land in a file others can read",
+  "description": "**Where:** crates/mimid-server/src/admin.rs:424-440 (`dump \u003ctable\u003e --to \u003cfile\u003e`).\n\n**Trigger:** the operator names a file that already exists with wider permissions, for example one made earlier with a shell redirect, and dumps a key material table.\n\n**What goes wrong:** the comment says the file \"is made readable by its owner alone: the answer may be key material\". `.mode(0o600)` applies only when the file is created; with `create(true).truncate(true)` an existing 0644 file is emptied and filled with the hub's secrets, still 0644.\n\n**What I checked:** nothing sets or checks the mode after the open. The server serves these tables only with `?file=true` so that they go to a private file, so this is the step that rule depends on.\n\n**Suggested fix:** `create_new(true)`, refusing an existing file, or `set_permissions` to 0600 on the open file before writing.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:48.534136736Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:48.534136736Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.61",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:48.600940682Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

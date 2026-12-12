@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.17",
+  "title": "mimi-content, mimi-mls: ExternalPart and PerMessageKeyAndNonces print their AEAD keys in Debug output",
+  "description": "## Where\n- crates/mimi-content/src/content.rs:101 `ExternalPart` derives `Debug` with `key` (the attachment's AEAD key) and `nonce` as plain byte vectors; `Part`, `NestedPart` and `MimiContent` derive it too and print it\n- crates/mimi-mls/src/wire/semiprivate.rs `PerMessageKeyAndNonces` derives `Debug` with `key`, `nonce` and `reuse_guard`, the unsealed per-message keys of a SemiPrivateMessage\n\n## Trigger\nAny `{:?}` or `tracing` `?value` of one of these, or of a type that holds one, by mimid or by an embedder.\n\n## What goes wrong\nThe key that decrypts an attachment, or one handshake message, is written to the log. AGENTS.md \"Security invariants\" says \"secret-bearing types redact their `Debug` output\", so that one careless log line is harmless. These two public types break the rule, and an outside user of the crates gets no hint from the docs. mimid's own wrappers around the same keys do redact (`Sealed` in mimid-agent-core/src/asset.rs, `PendingAttachment` in mimid-agent-store/src/retry.rs), which shows the key is considered a secret.\n\n## What I checked\n- I found no place in the workspace that logs one of these values today by searching for `?content`, `?part`, `?message`, `?event` and the `{:?}` forms, so nothing leaks now. This is defense in depth.\n- `HpkePrivateKey`, `UpdateKey`, `ClientHello` and mimid-frontend's `Secret` redact as the rule asks.\n- mimid-hehk.14 is the same rule broken in mimid-frontend by other types; this one is the content and MLS crates.\n\n## Suggested fix\nHand-written `Debug` for the two structs, printing `key` (and the nonce) as `\u003credacted\u003e` and everything else as now, with a test as `update_key_debug_is_redacted` does it.\n\n## Confidence\nHigh\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:36:59.430100305Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:36:59.430100305Z",
+  "labels": [
+    "review",
+    "api-contract",
+    "defensive"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.17",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:36:59.496022214Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

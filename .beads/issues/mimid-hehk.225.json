@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.225",
+  "title": "agent core: agent.rs is 10,281 lines with one impl Agent; split it by topic when next touched",
+  "description": "Taste, not a defect.\n\ncrates/mimid-agent-core/src/agent.rs is 10,281 lines, and one `impl Agent` (from line 1298) holds nearly all of them: opening, identity and did:webvh, devices, KeyPackages, hosting, inviting, joining and rejoining, sending, leaving, the self room, roles and moderation, consent, reports, and the receive path. The parts worth reading together (`receive`, the batch, `incoming_mls`, `handle_fetched`, `finish_outbox`, which carry the crash-safety argument) are thousands of lines apart from each other, with unrelated one-call methods in between.\n\nThe public surface is right and needs no change, and no trait or new type is wanted. An inherent impl may be spread over child modules, which see the parent's private fields, so this is moving text:\n\n- `agent/receive.rs`: `receive`, the batch, `incoming_mls`, `handle_fetched`, `finish_outbox`, `acknowledge*`\n- `agent/join.rs`: `invites`, `join*`, `rejoin_unplugged`, `resync`, `decline_invite`\n- `agent/moderation.rs`: `kick`, `remove`, `ban`, `unban`, `change_role`, the role readers\n- `agent/identity.rs`: did:webvh, x509 and pinning\n\nDo it when one of them is next changed for another reason, one module per commit, with no edits in the moving commit. Cost: `git blame` needs `-C` across the move, and open branches conflict.\n\n**Confidence:** it is an opinion. The line counts are measured.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:53.776871275Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:53.776871275Z",
+  "labels": [
+    "review",
+    "elegance",
+    "opinion"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.225",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:53.853855362Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

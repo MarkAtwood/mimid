@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.173",
+  "title": "telemetry: [telemetry] span_level is not capped, so \"trace\" can export the live stream's bearer token",
+  "description": "Where: crates/mimid-telemetry/src/export.rs, Telemetry::layers (EnvFilter::new(span_directives)); the cap is applied only to the log directives, crates/mimid-agent/src/main.rs:147 and the same place in mimid-server's main.rs.\n\nTrigger: An operator sets span_level = \"trace\" (or \"debug,tungstenite=trace\") to see more spans in the collector, and the agent's live stream is opened or reopened inside a sync.\n\nWhat goes wrong: cap_secret_bearing exists because tungstenite logs whole frames at TRACE, the ClientHello's token among them, and main.rs says it holds whatever RUST_LOG says. span_level bypasses it. The OpenTelemetry layer records events in an open span as span events, and the agent's connect and hello are awaited inline in Store::sync and agent_receive, under provider_fetch. The frame with the token therefore goes to the collector, which is often another host.\n\nWhat I checked: tungstenite 0.29.0: trace!(\"Sending frame: {frame:?}\"), \"writing frame {frame}\" and the handshake's \"Request: ...\". Connection::open_seeded (mimid-agent-core/src/stream.rs:350-393) sends the hello in the caller's task; later frames go through a spawned writer without a span. tracing-subscriber's init bridges `log` records by default. Neither docs/agent.md nor docs/operating.md warns. The canary tests do not set span_level.\n\nSuggested fix: Apply cap_secret_bearing to span_level inside Telemetry::layers (and to log_directives there too, so that no caller can forget). Add a canary test with an in-memory span exporter.\n\nConfidence: medium-high: the filter gap is certain, the export path is by reading\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:06.237350243Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:06.237350243Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.173",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:06.337504555Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

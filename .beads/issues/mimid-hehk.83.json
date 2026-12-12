@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.83",
+  "title": "AgentConfig, Whose, LocalCa and AcmeCertificate derive Debug over a token or a private key",
+  "description": "Where:\n- crates/mimid-agent-core/src/agent.rs:128 `AgentConfig { token }` (the live-stream bearer token);\n- crates/mimid-agent-core/src/state.rs:507 `Whose::Single { live_token }`;\n- crates/mimid-agent/src/local_ca.rs:114 `LocalCa { key_pem }`, also reached through `Tls` (tls.rs:617, derives Debug);\n- crates/mimid-agent/src/acme.rs:246 `AcmeCertificate { key_pem }`;\n\nTrigger: anyone writes `?config`, `{:?}` or an `unwrap_err` over one of them. Nothing does now.\n\nWhat goes wrong: the secret is printed. AGENTS.md, Security invariants: \"secret-bearing types redact their `Debug` output\". The rest of the tree follows it (`LocalToken`, `LiveUser`, `Subscription`, mimid-frontend's `Secret`, `HubKey`), so a reader will assume these do too.\n\nWhat I checked: grepped the log sites and error formats that take these types; none prints them today, hence P3. The same rule in other crates: mimid-hehk.14 (mimid-frontend) and mimid-hehk.17 (mimi-content, mimi-mls).\n\nSuggested fix: a hand-written Debug for each, as `LiveUser` has; `finish_non_exhaustive` is enough.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:10.572576065Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:15.887665502Z",
+  "labels": [
+    "review",
+    "crypto-security",
+    "key-lifecycle"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.83",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:10.663359995Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.101",
+  "title": "agent daemon start: one user who cannot be opened keeps every user from being served",
+  "description": "**Where:** crates/mimid-agent/src/daemon.rs:334-344 and 362-365 (`Agent::open_for_held(..).await?`, `prepare(..).await?` in the loop over the users) and 618-622 (`build`, `attach`).\n\n**Trigger:** an agent of several users where one enabled user cannot be opened at start. For example:\n\n- the hub is out of reach and a user has no saved hello, because `users add` wrote the row and then failed (`Unfinished`, which leaves the user enabled);\n- that user's live-stream token was revoked, or their account deleted, at the hub;\n- that user's stored state fails to load.\n\n**What goes wrong:** the error ends `Daemon::start`, so no user is served, though the others would open, the offline ones from their saved hello. One person's broken account is everyone's outage at the next restart, and the message need not say whose it is. A running daemon has no such coupling: `users enable` failing for one user leaves the rest alone.\n\n**What I checked:** multi-user-agent.md §5 documents that a provider naming another user for a token stops the whole daemon; these other failures are not documented. `open_as` refuses with `CannotStartOffline` when there is no usable hello, and propagates a provider's refusal. `users add`'s documentation says a failure after the row is made good \"by the daemon at its next start\". No bead found.\n\n**Suggested fix:** log the user's failure at ERROR with their URI, start the rest, and retry that user later (or on `users enable`). Fail the start only when none opens.\n\n**Confidence:** high for the code path.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:24.064374289Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T15:46:24.476219502Z",
+  "closed_at": "2026-12-12T15:46:24.476219502Z",
+  "close_reason": "Fixed (merged on main): with the users table, a user who cannot be opened is logged and left out; the rest start. Start fails only when no user starts or on WrongUser.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.101",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:24.131577173Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

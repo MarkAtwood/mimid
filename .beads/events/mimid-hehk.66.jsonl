@@ -1,0 +1,4 @@
+{"id":"01a26665-f234-75c9-8812-895daf68e2f0","issue_id":"mimid-hehk.66","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:38:06.900380195Z"}
+{"id":"01a26665-f237-7bcf-aafe-8c4bfc651459","issue_id":"mimid-hehk.66","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:38:06.903774631Z"}
+{"id":"01a26665-f23a-77a7-98d0-961cbf85a902","issue_id":"mimid-hehk.66","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:38:06.906502398Z"}
+{"id":"01a26a2b-8d9d-73a9-95e4-542fe81cd104","issue_id":"mimid-hehk.66","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main): fetched blobs are held in a process-wide set until the save that names them; blobs_in_use counts holds.","created_at":"2026-12-12T12:12:48.925241662Z"}

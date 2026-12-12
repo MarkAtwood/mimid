@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.74",
+  "title": "agent HTTPS listener: no cap or time limit on unauthenticated connections, though limits.rs says there is one",
+  "description": "Where: crates/mimid-agent-store/src/credentials/limits.rs (`admit`, `MAX_UNAUTHENTICATED`, `LOGIN_WITHIN`); the listener that does not use it is in crates/mimid-agent/src/daemon.rs ~938-985 and https.rs.\n\nTrigger: anyone who can reach `[jmap] listen_tls`, which may be on any address. They finish the TLS handshake and then send nothing, or one header a minute, over many connections.\n\nWhat goes wrong: limits.rs says \"Unauthenticated connections are capped: 32 in all and 8 per source, each to log in within 30 seconds\", and docs/design/frontend-auth.md §7.1 says it of the agent as a whole. `Limiter::admit` is called in one place only, mimid-agent-irc/src/conn.rs:996. The HTTPS listener bounds handshakes (`MAX_HANDSHAKES`, `HANDSHAKE_WITHIN`) and then hands the stream to `axum::serve` with no cap on open connections and no time to send a request in. Idle connections pile up until the process has no file descriptors left, and that also stops the IRC listener, the front-end listeners and new database connections, for every user.\n\nFailed logins over HTTP also run one 4,096-iteration PBKDF2 each, before the slowdown's delay, so parallel requests are not held back by it, though §7.1 gives CPU as a reason for the slowdown.\n\nWhat I checked: `in_flight` and `uploads` limit JMAP requests after the login, not connections. `MAX_CONNECTIONS_PER_USER` counts WebSockets and EventSources after the login. http.rs, https.rs and limits.rs state no limitation about this. axum 0.8.9's `serve` sets no timer and no `header_read_timeout`, so hyper's header timeout is off.\n\nSuggested fix: cap the HTTPS listener's open connections (a semaphore permit held by the stream) and serve with a header-read timeout; or, if it is accepted, correct limits.rs and §7.1 to say \"IRC connections\".\n\nConfidence: high from reading; the exhaustion was not run.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:08.637777909Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:08.637777909Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.74",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:08.714082658Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

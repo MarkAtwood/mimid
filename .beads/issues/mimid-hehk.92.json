@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.92",
+  "title": "mimi-mls: pending proposals lose their order when the group is loaded again, though documented as oldest first",
+  "description": "## Where\n\n- crates/mimi-mls/src/member.rs:2093 `Member::pending_proposals` (\"oldest first\") and `Member::commit` (\"stored proposals, then app_updates in order\", decision mimid-1wgh.4.34)\n- the OpenMLS fork, sqlite_storage/src/proposals.rs: the queries that load proposals have no ORDER BY, and the key is (owner, group_id, proposal_ref)\n\n## Trigger\n\nThe process restarts, or a transaction rolls back, while two or more proposals are pending. `Member::load` reads them back.\n\n## What goes wrong\n\nSQLite answers the query from the primary key's index, so the proposals come back sorted by proposal_ref, a hash. The order they arrived in is lost. Where the last one wins, the committer then applies another one last: two pending roles_list, preauth_list or base_room_policy updates (the last is the new data), or two Updates of one leaf (RFC 9420 section 12.2: the most recent). The order in the Commit binds everyone, so members do not diverge; the room gets the older setting.\n\n## What I checked\n\n- `ProposalStore` is a Vec and is filled in the order the query returns.\n- participant_list updates index the list at the start of the epoch, so order matters little there, and the did_webvh record update of the committer comes last. mimid itself sends no standalone policy proposals, so this needs another client. That is why it is P3.\n- Not run. The index order is SQLite's current choice, not a promise either way.\n\n## Suggested fix\n\nIn the fork, `ORDER BY rowid` (the table is an ordinary rowid table), and a reload test that stores proposals whose refs sort the other way. Offer it upstream with mimid-8usm.\n\n## Confidence\n\nMedium\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:21.397436449Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:21.397436449Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.92",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:21.471149445Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

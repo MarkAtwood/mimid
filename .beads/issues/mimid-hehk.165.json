@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.165",
+  "title": "mimid-agent-core tests: no test gives a running agent a forged, malformed or unprocessable message from a peer",
+  "description": "Skill rule (test-quality): report tests that \"omit a distinct contract obligation\". AGENTS.md: \"The envelope's sender must match the authenticated MLS sender, checked before any write\", \"Never delete group state because decryption fails. Mark the group out of sync and wait\", \"Test hostile input\".\n\n## Where\nmimid-agent-core/src/agent.rs, where `Agent::receive` handles a room message. No test in mimid-agent-core, -store, -jmap or mimid-agent makes a peer's message fail there:\n- `checked` is `Err` (the content does not decode, `senderUri` or `roomUri` is not the MLS sender or the room, or the frank does not verify): `Event::Problem`.\n- `member.process` fails: \"cannot process a message\" (line 8817), with `rooms[..].out_of_sync` set from the member just before (line 8633).\n\n`received` and `frank::check` are unit-tested well, each with a wrong sender. What is untested is that a running agent drops the message, goes on, and keeps the group.\n\n## Trigger\nA member's client that sends a false `senderUri`, or content that is not mimi-content; a Commit that fails to apply.\n\n## What goes wrong\nThese bugs would pass the suite:\n- One bad message returns an error instead of a Problem. The transaction rolls back, the message is delivered again, and no later message in any room is ever read.\n- The mark of a Commit that failed is not saved, so after a restart the group is taken as in sync.\n- The group is deleted on a processing error. This is the rule AGENTS.md states outright.\n\n## What I checked\n- No test contains \"cannot process\", \"not mimi-content\" or \"does not match the MLS\". Every agent-core test that matches `Event::Problem` asserts there is none or is about a refused answer.\n- Every out-of-sync agent test (rejoin_refused.rs, irc_repair.rs, danger.rs, multi_user.rs) writes the mark itself through `mark_out_of_sync` or `danger out-of-sync`. They show a saved mark is honoured, not that the agent makes one.\n- mimi-mls/tests/member_out_of_sync.rs tests the mark well at the `Member` level, without the agent's rows.\n- The code reads correct.\n\n## Suggested fix\n- False sender: needs no new hook. Agent carol calls `Agent::send_content` with `senderUri` of alice (it sends the content as given), then sends a good message. Bob's agent must report one Problem, no message from the first, and the second one whole. Do the same at store level and require no record.\n- Failed Commit: bob holds a group whose next Commit is refused. mimi-mls/tests/member_out_of_sync.rs has ways to make one. Submit it through the hub, or replace the stored fanout bytes. Then require a Problem, the room in `backlog().out_of_sync`, the same after a restart, the group's rows still there, and a message in another room still read.\n\nNeeds judgement for the second.\n\n## Confidence\nHigh that no test covers it (by search and by reading the tests that mention Problem or out of sync). No defect found.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:59.257827234Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:59.257827234Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.165",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:59.348472069Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

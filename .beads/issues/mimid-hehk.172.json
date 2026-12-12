@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.172",
+  "title": "mimid-agent-irc render: a reaction's TAGMSG that is too long has its target cut",
+  "description": "**Where.** crates/mimid-agent-irc/src/render.rs `show_reactions` (about 1257-1283) and history.rs (about 294-307), both through `send_cut`; line.rs `cut_to_room`.\n\n**Trigger.** A client with message-tags, account-tag and server-time, and a peer with a long user URI who reacts with up to 64 octets that the tag escaping or `one_line_data` lengthens (`;` doubles; the cap `MAX_REACTION_LEN` is on the raw octets).\n\n**What goes wrong.** `send_cut` cuts the last parameter to fit 512 octets. A TAGMSG's last parameter is its target, not text. With long tags (reaction 128 octets escaped, account up to 192) and a mask of up to 160 octets the line passes 512 and the target is cut: `#lobby` becomes `#lob` or an empty parameter, so the reaction lands in no window or in another channel with that name.\n\n**What I checked.** The limits on mask parts (30, 64, 64), `MAX_ACCOUNT` (96) and `MAX_REACTION_LEN` (64), added up by hand against `room_for_trailing`. Ordinary names and emoji fit.\n\n**Suggested fix.** For a TAGMSG that does not fit, leave out optional tags (account first) or drop the line; never cut the target.\n\n**Confidence.** High that the target is what is cut; the trigger takes long names.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:05.02495594Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:05.02495594Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.172",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:05.12891011Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

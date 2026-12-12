@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.215",
+  "title": "server and agent: one condition logged two or more times; room_created twice under one name",
+  "description": "**Where:** crates/mimid-agent/src/reload.rs:95 with 130, and 103 with 162; crates/mimid-irc/src/reload.rs:63 with main.rs:69; crates/mimid-server/src/hub/mod.rs:926 with stream/ops/room_create.rs:246, and `local_room_created`; hub/abuse.rs:143 with 150; mimid-agent-core stream.rs:1098 with mimid-agent daemon.rs:1624; mimid-agent-core agent.rs:4043, 4147 and 4261.\n\n**Trigger:** One SIGHUP, one room created over the live stream, one abuse report with an unusable policy, or a provider that names another user.\n\n**What goes wrong:** One condition gives two or more INFO, WARN or ERROR events. The worst is `room_created`, written twice for one Room/create under the same name with different fields: a count by name is double the truth. A reload writes `agent_config_reloaded` and `config_reloaded`; mimid-irc's refused reload writes `irc_config_reload_refused` twice, the second without `suppressed`. The three in agent.rs log at INFO and also return the error, against the skill's rule not to emit an event for a condition that is propagated.\n\n**What I checked:** Followed each pair from one trigger to both calls. `store_group_commit_failed` followed by each caller's own ERROR is left out: only the first has the cause.\n\n**Suggested fix:** Keep the event nearest the boundary that handles the condition. For `room_created`, keep the hub's and give the live stream's fields to it or make the second DEBUG. About eight places, each a deletion; check the tests and docs that name the events.\n\n**Confidence:** high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:44.852999513Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:44.852999513Z",
+  "labels": [
+    "review",
+    "elegance",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.215",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:44.951631392Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

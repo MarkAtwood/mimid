@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.145",
+  "title": "mimid-agent tests: the front-end socket's uid refusal, the users endpoint's Host check and DirOwner can be removed with no test failing",
+  "description": "Skill rule (test-quality): report tests that \"omit a distinct contract obligation\". AGENTS.md \"Security invariants\": \"Each check has a test showing a wrong identity is rejected.\"\n\n## Where\nThree checks of that table, in mimid-agent, can be removed with no test failing:\n1. Peer uid of the front-end socket: `frontend_socket/connection.rs:293` (`admit`, the early return) and its call, `frontend_socket/mod.rs:578-584` (`stream.peer_cred()`, `Peer::Unix { uid, agent_uid }`). Only the predicate `peer_allowed` is tested (`mod.rs` `only_the_agents_own_uid_is_allowed`). tests/frontend_socket.rs says the refusal cannot be driven end to end.\n2. Host on `/mimid/users/*`: `http.rs` `operator_guard`, the `host_allowed` call. tests/users_live.rs `only_the_operator_token_on_the_loopback_listener_is_let_in` covers the credential and the TLS listener, and never sends a wrong Host.\n3. Owner of the socket's directory: `frontend_socket/mod.rs:510`, `SocketError::DirOwner`. No test names the variant. Its sibling `StateDirMode` is tested (tests/frontend_transports.rs:550).\n\n## Trigger\nA refactor of `admit`, of the accept loop or of `operator_guard`.\n\n## What goes wrong\n- 1: losing the `return`, or passing the agent's uid for both values, admits any uid to the credential check. The suite stays green.\n- 2: dropping the Host check lets a DNS-rebound page reach the operator endpoint. The operator token is still needed, so one of two layers is lost.\n- 3: an agent running as root would put its socket in another user's directory. For an agent that is not root, the bind into a 0700 directory of another user fails first with a permission error, so this one matters least.\n\n## What I checked\nEvery caller of `admit` and `peer_allowed`; every test naming 421, `mimid/users`, `DirOwner`. `host_allowed` itself is well tested for the other listeners (groundwork.rs, cors_and_host.rs, jmap_network.rs, frontend_transports.rs), so the gap is the wiring only. The other rows of the table have wrong-identity tests.\n\n## Suggested fix\n- 1: an in-crate test of `admit` over `tokio::io::duplex` with `Peer::Unix { uid: Some(agent + 1), agent_uid: agent }`. `Input::stream` and `Output::stream` take any stream. Send a hello with the right token; require end of stream and no `AgentHello`. Pair it with the equal uid, which is admitted. Correct the sentence in tests/frontend_socket.rs.\n- 2: one more case in the users_live test: right token, wrong `Host`, expect 421 and alice still enabled.\n- 3: take the comparison out as a function of the two uids and test that; a real foreign-owned directory needs privileges.\n\nMechanical.\n\n## Confidence\nHigh that the tests are missing. No defect in the code was found.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:42.736452088Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:42.736452088Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.145",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:42.836112208Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

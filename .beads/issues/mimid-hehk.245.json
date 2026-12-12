@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.245",
+  "title": "draft-atwood-mls-didwebvh-credential is cited as both -00 and -01, and only -00 is in the specs directory",
+  "description": "**Where**\n\nComments cite draft-atwood-mls-didwebvh-credential in two versions:\n\n| Crate | -00 | -01 |\n|---|---|---|\n| mls-didwebvh | 13 | 0 |\n| mimi-mls | 23 | 4 |\n| mimid-agent-core | 0 | 13 |\n| mimid-server | 0 | 6 |\n| mimid-agent | 0 | 2 |\n| mimid-agent-jmap | 0 | 2 |\n| mimid-agent-store | 0 | 1 |\n\nCounted with grep under crates/. AGENTS.md lists the versions of the drafts implemented and leaves this one out; its crate table names it without a version. ~/PROJECT/IETF/specs holds only -00.\n\n**Trigger**\n\nChecking a security rule against the text it cites. For example, mimid-server/src/hub/policy.rs:1188 exempts some Removes from room policy because of \"draft-atwood-mls-didwebvh-credential-01 §Rules\".\n\n**What goes wrong**\n\nThe -01 text is not where AGENTS.md says the specs are read, so the 28 citations of it cannot be checked. The crate that implements the rules cites the older version, so a reader cannot tell which one the code follows, or whether the two differ.\n\n**What I checked**\n\nThe specs directory and its names, and beads mentioning the draft: mimid-1wgh.4.81 names -00. I did not compare the versions, because I do not have -01.\n\n**Suggested fix**\n\nPut the -01 text in the specs directory, add the draft and its version to the AGENTS.md table, check mls-didwebvh against it, and cite one version. The citation change is mechanical; the check is not.\n\n**Confidence:** high that the citations disagree. Unknown whether the versions differ in substance.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:10.657774196Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:10.657774196Z",
+  "labels": [
+    "review",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.245",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:10.800211301Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

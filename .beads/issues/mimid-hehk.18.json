@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.18",
+  "title": "mimi-mls: public API exposes rusqlite's Connection and OpenMLS message types with no re-export or version note",
+  "description": "## Where\n- crates/mimi-mls/src/store.rs:116 `Store::from_connection`, :133 `from_connection_for`, :152 `connection`: take or return `openmls_sqlite_storage::Connection`, which is rusqlite 0.37's `Connection`\n- crates/mimi-mls/src/wire/semiprivate.rs `SemiPrivateMessageContent`: the public fields are `openmls::messages::proposals_in::ProposalIn`, `openmls::messages::CommitIn` and `openmls::framing::FramedContentAuthData`\n\n## Trigger\nSomeone outside the crate uses either, or mimid moves to an OpenMLS release with another rusqlite.\n\n## What goes wrong\nlib.rs says \"All OpenMLS usage is confined to this crate so that OpenMLS API churn stays out of the MIMI protocol, content, and server crates\". It does not stay out here:\n- mimi-mls neither re-exports `Connection` nor says in the docs which rusqlite it is. A caller must depend on the exact version OpenMLS's storage crate uses. mimid-agent-core and mimid-agent-store, which share the connection, pin `=0.37.0` by hand for this, as do the tests or code of three more crates. An OpenMLS bump that moves rusqlite breaks the sharing crates with \"expected `Connection`, found `Connection`\" errors, and an outside user has nothing to tell them the version.\n- A consumer of `SemiPrivateMessageContent` cannot name the types of its fields without depending on mimid's OpenMLS fork at the same revision, which AGENTS.md forbids outside mimi-mls.\n\n## What I checked\n- Sharing the connection is decided (mimid-1vul.10) and not questioned here; only the missing re-export and doc are.\n- No crate in the workspace matches on `SemiPrivateMessageContent`'s fields; the hub goes through `Observer::process_as`. So the second item costs an outside user only.\n- The error types do this well: OpenMLS errors are boxed behind `ErrorSource`.\n\n## Suggested fix\n`pub use openmls_sqlite_storage::Connection;` (or the rusqlite crate) from mimi-mls with a line saying it moves with OpenMLS. For the SemiPrivateMessage content, make the OpenMLS fields private behind the accessors mimid needs, or document the type as tied to the OpenMLS revision.\n\n## Confidence\nHigh on the facts; the severity is low because no outside users are known.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:36:59.612325002Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:36:59.612325002Z",
+  "labels": [
+    "review",
+    "api-contract",
+    "leakage"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.18",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:36:59.677554971Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

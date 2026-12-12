@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.44",
+  "title": "mimid-server provider_auth/dns.rs: an ignored test pins the key record of a host that appears to be retired",
+  "description": "Where: crates/mimid-server/src/provider_auth/dns.rs:452 (`the_mimid_hosts_key_record_is_secure`).\n\nTrigger: someone runs the ignored DNS tests.\n\nWhat goes wrong: the test requires one exact public key in the hackathon host's DNS record. tools/interop/haven/live/public.sh says that domain's hosts are gone and the provider now has another name. If the record is gone or rotated, the test fails for a reason that has nothing to do with the resolver.\n\nWhat I checked: I did not look the record up, because the review allows no network, so it may still be published. The other ignored DNS test in the file, at line 419, also covers DNSSEC validation through the resolver. What only this one covers is the key parser against a live record.\n\nSuggested fix: look the record up once; then point the test at the current provider or delete it.\n\nConfidence: medium.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:31.161383752Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:31.161383752Z",
+  "labels": [
+    "review",
+    "maintainer-burden"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.44",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:31.238523029Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

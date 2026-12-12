@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.51",
+  "title": "server hub: create_room accepts a malformed roles_list or preauth_list, which six comments say it refuses",
+  "description": "Where\ncrates/mimid-server/src/hub/room.rs:199-289 (check_group); the claim is at crates/mimid-server/src/hub/update.rs:131, 816 and 1210, submit.rs:50 and 323, and group_info.rs:266.\n\nTrigger\nA local user creates a room whose GroupContext has a roles_list or preauth_list component that does not decode.\n\nWhat goes wrong\nSix comments say Hub::create_room refuses a group with a malformed policy component, so the later refusals are only defence in depth. check_group decodes base_room_policy and participant_list, and check_room_metadata the metadata. The limits check on roles_list skips what does not decode (limits.rs:140), and nothing looks at preauth_list. room_state (state.rs:214) decodes all of them, so the room is created and then refuses every Commit, proposal and message, and cannot be repaired in band. Its ID is taken for good. Only the creator's own room is harmed.\n\nWhat I checked\nBoth callers' path through Hub::create_room (hub/mod.rs:862-900): no other decoding of these two components there.\n\nSuggested fix\nCall state::room_state in create_room and refuse on error. It covers all the components with the decoder that later requests use.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:36.849152642Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:36.849152642Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.51",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:36.903328252Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

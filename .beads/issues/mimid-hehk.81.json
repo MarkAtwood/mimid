@@ -1,0 +1,29 @@
+{
+  "id": "mimid-hehk.81",
+  "title": "mimid-server local listener: no Host check, so without local_token a web page can read the provider's private key by DNS rebinding",
+  "description": "Where: crates/mimid-server/src/local.rs:245 (`router_with_signer`) and :303 (`peers_router`), served by crates/mimid-server/src/main.rs about 418-450. No Host or Origin check on either.\n\nTrigger: `local_listen` set and `local_token` not set (it is optional), and a browser on the same host, which opens a hostile page: a provider run on a workstation, or the `[provider] admin` set-up of a household agent and hub on one desktop. The page's host name is rebound to 127.0.0.1.\n\nWhat goes wrong: the page is same-origin with the listener after the rebind, so it can read `GET /local/v1/provider-key/private` (the provider's request-signing seed) and `GET /local/v1/dump/tables/\u003ct\u003e?file=true` (hub keys), issue tokens for any user and run `POST /local/v1/danger/sql`. The documentation (local.rs header, docs/operating.md:90) says that without a token \"anyone who can reach the host's loopback interface can use the listener. Set it on any host where other people have shells.\" That describes other shell users. A single-user desktop, which by that advice needs no token, is exposed to web pages, and this is not said.\n\nWhat I checked: JSON bodies need Content-Type application/json, so a cross-origin page without rebinding cannot POST SQL (a preflight gets no CORS answer), but the bodyless POSTs (`tokens/{id}/revoke`, `rooms/{id}/close`, `users/{user}/tokens`) take a simple cross-origin request; the answer is then unreadable. The agent's listeners do check Host for exactly this reason (`http::host_allowed`: \"This is the DNS-rebinding check\"), and AGENTS.md lists it for the agent. The server's documented \"Host header is not checked\" limitation (http.rs:61) is about the protocol listener. Current Chrome asks before a public page reaches a loopback address, which lowers this; not every browser does.\n\nSuggested fix: the agent's Host check (a loopback name at the port, else 421) as a layer on both routers, whether or not there is a token, and a test that another Host is refused. Cheaper still: require `local_token` whenever `local_listen` is set.\n\nConfidence: high that the check is missing; medium on present-day browser reach.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:10.154452176Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:23.940699097Z",
+  "closed_at": "2026-12-11T18:40:23.940699097Z",
+  "close_reason": "Duplicate of mimid-hehk.55, filed at the same time by the same review",
+  "labels": [
+    "review",
+    "crypto-security",
+    "untrusted-input"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.81",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:10.233201897Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

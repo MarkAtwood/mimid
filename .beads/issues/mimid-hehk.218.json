@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.218",
+  "title": "agent crates: 21 Errors sections only repeat the error type's name",
+  "description": "Skill (api-documentation-quality-in-rust): \"Use a separate `# Errors` section when: there are multiple distinct error cases\" and \"Do not repeat general semantics of the error type.\"\n\n21 `# Errors` sections consist of nothing but a link to the error type that the signature already shows. Counted by script over non-test items with such a section: mimid-agent 10 of 52, mimid-agent-store 5 of 138, mimid-irc 4 of 6, mimid-frontend-client 2 of 12, mimid-agent-core, -irc and -jmap 0.\n\n- mimid-agent-store: dump.rs:208, edit.rs:230, expiry.rs:266, push_crypto.rs:156 and 169\n- mimid-agent: cli.rs:132 and 265, control.rs:177, 190, 215 and 229, dump.rs:54 and 75, tls.rs:650, users.rs:299\n- mimid-frontend-client: api.rs:185 and 349\n- mimid-irc: config.rs:242 and 257, tls.rs:109 and 122\n\nFifteen private-module functions in mimid-agent-core (provider.rs, stream.rs, hello.rs), and mimid-agent-store runner.rs:568 and mimid-agent tls.rs:495 and 750, return a `Result` and have no section at all; those matter less.\n\nWorked example, mimid-agent users.rs:299.\nBefore:\n    /// # Errors\n    ///\n    /// [`UsersError`].\nAfter:\n    /// # Errors\n    ///\n    /// [`UsersError::ConfiguredUser`] if the configuration names its user,\n    /// [`UsersError::Usage`] if `args` is no command, and those of the\n    /// command: [`add`], [`remove::remove`], ...\n\nFor a function where every variant can occur, dropping the section says as much.\n\nFix: needs a look at each body.\n\nConfidence: high on the count.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:47.601749798Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:47.601749798Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.218",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:47.685584653Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

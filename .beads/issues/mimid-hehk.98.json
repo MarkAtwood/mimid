@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.98",
+  "title": "agent acme: a restart while renewal fails refuses to start, though the certificate is valid for weeks",
+  "description": "**Where:** crates/mimid-agent/src/acme.rs:275-283 (`ensure`) and crates/mimid-agent/src/tls.rs:681 (`Tls::start`, `ensure(..).await?`).\n\n**Trigger:** `[tls] source = \"acme\"`, the certificate past two thirds of its life (the last 30 of 90 days), and a restart while the order cannot succeed: the network is not up yet at boot, the DNS hook is broken, or the authority is down or rate limiting.\n\n**What goes wrong:** `past_renewal` is true, so `ensure` goes straight to `order`, whose error fails `Daemon::start`. The agent does not start at all, loopback and IRC included, though `acme-cert.pem` is valid for weeks. While the daemon runs the same failure only logs a WARN and keeps the old certificate. A supervisor restarting it repeats the order each time, which can use up the authority's failure limits.\n\nfrontend-auth.md §5.4 says only \"a failed start (no certificate at all) refuses to start\". Bead mimid-7n7n.18 made the daemon start with its provider out of reach, and this undoes that for such a user.\n\n**What I checked:** `ensure` has no fallback to the files on disk and `Tls::start` has none. The module's Limitations do not mention it. The failed start is also never retried after RETRY_AFTER (acme.rs:125), which nothing uses: the loop's next try is a day later.\n\n**Suggested fix:** at start, if the files on disk load and have not expired, serve them and let `reload_loop` renew at once, retrying each RETRY_AFTER after a failure.\n\n**Confidence:** high.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:23.473024264Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T15:26:26.471384306Z",
+  "closed_at": "2026-12-12T15:26:26.471384306Z",
+  "close_reason": "Fixed (merged on main): a failed ACME order at start serves the unexpired stored certificate and retries after RETRY_AFTER (1 h).",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.98",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:23.536917327Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

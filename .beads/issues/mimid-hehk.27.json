@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.27",
+  "title": "server live stream: a client that stops reading blocks the connection's loop, so neither the keepalive nor a token revocation closes it",
+  "description": "**Where:** crates/mimid-server/src/stream/connection.rs: `Connection::run` (the select loop), `Sender::send`, and `connection` (the writer task and the final `writer.await`).\n\n**Trigger:** an authenticated agent with a subscription stops reading its socket but keeps the TCP connection open: a suspended process, or a client that does it on purpose. More than the socket buffers and the 64 queued frames (`OUT_BUFFER`) then wait for it. One Subscribe replay is enough.\n\n**What goes wrong:**\n\n- The writer task blocks in `sink.send`, the queue fills, and the loop blocks in `self.sender.send(..).await` inside a select arm (`subscribe`, `follow` or an answer). While it waits there, no other arm is polled: not the keepalive, not the token's revocation, not `stop`.\n- If the loop does end, because the keepalive found the peer dead before the queue filled, `connection` then awaits `send(Out::Close)` and `writer.await`, and the writer is still blocked in `sink.send`. So the connection is not released then either.\n\nThe connection, its source's place, and the rows being sent (a replay holds the account's whole history in `rows`) stay for as long as the client likes. For a host that vanished it lasts until the kernel gives up, about 15 minutes on Linux. One account can hold many such connections.\n\nThis contradicts what the file says: the module doc, that a revocation ends the connection \"at once, without waiting for the next request\", and the comment in `run`, that \"a client that is sent Messages and answers nothing is closed on the same schedule as one that is sent nothing\". `Sender::ping` uses `try_send` for exactly this reason, but the other sends do not.\n\n**What I checked:** there is no timeout on the writer's sends and none on TCP (no TCP_USER_TIMEOUT or keepalive in net.rs); net.rs does not close upgraded connections. The Limitations do not mention it, and I found no bead.\n\n**Suggested fix:** put a deadline on each `sink.send` in the writer (the connection's idle tolerance fits) and end the writer when it passes. The queue then closes, `Sender::send` returns false, and the loop and `writer.await` both end. A revocation should abort the writer rather than queue behind it.\n\n**Related, small:** `next_frame` awaits `sender.fail(..)` inside a select arm, so if another arm completes first, a text frame or a read error is forgotten and the connection is not closed for it.\n\n**Confidence:** high on the code path; not reproduced.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:09.555679683Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:09.555679683Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.27",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:09.610706222Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

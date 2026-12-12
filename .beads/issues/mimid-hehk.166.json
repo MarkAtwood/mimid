@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.166",
+  "title": "agent tls files: a certificate whose first read failed is never read again",
+  "description": "**Where:** crates/mimid-agent/src/tls.rs `reload_loop`, the `TlsSource::Files` arm (823-830): `seen = now` is set before `load_files` is known to have worked.\n\n**Trigger:** the certificate is renewed and the first read of it fails for a reason that a change of modification time does not mark as fixed. The usual one: a root-run certbot hook copies the files and then runs `chown` or `chmod`, and the 60 s tick falls between the two.\n\n**What goes wrong:** the read fails with permission denied and one WARN is logged. Changing owner or mode does not move the modification time, so every later tick sees `now == seen` and skips. The old certificate is served until it expires, though a readable new one is on disk. Only a restart or a REHASH reads it.\n\n**What I checked:** `files_changed_at` uses the modification times only. A cert and key written one after the other do recover, since the second write moves a time. The expiry complaints still come from 14 days before.\n\n**Suggested fix:** set `seen` only after a successful load. A file that stays bad then costs one WARN a minute, which can be limited to once per change.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:00.09998052Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:00.09998052Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.166",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:00.197702919Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

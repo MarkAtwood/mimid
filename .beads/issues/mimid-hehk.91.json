@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.91",
+  "title": "mimi-mls: an external Commit's Remove proposals are not held to RFC 9420 section 12.4.3.2",
+  "description": "## Where\n\n- crates/mimi-mls/src/member.rs:3083 `check_staged_leaves`: with an external Commit `committer` is None, so the path leaf gets no successor check, though the Commit may remove a leaf\n- crates/mimi-mls/src/didwebvh.rs `resulting_leaves` and `did_leaves`: the same, `replaces` is None for an external joiner\n- crates/mimid-server/src/hub/policy.rs:1009 `authorize_commit`: treats the Remove as an own-client removal or a kick\n\n## Trigger\n\nA client sends an external Commit that carries Remove proposals.\n\n## What goes wrong\n\nRFC 9420 section 12.4.3.2 allows \"At most one Remove proposal, with which the joiner removes an old version of themselves\", and says the LeafNode in the path \"MUST meet the same criteria as would the LeafNode in an Update for the removed leaf\". OpenMLS enforces neither (validation.rs `validate_external_commit` says \"This MUST be checked by the application\"). Neither `Member::process` nor `Observer` does it, so mimid accepts:\n\n1. An external Commit with several Removes.\n2. A joiner with canKick who removes other users' clients in its external Commit. RFC 9420 lets it remove only its own old leaf.\n3. A resync that replaces an x509 leaf by a basic leaf with the same user URI, or a did_webvh leaf by a basic one. As an Update this is refused: decisions mimid-1wgh.192 and mimid-1wgh.4.81.15.\n\nA conforming peer refuses 1 and 2. The hub has then ordered a Commit that mimid members apply and the others do not, which splits the room.\n\n## What I checked\n\n- The hub bounds the harm: a Remove of another user's leaf needs canKick, one of the joiner's own needs canRemoveOwnClient, and the joiner's domain is checked. So this is not a way to gain a permission.\n- For case 3 a contact pinned to an SCID still raises `Event::IdentityChanged`; an x509 contact has no pin.\n- Decision mimid-1wgh.4.55 (DR-19) settles that a resync is allowed and reported to the joiner. It does not say the two rules above are skipped. No Limitations entry does either.\n- tests/member_external_join.rs tests only a resync by the same identity.\n\n## Suggested fix\n\nFor `Sender::NewMemberCommit`, refuse more than one Remove, and run the successor checks (x509, did_webvh, and the same member identity) of the path leaf against the removed leaf, in the code shared by `Member` and `Observer`. If case 3 is meant as the way to change credential type, record that as a decision and keep 1 and 2.\n\n## Confidence\n\nHigh that the checks are absent; medium on how peers react.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:21.186263887Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:21.186263887Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.91",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:21.258673287Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

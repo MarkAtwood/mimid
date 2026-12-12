@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.131",
+  "title": "mimid-agent-irc: Web Push sends and DCC transfers run as detached tasks, so they reorder, pile up and outlive the user's stop",
+  "description": "**Where**\n- crates/mimid-agent-irc/src/webpush.rs, `run` (about line 584): `tokio::spawn` per subscription per round, its handle dropped\n- crates/mimid-agent-irc/src/service.rs, the DCC offer (about line 879): `tokio::spawn`, its handle dropped; crates/mimid-agent-irc/src/dcc.rs `Offer::give`, whose `write_all` has no timeout\n\n**Trigger**\nWeb Push: a push service slower than the messages arrive, or a user stopped while pushes are on their way. DCC: a client accepts an offer and then does not read.\n\n**What goes wrong**\n- Pushes of two rounds to one subscription run side by side, so a phone can get a later line first. The comment says \"In order, per subscription\", which holds only within a round.\n- Nothing bounds the tasks: at 30 s a push and up to 20 pushes a round, a slow service collects one task per subscription for every save with a message.\n- They outlive the user's stop. `Roster::stop_user` says \"Nothing of the daemon's touches the user's rows once this returns\", which `users remove` relies on, but a push answered 404 or 410 after that calls `unregister`, a write to the user's rows.\n- A stalled DCC transfer keeps up to 16 MiB of plaintext and an `Arc` of the user's store for as long as the client holds the connection, past the stop too. Only the accept is bounded by `OFFER_LIFETIME`.\n\n**What I checked**\n- `run` itself is joined at the user's stop; what it spawns is not.\n- The write gate's barrier in `stop_user` covers writes queued before it, not one a push makes later.\n\n**Suggested fix**\nKeep the sends in a `JoinSet` inside `run`, one task per subscription fed by a bounded queue, aborted when `run` ends. Put the DCC transfer under a timeout and the connection's lifetime.\n\n**Confidence**\nHigh on the task handling. The late `unregister` deletes a row, so its harm is small.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:28.651335046Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:28.651335046Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "async"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.131",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:28.722626857Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.180",
+  "title": "mimid-agent-irc render: a queued message changed before delivery is never shown on other connections",
+  "description": "**Where.** crates/mimid-agent-irc/src/render.rs `show_change` (ends with `self.shown.insert(key, seen)`) and `settled` (900).\n\n**Trigger.** The user's message is queued because the provider is unreachable, and before it is delivered another front end changes it: a reaction or a local delete over JMAP. Both publish `Change::MessageChanged`.\n\n**What goes wrong.** `show_message` rightly does not show a queued send on the user's other connections. `show_change` then records the key in `self.shown` although the message was never shown. When it reaches the hub, `settled` sees the key and returns false, so the change goes to `show_change` and the line is never displayed on those connections. Only CHATHISTORY shows it. The reaction itself is shown at once, naming a msgid the client has not seen.\n\n**What I checked.** mimid-agent-store action.rs `react` and `changed_message`: neither looks at `delivery`. No irc_* test covers a change to a queued message.\n\n**Suggested fix.** In `show_change`, return early for the user's own message that is neither delivered nor already in `shown`.\n\n**Confidence.** Medium-high: read, not run. I did not establish that the agent accepts a reaction to a queued message in every room state.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:10.157129843Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:10.157129843Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.180",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:10.270330525Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

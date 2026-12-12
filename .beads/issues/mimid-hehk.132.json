@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.132",
+  "title": "agent frontend_socket, agent-irc, agent-jmap push, dump: a read that failed is reported as \"no such blob\" or \"no subscriptions\"",
+  "description": "Skill: `error-handling-in-rust` (\"exposes library error details too coarse for plausible caller decisions\"). In these places a read that *failed* is answered as if the thing did not exist, so the caller decides wrongly.\n\n1. **`crates/mimid-agent/src/frontend_socket/request.rs:1069` (`BlobGet`) and `:1082` (`BlobInfo`)**: `Err(e) =\u003e Err(refused(ErrorCode::NotFound, e.to_string()))`.\n   - Trigger: `BlobStore::get` or `info` fails with `BlobError::Io` (permissions, EIO, too many open files) or `BlobError::Unsafe` (the content no longer matches its id).\n   - Result: the front end is told `notFound`. `mimid-frontend-client/src/api.rs:365` and `:932` turn that code into `Ok(None)`, so a Rust front end cannot see the error at all. `mimid-irc` then says the attachment is \"not kept here any more\" (`mimid-agent-irc/src/service.rs:755`), or ends a DCC transfer with \"the blob is gone\". Nothing is logged at the agent. A front end that drops its reference on `notFound` loses the attachment for a passing fault.\n   - Decision mimid-1wgh.276 item 2 says a *missing* blob is `notFound` and \"anything else serverFail\". `BlobPut` in the same file (`:1773`) answers `serverFail`, and HTTP download answers 500 and logs (`http.rs`, `blob_store_failed`).\n2. **`crates/mimid-agent-irc/src/service.rs:755`**: `Ok(None) | Err(_) =\u003e \"not kept here any more\"`. The same wrong statement in the agent's own process. The arm above it already separates `Remote` errors for this reason.\n3. **`crates/mimid-agent-jmap/src/push.rs:279` (`list_push_subscriptions`)**: a database failure is logged and then answered as an empty list, so `PushSubscription/get` tells the client it has no subscriptions, and a client may register again. The comment says there is no error to carry it, but the method returns `Result\u003c_, Self::Error\u003e`, and `set_error` in the same file wraps the same `PushError` in a `MemoryError`. RFC 8620 §3.6.2's `serverFail` is what the handler makes of one.\n4. **`crates/mimid-agent-store/src/dump.rs:611`**: `std::fs::read(\u0026path).map_err(|_| DumpError::NoBlob { … })`. `dump blob \u003cid\u003e` says \"no blob\" for a file it may not read. This is the operator's diagnostic command, so the wrong answer misleads just when it matters.\n\n**What I checked.** `BlobStore::get` and `info` already return `Ok(None)` for `ErrorKind::NotFound` and for a malformed id, so the `Err` arm is never \"missing\". The other `Err(_) =\u003e` and `.ok()` sites in the nine crates (about 200) are parses of input, cleanup whose failure changes nothing, or documented choices; I did not find another that misreports.\n\n**Suggested fix.** 1: `ErrorCode::ServerFail`, with a log line as in `http.rs`; `BlobAccessError::NoBlobStore` may stay `notFound`. 2: separate the arms, using `blob_failed`. 3: return the error. 4: match on `ErrorKind::NotFound`, and give `DumpError::Io` otherwise. Each place is small, but needs its own test.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:31.479288236Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:31.479288236Z",
+  "labels": [
+    "review",
+    "correctness",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.132",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:31.543683153Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

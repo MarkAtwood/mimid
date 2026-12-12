@@ -1,0 +1,4 @@
+{"id":"01a26665-f16b-78ba-803e-6b55be31cc3a","issue_id":"mimid-hehk.65","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:38:06.699573284Z"}
+{"id":"01a26665-f16e-78e1-9bfa-918abf38fac3","issue_id":"mimid-hehk.65","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:38:06.702582844Z"}
+{"id":"01a26665-f171-76f3-a20a-1f57cd8b6f1f","issue_id":"mimid-hehk.65","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:38:06.705456178Z"}
+{"id":"01a269c4-cc9f-7b3c-a0f5-1409472a9b0d","issue_id":"mimid-hehk.65","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main): Store::host treats a queued first invite as made, stops at it naming the users not invited, and open_direct finds a queued direct room.","created_at":"2026-12-12T10:20:34.847738082Z"}

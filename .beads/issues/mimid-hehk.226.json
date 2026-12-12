@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.226",
+  "title": "mimid-frontend-ctest: the C and Rust decoder comparison is worth defending",
+  "description": "Where: crates/mimid-frontend-ctest/tests/hostile.rs and fixtures.rs, build.rs.\n\nTrigger: None: this records something good.\n\nWhat goes wrong: Nothing. The C library is run as a child process under ASan, UBSan and LSan. Every fixture, every operation and agent message, and a sweep that removes or replaces each member at each depth must be accepted or refused by both decoders for the same reason. Fixtures are hand encoded, and a test fails when one is not listed. It is the main reason I found no memory-safety fault reachable by a peer in clients/c.\n\nWhat I checked: The tests and the C sources in full, vendor excluded.\n\nSuggested fix: Keep it. Extend the same sweep to anything added to the protocol.\n\nConfidence: high\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:54.589954115Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:54.589954115Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.226",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:54.671376561Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

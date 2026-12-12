@@ -1,0 +1,31 @@
+{
+  "id": "mimid-hehk.25",
+  "title": "server hub: a peer that disconnects while its update is stored leaves the room's memory and store apart, so later Commits are refused until restart",
+  "description": "**Where:** crates/mimid-server/src/http.rs `update` (about l.341) awaits `hub.update(..)` inside the handler future; net.rs `connection` (l.262-295) serves it on the connection's own task. The state changes are in hub/update.rs `update_room` (about l.255-400) and hub/mod.rs `restore_room` (about l.1580).\n\n**Trigger:** the peer's connection closes while an accepted request is being stored. hyper drops the handler future on EOF (h1: proto/h1/conn.rs mid_message_detect_eof; h2: poll_reset). That is a peer's client timeout or restart at the wrong moment, or a peer provider doing it on purpose: any peer whose user may propose or commit in the room can send the request and close.\n\n**What goes wrong:** `update_room` merges the Commit into the in-memory Observer and publishes the room's facts, then awaits `append_commit` / `append_proposals`. Those hand the write to the group committer, which commits it even if the caller is gone. What follows the await does not run:\n\n- Commit, with proposals pending: the store and Observer are at epoch N+1, but `room.pending` and `room.app_data` still hold epoch N's. Every later Commit is refused as not including every pending proposal, and external Commits are refused, until the server restarts. The room is stuck for everyone.\n- Proposals: `room.pending` never gets the references, so the hub accepts a later Commit that omits an accepted proposal (a removal, for example).\n- If the drop comes before the job is queued, or the write then fails, memory is at N+1 and the store at N, and nothing restores it.\n- `wake_fanout` is not called, so the event waits for the next unrelated wake-up, and the parent-to-child removal cascade is lost with no log line.\n\n`restore_room` does `held.take()` and then awaits three store reads. Dropped there, the slot stays empty and every request for the room gets NoSuchRoom until a restart. A refused-after-merge Commit followed by a disconnect is enough.\n\nSame pattern, smaller effect:\n\n- hub/mod.rs `admin_statement`: the statement is committed, the rebuild is skipped.\n- hub/close.rs `close_room`: closed in the store, still served from memory.\n- hub `remove_user`, through local.rs `remove_user`.\n- follower/notify.rs `store_fanout` (about l.292-375): the rows commit, but `appended.send` and the gap fill are skipped. The hub's retry is deduplicated, so subscribed agents hear of the message only at the next event on the bus.\n\n**What I checked:** nothing between net.rs and `Hub::update` spawns the work (router, admission and metrics middleware, provider_auth::check). hub/submit.rs (about l.201) does spawn, with a comment giving this reason (bead mimid-1wgh.6.94), so submitMessage's mark is safe. Requests on the live stream run in spawned tasks and are not affected. No Limitation or bead mentions it, and no test drops an update.\n\n**Suggested fix:** run the whole of each mutating hub operation in a `tokio::spawn`ed task that the handler awaits, at the HTTP boundary, so one change covers the peer endpoints, and the same for the local listener. Regression test: abort an update's future while the store write is held up, then send the next Commit.\n\n**Confidence:** high, from reading the code and hyper 1.12.0; not reproduced, since this review ran no tests.\n",
+  "notes": "Found independently by the hub reviewer (mimid-hehk.45, closed as a duplicate), which adds: a refused proposal, not only a Commit, reaches restore_room with restore: true, so an authenticated peer with a user in the room can empty the room's slot at will; and a peer's own 30 s REQUEST_TIMEOUT can trigger it with no malice.",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:09.196422194Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T21:00:38.989065597Z",
+  "started_at": "2026-12-11T20:18:35.4310091Z",
+  "closed_at": "2026-12-11T21:00:38.989065597Z",
+  "close_reason": "Fixed in c380c324: state-changing handlers run the hub operation to completion in its own task",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.25",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:09.252411463Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

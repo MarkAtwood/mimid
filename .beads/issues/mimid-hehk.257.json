@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.257",
+  "title": "agent-store open_direct: after a restart, a direct room whose invite Commit is still queued is not found, so a second one is hosted",
+  "description": "Follow-up of mimid-hehk.65 (commit on main). Store::queued_direct is in memory only: after a restart, until the sync sends the queued invite, a second open_direct for the same user hosts a second one-to-one room. Full fix: an agent API naming the users a waiting Commit adds (read from the pending commit in mimi-mls), used by reveal_direct/open_direct instead of the in-memory map.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T10:20:34.956545789Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T10:20:34.956545789Z",
+  "labels": [
+    "correctness",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.257",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T10:20:35.029694726Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

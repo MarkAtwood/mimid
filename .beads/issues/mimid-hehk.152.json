@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.152",
+  "title": "mimid-agent-irc listen: TLS handshakes have no cap, and an accept error loops without a pause",
+  "description": "**Where.** crates/mimid-agent-irc/src/listen.rs `serve` (about 623-670).\n\n**Trigger.** Many TCP connections to `listen_tls` that never finish the handshake.\n\n**What goes wrong.** Each accepted connection is spawned into a handshake task straight away. The cap on connections not logged in (`limiter().admit`) is taken only inside `run`, after the handshake, so for `HANDSHAKE_WITHIN` (10 s) nothing bounds tasks or descriptors. mimid-agent's HTTPS listener bounds the same thing with `MAX_HANDSHAKES` = 32 and waits for a place before accepting (crates/mimid-agent/src/https.rs).\n\nOnce the process is out of descriptors, `accept` fails at once with EMFILE, and both accept arms log a WARN and loop with no pause. The listener stays readable, so that is a busy loop writing WARN lines as fast as it can while the rest of the daemon, which shares the descriptor limit, cannot open files or sockets.\n\n**What I checked.** `serve`, `accept_tls`, `run` and the limiter; https.rs `accept_loop` for comparison. That loop has the handshake cap but the same `continue` with no pause after an accept error. Beads for \"accept\", \"handshake\", \"EMFILE\": nothing on the IRC listener. The crate's Limitations give the handshake timeout and no count.\n\n**Suggested fix.** A semaphore as https.rs has, or the limiter's place taken before the handshake; and a short pause after an accept error, as axum's own `serve` does. Fix the pause in https.rs too.\n\n**Confidence.** High on the code; the descriptor limit reached depends on the host.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:48.707785403Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:48.707785403Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.152",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:48.821148373Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

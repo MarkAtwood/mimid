@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.93",
+  "title": "mimi-mls Member::load: WrongIdentity for a removed member whose leaf the same Commit gave to another",
+  "description": "## Where\n\ncrates/mimi-mls/src/member.rs:900 `Member::load`, and its doc at :893: \"A member that has been removed has no own leaf, so its owner cannot be checked.\"\n\n## Trigger\n\nOne Commit removes this member and adds another: for example, a member commits a pending leave together with an invite. RFC 9420 section 12.4.2 applies Removes before Adds, so the new member may take the removed one's leaf index. The removed member's state is then loaded again.\n\n## What goes wrong\n\nOpenMLS's `own_leaf()` is whatever leaf is at the stored own index. After the merge that is the new member's leaf, with another signature key, so `load` returns `WrongIdentity` for the right identity. The caller cannot open the group, and so cannot call `Member::delete`, which needs a `Member`. The rows stay, and OpenMLS refuses a later Welcome into a group it holds.\n\n## What I checked\n\n- `merge_commit` for a self-removed member merges and stores the resulting public tree, so the new leaf is there after a reload.\n- The agent is not affected: `finish_leaving` deletes the group in the transaction that processes the removal, so it never reloads one. Only another user of the crate meets this. Hence P3.\n\n## Suggested fix\n\nSkip the key check when `!group.is_active()`, as the doc intends, and correct the doc. Test: remove and add in one Commit, then load the removed member.\n\n## Confidence\n\nHigh\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:21.592771985Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:21.592771985Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.93",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:21.660831502Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

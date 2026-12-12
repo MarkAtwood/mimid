@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.142",
+  "title": "mimid-agent-irc render: a peer's DCC offer passes when the length split falls on its delimiter, and in Web Push",
+  "description": "**Where.** crates/mimid-agent-irc/src/render.rs `text_lines` (about 1302-1345); crates/mimid-agent-irc/src/webpush.rs `message_line` (about 441-458).\n\n**Trigger.** A peer sends one long line with no line break: filler up to the octet where this front end cuts, then `\\x01DCC SEND name \u003chost\u003e \u003cport\u003e\\x01`. The peer can work out the cut: it depends on the peer's own mask, the target and the tags. Repeating the offer at several offsets covers clients with different capabilities.\n\n**What goes wrong.** `no_dcc` runs on each piece of the body split at line breaks, where the `\\x01` is mid-line and left alone by design. `split_text(\u0026content, room)` cuts afterwards, and a piece that begins with `\\x01DCC` goes out as a PRIVMSG of its own: a live DCC offer naming an address the peer chose. Decision mimid-1wgh.169 says this must not pass, and the comment in `text_lines` says the filter \"runs on every piece, not only the first\".\n\nThe Web Push path does not call `no_dcc` at all: a body whose first line is `\\x01DCC SEND ...\\x01` is pushed with its delimiters.\n\n**What I checked.** The unit test covers `no_dcc` alone and irc_two_providers.rs covers the first line and a line after \"\\n\"; neither covers a piece made by length. `CHATHISTORY` uses the same function. The client still has to accept the offer, unless it accepts automatically.\n\n**Suggested fix.** Apply `no_dcc` to each piece `split_text` gives (U+2401 is two octets longer than `\\x01`, so allow for it or cut again), and to the pushed line. Extend the two-provider test with a padded body.\n\n**Confidence.** High.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:39.830859652Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:39.830859652Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.142",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:39.940190588Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

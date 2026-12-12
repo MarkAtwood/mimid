@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.113",
+  "title": "agent frontend_socket: a front end that stops reading can block daemon stop, users disable and its own revocation",
+  "description": "**Where:** crates/mimid-agent/src/frontend_socket/connection.rs `serve` and `dispatch`: the awaited `ctx.send(..)` in the frame arm and in `dispatch`'s refusal, and `ctx.check_revocations().await` (it sends too) in the revocation arm.\n\n**Trigger:** a front end that stops reading its socket while still sending. The kernel's buffer and then the 64-message queue (OUT_QUEUE) fill, and it sends one more request with a duplicate id, or past MAX_OUTSTANDING; or a credential it was told of is revoked then.\n\n**What goes wrong:** the send waits for room inside the select arm, so the loop no longer polls `stopped(\u0026mut stop)` or `user_stopped`. The connection notices neither the daemon stopping nor the operator disabling the user. Its place is never dropped, so `Connections::close()` and with it `users disable` wait for ever, and at shutdown the socket's `serve` waits for ever. The revocation of its own credential does not close it either. This is the hang that `admit`'s comments say is prevented (\"a front end that does not read must not hold up a daemon stopping the user\"); that guard covers only the code after `serve` returns.\n\n**What I checked:** `Ctx::send` awaits the bounded channel and `write_frames` has no write timeout. The request tasks are aborted after the loop, so only these inline sends matter. A front end needs a credential and is at most one of 8, hence S2.\n\n**Suggested fix:** race each inline send against the two stops, or use `try_send` and close the connection when the queue is full.\n\n**Confidence:** high.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:14.028218731Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:48.138917386Z",
+  "closed_at": "2026-12-11T18:42:48.138917386Z",
+  "close_reason": "Duplicate of mimid-hehk.108",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.113",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:14.096050418Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

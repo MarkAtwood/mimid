@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.164",
+  "title": "AGENTS.md: record boxed library errors and poisoned-lock recovery, where it differs from the error-handling skill",
+  "description": "AGENTS.md wins over the skill, so nothing here is a defect. The question is whether to write the two choices down, so a later review does not raise them again.\n\n**1. Open-ended errors.** The skill says to \"prefer `anyhow::Error` over `Box\u003cdyn Error\u003e`\" at extension points. AGENTS.md allows `anyhow` only in binaries. The code follows AGENTS.md: `mimi_mls::ErrorSource` (`crates/mimi-mls/src/lib.rs:167`), the `apply` callbacks' `E: Into\u003cErrorSource\u003e`, and `LocalKeyMaterialError` (`crates/mimid-server/src/hub/key_material.rs:79`) are `Box\u003cdyn Error + Send + Sync\u003e`.\nRecommended: keep it; a public library type should not name `anyhow`.\n\n**2. Poisoned locks.** The skill's form is `.lock().unwrap()`, but it also says to \"Follow a more restrictive established panic policy\", and AGENTS.md forbids `unwrap` on paths network input can reach. About 25 sites use `.unwrap_or_else(PoisonError::into_inner)`.\nRecommended: keep it, and say in AGENTS.md that this is the form and that it fits only state no panic can leave half changed (the reason `hub/fanout.rs`'s `lock` gives).\nOne site differs: `follower/notify.rs:812,826` uses `.lock().ok()?` and `if let Ok(...)`, so a poisoned lock would silently stop every catch-up fill. No panic under that lock looks possible, so change it for consistency with the rest.\n\n**Confidence.** High on the facts; the choice is Mark's.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:57.98145712Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:57.98145712Z",
+  "labels": [
+    "review",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.164",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:58.084358012Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.143",
+  "title": "agent-jmap VTC: a call can be started over JMAP but never ended or destroyed",
+  "description": "Where: crates/mimid-agent-jmap/src/vtc_backend.rs:430-505 (VtcBackend update_object, update_object_if, destroy_object) against 118-210 (calls are derived, not stored).\n\nTrigger: With [jmap] vtc on, a client starts a call and then sends VTCCall/set with state \"ended\", or destroys it.\n\nWhat goes wrong: A VTCCall is derived from its room and is never put in the MemoryBackend, but both updates and the destroy are passed to MemoryBackend, which has no such object and answers notFound. The call room stays active, so VTCCall/get keeps returning the call as \"active\" for ever. A call room has no Chat, so the client cannot leave it that way either. Render::new_call's documentation says a call ends here by the user leaving the room, and no JMAP method does that.\n\nWhat I checked: crate-jmap-vtc-server/src/call.rs: destroy_call, update_call and end_cascade all end in those backend methods. memory.rs patched_copy returns notFound for an absent id. No test in crates/mimid-agent/tests ends or destroys a call. No bead matches. The surface is off by default (decision mimid-1wgh.119), hence the priority.\n\nSuggested fix: For VtcCall, map an end and a destroy to Store::leave of the call's room. Refuse other patches with a clear SetError.\n\nConfidence: high on the code path; medium on whether another front end can leave the room\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:40.761136351Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:40.761136351Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.143",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:40.866882411Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

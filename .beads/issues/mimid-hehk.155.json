@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.155",
+  "title": "mimid-agent log canaries: HTTP Basic is sent but not asserted, and the users endpoint and mimid-irc have no canary",
+  "description": "Skill rule (test-quality): report tests that \"omit a distinct contract obligation\". AGENTS.md: \"a canary test captures `tracing` output and proves no secret appears in it\".\n\n## Where\nmimid-agent/tests, the secret canaries. Three paths that carry a secret are run by no canary, or run and not asserted:\n1. HTTP Basic. no_token_in_logs.rs:139 sends `Basic base64(\"alice:\u003cpassword\u003e\")`, right and wrong, \"which puts base64 of `user:secret` through the guard\", and never asserts that this base64 is absent. The only base64 asserted for a password is the SASL PLAIN payload that succeeds (`\\0alice\\0\u003cpassword\u003e`). Its alignment differs, so it does not cover the Basic form. The payloads of the failed PLAIN logins are not asserted either.\n2. The operator's users endpoint. `POST /mimid/users/add` carries the user's live-stream token in and an app password out, and `/password` an app password out (users.rs). No test that captures the log calls it: users_live.rs, users_cli.rs, users_remove.rs and multi_user.rs install no subscriber.\n3. The `mimid-irc` program. Its tests run with `RUST_LOG=off` (mimid-irc/tests/binary.rs:24), and the tests that run it in process (irc_program.rs, irc_two_paths.rs and others) capture nothing. No canary enables the target `mimid_irc`. It holds the front-end credential and relays SASL and PASS secrets. The client library under it is covered by frontend_client_no_secrets_in_logs.rs.\n\n## Trigger\nA trace line added on one of these paths: the `Authorization` header or its value in the guard, the request body in `post_add`, the configuration or a login in mimid-irc.\n\n## What goes wrong\nThe secret reaches the log and every canary passes. For 1 the canary exercises the exact path and still passes, which is worse than no test because the comment says it is covered.\n\n## What I checked\n- No leak exists on these paths now: `AddBody` has no `Debug`, and the guard logs no header.\n- Debug redaction is unit-tested in decimal form as well for mimid-frontend's hello, Login and ScramFinish (mimid-frontend/tests/hostile.rs:499), and for the local token, app passwords and tickets. mimid-hehk.14 tracks the types that are not redacted.\n- NOT a gap: the capture format. rehash_no_password_in_logs.rs:63 says the text format \"prints the error's own Display alone\", so a leak through an error's source chain would be invisible in it. tracing-subscriber 0.3.22's `DefaultVisitor::record_error` (src/fmt/format/mod.rs:1259) writes `\u003cfield\u003e.sources=` with the whole chain in text too, as mimid-telemetry's logging.rs says (\"as the text format shows them\"). The text canaries see source chains; the comment is wrong.\n\n## Suggested fix\n- 1: assert the two Basic values and the failed PLAIN payloads are absent.\n- 2: in no_token_in_logs.rs, or a file of its own because the subscriber is global, run add and password against a daemon, then assert the live token and both passwords are absent.\n- 3: run the program in process under a capture with `mimid_irc=trace,mimid_agent_irc=trace`, log in by PASS and SASL, and assert as the front-end canaries do.\n- Correct the comment in rehash_no_password_in_logs.rs.\n\nBefore: `assert!(!log.contains(\u0026plain))`, for one payload.\nAfter: the test pushes each encoded credential it sends to a list and asserts over the list.\n\nMechanical.\n\n## Confidence\nHigh on what is asserted. No leak found.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:49.473435549Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:49.473435549Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.155",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:49.553297741Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

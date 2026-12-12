@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.251",
+  "title": "agent tailnet: an unreadable or cut-short deny file lets denied nodes back in with no credential",
+  "description": "**Where:** crates/mimid-agent/src/tailnet.rs:538 (read_denied, called once at start, :341) and :552 (write_denied).\n\n**Trigger:** `[tailnet] identity = true` with at least one denied node, and a `tailnet-denied` file that cannot be read when the agent starts (wrong owner or mode, an I/O error, not UTF-8) or that was cut short by a crash or a full disk while `tailnet deny` was writing it.\n\n**What goes wrong:** read_denied ends in `unwrap_or_default()`, so every read error, not only a missing file, is an empty deny list, with no log line. The denied nodes are let in again with no credential. write_denied truncates the file in place and then writes it, with no temporary file, rename or sync, so an interrupted write loses denials. The next start reads the short file as complete.\n\n**What I checked:** the code at e68e0429; read_denied has one caller. Not run. Reported by the Rust reviewer of the agent crates, who did not file it. mimid-hehk.73 is about renamed nodes, a different way round the same list.\n\n**Suggested fix:** treat only NotFound as empty; refuse to start the tailnet identity on any other error. Write to a temporary file in the state directory, sync it and rename it. Tests: an unreadable file refuses the start; a failed write leaves the old list.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:43:05.569682439Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:43:05.569682439Z",
+  "labels": [
+    "review",
+    "correctness",
+    "crypto-security"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.251",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:43:05.645251674Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

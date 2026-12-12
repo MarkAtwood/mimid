@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.189",
+  "title": "frontend-client: no timeout on connect, hello or requests, so a silent agent leaves the client hung or falsely Up",
+  "description": "Where: crates/mimid-frontend-client/src/link.rs (connect and Link::open, around 376-405 and 506) and lib.rs run(), reconnect().\n\nTrigger: An agent or a middlebox that accepts the connection and then says nothing; or, over TCP, TLS or WebSocket, a peer that vanishes without a FIN (sleep, NAT timeout, power loss).\n\nWhat goes wrong: Connecting: run() awaits reconnect() with no timeout and without selecting on stop. One silent accept ends reconnection for ever, and the task outlives the dropped Client. Connected: nothing probes the link. With no outgoing traffic a dead peer is never noticed, so status stays Up and the IRC front end serves a frozen mirror as live. A request in flight waits as long as TCP does.\n\nWhat I checked: No timeout call and no Ping use in the crate, though the protocol has Ping. The sleep in run() is raced against stop, the connect is not. docs/design/agent-frontend-protocol.md describes no link keepalive, and the crate's Limitations do not name this. The agent's own live stream has both (mimid-live keepalive).\n\nSuggested fix: Put one timeout round Link::open, race reconnect() against stop, and send Ping after some idle time, closing the link when no answer comes.\n\nConfidence: high\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:20.602938573Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:20.602938573Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.189",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:20.726096108Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

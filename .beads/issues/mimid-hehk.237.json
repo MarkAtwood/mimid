@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.237",
+  "title": "mimid-server hub/catchup.rs: docs call the out-of-window refusal safe, but it tells a never-entitled provider the room's oldest sequence",
+  "description": "Where: crates/mimid-server/src/hub/catchup.rs, module docs steps 2 and 3 and the section \"What this hub cannot tell\" (lines 16-43); the code at lines 60-95.\n\nStep 3 refuses a provider that was never a destination of the room \"rather than answering emptily: an empty answer carries a sequence number and would tell a stranger how much traffic the room has\". Step 2 runs first and answers `OutOfWindow { oldest_held: room_oldest }`, which carries a sequence number of the room to the same stranger.\n\nTrigger: an authenticated peer provider that has never had a user in the room, and knows its room ID, sends `catchUp` with `from = 0` once the room's first fanout has been pruned (7 days by default).\n\nWhat goes wrong: the peer learns that the room exists and the sequence of its oldest held fanout, so roughly how many fanouts the room had up to a week ago. Repeated, that gives the room's traffic rate. This is what step 3 says it prevents. The docs admit that a never-entitled requester can get this answer, but call it \"errs towards refusing, which is the safe direction\" and do not say that the refusal discloses the number.\n\nWhat I checked: `fanout_window` is read for the room, not the requester; `from` is the authenticated domain, so a stranger here is another provider and not the public; content is never disclosed; docs/design/mimi-catchup.md §8.2 accepts some leakage from a loose bound but does not discuss this answer; no bead found by searching catchUp, catch-up and OutOfWindow. The order of the steps is deliberate, for a requester whose own rows are all pruned.\n\nSuggested fix: at least state the disclosure in the module docs. Or send `oldest_held: 0` when `fanout_window_for` finds no row for the requester: the response code is what the follower acts on (follower/notify.rs matches `OutOfWindow { .. }` and ignores the number). Check the cost for a requester with no rows left, who would lose only the number.\n\nConfidence: high on the behaviour, medium that it matters, since a room ID is hard to guess.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:02.762509663Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:02.762509663Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.237",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:02.877011759Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

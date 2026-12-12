@@ -1,0 +1,4 @@
+{"id":"01a26663-d5f9-7e1b-841f-9213f9d64237","issue_id":"mimid-hehk.2","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:35:48.601925181Z"}
+{"id":"01a26663-d5fc-7df4-9229-5e0fe2bb4d3b","issue_id":"mimid-hehk.2","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:35:48.604914978Z"}
+{"id":"01a26663-d5ff-79d3-8a7f-11e4d7985268","issue_id":"mimid-hehk.2","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: efficiency","created_at":"2026-12-11T18:35:48.607644181Z"}
+{"id":"01a26a77-dc46-7af4-a6c5-169a1e128182","issue_id":"mimid-hehk.2","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main): the newer-membership query is skipped when no membership is newer and filtered to those rooms otherwise.","created_at":"2026-12-12T13:36:09.798719409Z"}

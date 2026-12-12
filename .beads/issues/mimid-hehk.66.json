@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.66",
+  "title": "agent-store blobs: deleting a chat can delete an attachment another user's sync has fetched but not saved",
+  "description": "Where: crates/mimid-agent-store/src/action.rs `Store::delete_blobs` (about 1667), and store.rs `delete_forgotten_blobs` and `delete_expired_blobs`; the other side is sync/attachments.rs `prefetch` and `fetch_one` (`blobs.put`) and sync.rs:504 (the save).\n\nTrigger: one agent running two users, A and B, who share a room (or received the same file).\n1. A sync of B's fetches the delivery's attachments. `prefetch` writes each blob, one at a time over the network, before the round's records are made. The records and B's `blob_refs` rows are written only by the save at the end of the round. During a catch-up with many attachments this can take minutes.\n2. Meanwhile A deletes the chat, or its messages expire. A's next save deletes the blobs.\n\nWhat goes wrong: A's save takes \"in use\" as A's own records plus `blob_refs` of the other users as of their last save (`Store::blobs_in_use`), which does not yet name B's blob. `delete_if_unreferenced` then spares only a blob stored after `forgotten.at` (or the expiry time). B's was stored before it, so it is deleted. B's save then commits a message naming a blob that does not exist. The attachment is lost for B: the fetch succeeded, so no retry is pending, and the journal entry is acknowledged.\n\nThe same window exists for one user: a blob prefetched for a new message while the user deletes another chat holding the same file.\n\nThe `users remove` path knows of this hazard: mimid-agent/src/users/remove.rs uses `now - MIN_UNREFERENCED_AGE` beside a daemon, with the comment \"A store of the daemon's names a blob in the save after it wrote the file, so a young file may be another user's too\". `delete_blobs` uses that margin only for the user's own sent files, not for received ones, and the expiry path uses none.\n\nWhat I checked: the blob store's lock covers one put or one delete, not put-to-save. `put` of content already held resets the file's time, which protects only a put after `forgotten.at`. Sending is safe for the sender's own upload (`touch`, with the margin). tenant_canary.rs tests deletion only against saved references.\n\nSuggested fix: use the margin in all three places (`stored_by = at - MIN_UNREFERENCED_AGE`, leaving young files to the quota), or keep blobs that are fetched and not yet saved in a set shared by every user's store and count them as in use.\n\nConfidence: high on the window; medium on how often it is hit (it needs the same content held by both, and a deletion during the other's sync).\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:06.896733224Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T12:12:48.80771357Z",
+  "closed_at": "2026-12-12T12:12:48.80771357Z",
+  "close_reason": "Fixed (merged on main): fetched blobs are held in a process-wide set until the save that names them; blobs_in_use counts holds.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.66",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:06.968646773Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

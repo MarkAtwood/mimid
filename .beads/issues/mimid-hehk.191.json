@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.191",
+  "title": "agent crates: no property test or fuzzing of IRC line writing, text splitting or self-state decoding",
+  "description": "Skill rule (test-quality): report \"a finite sample where a property test would materially improve a universal proposition\".\n\n## Where\nNo crate in scope uses a property-test library or has a fuzz target (no proptest, quickcheck, arbtest, bolero or libfuzzer in any Cargo.toml of the workspace). Seeded generators were written by hand in two places, mimid-agent-store/src/self_state/merge_tests.rs and mls-didwebvh/src/verify_resume_tests.rs, and mimid-frontend-ctest/tests/hostile.rs sweeps both frame decoders. Those three are strong. These universal claims have examples only:\n\n1. mimid-agent-irc line.rs: whatever text a peer supplies, `Out::to_wire` gives one line, and `parse` reads back the same command and as many parameters. `no_parameter_goes_out_holding_what_the_grammar_refuses` is a list of cases. Parameters are cleaned in `to_wire`; the source, the command and tag keys are written as they are and depend on their callers. Bug that gets through: a new caller that passes a name into the source or a tag key, with CR LF in it, lets a peer inject a line.\n2. line.rs `split_text`, word packing and the line cut: the pieces joined are the text, and each line is within the limit for any mix of character widths. Bug: one octet over with a 4-octet character at the cut.\n3. `SelfState::decode` (mimid-agent-store self_state/codec.rs): any input that decodes re-encodes to the same bytes. The tests check this for the fixtures and refuse listed cases. Bug: a non-canonical form nobody listed is accepted, and two devices hold different bytes for one state. The frame decoders' sweep is the model.\n\n## Trigger and what goes wrong\nAs given for each claim.\n\n## What I checked\nRead line.rs's tests, the self-state codec's test list and fixtures, merge_tests.rs and hostile.rs. The sources in use today are clean: names.rs makes nick, user and host through `nick_part` and `host_part`.\n\n## Suggested fix\nNo new dependency: move merge_tests.rs's small generator to where the two crates can use it, or copy it, and write the three properties with a fixed seed printed on failure. 3 can be done as hostile.rs does: each octet of each fixture replaced by each value; what decodes must re-encode the same.\n\nNeeds judgement on generators.\n\n## Confidence\nMedium. The examples are good; this finds only what they miss.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:22.323258514Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:22.323258514Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.191",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:22.442789888Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

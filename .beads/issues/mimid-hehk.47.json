@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.47",
+  "title": "server follower: a catch-up fill that fails once is never retried, and the messages are silently lost",
+  "description": "Where\ncrates/mimid-server/src/follower/notify.rs:425-577 (fill_gap), 653-712 (probe), 750-775 (spawn_fill); crates/mimid-server/src/store/follower_log.rs, note_position (gap condition recorded.is_none()).\n\nTrigger\nA room's fanout has a gap, and the one fill started for it fails: the hub times out, answers 5xx, or restarts; this server stops during the fill; or the /notify request is dropped after its write commits and before http.rs:658 runs spawn_fill. Any transient fault will do, and a gap is most likely just when the hub or the network is recovering.\n\nWhat goes wrong\nThe gap is never asked about again, so this provider's users never see those messages and nothing tells them.\n- The only callers of fill_gap are the two spawn_fill sites, reached only when note_position returns a NEW gap. It returns None while one is recorded, so no later delivery starts a fill.\n- The probe asks from `highest`, which is already past the gap, so it cannot recover it. It never reads gap_from.\n- The gap is not marked unfillable either, so `gone` does not move and clients are not told to resync.\nThe log line says the gap \"stays recorded and will be tried again\". Decision mimid-1wgh.37.104.9 says a gap recorded before a restart is covered by the probe of .11. The code does not do that.\n\nTwo smaller faults in the same function\n- notify.rs:573 clears the gap if at.highest \u003e= gap_from. That is always true, because recording a gap also moves highest past it. So the \"did not advance\" and empty-answer exits, whose comments say the gap is kept, clear it.\n- A second jump that arrives while the first gap is recorded is not recorded. The fill aims at the highest it read at its start, so if the second hole is beyond the page it fetched, clear_gap forgets it.\n\nWhat I checked\nAll callers of fill_gap, spawn_fill, probe_all and clear_gap. tests/follower_catchup.rs calls fill_gap by hand, and I saw no test of a failed fill followed by a recovery through production triggers. docs/design/mimi-catchup.md section 11 does not list this.\n\nSuggested fix\nIn probe_all, call fill_gap for a room with a recorded, fillable gap, then probe. Clear the gap only when the loop ended because the run reached the target, and make that target the highest at the time of clearing. Regression test: the hub fails the first catchUp, then probe_all recovers the messages.\n\nConfidence: high.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:36.116382011Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T08:49:15.111651472Z",
+  "closed_at": "2026-12-12T08:49:15.111651472Z",
+  "close_reason": "Fixed (merged on main): probe_all retries a recorded gap; the gap is cleared only when the fill reached its target, compared with highest in one statement.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.47",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:36.184452486Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

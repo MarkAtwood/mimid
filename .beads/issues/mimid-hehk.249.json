@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.249",
+  "title": "fixtures: two PROVENANCE hashes are stale and three mimid-server fixture directories have no hashes",
+  "description": "Skill: AGENTS.md \"Commit them with a PROVENANCE file (source, commit, SHA-256). Commit any generator script next to its output.\"\n\nI compared every SHA-256 in every PROVENANCE file of the nine crates with the files. Nearly all match. The exceptions:\n\nStale hashes, 2 places:\n- crates/mimid-server/tests/fixtures/suite/PROVENANCE:46 gives 4c212565... for generate.rs; the file is 3d302b48....\n- crates/mimi-content/tests/oracle/PROVENANCE gives d990423c... for cddl_check.py; the file is f4cacf37....\n\nNo record, 3 directories, all in crates/mimid-server/tests/fixtures:\n- tls: certificates and keys with make.sh, no PROVENANCE and no hash. src/provider_auth/dane_tests.rs:7 tells the reader \"PROVENANCE there\" for tls/ca.pem.\n- pkix: a PROVENANCE with no SHA-256. Its eight files include two from outside, Haven's root and client certificate.\n- joint-ietf127: vectors.json, mls-vectors.json and mls-leave-vectors.json. The module docs of tests/joint_vectors.rs and tests/joint_mls_vectors.rs say how they are made, but no file beside them does, and none has a hash.\n\nWhat goes wrong: for the two stale ones, a reader who checks the record cannot tell an innocent edit of the generator from one that no longer makes the committed output. For the rest, a changed fixture passes unnoticed. The joint vectors matter most, because the tests themselves can rewrite them (MIMID_REGEN_JOINT_VECTORS and two more), recording mimid's own answer as the expected one.\n\nWhat I checked: hashes in PROVENANCE files that name upstream sources, spec texts, certificate digests or another crate's fixtures are not counted; I checked the cross-crate ones and they match. Only mimi-content/wg-10, mimi-mls/x509 and a few more have a test that compares the hashes, and those have not drifted.\n\nSuggested fix: mechanical. Confirm that the two edited scripts still give the committed output, then update the hashes; add the three records. Extend the check in crates/mimi-content/tests/provenance.rs to every fixture directory, for example in mimid-test-rules, so that it cannot happen again.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:14.211119083Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:14.211119083Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.249",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:14.302696162Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

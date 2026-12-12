@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.56",
+  "title": "server admin.rs: mimid admin sends local_token through the environment's HTTP proxy, though its address is loopback",
+  "description": "**Where:** crates/mimid-server/src/admin.rs:346 (`reqwest::Client::new()`).\n\n**Trigger:** the operator runs `mimid admin` with `http_proxy` or `HTTP_PROXY` set and no matching `no_proxy`, as is usual on a host behind a corporate proxy.\n\n**What goes wrong:** reqwest 0.13.5 uses the system proxies by default (`auto_sys_proxy: true`) and hyper-util 0.1.21 reads both variables, with no exemption for loopback addresses. The request for `http://127.0.0.1:\u003cport\u003e/local/v1/...` goes to the proxy in clear, with `Authorization: Bearer \u003clocal_token\u003e`, any SQL statement in its body, and the answer's data (a new user token, a dump of key material) if the proxy forwards it. Usually the proxy answers an error, so the command also fails with a misleading message.\n\n**What I checked:** crates/mimid-agent/src/users.rs:825-828 talks to the same listener and sets `.no_proxy()`, with the comment \"the address is loopback, and the token must not leave the host\". This client does not.\n\n**Suggested fix:** `reqwest::Client::builder().no_proxy()`, with the same comment.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:47.567911824Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:47.567911824Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.56",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:47.640270511Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.115",
+  "title": "agent frontend_socket: MAX_OUTSTANDING does not bound request tasks, so a front end that does not read grows the agent's memory without limit",
+  "description": "**Where**\n- crates/mimid-agent/src/frontend_socket/request.rs:257 `Ctx::finish`: the id leaves `outstanding` before `self.send(message).await`\n- crates/mimid-agent/src/frontend_socket/connection.rs:700 `dispatch`: the limit counts `outstanding`, not `tasks`\n\n**Trigger**\nAn authenticated front end sends requests and does not read the answers. `BlobGet` of one blob, over and over, is the costly case.\n\n**What goes wrong**\nOnce the writer is stuck and the 64-frame queue is full, each finished request parks in `send` holding its answer. Its id is no longer outstanding, so `dispatch` starts another. `flow::MAX_OUTSTANDING` therefore does not bound the tasks or the answers held: the `JoinSet` grows by one task and up to 256 KiB per small request until the agent is out of memory. With several users in one daemon, one user's front end takes the others down.\n\n**What I checked**\n- The early removal is deliberate, so that a front end reading the answer may send at once. The fix must keep that.\n- Nothing else bounds `tasks`, and the read side does not stop when the output is full.\n\n**Suggested fix**\nAlso stop reading input while `tasks.len()` is at a bound (a guard on the `input.next()` arm), say twice `MAX_OUTSTANDING`.\n\n**Confidence**\nHigh. Read from the code, not run.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:16.605401732Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:16.605401732Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "async"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.115",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:16.673346003Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

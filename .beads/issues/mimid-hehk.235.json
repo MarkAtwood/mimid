@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.235",
+  "title": "bool parameters that choose an action: Hub::remove_user(ban), trust summary(three bools), room_named and others",
+  "description": "**Rule**\n\nstandards/rust.md: \"Use enums instead of `bool` parameters. `fn process(input: \u0026str, verbose: bool)` — the caller can't tell what `true` means at the call site.\"\n\n**Where**\n\n143 of 5772 non-test functions take a `bool`: mimid-agent-store 38, mimid-server 32, mimid-agent-core 29, mimid-agent-irc 19, mimid-agent 10, mimid-agent-jmap 5, others 10. Counted from the signatures under crates/*/src. Most are harmless: the function is a setter (`set_accepted(accepted)`), or the caller passes a named variable. These are the ones worth changing, because the call passes a literal or the flag selects a different action:\n\n- mimid-server/src/hub/operator.rs:80 `Hub::remove_user(room, user, ban)`, and `propose_removal` at :95. `true` bans the user, which the name `remove_user` does not suggest. Public, and the strongest case.\n- mimid-agent-store/src/service/leave.rs:81 `room_named(caller, name, direct, active)`, called as `(caller, name, true, false)` in three places; and :70 `active_room(caller, name, direct)`, with a literal at 13 calls.\n- mimid-agent-store/src/service/rooms.rs:319 `take_out(caller, kick, ...)`, called with `false` and `true` on adjacent lines of service.rs:1574.\n- mimid-agent-jmap/src/trust.rs:80 `summary(devices, has_code, covers_contact, verified)`: three in a row, in public code that decides the trust a client shows. A swap compiles.\n- mimid-agent-store/src/self_state/receive.rs:52 `take_self_room_message(agent, message, sent_here)`, literals at sync.rs:1087.\n- mimid-server/src/limits.rs:119 `component(id, bytes, whole)`, and stream/projection.rs:207 `message_changes_since(.., past_deletions)`.\n- mimid-agent-irc/src/names.rs:1282 `joining_catalogue(uri, joining)` and :1383 `accepting(number, accepted)`, literals at 7 calls. `joining_catalogue(uri, false)` reads as its opposite.\n\n**What goes wrong**\n\nNothing today: I read these calls and found none swapped. It is a review cost, and a risk in `remove_user` and `summary`.\n\n**Worked example**\n\nBefore: `hub.remove_user(\u0026room_id, user, true)`\nAfter: `hub.take_out(\u0026room_id, user, Removal::Ban)`, with `enum Removal { Remove, Ban }`.\n\n**Suggested fix**\n\nChange the functions listed, not all 143. Needs judgement.\n\n**Confidence:** high on the facts. How far to go is a matter of taste.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:01.233101563Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:01.233101563Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "naming",
+    "opinion"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.235",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:01.331644072Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

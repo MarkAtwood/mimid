@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.167",
+  "title": "agent core update_refused: a refused leave leaves its proposals stored, so the user can no longer send to the room",
+  "description": "**Where:** crates/mimid-agent-core/src/agent.rs `update_refused` (about 8023, \"proposals leave nothing to undo here\"), `leave_request` (5618-5669); crates/mimi-mls/src/member.rs `propose_*`, `send`.\n\n**Trigger:** the hub finally refuses this device's proposals: a leave or a removal of own clients in a room whose roles lack the capability, or a credential Update. The user, or a room policy, is enough.\n\n**What goes wrong:** each `propose_*` stores its proposal in the group. On the refusal the outbox entry is dropped and the stored proposals stay. OpenMLS refuses to create an application message while the proposal store is not empty (`PendingProposal`), so every later message the user sends to the room fails with an MLS error until some other member commits. No other member has the proposals, so none has a reason to. In a quiet room the user cannot write again after a leave that was refused.\n\n**What I checked:** `send` in mimi-mls does not clear the store, and no function of mimi-mls clears the own proposals. The Limitations of member.rs say that sending is refused while a proposal is pending \"until a Commit covers it\", but here no Commit ever will, and the comment in `update_refused` says the opposite. I found no test of sending after a refused leave.\n\n**Suggested fix:** remove this device's own proposals from the group in `update_refused` (OpenMLS can remove a pending proposal by its reference). Test: refuse a leave, then send.\n\n**Confidence:** high on the code; medium on how often a hub refuses a leave.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:00.866566884Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:00.866566884Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.167",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:00.982975004Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

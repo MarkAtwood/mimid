@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.110",
+  "title": "mimid-server peer.rs, notify.rs: docs say an out-of-window catchUp is a 410 error; it is Ok with a response code in a 200",
+  "description": "Where:\n- crates/mimid-server/src/peer.rs:646, `PeerClient::catch_up` `# Errors`: \"[`PeerError::Rejected`] for any status but `200` -- including the `410` that says the range is older than the hub holds (§5.1), which a caller tells apart by its status.\"\n- crates/mimid-server/src/follower/notify.rs:420-424, `Follower::fill_gap` `# Errors`: \"[`FollowerError::Peer`] for a failed or refused request -- including the `410` of §5.1, which bead mimid-1wgh.37.104.4's own next step turns into a recorded unfillable gap rather than an error.\"\n\nTrigger: a caller written from these docs.\n\nWhat goes wrong: no hub answers 410. The out-of-window refusal is a response code inside a `200` (bead mimid-1wgh.37.104.14): hub/catchup.rs returns `CatchUpResult::OutOfWindow`. `PeerClient::catch_up` then returns `Ok(Some(body))`, and `fill_gap` records the gap and returns `Ok`. A caller that looks for the status never sees the permanent loss. `FollowerError::Peer`'s own doc (follower/mod.rs:735) states the correct rule, so the docs contradict each other. The fill_gap text also promises future work that is done.\n\nWhat I checked: \"410\" and GONE occur nowhere else in mimid-server/src; hub/catchup.rs refuses through `refuse(CatchUpResult::OutOfWindow ..)`; notify.rs matches `OutOfWindow` and calls `mark_gap_unfillable`. The code is right and only the docs are wrong.\n\nSuggested fix: in `catch_up`, say that a refusal, out-of-window included, is `Ok(Some(body))` with a response code to decode. In `fill_gap`, say that an unfillable gap is recorded and returns `Ok` with what was recovered so far.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:10.906091437Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:10.906091437Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.110",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:10.97410967Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

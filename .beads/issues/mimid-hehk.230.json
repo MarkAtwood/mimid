@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.230",
+  "title": "mimid-server: three ponytail/TODO comments whose ceiling or blocker is gone (follower log, hub room lock, pkix-dane)",
+  "description": "**Rule**\n\ndocument-code-caveats: a TODO or workaround comment states \"the concrete triggering condition\" and \"a testable removal condition\"; CLAUDE.md: a `ponytail:` comment \"names the ceiling and the upgrade path\".\n\n**Where**\n\n3 of the 13 such comments I checked no longer describe the code. All are in mimid-server. (A fourth, mimi-mls/src/identity.rs:134, is in mimid-hehk.19.)\n\n1. follower/mod.rs:76: \"the follower log keeps every event forever; the ceiling is unbounded storage growth. Upgrade path: a retention limit.\" The limit exists: `MessageSweeper` (retention.rs) deletes from `follower_event` through `Store::delete_expired_events`, after 7 days by default. The log is unbounded only with `\"unlimited\"`.\n2. stream/projection.rs:135, and the Limitations at :44: names are read \"under the hub's single room lock, so it waits behind hub writes\". Each room has its own lock (hub/registry.rs). `Hub::room_texts` holds the gate for reading and takes each room's lock in turn. The ceiling is now the number of the user's hosted rooms and one busy room, not the whole hub.\n3. provider_auth/dane.rs:32 and the TODO(PKIX-j32w.1) at :124: \"until crate-pkix's `pkix-dane` is written\". It has been written and the bead is closed. The revision mimid pins (1a02f504) still has the stub, so the blocker is now the pin.\n\n**Trigger**\n\nSomeone harvests these comments as a debt list (the ponytail-debt skill does this), or sizes a deployment from them.\n\n**What goes wrong**\n\nItems 1 and 2 report work that is done or a cost that is gone. Item 3 says to wait for something that has happened, so the second TLSA matcher stays, on an authentication path, with nothing prompting its removal.\n\n**What I checked**\n\nThe retention sweep's SQL, the registry's locks, and the crate-pkix history at the pinned revision (pkix-dane there is a 40-line stub). Still accurate and not reported: store/mod.rs:144, store/outbox.rs:374, both in follower/key_packages.rs, member.rs:961 and :2870, users.rs:573, mimi-room-policy/src/lib.rs:380, hub/update.rs:154, peer.rs:312.\n\nWorth copying: the `WORKAROUND:` in mimid-agent/src/didwebvh/watch.rs:315 gives the cause, the upstream issue, why it is safe here and when to remove it.\n\n**Worked example**, item 3\n\nBefore: `TODO(PKIX-j32w.1): replace with crate-pkix's pkix-dane matching when it exists`\nAfter: `TODO: replace with crate-pkix's pkix-dane when the crate-pkix pin moves past 1a02f504, where it is a stub`\n\n**Suggested fix**\n\nDelete item 1, reword 2, and file a bead to move the crate-pkix pin for 3. Needs judgement.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:56.008994573Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:56.008994573Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "comments"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.230",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:56.095434239Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

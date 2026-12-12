@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.117",
+  "title": "mimid-server, mimi-protocol: Limitations disagree on provider authentication, and two say it does not exist",
+  "description": "Where:\n- crates/mimid-server/src/peer.rs:17-19, `# Limitations`: \"there is no mutually authenticated TLS yet (mimid-75nk.5)\". The bead is closed, and the client presents a certificate to peers that set `client_certificate = true` ([peer_tls.identity], src/tls.rs:99-130).\n- crates/mimi-protocol/src/lib.rs:20-22, `# Limitations`: \"There is no authentication between providers. This crate does not protect against a malicious or impersonated provider, and mimid does not conform to protocol-07's mutually authenticated TLS transport.\" mimid-server authenticates providers by request signature, DANE or PKIX (src/provider_auth.rs) and enforces it by default.\n- crates/mimid-server/src/lib.rs:16-19 says the two halves of mutual TLS are \"not yet deployed or tested with a peer\"; src/main.rs:31-34 says they \"are tested between two mimid binaries, but not yet with another implementation\". The same limitation is written twice and the copies disagree.\n\nTrigger: an operator or reviewer judging from the rustdoc how providers are authenticated.\n\nWhat goes wrong: three module docs give different accounts of one security property, and two are out of date.\n\nWhat I checked: provider_auth.rs module docs and its mechanism list, tls.rs, the status of mimid-75nk.4, .5 and .6 (closed) and mimid-6x2f (open). The non-conformance statement itself is still right and should stay.\n\nSuggested fix: state it once in mimid-server's lib.rs, link to it from main.rs and peer.rs, and limit mimi-protocol's bullet to the crate: \"This crate does not authenticate providers; that is the transport's job.\"\n\nConfidence: high that the texts are stale or disagree; medium on which of lib.rs and main.rs is current.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:18.360291755Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:18.360291755Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.117",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:18.432450315Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "id": "mimid-hehk.69",
+  "title": "mimid-agent local_ca: the CA is unconstrained for name forms it does not list, so an IP-only CA can sign for any website",
+  "description": "Where: crates/mimid-agent/src/local_ca.rs:235-238 (`make_ca` sets `permitted_subtrees` from the names and `excluded_subtrees: Vec::new()`). Claims it breaks: local_ca.rs:28 and :445 (the setup page: \"signs certificates for these names and no others\"), docs/agent.md:421, docs/design/frontend-auth.md:1019.\n\nTrigger: `[tls] source = \"local-ca\"` with names that are all DNS names, or all IP addresses, and a later leak of `local-ca.key` (0600 in the state directory: a backup, a stolen disk, malware as the user).\n\nWhat goes wrong: an RFC 5280 §4.2.1.10 permitted subtree restricts only the name forms it lists (\"If no name of the type is in the certificate, the certificate is acceptable\"; a form with no subtree is unrestricted). So:\n- `names = [\"192.168.1.5\"]` makes a CA that can sign for EVERY DNS name. Every device that installed it accepts a forged certificate for any website.\n- `names = [\"chat.example.org\"]` makes a CA that can sign for every IP address.\nThe user is told on the install page that this cannot happen, which is why they install it.\n\nWhat I checked: rcgen 0.14.5 `write_extensions` (certificate.rs:510-527) encodes exactly the permitted list, critical, and adds nothing for an absent form. rustls-webpki 0.103 `check_presented_id_conforms_to_constraints` refuses only if a subtree of the SAME type mismatched, so an absent form passes. IP literals pass the config check and become address subtrees. The tests cover a rogue DNS name under a DNS constraint and a mixed list; none tries a rogue IP under DNS-only names or a rogue DNS name under IP-only names. Bead mimid-e13m.9 records the intent (\"exactly the [tls] names\"), not this gap.\n\nSuggested fix: exclude the absent forms: with no IP name, exclude 0.0.0.0/0 and ::/0; with no DNS name, exclude every DNS name (an empty dNSName subtree). Do the IPv4 and IPv6 halves separately if a verifier treats them as separate forms. Consider the rfc822Name and URI forms too. An existing CA has to be remade and reinstalled, so the release note should say so. Tests: a rogue DNS leaf under an IP-only CA, and a rogue IP leaf under a DNS-only CA, both refused by webpki.\n\nConfidence: high on the encoding and the rule; not run.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:07.506588095Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T14:41:47.406638763Z",
+  "closed_at": "2026-12-12T14:41:47.406638763Z",
+  "close_reason": "Fixed (merged on main): local CA excludes the DNS/IPv4/IPv6 name forms its names lack (RFC 5280 §4.2.1.10); tested with webpki and x509-cert.",
+  "labels": [
+    "review",
+    "crypto-security",
+    "algorithm"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.69",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:07.583191463Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

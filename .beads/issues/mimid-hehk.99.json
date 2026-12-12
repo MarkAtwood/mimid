@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.99",
+  "title": "agent acme: changed [tls] names or directory are ignored until the old certificate is due",
+  "description": "**Where:** crates/mimid-agent/src/acme.rs:273-280 (`ensure`) and :449-461 (`account`).\n\n**Trigger:** `[tls] source = \"acme\"`, and the operator changes `[tls] names`, or changes `[tls.acme] directory` (typically Let's Encrypt staging to production), and restarts.\n\n**What goes wrong:** `ensure` looks only at whether the files exist and at the certificate's age. `names` and `directory` are used only once an order is due. So after the restart:\n\n- Names changed: the agent keeps serving the certificate for the old names for up to 60 days. Clients of the new name refuse it, and the log says nothing.\n- Directory changed: the staging certificate, which no client trusts, stays in use as long. When an order is at last made, `account` restores `acme-account.json`, whose stored credentials carry the old directory's URLs, so it is made at the old authority again.\n\nDeleting files in the state directory by hand is the only way out, and docs/agent.md does not say so.\n\n**What I checked:** `local_ca::ensure` handles the same case with NAMES_FILE. `AccountCredentials` in instant-acme 0.8.5 stores the directory, and `from_credentials` is not given `setting.directory`. Neither is in the module's Limitations or a bead.\n\n**Suggested fix:** record the names and directory beside the certificate, as local-ca does, and treat a difference as due for renewal; keep the account per directory.\n\n**Confidence:** high for names and for the certificate; medium-high for the account.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:38:23.670420977Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:49.589403229Z",
+  "closed_at": "2026-12-11T18:42:49.589403229Z",
+  "close_reason": "Duplicate of mimid-hehk.85",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.99",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:38:23.738953058Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

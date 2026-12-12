@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.163",
+  "title": "agent-jmap Message/set: readAt or deletedAt in the same patch as a reaction or edit is never written to the store",
+  "description": "Where: crates/mimid-agent-jmap/src/backend.rs:1640-1705 (update_object, the Message arm and `if result.is_ok() \u0026\u0026 !content`).\n\nTrigger: One Message/set update holding {\"readAt\": ..., \"reactions/\u003cid\u003e\": {...}}, which a client that marks a message read when the user reacts may well send.\n\nWhat goes wrong: send_reactions or send_change sets content = true, and record_local is then skipped for the whole patch. The JMAP object shows readAt, but Store::mark_read never runs, so a message that should expire some seconds after the read (expiresAfterReadSeconds) never gets its deadline and is kept. A local deletedAt beside a reaction is likewise not recorded: the record keeps the content, and the next change of that message projects it back undeleted. A second fault of the same code: reactions are sent before the edit, so if the edit is refused the client gets notUpdated although its reaction reached the room.\n\nWhat I checked: crate-jmap's message.rs set path accepts such a patch; its only combination rule is reactions with reactions/\u003cid\u003e. may_update_message allows all these keys together. The burnOnRead case is not affected: crate-jmap sends it to read_and_burn_message. Store::mark_read is what sets the deadline (mimid-agent-store expiry.rs:436).\n\nSuggested fix: Call record_local for a Message whenever the patch holds readAt or deletedAt. mark_read and mark_deleted count only the first. Refuse a patch that mixes reactions and an edit, or document the partial effect.\n\nConfidence: high\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:57.167894227Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:57.167894227Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.163",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:57.291904901Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

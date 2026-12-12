@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.45",
+  "title": "server hub: a peer's /update dropped mid-request leaves the room gone or out of step with the store until restart",
+  "description": "Where\ncrates/mimid-server/src/http.rs:341 (hub.update awaited directly in the axum handler);\ncrates/mimid-server/src/hub/update.rs:300-305 and 322-376;\ncrates/mimid-server/src/hub/mod.rs:1580-1619 (restore_room, held.take()).\n\nTrigger\nA peer's POST /update is dropped while it waits: the peer closes the connection, or resets the HTTP/2 stream. hyper then drops the handler's future; nothing spawns it. Any authenticated peer with a user in the room can do this on purpose. It also happens by accident when the peer's own 30 s REQUEST_TIMEOUT (peer.rs:103) fires during a slow write.\n\nWhat goes wrong\n1. Dropped inside restore_room: held.take() has emptied the room, then three store reads are awaited. The slot stays empty, and neither the Ok nor the Err arm runs. Every later request answers NoSuchRoom until the server restarts, and nothing is logged. A proposal that is valid MLS but refused afterwards (restore: true) reaches this, so a peer can repeat it at will.\n2. Dropped in append_commit(...).await (update.rs:334) with proposals pending: the Commit is already merged in memory and the queued job still commits (store/group.rs), but room.pending.clear() and the app_data reset (357-358) never run. Every later Commit is then refused as omitting pending proposals, and every external Commit because proposals are pending, until restart.\n3. Dropped in append_proposals(...).await (339): the proposals are stored and fanned out, but room.pending and app_data (374-375) do not get them, so the hub can accept a Commit that omits them.\n4. Dropped while the committer's queue is full, before the job is sent: memory is one epoch ahead of the store, and the Commit is never logged or fanned out.\nThe parent-dependent cascade and wake_fanout are lost in cases 2 and 3 as well.\n\nThe same pattern is reached over the operator's local HTTP listener: local.rs danger_sql (admin_statement: the statement can run and the rooms not be rebuilt) and local.rs close_room.\n\nWhat I checked\n- No tokio::spawn between hyper and Hub::update (http.rs, net.rs).\n- submit.rs:201 does spawn its commit wait, for this reason, so the hazard is known for submitMessage only.\n- The live stream is not affected: stream/connection.rs runs each request in its own task and does not cancel it when the connection closes.\n- No test in crates/mimid-server/tests that I found drops an /update in flight.\n- Read from the code, not reproduced.\n\nSuggested fix\nRun the whole of update_room (and admin_statement and close_room) in a spawned task that owns the Hub Arc and the request bytes, and await its handle. Or give Held a drop guard that rebuilds a room left taken or half applied. Test: drop the future at each await and then submit a Commit.\n\nConfidence: high on the mechanism; medium on how often it happens without malice.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:35.765189714Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:38:03.29470765Z",
+  "closed_at": "2026-12-11T18:38:03.29470765Z",
+  "close_reason": "Duplicate of mimid-hehk.25; its extra evidence is in that bead's notes",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.45",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:35.820095561Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

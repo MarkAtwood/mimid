@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.15",
+  "title": "mimi-mls: Member::welcome_sender and welcome_details name an x509 inviter without the key binding join_welcome checks, though documented as verified",
+  "description": "## Where\n- crates/mimi-mls/src/member.rs:1010 `Member::welcome_sender`, :1046 `Member::welcome_details`, and the private `welcome_signer` both use\n- the claim: member.rs `WelcomeGroup` (\"From `Member::welcome_details`: verified, as `Member::join_welcome` verifies it all\") and `WelcomeDetails` (\"verified as `Member::join_welcome` verifies it\")\n- repeated at crates/mimid-agent-core/src/agent.rs, `Agent::invite_details` (\"verified as `Agent::join` verifies it\")\n\n## Trigger\nAn identity that supports `x509` (`Identity::support_x509`, the agent's anchors configured) holds a pending Welcome whose GroupInfo signer's leaf is an `x509` leaf carrying somebody else's public certificate over the sender's own signature key. The sender is a modified client; a certificate is public, so anyone who was in a room with the victim has it.\n\n## What goes wrong\n`join_welcome` runs `check_credential` on every leaf (RFC 9420 §5.3: the end entity's key must be the leaf's `signature_key`), `required_lists`/`check_leaf`, and `didwebvh::check_join`. The two preview functions run none of these (they verify only a `did_webvh` signer's own log): they stage the Welcome and return `presented_identity(leaf.credential())`, which for `x509` is the URI in the certificate, unbound to the key. So the preview names the victim as inviter. `Store::sync` shows that name in the pending invite (IRC, JMAP, the push text) and compares it with the allowed list under `InvitePolicy::FromAllowed`. The join itself then fails with `X509(KeyMismatch)`, so this is a false name shown and a failed join, not a joined room.\n\nA second gap, in the docs only: a certificate that is bound to the key but whose chain does not validate is accepted and flagged by decision mimid-1wgh.190, and it passes the join too. `WelcomeJoin::inviter`, `Incoming::Application::sender_identity`, `Member::members` and `Identity::identity` are documented as the \"BasicCredential identity\" (or the `did_webvh` one) and do not say that for an `x509` leaf the URI is an unvalidated claim until `Member::x509_members` reports no problem. Only the crate-private `presented_identity` says \"unverified\". A caller outside this repository has no way to learn it from the function it calls.\n\n## What I checked\n- `did_webvh` is handled: `welcome_signer` verifies and binds that log itself, with a comment saying nothing else has yet. `x509` was added later and this path was not updated.\n- OpenMLS does not do the binding check: x509_tests.rs `a_leaf_whose_end_entity_is_not_its_key_is_refused` is refused by `MemberError::X509`, mimid's own check.\n- An identity without anchors does not list `x509`, so it is not exposed.\n- With a BasicCredential a malicious provider can claim any name anyway (lib.rs `# Limitations`). `x509` is the credential meant to close that, which is why the skipped MUST matters.\n- No test in tests/welcome_sender.rs or x509_tests.rs calls the preview functions with an `x509` signer.\n- Not run: this is from reading the code.\n\n## Suggested fix\nCall `check_credential(leaf)` in `welcome_signer` before `presented_identity`, with a test using the stolen-certificate client of x509_tests.rs. Either run the remaining join checks or narrow the three doc claims to what is checked (GroupInfo signature, tree hash, signer binding). State the `x509` caveat on the identity-returning items, pointing at `Member::x509_members`.\n\n## Confidence\nHigh that the checks are skipped and the docs say otherwise; medium on the impact.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:36:59.03498954Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:36:59.03498954Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.15",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:36:59.097111354Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

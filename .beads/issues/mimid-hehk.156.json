@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.156",
+  "title": "agent tailnet deny: a name that matches nothing is reported denied, and a renamed node gets back in",
+  "description": "**Where:** crates/mimid-agent/src/tailnet.rs `deny` (412), `is_denied` (387), `matches` (444-461); crates/mimid-agent-irc/src/service.rs `tailnet_deny`.\n\n**Trigger and what goes wrong:** names are compared as whole strings with the node's MagicDNS name, and nothing checks that the name given is one.\n\n1. `/msg *mimid tailnet deny pixel-8` (or the full name with its final dot, or in another case) stores the text as typed and answers \"denied pixel-8: its sessions close now\". Nothing matches it, so the node keeps its sessions and can open more. This is the command for a lost device, and its answer is wrong.\n2. A node denied by its right name gets back in if its name changes. By default a node's name follows its host name, which whoever holds the device can set. The owner rule still matches it, so it registers with no password.\n3. `[tailnet] nodes = [\"pixel-8\"]`, the form shown in frontend-auth.md §4.6 and in the rustdoc of `nodes`, never matches either. That one fails closed.\n\n**What I checked:** the service command passes the word through unchanged. `matches` only trims the final dot of tailscaled's name. `StableID` is parsed and used for the agent's own node only. docs/agent.md shows the full name for `nodes` and says to use the node column for `deny`. That names can change is not in the Limitations.\n\n**Suggested fix:** resolve the name against the nodes with open sessions, accept a unique first label, refuse a name that matches nothing (or say plainly that nothing matched), and store the StableID beside the name and compare that.\n\n**Confidence:** high for 1 and 3; medium for 2 (Tailscale's renaming is from memory).\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:51.530392368Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:51.530392368Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.156",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:51.6257488Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

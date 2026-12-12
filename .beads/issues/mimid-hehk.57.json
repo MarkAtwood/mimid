@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.57",
+  "title": "server delete_account: rooms, Chats and Consent records stay under the URI and pass to the next account with that name",
+  "description": "**Where:** crates/mimid-server/src/store/accounts.rs:1065-1163 (`delete_account`), docs/operating.md:609.\n\n**Trigger:** an operator deletes a user and later creates an account with the same URI for someone else. docs/agent.md describes deleting and adding the same name again after a failed enrolment.\n\n**What goes wrong:** the follower's state is keyed by the user's URI, not by the account, and none of it is deleted: `follower_member`, `follower_chat`, `chat_private_metadata`, `consent_record`, `consent_request`, `consent_update`, `accepted_request`. The new account gets it at once:\n- ListChats lists every room the former user was in, which were accepted, and still `bound` if the membership was never ended. A Subscribe replays the retained messages of those memberships. MLS PrivateMessages stay unreadable without the former user's keys, but handshake messages that a room sends as PublicMessages, the rooms and the times do not.\n- ListConsent shows whom the former user asked or refused, and a `revoke` the former user made still refuses KeyPackage requests for the new one (follower/consent.rs `refusal`).\n- A membership still current passes the checks that FetchAsset and FetchKeyMaterial make.\n\nThe method's documentation says what it \"does, and does not do, is the whole content of this method\", and neither it, the guide nor the answer's `left` mentions any of this.\n\n**What I checked:** every `DELETE FROM` in mimid-server: no other path removes these rows for a user. `mimid-agent users remove` first takes the user out of the rooms, which ends the memberships but keeps the Chats, the visible messages and the Consent records. Bead mimid-1wgh.172.5 says follower rows \"outlive the row. Each has to be decided\"; its closing reason decides the claims and the hosted rooms, not these.\n\n**Suggested fix:** in the same transaction delete the user's `consent_record`, `consent_destroyed`, `accepted_request`, `chat_private_metadata`, `follower_chat` and `follower_member` rows, keeping `key_package_claim`; or, if URIs are meant never to be reused, refuse to create an account whose URI has such rows. Document the choice.\n\n**Confidence:** high that the rows stay and are read by URI; medium on how often a URI is given to another person.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:47.755418265Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:47.755418265Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.57",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:47.818727935Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

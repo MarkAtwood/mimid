@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.59",
+  "title": "server delete_account: tokens are deleted without being announced, so the user's idle live streams stay open",
+  "description": "**Where:** crates/mimid-server/src/store/accounts.rs:1145-1163 (`delete_account`); compare `revoke_token` and `revoke_token_id`, which call `announce_revoked` (lines 362 and 446).\n\n**Trigger:** an operator deletes a user whose agent is connected.\n\n**What goes wrong:** the token rows are deleted without announcing their ids, so the user's open live-stream connections are not closed. AGENTS.md's table says \"a revoked token closes its open connections\". The connection stays open until the client sends a request or any change on the provider wakes it; on a quiet provider it can stay, answering Pings, with no limit.\n\n**What I checked:** this does not let the user read or do anything: `follow` and `frame` both check the token again first, find it gone, and close with `unauthorized`. So the effect is a lingering connection, not access.\n\n**Suggested fix:** read the account's token ids in the transaction and announce each after the commit, with a test on an idle connection.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:48.141310377Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:48.141310377Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.59",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:48.214058645Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

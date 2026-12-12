@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.244",
+  "title": "docs: history and decision rationale in rustdoc where a caller needs the contract",
+  "description": "The skill: rationale belongs in API docs only where callers need it to use the API correctly. History (what a decision superseded, what the code did before, who decided and when) belongs in the decision bead, which AGENTS.md already names as the home of \"why one reading won\".\n\nThis is not about the citations themselves. `// spec section; decision mimid-...` and `INVENTED, NOT FROM SPEC` are required by AGENTS.md and should stay.\n\nPlaces, from a grep over doc and comment blocks in non-test src for dates and for words such as superseding, amended, revised, reversed, \"as updated\" and \"replaces\", with the hits for \"replaces\" in its plain sense still counted: mimid-server 40 of 3866 blocks, mimi-mls 11 of 1266 (about 5 of them real), mimid-telemetry 5 of 285, mimi-room-policy 2, mimid-frontend 2, mimid-live 1, mls-didwebvh 1, mimi-content 0, mimi-protocol 0. The grep misses undated history, such as the mimi-protocol examples below, which I found by reading. These are upper bounds per crate, not exact counts.\n\nRepresentative:\n- crates/mimi-room-policy/src/role.rs:63, `is_banned_role`: \"decision in bead mimid-1wgh.48, superseding mimid-1wgh.3.42; raised with the WG on mimi-room-policy #33\"\n- crates/mimi-room-policy/src/role.rs:171, `validate`: \"amended 2026-11-15 to match Haven\"\n- crates/mimi-room-policy/src/lib.rs, `Parameter`: \"under -10 this crate read the same rule from RFC 5322\"\n- crates/mimi-protocol/src/catchup.rs, module docs (\"That decision turned on two things...\") and the \"protocol-06 named it\" asides in frank.rs, lib.rs, group_info.rs, identifier.rs and identifier_uri.rs\n- crates/mimid-telemetry/src/export.rs:86, `TelemetryConfig::span_level`: \"which is what every deployment had before this setting existed\"\n- crates/mimid-telemetry/src/lib.rs:11: \"Before it, the JSON formatter and the exporters lived in mimid-server\"\n- crates/mimid-server/src/admin.rs:1: \"It replaces the offline admin CLI planned in mimid-1wgh.32 (Mark, 2026-11-15)\"\n- crates/mimid-server/src/hub/submit.rs:25: \"decision mimid-1wgh.371, which made `learn` the default in place of decision mimid-1wgh.6.3's refusal\"\n\nBefore (`span_level`): \"Unset means the text log's own filter, which is what every deployment had before this setting existed. It exists because the two uses of a span's level came apart once spans could go to a collector instead of to standard output: ...\"\n\nAfter: \"Unset means the text log's own filter. Set it to export spans the log does not print, such as `http_request`, which is at DEBUG.\"\n\nWhat goes wrong: nothing at run time. The sentence a caller needs sits among ones that only explain the past, and the past goes stale: several wrong statements in this review's other docs issues began as a note about the state of work.\n\nFix: judgement in each place. Do it when a file is next touched, not as a sweep.\n\nConfidence: high on the places, medium on the count.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:09.574552704Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:09.574552704Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.244",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:09.715856501Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

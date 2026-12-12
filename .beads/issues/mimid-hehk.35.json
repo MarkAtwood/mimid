@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.35",
+  "title": "tools/interop/people/people.sh: server.toml holds the provider's local_token and is readable by every local user",
+  "description": "Where: tools/interop/people/people.sh:64-96 (`write_server_config`).\n\nTrigger: `people.sh up` under an ordinary umask of 022 on a machine with another local user.\n\nWhat goes wrong: the script makes the token file 0600, then copies the token into server.toml, written by plain redirection at the umask's mode, in a directory made at the umask's mode, by default under /var/tmp. Another local user can read it and use the provider's local control listener, which makes users and mints their tokens.\n\nWhat I checked: there is no `umask` in the script and no `chmod` of server.toml or of $DIR. The data is a throwaway local test provider, which is why this is P3.\n\nSuggested fix: `umask 077` near the top.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:29.478889529Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:29.478889529Z",
+  "labels": [
+    "review",
+    "risk"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.35",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:29.555366669Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

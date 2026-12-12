@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.107",
+  "title": "agent core host_room: every failed Room/create leaks an MLS group, and the self room is retried at every sync without end",
+  "description": "**Where:** crates/mimid-agent-core/src/agent.rs `host_room` (3077-3116) and `make_self_room` (3716-3747); caller `join_known_own_rooms`, run by crates/mimid-agent-store/src/sync.rs (about 393) in every sync.\n\n**Trigger:** a server that refuses Room/create for the self room: any refusal that does not pass, such as the unbound signature key of bead mimid-1gaw. No hostile party is needed.\n\n**What goes wrong:** the group, its first Commit and the merge are committed to the database, then Room/create is sent. When that fails, or answers another roomId, the function returns with `?` and nothing deletes the group. `make_self_room` logs a WARN and the next sync calls `host_room` again with a fresh room and group ID, with no backoff. A sync runs at every wake of the stream and every `sync_interval`, so one permanent refusal adds one group to the user's database per sync for as long as it lasts. This explains the thousands of orphaned groups seen on a live host; mimid-1gaw fixed that refusal on the server, not the leak.\n\nThe rustdoc admits that one failed call leaves one group. It does not say that the agent repeats the call by itself for ever. Groups already orphaned are never swept.\n\nRelated: Room/create does not go through the outbox. If the answer is lost after the hub accepted, the hub keeps a room that this device has no mapping for, and the next pass makes a second self room.\n\n**What I checked:** no caller deletes the group; nothing compares the OpenMLS groups with `group_rooms`, the outbox or the invites; `State` keeps no record of the failed group; `forget_group` is called for refused external joins but not here.\n\n**Suggested fix:** when `request_outcome()` is Refused, delete the group in a transaction. When the outcome is unknown, keep the request and send it again, as the outbox does. Back off the self-room retry. Sweep once, at open, the groups that no room, invite or outbox entry names. Regression test: a server that refuses twice, then count the groups.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:06.625803306Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:06.625803306Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.107",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:06.69013397Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

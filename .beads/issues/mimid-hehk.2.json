@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.2",
+  "title": "server live stream: every change scans the provider's whole follower log for newer memberships, though there are none",
+  "description": "**Where:** crates/mimid-server/src/store/projection.rs `projection_message_changes`, the first query: `SELECT e.message_id FROM follower_event e WHERE e.seq \u003c= ?2 AND EXISTS (SELECT 1 FROM follower_member n WHERE n.user_uri = ?1 ... AND n.id \u003e ?3 ...)`.\n\n**Trigger:** ordinary use: every `follow` pass of every subscribed connection (stream/connection.rs), so once per connection per stored event.\n\n**What goes wrong:** the query finds events revealed by a membership newer than the client's cursor. Nothing limits it to the user's rooms, so SQLite walks the whole `follower_event` table by rowid up to the cursor, which for a live connection is every retained event of every user of the provider (plan: `SEARCH e USING INTEGER PRIMARY KEY (rowid\u003c?)`). In the usual case no membership is newer, and the walk finds nothing.\n\nMeasured with Python's SQLite 3.45 on the real migrations, 100,000 events, warm cache: 50 to 70 ms to return no rows, against 0.05 ms for the query after it that finds the new Message. It is linear in the provider's total retained events, so a user with one quiet room pays for everyone's traffic: 1,000,000 events is over half a second per connection per event.\n\n**What I checked:** `current.member` is already read in the same transaction just above, and `since.member \u003e current.member` already returned None, so the equal case is known before the query runs.\n\n**Suggested fix:** skip the query when `since.member == current.member`, and otherwise add `e.room_id IN (SELECT room_id FROM follower_member WHERE user_uri = ?1 AND id \u003e ?3)` so it uses `follower_event_by_room`.\n\n**Confidence:** high.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:35:48.59886465Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T13:36:09.699631581Z",
+  "closed_at": "2026-12-12T13:36:09.699631581Z",
+  "close_reason": "Fixed (merged on main): the newer-membership query is skipped when no membership is newer and filtered to those rooms otherwise.",
+  "labels": [
+    "review",
+    "efficiency"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.2",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:35:48.657804967Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

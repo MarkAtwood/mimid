@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.182",
+  "title": "agent-store credentials.rs replace: a failure after the commit leaves the old password revoked and the new one unseen, though documented as nothing changed",
+  "description": "Where: crates/mimid-agent-store/src/credentials.rs:1704 (doc), 1720 (`Credentials::replace`); `add` at 1609 has the same shape without the promise.\n\nTrigger: `mimid-agent \u003cconfig\u003e users password \u003cname\u003e` (or the daemon's endpoint for it), when the read after the commit fails: an I/O error, a busy database, or a row `reload` cannot parse.\n\nWhat goes wrong: the `# Errors` section ends \"and the database's; on any of them nothing was changed.\" The function commits the revocation and the new row, and then runs `self.logins.reload()?` and a lookup that can return `NoSuch`. On either error the old password is already revoked, and the new one is live but was never shown to anyone. The caller is told nothing changed, so the user is locked out with a password the operator believes still works. `NoSuch` is not in the list of errors either.\n\nWhat I checked: read the body. No error after `tx.commit()` undoes the commit. Both commit points and the `?` after them are in this function; nothing catches it higher up. `users::password` passes the error on. Running the command again repairs it.\n\nSuggested fix: after the commit do not fail. Log a failed reload (the next `refresh` reads the file again) and build `CredentialInfo` from what was inserted. If it must be able to fail, say in the doc that after a failed reload the old password is revoked and the command must be run again. Same for `add`, whose failure leaves an active credential nobody has seen. Test: make the reload fail after the commit.\n\nConfidence: high on the code, low on how often it happens.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:13.708552701Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:13.708552701Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.182",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:13.803930709Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

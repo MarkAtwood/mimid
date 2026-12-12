@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.248",
+  "title": "wire decoders (mimi-content, mimid-live, mls-didwebvh, mimi-mls, mimid-server): strictness is tested on examples only, with no generated input",
+  "description": "Where: the decoders written by hand in the wire crates: crates/mimi-content/src/decode.rs, crates/mimid-live/src/message.rs, crates/mls-didwebvh/src/tls.rs and heads.rs, crates/mimid-server/src/fanout_sequence.rs, crates/mimi-mls/src/wire/semiprivate.rs. No Cargo.toml in the workspace names a property-test or fuzz library.\n\nSkill: test-quality, property tests for universal contracts.\n\nTrigger: AGENTS.md states contracts about every input: strict decoding, no panic, sign and hash the exact bytes received. In these decoders they are checked on chosen examples only. The sweeps they have are narrow: mimid-live's `single_byte_corruptions_do_not_panic` changes one byte of one small Subscribe frame and discards the result, and mimi-mls's observer_hub_detail.rs flips each byte of one message and discards the result.\n\nNot included, because they have good generated tests: mimid-frontend and the CBOR layer it shares with mimid-live (crates/mimid-frontend-ctest/tests/hostile.rs, every octet of every fixture replaced, compared with the C decoder), and did:webvh log verification (mls-didwebvh/src/verify_resume_tests.rs). The agent crates' claims are a separate matter, which the review of those crates covers.\n\nWhat goes wrong: a decoder that accepts a second encoding of a value is found only if someone thought of that encoding.\n\nBugs that would get through, for example:\n- mimi-content: a non-canonical form in a field no test lists is accepted, so one message has two encodings and two MessageIds depending on who re-encoded it;\n- an index or subtraction that panics on a nested combination no example has.\n\nWhat I checked: the hostile-input tests of these decoders are good, and I know of no fault of this kind in them. `bd search` for fuzz, proptest and property finds no earlier decision. AGENTS.md's fixture rule is about oracles and does not exclude this: the property needs none.\n\nSuggested fix (needs judgement; no new dependency): copy the sweep of mimid-frontend-ctest's hostile.rs. For each fixture of each decoder, cut it at each length and replace each octet by each value; require no panic, and that what decodes encodes back to the same bytes. For mimid-live, which takes keys in any order, require instead that decode(encode(x)) equals x.\n\nConfidence: high that no such test exists for these; medium that it would find a fault now.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:42:13.30431361Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:13.30431361Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.248",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:42:13.385739547Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

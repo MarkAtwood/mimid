@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.9",
+  "title": "agent store: every sync stages and verifies every pending invite's Welcome again, under the agent lock",
+  "description": "**Where:** crates/mimid-agent-store/src/sync.rs `accept_invites`; crates/mimid-agent-core/src/agent.rs `invite_details`; crates/mimi-mls/src/member.rs `welcome_details` -\u003e `stage_welcome`.\n\n**Trigger:** one or more invites left pending by the policy (the default leaves every invite from a user who is not allowed). They stay until the user accepts or declines.\n\n**What goes wrong:** every sync round stages the Welcome of every pending invite again to learn its inviter, room and name: hex decode, HPKE decryption, parsing the ratchet tree, building it and verifying it, the leaf signatures included. A sync runs for every live-stream frame and every 30 s, with the user's agent lock held, so it delays the user's own sends. The answer cannot change: it is a function of the stored Welcome and tree. At about 50 to 100 us a leaf signature, one pending invite to a 1,000-member room adds 50 to 100 ms to the handling of every message the user receives in any room.\n\n**What I checked:** `invite_details` has no cache, and `set_invites` stores the same details in `State::invites` after each round without reading them first. `allowed` and the call exception do need weighing again each round, from the details, not the Welcome.\n\n**Suggested fix:** keep `InviteDetails` in the agent by invite number once staged without error (in memory is enough), and drop it with the invite.\n\n**Confidence:** high on the repeated staging; the time per leaf is an estimate.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:35:49.852788075Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:35:49.852788075Z",
+  "labels": [
+    "review",
+    "efficiency"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.9",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:35:49.925201721Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

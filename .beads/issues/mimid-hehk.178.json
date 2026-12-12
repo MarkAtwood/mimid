@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.178",
+  "title": "agent core and agent-store: 7 public functions that can abort through WriteGate::enter have no Panics section",
+  "description": "Skill: `error-handling-in-rust`: \"Every caller must either establish that the condition cannot occur or carry the corresponding condition into its own `# Panics` contract.\"\n\n**Where.** `WriteGate::enter` (`crates/mimid-agent-core/src/write_gate.rs:368`) documents that, in a build with debug assertions, it aborts the process when called without a turn on a thread that runs async tasks; in a release build it blocks that thread. `WriteGate::begin` and the private `Logins::writing` carry that on. The public functions that call them do not:\n- `crates/mimid-agent-store/src/credentials.rs`: `Logins::open` (832), `Logins::credentials` (915), `Logins::set_operator_token` (1168).\n- `crates/mimid-agent-store/src/db.rs`: `Database::open` (565), `Database::save_self_state` (1018).\n- `crates/mimid-agent-store/src/push.rs:310`, behind `PushSubscriptions::open`.\n- `crates/mimid-agent-core/src/users.rs:705` (`write_at`), behind `single_user_at` and the other public functions of the module that write.\n\nThat is 7 places, counted from all 20 uses of `.enter()`, `.begin(` and `.writing()` in non-test code. The async callers (`replace`, `revoke`, `register`, `save`) take the turn themselves first, so the condition cannot occur there and they are right to say nothing.\n\n**What goes wrong.** A caller of `Logins::open` in async code sees only `# Errors`. Debug builds abort the whole process, taking a test run with them; release builds stall a runtime thread. The rule is written down, but on `Logins::write_gate`, which a caller of `open` has no reason to read. It names `open`, `credentials` and `set_operator_token` there, which is the list above in part.\n\n**Before / after.**\n```rust\n/// # Errors\n/// …\n/// # Panics\n///\n/// As [`WriteGate::enter`]: call it outside async code, or inside a turn ([`WriteGate::with_turn`]).\npub fn open(path: \u0026Path) -\u003e Result\u003cSelf, CredentialError\u003e {\n```\n\n**Mechanical.** `WriteGate::enter`'s own section opens with \"Not as such\"; since it describes an abort, the plain wording \"Aborts the process, with debug assertions, when …\" would serve better.\n\n**Confidence:** high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:09.61672094Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:09.61672094Z",
+  "labels": [
+    "review",
+    "docs",
+    "idiomatic-rust",
+    "error-handling"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.178",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:09.746602985Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.62",
+  "title": "server connections.rs: an IPv6 trusted proxy exempts its whole /64 from the limits at accept",
+  "description": "**Where:** crates/mimid-server/src/connections.rs:407-409 (`with_proxies`) and 141-152 (`SourceAddr::of`).\n\n**Trigger:** `[trusted_proxy] addresses` names an IPv6 address, and another host in the same /64 connects directly to the protocol listener.\n\n**What goes wrong:** the proxy's address is stored as a `SourceAddr`, masked to its /64, and compared in that form. Every host in the /64, which on an ordinary LAN or hosting network is every neighbour, is treated as the proxy at accept: no limit on connections or handshakes.\n\n**What I checked:** the trust in the proxy's certificate header is not affected: tls.rs compares the exact address. Decision mimid-1wgh.365 chose /64 for grouping sources and exempts \"proxy addresses\", not their networks.\n\n**Suggested fix:** keep the proxies as exact `IpAddr`s (IPv4-mapped ones normalized) and compare the peer's address with those, masking only for the per-source counts.\n\n**Confidence:** high on the code; low impact.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:48.723688836Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:48.723688836Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.62",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:48.787577046Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

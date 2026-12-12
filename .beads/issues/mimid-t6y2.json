@@ -1,0 +1,17 @@
+{
+  "id": "mimid-t6y2",
+  "title": "Rename the chat server mimid to mockingbird; the mimi-* spec crates keep their names",
+  "description": "Rename the chat server and its product (today \"mimid\") to \"mockingbird\". The crates that implement the IETF drafts keep their names: mimi-content, mimi-mls, mimi-protocol, mimi-room-policy, and mls-didwebvh (Mark, 2026-12-11: \"the underlying mimi crates are still going to be named mimi-\u003cfoo\u003e\").\n\nWhat carries the name today (counted 2026-12-11 at e68e0429/3743e83b):\n- 14 crates named mimid-*: agent, agent-core, agent-irc, agent-jmap, agent-store, frontend, frontend-client, frontend-ctest, irc, live, server, telemetry, test-rules; and the binaries mimid, mimid-agent, mimid-irc.\n- About 16,000 lines in about 980 files outside .beads mention it: code, docs/, docs/design/, AGENTS.md, CLAUDE.md, tools/, CI.\n- Names other programs or deployments see, which a rename breaks unless kept or aliased:\n  - URL paths: /mimid/live (the live stream between agent and provider), /mimid/do, /mimid/users/*, /mimid/frontend, /mimid/ca, /mimid/ws-ticket, /mimid/state, /mimid/sync and others;\n  - metric and span names mimid.* (dashboards and alerts built on them);\n  - log event names, the IRC service nick *mimid and its /msg *mimid commands;\n  - file names in a state directory, configuration paths, systemd units and the deployment on dokr;\n  - the frontend.sock protocol and the C library libmimidfe (mfe_ prefix);\n  - the GitHub repository MarkAtwood/mimid, this tracker's issue prefix mimid-, and the many decision beads and design notes that cite \"mimid-1wgh.\u003cn\u003e\".\n- Every decision and design note cites beads as mimid-\u003cid\u003e. Those IDs stay valid as references whatever the product is called.\n\nNot in scope: anything named for MIMI or MLS (the spec crates, wire names from the drafts).\n",
+  "design": "Questions for Mark before a plan (no sub-issues until this is next on the critical path and the plan is approved, per AGENTS.md):\n1. Crate and binary names: mockingbird-* for all 14 crates and the three binaries (mockingbird, mockingbird-agent, mockingbird-irc)?\n2. Names other programs see: rename with the old name kept as an alias for a while, or a clean break? The live stream path and the front-end socket protocol are the ones another implementation could depend on; the metric names are the ones a dashboard depends on.\n3. The repository (MarkAtwood/mimid) and the bd issue prefix: rename too, or keep? Keeping the prefix keeps every \"mimid-\u003cid\u003e\" citation valid.\n4. The IRC service nick (*mimid) and the C library (libmimidfe, mfe_).\n5. Deployments: dokr's units, paths and the shared interop page.\n\nOrder once decided: one mechanical commit per layer (crates and binaries; paths and protocol names; docs), each with the full check list, so a failure points at one layer.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T19:32:14.821681716Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T19:32:14.821681716Z",
+  "labels": [
+    "naming",
+    "architecture"
+  ]
+}

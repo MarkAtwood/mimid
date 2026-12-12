@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.125",
+  "title": "mimi-protocol catchup.rs: caught_up() is true for every refusal, and the entry limit and variant name are misdescribed",
+  "description": "Where: crates/mimi-protocol/src/catchup.rs\n\n1. `CatchUpResponse::caught_up` (about line 394): \"the hub has nothing after what this answer's last entry carries\". It returns true for every refusal (`OutOfWindow`, `NotAuthorized`, `NoSuchRoom`) and for a successful answer with no entries whatever `highest_sequence` is. None of those says the hub has nothing more, and `OutOfWindow` means fanout was lost.\n2. `MAX_CATCH_UP_ENTRIES` (about line 56): an answer with more entries \"is refused rather than buffered\". `decode` parses the whole vector first and only then checks `entries.len()`, so it is buffered, up to the body limit. `tls_deserialize` called directly checks no count at all.\n3. Module `# Limitations` (about line 35): names `CatchUpResponse::Served`'s `highest_sequence`. There is no such variant; it is `CatchUpResult::Success`.\n\nTrigger: for 1, a caller that asks `caught_up()` without first checking the response code.\n\nWhat goes wrong: such a caller treats a refused gap as closed.\n\nWhat I checked: the only caller outside tests, follower/notify.rs:546, has already returned on any code but `Success` and on an empty answer, so nothing is wrong today.\n\nSuggested fix: document `caught_up` as \"whether asking again can give more\", naming the refusals and the empty answer; say \"refused after parsing\" for the limit; correct the variant name.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:26.855638319Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:26.855638319Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.125",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:26.932620437Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

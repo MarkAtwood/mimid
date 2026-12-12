@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.52",
+  "title": "server follower key_packages: Limitations says only a user's own provider can claim the requester, but any room's hub can",
+  "description": "Where\ncrates/mimid-server/src/follower/key_packages.rs, the # Limitations entry \"The target side takes the requester on its provider's word\".\n\nTrigger\nAny provider that hosts a room asks this one for keyMaterial, naming a user of a third provider as requestingUser.\n\nWhat goes wrong\nThe entry says From is authenticated, \"so only a user's own provider can claim to be that user\". That holds at the hub, where From is the requester's provider. On the target side, From is the room's HUB (decision mimid-1wgh.7.10: From == roomId authority). The requester may belong to any provider, and its BasicCredential is bound to nothing, so a hostile hub can name any user of any provider. The target's `revoke` for a requester is then avoided by naming another, and the claim record (KeyPackageClaim.requester) blames a user who asked for nothing.\nThe exposure comes from the protocol rather than a missing check here. The defect is that the limitation denies it.\n\nWhat I checked\nserve_key_material_requiring compares requestingUser with the credential and From with the room's authority, and never the requester's domain with anything. Bead mimid-1wgh.6.82 lists the remaining exposures at the hub and does not include this one. Bead mimid-7yn7.10 covers rate limits only. protocol-07 section 5.2 gives the target no way to check the requester that I found.\n\nSuggested fix\nCorrect the entry: on the target side the requester is taken on the hub's word. Note it on mimid-1wgh.6.82, and consider a wg item beside decision .7.10's.\n\nConfidence: high on the text being wrong.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:37:37.015124493Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:37:37.015124493Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.52",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:37:37.072281038Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

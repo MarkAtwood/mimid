@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.134",
+  "title": "mimid-agent-irc conn: TLS shutdown has no timeout, so a peer that does not read leaks connections and blocks the daemon's stop",
+  "description": "**Where.** crates/mimid-agent-irc/src/conn.rs 1001, 1083 and 1226: `let _ = write.shutdown().await;` with no timeout. crates/mimid-agent-irc/src/listen.rs about 671: `while connections.join_next().await.is_some() {}`. crates/mimid-agent/src/daemon.rs about 1035: the daemon awaits the IRC task with no timeout.\n\n**Trigger.** A TLS peer that keeps its TCP connection open and never reads. No login is needed: complete the handshake and pipeline `PING` lines. The answers fill the socket and the rustls buffer.\n\n**What goes wrong.** The bounded `flush` times out and the loop ends, but tokio-rustls `poll_shutdown` first writes out everything the session still wants to write, so `shutdown()` waits for as long as the peer keeps its receive window shut. Then:\n\n- The limiter's place was released just before (`drop(pre)`), so the connection no longer counts. `MAX_UNAUTHENTICATED` and `LOGIN_WITHIN` stop bounding it, and an unauthenticated peer can pile up tasks and descriptors until the process has none left.\n- Stopping: `serve` waits for every connection task and the daemon waits for `serve`, so one such client, hostile or merely stuck, keeps `mimid-agent` from exiting until it is killed. The state lock is released after that wait.\n\nOn plain TCP `shutdown` returns at once.\n\n**What I checked.** `poll_shutdown` in the pinned tokio-rustls 0.26.6 (`while wants_write { ready!(write_io) }`); the order of `drop(pre)` and `shutdown`; the daemon's join loop has no timeout. No bead covers it.\n\n**Suggested fix.** Put the shutdown under a short timeout in one helper used at all three places, and release the limiter's place after it, or drop the stream when it expires.\n\n**Confidence.** High on the mechanism; not reproduced.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:33.54881144Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:33.54881144Z",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.134",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:33.614311753Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

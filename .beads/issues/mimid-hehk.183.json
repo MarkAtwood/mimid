@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.183",
+  "title": "agent credential and login limits: the windows, timeouts and caps have no test, or one that passes with a wrong limit",
+  "description": "Skill rule (test-quality): report tests that \"miss a meaningful boundary class\" or omit a contract obligation. AGENTS.md: \"values at and past every limit\".\n\n## Where\nLimits that guard logins, with no test or a test of one side only:\n\n| Limit | Enforced | Test now | Bug that gets through |\n|---|---|---|---|\n| `REVOKED_KEPT_MS`, 30 days | mimid-agent-store credentials.rs:192 | `revoked_rows_are_deleted_after_thirty_days` sets `revoked_at = 1`, in 1970 | a cutoff of 30 seconds, or a unit mix-up: the audit trail goes at once |\n| `LAST_USED_EVERY_MS`, 1 minute | credentials.rs:1453 | `last_use_is_written_at_most_once_a_minute`: the second use is not written | last use is written once and never again |\n| `FAILURE_WINDOW`, 10 minutes | credentials/limits.rs:149 | none | counts that never expire: a person who mistypes now and then is slowed for good |\n| `MAX_SOURCES`, `MAX_NAMES`, 4096 | limits.rs `count` | none | no eviction (memory grows with every source), or eviction of the newest (the attacker is never counted) |\n| `LOGIN_WITHIN`, 30 s | mimid-agent-irc conn.rs:1043, :1070 | none (\"Registration timeout\" is in no test) | a silent connection holds its place for ever; `MAX_UNAUTHENTICATED` of them shut everyone out |\n| `HELLO_TIMEOUT`, 10 s | mimid-agent frontend_socket/connection.rs:449 | none | the same on the front-end listeners, with `MAX_CONNECTIONS` |\n| `MAX_SCRAM_SESSIONS`, 4; `SCRAM_SESSION_LIFETIME`, 60 s | frontend_socket/request.rs:1147, :1148, :1186 | none | exchanges pile up on a connection, or an old one can still be finished |\n\n## Trigger\nA change to the constant, the unit or the comparison.\n\n## What goes wrong\nAs in the last column, with the suite green.\n\n## What I checked\nSearched every use of each constant and message in the test directories and in-file tests; read limits.rs's tests and credentials.rs's. The C limits test (mimid-frontend-ctest/tests/limits.rs) compares the constants' values and enforces nothing. Good models are in the same crate: `a_rooms_policy_deletes_older_messages_here_only` checks 10 000 against 10 001 ms, and `Tickets::set_clock` injects the clock.\n\n## Suggested fix\n- `REVOKED_KEPT_MS`: two rows, at now minus the limit plus and minus a minute; one stays.\n- `count` is a private function that takes `now: Instant`, so the window and the eviction can be tested in the module at once, without a wait.\n- `note_used`: take `now` in an inner function and test both sides.\n- `MAX_SCRAM_SESSIONS`: five `ScramStart` on one connection, the fifth `rateLimited`.\n- `LOGIN_WITHIN`, `HELLO_TIMEOUT`: in-crate tests over `tokio::io::duplex` with tokio's paused clock.\n\nMostly mechanical.\n\n## Confidence\nHigh. No defect found in the code.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:41:14.973536923Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:41:14.973536923Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "tests"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.183",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:41:15.070860086Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

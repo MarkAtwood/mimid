@@ -1,0 +1,30 @@
+{
+  "id": "mimid-hehk.119",
+  "title": "agent-jmap: after an agent restart a client's old sinceState is accepted and answers no changes, so it silently misses messages",
+  "description": "Where: crates/mimid-agent-jmap/src/persist.rs:33-34 and 370-415 (seed_records); backend.rs:1505-1560 (get_state, get_changes and query_changes pass through to MemoryBackend). The false claim is repeated in crates/mimid-agent/src/lib.rs:161 (\"state strings restart, so clients resync after a restart\").\n\nTrigger: Any restart of mimid-agent with a JMAP client that keeps its state strings, as every caching client does. Example: the client's Message state is \"57\"; the agent restarts; messages arrive; the client calls Message/changes with sinceState \"57\".\n\nWhat goes wrong: MemoryBackend's state is a per-type counter that starts at 0 in every process, and seed_object does not bump it. After the restart the counter is, say, 3. get_changes parses 57, finds no log entry above 57, and succeeds with empty created, updated and destroyed and newState \"3\". The client now believes it is current at \"3\" and never learns of changes 1 to 3. If the counter has already passed 57, the client gets only the entries after 57 and misses the first 57. Missed messages, edits, retractions and deletions stay missed until the client drops its cache. Foo/queryChanges goes through the same path. ifInState can likewise match a state from another run. The Limitations text says this is cannotCalculateChanges and the client resyncs; it is not, so the limitation hides silent loss. RFC 8620 section 5.2 requires the changes since that state, or cannotCalculateChanges.\n\nWhat I checked: crate-jmap at the pinned rev cce4362f, crate-jmap-chat-server/src/memory.rs: current_state and bump_state (298-316), seed_object (655-705, no bump), get_changes (1227-1318). Its only refusals are a string that does not parse and a since below change_log_floor; there is no check that since is above the current state. jmap_server::handle_changes adds none. No code in mimid offsets the counter or prefixes a boot id. crates/mimid-agent/tests/jmap_seed.rs tests only states read after the restart.\n\nSuggested fix: In AgentChat's JmapReads, prefix every state with a per-run id (Store::boot exists) in get_state, changes and query results, strip and compare it in get_changes, query_changes and ifInState, and answer CannotCalculate for another run's. Push and EventSource states go through get_state and need the same. Regression test: take a state, restart, deliver a message, and require cannotCalculateChanges. The later design in docs/design/agent-frontends.md (states from the store's sequence numbers) also needs the run id or persisted numbers. A check in crate-jmap for since above current would fix only the first case.\n\nConfidence: high (traced by reading; not run)\n",
+  "status": "closed",
+  "priority": 0,
+  "issue_type": "bug",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:20.66523298Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T08:23:28.091513223Z",
+  "started_at": "2026-12-12T06:48:16.381837444Z",
+  "closed_at": "2026-12-12T08:23:28.091513223Z",
+  "close_reason": "Fixed in 7ea2a3b7 (merge on main): JMAP states carry a per-run id; states from another run get cannotCalculateChanges / stateMismatch.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.119",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:20.740869102Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

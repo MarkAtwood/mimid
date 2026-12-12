@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.161",
+  "title": "mimid-telemetry export.rs: layers() says only mimid's own events are exported; the filter is a deny list of six crate families",
+  "description": "Where: crates/mimid-telemetry/src/export.rs\n\n1. `Telemetry::layers` (about line 290): the log records follow `log_directives` \"and additionally only mimid's own targets, as `exported` decides\". `exported` (line 342) is a deny list of six crate families (opentelemetry, hyper, h2, reqwest, tonic, tower). Events of every other dependency (rustls, tungstenite, openmls and so on) go to the collector when `RUST_LOG` passes them.\n2. Module docs (about line 10): \"mimid-agent has none yet, so its traces are empty until its sync loop opens one (bead mimid-604m)\". The bead is closed, and the agent crates now have spans (for example crates/mimid-agent-store/src/sync.rs:328 and crates/mimid-agent-core/src/agent.rs:2888).\n\nTrigger: an operator or developer deciding from the docs what reaches a collector, for instance after setting `RUST_LOG=debug`.\n\nWhat goes wrong: statement 1 promises a filter on what leaves the machine that the code does not apply. An agent's collector gets third-party events the docs say it will not.\n\nWhat I checked: `exported`, and `layers`, which applies it and the EnvFilter and nothing else. The private doc on `exported` describes the deny list correctly.\n\nSuggested fix: say \"except those of the HTTP and OpenTelemetry crates, which the exporters use themselves\", and delete the sentence about the agent. If only mimid's own targets were intended, the code needs an allow list instead, and that is a decision.\n\nConfidence: high.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:55.507020745Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:40:55.507020745Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "docs"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.161",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:55.629419585Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

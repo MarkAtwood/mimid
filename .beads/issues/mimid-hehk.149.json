@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.149",
+  "title": "agent: blob I/O, hashing and PBKDF2 run on tokio workers outside the HTTP paths",
+  "description": "**Where**\n- crates/mimid-agent-store/src/api.rs:663-695: `blob_put`, `blob_get` and `blob_info` do file I/O, SHA-256 and, for a put, `sync_all`, inside `std::future::ready(..)`\n- crates/mimid-agent-store/src/action.rs:1982 `read_files`, and crates/mimid-agent-store/src/sync/attachments.rs `fetch_one`: the same I/O inline\n- crates/mimid-agent/src/http.rs:1028 (`check_bearer`) and crates/mimid-agent-store/src/api.rs:785 (`check_plain`, IRC's login): the credential check inline, which on a cache miss derives a key with PBKDF2 (4,096 rounds)\n\n**Trigger**\nAn attachment sent, received or fetched through IRC, JMAP's `Message/set` or the front-end socket; a login with a password not in the cache.\n\n**What goes wrong**\nEach runs on a tokio worker and holds it: up to 16 MiB read or written and hashed, plus a flush to the device for a put.\n\n**What I checked**\n- The HTTP upload and download paths use `spawn_blocking` for the same `BlobStore` calls (http.rs:1618, 1688, 1757), and the socket's login does for the same credential check (request.rs:1115, connection.rs:534), so this is an omission and not the design.\n- The synchronous SQLite writes under the write gate are a documented design and are not part of this.\n- The front-end socket's `# Limitations` says `BlobGet` reads the whole blob for each chunk, so that re-reading is accepted and not part of this. It does not say the reads hold a runtime worker, and each chunk's read does (64 reads of 16 MiB for the largest attachment).\n\n**Suggested fix**\nDo the `spawn_blocking` in the `Store` and `Logins` implementations of the two traits, so every caller gets it.\n\n**Confidence**\nHigh on the code; the cost is worked out and not measured.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-11T18:40:46.210997014Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-11T18:42:03.073947923Z",
+  "labels": [
+    "review",
+    "rust-standards",
+    "async"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.149",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-11T18:40:46.292751239Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
