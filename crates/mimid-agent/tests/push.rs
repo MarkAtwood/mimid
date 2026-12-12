@@ -169,6 +169,10 @@ async fn next_loss(
         if let Some(lost) = lost {
             return lost;
         }
+        eprintln!(
+            "waiting for a loss from step {from}: {} steps so far",
+            steps.len()
+        );
         count = steps.len() + 1;
     }
 }
@@ -257,7 +261,9 @@ async fn a_refused_stream_is_tried_again_after_growing_delays() {
         );
         since = (at, next);
     }
-    // The sync each delay woke tried the stream again.
+    // The sync each delay woke tried the stream again: each wake's time
+    // is read before it wakes the sync, so that sync's refusals come
+    // after it (bead mimid-hehk.262).
     for (i, &(at, _)) in woke.iter().enumerate() {
         server
             .push
@@ -287,13 +293,18 @@ async fn a_refused_stream_is_tried_again_after_growing_delays() {
     // The provider speaks on the new connection (the Ack of a request
     // of the test's own), which is then lost: the delay drawn is the
     // first, 1 s jittered to [0.5 s, 1 s], where without the reset it
-    // would be 16 s, jittered to at least 8 s.
+    // would be 16 s, jittered to at least 8 s. Refused until the task
+    // has seen the loss: a sync let in first would open a connection
+    // before the task looked, and the task would see none (bead
+    // mimid-hehk.262).
     provider.chats().await.unwrap();
     let from = provider.reconnections(0).await.len();
     let opened = server.push.opened();
+    server.push.refuse(true);
     server.push.cut();
     let (_, _, delay) = next_loss(provider, from).await;
     assert!(delay >= RETRY_MIN / 2 && delay <= RETRY_MIN, "{delay:?}");
+    server.push.refuse(false);
     server
         .push
         .until("the stream opened again", opened + 1, |p| p.opened())
