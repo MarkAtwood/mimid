@@ -689,6 +689,53 @@ fn ban_unban_and_role_parse() {
     }
 }
 
+/// Bead mimid-hehk.64: a reason whose first word ends in a multi-octet
+/// character is the reason, not a panic; nor do a bidi control, a
+/// zero-width character or a non-ASCII digit make a word an expiry.
+#[test]
+fn ban_reason_may_start_with_non_ascii() {
+    for (text, reason) in [
+        ("ban #c bob 迷惑", "迷惑"),
+        ("ban #c bob café", "café"),
+        ("ban #c bob spam…", "spam…"),
+        ("ban #c bob é", "é"),
+        ("ban #c bob 7d\u{200b}", "7d\u{200b}"),
+        ("ban #c bob 7\u{200b}d", "7\u{200b}d"),
+        ("ban #c bob \u{202e}d7 spam", "\u{202e}d7 spam"),
+        ("ban #c bob 7d\u{202e}", "7d\u{202e}"),
+        ("ban #c bob ７d", "７d"),
+        ("ban #c bob 7ｄ", "7ｄ"),
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Ban {
+                room: "#c",
+                user: "bob",
+                expiry: None,
+                reason,
+            },
+            "{text:?}"
+        );
+    }
+    // An expiry still reads before a non-ASCII reason.
+    assert_eq!(
+        parse("ban #c bob 2w 迷惑\u{200b}", &IRC),
+        Command::Ban {
+            room: "#c",
+            user: "bob",
+            expiry: Some(1_209_600),
+            reason: "迷惑\u{200b}",
+        }
+    );
+    for text in ["ban #c bob 0d 迷惑", "ban #c bob 366d café"] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(BAN_USAGE.to_owned()),
+            "{text}"
+        );
+    }
+}
+
 /// Bead mimid-1wgh.138.8: `decline`, `delete-local` and `forget-read`
 /// take one word each, in any ASCII case; anything else is their usage.
 /// None is IRC's alone, and the system Chat's help lists all three. The

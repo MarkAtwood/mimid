@@ -79,12 +79,11 @@ pub(super) enum BanWord {
 /// [`parse_duration`] takes them; anything else begins the reason, so a
 /// reason may start with a number.
 pub(super) fn ban_word(word: &str) -> BanWord {
-    let shaped = word.len() >= 2
-        && word[..word.len() - 1].bytes().all(|b| b.is_ascii_digit())
-        && word
-            .bytes()
-            .last()
-            .is_some_and(|b| b"smhdwSMHDW".contains(&b));
+    // The unit is stripped as a character: a byte-index slice panics
+    // when the word ends in a multi-octet one (bead mimid-hehk.64).
+    let shaped = word
+        .strip_suffix(|c: char| "smhdwSMHDW".contains(c))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
     match (shaped, parse_duration(word)) {
         (false, _) => BanWord::Reason,
         (true, Some(Some(seconds))) => BanWord::Expiry(seconds),
