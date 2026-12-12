@@ -34,7 +34,10 @@
 //! (findings log F18). One that cannot be sent then holds back only its
 //! own room: that room's later entries, and the Messages of its Chat,
 //! which may need the epoch its Commit makes, wait for a later sync,
-//! while every other room goes on (decision mimid-1wgh.349). A room whose
+//! while every other room goes on (decision mimid-1wgh.349). One the hub
+//! accepted that the agent then cannot end (the group refuses to merge
+//! it, or is gone) is given up, its room's group marked out of sync, and
+//! the sync goes on (bead mimid-hehk.130). A room whose
 //! entry was answered `rateLimited` with a `retryAfter` the stream did not
 //! wait out itself is held so until that has passed: its entries are not
 //! sent before (docs/design/binary-live-stream.md §5.6; bead mimid-xqh1).
@@ -61,6 +64,10 @@
 //!   position read up to stays before its Messages, so each sync opens a
 //!   new connection and reads again what followed, skipping what it
 //!   handled already.
+//! - An accepted entry given up because the agent cannot end it leaves its
+//!   room out of sync until [`crate::Agent::resync`] rejoins it, though
+//!   the hub applied the change; nothing retries on its own (bead
+//!   mimid-hehk.130).
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};

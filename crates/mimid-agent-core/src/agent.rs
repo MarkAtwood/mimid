@@ -8064,12 +8064,15 @@ impl Agent {
     /// with a `retryAfter` the stream did not wait out is not sent to
     /// until that has passed ([`Agent::hold_for_retry_after`]): its
     /// entries are skipped, and it is held back as well. Returns the
-    /// rooms held back so.
+    /// rooms held back so. A Room/update the hub accepted that the agent
+    /// cannot end is given up and its room marked out of sync
+    /// ([`Agent::accepted_unfinished`]; bead mimid-hehk.130), and the
+    /// rest goes on.
     ///
     /// # Errors
     ///
-    /// [`AgentError::Database`], and the agent's own errors in ending an
-    /// entry.
+    /// [`AgentError::Database`], and the agent's own errors in ending a
+    /// message, or in ending a Room/update other than those above.
     async fn finish_outbox(&mut self) -> Result<BTreeSet<String>, AgentError> {
         let pending =
             outbox::all(self.db()).map_err(|e| self.dir.database_error("reading the outbox", e))?;
@@ -8167,6 +8170,20 @@ impl Agent {
                     match self.send_update(&entry, "a Room/update", true).await {
                         Ok(()) => None,
                         Err(AgentError::UpdateQueued { cause, .. }) => Some(*cause),
+                        // Accepted, but ending it failed in the agent
+                        // (only update_accepted returns these): the room
+                        // goes out of sync, the rest of the sync goes on
+                        // (bead mimid-hehk.130; decision mimid-1wgh.349).
+                        Err(
+                            error @ (AgentError::Mls { .. }
+                            | AgentError::NoSuchRoom(_)
+                            | AgentError::Invalid(_)
+                            | AgentError::Encoding { .. }),
+                        ) => {
+                            self.transaction(|agent| agent.accepted_unfinished(&entry, &error))
+                                .await?;
+                            continue;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -8594,6 +8611,40 @@ impl Agent {
             ),
         });
         self.deliver(events);
+    }
+
+    /// Inside a transaction: the hub accepted outbox entry `entry`, sent
+    /// again by [`Agent::finish_outbox`], and ending it failed with
+    /// `error`, rolled back: the group refuses to merge the Commit (it is
+    /// out of sync), the room's group is gone (left meanwhile), or the
+    /// group an external Commit made does not load. Kept, that entry
+    /// would fail every later sync at its first step, every room's
+    /// (bead mimid-hehk.130). It is given up with an [`Event::Problem`],
+    /// and the room's group, kept as it is, is marked out of sync if it
+    /// is not already (AGENTS.md: mark the group out of sync and wait),
+    /// so the room waits for [`Agent::resync`]. A rejoin's external
+    /// Commit ends as a refused one ([`Agent::update_refused`]): its room
+    /// has no group to mark, and is marked out of sync with none.
+    fn accepted_unfinished(
+        &mut self,
+        entry: &outbox::Pending,
+        error: &AgentError,
+    ) -> Result<(), AgentError> {
+        let why = format!("the hub accepted it, but this device cannot apply it: {error}");
+        if entry.kind == outbox::Kind::ExternalCommit {
+            if self.update_refused(entry, false, &why)? {
+                return Ok(());
+            }
+        } else if let Some(member) = self.members.get_mut(&entry.room)
+            && member.out_of_sync().is_none()
+        {
+            let epoch = member.epoch();
+            member.restore_out_of_sync(OutOfSync::new(epoch, why.clone()));
+            if let Some(room) = self.state.rooms.get_mut(&entry.room) {
+                room.out_of_sync = Some((epoch, why.clone()));
+            }
+        }
+        self.give_up(entry.id, &entry.room, &why)
     }
 
     /// Inside a transaction: outbox entry `entry` of `room` is given up,

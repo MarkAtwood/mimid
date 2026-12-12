@@ -25,6 +25,9 @@
 //!   of the room waits, so the first stays pending and is the one merged,
 //!   and `Store::change_members` stops at its first queued change; an
 //!   invite is refused before it fetches the invitee's KeyPackage;
+//! - a Commit the hub accepted that the group cannot merge (it is out of
+//!   sync) is given up with a problem, and holds back no other room (bead
+//!   mimid-hehk.130);
 //! - a room whose first invite's answer was lost is made, once (bead
 //!   mimid-hehk.65): it is recorded, a second `Store::open_direct` finds
 //!   the one-to-one room, and `Store::create_room` invites no one after
@@ -635,6 +638,89 @@ async fn a_commit_waits_for_one_whose_answer_was_lost() {
         "the first Commit merged"
     );
     same_epoch(&bob, &mut alice, &server, &room).await;
+}
+
+/// Regression test for bead mimid-hehk.130: the hub accepts bob's Commit
+/// in room F but its answer is lost, and F's group is then marked out of
+/// sync (the operator's `danger out-of-sync`, as a Commit that failed in
+/// the group would), so the group refuses to merge the Commit when the
+/// sync sends it again and the hub answers with success. That failure
+/// used to fail the whole sync, at its first step, at every sync: room G
+/// received nothing either. Now the entry is given up with a problem the
+/// sync reports, F stays out of sync with its group kept (AGENTS.md: mark
+/// it and wait), and G receives, in that sync and the next.
+///
+/// Oracles: decision mimid-1wgh.349 (an entry that cannot finish holds
+/// back only its own room), and alice's messages as she sent them.
+#[tokio::test]
+async fn an_accepted_commit_that_cannot_merge_holds_back_only_its_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let room_f = bobs_room_with_alice(&bob, &mut alice, &server).await;
+    let room_g = bobs_room_with_alice(&bob, &mut alice, &server).await;
+    let before = bob.agent().lock().await.epoch(&room_f).unwrap();
+    {
+        let mut agent = bob.agent().lock().await;
+        agent.fail_next(FailPoint::AfterAccepted);
+        assert!(agent.rekey(&room_f).await.is_err(), "the answer is lost");
+    }
+    bob.close().await.unwrap();
+    drop(bob);
+    let state = dir.path().join("bob");
+    let words: Vec<String> = [
+        "out-of-sync",
+        room_f.as_str(),
+        &before.to_string(),
+        "a Commit failed",
+    ]
+    .iter()
+    .map(|w| (*w).to_owned())
+    .collect();
+    mimid_agent_store::edit::edit(
+        &state,
+        &state.join("blobs"),
+        Default::default(),
+        &words,
+        &mut Vec::new(),
+    )
+    .unwrap();
+
+    let bob = open_bob(&server, dir.path()).await;
+    alice.send_text(&room_g, "in G").await.unwrap();
+    let report = bob.sync().await.unwrap();
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains("given up") && p.contains("cannot apply")),
+        "{:?}",
+        report.problems
+    );
+    assert!(stored(&bob, "in G"), "G receives");
+    let backlog = bob.backlog().unwrap();
+    assert!(
+        backlog.outbox.is_empty(),
+        "the entry is given up: {backlog:?}"
+    );
+    assert_eq!(backlog.out_of_sync.len(), 1, "{backlog:?}");
+    assert_eq!(backlog.out_of_sync[0].room, room_f);
+    assert_eq!(
+        bob.agent().lock().await.epoch(&room_f).unwrap(),
+        before,
+        "F's group is kept, in its epoch"
+    );
+
+    alice.send_text(&room_g, "in G again").await.unwrap();
+    let mut watch = server.changes.watch(&bob);
+    loop {
+        quiet_sync(&bob).await;
+        if stored(&bob, "in G again") {
+            break;
+        }
+        watch.again("alice's second message in G").await;
+    }
 }
 
 /// Regression test for bead mimid-hehk.90: `Store::change_members` with

@@ -1078,7 +1078,12 @@ step runs the full check list in AGENTS.md before its commit.
       `MembersChanged`, since no caller is left to report it. A refusal
       now (the room moved on meanwhile, or the provider refuses it, as
       `invalidArguments` for a room whose Chat was unbound, bead
-      mimid-xnj3) drops the entry with an `Event::Problem`. An entry that
+      mimid-xnj3) drops the entry with an `Event::Problem`. So does an
+      acceptance the agent cannot end (the group refuses to merge the
+      Commit because it is out of sync, the room was left meanwhile, the
+      group of an external Commit does not load): the room's group, kept
+      as it is, is marked out of sync if it is not already, and the rest
+      of the sync goes on (bead mimid-hehk.130). An entry that
       cannot be sent now holds back only its own room (decision
       mimid-1wgh.349): that room's later entries, and its Chat's
       Messages, which may need the epoch its Commit makes, wait for a
