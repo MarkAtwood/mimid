@@ -392,10 +392,9 @@ async fn an_unfillable_gap_is_recorded_rather_than_retried() {
     let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
     assert!(at.unfillable, "and recorded that it cannot be filled");
     assert_eq!(
-        at.gap_from,
-        Some(2),
-        "the gap stays recorded: it is still missing, and now known to \
-         be unfillable"
+        at.gap_from, None,
+        "the dropped range is given up, not kept as the room's gap, so a \
+         later loss can be noticed and filled (bead mimid-hehk.48)"
     );
 }
 
@@ -405,9 +404,10 @@ async fn an_unfillable_gap_is_recorded_rather_than_retried() {
 /// resyncs (RFC 8620 §5.6 `cannotCalculateChanges`; decisions
 /// mimid-1wgh.82, mimid-1wgh.83).
 ///
-/// Recording it twice counts once. A gap is one fact however many times
+/// Each lost range counts once. A range is one fact however many times
 /// anything retries, and counting per attempt would move the cursor
-/// forever and make every client resync forever.
+/// forever and make every client resync forever; but a second range
+/// lost later is a second fact, and counts again (bead mimid-hehk.48).
 #[tokio::test]
 async fn an_unfillable_gap_moves_what_clients_follow() {
     let hub = MockHub::start(true, Vec::new()).await;
@@ -432,11 +432,28 @@ async fn an_unfillable_gap_moves_what_clients_follow() {
 
     // Asked again, it is already recorded: the count does not move.
     p.follower.fill_gap(ROOM).await.unwrap();
+    p.follower.probe_all().await.unwrap();
     let again: i64 = sqlx::query_scalar("SELECT SUM(gone) FROM follower_room")
         .fetch_one(&p.db)
         .await
         .unwrap();
     assert_eq!(again, after, "one gap, counted once, however often asked");
+
+    // A second loss, 4 held and then a jump to 6, is a second range: the
+    // hub no longer holds 5 either, and that counts.
+    deliver(&p, 4, APPLICATION_2).await;
+    deliver(&p, 6, COMMIT_BOB).await;
+    p.follower.fill_gap(ROOM).await.unwrap();
+    let second: i64 = sqlx::query_scalar("SELECT SUM(gone) FROM follower_room")
+        .fetch_one(&p.db)
+        .await
+        .unwrap();
+    assert_eq!(second, after + 1, "a second lost range counts again");
+    assert_eq!(
+        hub.asked(),
+        vec![1, 3, 4],
+        "the gap, the probe from 3, then the second gap from 4"
+    );
 }
 
 /// A probe finds fanout that no jump could reveal: the tail of a room
@@ -528,10 +545,12 @@ async fn a_probe_never_asks_from_zero() {
     assert!(hub.asked().is_empty());
 }
 
-/// A room whose gap is known unfillable is not probed either: nothing a
-/// probe could learn would change it (decision mimid-1wgh.37.104.10).
+/// A range the hub has dropped is never asked for again (decision
+/// mimid-1wgh.37.104.10), but the room is not given up with it: the
+/// probe still covers it (bead mimid-hehk.48). Before the fix the
+/// unfillable flag left the room out of the probe for good.
 #[tokio::test]
-async fn an_unfillable_room_is_not_probed_or_refilled() {
+async fn an_unfillable_range_is_not_asked_again_but_the_room_is_probed() {
     let hub = MockHub::start(true, Vec::new()).await;
     let p = follower_of(&hub).await;
     with_a_gap(&p).await;
@@ -546,14 +565,136 @@ async fn an_unfillable_room_is_not_probed_or_refilled() {
             .unfillable
     );
 
-    // Neither a fill nor a probe asks again.
+    // A fill asks nothing: there is no gap left to ask about.
     assert_eq!(p.follower.fill_gap(ROOM).await.unwrap(), 0);
+    // The probe asks past what is held, not for the dropped range.
     assert_eq!(p.follower.probe_all().await.unwrap(), 0);
     assert_eq!(
         hub.asked(),
-        vec![1],
-        "still just the one request: a dropped range cannot come back"
+        vec![1, 3],
+        "the probe asked from 3, and nothing asked from 1 again: a dropped \
+         range cannot come back"
     );
+}
+
+/// A loss after an unfillable one is noticed and filled like any other
+/// (bead mimid-hehk.48). Before the fix the first range stayed recorded
+/// as the room's gap, so the jump to 6 recorded nothing and 5 was never
+/// asked for: catch-up was off for the room for good.
+#[tokio::test]
+async fn a_later_gap_after_an_unfillable_one_is_filled() {
+    // Answers pop from the end: the first gap is out of window, the
+    // second is served.
+    let hub = MockHub::start(
+        true,
+        vec![
+            CatchUpResponse::served(6, vec![entry(5, &application_fanout(T4, APPLICATION_1))]),
+            CatchUpResponse::out_of_window(3),
+        ],
+    )
+    .await;
+    let p = follower_of(&hub).await;
+    with_a_gap(&p).await;
+    assert_eq!(p.follower.fill_gap(ROOM).await.unwrap(), 0);
+
+    deliver(&p, 4, APPLICATION_2).await;
+    let appended = deliver(&p, 6, COMMIT_BOB).await;
+    assert_eq!(appended, Some(5), "the jump to 6 records 5 as missing");
+    assert_eq!(p.follower.fill_gap(ROOM).await.unwrap(), 1, "5 recovered");
+    assert_eq!(hub.asked(), vec![1, 4]);
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (6, None));
+}
+
+/// A gap only partly out of the window is filled from what the hub
+/// still holds (bead mimid-hehk.48). The follower holds 1 and 5; the hub
+/// has dropped 2 and holds 3 onward, which its `oldestHeld` says, so 2
+/// is given up and 3 and 4 are asked for. Before the fix the whole gap
+/// was given up on the refusal and 3 and 4 were never asked for.
+#[tokio::test]
+async fn a_gap_partly_out_of_the_window_fills_what_is_held() {
+    let hub = MockHub::start(
+        true,
+        vec![
+            CatchUpResponse::served(
+                5,
+                vec![
+                    entry(3, &application_fanout(T2, APPLICATION_2)),
+                    entry(4, &commit_fanout(T3, COMMIT_BOB)),
+                ],
+            ),
+            CatchUpResponse::out_of_window(3),
+        ],
+    )
+    .await;
+    let p = follower_of(&hub).await;
+    deliver(&p, 1, APPLICATION_1).await;
+    deliver(&p, 5, COMMIT_CAROL).await;
+    let before: i64 = sqlx::query_scalar("SELECT SUM(gone) FROM follower_room")
+        .fetch_one(&p.db)
+        .await
+        .unwrap();
+
+    assert_eq!(p.follower.fill_gap(ROOM).await.unwrap(), 2, "3 and 4");
+    assert_eq!(
+        hub.asked(),
+        vec![1, 2],
+        "from one below the gap, then from one below what the hub holds"
+    );
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (5, None));
+    assert!(at.unfillable, "2 is gone, and that is recorded");
+    let after: i64 = sqlx::query_scalar("SELECT SUM(gone) FROM follower_room")
+        .fetch_one(&p.db)
+        .await
+        .unwrap();
+    assert_eq!(after, before + 1, "one range lost, counted once");
+}
+
+/// A refusal for a gap that holds nothing missing counts nothing. A
+/// fill a delivery overtook leaves a gap recorded at what the follower
+/// already holds (`Store::clear_gap`), and a hub that has since dropped
+/// that fanout answers out-of-window; nothing this provider's users
+/// lack is gone, so `gone` must not move and make every client resync
+/// (bead mimid-hehk.48).
+#[tokio::test]
+async fn a_refused_gap_of_nothing_missing_counts_nothing() {
+    let hub = MockHub::start(true, Vec::new()).await;
+    let p = follower_of(&hub).await;
+    with_a_gap(&p).await;
+    // What an overtaken fill leaves: the gap at 3, which is held.
+    p.store.clear_gap(ROOM, 2).await.unwrap();
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (3, Some(3)));
+    let before: i64 = sqlx::query_scalar("SELECT SUM(gone) FROM follower_room")
+        .fetch_one(&p.db)
+        .await
+        .unwrap();
+
+    assert_eq!(p.follower.fill_gap(ROOM).await.unwrap(), 0);
+    assert_eq!(hub.asked(), vec![2]);
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!(at.gap_from, None, "nothing was missing");
+    assert!(!at.unfillable, "and nothing was lost");
+    let after: i64 = sqlx::query_scalar("SELECT SUM(gone) FROM follower_room")
+        .fetch_one(&p.db)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+/// Delivers the MLSMessage `message` at sequence `seq`, and returns the
+/// gap the delivery recorded.
+async fn deliver(p: &Provider, seq: u64, message: &[u8]) -> Option<u64> {
+    p.follower
+        .accept_fanout_at(
+            ROOM,
+            &domain_of("a.example"),
+            &application_fanout(T4, message),
+            seq,
+        )
+        .await
+        .unwrap()
 }
 
 /// A hub whose answer does not advance past what was asked is asked

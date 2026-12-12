@@ -99,6 +99,13 @@
 //!   overtook leaves a gap recorded after what it reached even if
 //!   nothing is missing there; the next attempt finds that out (bead
 //!   mimid-hehk.47).
+//! - A range the hub no longer holds is counted, logged
+//!   (`catch_up_gap_unfillable`, with its first and last sequence) and
+//!   given up; the store keeps only that the room has lost some
+//!   (`gap_unfillable`), not where, so the hole's position is in the
+//!   log alone (bead mimid-hehk.48). A probe whose answer is
+//!   out-of-window records nothing: the next delivery's jump finds that
+//!   loss, so a room that goes quiet after it is not told.
 
 pub mod consent;
 pub mod identifier;

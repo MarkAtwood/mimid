@@ -30,8 +30,8 @@
 //! - **It is kept per room, not per event.** `follower_room` carries
 //!   `highest_fanout_seq`, `gap_from` and `gap_unfillable` (migration
 //!   0023, bead mimid-1wgh.37.104.4), which is the right shape: a room
-//!   is current, behind by a known amount, or behind by an amount
-//!   nobody can supply. `follower_event` has no sequence because an
+//!   is current or behind by a known amount, and has or has not lost
+//!   a range nobody can supply (bead mimid-hehk.48). `follower_event` has no sequence because an
 //!   event is not what the sequence numbers.
 
 use serde_json::{Value, json};
@@ -233,7 +233,8 @@ impl Store {
             // Where this follower is in the room's fanout, which is
             // the answer to what it is missing: a sequence it holds, a
             // first sequence known to be absent, and whether the hub
-            // has said that range is older than it keeps.
+            // has said a range this follower missed is older than it
+            // keeps (which range is in the log line; bead mimid-hehk.48).
             let position = self.follower_position(&room_id).await?;
             out.push(json!({
                 "room": room_id,

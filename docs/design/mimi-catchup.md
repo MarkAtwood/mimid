@@ -384,7 +384,11 @@ Follower side:
   mimid-1wgh.373);
 - when the hub says the gap cannot be filled, record it against the room
   and surface it, so the agent and its front ends can tell the user
-  rather than showing a conversation with a silent hole.
+  rather than showing a conversation with a silent hole; give up the
+  range the hub no longer holds, never asking for it again, count it
+  once, and ask for the rest of the gap from the answer's oldest held
+  sequence, so that the room's later gaps and probes go on as before
+  (bead mimid-hehk.48; decision mimid-1wgh.37.104.10).
 
 ## 11. Limitations
 
@@ -403,6 +407,11 @@ Follower side:
   holds, so a delivery that overtakes a fill leaves a gap recorded after
   what the fill reached, which the next attempt fills or finds already
   held (bead mimid-hehk.47).
+- A follower keeps that a room has lost fanout to the hub's retention,
+  not which range: the range is in its log line. A probe answered
+  out-of-window records nothing, so a loss at the tail of a room that
+  then goes quiet is not counted until a later delivery reveals it
+  (bead mimid-hehk.48).
 - Only ever run between two instances of mimid. No interoperability
   claim of any kind is made.
 

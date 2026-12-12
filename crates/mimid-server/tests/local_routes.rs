@@ -1266,10 +1266,12 @@ async fn the_follower_view_says_where_it_is_and_what_is_missing() {
 
     // And once the hub says the range is older than it holds, the view
     // carries that too: it is the thing the design exists to surface,
-    // because retrying cannot help.
-    assert!(store.mark_gap_unfillable(room).await.unwrap());
+    // because retrying cannot help. The range is given up, so the room
+    // has no gap left to ask about (bead mimid-hehk.48).
+    assert!(store.mark_gap_unfillable(room, 4).await.unwrap());
     let followers = store.followers().await.unwrap();
     assert_eq!(followers[0]["gapUnfillable"], true, "{:#?}", followers[0]);
+    assert!(followers[0]["gapFrom"].is_null(), "{:#?}", followers[0]);
 
     // A room with no numbered fanout reads 0, which is "nothing to
     // compare against" and not "the hub is at zero".
