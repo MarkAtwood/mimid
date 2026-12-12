@@ -668,7 +668,8 @@ fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
 /// The daemon's side of the commands (bead mimid-vc8m.7.2; the module
 /// documentation): `POST /mimid/users/{add,disable,enable,password}`,
 /// for the plain loopback `listener` only, behind
-/// [`crate::http::operator_guard`], over `roster`.
+/// [`crate::http::operator_guard`], over `roster`. Each command once let
+/// in runs on a task of its own ([`to_the_end`]).
 pub(crate) fn operator_router(
     listener: Arc<crate::http::Listener>,
     roster: Arc<crate::daemon::Roster>,
@@ -680,10 +681,27 @@ pub(crate) fn operator_router(
         .route(&format!("{USERS_PATH}/enable"), post(post_enable))
         .route(&format!("{USERS_PATH}/password"), post(post_password))
         .with_state(roster)
+        .layer(axum::middleware::from_fn(to_the_end))
         .layer(axum::middleware::from_fn_with_state(
             listener,
             crate::http::operator_guard,
         ))
+}
+
+/// Runs the command `request` asks for on a task of its own, and
+/// answers with what it answers. A client that goes away mid-command
+/// (Ctrl-C of the CLI) makes hyper drop the handler, and with it any
+/// future the handler awaits: a [`crate::daemon::Roster`] change cut
+/// short there would leave a user taken out of the list of those running
+/// with its loops still going, or served but not in that list (bead
+/// mimid-hehk.96). On a task, a command once begun runs to its end; only
+/// its answer is lost.
+async fn to_the_end(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    match tokio::spawn(next.run(request)).await {
+        Ok(response) => response,
+        // A panic: the task is never aborted.
+        Err(error) => refusal(StatusCode::INTERNAL_SERVER_ERROR, &chain(&error)),
+    }
 }
 
 /// The body of `add`.
