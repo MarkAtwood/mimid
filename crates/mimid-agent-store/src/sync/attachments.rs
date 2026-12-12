@@ -21,10 +21,12 @@
 //!   (one deleted, or a room deleted, between the phases), and a retry
 //!   that arrives after its message was deleted, leave their blobs
 //!   unreferenced in the blob store, which deletes such blobs only when
-//!   an upload needs room ([`crate::blobs`]). A blob fetched between the
-//!   phases is unreferenced until the second phase records it, and is
-//!   kept that long by the blob store's
-//!   [`crate::blobs::MIN_UNREFERENCED_AGE`], if the phases take less.
+//!   an upload needs room ([`crate::blobs`]). A blob fetched is named by
+//!   no saved record until the round's save, and is held as in use
+//!   (`Store::blobs_in_use`) until a save that writes its records has
+//!   succeeded, so neither a chat's deletion, an expiry nor an upload's
+//!   eviction by any user's store in the process takes it meanwhile
+//!   (bead mimid-hehk.66).
 
 use std::collections::BTreeMap;
 
@@ -219,9 +221,13 @@ impl Store {
                 crate::retry::retry_after(&e),
             )
         })?;
-        let info = blobs
-            .put(&plaintext)
+        let (info, held) = blobs
+            .put_held(&plaintext)
             .map_err(|e| (e.to_string(), true, None))?;
+        self.fetched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(held);
         let media_type = if is_media_type(&part.content_type) {
             part.content_type.clone()
         } else {

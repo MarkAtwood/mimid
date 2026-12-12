@@ -163,6 +163,12 @@ pub struct Store {
     pub(crate) reachability_notices: std::sync::atomic::AtomicU64,
     /// Rooms deleted here whose blobs go after the next save that writes.
     forgotten: Mutex<Vec<ForgottenRoom>>,
+    /// The blobs [`Store::sync`] fetched that no record in memory names
+    /// yet, held as in use ([`Store::blobs_in_use`]; bead mimid-hehk.66).
+    pub(crate) fetched: Mutex<Vec<crate::blobs::Held>>,
+    /// Those of [`Store::fetched`] whose records are in memory now
+    /// ([`Store::fetched_recorded`]), held until a save writes them.
+    unsaved: Mutex<Vec<crate::blobs::Held>>,
     /// The blobs of messages deleted at their expiry, with when, which go
     /// after the next save that writes ([`crate::expiry`]).
     expired_blobs: Mutex<Vec<(BTreeSet<String>, std::time::SystemTime)>>,
@@ -292,6 +298,8 @@ impl Store {
             rounds: tokio::sync::watch::Sender::new(crate::runner::SyncRound::default()),
             forgotten: Mutex::new(Vec::new()),
             expired_blobs: Mutex::new(Vec::new()),
+            fetched: Mutex::new(Vec::new()),
+            unsaved: Mutex::new(Vec::new()),
             expiry_wake: Arc::new(Notify::new()),
             silent_edits: std::sync::atomic::AtomicBool::new(true),
             stop: Mutex::new(None),
@@ -434,6 +442,10 @@ impl Store {
         delivered: Option<(&mut Agent, Receipt)>,
     ) -> Result<(), FileError> {
         let _one_at_a_time = self.save_lock.lock().await;
+        // Taken before the state is read: the records naming these blobs
+        // are in it, so a write that succeeds names them in this user's
+        // rows, and they are let go before the deletions below.
+        let unsaved = std::mem::take(&mut *lock(&self.unsaved));
         let changes = self.feed().take();
         let frontends = self
             .frontends
@@ -505,10 +517,22 @@ impl Store {
             let _ = self.published.send(last);
         }
         if result.is_ok() {
+            drop(unsaved);
             self.delete_forgotten_blobs();
             self.delete_expired_blobs();
+        } else {
+            lock(&self.unsaved).extend(unsaved);
         }
         result
+    }
+
+    /// Moves the blobs this sync fetched ([`Store::fetched`]) to those the
+    /// next save that writes lets go of: the sync calls it once the
+    /// records that name them are in memory. Only a sync fetches, one at
+    /// a time, so every one is this sync's.
+    pub(crate) fn fetched_recorded(&self) {
+        let fetched = std::mem::take(&mut *lock(&self.fetched));
+        lock(&self.unsaved).extend(fetched);
     }
 
     /// Keeps `blobs`, those of messages deleted at their expiry now, for
@@ -726,14 +750,22 @@ impl Store {
     /// §2.3). This user's are [`Store::referenced_blobs`] and each
     /// [`Frontend::named_blobs`]; another user's are its rows of the
     /// database's `blob_refs` as of its last save
-    /// ([`Database::blobs_of_others`]).
+    /// ([`Database::blobs_of_others`]). Besides, every blob a sync of any
+    /// user's store in this process fetched that no saved record names
+    /// yet (bead mimid-hehk.66), read before the rows: a sync lets go of
+    /// its blobs only after its save wrote the rows that name them.
     ///
     /// # Errors
     ///
     /// The [`FileError`] of reading another user's rows: the caller then
     /// deletes nothing, since it cannot tell what is in use.
     pub fn blobs_in_use(&self) -> Result<BTreeSet<String>, FileError> {
-        let mut ids = self.own_blobs();
+        let mut ids = self
+            .blobs
+            .get()
+            .map(crate::blobs::BlobStore::held)
+            .unwrap_or_default();
+        ids.extend(self.own_blobs());
         let others = self
             .file
             .lock()
@@ -1090,4 +1122,10 @@ pub struct RecordCounts {
     pub invites_pending: usize,
     /// Where the change feed stands ([`Store::last_seq`]).
     pub change_feed_at: u64,
+}
+
+/// Locks `mutex`, through a poisoning: what it guards is a list a panic
+/// cannot leave half changed.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

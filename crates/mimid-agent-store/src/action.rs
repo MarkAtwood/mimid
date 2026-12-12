@@ -1762,8 +1762,8 @@ impl Store {
 
     /// Deletes from the blob store the blobs of the attachments of a room
     /// [`Store::forget_room`] deleted, except those in `referenced` (every
-    /// blob id that a record or a front end still names,
-    /// [`Store::blobs_in_use`]) and those stored
+    /// blob id that a record or a front end still names, or that a sync
+    /// fetched and has not saved yet, [`Store::blobs_in_use`]) and those stored
     /// again since. A blob of the user's own message is the user's upload:
     /// it is deleted only if it was last stored or sent at least
     /// [`crate::blobs::MIN_UNREFERENCED_AGE`] before the room was

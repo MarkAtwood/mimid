@@ -134,7 +134,12 @@ a blob file is deleted when no user references it. As built,
 `blob_refs(user_id, hash)` holds the hex SHA-256 without the blob id's
 `s` prefix, written with each save of the user's records; a store that
 cannot read the other users' rows deletes nothing. An attachment sent
-to five local users is stored once.
+to five local users is stored once. A received attachment is in the
+directory before the save whose rows name it, so a sync holds each blob
+it fetched as in use, for every user's store in the process, until a
+save has written the records that name it (bead mimid-hehk.66);
+`mimid-agent users remove`, in a process of its own, cannot see the
+holds and spares any file younger than `MIN_UNREFERENCED_AGE` instead.
 
 ## 3. Keeping users apart
 
