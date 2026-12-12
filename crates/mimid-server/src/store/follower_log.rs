@@ -341,8 +341,9 @@ impl Store {
     }
 
     /// Every followed room whose fanout this provider could probe, with
-    /// the highest sequence held, for the probe of decision
-    /// mimid-1wgh.37.104.11.
+    /// the highest sequence held and whether a gap is recorded, for the
+    /// probe of decision mimid-1wgh.37.104.11, which fills that gap
+    /// first (bead mimid-hehk.47).
     ///
     /// Rooms whose highest is 0 ARE LEFT OUT, and that is the point. A
     /// hub that does not number its fanout -- every implementation but
@@ -358,16 +359,16 @@ impl Store {
     ///
     /// [`StoreError::Sqlx`] if the query fails and
     /// [`StoreError::OutOfRange`] if a stored value is negative.
-    pub async fn probeable_rooms(&self) -> Result<Vec<(String, u64)>, StoreError> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT room_id, highest_fanout_seq FROM follower_room \
+    pub async fn probeable_rooms(&self) -> Result<Vec<(String, u64, bool)>, StoreError> {
+        let rows: Vec<(String, i64, bool)> = sqlx::query_as(
+            "SELECT room_id, highest_fanout_seq, gap_from IS NOT NULL FROM follower_room \
              WHERE highest_fanout_seq > 0 AND gap_unfillable = 0 \
              ORDER BY room_id",
         )
         .fetch_all(&self.reader)
         .await?;
         rows.into_iter()
-            .map(|(room_id, highest)| Ok((room_id, from_sql_int(highest)?)))
+            .map(|(room_id, highest, gap)| Ok((room_id, from_sql_int(highest)?, gap)))
             .collect()
     }
 
@@ -439,15 +440,34 @@ impl Store {
         Ok(marked.rows_affected() > 0)
     }
 
-    /// Clears `room_id`'s known gap, having filled it.
+    /// Clears `room_id`'s known gap, a fill having left the follower
+    /// holding every sequence up to `reached`.
+    ///
+    /// The gap is cleared only if `reached` is still the room's highest
+    /// or above it. A delivery that moved the highest past it while the
+    /// fill ran may have jumped, and with a gap recorded
+    /// `note_position` records no second one, so the gap moves to the
+    /// sequence after `reached` instead and the next attempt asks from
+    /// there (bead mimid-hehk.47). One read and write, so no delivery
+    /// lands between them.
+    ///
+    /// ponytail: a delivery that only moved the highest on by one leaves
+    /// a gap that is not there; the next attempt asks for what the
+    /// follower holds and clears it. Counting what is held would need a
+    /// set of sequences rather than one number.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Sqlx`] if the write fails.
-    pub async fn clear_gap(&self, room_id: &str) -> Result<(), StoreError> {
+    /// [`StoreError::Sqlx`] if the write fails, and
+    /// [`StoreError::OutOfRange`] if `reached` does not fit SQLite's
+    /// integer.
+    pub async fn clear_gap(&self, room_id: &str, reached: u64) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE follower_room SET gap_from = NULL, gap_unfillable = 0 WHERE room_id = ?",
+            "UPDATE follower_room SET gap_unfillable = 0, gap_from = \
+             CASE WHEN highest_fanout_seq <= ?1 THEN NULL ELSE ?1 + 1 END \
+             WHERE room_id = ?2",
         )
+        .bind(to_sql_int(reached)?)
         .bind(room_id)
         .execute(&self.pool)
         .await?;

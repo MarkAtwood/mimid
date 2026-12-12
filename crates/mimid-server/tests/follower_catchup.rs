@@ -20,10 +20,12 @@ mod common_notify;
 mod generate;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use common_notify::*;
@@ -56,7 +58,19 @@ struct HubState {
     /// Answer every request with the same thing, never consuming it: a
     /// hub whose answer does not advance.
     repeat: bool,
+    /// How many of the next requests to fail with a 503, as a hub that
+    /// is restarting or overloaded does.
+    fail_next: Arc<AtomicUsize>,
+    /// When set, the next request says it has arrived on the first and
+    /// waits for the second before it is answered, so a test can act
+    /// while a fill is in flight.
+    hold: Arc<Mutex<Option<Hold>>>,
 }
+
+type Hold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// A mock hub: a directory, and a catchUp that answers from a script.
 struct MockHub {
@@ -89,6 +103,8 @@ impl MockHub {
             answers: Arc::new(Mutex::new(answers)),
             asked: Arc::default(),
             repeat,
+            fail_next: Arc::default(),
+            hold: Arc::default(),
         };
         let app = Router::new()
             .route(
@@ -107,11 +123,42 @@ impl MockHub {
     fn asked(&self) -> Vec<u64> {
         self.state.asked.lock().unwrap().clone()
     }
+
+    /// Fails the next `count` requests with a 503.
+    fn fail_next(&self, count: usize) {
+        self.state.fail_next.store(count, Ordering::SeqCst);
+    }
+
+    /// Holds the next request: the first receiver resolves when it
+    /// arrives, and it is answered once the sender is used or dropped.
+    fn hold_next(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.state.hold.lock().unwrap() = Some((arrived_tx, release_rx));
+        (arrived_rx, release_tx)
+    }
 }
 
 async fn serve_catch_up(State(state): State<HubState>, body: axum::body::Bytes) -> Response {
     let request = CatchUpRequest::decode(&body).expect("a well-formed request");
     state.asked.lock().unwrap().push(request.from);
+    let hold = state.hold.lock().unwrap().take();
+    if let Some((arrived, release)) = hold {
+        let _ = arrived.send(());
+        let _ = release.await;
+    }
+    if state
+        .fail_next
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let answer = if state.repeat {
         state.answers.lock().unwrap().first().cloned()
     } else {
@@ -563,5 +610,115 @@ async fn a_hub_that_does_not_advance_does_not_spin() {
         hub.asked().len() <= 2,
         "asked a bounded number of times, got {} requests",
         hub.asked().len()
+    );
+    // Giving up is not filling: 3 to 49 are still missing, so the gap
+    // stays for the next attempt (bead mimid-hehk.47).
+    assert_eq!(
+        p.store
+            .follower_position(ROOM)
+            .await
+            .unwrap()
+            .unwrap()
+            .gap_from,
+        Some(3),
+        "a hub that did not advance filled nothing"
+    );
+}
+
+/// A hub that answers a fill with nothing has filled nothing, so the
+/// gap stays recorded (bead mimid-hehk.47). Before the fix the empty
+/// answer ended the loop and the gap was cleared with 2 still missing.
+#[tokio::test]
+async fn an_empty_answer_keeps_the_gap() {
+    let hub = MockHub::start(true, vec![CatchUpResponse::served(3, Vec::new())]).await;
+    let p = follower_of(&hub).await;
+    with_a_gap(&p).await;
+
+    assert_eq!(p.follower.fill_gap(ROOM).await.unwrap(), 0);
+    assert_eq!(hub.asked(), vec![1]);
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!(at.gap_from, Some(2), "2 is still missing");
+}
+
+/// A fill that fails is tried again by the probe, the trigger that runs
+/// on its own (bead mimid-hehk.47; decision mimid-1wgh.37.104.9).
+///
+/// The fill a jump starts is the only other trigger, and a recorded gap
+/// keeps a later jump from starting one, so before the fix a single 503
+/// lost sequence 2 for good: the probe asked from 3, past it.
+#[tokio::test]
+async fn a_failed_fill_is_retried_by_the_probe() {
+    let hub = MockHub::start(
+        true,
+        vec![CatchUpResponse::served(
+            3,
+            vec![entry(2, &application_fanout(T2, APPLICATION_2))],
+        )],
+    )
+    .await;
+    let p = follower_of(&hub).await;
+    with_a_gap(&p).await;
+    hub.fail_next(1);
+
+    p.follower
+        .fill_gap(ROOM)
+        .await
+        .expect_err("the hub answered 503");
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!(at.gap_from, Some(2), "a failed fill keeps its gap");
+
+    let recovered = p.follower.probe_all().await.unwrap();
+    assert_eq!(recovered, 1, "the probe filled the gap");
+    assert_eq!(
+        hub.asked()[..2],
+        [1, 1],
+        "asked from one below the gap both times"
+    );
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (3, None));
+}
+
+/// A jump that arrives while a fill is in flight is not forgotten when
+/// the fill closes the gap it started with (bead mimid-hehk.47).
+///
+/// The store records only the first gap, so the second jump, from 3 to
+/// 6, recorded nothing; before the fix the fill then cleared the gap and
+/// 4 and 5 were never asked for.
+#[tokio::test]
+async fn a_jump_during_a_fill_is_kept() {
+    let hub = MockHub::start(
+        true,
+        vec![CatchUpResponse::served(
+            3,
+            vec![entry(2, &application_fanout(T2, APPLICATION_2))],
+        )],
+    )
+    .await;
+    let p = follower_of(&hub).await;
+    with_a_gap(&p).await;
+    let (arrived, release) = hub.hold_next();
+
+    let fill = {
+        let follower = Arc::clone(&p.follower);
+        tokio::spawn(async move { follower.fill_gap(ROOM).await })
+    };
+    arrived.await.unwrap();
+    p.follower
+        .accept_fanout_at(
+            ROOM,
+            &domain_of("a.example"),
+            &commit_fanout(T3, COMMIT_BOB),
+            6,
+        )
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(fill.await.unwrap().unwrap(), 1);
+
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!(
+        (at.highest, at.gap_from),
+        (6, Some(4)),
+        "up to 3 is held; 4 and 5 are still missing"
     );
 }

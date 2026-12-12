@@ -373,7 +373,11 @@ Follower side:
 - persist the highest sequence held per room;
 - notice a gap, both from a sequence jump in live fanout and at startup
   after downtime;
-- ask, apply in order, and stop when caught up; for a room this
+- ask, apply in order, and stop when caught up, clearing the gap only
+  when what was recovered reaches the highest sequence held at that
+  moment; a fill that fails or stops short keeps the gap, and the probe
+  of decision mimid-1wgh.37.104.11 fills a recorded gap before it asks
+  past the highest (bead mimid-hehk.47); for a room this
   provider's own hub hosts, ask that hub in process rather than over
   HTTP, since its own domain is a fanout destination like any other and
   its outbox can shed or lose that fanout too (decision
@@ -393,6 +397,12 @@ Follower side:
 - The sequence is per room. A provider following a thousand rooms asks a
   thousand times; there is no cross-room catch-up, deliberately, because
   entitlement (§8) is per room.
+- A fill that fails is retried by the next probe, minutes later by
+  default, not at once, and asks again from the first missing sequence.
+  The follower records one missing sequence per room, not the set it
+  holds, so a delivery that overtakes a fill leaves a gap recorded after
+  what the fill reached, which the next attempt fills or finds already
+  held (bead mimid-hehk.47).
 - Only ever run between two instances of mimid. No interoperability
   claim of any kind is made.
 

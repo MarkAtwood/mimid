@@ -405,7 +405,9 @@ impl Follower {
     /// carrying its own sequence, so a recovered fanout and a delivered
     /// one are indistinguishable afterwards and applying one moves the
     /// follower's position exactly as arrival would. The gap is cleared
-    /// only once the position reaches what the hub says it holds.
+    /// only once the recovered run reaches the highest the follower
+    /// held; a fill that fails, gets nothing, or is given nothing new
+    /// leaves it recorded for [`Follower::probe_all`] to try again.
     ///
     /// NOT CALLED FROM `/notify`. A peer's queue is head-of-line
     /// blocked (decision mimid-1wgh.6.19), so making a delivery wait on
@@ -473,7 +475,15 @@ impl Follower {
         // asked -- every sequence it holds that went to this requester,
         // in order (`Store::fanout_since`) -- which is what lets a
         // follower that tracks one number know when it is whole again.
+        //
+        // A delivery may move the highest on while this runs, and with a
+        // gap recorded a jump in it is not recorded, so what was reached
+        // is checked against the highest when the gap is cleared
+        // (`Store::clear_gap`), not against this.
         let target = at.highest;
+        // Set only when the run reached the target: every other way out
+        // of the loop has filled nothing past it, so the gap stays.
+        let mut reached = None;
         loop {
             let request = CatchUpRequest {
                 from,
@@ -544,6 +554,7 @@ impl Follower {
             // gap is closed even though the hub may hold more that this
             // follower already has.
             if last.saturating_add(1) >= target || answer.caught_up() {
+                reached = Some(last.max(target));
                 break;
             }
             // A hub whose answer does not reach past what was asked
@@ -567,11 +578,11 @@ impl Follower {
             }
             from = last;
         }
-        // Only once the position reaches what the hub holds: a partial
-        // fill leaves the gap recorded, so the next attempt resumes.
-        let at = self.store.follower_position(room_id).await?;
-        if at.is_some_and(|at| at.gap_from.is_some_and(|from| at.highest >= from)) {
-            self.store.clear_gap(room_id).await?;
+        // Only once the run reaches what the follower held: a partial
+        // fill leaves the gap recorded, and the probe asks again from
+        // its start (bead mimid-hehk.47).
+        if let Some(reached) = reached {
+            self.store.clear_gap(room_id, reached).await?;
         }
         Ok(recovered)
     }
@@ -707,8 +718,16 @@ impl Follower {
     }
 
     /// Probes every room [`Store::probeable_rooms`](crate::store::Store::probeable_rooms)
-    /// offers, in turn.
-    /// Returns how many fanouts were recovered across all of them.
+    /// offers, in turn, first filling the room's recorded gap if it has
+    /// one. Returns how many fanouts were recovered across all of them.
+    ///
+    /// The fill is here because nothing else retries one. A fill starts
+    /// when a delivery records a gap, and a delivery records none while
+    /// one is recorded, so a fill that failed -- the hub down, this
+    /// provider stopped mid-fill, or the request dropped before the fill
+    /// was spawned -- would otherwise leave the gap unasked for good;
+    /// the probe alone asks from the highest held, past it (bead
+    /// mimid-hehk.47; decision mimid-1wgh.37.104.9).
     ///
     /// One room at a time rather than together: a probe almost always
     /// returns nothing, so there is nothing to win by hurrying, and a
@@ -723,7 +742,19 @@ impl Follower {
     pub async fn probe_all(&self) -> Result<usize, FollowerError> {
         let rooms = self.store.probeable_rooms().await?;
         let mut recovered = 0usize;
-        for (room_id, highest) in rooms {
+        for (room_id, highest, gap) in rooms {
+            if gap {
+                match self.fill_gap(&room_id).await {
+                    Ok(found) => recovered += found,
+                    Err(error) => tracing::warn!(
+                        name: "catch_up_failed",
+                        room_id,
+                        %error,
+                        "could not fill the gap in this room's fanout; it stays \
+                         recorded and the next probe tries again"
+                    ),
+                }
+            }
             match self.probe(&room_id, highest).await {
                 Ok(found) => recovered += found,
                 Err(error) => tracing::warn!(
@@ -764,7 +795,7 @@ impl Follower {
                     room_id,
                     %error,
                     "could not fill the gap in this room's fanout; it stays \
-                     recorded and will be tried again"
+                     recorded and the next probe tries again"
                 ),
             }
         });

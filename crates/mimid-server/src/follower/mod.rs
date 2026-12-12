@@ -91,6 +91,14 @@
 //!   precede earlier hub events still on their way here; the log keeps
 //!   arrival order (decision mimid-1wgh.7.17), and clients must cope with
 //!   a Commit or message arriving before an earlier epoch's Commit.
+//! - A catch-up fill that fails, or stops short, is tried again by the
+//!   next probe ([`Follower::probe_all`], every 15 minutes by default),
+//!   not sooner, and asks again from the first missing sequence rather
+//!   than from where it stopped. The follower records one missing
+//!   sequence per room, not which it holds, so a fill that a delivery
+//!   overtook leaves a gap recorded after what it reached even if
+//!   nothing is missing there; the next attempt finds that out (bead
+//!   mimid-hehk.47).
 
 pub mod consent;
 pub mod identifier;
