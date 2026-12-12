@@ -44,6 +44,7 @@
 //! - The Chat state reads every hosted room's name from the hub, under the
 //!   hub's room lock.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -225,8 +226,8 @@ impl Projection {
             }))
     }
 
-    /// The Messages with an id among `ids` (every visible Message when
-    /// `None`): the state and the Messages in log order.
+    /// The Messages with an id among `ids`: the state and the Messages in
+    /// log order.
     ///
     /// # Errors
     ///
@@ -234,11 +235,30 @@ impl Projection {
     pub(crate) async fn messages(
         &self,
         account: &Account,
-        ids: Option<&[String]>,
+        ids: &[String],
     ) -> Result<(String, Vec<MessageRow>), ProjectionError> {
         let (cursor, rows) = self
             .store
-            .projection_messages(account.user().as_str(), ids, u32::MAX)
+            .projection_messages(account.user().as_str(), ids)
+            .await?;
+        Ok((message_state(cursor), rows))
+    }
+
+    /// Every visible Message, except in a Chat named in `after` those up
+    /// to the id given for it: the state and the Messages in log order
+    /// ([`Store::projection_messages_after`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ProjectionError::Store`] if the store fails.
+    pub(crate) async fn messages_after(
+        &self,
+        account: &Account,
+        after: &BTreeMap<String, String>,
+    ) -> Result<(String, Vec<MessageRow>), ProjectionError> {
+        let (cursor, rows) = self
+            .store
+            .projection_messages_after(account.user().as_str(), after)
             .await?;
         Ok((message_state(cursor), rows))
     }
