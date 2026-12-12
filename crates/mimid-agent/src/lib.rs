@@ -222,6 +222,16 @@
 //!   that answers nothing else, since a device that does not trust the
 //!   authority yet cannot fetch it over TLS. There is no CRL, and the key
 //!   is ECDSA P-256 with no option for RSA.
+//! - An agent of its users table starts every enabled user it can open,
+//!   and a user it cannot (a token the hub refuses, no saved hello with
+//!   the hub out of reach, state that does not load) is logged as
+//!   `agent_user_not_started` at ERROR and not served (bead
+//!   mimid-hehk.101); the start fails only when no user opens, or when
+//!   the hub names another user for a token. Nothing retries that user
+//!   on its own: `users enable <name>` starts it on the running daemon,
+//!   and if that start fails too it disables the user, as any enable
+//!   that fails does. `users list` shows the row's state, not whether
+//!   the daemon runs the user.
 //! - The JMAP client is authenticated by the local token alone, not by
 //!   peer credentials on a Unix socket: any process that can read the
 //!   token file can act as the user. The front-end socket of

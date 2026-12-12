@@ -96,6 +96,9 @@ pub struct Daemon {
     /// table (one for a configuration that names its user), until
     /// [`Daemon::serve`] hands them to the roster.
     users: Vec<User>,
+    /// The URIs of the table's enabled users that could not be started,
+    /// in the order of the `users` table (bead mimid-hehk.101).
+    not_started: Vec<String>,
     /// The users while the daemon serves, and what starts and stops one.
     roster: Arc<Roster>,
     /// The state directory's lock, which every user's agent holds a
@@ -313,9 +316,18 @@ impl Daemon {
     /// sent is queued, and what needs the provider is refused until the
     /// sync loop reaches it. A first start has no saved hello and fails.
     ///
+    /// With the users table, an enabled user who cannot be opened, or
+    /// whose store cannot be built, is logged at ERROR
+    /// (`agent_user_not_started`, naming the user), left out of every
+    /// front end and listed by [`Daemon::not_started`]; the others are
+    /// served (bead mimid-hehk.101). A configured user is the daemon's
+    /// only one, and its failure is the start's.
+    ///
     /// # Errors
     ///
-    /// See [`StartError`].
+    /// See [`StartError`]. With the users table: the first user's error
+    /// when no user can be started, and [`AgentError::WrongUser`] when
+    /// the hub names another user for any user's token.
     pub async fn start(config: &Config) -> Result<Self, StartError> {
         config.check()?;
         let token = LocalToken::load_or_create(&config.state_dir)?;
@@ -324,6 +336,9 @@ impl Daemon {
         // configuration names, made or reused as before, or every enabled
         // user of the table, each opened under the one lock of the state
         // directory.
+        // Bead mimid-hehk.101: with the table, a user who cannot be
+        // started is logged and left out, and the rest are served.
+        let mut failed = NotStarted::default();
         let (lock, agents) = if config.serves_table() {
             let lock = Arc::new(mimid_agent_core::StateLock::take_dir(
                 &config.state_dir,
@@ -335,14 +350,22 @@ impl Daemon {
             }
             let mut agents = Vec::with_capacity(users.len());
             for user in users {
-                let agent_config = agent_config(
-                    config,
-                    user.user_uri().to_owned(),
-                    user.live_token().to_owned(),
-                )?;
-                agents.push(
-                    Agent::open_for_held(agent_config, user.tenant(), Arc::clone(&lock)).await?,
-                );
+                let opened = async {
+                    let agent_config = agent_config(
+                        config,
+                        user.user_uri().to_owned(),
+                        user.live_token().to_owned(),
+                    )?;
+                    Ok(
+                        Agent::open_for_held(agent_config, user.tenant(), Arc::clone(&lock))
+                            .await?,
+                    )
+                }
+                .await;
+                match opened {
+                    Ok(agent) => agents.push(agent),
+                    Err(error) => failed.not_started(user.user_uri(), error)?,
+                }
             }
             (Some(lock), agents)
         } else {
@@ -362,8 +385,13 @@ impl Daemon {
         let mut x509_logged = false;
         let mut opened = Vec::with_capacity(agents.len());
         for mut agent in agents {
-            prepare(config, &mut agent, &mut x509_logged).await?;
-            opened.push(agent);
+            match prepare(config, &mut agent, &mut x509_logged).await {
+                Ok(()) => opened.push(agent),
+                Err(error) if config.serves_table() => {
+                    failed.not_started(agent.user(), error)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         // docs/design/peer-posture.md §7; decision mimid-1wgh.371.
         if !config.unfranked_from.is_empty() {
@@ -618,10 +646,20 @@ impl Daemon {
         });
         let mut users = Vec::with_capacity(opened.len());
         for agent in opened {
-            let mut user = roster.build(agent).await?;
-            roster.attach(&mut user).await?;
-            users.push(user);
+            let user_uri = agent.user().to_owned();
+            let built = async {
+                let mut user = roster.build(agent).await?;
+                roster.attach(&mut user).await?;
+                Ok(user)
+            }
+            .await;
+            match built {
+                Ok(user) => users.push(user),
+                Err(error) if config.serves_table() => failed.not_started(&user_uri, error)?,
+                Err(error) => return Err(error),
+            }
         }
+        let not_started = failed.into_uris(users.is_empty())?;
         // `[frontend] listen` and `listen_tls` (bead
         // mimid-wmdj.1.10). Config::check refuses a non-loopback listen
         // and listen_tls without [tls].
@@ -684,6 +722,7 @@ impl Daemon {
             tls,
             reload,
             users,
+            not_started,
             roster,
             state_lock,
             stop,
@@ -792,6 +831,15 @@ impl Daemon {
         self.stores().find(|store| store.user() == user_uri)
     }
 
+    /// The URIs of the enabled users of the table this daemon could not
+    /// start, each logged as `agent_user_not_started` with why; empty
+    /// for a configuration that names its user, whose failure ends the
+    /// start. `users enable <name>` starts one once it can be opened.
+    #[must_use]
+    pub fn not_started(&self) -> &[String] {
+        &self.not_started
+    }
+
     /// The first user's credentials (see [`Daemon::store`]), over the
     /// checks every front end makes, with the outstanding WebSocket
     /// tickets (a test moves their clock).
@@ -877,6 +925,7 @@ impl Daemon {
             frontend_websocket_jmap = self.https.as_ref().is_some_and(|https| https.endpoint.frontend.is_some()),
             users = self.users.len(),
             user = %self.users[0].store.user(),
+            not_started = ?self.not_started,
             server_url = %self.server_url,
             "mimid-agent listening"
         );
@@ -1131,6 +1180,50 @@ pub(crate) fn configure(
     agent.set_self_room_enabled(config.self_room.enabled);
     agent.set_franking(config.franking.settings(), &config.unfranked_from);
     Ok(())
+}
+
+/// The enabled users of the table that [`Daemon::start`] could not
+/// start, and the first one's error (bead mimid-hehk.101). One user's
+/// broken account (a token the hub refuses, no saved hello with the hub
+/// out of reach, state that does not load) is that user's, not every
+/// user's: the daemon serves the rest, and `users enable` starts the
+/// user once it can be opened, as on a running daemon.
+#[derive(Default)]
+struct NotStarted {
+    uris: Vec<String>,
+    first: Option<StartError>,
+}
+
+impl NotStarted {
+    /// Logs that the table's user `user_uri` could not be started for
+    /// `error`, and keeps it as one not started. A provider naming
+    /// another user for the token is returned instead: it stops the whole
+    /// daemon, at the start as while it serves (docs/design/
+    /// multi-user-agent.md §5; [`StopOnWrongUser`]).
+    fn not_started(&mut self, user_uri: &str, error: StartError) -> Result<(), StartError> {
+        if matches!(error, StartError::Agent(AgentError::WrongUser { .. })) {
+            return Err(error);
+        }
+        tracing::error!(
+            name: "agent_user_not_started",
+            user = %user_uri,
+            error = &error as &dyn std::error::Error,
+            "an enabled user could not be started and is not served; the others are, and \
+             `users enable` starts it once it can be opened"
+        );
+        self.uris.push(user_uri.to_owned());
+        self.first.get_or_insert(error);
+        Ok(())
+    }
+
+    /// The users not started, or, when `none_started`, the first one's
+    /// error: a daemon that would serve no user does not start.
+    fn into_uris(self, none_started: bool) -> Result<Vec<String>, StartError> {
+        match (none_started, self.first) {
+            (true, Some(error)) => Err(error),
+            _ => Ok(self.uris),
+        }
+    }
 }
 
 impl Roster {

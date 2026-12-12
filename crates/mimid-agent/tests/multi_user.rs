@@ -18,7 +18,11 @@
 //! - the front-end socket, which serves an agent of one user, refuses
 //!   its hello with two;
 //! - a disabled user is not run, and a database with no enabled user is
-//!   refused at start.
+//!   refused at start;
+//! - a user who cannot be opened at start (the hub refuses their
+//!   live-stream token) is reported and not served, and the others are;
+//!   `users enable` starts them once they can be opened; a start where
+//!   no user opens fails (bead mimid-hehk.101).
 //!
 //! Oracles: the users' rows are made by `mimid_agent_core::users`, as
 //! enrolment will (bead mimid-vc8m.7), and their app passwords by the
@@ -375,6 +379,55 @@ async fn a_disabled_user_is_not_run_and_no_enabled_user_is_refused() {
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("a daemon of no user started"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_who_cannot_be_opened_keeps_no_other_user_from_being_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
+        .ok()
+        .unwrap();
+    let path = database(dir.path());
+    let set_token = |tenant: &Tenant, token: &str| {
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE users SET live_token = ?1 WHERE id = ?2",
+                rusqlite::params![token, tenant.user_id().get()],
+            )
+            .unwrap();
+    };
+    // The hub refuses bob's token, as after a revocation; bob has no
+    // saved hello to start from either.
+    set_token(&bob.tenant, "revoked-at-the-hub");
+    let config = table_config(&server, dir.path(), "");
+    let daemon = Multi::start(&config).await;
+    assert_eq!(daemon.users, 1);
+    assert!(daemon.bob.is_none());
+    assert_eq!(daemon.not_started, vec![BOB.to_owned()]);
+    assert_eq!(session_status(&daemon.base(), &alice.password).await, 200);
+    assert_eq!(session_status(&daemon.base(), &bob.password).await, 401);
+
+    // Once bob can be opened, `users enable` starts him in the running
+    // daemon, though his row was enabled all along.
+    set_token(&bob.tenant, &server.tokens[BOB]);
+    let mut live = config.clone();
+    live.listen = Some(daemon.addr);
+    let mut out = Vec::new();
+    mimid_agent::users::users(&live, &["enable".to_owned(), "bob".to_owned()], &mut out)
+        .await
+        .unwrap();
+    assert_eq!(session_status(&daemon.base(), &bob.password).await, 200);
+    daemon.stop().await;
+
+    // No user opens: the start fails.
+    set_token(&alice.tenant, "revoked-at-the-hub");
+    set_token(&bob.tenant, "revoked-at-the-hub");
+    assert!(
+        Daemon::start(&config).await.is_err(),
+        "a daemon of no user that opens started"
+    );
 }
 
 #[test]
