@@ -2359,7 +2359,10 @@ Added on 2026-11-20:
       crate-jmap's `read_and_burn_message`), or a `ReadPosition` whose
       `lastReadMessageId` is the Message or a later one in history order.
       On IRC: the message's lines were written to at least one connected
-      IRC client of the user's (`Session::read_delivered`). A message that
+      IRC client of the user's and flushed to its transport, so over TLS
+      none of them is still held in the rustls session
+      (`Session::read_delivered`, after `conn::flush`; bead
+      mimid-hehk.111). A message that
       arrived while no IRC client was connected is not read on IRC, since
       IRC plays nothing back (§7.6).
     - **Sending.** JMAP: `burnOnRead` and `expiresAfterReadSeconds` on
@@ -2372,7 +2375,8 @@ Added on 2026-11-20:
       `read_rules_go_in_the_standard_expires_on_the_wire`; `expiry::tests`;
       mimid-agent `tests/disappearing.rs`, `tests/irc.rs`
       `burn_and_expire_from_irc`, `tests/irc_two_providers.rs`
-      `a_burn_on_read_line_across_providers`.
+      `a_burn_on_read_line_across_providers`; mimid-agent-irc
+      `conn::tests::a_tls_reply_reaches_a_client_that_sends_nothing_more`.
 
 23. **Expiry across restarts and crashes (Mark, 2026-11-21).** The
     deadlines are fields of the records (`expiry`, `readAt`, the room's
