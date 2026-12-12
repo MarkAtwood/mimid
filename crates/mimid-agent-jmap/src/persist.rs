@@ -427,7 +427,11 @@ impl Frontend for JmapExt {
 
     /// The value of any property named `blobId` or ending in `BlobId`, at
     /// any depth, of what the records keep for JMAP alone (`ext["jmap"]`:
-    /// an attachment's thumbnail, a Chat's avatar).
+    /// an attachment's thumbnail, a Chat's avatar), but not inside
+    /// `metadata` or `privateMetadata`, which the client writes as it
+    /// likes. Each was checked as one the user may read when it was
+    /// written ([`unreadable_blob`]), so each is also a blob the user may
+    /// read ([`Store::may_read_blob`]; bead mimid-hehk.67).
     fn named_blobs(&self, state: &State) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         let exts = state
@@ -450,17 +454,13 @@ impl Frontend for JmapExt {
 }
 
 /// Adds to `ids` the string value of every property of `value`, at any
-/// depth, named `blobId` or ending in `BlobId`.
+/// depth, named `blobId` or ending in `BlobId`, except inside a client's
+/// free-form JSON ([`free_form`]).
 fn collect_blob_ids(value: &Value, ids: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {
             for (key, value) in map {
-                if (key == "blobId" || key.ends_with("BlobId"))
-                    && let Value::String(id) = value
-                {
-                    ids.insert(id.clone());
-                }
-                collect_blob_ids(value, ids);
+                named_in(key, value, ids);
             }
         }
         Value::Array(values) => {
@@ -470,6 +470,48 @@ fn collect_blob_ids(value: &Value, ids: &mut BTreeSet<String>) {
         }
         _ => {}
     }
+}
+
+/// Adds to `ids` the blob ids property `key` with `value` names, as
+/// [`collect_blob_ids`] finds them. `key` may be a patch's JSON Pointer
+/// (RFC 8620 §5.3): its first segment says whether it is free-form, its
+/// last what property it sets.
+fn named_in(key: &str, value: &Value, ids: &mut BTreeSet<String>) {
+    if free_form(key) {
+        return;
+    }
+    let name = key.rsplit('/').next().unwrap_or(key);
+    if (name == "blobId" || name.ends_with("BlobId"))
+        && let Value::String(id) = value
+    {
+        ids.insert(id.clone());
+        return;
+    }
+    collect_blob_ids(value, ids);
+}
+
+/// Whether property `key` (or the JSON Pointer `key` begins with) holds
+/// JSON the client writes as it likes (`metadata`, `privateMetadata`):
+/// a `blobId` in it names nothing, and grants no read (bead
+/// mimid-hehk.67).
+fn free_form(key: &str) -> bool {
+    matches!(key.split('/').next(), Some("metadata" | "privateMetadata"))
+}
+
+/// The property of `object`, a JMAP object to create or a patch, that
+/// names a blob the user may not read ([`Store::may_read_blob`]), or
+/// `None`. What a write names is kept in `ext["jmap"]`, and every blob id
+/// there is one the user may read ([`Frontend::named_blobs`]), so each is
+/// checked before it is written (bead mimid-hehk.67).
+pub(crate) fn unreadable_blob(store: &Store, object: &Map<String, Value>) -> Option<String> {
+    object
+        .iter()
+        .find(|(key, value)| {
+            let mut ids = BTreeSet::new();
+            named_in(key, value, &mut ids);
+            ids.iter().any(|id| !store.may_read_blob(id))
+        })
+        .map(|(key, _)| key.split('/').next().unwrap_or(key).to_owned())
 }
 
 impl JmapExt {
@@ -628,5 +670,30 @@ impl JmapExt {
             set_ext(&mut record.ext, chat);
             set_ext(&mut record.contact_ext, contact);
         }
+    }
+}
+
+#[cfg(test)]
+mod blob_name_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A typed `*BlobId` names a blob, in an object or as a patch's JSON
+    /// Pointer; one inside `metadata` or `privateMetadata`, which the
+    /// client writes as it likes, names nothing (bead mimid-hehk.67).
+    #[test]
+    fn free_form_json_names_no_blob() {
+        let mut ids = BTreeSet::new();
+        collect_blob_ids(
+            &json!({
+                "attachments": [{"blobId": "sA", "thumbnailBlobId": "sT"}],
+                "metadata": {"blobId": "sM", "x": [{"avatarBlobId": "sM2"}]},
+                "privateMetadata": {"blobId": "sP"},
+                "metadata/a/blobId": "sM3",
+                "attachments/0/thumbnailBlobId": "sT2",
+            }),
+            &mut ids,
+        );
+        assert_eq!(ids, BTreeSet::from(["sA", "sT", "sT2"].map(String::from)));
     }
 }

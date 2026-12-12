@@ -330,7 +330,7 @@ async fn the_senders_time_deletes_every_copy_and_its_blobs() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let pair = pair(&server, dir.path()).await;
-    let blob = pair.alice.blobs().unwrap().put(b"for a minute").unwrap();
+    let blob = pair.alice.put_blob(b"for a minute").unwrap();
     let blob_id = blob.id.as_str().to_owned();
     let asked = now_ms() + 60_500;
     let expected = asked / 1000 * 1000;

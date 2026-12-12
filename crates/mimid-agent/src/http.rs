@@ -171,14 +171,16 @@
 //! `429` with `Retry-After` ([`CONNECTIONS_RETRY_AFTER_SECS`]) and an RFC
 //! 7807 body. Other requests take no place.
 //!
-//! A download of a blob the account's store has answers its octets with
+//! A download of a blob the account's store has, and the account's user
+//! may read (a message of theirs names it, or they uploaded it within the
+//! hour: `Store::may_read_blob`; bead mimid-hehk.67), answers its octets with
 //! `Content-Type` from `accept` if that is a valid media type, else
 //! `application/octet-stream`; `Content-Disposition: attachment` with
 //! `name` (RFC 6266, its `filename*` in UTF-8 per RFC 8187);
 //! `X-Content-Type-Options: nosniff`; `Content-Security-Policy: sandbox`,
 //! so a browser that renders it anyway runs no script under this origin;
-//! and the immutable caching §6.2 recommends. Any other account or blob is
-//! `404`, with an RFC 7807 body.
+//! and the immutable caching §6.2 recommends. Any other account or blob,
+//! another user's of this agent too, is `404`, with an RFC 7807 body.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -1641,6 +1643,7 @@ async fn upload(
         Ok(Err(error)) => return blob_store_failed(&error),
         Err(error) => return blob_store_failed(&error),
     };
+    jmap.chat.store().record_upload(info.id.as_ref(), now);
     tracing::debug!(size = info.size, "agent upload stored");
     (
         StatusCode::CREATED,
@@ -1697,8 +1700,15 @@ async fn download(
     let Some(jmap) = &endpoint.jmap else {
         return jmap_off();
     };
+    // Another user's blob is not found, as one not kept (bead
+    // mimid-hehk.67).
     let blobs = match jmap.chat.blobs() {
-        Some(blobs) if account == jmap.chat.account_id().as_ref() => blobs.clone(),
+        Some(blobs)
+            if account == jmap.chat.account_id().as_ref()
+                && jmap.chat.store().may_read_blob(&blob_id) =>
+        {
+            blobs.clone()
+        }
         _ => return problem_response(StatusCode::NOT_FOUND, NOT_FOUND_BODY),
     };
     let content = match tokio::task::spawn_blocking(move || blobs.get(&blob_id)).await {

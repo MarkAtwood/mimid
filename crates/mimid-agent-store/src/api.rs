@@ -389,19 +389,22 @@ pub trait StoreApi: Send + Sync {
     /// for, so that a PONG says the next message could have been taken
     /// (decision mimid-1wgh.132). Replaces `store.agent().lock()`.
     fn ping(&self) -> ApiFuture<'_, ()>;
-    /// Keeps `content` as an unreferenced blob ([`crate::blobs::BlobStore::put`]).
+    /// Keeps `content` as an unreferenced blob, the user's upload
+    /// ([`Store::put_blob`]).
     fn blob_put<'a>(
         &'a self,
         content: &'a [u8],
     ) -> ApiFuture<'a, Result<BlobInfo, BlobAccessError>>;
     /// Blob `id`'s content, checked against its id, or `None` if it is
-    /// not kept ([`crate::blobs::BlobStore::get`]).
+    /// not kept or not this user's to read ([`crate::blobs::BlobStore::get`],
+    /// [`Store::may_read_blob`]).
     fn blob_get<'a>(
         &'a self,
         id: &'a str,
     ) -> ApiFuture<'a, Result<Option<Vec<u8>>, BlobAccessError>>;
     /// Blob `id`'s size and digest as it is on disk, or `None` if it is
-    /// not kept ([`crate::blobs::BlobStore::info`]).
+    /// not kept or not this user's to read ([`crate::blobs::BlobStore::info`],
+    /// [`Store::may_read_blob`]).
     fn blob_info<'a>(
         &'a self,
         id: &'a str,
@@ -664,11 +667,7 @@ impl StoreApi for Store {
         &'a self,
         content: &'a [u8],
     ) -> ApiFuture<'a, Result<BlobInfo, BlobAccessError>> {
-        Box::pin(std::future::ready(
-            self.blobs()
-                .ok_or(BlobAccessError::NoBlobStore)
-                .and_then(|blobs| Ok(blobs.put(content)?)),
-        ))
+        Box::pin(std::future::ready(self.put_blob(content)))
     }
 
     fn blob_get<'a>(
@@ -678,7 +677,14 @@ impl StoreApi for Store {
         Box::pin(std::future::ready(
             self.blobs()
                 .ok_or(BlobAccessError::NoBlobStore)
-                .and_then(|blobs| Ok(blobs.get(id)?)),
+                .and_then(|blobs| {
+                    // Another user's blob is not kept, for this user
+                    // (bead mimid-hehk.67).
+                    if !self.may_read_blob(id) {
+                        return Ok(None);
+                    }
+                    Ok(blobs.get(id)?)
+                }),
         ))
     }
 
@@ -689,7 +695,14 @@ impl StoreApi for Store {
         Box::pin(std::future::ready(
             self.blobs()
                 .ok_or(BlobAccessError::NoBlobStore)
-                .and_then(|blobs| Ok(blobs.info(id)?)),
+                .and_then(|blobs| {
+                    // Another user's blob is not kept, for this user
+                    // (bead mimid-hehk.67).
+                    if !self.may_read_blob(id) {
+                        return Ok(None);
+                    }
+                    Ok(blobs.info(id)?)
+                }),
         ))
     }
 }

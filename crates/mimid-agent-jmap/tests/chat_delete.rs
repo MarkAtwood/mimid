@@ -447,7 +447,7 @@ async fn a_destroyed_chat_takes_its_messages_bans_and_attachments() {
 
     // alice's Message and attachment to "gone" arrive, but bob's save
     // fails, so the agent's delivery is not acknowledged.
-    let blob = alice.chat.blobs().unwrap().put(CONTENT).unwrap();
+    let blob = alice.chat.store().put_blob(CONTENT).unwrap();
     let blob_id = blob.id.as_ref().to_owned();
     let sha256: String = blob.sha256.iter().map(|b| format!("{b:02x}")).collect();
     alice

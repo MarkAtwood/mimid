@@ -49,7 +49,10 @@ pub trait Frontend: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
     /// The blob ids this front end's `ext` in `state` names, which the
-    /// blob store must keep ([`Store::blobs_in_use`]). None by default.
+    /// blob store must keep ([`Store::blobs_in_use`]) and the user may
+    /// read ([`Store::may_read_blob`]). So a front end keeps in `ext` only
+    /// an id that [`Store::may_read_blob`] allowed when it was written
+    /// (bead mimid-hehk.67). None by default.
     fn named_blobs(&self, state: &State) -> BTreeSet<String> {
         let _ = state;
         BTreeSet::new()
@@ -169,6 +172,14 @@ pub struct Store {
     /// Those of [`Store::fetched`] whose records are in memory now
     /// ([`Store::fetched_recorded`]), held until a save writes them.
     unsaved: Mutex<Vec<crate::blobs::Held>>,
+    /// The blobs this user uploaded, each with when it last did
+    /// ([`Store::record_upload`]), which [`Store::may_read_blob`] lets
+    /// this user read for [`crate::blobs::MIN_UNREFERENCED_AGE`] (bead
+    /// mimid-hehk.67).
+    // ponytail: in memory, so a restart forgets them and an upload no
+    // message names yet is the uploader's no more; the upgrade is a
+    // per-user table, which needs a schema version.
+    uploads: Mutex<BTreeMap<String, std::time::SystemTime>>,
     /// The blobs of messages deleted at their expiry, with when, which go
     /// after the next save that writes ([`crate::expiry`]).
     expired_blobs: Mutex<Vec<(BTreeSet<String>, std::time::SystemTime)>>,
@@ -300,6 +311,7 @@ impl Store {
             expired_blobs: Mutex::new(Vec::new()),
             fetched: Mutex::new(Vec::new()),
             unsaved: Mutex::new(Vec::new()),
+            uploads: Mutex::new(BTreeMap::new()),
             expiry_wake: Arc::new(Notify::new()),
             silent_edits: std::sync::atomic::AtomicBool::new(true),
             stop: Mutex::new(None),
@@ -807,6 +819,72 @@ impl Store {
             .values()
             .flat_map(|m| m.attachments.iter().map(|a| a.blob_id.clone()))
             .collect()
+    }
+
+    /// Whether this user may read blob `id`: a message of the user's
+    /// names it ([`Store::referenced_blobs`]), or a front end's `ext`
+    /// does ([`Frontend::named_blobs`]), or the user uploaded it less
+    /// than [`crate::blobs::MIN_UNREFERENCED_AGE`] ago
+    /// ([`Store::record_upload`]). The blob store is every user's, and a
+    /// blob's id is the SHA-256 of its content, so without this one user
+    /// could fetch another's file by its id, or test whether anyone here
+    /// holds a file by hashing it (docs/design/multi-user-agent.md §2.3,
+    /// §3; bead mimid-hehk.67). Every read by id asks it: JMAP's download
+    /// and attachment check, [`crate::api::StoreApi::blob_get`] and
+    /// [`crate::api::StoreApi::blob_info`], and a send's attachments.
+    ///
+    /// A blob a sync fetched is the user's from when the record naming it
+    /// is in memory, which is before any front end is told of it; until
+    /// its save it is held as well ([`Store::blobs_in_use`]).
+    ///
+    /// A front end's names grant a read, so a front end checks each
+    /// blob id against this before it keeps it in `ext`, and names none
+    /// inside JSON its client writes freely (mimid-agent-jmap's
+    /// `metadata` and `privateMetadata`).
+    // ponytail: a scan of the user's records per read; the upgrade is an
+    // index by blob id kept with the records.
+    #[must_use]
+    pub fn may_read_blob(&self, id: &str) -> bool {
+        let now = std::time::SystemTime::now();
+        let uploaded = self
+            .uploads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .is_some_and(|at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
+        uploaded || self.own_blobs().contains(id)
+    }
+
+    /// Records blob `id` as uploaded by this user at `now`, which
+    /// [`Store::may_read_blob`] honours for
+    /// [`crate::blobs::MIN_UNREFERENCED_AGE`] (RFC 8620 §6's hour), and
+    /// forgets uploads older than that. Every upload path calls it:
+    /// [`Store::put_blob`], and JMAP's upload after
+    /// [`BlobStore::put_upload`].
+    pub fn record_upload(&self, id: &str, now: std::time::SystemTime) {
+        let mut uploads = self.uploads.lock().unwrap_or_else(PoisonError::into_inner);
+        uploads.retain(|_, at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
+        uploads.insert(id.to_owned(), now);
+    }
+
+    /// Stores `content` in the blob store ([`BlobStore::put`]) as this
+    /// user's upload ([`Store::record_upload`]), and returns its id, size
+    /// and digest.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::api::BlobAccessError::NoBlobStore`] without a blob store,
+    /// and the blob store's own error.
+    pub fn put_blob(
+        &self,
+        content: &[u8],
+    ) -> Result<crate::blobs::BlobInfo, crate::api::BlobAccessError> {
+        let blobs = self
+            .blobs()
+            .ok_or(crate::api::BlobAccessError::NoBlobStore)?;
+        let info = blobs.put(content)?;
+        self.record_upload(info.id.as_ref(), std::time::SystemTime::now());
+        Ok(info)
     }
 
     /// Caps the user's long-lived connections at `max` instead of

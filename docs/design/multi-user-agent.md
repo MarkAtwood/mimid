@@ -141,6 +141,26 @@ save has written the records that name it (bead mimid-hehk.66);
 `mimid-agent users remove`, in a process of its own, cannot see the
 holds and spares any file younger than `MIN_UNREFERENCED_AGE` instead.
 
+The directory is shared, but reading a blob is not: a blob's id is the
+SHA-256 of its content, so a read by id that only checked the file
+would let one user fetch another's file whose id leaked, or learn
+whether anyone here holds a file by hashing it. Every read by id
+(JMAP's download and its attachment check, the front-end socket's
+`BlobGet` and `BlobInfo`, a send naming a `blobId`) asks
+`Store::may_read_blob`, and a blob the caller may not read is not found,
+as one not kept (bead mimid-hehk.67). A user may read a blob a message of
+theirs names, which a received attachment does once its record is in
+memory, before the save; one a front end's `ext` names (a JMAP
+attachment's thumbnail, a Chat's avatar); or one they uploaded within
+`MIN_UNREFERENCED_AGE`, RFC 8620 §6's hour. Since `ext` grants a read,
+the JMAP front end refuses with `invalidProperties` a create or update
+naming a blob the user may not read, and a `blobId` inside the client's
+free-form `metadata` or `privateMetadata` names nothing. Uploads are
+recorded per store, in memory: a restart forgets them, so an upload
+nothing names yet is then no one's to read until it is uploaded again.
+The attachment link carries its own MAC and needs no
+login (agent-frontends.md §7.30).
+
 ## 3. Keeping users apart
 
 A query that forgets its `user_id` leaks one user's messages to another.
@@ -158,7 +178,8 @@ That is closed by construction, not by care:
 - **The canary test**: two users, each with rooms, messages, attachments,
   credentials, push subscriptions and peer observations; every read path
   of every front end, logged in as one, returns nothing of the other's,
-  and every delete of one leaves the other's rows.
+  a read of the other's blob by its id included, and every delete of one
+  leaves the other's rows.
 - **The schema test**: it lists every table and its key, and fails for
   a table without `user_id` that is not on the short list of global
   ones.

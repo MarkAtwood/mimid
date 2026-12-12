@@ -55,6 +55,11 @@
 //!
 //! # Limitations
 //!
+//! - A user may read a blob by its id ([`Store::may_read_blob`]) if a
+//!   message of theirs or a front end's `ext` names it, or they uploaded
+//!   it within the hour. The uploads are recorded in memory: after a
+//!   restart an upload nothing names yet is no one's to read until it is
+//!   uploaded again (bead mimid-hehk.67).
 //! - The change log is in memory and bounded ([`feed`]); a front end that
 //!   falls behind it shows its state again from the records.
 //! - [`record::Person::clients`], the count a front end reads as

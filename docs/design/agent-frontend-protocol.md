@@ -135,7 +135,9 @@ The front end takes more than `Store` from the daemon today, and each
 piece becomes a request too (§4.3): the `*mimid` commands, which the
 agent runs and answers (`Service`; decision mimid-1wgh.265); blob
 content for DCC and uploads, in chunks (`BlobPut`, `BlobGet`,
-`BlobInfo`; decision mimid-1wgh.268); the PING that waits for the agent's
+`BlobInfo`; decision mimid-1wgh.268; a blob the user may not read,
+being neither named by a message of theirs nor uploaded by them within
+the hour, is `notFound` as one not kept, bead mimid-hehk.67); the PING that waits for the agent's
 lock (`Ping`; decision mimid-1wgh.270); a user's password or SCRAM
 exchange, checked by the agent's credential table (`Login`,
 `ScramStart`, `ScramFinish`), with revocations pushed back

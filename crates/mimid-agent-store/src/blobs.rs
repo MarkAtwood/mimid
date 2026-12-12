@@ -35,6 +35,11 @@
 //! the sync holds it as in use until its save, for every store in the
 //! process that opens this directory (bead mimid-hehk.66).
 //!
+//! The store knows no users: [`BlobStore::get`] and [`BlobStore::info`]
+//! answer for any blob in the directory, which every user of the agent
+//! shares. Who may read a blob by its id is [`crate::Store::may_read_blob`],
+//! which every read path a user reaches asks first (bead mimid-hehk.67).
+//!
 //! # Limitations
 //!
 //! - Other unreferenced blobs are deleted only when an upload needs room:
