@@ -5,9 +5,9 @@
 //! | Command | Does |
 //! |---|---|
 //! | `users add <name>` | makes `mimi://<domain>/u/<name>`'s account and live-stream token on the hub through `[provider] admin`, its row in `users`, its MLS identity and first KeyPackages, and prints an app password `<name>.<secret>`, once |
-//! | `users list` | each user: name, enabled or disabled, messages, rooms not left, octets of the blobs its records name |
+//! | `users list` | each user: name, enabled or disabled (or, asked of a running daemon, not-running: enabled, but not run), messages, rooms not left, octets of the blobs its records name |
 //! | `users disable <name>` | sets `users.disabled`: its logins are refused and the daemon does not run it; its rows are kept |
-//! | `users enable <name>` | clears it |
+//! | `users enable <name>` | clears it; through a running daemon, a start that fails leaves the row as it was |
 //! | `users remove <name>` | takes the user out of every room, then deletes the hub's account and every row of the user's ([`remove`]); resumable |
 //! | `users remove <name> --abandon` | deletes them without leaving the rooms, and prints what that leaves behind |
 //! | `users password <name>` | replaces the user's app password named [`ENROLMENT_CREDENTIAL`] (or makes it) in one transaction, and prints the new one, once |
@@ -23,7 +23,11 @@
 //! `[provider]`. A configuration with no `listen`, or with port 0, gives
 //! no address to ask at, and the command is refused with
 //! [`UsersError::DaemonRunning`]. `list` only reads, as `dump` does, and
-//! runs beside a daemon. `remove` (bead mimid-vc8m.7.3) has the daemon
+//! runs beside a daemon; with an address in `listen` it asks the daemon
+//! there which enabled users it does not run (`GET
+//! /mimid/users/status`; bead mimid-hehk.266), and shows each as
+//! `not-running`. With nothing answering there, or no token file yet,
+//! it shows the rows as they are. `remove` (bead mimid-vc8m.7.3) has the daemon
 //! disable the user, and does the rest itself, beside it.
 //!
 //! The daemon's side is `operator_router`: the endpoint is the
@@ -39,6 +43,7 @@
 //! | `POST /mimid/users/disable` | `{"name"}` | `{}` |
 //! | `POST /mimid/users/enable` | `{"name"}` | `{}` |
 //! | `POST /mimid/users/password` | `{"name"}` | `{"password"}` |
+//! | `GET /mimid/users/status` | none | `{"not_running": [<name>]}`: the enabled users the daemon does not run |
 //!
 //! A refusal is `400` (a malformed body or name), `404` (no such user),
 //! `409` (a name taken, an enable while a user is being removed, or a
@@ -323,7 +328,7 @@ pub async fn users(
                 writeln!(out, "Start or restart the daemon to run the user.")?;
             }
         }
-        ["list"] => list(config, out)?,
+        ["list"] => list(config, out).await?,
         ["disable", name] => {
             if set_disabled(config, name, true).await? {
                 writeln!(
@@ -635,8 +640,10 @@ pub(crate) async fn replace_password(
     Ok(password)
 }
 
-/// `users list`: no lock, since it only reads.
-fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
+/// `users list`: no lock, since it only reads. With an address in
+/// `listen`, the running daemon there is asked which enabled users it
+/// does not run (bead mimid-hehk.266).
+async fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
     let usage = mimid_agent_store::dump::usage(
         &database(config),
         &config.state_dir.join(crate::BLOBS_DIR),
@@ -645,6 +652,18 @@ fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
         writeln!(out, "no users yet: users add <name> enrols one")?;
         return Ok(());
     }
+    let (not_running, unasked) = match config.listen {
+        Some(at) if at.port() != 0 => match not_running(config, at).await {
+            Ok(names) => (names, None),
+            // No daemon there, or none has run yet: the rows as they are.
+            Err(UsersError::Daemon(
+                crate::control::ControlError::Unreachable { .. }
+                | crate::control::ControlError::Token { .. },
+            )) => (Vec::new(), None),
+            Err(error) => (Vec::new(), Some(error)),
+        },
+        _ => (Vec::new(), None),
+    };
     let width = usage
         .iter()
         .map(|u| u.name.chars().count())
@@ -653,35 +672,75 @@ fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
         .max("NAME".len());
     writeln!(
         out,
-        "{:<width$}  {:<8}  {:>8}  {:>5}  {:>10}",
+        "{:<width$}  {:<11}  {:>8}  {:>5}  {:>10}",
         "NAME", "STATE", "MESSAGES", "ROOMS", "BLOB-BYTES"
     )?;
+    let mut any_not_running = false;
     for user in usage {
-        let state = if user.disabled { "disabled" } else { "enabled" };
+        let state = if user.disabled {
+            "disabled"
+        } else if not_running.contains(&user.name) {
+            any_not_running = true;
+            "not-running"
+        } else {
+            "enabled"
+        };
         writeln!(
             out,
-            "{:<width$}  {state:<8}  {:>8}  {:>5}  {:>10}",
+            "{:<width$}  {state:<11}  {:>8}  {:>5}  {:>10}",
             user.name, user.messages, user.rooms, user.blob_bytes
+        )?;
+    }
+    if any_not_running {
+        writeln!(
+            out,
+            "not-running: enabled, but the running daemon could not start it; its log says \
+             why (agent_user_not_started), and `users enable <name>` tries again."
+        )?;
+    }
+    if let Some(error) = unasked {
+        writeln!(
+            out,
+            "The running daemon could not be asked which users it runs: {}",
+            chain(&error)
         )?;
     }
     Ok(())
 }
 
+/// The names `GET /mimid/users/status` of the daemon at `at` answers as
+/// not running.
+async fn not_running(config: &Config, at: SocketAddr) -> Result<Vec<String>, UsersError> {
+    let answer =
+        crate::control::get_json(at, &config.state_dir, &format!("{USERS_PATH}/status")).await?;
+    answer["not_running"]
+        .as_array()
+        .and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        })
+        .ok_or(UsersError::Daemon(crate::control::ControlError::Malformed))
+}
+
 /// The daemon's side of the commands (bead mimid-vc8m.7.2; the module
-/// documentation): `POST /mimid/users/{add,disable,enable,password}`,
-/// for the plain loopback `listener` only, behind
+/// documentation): `POST /mimid/users/{add,disable,enable,password}` and
+/// `GET /mimid/users/status` (bead mimid-hehk.266), for the plain
+/// loopback `listener` only, behind
 /// [`crate::http::operator_guard`], over `roster`. Each command once let
 /// in runs on a task of its own ([`to_the_end`]).
 pub(crate) fn operator_router(
     listener: Arc<crate::http::Listener>,
     roster: Arc<crate::daemon::Roster>,
 ) -> axum::Router {
-    use axum::routing::post;
+    use axum::routing::{get, post};
     axum::Router::new()
         .route(&format!("{USERS_PATH}/add"), post(post_add))
         .route(&format!("{USERS_PATH}/disable"), post(post_disable))
         .route(&format!("{USERS_PATH}/enable"), post(post_enable))
         .route(&format!("{USERS_PATH}/password"), post(post_password))
+        .route(&format!("{USERS_PATH}/status"), get(get_status))
         .with_state(roster)
         .layer(axum::middleware::from_fn(to_the_end))
         .layer(axum::middleware::from_fn_with_state(
@@ -779,6 +838,15 @@ async fn post_password(axum::extract::State(roster): Roster, body: Body<NameBody
         ),
         Err(rejection) => refusal(StatusCode::BAD_REQUEST, &rejection.body_text()),
     }
+}
+
+async fn get_status(axum::extract::State(roster): Roster) -> Response {
+    answer(
+        roster
+            .not_running()
+            .await
+            .map(|names| serde_json::json!({ "not_running": names })),
+    )
 }
 
 /// `200` with `done`, or the refusal for its error. The error's words

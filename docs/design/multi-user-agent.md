@@ -337,28 +337,39 @@ As built (bead mimid-vc8m.6):
   and its credentials are no login. The users are read at start only.
 - **A user who cannot be started** (bead mimid-hehk.101): an enabled
   user whose agent cannot be opened at start (the hub refuses their
-  token, or there is no saved hello with the hub out of reach, as after
-  a `users add` that stopped after the row) or whose store cannot be
-  built is logged at ERROR as `agent_user_not_started` with their URI
-  and why, is not served (a login of theirs finds no routes, 401), and
-  is named in the `agent_listening` line's `not_started`
-  (`Daemon::not_started`); the others start. One person's broken
-  account is not everyone's outage. The start fails only when no user
-  starts, with the first one's error, as a configured user's failure
-  ends it; or when the hub names another user for a token, below.
+  token, or names another user for it, or there is no saved hello with
+  the hub out of reach, as after a `users add` that stopped after the
+  row) or whose store cannot be built is logged at ERROR as
+  `agent_user_not_started` with their URI and why, is not served (a
+  login of theirs finds no routes, 401), and is named in the
+  `agent_listening` line's `not_started` (`Daemon::not_started`); the
+  others start. One person's broken account is not everyone's outage.
+  The start fails only when no user starts, with the first one's error,
+  as a configured user's failure ends it. A hub naming another user for
+  a token at start was a failure of the whole start until Mark decided
+  otherwise (2026-12-12, bead mimid-hehk.266): the agent is refused
+  before any state of the user's is made, so nothing runs under the
+  identity the hub named, and it is one user's failure like the others.
   Nothing retries the user on its own: `users enable <name>` on the
-  running daemon starts an enabled user it does not run, and, as any
-  enable whose start fails, disables the user if it fails again.
-  `users list` reads the rows and shows `enabled` for such a user.
+  running daemon starts an enabled user it does not run; if that start
+  fails the row stays as it was, enabled, so the user is still one the
+  daemon does not run. A `users enable` or `users add` on the running
+  daemon whose start fails logs the same `agent_user_not_started`
+  (bead mimid-hehk.266), so every user the daemon does not run has a
+  line in its log saying why. `users list`, with an address in `listen`, asks
+  the running daemon (`GET /mimid/users/status`, the operator's
+  endpoint below) and shows such a user as `not-running`; with no
+  daemon answering it shows the rows.
 - **One lock, N agents.** The daemon takes the state directory's lock
   once (`StateLock::take_dir`) and opens each user's agent under it
   (`Agent::open_for_held`). Each user has its own `Agent`, `Store`,
   live-stream connection and `Runner` (sync, expiry, KeyPackage top-up),
   its own `Credentials` over the one `Logins`, its own push
   subscriptions and its own JMAP `AgentChat`. A provider that names
-  another user for one user's live-stream token stops the whole daemon,
-  as it does with one, and fails the start when the hello at start
-  says so. The did:webvh log watch is the one user's, so it
+  another user for one user's live-stream token while the daemon serves
+  (an agent started from its saved hello learns it at its first
+  connection) stops the whole daemon, as it does with one; at the start
+  it leaves only that user out, above. The did:webvh log watch is the one user's, so it
   runs only with a configured user.
 - **Routing, one place per front end.** The listeners are shared and a
   login picks the store: for HTTP, `http::Listener` holds one router per
@@ -638,7 +649,9 @@ As built (bead mimid-vc8m.7.2; the daemon's `Roster`, mimid-agent's
 `users::operator_router`):
 
 - **The endpoint.** `POST /mimid/users/{add,disable,enable,password}`
-  on the plain loopback listener (`listen`) only, merged beside the
+  and `GET /mimid/users/status` (the enabled users the daemon does not
+  run, for `users list`; bead mimid-hehk.266) on the plain loopback
+  listener (`listen`) only, merged beside the
   per-user routes and not behind `guard`, since it is no user's. Its
   one check is `http::operator_guard`: the Host check, then the agent
   token as a bearer, `Logins::check_hello` answering the operator's

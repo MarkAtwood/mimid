@@ -26,7 +26,8 @@
 //!   new one works;
 //! - the endpoint's one check: no credential, a wrong token, an app
 //!   password (even its own user's) and the operator token on the TLS
-//!   listener are each refused, and nothing changes.
+//!   listener are each refused, and nothing changes; the status request
+//!   (`GET /mimid/users/status`, bead mimid-hehk.266) the same.
 //!
 //! Oracles: the bead's description and note §6 for what each command
 //! must have done when it returns; the daemon's sockets as a client sees
@@ -416,6 +417,43 @@ async fn only_the_operator_token_on_the_loopback_listener_is_let_in() {
         .unwrap()
         .status();
     assert!(!status.is_success(), "{status}");
+    // The status request has the same one check (bead mimid-hehk.266):
+    // refused for each wrong identity, and absent from the TLS listener.
+    let status_at = |base: &str| format!("{base}/mimid/users/status");
+    let get_status = |credential: Option<String>| {
+        let mut request = plain.get(status_at(&daemon.base()));
+        if let Some(credential) = credential {
+            request = request.bearer_auth(credential);
+        }
+        async move {
+            let answer = request.send().await.unwrap();
+            (answer.status().as_u16(), answer.text().await.unwrap())
+        }
+    };
+    for credential in [
+        None,
+        Some("not-the-token".to_owned()),
+        Some(passwords[0].clone()),
+        Some(passwords[1].clone()),
+    ] {
+        let (status, body) = get_status(credential).await;
+        assert_eq!(status, 401, "{body}");
+        assert!(!body.contains("not_running"), "{body}");
+    }
+    let tls_status = https
+        .get(status_at(&format!("https://localhost:{port}")))
+        .bearer_auth(daemon.token().trim())
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(!tls_status.is_success(), "{tls_status}");
+    let (status, body) = get_status(Some(daemon.token().trim().to_owned())).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({ "not_running": [] })
+    );
     // None of them disabled alice.
     assert_eq!(session_status(&daemon.base(), &passwords[0]).await, 200);
     // The operator token on the loopback listener is let in; a malformed
