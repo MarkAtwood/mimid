@@ -154,6 +154,19 @@ fn has_message(store: &Store, sender: &str, body: &str) -> bool {
         .any(|m| m.body == body && m.sender == Sender::User(sender.to_owned()))
 }
 
+/// Waits until `store`'s catalogue holds a `Member` sighting of `uri`:
+/// the sync that first sees the user in a discoverable room records one
+/// (room-catalogue.md §3.1), before or after the join that put them
+/// there returns, and after it no sighting is coming (bead
+/// mimid-hehk.268).
+async fn member_sighted(store: &Store, uri: &str) {
+    until_store("a Member sighting of the room", store, |s| {
+        s.catalogue_room(uri)
+            .is_some_and(|e| e.sightings.iter().any(|s| s.kind == SightingKind::Member))
+    })
+    .await;
+}
+
 /// What `dump state` says of `running`'s database: the outbox by kind,
 /// and the groups the agent has joined.
 fn dumped(running: &Running) -> Value {
@@ -349,9 +362,13 @@ async fn a_room_that_refuses_leaves_nothing_joined() {
 
 /// A room bob only typed: he looks it up, which records it with a
 /// `Requested` sighting (bead mimid-7n7n.41.17), and joins it as he
-/// would a room he was shown. A room he joins without looking it up
-/// first is recorded the same way once the join succeeds (decision
-/// mimid-1wgh.339 item 3; bead mimid-7n7n.41.18).
+/// would a room he was shown, which adds no sighting of its own. A room
+/// he joins without looking it up first is recorded the same way once
+/// the join succeeds (decision mimid-1wgh.339 item 3; bead
+/// mimid-7n7n.41.18). The sync after each join adds the `Member`
+/// sighting every discoverable room bob is in gets (room-catalogue.md
+/// §3.1), whenever it runs, so the test waits for that sighting before
+/// it counts them (bead mimid-hehk.268).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_room_from_a_requested_sighting_joins_the_same_way() {
     let dir = tempfile::tempdir().unwrap();
@@ -363,14 +380,19 @@ async fn a_room_from_a_requested_sighting_joins_the_same_way() {
     let unseen = create(&alice, "Never shown", true).await;
 
     let entry = bob.store.lookup_room(&typed, false).await.unwrap();
+    // The kinds of `uri`'s sightings, by kind: sightings are kept by
+    // time, and the sync's `Member` may fall in the look-up's second.
     let kinds = |uri: &str| -> Vec<SightingKind> {
-        bob.store
+        let mut kinds: Vec<SightingKind> = bob
+            .store
             .catalogue_room(uri)
             .unwrap()
             .sightings
             .iter()
             .map(|s| s.kind)
-            .collect()
+            .collect();
+        kinds.sort();
+        kinds
     };
     assert_eq!(kinds(&typed), [SightingKind::Requested]);
     assert!(!entry.joined);
@@ -378,15 +400,20 @@ async fn a_room_from_a_requested_sighting_joins_the_same_way() {
         .join_catalogue_room(&typed.replacen("mimi://", "MIMI://", 1))
         .await
         .unwrap();
+    member_sighted(&bob.store, &typed).await;
     assert_eq!(
         kinds(&typed),
-        [SightingKind::Requested],
+        [SightingKind::Member, SightingKind::Requested],
         "no second sighting"
     );
 
     assert!(bob.store.catalogue_room(&unseen).is_none());
     bob.store.join_catalogue_room(&unseen).await.unwrap();
-    assert_eq!(kinds(&unseen), [SightingKind::Requested]);
+    member_sighted(&bob.store, &unseen).await;
+    assert_eq!(
+        kinds(&unseen),
+        [SightingKind::Member, SightingKind::Requested]
+    );
 
     for room in [&typed, &unseen] {
         until_store("bob's record of the room", &bob.store, |s| {
