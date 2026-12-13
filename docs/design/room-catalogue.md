@@ -298,19 +298,21 @@ A blocked sender's messages are dropped before they are stored
   invite whose Welcome could not be read has no room URI and makes no
   sighting.
 - **Lapsed.** An invite that leaves the agent without being accepted or
-  declined. Today nothing does that: the agent keeps a pending invite
-  until one of the two (the `invites` vector in
-  crates/mimid-agent-core/src/state.rs is removed from only by
-  `decline_invite` and `join`). The one case that comes close is
-  `Store::accept_invite` failing for good, when `Agent::join` cannot use
-  the Welcome; that makes a sighting of kind `Lapsed` and the invite
-  stays as it is. If invites ever expire, the expiry makes the same
-  sighting.
+  declined. Only `Store::accept_invite` failing for good, when
+  `Agent::join` cannot use the Welcome, makes a sighting of kind
+  `Lapsed`, and the invite stays as it is. Two other ways an invite
+  leaves the agent make no sighting today: a Welcome that fails staging
+  for good is discarded (bead mimid-hehk.279), and the oldest invite
+  from a non-contact is evicted to keep a new one when
+  `MAX_PENDING_INVITES` are pending (bead mimid-hehk.318). If invites
+  ever expire, the expiry makes a `Lapsed` sighting.
 
 An invite past the agent's `MAX_PENDING_INVITES`
-(crates/mimid-agent-core/src/state.rs; bead mimid-hehk.8) is refused
-with a Problem before it is kept, so it never becomes pending and makes
-no sighting.
+(crates/mimid-agent-core/src/state.rs; bead mimid-hehk.8) evicts the
+oldest pending invite whose inviter shares no room with the user, with a
+Problem naming it (bead mimid-hehk.318). When every pending invite is
+from such a contact, the new one is refused with a Problem before it is
+kept, so it never becomes pending and makes no sighting.
 
 A refused invite (the invite policy refused it, `Invite::refused`)
 stays pending, so it is not yet a sighting; it becomes one when the user

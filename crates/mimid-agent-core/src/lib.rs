@@ -130,10 +130,19 @@
 //!   receive ends, and each save writes the whole list.
 //! - A device keeps at most [`MAX_PENDING_INVITES`] Welcomes for
 //!   [`Agent::join`], pending invites and Welcomes waiting for their tree
-//!   together: past it a new invite is an [`Event::Problem`] and is not
-//!   kept, so invites from strangers that the user leaves pending can
-//!   shut out a wanted one until the user joins or declines some (bead
-//!   mimid-hehk.8). An invite's Welcome and tree are written to their own
+//!   together: past it a new Welcome evicts the oldest Welcome waiting
+//!   for its tree, else the oldest pending invite whose inviter is not a
+//!   contact (in no room this device is in), with an [`Event::Problem`]
+//!   naming it, its held messages deleted with it (bead mimid-hehk.318).
+//!   A Welcome waiting for its tree goes first because its inviter cannot
+//!   be read yet, so a contact's can go that way. When every pending
+//!   invite is a contact's, the new one is an [`Event::Problem`] and is
+//!   not kept, until the user joins or declines some (bead
+//!   mimid-hehk.8). A user who shares a room is a contact: a stranger
+//!   who once shared one with the user, or a contact who no longer
+//!   does, is weighed by the rooms of now. Choosing which invite to
+//!   evict stages every pending Welcome once, kept for
+//!   [`Agent::invite_details`]. An invite's Welcome and tree are written to their own
 //!   table once, not with every save; the tree is read back from there
 //!   when the invite is staged or joined (bead mimid-hehk.274), but every
 //!   pending Welcome is held in memory too, up to a live-stream message's

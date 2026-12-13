@@ -484,9 +484,11 @@ async fn a_pending_invite_is_not_written_with_every_message() {
 }
 
 /// An agent keeps at most `MAX_PENDING_INVITES` pending invites: the one
-/// that reaches the limit is taken, and the one past it is refused with
-/// a Problem and not kept, so the invites already pending stay as they
-/// were (bead mimid-hehk.8).
+/// that reaches the limit is taken, and the one past it takes the place
+/// of the oldest invite from a non-contact, here the first given by
+/// hand, whose Welcome no group has, with a Problem (bead mimid-hehk.8;
+/// bead mimid-hehk.318 for the eviction, which tests/welcome_room.rs
+/// covers with real invites).
 ///
 /// bob's row is given all but one of the limit's invites by hand while
 /// his agent is closed (Welcomes no group has, which only count), in the
@@ -494,7 +496,7 @@ async fn a_pending_invite_is_not_written_with_every_message() {
 /// its next start. Oracle: the events of bob's polls and his list of
 /// invites.
 #[tokio::test]
-async fn invites_past_the_limit_are_refused() {
+async fn an_invite_past_the_limit_evicts_the_oldest() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = device(&server, ALICE, dir.path(), "alice").await;
@@ -527,31 +529,44 @@ async fn invites_past_the_limit_are_refused() {
     assert_eq!(bob.invites().len(), MAX_PENDING_INVITES);
     assert!(bob.invites().iter().any(|invite| invite.number == at_limit));
 
-    let past = alice
+    let past_room = alice
         .host_room(&HostOptions::named("past-limit"))
         .await
         .unwrap();
-    alice.invite(&past, BOB).await.unwrap();
+    alice.invite(&past_room, BOB).await.unwrap();
     let mut changed = server.changed();
-    let refused = loop {
+    let events = loop {
         let events = bob.poll().await.unwrap();
-        if let Some(event) = events
+        if events
             .iter()
-            .find(|event| matches!(event, Event::Problem { .. } | Event::InviteArrived { .. }))
+            .any(|event| matches!(event, Event::Problem { .. } | Event::InviteArrived { .. }))
         {
-            break event.clone();
+            break events;
         }
         if events.is_empty() {
             let stream = bob.stream_wake();
             look_again("the invite past the limit", &mut changed, Some(&stream)).await;
         }
     };
-    match refused {
-        Event::Problem { description, .. } => {
-            assert!(description.contains("pending invites"), "{description}")
-        }
-        other => panic!("the invite past the limit was taken: {other:?}"),
-    }
-    assert_eq!(bob.invites().len(), MAX_PENDING_INVITES);
-    assert!(bob.invites().iter().any(|invite| invite.number == at_limit));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Problem { description, .. } if description.contains("invite 1 ")
+        )),
+        "the oldest invite's eviction is told: {events:?}"
+    );
+    let past = events
+        .iter()
+        .find_map(|event| match event {
+            Event::InviteArrived { number } => Some(*number),
+            _ => None,
+        })
+        .expect("the invite past the limit is kept");
+    let numbers: Vec<u64> = bob.invites().iter().map(|invite| invite.number).collect();
+    assert_eq!(numbers.len(), MAX_PENDING_INVITES);
+    assert!(!numbers.contains(&1), "{numbers:?}");
+    assert!(
+        numbers.contains(&at_limit) && numbers.contains(&past),
+        "{numbers:?}"
+    );
 }
