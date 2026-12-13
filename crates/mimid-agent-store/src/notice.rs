@@ -41,6 +41,9 @@
 //!   another of the user's devices gave the same contact; raised once,
 //!   on the device whose name lost ([`crate::self_state::migrate`];
 //!   decisions mimid-1wgh.238, mimid-1wgh.256).
+//! - The text-too-long notice: a received message's text, or its edit's,
+//!   was past [`crate::content::MAX_RECEIVED_TEXT_LEN`] and was not kept
+//!   (decision mimid-1wgh.381).
 //!
 //! The notices that the provider cannot be reached, and that it is back,
 //! are [`crate::reachability`]'s: the sync loop makes them, not a journal
@@ -49,7 +52,8 @@
 //! # Where a notice goes
 //!
 //! A notice about one room (the removal notice, the lost-messages
-//! notice, the change-refused notice) goes into that room. Every other
+//! notice, the change-refused notice, the text-too-long notice) goes
+//! into that room. Every other
 //! kind is about the account, this agent or a person
 //! ([`NoticeKind::is_account_level`]; decision mimid-1wgh.202, Mark's
 //! B): it is stored once, however many rooms its event came from, keyed
@@ -581,6 +585,36 @@ pub fn change_refused_notice(
     )
 }
 
+/// The [`MessageRef`] of the notice that the text of the version of a
+/// message in `room` whose MIMI message ID is `version` (hex) was too
+/// long to keep: the first 10 octets of SHA-256 over a label and the
+/// parts, each ended by a NUL. INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.381).
+#[must_use]
+pub fn too_long_notice_ref(room: &str, version: &str) -> MessageRef {
+    hashed_ref(&["mimid text-too-long notice", room, version])
+}
+
+/// The text of the notice that `name` sent a message, or an edit of one
+/// when `edit`, whose text of `octets` octets was past
+/// [`crate::content::MAX_RECEIVED_TEXT_LEN`] and was not kept (decision
+/// mimid-1wgh.381). The size is in KiB, rounded up, so a text one octet
+/// past the limit never reads as at it.
+#[must_use]
+pub fn too_long_notice(name: &str, octets: u64, edit: bool) -> String {
+    let what = if edit {
+        "an edit of a message"
+    } else {
+        "a message"
+    };
+    format!(
+        "Notice from your mimid agent: {name} sent {what} of {} KiB, too long to show here \
+         (the most kept is {} KiB); its text was not kept.",
+        octets.div_ceil(1024),
+        crate::content::MAX_RECEIVED_TEXT_LEN / 1024
+    )
+}
+
 /// Whether an agent's notice keyed `reference` is in any room or in the
 /// system Chat, or was deleted from one since the last acknowledgement,
 /// a system Chat deleted since included.
@@ -634,6 +668,7 @@ pub(crate) fn agent_notice(
         sender_client: None,
         sender_trust: None,
         notice: Some(kind),
+        withheld: None,
         expiry: Default::default(),
         read_at: None,
         delivery: Delivery::Delivered,
@@ -710,6 +745,58 @@ impl Store {
         ));
         changes.push(Change::MessageAdded(key));
         true
+    }
+
+    /// Stores in room `room` (URI `uri`) the notice that message
+    /// `message` from `sender` is kept without its text of `octets`
+    /// octets, the text of its version `version` (an edit when `edit`),
+    /// unless that notice is there already or was deleted from it: a
+    /// delivery again stores none (decision mimid-1wgh.381).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_too_long_notice(
+        &self,
+        state: &mut State,
+        room: &Key,
+        uri: &str,
+        message: &Key,
+        version: &mimi_content::MessageId,
+        sender: &str,
+        octets: u64,
+        edit: bool,
+        changes: &mut Vec<Change>,
+    ) {
+        let reference = too_long_notice_ref(uri, &crate::blobs::hex(&version.0));
+        if state.message_of_ref(room, &reference).is_some() || state.is_deleted(room, &reference) {
+            return;
+        }
+        let name = state
+            .person_of_user(sender)
+            .and_then(|person| state.people.get(person))
+            .and_then(|p| p.display_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| sender.to_owned());
+        tracing::info!(
+            name: "store_text_too_long",
+            room_id = %uri,
+            octets = octets,
+            "a received text too long to keep is not kept"
+        );
+        let at = now_ms();
+        let key = self.mint();
+        let seq = state.take_seq();
+        state.insert_message(agent_notice(
+            key.clone(),
+            room.clone(),
+            seq,
+            at,
+            &reference,
+            too_long_notice(&name, octets, edit),
+            NoticeKind::TextTooLong {
+                message: message.clone(),
+                octets,
+            },
+        ));
+        changes.push(Change::MessageAdded(key));
     }
 
     /// The system Chat, if there is one now (bead mimid-7n7n.28, step 2).

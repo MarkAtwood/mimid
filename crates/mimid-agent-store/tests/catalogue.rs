@@ -128,6 +128,7 @@ fn message(key: &str, room: &str, body: &str) -> Message {
         sender_client: None,
         sender_trust: None,
         notice: None,
+        withheld: None,
         expiry: Default::default(),
         read_at: None,
         delivery: Default::default(),

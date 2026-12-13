@@ -1363,6 +1363,7 @@ impl Store {
             sender_client: None,
             sender_trust: None,
             notice: Some(kind),
+            withheld: None,
             expiry: Default::default(),
             read_at: None,
             delivery: Delivery::Delivered,
@@ -1939,8 +1940,18 @@ impl Store {
         // phase.
         let parts = attachments::attachment_parts(&received);
         let calls = calls_of(&received, report);
-        let text = match received.text.clone() {
-            Some(text) => text,
+        // A text past the receive limit is never cut, and not copied into
+        // the record: the record keeps its size and the room gets one
+        // notice (decision mimid-1wgh.381).
+        let withheld = received
+            .text
+            .as_ref()
+            .map(String::len)
+            .filter(|&len| len > crate::content::MAX_RECEIVED_TEXT_LEN)
+            .map(|len| len as u64);
+        let text = match &received.text {
+            Some(_) if withheld.is_some() => String::new(),
+            Some(text) => text.clone(),
             None if !parts.is_empty() || !calls.is_empty() => String::new(),
             None => {
                 report.skipped.push(format!(
@@ -2014,7 +2025,7 @@ impl Store {
         );
         state.insert_message(Message {
             key: key.clone(),
-            room,
+            room: room.clone(),
             seq,
             sender: Sender::User(received.sender.clone()),
             mimi_id: Some(Octets(received.message_id.0)),
@@ -2038,12 +2049,26 @@ impl Store {
             sender_client,
             sender_trust,
             notice: None,
+            withheld,
             expiry,
             read_at: read_on_arrival,
             delivery: Delivery::Delivered,
             ext: BTreeMap::new(),
         });
         changes.push(Change::MessageAdded(key.clone()));
+        if let Some(octets) = withheld {
+            self.store_too_long_notice(
+                &mut state,
+                &room,
+                &received.room,
+                &key,
+                &received.message_id,
+                &received.sender,
+                octets,
+                false,
+                changes,
+            );
+        }
         keep_for_retry(&mut state, &key, &received.room, retry, report);
         report.messages += 1;
         if expiring {
