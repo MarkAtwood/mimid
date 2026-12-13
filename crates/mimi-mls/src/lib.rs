@@ -101,7 +101,13 @@
 //!   leaves it usable. This relies on the openmls fork, whose
 //!   `StagedWelcome::into_group` deletes the KeyPackage once the group is
 //!   stored; upstream OpenMLS deletes it as soon as it decrypts the Welcome
-//!   (bead mimid-1wgh.4.73). Last-resort KeyPackages are never deleted.
+//!   (bead mimid-1wgh.4.73). The fork keeps a KeyPackage at a join only
+//!   if it carries OpenMLS's pre-standard last-resort extension, which
+//!   mimid never sets, so a join deletes a last-resort KeyPackage too
+//!   (bug mimid-hehk.313). Apart from a join, nothing deletes a
+//!   KeyPackage's private keys but [`Store::delete_key_package`], which
+//!   the caller calls for those it judges unusable ([`Store::key_packages`]
+//!   lists them with their `not_after`; bead mimid-hehk.285).
 //! - The `app_components` list in each LeafNode names mimid's built-in
 //!   components, `last_resort_key_package` (0x0004), protocol-07's
 //!   `frank_aad` (0x0020), the MIMI components 0x0021 to 0x0029 and
@@ -167,7 +173,7 @@ mod x509_tests;
 
 pub use identity::{Identity, KeyPackageKind};
 pub use mls_didwebvh;
-pub use store::Store;
+pub use store::{Store, StoredKeyPackage};
 pub use tls_codec;
 
 /// The boxed underlying cause carried by [`Error`] variants.

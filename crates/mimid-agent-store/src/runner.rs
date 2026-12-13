@@ -11,7 +11,10 @@
 //!   the outcome to the caller's [`AfterSync`] hook, if any, and tops the
 //!   KeyPackages up ([`Store::top_up_key_packages`]): it lists them only
 //!   when the provider's notice says they changed or the last top-up
-//!   ended short, and publishes without the agent's lock. A self-room
+//!   ended short, and publishes without the agent's lock. When the sync
+//!   succeeded it then deletes the private keys of KeyPackages whose
+//!   lifetime ended before the sync began and that no pending invite
+//!   names ([`Store::forget_expired_key_packages`]; bead mimid-hehk.285). A self-room
 //!   snapshot that falls due before the next turn wakes it at its
 //!   deadline ([`Store::snapshot_wait`]; [`crate::self_state::snapshot`]),
 //!   unless sending into the self room is paused (decision
@@ -486,6 +489,33 @@ impl Store {
         }
     }
 
+    /// Deletes the private keys of the agent's KeyPackages whose lifetime
+    /// ended and that no pending invite names
+    /// (`Agent::forget_expired_key_packages`; bead mimid-hehk.285), given
+    /// that a sync begun at `caught_up_at` (seconds since the Unix epoch)
+    /// succeeded. A failure is logged, and the next round tries again.
+    pub async fn forget_expired_key_packages(&self, caught_up_at: u64) {
+        match self
+            .agent
+            .lock()
+            .await
+            .forget_expired_key_packages(caught_up_at)
+            .await
+        {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(
+                name: "agent_key_packages_expired",
+                count,
+                "private keys of expired KeyPackages deleted"
+            ),
+            Err(error) => tracing::warn!(
+                name: "agent_key_packages_expiry_failed",
+                error = &error as &dyn std::error::Error,
+                "deleting the private keys of expired KeyPackages failed"
+            ),
+        }
+    }
+
     /// Publishes `wanted` KeyPackages one at a time, minted and recorded
     /// under the agent and sent without it, as
     /// [`Store::top_up_key_packages`] does: how many were published, and
@@ -587,6 +617,7 @@ async fn sync_loop(
         if let Some(hook) = hooks.before_sync.as_mut() {
             hook.before_sync(&store).await;
         }
+        let began = crate::sync::now_ms() / 1000;
         let outcome = store.sync().await;
         match &outcome {
             Ok(report) => log_report(report),
@@ -605,6 +636,9 @@ async fn sync_loop(
             hook.after_sync(&store, outcome.as_ref()).await;
         }
         store.top_up_key_packages(key_packages).await;
+        if outcome.is_ok() {
+            store.forget_expired_key_packages(began).await;
+        }
         store.round_finished(outcome.as_ref());
         // A self-room snapshot due sooner than the next turn is sent by
         // the sync at its deadline (crate::self_state::snapshot), and so

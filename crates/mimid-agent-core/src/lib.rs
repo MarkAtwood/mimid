@@ -156,6 +156,16 @@
 //!   KeyPackage key lost after its invite was staged is noticed at
 //!   [`Agent::join`], which stages the Welcome afresh, and not in the
 //!   details.
+//! - A KeyPackage's private keys stay until a join consumes them or,
+//!   once its lifetime has ended (84 days, mimi-mls's) and
+//!   [`KEY_PACKAGE_EXPIRY_MARGIN`] more has passed,
+//!   [`Agent::forget_expired_key_packages`] deletes them, which
+//!   mimid-agent-store's runner asks for after each sync that succeeds
+//!   (bead mimid-hehk.285). Until then the keys of KeyPackages handed out
+//!   to peers that never sent a Welcome pile up, as many as are claimed
+//!   in one lifetime. One a pending invite's Welcome names is kept while
+//!   the invite is. Deleting trusts that a sync that succeeded received
+//!   every Welcome the hub took before the sync began.
 //! - Proposals a hub's operator dropped (decision mimid-1wgh.378) are
 //!   discarded only after a Commit of this device's that includes them is
 //!   refused: the agent then asks the hub for the epoch's pending
@@ -312,10 +322,10 @@ pub use agent::DeliveryHook;
 pub use agent::FailPoint;
 pub use agent::{
     Agent, AgentConfig, ContentOptions, Declined, Device, DidWebvhApplied, Event, ForgottenDevice,
-    HostOptions, IdentityAccepted, InviteDetails, LEAVE_COMMIT_STAGGER, MAX_NOTE_LEN,
-    MAX_REACTION_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, NotSent, OutgoingAttachment,
-    OwnRoomsJoined, PendingInvite, ReceivedMessage, ReportOutcome, ReportedMessage, RoomInfo, Sent,
-    UploadedAttachment,
+    HostOptions, IdentityAccepted, InviteDetails, KEY_PACKAGE_EXPIRY_MARGIN, LEAVE_COMMIT_STAGGER,
+    MAX_NOTE_LEN, MAX_REACTION_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, NotSent,
+    OutgoingAttachment, OwnRoomsJoined, PendingInvite, ReceivedMessage, ReportOutcome,
+    ReportedMessage, RoomInfo, Sent, UploadedAttachment,
 };
 pub use binding::SenderBinding;
 pub use call_signal::{CallSignal, SignalKind};
