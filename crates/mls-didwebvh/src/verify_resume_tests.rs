@@ -211,3 +211,35 @@ fn resuming_at_any_split_point_equals_full_verification() {
         assert_resuming_equals_full(&format!("generated {case}"), &credential, &splits);
     }
 }
+
+/// Bead mimid-hehk.328: a real log is weighed by what its verification
+/// built, a few times its length, not the 128 times its length a cache
+/// assumed for any log; a prefix grows with every entry's document. The
+/// documents' sizes, measured with a counting allocator, are in
+/// `crate::memory`'s tests and module notes.
+#[test]
+fn a_real_logs_memory_is_a_few_times_its_length() {
+    let one = controller_log(41, 1).credential().expect("credential");
+    let length = one.did_log().len();
+    let log = verify_credential(&one).expect("verifies");
+    let size = log.memory_size();
+    assert!(
+        (length / 2..length * 8).contains(&size),
+        "{size} octets for a log of {length}"
+    );
+    let first = prefix_of(&one).memory_size();
+    assert!(first >= size / 2, "{first} for one entry beside {size}");
+
+    let five = controller_log(41, 5).credential().expect("credential");
+    let grown = prefix_of(&five).memory_size();
+    assert!(
+        grown > 3 * first,
+        "{grown} for five entries, {first} for one"
+    );
+    // The head's document only: about one entry's.
+    let head = verify_credential(&five).expect("verifies").memory_size();
+    assert!(
+        head < 2 * size,
+        "{head} for the head of five, {size} of one"
+    );
+}

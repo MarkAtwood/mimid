@@ -457,7 +457,7 @@ async fn json_log_format_writes_named_events() {
         .collect();
     // The did:webvh log cache's share, sized at start from the host's
     // available memory: a quarter of it (beads mimid-hehk.289,
-    // mimid-hehk.321).
+    // mimid-hehk.321, mimid-hehk.328).
     let sized = lines
         .iter()
         .find(|line| line["event"] == "did_webvh_cache_sized")

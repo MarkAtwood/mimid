@@ -13,6 +13,7 @@ use mimid_telemetry::refusals::Refusal;
 use mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
 use mls_didwebvh::{
     CodePoints, DidWebvhCredential, PublicKey, Resumption, VerifiedLog, verify_credential,
+    verify_credential_from,
 };
 use openmls::prelude::{Credential, CredentialType};
 
@@ -405,23 +406,20 @@ fn credentials(name: &str, count: usize) -> Vec<Credential> {
 }
 
 /// Bead mimid-hehk.321: the cache holds what fits its share of the
-/// available memory, each log counted as its credential's length times
-/// [`LOG_MEMORY_FACTOR`](super::cache::LOG_MEMORY_FACTOR). With logs far
-/// smaller than the largest, 1000 held logs and a burst of 300 that no
-/// group holds all stay cached, where the ceiling of bead
-/// mimid-hehk.289 (a quarter of the available memory over 16 MiB a log,
-/// never below 256) kept 256 for any host with under 16 GiB available.
-/// Less memory available evicts the logs no group holds first, then the
-/// held ones, down to the share, and never below the floor. Bead
-/// mimid-hehk.289: a burst of logs no group holds never evicts a held
-/// one, so a Commit's walk over the leaves verifies none again.
+/// available memory, each log weighed by what it takes (bead
+/// mimid-hehk.328). 1000 held logs and a burst of 300 that no group
+/// holds all stay cached, where the ceiling of bead mimid-hehk.289 (a
+/// quarter of the available memory over 16 MiB a log, never below 256)
+/// kept 256 for any host with under 16 GiB available. Less memory
+/// available evicts the logs no group holds first, then the held ones,
+/// down to the share, below the floor if need be (bead mimid-hehk.328).
+/// Bead mimid-hehk.289: a burst of logs no group holds never evicts a
+/// held one, so a Commit's walk over the leaves verifies none again.
 #[test]
 fn the_cache_holds_what_fits_its_share_of_available_memory() {
-    use super::cache::{Holding, LOG_CACHE_FLOOR, LOG_MEMORY_FACTOR, LogCache};
-    let cache: &'static LogCache = Box::leak(Box::new(LogCache::new(
-        LOG_CACHE_FLOOR,
-        super::cache::PREFIX_CACHE_CAPACITY,
-    )));
+    use super::cache::{Holding, LOG_CACHE_FLOOR, LogCache};
+    // No prefixes: this test is about the logs.
+    let cache: &'static LogCache = Box::leak(Box::new(LogCache::new(LOG_CACHE_FLOOR, 0)));
     let verify = |credential: &Credential| {
         cache
             .verify(CP, credential)
@@ -431,7 +429,7 @@ fn the_cache_holds_what_fits_its_share_of_available_memory() {
     let octets = |credentials: &[Credential]| -> usize {
         credentials
             .iter()
-            .map(|c| c.serialized_content().len() * LOG_MEMORY_FACTOR)
+            .map(|c| cache.weight(c.serialized_content()).expect("cached"))
             .sum()
     };
     let cached = |credentials: &[Credential]| {
@@ -445,10 +443,7 @@ fn the_cache_holds_what_fits_its_share_of_available_memory() {
     let room = credentials("cache-octets-room", 1000);
     // A burst of logs no group holds (KeyPackages, refused joins).
     let burst = credentials("cache-octets-burst", 300);
-    let (room_octets, burst_octets) = (octets(&room), octets(&burst));
-    let share = room_octets + burst_octets;
-    assert!(share < 1 << 30, "far below 16 GiB / 4: {share}");
-    assert_eq!(cache.set_memory(4 * share as u64), share);
+    cache.set_memory(u64::MAX);
     let mut held = Holding::new(cache);
     held.set(CP, room.iter());
     room.iter().for_each(verify);
@@ -461,6 +456,10 @@ fn the_cache_holds_what_fits_its_share_of_available_memory() {
             "held log {n} was verified again"
         );
     }
+    let (room_octets, burst_octets) = (octets(&room), octets(&burst));
+    let share = room_octets + burst_octets;
+    assert!(share < 1 << 30, "far below 16 GiB / 4: {share}");
+    assert_eq!(cache.set_memory(4 * share as u64), share);
     assert_eq!(cache.len(), 1300, "everything fits the share");
     assert_eq!(cache.octets(), share);
 
@@ -479,14 +478,190 @@ fn the_cache_holds_what_fits_its_share_of_available_memory() {
     assert_eq!(cached(&burst), 0);
     assert!((LOG_CACHE_FLOOR..=500).contains(&cached(&room)));
 
-    // No memory at all: the floor is kept, the most recently used.
+    // A share smaller than the floor's logs: the share wins, and the most
+    // recently used are kept.
+    let share = room_octets / 1000 * 10;
+    cache.set_memory(4 * share as u64);
+    assert!(cache.octets() <= share, "{} > {share}", cache.octets());
+    assert!((1..LOG_CACHE_FLOOR).contains(&cache.len()));
+    assert!(cache.contains(room[999].serialized_content()));
+
+    // No memory at all: nothing is kept.
     cache.set_memory(0);
-    assert_eq!(cache.len(), LOG_CACHE_FLOOR);
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.octets(), 0);
+}
+
+/// A log whose DID document lists `aliases` `alsoKnownAs` entries, as
+/// large as a hostile peer cares to make it, named `{name}`.
+fn large_log(name: &str, aliases: usize) -> DidWebvhCredential {
+    let signer = UpdateKey::from_seed(&[150; 32]);
+    let also_known_as: Vec<String> = (0..aliases).map(|n| format!("x:{n}")).collect();
+    DidLog::create_also_known_as(
+        "example.com",
+        name,
+        "2026-11-20T09:00:00Z",
+        &Parameters {
+            update_keys: Some(vec![signer.multikey()]),
+            next_key_hashes: None,
+        },
+        &signer,
+        &[[1; 32]],
+        &also_known_as,
+    )
+    .expect("log")
+    .credential()
+    .expect("credential")
+}
+
+/// Bead mimid-hehk.328: the memory share wins over [`LOG_CACHE_FLOOR`]:
+/// large logs, far fewer than the floor, never weigh more than the
+/// share, where the floor kept every one of them whatever the share.
+/// The share holds a few of these logs with their prefixes.
+///
+/// [`LOG_CACHE_FLOOR`]: super::cache::LOG_CACHE_FLOOR
+#[test]
+fn hostile_large_logs_never_push_the_weight_past_the_share() {
+    use super::cache::{LOG_CACHE_FLOOR, LogCache, PREFIX_CACHE_CAPACITY};
+    let logs: Vec<DidWebvhCredential> = (0..12)
+        .map(|n| large_log(&format!("cache-hostile-{n}"), 4000))
+        .collect();
+    let one = verify_credential(&logs[0]).expect("verifies").memory_size()
+        + verify_credential_from(None, &logs[0])
+            .prefix
+            .expect("prefix")
+            .memory_size();
+    assert!(one > 100_000, "a large log: {one}");
+    let share = 3 * one + one / 2;
+    let cache = LogCache::new(LOG_CACHE_FLOOR, PREFIX_CACHE_CAPACITY);
+    cache.set_memory(4 * share as u64);
+    for log in &logs {
+        verify_in(&cache, log).1.expect("verifies");
+        assert!(cache.octets() <= share, "{} > {share}", cache.octets());
+    }
     assert!(
-        room[1000 - LOG_CACHE_FLOOR..]
-            .iter()
-            .all(|c| cache.contains(c.serialized_content()))
+        (1..12).contains(&cache.len()),
+        "{} logs of {LOG_CACHE_FLOOR}",
+        cache.len()
     );
+    assert!(cache.contains(&logs[11].encode().expect("encode")));
+}
+
+/// Bead mimid-hehk.328: the cached prefixes weigh against the same share
+/// as the logs: a share the log fits and the log with its prefix does
+/// not keeps the log and gives up the prefix, which used to be counted
+/// against [`PREFIX_CACHE_CAPACITY`] only.
+///
+/// [`PREFIX_CACHE_CAPACITY`]: super::cache::PREFIX_CACHE_CAPACITY
+#[test]
+fn prefixes_weigh_against_the_share() {
+    use super::cache::{LOG_CACHE_FLOOR, LogCache, PREFIX_CACHE_CAPACITY};
+    let logs = versions("cache-prefix-weigh", 151, 4);
+    let cache = LogCache::new(LOG_CACHE_FLOOR, PREFIX_CACHE_CAPACITY);
+    cache.set_memory(u64::MAX);
+    let (content, _) = verify_in(&cache, &logs[3]);
+    let log = cache.weight(&content).expect("cached");
+    let prefix = verify_credential_from(None, &logs[3])
+        .prefix
+        .expect("prefix")
+        .memory_size();
+    assert_eq!(cache.prefixes(), 1);
+    assert!(
+        cache.octets() >= log + prefix,
+        "{} < {log} + {prefix}",
+        cache.octets()
+    );
+
+    let cache = LogCache::new(LOG_CACHE_FLOOR, PREFIX_CACHE_CAPACITY);
+    let share = log + prefix / 2;
+    cache.set_memory(4 * share as u64);
+    verify_in(&cache, &logs[3]).1.expect("verifies");
+    assert!(cache.octets() <= share, "{} > {share}", cache.octets());
+    assert_eq!((cache.len(), cache.prefixes()), (1, 0));
+}
+
+/// Bead mimid-hehk.328: a log is weighed by what it takes, not by the
+/// most a log of its length could take (128 times its length, bead
+/// mimid-hehk.321): a real log weighs a few times its credential.
+#[test]
+fn a_real_log_weighs_far_less_than_128_times_its_length() {
+    let cache = super::LogCache::new(4, 0);
+    cache.set_memory(u64::MAX);
+    let (content, _) = verify_in(&cache, &versions("cache-real-weight", 152, 1)[0]);
+    let weight = cache.weight(&content).expect("cached");
+    assert!(
+        weight * 10 < content.len() * 128,
+        "{weight} octets for a credential of {}",
+        content.len()
+    );
+}
+
+/// Bead mimid-hehk.328: the cache reads the memory available when it is
+/// about to grow, at most once a second, and follows what it reads; a
+/// hit reads nothing, and a read that gives nothing keeps the share. The
+/// clock is the test's, moved by hand.
+#[test]
+fn growth_reads_the_memory_available_at_most_once_a_second() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    // 0 stands for a read that gives nothing.
+    let available = Arc::new(AtomicU64::new(u64::MAX));
+    let millis = Arc::new(AtomicU64::new(0));
+    let start = Instant::now();
+    let cache = super::LogCache::new(super::cache::LOG_CACHE_FLOOR, 0);
+    let share = cache.set_memory_source(
+        Box::new({
+            let (reads, available) = (Arc::clone(&reads), Arc::clone(&available));
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Some(available.load(Ordering::SeqCst)).filter(|&a| a > 0)
+            }
+        }),
+        Box::new({
+            let millis = Arc::clone(&millis);
+            move || start + Duration::from_millis(millis.load(Ordering::SeqCst))
+        }),
+    );
+    assert!(share.is_some());
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "read once when set");
+
+    let logs = credentials("cache-reread", 8);
+    let verify = |n: usize| {
+        cache
+            .verify(CP, &logs[n])
+            .expect("verifies")
+            .expect("did_webvh");
+    };
+    // A burst within the second reads nothing more.
+    (0..3).for_each(verify);
+    millis.store(999, Ordering::SeqCst);
+    verify(3);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.len(), 4);
+
+    // A second on, the next log read again, and the share it gave holds
+    // about two logs.
+    let two = 2 * cache.weight(logs[0].serialized_content()).expect("cached") + 1;
+    available.store(4 * two as u64, Ordering::SeqCst);
+    millis.store(1999, Ordering::SeqCst);
+    verify(4);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(cache.octets() <= two, "{} > {two}", cache.octets());
+    assert_eq!(cache.len(), 2);
+
+    // A hit is not growth, however late.
+    millis.store(10_000, Ordering::SeqCst);
+    verify(4);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+    // A read that gives nothing keeps the share.
+    available.store(0, Ordering::SeqCst);
+    (5..8).for_each(verify);
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert_eq!(cache.len(), 2);
 }
 
 /// A Member and an Observer hold their tree's did_webvh credentials from
@@ -526,8 +701,7 @@ fn groups_hold_their_leaves_logs_while_they_live() {
 /// malformed line gives `None`.
 #[test]
 fn the_share_comes_from_available_memory() {
-    use super::cache::{LOG_CACHE_FLOOR, LOG_MEMORY_FACTOR, mem_available};
-    assert_eq!(LOG_MEMORY_FACTOR, 128);
+    use super::cache::{LOG_CACHE_FLOOR, mem_available};
     let cache = super::LogCache::new(LOG_CACHE_FLOOR, 1);
     let gib = 1u64 << 30;
     assert_eq!(cache.set_memory(0), 0);

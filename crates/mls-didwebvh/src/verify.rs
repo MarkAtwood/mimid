@@ -116,6 +116,7 @@ const NO_CLOCK_SECS: u64 = 253_402_300_799;
 
 mod verified {
     use super::{BTreeSet, PublicKey};
+    use crate::memory::{self, Built};
 
     /// A `did_webvh` credential whose log and witness file verified under
     /// §Log Verification. Only [`crate::verify_credential`] builds one.
@@ -138,6 +139,8 @@ mod verified {
     #[derive(Debug, Clone)]
     pub struct LogPrefix {
         pub(super) webvh: jmap_did_types::WebvhPrefix,
+        /// [`LogPrefix::memory_size`], counted when it was built.
+        pub(super) memory: usize,
     }
 
     impl LogPrefix {
@@ -145,9 +148,41 @@ mod verified {
         pub fn entry_count(&self) -> usize {
             self.webvh.entry_count()
         }
+
+        /// The octets this prefix takes in memory, itself included,
+        /// counted from what its verification built: every entry's
+        /// version, DID document and parameters (`crate::memory`).
+        /// INVENTED, NOT FROM SPEC (bead mimid-hehk.328; decision
+        /// mimid-1wgh.228).
+        pub fn memory_size(&self) -> usize {
+            self.memory
+        }
     }
 
     impl VerifiedLog {
+        /// The octets this log takes in memory, itself included, counted
+        /// from its values: chiefly its head's DID document, as the
+        /// `serde_json::Value` its verification cloned (`crate::memory`).
+        /// A log of nested one-member objects takes about 126 times its
+        /// JSON, a real one about 4. INVENTED, NOT FROM SPEC (bead
+        /// mimid-hehk.328; decision mimid-1wgh.227).
+        pub fn memory_size(&self) -> usize {
+            // Every field is a clone, so each capacity is its length.
+            [
+                std::mem::size_of::<Self>(),
+                self.scid.len(),
+                memory::strings(&self.version_ids, Built::Cloned),
+                self.head_did.len(),
+                memory::btree(self.authorized_keys.len(), size_of::<PublicKey>()),
+                memory::strings(&self.head_update_keys, Built::Cloned),
+                memory::strings(&self.head_next_key_hashes, Built::Cloned),
+                self.head_version_time.len(),
+                memory::json(&self.head_document, Built::Cloned),
+            ]
+            .into_iter()
+            .fold(0, usize::saturating_add)
+        }
+
         /// The SCID: the first entry's `scid` parameter, the credential's
         /// identity (§Binding to the LeafNode).
         pub fn scid(&self) -> &str {
@@ -347,7 +382,7 @@ fn check_entry(line: usize, entry: &Value) -> Result<(), LogError> {
 ///
 /// Returns [`LogError`] for the first check that fails.
 pub fn verify_credential(credential: &DidWebvhCredential) -> Result<VerifiedLog, LogError> {
-    walk(&WebvhPrefix::new(), credential).map(|(log, _)| log)
+    walk(&WebvhPrefix::new(), credential).map(|(log, _, _)| log)
 }
 
 /// How [`verify_credential_from`] reached its answer. INVENTED, NOT FROM
@@ -412,10 +447,13 @@ pub fn verify_credential_from(
     let mut resumption = Resumption::Full;
     if let Some(prefix) = prefix {
         match walk(&prefix.webvh, credential) {
-            Ok((log, next)) => {
+            Ok((log, next, memory)) => {
                 return Verification {
                     result: Ok(log),
-                    prefix: Some(LogPrefix { webvh: next }),
+                    prefix: Some(LogPrefix {
+                        webvh: next,
+                        memory,
+                    }),
                     resumption: Resumption::Resumed {
                         entries: prefix.entry_count(),
                     },
@@ -429,9 +467,12 @@ pub fn verify_credential_from(
         }
     }
     match walk(&WebvhPrefix::new(), credential) {
-        Ok((log, next)) => Verification {
+        Ok((log, next, memory)) => Verification {
             result: Ok(log),
-            prefix: Some(LogPrefix { webvh: next }),
+            prefix: Some(LogPrefix {
+                webvh: next,
+                memory,
+            }),
             resumption,
         },
         Err(error) => Verification {
@@ -454,7 +495,7 @@ thread_local! {
 fn walk(
     prefix: &WebvhPrefix,
     credential: &DidWebvhCredential,
-) -> Result<(VerifiedLog, WebvhPrefix), LogError> {
+) -> Result<(VerifiedLog, WebvhPrefix, usize), LogError> {
     let log = std::str::from_utf8(credential.did_log()).map_err(|_| LogError::NotUtf8)?;
     let lines = lines(log)?;
     let mut head = None;
@@ -551,7 +592,70 @@ fn walk(
         head_version_time: head.version_time.clone(),
         head_document: head.document.clone(),
     };
-    Ok((verified, next))
+    let memory = prefix_memory(&log_result);
+    Ok((verified, next, memory))
+}
+
+/// What a [`jmap_did_types::WebvhPrefix`] over the entries of `log` takes
+/// in memory. Its fields are crate-jmap's and private, so this counts
+/// what it holds by what it is built from (crate-jmap cce4362f): for
+/// each entry the version as parsed and the witness configuration that
+/// approves it, and the state carried to the next entry, about the
+/// head's version.
+fn prefix_memory(log: &jmap_did_types::WebvhLog) -> usize {
+    use crate::memory::{self, Built};
+    use jmap_did_types::{WebvhParameters, WebvhVersion, WebvhWitness};
+    let witness =
+        |w: Option<&WebvhWitness>| w.map_or(0, |w| memory::strings(&w.witnesses, Built::Parsed));
+    let parameters = |p: &WebvhParameters| {
+        [
+            memory::strings(&p.update_keys, Built::Parsed),
+            memory::strings(&p.next_key_hashes, Built::Parsed),
+            memory::strings(&p.watchers, Built::Parsed),
+            witness(p.witness.as_ref()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    };
+    let version = |v: &WebvhVersion| {
+        [
+            v.version_id.len(),
+            v.version_time.len(),
+            memory::json(&v.document, Built::Parsed),
+            parameters(&v.parameters),
+            // The witness configuration beside it, at most the one in its
+            // parameters.
+            witness(v.parameters.witness.as_ref()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    };
+    let head = log.latest();
+    let walk = log.scid().len()
+        + head.version_id.len()
+        + 2 * size_of::<String>()
+        + head
+            .document
+            .get("id")
+            .and_then(Value::as_str)
+            .map_or(0, str::len)
+        + parameters(&head.parameters)
+        + size_of::<WebvhParameters>();
+    let entries = log.versions().count();
+    log.versions().map(version).fold(
+        [
+            size_of::<LogPrefix>(),
+            memory::vec(
+                entries,
+                size_of::<(WebvhVersion, Option<WebvhWitness>)>(),
+                Built::Parsed,
+            ),
+            walk,
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add),
+        usize::saturating_add,
+    )
 }
 
 /// The clock this module pins, for tests that check it is never read.
