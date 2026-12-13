@@ -307,6 +307,26 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// The changes a [`Store::sync`] has made to the records and not yet
+/// recorded in the feed. Dropped with any still in it, as when the
+/// sync's future is dropped part way (an HTTP request whose client went
+/// away; bead mimid-hehk.21) or the sync fails, it records them, for the
+/// next save to publish: the records hold what they name already, and a
+/// sync delivered the same events again finds them stored and makes no
+/// change of its own.
+struct Unrecorded<'a> {
+    store: &'a Store,
+    changes: Vec<Change>,
+}
+
+impl Drop for Unrecorded<'_> {
+    fn drop(&mut self) {
+        if !self.changes.is_empty() {
+            self.store.record(std::mem::take(&mut self.changes));
+        }
+    }
+}
+
 impl Store {
     /// Polls the agent and writes what came into the records, then saves,
     /// which publishes the changes, and acknowledges; see the module
@@ -374,8 +394,14 @@ impl Store {
                 .filter(|person| !person.blocked)
                 .map(|person| person.user.clone()),
         );
-        let mut changes = Vec::new();
-        self.expire_bans(&mut agent, &mut changes, &mut report.problems)
+        // Into the feed if this future is dropped or fails part way: the
+        // records hold what the changes name already (Unrecorded).
+        let mut unrecorded = Unrecorded {
+            store: self,
+            changes: Vec::new(),
+        };
+        let changes = &mut unrecorded.changes;
+        self.expire_bans(&mut agent, changes, &mut report.problems)
             .await;
         for _ in 0..2 {
             // Phase 1, under the agent: what the agent delivered, and the
@@ -398,7 +424,7 @@ impl Store {
             }
             // Phase 2, under the agent: the rest of the round.
             let mut joined = self
-                .accept_invites(&mut agent, &mut report, &mut changes)
+                .accept_invites(&mut agent, &mut report, changes)
                 .await?;
             // This user's rooms that this device is not in yet: a new
             // device joins them by external Commit (decision
@@ -428,7 +454,7 @@ impl Store {
             // (crate::self_state::migrate; decision mimid-1wgh.255).
             self.migrate_to_self_room(&agent);
             self.fill_roles(&agent);
-            self.reconcile_rooms(&agent, &mut changes);
+            self.reconcile_rooms(&agent, changes);
             let mut committers = bans::Committers::default();
             // This device's queued changes the hub refused, undone once
             // every event is in, newest first (crate::queued; bead
@@ -455,12 +481,12 @@ impl Store {
                     event,
                     (index, &mut prefetched),
                     &mut report,
-                    &mut changes,
+                    changes,
                 )
                 .await;
             }
-            self.undo_refused(&agent, &refused, &mut changes);
-            self.mirror_bans(&agent, &committers, &mut changes);
+            self.undo_refused(&agent, &refused, changes);
+            self.mirror_bans(&agent, &committers, changes);
             // A Commit or a join may bring or change a person's did_webvh
             // leaves, and may add or remove the leaves whose count is
             // their reachability and whose keys are the Client records.
@@ -490,20 +516,20 @@ impl Store {
                 moved
             };
             if moved {
-                self.refresh_dids(&agent, None, &mut changes);
-                self.refresh_clients(&agent, &mut changes);
+                self.refresh_dids(&agent, None, changes);
+                self.refresh_clients(&agent, changes);
                 // Each room's access as its epoch now says it, for a
                 // record made before it was kept (decision mimid-1wgh.328).
-                self.refresh_access(&agent, &mut changes);
+                self.refresh_access(&agent, changes);
                 // Discoverable rooms, and the catalogue's rooms the user
                 // is in, as of their epochs now (room-catalogue.md §3.1).
-                self.sight_member_rooms(&agent, &mut changes, &mut report.problems);
+                self.sight_member_rooms(&agent, changes, &mut report.problems);
             }
             // The pins and the user's own SCID move without an epoch (an
             // identity change seen, an accept), and reading them is a few
             // lookups a person, so every round reads them
             // (crate::identity_view).
-            self.refresh_identities(&agent, &mut changes);
+            self.refresh_identities(&agent, changes);
             // This device's own changes to shared state, into the self
             // room's outbox once the agent has read this delivery, so they
             // go in the room's epoch as this device now has it; what left
@@ -516,7 +542,7 @@ impl Store {
             // for a new leaf (crate::self_state::snapshot).
             self.tend_self_rooms(&mut agent, &mut report).await;
             // Shown, then saved and acknowledged in one transaction.
-            self.record(std::mem::take(&mut changes));
+            self.record(std::mem::take(changes));
             self.fetched_recorded();
             self.save_acknowledging(Some((&mut agent, receipt)))
                 .await
@@ -540,8 +566,8 @@ impl Store {
         // Retries fetch without the agent's lock (plan C1); the sync lock
         // stays held, so no other sync's round runs meanwhile.
         drop(agent);
-        if self.retry_attachments(&mut report, &mut changes).await {
-            self.record(changes);
+        if self.retry_attachments(&mut report, changes).await {
+            self.record(std::mem::take(changes));
             self.fetched_recorded();
             self.save().await.map_err(SyncError::Save)?;
         }

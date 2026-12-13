@@ -9,6 +9,9 @@
 //!   (`ProviderHandle::hold_next`) stands for a slow provider: a send
 //!   that completes meanwhile did not wait for it.
 //! - The records: the message, its attachments, the pending list.
+//!
+//! A sync dropped while a request or a front end's save is parked loses
+//! no change from the feed (bead mimid-hehk.21); the oracle is the feed.
 
 #![forbid(unsafe_code)]
 
@@ -632,4 +635,142 @@ async fn a_blob_fetched_and_not_yet_saved_outlives_a_deleted_chat_that_held_it()
             "{attachment:?}"
         );
     }
+}
+
+/// A front end whose first save handed a `MessageAdded` parks in
+/// [`Frontend::before_save`]: it says so on `reached`, then waits on
+/// `release`, which the test drops only after it has dropped the save.
+struct ParksAtAdded {
+    armed: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+impl Frontend for ParksAtAdded {
+    fn before_save<'a>(
+        &'a self,
+        _store: &'a Store,
+        changes: &'a [Change],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        let parked = if changes.iter().any(|c| matches!(c, Change::MessageAdded(_))) {
+            self.armed.lock().unwrap().take()
+        } else {
+            None
+        };
+        Box::pin(async move {
+            if let Some((reached, release)) = parked {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Whether the feed published `change` after sequence number `since`.
+fn published(bob: &Store, since: u64, change: &Change) -> bool {
+    bob.changes_since(since)
+        .unwrap()
+        .iter()
+        .any(|(_, c)| c == change)
+}
+
+/// Bead mimid-hehk.21 (regression): a sync dropped inside its save (a
+/// JMAP client that closed its `POST`, whose handler hyper drops) loses
+/// nothing from the feed. The round has put the message in the records;
+/// the next save publishes its `MessageAdded`. Before, the save had
+/// taken the changes from the feed and the drop discarded them, and the
+/// next sync, delivered the message again, found it stored and made no
+/// change: no front end was told of it.
+///
+/// Oracle: the feed (`Store::changes_since`) after the next sync.
+#[tokio::test]
+async fn a_sync_dropped_in_its_save_still_publishes_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    bob.add_frontend(Arc::new(ParksAtAdded {
+        armed: Mutex::new(Some((reached_tx, release_rx))),
+    }) as Arc<dyn Frontend>);
+    let (mut alice, uri, _) = alice_with_bob(&server, dir.path(), &bob).await;
+    let before = bob.last_seq();
+    alice.send_text(&uri, "dropped").await.unwrap();
+    let syncing = tokio::spawn({
+        let bob = Arc::clone(&bob);
+        let mut watch = server.changes.watch(&bob);
+        async move {
+            loop {
+                bob.sync().await.unwrap();
+                watch.again("bob to receive the message").await;
+            }
+        }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, reached)
+        .await
+        .expect("the save to hand over the MessageAdded")
+        .unwrap();
+    syncing.abort();
+    assert!(syncing.await.unwrap_err().is_cancelled());
+    drop(release);
+    let message = message_of(&bob, "dropped").expect("the round applied the message");
+
+    bob.sync().await.unwrap();
+    assert!(
+        published(&bob, before, &Change::MessageAdded(message)),
+        "{:?}",
+        bob.changes_since(before)
+    );
+}
+
+/// Bead mimid-hehk.21 (regression): a sync dropped during an attachment
+/// retry, after an earlier retry put its attachment in a message's
+/// record, loses nothing from the feed: the next save publishes that
+/// message's `MessageChanged`. Before, the change was in the sync's own
+/// list until the retries ended, and the drop discarded it.
+///
+/// Oracle: the feed after the next sync.
+#[tokio::test]
+async fn a_sync_dropped_in_a_retry_still_publishes_what_it_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, _) = alice_with_bob(&server, dir.path(), &bob).await;
+    alice.send_text(&uri, "one").await.unwrap();
+    alice.send_text(&uri, "two").await.unwrap();
+    let one = sync_until_stored(&server, &bob, "one").await;
+    let two = sync_until_stored(&server, &bob, "two").await;
+    pending_for(&bob, &uri, &one, b"file one").await;
+    pending_for(&bob, &uri, &two, b"file two").await;
+
+    let before = bob.last_seq();
+    let mut first = bob.provider().hold_next(OpKind::FetchAsset);
+    let syncing = tokio::spawn({
+        let bob = Arc::clone(&bob);
+        async move { bob.sync().await }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, first.reached())
+        .await
+        .expect("the first retry");
+    let mut second = bob.provider().hold_next(OpKind::FetchAsset);
+    first.release();
+    tokio::time::timeout(ANSWERS_WITHIN, second.reached())
+        .await
+        .expect("the second retry");
+    syncing.abort();
+    assert!(syncing.await.unwrap_err().is_cancelled());
+    drop(second);
+    assert_eq!(bob.state().messages[&one].attachments.len(), 1);
+    assert!(bob.state().messages[&two].attachments.is_empty());
+
+    bob.sync().await.unwrap();
+    assert!(
+        published(&bob, before, &Change::MessageChanged(one)),
+        "{:?}",
+        bob.changes_since(before)
+    );
 }

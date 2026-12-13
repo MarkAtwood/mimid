@@ -42,6 +42,11 @@ pub trait Frontend: Send + Sync {
     ///
     /// Why it could not, as text; the save then writes nothing. The
     /// changes are not handed to it again.
+    ///
+    /// A save whose future is dropped part way publishes nothing and
+    /// hands the same changes again at the next save (bead
+    /// mimid-hehk.21), so a front end's part must come out the same when
+    /// run twice on them.
     fn before_save<'a>(
         &'a self,
         store: &'a Store,
@@ -56,6 +61,28 @@ pub trait Frontend: Send + Sync {
     fn named_blobs(&self, state: &State) -> BTreeSet<String> {
         let _ = state;
         BTreeSet::new()
+    }
+}
+
+/// What [`Store::save_acknowledging`] takes from the store before its
+/// first await: the changes it publishes and the blobs a write that
+/// succeeds lets go of. Dropped with either still in it, as when the
+/// save's future is dropped part way (an HTTP request whose client went
+/// away, a front-end connection that closed; bead mimid-hehk.21), it
+/// puts them back for the next save, the changes before any recorded
+/// since, so none is lost from the feed.
+struct Taken<'a> {
+    store: &'a Store,
+    changes: Vec<Change>,
+    unsaved: Vec<crate::blobs::Held>,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if !self.changes.is_empty() {
+            self.store.feed().untake(std::mem::take(&mut self.changes));
+        }
+        lock(&self.store.unsaved).extend(std::mem::take(&mut self.unsaved));
     }
 }
 
@@ -440,7 +467,9 @@ impl Store {
     /// 3. the changes get their sequence numbers in the log and the
     ///    subscribers are woken ([`Store::subscribe`]), whether or not the
     ///    write succeeded: the records in memory hold them, and the next
-    ///    save that succeeds writes them;
+    ///    save that succeeds writes them. A save dropped before this
+    ///    step (its caller gone) leaves them for the next save (bead
+    ///    mimid-hehk.21);
     /// 4. after a write that succeeded (or with no database), the blobs of
     ///    rooms deleted since ([`Store::forget_room`]) that nothing names
     ///    any more are deleted ([`Store::delete_blobs`]), and so are
@@ -476,8 +505,13 @@ impl Store {
         // Taken before the state is read: the records naming these blobs
         // are in it, so a write that succeeds names them in this user's
         // rows, and they are let go before the deletions below.
-        let unsaved = std::mem::take(&mut *lock(&self.unsaved));
-        let changes = self.feed().take();
+        // Both go back if this future is dropped part way (Taken).
+        let mut taken = Taken {
+            store: self,
+            unsaved: std::mem::take(&mut *lock(&self.unsaved)),
+            changes: self.feed().take(),
+        };
+        let changes = &taken.changes;
         let frontends = self
             .frontends
             .lock()
@@ -486,7 +520,7 @@ impl Store {
         let mut result = Ok(());
         for frontend in &frontends {
             // Every front end sees the changes, even after one failed.
-            if let Err(e) = frontend.before_save(self, &changes).await
+            if let Err(e) = frontend.before_save(self, changes).await
                 && result.is_ok()
             {
                 result = Err(FileError::Frontend(e));
@@ -506,17 +540,16 @@ impl Store {
                 .await
                 .map_err(FileError::Acknowledge);
         }
-        if let Some(last) = self.feed().publish(changes) {
+        if let Some(last) = self.feed().publish(std::mem::take(&mut taken.changes)) {
             // No receiver only means no subscriber.
             let _ = self.published.send(last);
         }
         if result.is_ok() {
-            drop(unsaved);
+            taken.unsaved.clear();
             self.delete_forgotten_blobs();
             self.delete_dropped_blobs();
-        } else {
-            lock(&self.unsaved).extend(unsaved);
         }
+        // After a failed write, the blobs go back with Taken's drop.
         result
     }
 
