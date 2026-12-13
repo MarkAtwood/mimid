@@ -40,7 +40,17 @@
 //!   is the one MIMI user URI among its end entity's URI SANs (decision mimid-1wgh.187, INVENTED,
 //!   NOT FROM SPEC). A leaf may not change to or from `x509` (decision
 //!   mimid-1wgh.192). An [`observer::Observer`] checks the binding of an
-//!   `x509` leaf to its key, not its chain.
+//!   `x509` leaf to its key, not its chain. The user URI a
+//!   [`member::Member`] names for an `x509` leaf (in
+//!   [`member::Member::members`], as an inviter or as a sender) is bound
+//!   to the leaf's key, but its chain may not validate until
+//!   [`member::Member::x509_members`] reports no problem for that leaf.
+//! - [`member::Member::welcome_sender`] and
+//!   [`member::Member::welcome_details`] check the Welcome's signer's
+//!   credential and the tree's signatures, not the rest of what
+//!   [`member::Member::join_welcome`] checks (the other leaves'
+//!   credentials, required components, the `did_webvh` group rules), so a
+//!   Welcome they read can still be refused at the join.
 //! - `did_webvh` (see [`didwebvh`]): only identities that hold such a
 //!   credential, or BasicCredential identities that
 //!   [`Identity::support_did_webvh`] (decision mimid-1wgh.4.81.23), list it
