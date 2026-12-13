@@ -2671,6 +2671,7 @@ dependencies = [
  "jmap-types",
  "jmap-websocket",
  "mimi-content",
+ "mimi-mls",
  "mimi-room-policy",
  "mimid-agent-core",
  "mimid-agent-irc",

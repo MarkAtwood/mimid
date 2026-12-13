@@ -455,9 +455,19 @@ async fn json_log_format_writes_named_events() {
         .iter()
         .filter_map(|line| line["event"].as_str())
         .collect();
+    // The did:webvh log cache's ceiling, sized at start from the host's
+    // available memory, never below its floor (bead mimid-hehk.289).
+    let sized = lines
+        .iter()
+        .find(|line| line["event"] == "did_webvh_cache_sized")
+        .expect("the did:webvh log cache's ceiling is logged");
+    if sized["level"] == "INFO" {
+        assert!(sized["fields"]["ceiling"].as_u64().expect("a ceiling") >= 256);
+    }
     assert_eq!(
         events,
         [
+            "did_webvh_cache_sized",
             "hub_rooms_rebuilt",
             "provider_auth_configured",
             "server_listening",

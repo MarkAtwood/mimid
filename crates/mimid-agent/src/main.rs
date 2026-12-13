@@ -170,6 +170,28 @@ async fn main() -> anyhow::Result<()> {
             "OpenTelemetry export configured"
         );
     }
+    // The process-wide did:webvh log cache's ceiling, from the memory
+    // available now (bead mimid-hehk.289): mimi-mls does no I/O. Without
+    // `/proc/meminfo` (not Linux) it stays at its floor.
+    match std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(mimi_mls::didwebvh::mem_available)
+    {
+        Some(available) => {
+            mimi_mls::didwebvh::set_log_cache_memory(available);
+            tracing::info!(
+                name: "agent_did_webvh_cache_sized",
+                available,
+                ceiling = mimi_mls::didwebvh::log_cache_ceiling(available),
+                "did:webvh log cache sized from available memory"
+            );
+        }
+        None => tracing::warn!(
+            name: "agent_did_webvh_cache_sized",
+            "available memory unknown; the did:webvh log cache keeps its floor"
+        ),
+    }
     let daemon = Daemon::start(&config)
         .await
         .context("starting mimid-agent")?;

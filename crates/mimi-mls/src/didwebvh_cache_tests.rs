@@ -190,7 +190,7 @@ fn the_bound_holds_and_evicts_the_least_recently_used() {
     verify(4);
     assert_eq!(cache.len(), 3);
     assert!(held(0) && !held(2) && held(3) && held(4));
-    assert_eq!(super::cache::LOG_CACHE_CAPACITY, 256);
+    assert_eq!(super::cache::LOG_CACHE_FLOOR, 256);
 }
 
 /// A miss, a hit and a refusal each give what verifying without a cache
@@ -390,4 +390,137 @@ fn the_prefix_bound_holds() {
     }
     assert_eq!(cache.prefixes(), 2);
     assert_eq!(super::cache::PREFIX_CACHE_CAPACITY, 64);
+}
+
+/// `count` did_webvh credentials of one-entry logs named `{name}-{n}`.
+fn credentials(name: &str, count: usize) -> Vec<Credential> {
+    (0..count)
+        .map(|n| {
+            let credential = log(&format!("{name}-{n}"), 130, &[[1; 32]])
+                .credential()
+                .expect("credential");
+            typed(credential.encode().expect("encode"))
+        })
+        .collect()
+}
+
+/// Bead mimid-hehk.289: with more distinct logs held by the process's
+/// groups than the floor of 256, a Commit's walk over every leaf finds
+/// each held log cached, even after a burst of logs no group holds; and
+/// however many logs the groups hold, the cache never holds more than its
+/// ceiling. Before the fix the cache held 256 whatever the groups held,
+/// and every cycle over 300 leaves verified every log again.
+#[test]
+fn held_logs_past_the_floor_stay_cached_under_the_ceiling() {
+    use super::cache::{Holding, LOG_CACHE_FLOOR, LogCache, PREFIX_CACHE_CAPACITY};
+    const CEILING: usize = 400;
+    let cache: &'static LogCache = Box::leak(Box::new(LogCache::new(
+        LOG_CACHE_FLOOR,
+        PREFIX_CACHE_CAPACITY,
+    )));
+    cache.set_ceiling(CEILING);
+    let verify = |credential: &Credential| {
+        cache
+            .verify(CP, credential)
+            .expect("verifies")
+            .expect("did_webvh");
+    };
+
+    // One room of 300 devices: each Commit walks every leaf.
+    let room = credentials("cache-held-room", 300);
+    let mut held = Holding::new(cache);
+    held.set(CP, room.iter());
+    for _ in 0..3 {
+        room.iter().for_each(verify);
+    }
+    // A burst of logs no group holds (KeyPackages, refused joins).
+    let burst = credentials("cache-held-burst", 300);
+    burst.iter().for_each(verify);
+    room.iter().for_each(verify);
+    for (n, credential) in room.iter().enumerate() {
+        assert_eq!(
+            verifications::of(credential.serialized_content()),
+            1,
+            "held log {n} was verified again"
+        );
+    }
+    assert!(cache.len() <= CEILING);
+
+    // Another room takes the logs held past the ceiling.
+    let other = credentials("cache-held-other", 200);
+    let mut other_held = Holding::new(cache);
+    other_held.set(CP, other.iter());
+    other.iter().for_each(verify);
+    room.iter().for_each(verify);
+    assert_eq!(cache.len(), CEILING, "the ceiling bounds the cache");
+
+    // Groups gone, the cache shrinks back to the floor.
+    drop(held);
+    drop(other_held);
+    burst[0..1].iter().for_each(verify);
+    assert!(cache.len() <= LOG_CACHE_FLOOR, "{}", cache.len());
+}
+
+/// A Member and an Observer hold their tree's did_webvh credentials from
+/// when they are built or start enforcing, take in a joiner's at the
+/// merge, and hold nothing once dropped (bead mimid-hehk.289).
+#[test]
+fn groups_hold_their_leaves_logs_while_they_live() {
+    let (alice, alice_log) = did_device("cache-holding-alice", 141);
+    let (bob, bob_log) = did_device("cache-holding-bob", 142);
+    let held = |content: &[u8]| super::shared().is_held(content);
+
+    let mut a = Member::create(&alice, b"cache-holding-room", &[], &[]).expect("create");
+    assert!(held(&alice_log) && !held(&bob_log));
+    let bob_kp = bob.key_package(KeyPackageKind::OneTime).expect("bob kp");
+    let bundle = a
+        .commit(&alice, &[&bob_kp], &[], &[], no_components)
+        .expect("add bob");
+    assert!(!held(&bob_log), "a pending Commit's joiner is not held yet");
+    a.merge_pending_commit(&alice).expect("merge");
+    assert!(held(&bob_log));
+    let tree = a.ratchet_tree().expect("tree");
+    drop(a);
+    assert!(!held(&alice_log) && !held(&bob_log));
+
+    let hub_store = Store::open_in_memory().expect("store");
+    let ObserverStart { mut observer, .. } =
+        Observer::from_group_info(&hub_store, &bundle.group_info, Some(&tree)).expect("hub");
+    assert!(!held(&alice_log), "held only once the rules are enforced");
+    observer.enforce_did_webvh(CP).expect("hub checks");
+    assert!(held(&alice_log) && held(&bob_log));
+    drop(observer);
+    assert!(!held(&alice_log) && !held(&bob_log));
+}
+
+/// The ceiling is a quarter of the available memory divided by the bound
+/// on one log, never below the floor; `MemAvailable` is read from
+/// `/proc/meminfo`'s text, and a missing or malformed line gives `None`.
+#[test]
+fn the_ceiling_comes_from_available_memory() {
+    use super::cache::{LOG_CACHE_FLOOR, LOG_MEMORY_BOUND, log_cache_ceiling, mem_available};
+    assert_eq!(LOG_MEMORY_BOUND, 16 << 20);
+    let gib = 1u64 << 30;
+    assert_eq!(log_cache_ceiling(0), LOG_CACHE_FLOOR);
+    assert_eq!(log_cache_ceiling(16 * gib), LOG_CACHE_FLOOR);
+    assert_eq!(log_cache_ceiling(64 * gib), 1024);
+    assert_eq!(log_cache_ceiling(64 * gib + 1), 1024);
+    assert_eq!(
+        log_cache_ceiling(u64::MAX),
+        (u64::MAX / 4 / (16 << 20)) as usize
+    );
+
+    let meminfo = "MemTotal:       65536000 kB\nMemFree:  1000 kB\nMemAvailable:   33554432 kB\n";
+    assert_eq!(mem_available(meminfo), Some(32 * gib));
+    for bad in [
+        "",
+        "MemTotal: 1 kB\n",
+        "MemAvailable: 12\n",
+        "MemAvailable: -1 kB\n",
+        "MemAvailable: 1.5 kB\n",
+        "MemAvailable: 18446744073709551615 kB\n",
+        "MemAvailable: \u{200b}1 kB\n",
+    ] {
+        assert_eq!(mem_available(bad), None, "{bad:?}");
+    }
 }

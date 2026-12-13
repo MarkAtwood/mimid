@@ -686,6 +686,10 @@ pub struct Member {
     /// The owner identity's `did_webvh` code points when the member was
     /// built, for reporting `did_webvh` leaves by their user URI.
     code_points: Option<mls_didwebvh::CodePoints>,
+    /// The `did_webvh` credentials of the tree, counted toward the shared
+    /// log cache's capacity while the owner uses `did_webvh` (bead
+    /// mimid-hehk.289).
+    held: didwebvh::Holding,
 }
 
 impl Member {
@@ -696,11 +700,23 @@ impl Member {
     /// [`Member::load`], comes through here.
     fn from_group(mut group: MlsGroup, identity: &Identity) -> Self {
         group.set_leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip);
-        Self {
+        let mut member = Self {
             group,
             owner_signature_key: identity.signature_public_key().to_vec(),
             out_of_sync: None,
             code_points: identity.did_webvh_code_points(),
+            held: didwebvh::Holding::new(didwebvh::shared()),
+        };
+        member.hold_leaves();
+        member
+    }
+
+    /// Counts the tree's `did_webvh` credentials toward the shared log
+    /// cache's capacity, when the owner uses `did_webvh`.
+    fn hold_leaves(&mut self) {
+        if let Some(code_points) = self.code_points {
+            self.held
+                .set(code_points, self.group.members().map(|m| m.credential));
         }
     }
 
@@ -2225,7 +2241,9 @@ impl Member {
         }
         self.group
             .merge_pending_commit(&identity.provider())
-            .map_err(|e| MemberError::Merge(e.into()))
+            .map_err(|e| MemberError::Merge(e.into()))?;
+        self.hold_leaves();
+        Ok(())
     }
 
     /// Discards this member's pending Commit, after the hub rejected it.
@@ -2500,6 +2518,7 @@ impl Member {
                 self.group
                     .merge_staged_commit(provider, *staged)
                     .map_err(|e| MemberError::Merge(e.into()))?;
+                self.hold_leaves();
                 Ok(Incoming::Commit(summary))
             }
             ProcessedMessageContent::OwnPendingCommit => {
@@ -2519,6 +2538,7 @@ impl Member {
                 self.group
                     .merge_pending_commit(provider)
                     .map_err(|e| MemberError::Merge(e.into()))?;
+                self.hold_leaves();
                 Ok(Incoming::Commit(summary))
             }
             ProcessedMessageContent::OwnPrivateMessage => Ok(Incoming::OwnMessage),
