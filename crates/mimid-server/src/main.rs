@@ -192,7 +192,8 @@ async fn main() -> anyhow::Result<()> {
     // memory available now and again whenever the cache is about to grow,
     // at most once a second (beads mimid-hehk.289, mimid-hehk.321,
     // mimid-hehk.328): mimi-mls does no I/O, so it calls this to read
-    // it. Without `/proc/meminfo` (not Linux) it keeps its floor.
+    // it. Without `/proc/meminfo` (not Linux) it keeps its fallback
+    // share, mimi_mls::didwebvh::LOG_CACHE_FALLBACK_SHARE (256 MiB).
     match mimi_mls::didwebvh::set_log_cache_memory_source(read_mem_available) {
         Some((available, share)) => tracing::info!(
             name: "did_webvh_cache_sized",
@@ -202,7 +203,8 @@ async fn main() -> anyhow::Result<()> {
         ),
         None => tracing::warn!(
             name: "did_webvh_cache_sized",
-            "available memory unknown; the did:webvh log cache keeps its floor"
+            share = mimi_mls::didwebvh::LOG_CACHE_FALLBACK_SHARE,
+            "available memory unknown; the did:webvh log cache keeps its fixed fallback share"
         ),
     }
 
