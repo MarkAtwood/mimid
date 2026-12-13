@@ -43,10 +43,11 @@
 //! (a flood of KeyPackages) does not evict a room's members, and a
 //! Commit's walk over a room's leaves finds them all. The share wins
 //! over every count: a flood of the largest logs costs verifications,
-//! never more memory than the share. Prefixes are also bounded by
-//! [`PREFIX_CACHE_CAPACITY`]. Until the cache knows a share it keeps
-//! [`LOG_CACHE_FLOOR`] logs. INVENTED, NOT FROM SPEC (decisions
-//! mimid-1wgh.227, mimid-1wgh.228).
+//! never more memory than the share. Until the cache has read a figure
+//! for the memory available, its share is [`LOG_CACHE_FALLBACK_SHARE`]
+//! (bead mimid-hehk.331). Prefixes are also bounded by
+//! [`PREFIX_CACHE_CAPACITY`], which keeps most of the share for logs.
+//! INVENTED, NOT FROM SPEC (decisions mimid-1wgh.227, mimid-1wgh.228).
 //!
 //! # Limitations
 //!
@@ -72,12 +73,14 @@
 //!   cache fills, the memory available and so its share fall by up to a
 //!   fifth. When the groups hold more than the share, they evict one
 //!   another and a Commit over them verifies some again.
-//! - Until the cache knows a share (a process that sets no source, such
-//!   as a test or another embedder, or a host without `/proc/meminfo`,
-//!   which is not Linux), it is bounded by count only:
-//!   [`LOG_CACHE_FLOOR`] logs and [`PREFIX_CACHE_CAPACITY`] prefixes,
-//!   which a hostile peer's largest logs, about 128 MiB each counted with
-//!   their prefixes, can make take tens of GiB.
+//! - Until the cache has read a figure for the memory available (a
+//!   process that sets no source, such as a test or another embedder, a
+//!   first read that gave nothing, or a host without `/proc/meminfo`,
+//!   which is not Linux), its share is the fixed
+//!   [`LOG_CACHE_FALLBACK_SHARE`], whatever the host has: too much for a
+//!   host with under 1 GiB available, and on a large host it keeps fewer
+//!   logs than the host could hold. A hostile peer's largest logs, about
+//!   128 MiB each counted with their prefixes, fill it with one or two.
 //! - Looking up a prefix hashes the new log's lines from the last down
 //!   until one matches: on a miss, every line, about the cost of one
 //!   SHA-256 over the log.
@@ -102,12 +105,16 @@ use sha2::{Digest, Sha256};
 
 use super::DidWebvhError;
 
-/// The verified logs the process-wide cache keeps while it knows no
-/// share of memory (no source set, or none read yet): the current logs
-/// of a few hundred contacts. Once it knows a share, the share alone
-/// bounds it, and this many are kept only if they fit (bead
-/// mimid-hehk.328). INVENTED, NOT FROM SPEC (decision mimid-1wgh.227).
-pub const LOG_CACHE_FLOOR: usize = 256;
+/// What the process-wide cache's logs and prefixes may weigh together,
+/// in octets, until it has read a figure for the memory available (no
+/// source set, a first read that gave nothing, no `/proc/meminfo`):
+/// 256 MiB, the share a host with 1 GiB available would give, so a small
+/// host survives a hostile peer's largest logs, while thousands of real
+/// logs, each a few times its credential, still fit (Mark 2026-12-13,
+/// bead mimid-hehk.331). It replaces the count of 256 logs and 64
+/// prefixes kept before, which those logs could make tens of GiB.
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.227).
+pub const LOG_CACHE_FALLBACK_SHARE: usize = 256 << 20;
 
 /// The share of the host's available memory that cached logs and
 /// prefixes may fill together: one quarter, so a hostile peer that fills
@@ -127,8 +134,9 @@ const MEMORY_REREAD: Duration = Duration::from_secs(1);
 /// available, in octets, and reads it now: the cached logs and prefixes
 /// then stay within a quarter of it, the least recently used that no
 /// group holds evicted first. Returns the memory available it read and
-/// that share, in octets, or `None` if `read` gave nothing (the cache then keeps [`LOG_CACHE_FLOOR`] logs until a
-/// later read gives a share).
+/// that share, in octets, or `None` if `read` gave nothing (the share
+/// then stays [`LOG_CACHE_FALLBACK_SHARE`] until a later read gives
+/// one).
 ///
 /// mimi-mls does no I/O: the binary passes a function that reads the
 /// host's memory, for example [`mem_available`] over `/proc/meminfo`.
@@ -156,14 +164,17 @@ pub fn mem_available(meminfo: &str) -> Option<u64> {
 
 /// Prefixes the process-wide cache keeps to resume from, at most, within
 /// the memory share it shares with the logs: a log grows rarely, and a
-/// miss costs one full verification. Lower than [`LOG_CACHE_FLOOR`]
-/// because a prefix holds every version's DID document. INVENTED, NOT
-/// FROM SPEC (decision mimid-1wgh.228).
+/// miss costs one full verification. A prefix holds every version's DID
+/// document, several times its log, and one is cached beside nearly
+/// every log verified, so without this count prefixes would take most
+/// of the share and evict the logs every Commit's walk needs several
+/// times sooner (bead mimid-hehk.331). INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.228).
 pub(crate) const PREFIX_CACHE_CAPACITY: usize = 64;
 
 /// The cache every group in the process shares.
 static SHARED: LazyLock<LogCache> =
-    LazyLock::new(|| LogCache::new(LOG_CACHE_FLOOR, PREFIX_CACHE_CAPACITY));
+    LazyLock::new(|| LogCache::new(LOG_CACHE_FALLBACK_SHARE, PREFIX_CACHE_CAPACITY));
 
 /// The cache every group in the process shares.
 pub(crate) fn shared() -> &'static LogCache {
@@ -200,12 +211,12 @@ struct Inner {
     logs: Lru<Key, Arc<VerifiedLog>>,
     /// Each weighed by [`LogPrefix::memory_size`] and its entry.
     prefixes: Lru<PrefixKey, Arc<LogPrefix>>,
-    /// The most logs kept while `share` is unknown.
-    floor: usize,
     /// The most prefixes kept.
     prefix_capacity: usize,
-    /// What the logs and prefixes may weigh together, once known.
-    share: Option<usize>,
+    /// What the logs and prefixes may weigh together: the fallback given
+    /// to [`LogCache::new`] until a figure for the memory available is
+    /// read.
+    share: usize,
     /// For each `did_webvh` credential some group holds, how many groups
     /// hold it ([`Holding`]).
     held: HashMap<Key, usize>,
@@ -271,9 +282,8 @@ impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
 
 impl Inner {
     /// Evicts down to the bounds: at most `prefix_capacity` prefixes;
-    /// then, with a share, the least recently used log or prefix while
-    /// they weigh more than it, logs some group holds last; without one,
-    /// the least recently used log past `floor`, held ones last.
+    /// then the least recently used log or prefix while they weigh more
+    /// than the share, logs some group holds last.
     fn trim(&mut self) {
         let Inner {
             logs,
@@ -288,30 +298,18 @@ impl Inner {
             };
             prefixes.remove(&key);
         }
-        match self.share {
-            None => {
-                while logs.entries.len() > self.floor {
-                    let Some((_, key)) = logs.oldest(held) else {
-                        break;
-                    };
+        // Beads mimid-hehk.328, mimid-hehk.331: the prefixes weigh
+        // against the share with the logs, and there is always a share.
+        while logs.weight.saturating_add(prefixes.weight) > self.share {
+            match (logs.oldest(held), prefixes.oldest(|_| false)) {
+                // A tie evicts the prefix: losing it costs a
+                // verification only when its log grows.
+                (Some((log, key)), Some((prefix, _))) if log < prefix => {
                     logs.remove(&key);
                 }
-            }
-            // Bead mimid-hehk.328: the share wins over the floor, and the
-            // prefixes weigh against it with the logs.
-            Some(share) => {
-                while logs.weight.saturating_add(prefixes.weight) > share {
-                    match (logs.oldest(held), prefixes.oldest(|_| false)) {
-                        // A tie evicts the prefix: losing it costs a
-                        // verification only when its log grows.
-                        (Some((log, key)), Some((prefix, _))) if log < prefix => {
-                            logs.remove(&key);
-                        }
-                        (_, Some((_, key))) => prefixes.remove(&key),
-                        (Some((_, key)), None) => logs.remove(&key),
-                        (None, None) => break,
-                    }
-                }
+                (_, Some((_, key))) => prefixes.remove(&key),
+                (Some((_, key)), None) => logs.remove(&key),
+                (None, None) => break,
             }
         }
     }
@@ -331,17 +329,16 @@ const fn entry_size<K, V>() -> usize {
 }
 
 impl LogCache {
-    /// A cache of at most `prefix_capacity` prefixes, and of at most
-    /// `floor` logs until it knows a share of memory
-    /// ([`LogCache::set_memory`]).
-    pub(crate) fn new(floor: usize, prefix_capacity: usize) -> Self {
+    /// A cache of at most `prefix_capacity` prefixes, whose logs and
+    /// prefixes weigh at most `fallback_share` octets until it is given
+    /// the memory available ([`LogCache::set_memory`]).
+    pub(crate) fn new(fallback_share: usize, prefix_capacity: usize) -> Self {
         LogCache {
             inner: Mutex::new(Inner {
                 logs: Lru::new(),
                 prefixes: Lru::new(),
-                floor,
                 prefix_capacity,
-                share: None,
+                share: fallback_share,
                 held: HashMap::new(),
                 tick: 0,
             }),
@@ -355,7 +352,7 @@ impl LogCache {
     pub(crate) fn set_memory(&self, available_octets: u64) -> usize {
         let share = usize::try_from(available_octets / MEMORY_SHARE_DIVISOR).unwrap_or(usize::MAX);
         let mut inner = self.lock();
-        inner.share = Some(share);
+        inner.share = share;
         inner.trim();
         share
     }

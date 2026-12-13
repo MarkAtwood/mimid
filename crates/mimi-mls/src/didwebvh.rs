@@ -67,10 +67,11 @@
 //!   entries only (decision mimid-1wgh.228). Logs and prefixes together
 //!   stay within a quarter of the memory the host has available, each
 //!   weighed by what it takes, read as the cache is about to grow and at
-//!   most once a second ([`set_log_cache_memory_source`]; 256 logs, by
-//!   count, until it is read), least recently used evicted first and
-//!   logs some group holds last (`cache`; decision mimid-1wgh.227). An
-//!   idle cache does not shrink when other programs take memory.
+//!   most once a second ([`set_log_cache_memory_source`]; a fixed
+//!   256 MiB, [`LOG_CACHE_FALLBACK_SHARE`], until a figure is read),
+//!   least recently used evicted first and logs some group holds last
+//!   (`cache`; decision mimid-1wgh.227). An idle cache does not shrink
+//!   when other programs take memory.
 //! - A member without AppDataUpdate (stock mls-rs) is dropped by every
 //!   record change, and cannot parse the Commit that drops it. Only the
 //!   record triggers this: an AppDataUpdate of another component, or an
@@ -101,7 +102,7 @@ use crate::member::AppDataUpdate;
 mod cache;
 
 pub(crate) use cache::{Holding, LogCache, shared};
-pub use cache::{LOG_CACHE_FLOOR, mem_available, set_log_cache_memory_source};
+pub use cache::{LOG_CACHE_FALLBACK_SHARE, mem_available, set_log_cache_memory_source};
 
 /// Why a `did_webvh` check failed.
 #[derive(Debug, thiserror::Error)]

@@ -17,6 +17,7 @@ use mls_didwebvh::{
 };
 use openmls::prelude::{Credential, CredentialType};
 
+use super::cache::LOG_CACHE_FALLBACK_SHARE;
 use super::verifications;
 use crate::member::{ComponentOp, Member};
 use crate::observer::{Observer, ObserverStart};
@@ -160,10 +161,10 @@ fn typed(content: Vec<u8>) -> Credential {
 }
 
 /// A full cache evicts its least recently used log, one at a time, and
-/// never holds more than its capacity.
+/// never holds more than its share: here, before any figure for the
+/// memory available, its fallback share, which three of these logs fill.
 #[test]
 fn the_bound_holds_and_evicts_the_least_recently_used() {
-    let cache = super::LogCache::new(3, 3);
     let credentials: Vec<Credential> = (0..5u8)
         .map(|n| {
             let credential = log(&format!("cache-bound-{n}"), 90 + n, &[[n; 32]])
@@ -172,6 +173,17 @@ fn the_bound_holds_and_evicts_the_least_recently_used() {
             typed(credential.encode().expect("encode"))
         })
         .collect();
+    // What each log weighs, read from a cache with room for all.
+    let probe = super::LogCache::new(usize::MAX, 0);
+    let weights: Vec<usize> = credentials
+        .iter()
+        .map(|c| {
+            probe.verify(CP, c).expect("verifies").expect("did_webvh");
+            probe.weight(c.serialized_content()).expect("cached")
+        })
+        .collect();
+    assert!(weights.iter().all(|&w| w == weights[0]), "{weights:?}");
+    let cache = super::LogCache::new(3 * weights[0], 0);
     let verify = |n: usize| {
         cache
             .verify(CP, &credentials[n])
@@ -191,7 +203,6 @@ fn the_bound_holds_and_evicts_the_least_recently_used() {
     verify(4);
     assert_eq!(cache.len(), 3);
     assert!(held(0) && !held(2) && held(3) && held(4));
-    assert_eq!(super::cache::LOG_CACHE_FLOOR, 256);
 }
 
 /// A miss, a hit and a refusal each give what verifying without a cache
@@ -203,7 +214,7 @@ fn cached_results_equal_uncached_verification() {
         .expect("credential");
     let content = good.encode().expect("encode");
     let uncached = verify_credential(&good).expect("verifies");
-    let cache = super::LogCache::new(2, 2);
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 2);
     for _ in 0..2 {
         let cached = cache
             .verify(CP, &typed(content.clone()))
@@ -278,7 +289,7 @@ fn verify_in(
 /// `resuming_steps_only_the_new_entries`.
 #[test]
 fn a_log_extended_by_one_entry_resumes_from_its_prefix() {
-    let cache = super::LogCache::new(4, 4);
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 4);
     let logs = versions("cache-grow", 111, 3);
     let (first, _) = verify_in(&cache, &logs[1]);
     assert_eq!(verifications::resumptions(&first), [Resumption::Full]);
@@ -300,7 +311,7 @@ fn a_log_extended_by_one_entry_resumes_from_its_prefix() {
 /// counted as `did_webvh_log_rewritten`.
 #[test]
 fn a_modified_earlier_entry_is_verified_in_full_and_refused() {
-    let cache = super::LogCache::new(4, 4);
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 4);
     let logs = versions("cache-rewrite", 112, 3);
     verify_in(&cache, &logs[2]).1.expect("verifies");
     let text = String::from_utf8(logs[2].did_log().to_vec()).expect("UTF-8");
@@ -331,7 +342,7 @@ fn a_modified_earlier_entry_is_verified_in_full_and_refused() {
 /// differs, match no cached prefix and are verified in full.
 #[test]
 fn a_truncated_log_or_another_last_entry_is_verified_in_full() {
-    let cache = super::LogCache::new(4, 4);
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 4);
     let logs = versions("cache-fork", 113, 3);
     verify_in(&cache, &logs[2]).1.expect("verifies");
 
@@ -366,7 +377,7 @@ fn a_truncated_log_or_another_last_entry_is_verified_in_full() {
     assert_ne!(other.did_log(), logs[2].did_log());
     // A cache holding only the three-entry log, since the two-entry one
     // verified above is a prefix of this log too.
-    let cache = super::LogCache::new(4, 4);
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 4);
     verify_in(&cache, &logs[2]).1.expect("verifies");
     let (content, result) = verify_in(&cache, &other);
     assert_eq!(verifications::resumptions(&content), [Resumption::Full]);
@@ -379,7 +390,7 @@ fn a_truncated_log_or_another_last_entry_is_verified_in_full() {
 /// The prefix cache holds at most its capacity.
 #[test]
 fn the_prefix_bound_holds() {
-    let cache = super::LogCache::new(8, 2);
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 2);
     for n in 0..4u8 {
         verify_in(
             &cache,
@@ -412,14 +423,14 @@ fn credentials(name: &str, count: usize) -> Vec<Credential> {
 /// quarter of the available memory over 16 MiB a log, never below 256)
 /// kept 256 for any host with under 16 GiB available. Less memory
 /// available evicts the logs no group holds first, then the held ones,
-/// down to the share, below the floor if need be (bead mimid-hehk.328).
+/// down to the share, however few that leaves (bead mimid-hehk.328).
 /// Bead mimid-hehk.289: a burst of logs no group holds never evicts a
 /// held one, so a Commit's walk over the leaves verifies none again.
 #[test]
 fn the_cache_holds_what_fits_its_share_of_available_memory() {
-    use super::cache::{Holding, LOG_CACHE_FLOOR, LogCache};
+    use super::cache::{Holding, LogCache};
     // No prefixes: this test is about the logs.
-    let cache: &'static LogCache = Box::leak(Box::new(LogCache::new(LOG_CACHE_FLOOR, 0)));
+    let cache: &'static LogCache = Box::leak(Box::new(LogCache::new(LOG_CACHE_FALLBACK_SHARE, 0)));
     let verify = |credential: &Credential| {
         cache
             .verify(CP, credential)
@@ -476,14 +487,13 @@ fn the_cache_holds_what_fits_its_share_of_available_memory() {
     cache.set_memory(4 * share as u64);
     assert!(cache.octets() <= share, "{} > {share}", cache.octets());
     assert_eq!(cached(&burst), 0);
-    assert!((LOG_CACHE_FLOOR..=500).contains(&cached(&room)));
+    assert!((250..=500).contains(&cached(&room)));
 
-    // A share smaller than the floor's logs: the share wins, and the most
-    // recently used are kept.
+    // A share of about ten logs: the most recently used are kept.
     let share = room_octets / 1000 * 10;
     cache.set_memory(4 * share as u64);
     assert!(cache.octets() <= share, "{} > {share}", cache.octets());
-    assert!((1..LOG_CACHE_FLOOR).contains(&cache.len()));
+    assert!((1..=10).contains(&cache.len()), "{} logs", cache.len());
     assert!(cache.contains(room[999].serialized_content()));
 
     // No memory at all: nothing is kept.
@@ -514,15 +524,13 @@ fn large_log(name: &str, aliases: usize) -> DidWebvhCredential {
     .expect("credential")
 }
 
-/// Bead mimid-hehk.328: the memory share wins over [`LOG_CACHE_FLOOR`]:
-/// large logs, far fewer than the floor, never weigh more than the
-/// share, where the floor kept every one of them whatever the share.
-/// The share holds a few of these logs with their prefixes.
-///
-/// [`LOG_CACHE_FLOOR`]: super::cache::LOG_CACHE_FLOOR
+/// Bead mimid-hehk.328: the memory share wins over every count: large
+/// logs, far fewer than the 256 a count once kept whatever the share,
+/// never weigh more than the share. The share holds a few of these logs
+/// with their prefixes.
 #[test]
 fn hostile_large_logs_never_push_the_weight_past_the_share() {
-    use super::cache::{LOG_CACHE_FLOOR, LogCache, PREFIX_CACHE_CAPACITY};
+    use super::cache::{LogCache, PREFIX_CACHE_CAPACITY};
     let logs: Vec<DidWebvhCredential> = (0..12)
         .map(|n| large_log(&format!("cache-hostile-{n}"), 4000))
         .collect();
@@ -533,18 +541,49 @@ fn hostile_large_logs_never_push_the_weight_past_the_share() {
             .memory_size();
     assert!(one > 100_000, "a large log: {one}");
     let share = 3 * one + one / 2;
-    let cache = LogCache::new(LOG_CACHE_FLOOR, PREFIX_CACHE_CAPACITY);
+    let cache = LogCache::new(LOG_CACHE_FALLBACK_SHARE, PREFIX_CACHE_CAPACITY);
     cache.set_memory(4 * share as u64);
     for log in &logs {
         verify_in(&cache, log).1.expect("verifies");
         assert!(cache.octets() <= share, "{} > {share}", cache.octets());
     }
-    assert!(
-        (1..12).contains(&cache.len()),
-        "{} logs of {LOG_CACHE_FLOOR}",
-        cache.len()
-    );
+    assert!((1..12).contains(&cache.len()), "{} logs", cache.len());
     assert!(cache.contains(&logs[11].encode().expect("encode")));
+}
+
+/// Bead mimid-hehk.331: a cache that knows no figure for the memory
+/// available (no source set, a read that gave nothing) is bounded by its
+/// fallback share in octets, where it used to be bounded by a count of
+/// logs and prefixes only, which large logs could make tens of GiB. The
+/// fallback here holds a few of these logs with their prefixes; the
+/// process-wide cache's is [`LOG_CACHE_FALLBACK_SHARE`].
+///
+/// [`LOG_CACHE_FALLBACK_SHARE`]: super::cache::LOG_CACHE_FALLBACK_SHARE
+#[test]
+fn without_a_memory_figure_large_logs_stay_within_the_fallback_share() {
+    use super::cache::{LogCache, PREFIX_CACHE_CAPACITY};
+    let logs: Vec<DidWebvhCredential> = (0..12)
+        .map(|n| large_log(&format!("cache-fallback-{n}"), 4000))
+        .collect();
+    let one = verify_credential(&logs[0]).expect("verifies").memory_size()
+        + verify_credential_from(None, &logs[0])
+            .prefix
+            .expect("prefix")
+            .memory_size();
+    let fallback = 3 * one + one / 2;
+    // No `set_memory` and no source: only the fallback bounds it.
+    let cache = LogCache::new(fallback, PREFIX_CACHE_CAPACITY);
+    for log in &logs {
+        verify_in(&cache, log).1.expect("verifies");
+        assert!(
+            cache.octets() <= fallback,
+            "{} > {fallback}",
+            cache.octets()
+        );
+    }
+    assert!((1..12).contains(&cache.len()), "{} logs", cache.len());
+    assert!(cache.contains(&logs[11].encode().expect("encode")));
+    assert_eq!(LOG_CACHE_FALLBACK_SHARE, 256 << 20);
 }
 
 /// Bead mimid-hehk.328: the cached prefixes weigh against the same share
@@ -555,9 +594,9 @@ fn hostile_large_logs_never_push_the_weight_past_the_share() {
 /// [`PREFIX_CACHE_CAPACITY`]: super::cache::PREFIX_CACHE_CAPACITY
 #[test]
 fn prefixes_weigh_against_the_share() {
-    use super::cache::{LOG_CACHE_FLOOR, LogCache, PREFIX_CACHE_CAPACITY};
+    use super::cache::{LogCache, PREFIX_CACHE_CAPACITY};
     let logs = versions("cache-prefix-weigh", 151, 4);
-    let cache = LogCache::new(LOG_CACHE_FLOOR, PREFIX_CACHE_CAPACITY);
+    let cache = LogCache::new(LOG_CACHE_FALLBACK_SHARE, PREFIX_CACHE_CAPACITY);
     cache.set_memory(u64::MAX);
     let (content, _) = verify_in(&cache, &logs[3]);
     let log = cache.weight(&content).expect("cached");
@@ -572,7 +611,7 @@ fn prefixes_weigh_against_the_share() {
         cache.octets()
     );
 
-    let cache = LogCache::new(LOG_CACHE_FLOOR, PREFIX_CACHE_CAPACITY);
+    let cache = LogCache::new(LOG_CACHE_FALLBACK_SHARE, PREFIX_CACHE_CAPACITY);
     let share = log + prefix / 2;
     cache.set_memory(4 * share as u64);
     verify_in(&cache, &logs[3]).1.expect("verifies");
@@ -585,7 +624,7 @@ fn prefixes_weigh_against_the_share() {
 /// mimid-hehk.321): a real log weighs a few times its credential.
 #[test]
 fn a_real_log_weighs_far_less_than_128_times_its_length() {
-    let cache = super::LogCache::new(4, 0);
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 0);
     cache.set_memory(u64::MAX);
     let (content, _) = verify_in(&cache, &versions("cache-real-weight", 152, 1)[0]);
     let weight = cache.weight(&content).expect("cached");
@@ -611,7 +650,7 @@ fn growth_reads_the_memory_available_at_most_once_a_second() {
     let available = Arc::new(AtomicU64::new(u64::MAX));
     let millis = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
-    let cache = super::LogCache::new(super::cache::LOG_CACHE_FLOOR, 0);
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 0);
     let share = cache.set_memory_source(
         Box::new({
             let (reads, available) = (Arc::clone(&reads), Arc::clone(&available));
@@ -701,8 +740,8 @@ fn groups_hold_their_leaves_logs_while_they_live() {
 /// malformed line gives `None`.
 #[test]
 fn the_share_comes_from_available_memory() {
-    use super::cache::{LOG_CACHE_FLOOR, mem_available};
-    let cache = super::LogCache::new(LOG_CACHE_FLOOR, 1);
+    use super::cache::mem_available;
+    let cache = super::LogCache::new(LOG_CACHE_FALLBACK_SHARE, 1);
     let gib = 1u64 << 30;
     assert_eq!(cache.set_memory(0), 0);
     assert_eq!(cache.set_memory(3), 0);
