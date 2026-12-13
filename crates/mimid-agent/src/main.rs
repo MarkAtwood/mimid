@@ -171,20 +171,17 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     // The process-wide did:webvh log cache's share of memory, from the
-    // memory available now and then every minute (beads mimid-hehk.289,
-    // mimid-hehk.321): mimi-mls does no I/O. Without `/proc/meminfo` (not
-    // Linux) it keeps its floor.
-    match mem_available(std::fs::read_to_string("/proc/meminfo").ok()) {
-        Some(available) => {
-            let share = mimi_mls::didwebvh::set_log_cache_memory(available);
-            tracing::info!(
-                name: "agent_did_webvh_cache_sized",
-                available,
-                share,
-                "did:webvh log cache sized from available memory"
-            );
-            tokio::spawn(follow_did_webvh_memory());
-        }
+    // memory available now and again whenever the cache is about to grow,
+    // at most once a second (beads mimid-hehk.289, mimid-hehk.321,
+    // mimid-hehk.328): mimi-mls does no I/O, so it calls this to read
+    // it. Without `/proc/meminfo` (not Linux) it keeps its floor.
+    match mimi_mls::didwebvh::set_log_cache_memory_source(read_mem_available) {
+        Some((available, share)) => tracing::info!(
+            name: "agent_did_webvh_cache_sized",
+            available,
+            share,
+            "did:webvh log cache sized from available memory"
+        ),
         None => tracing::warn!(
             name: "agent_did_webvh_cache_sized",
             "available memory unknown; the did:webvh log cache keeps its floor"
@@ -441,44 +438,19 @@ fn toggle_log_level(level: &LogLevel) {
     }
 }
 
-/// How often the did:webvh log cache's share follows the memory
-/// available: often enough to give memory back within a minute of the
-/// host's running short, rarely enough that reading `/proc/meminfo`
-/// costs nothing. INVENTED, NOT FROM SPEC (bead mimid-hehk.321).
-const DID_WEBVH_MEMORY_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// `MemAvailable` from the text of `/proc/meminfo`, if it was read.
-fn mem_available(meminfo: Option<String>) -> Option<u64> {
-    meminfo
+/// `MemAvailable` from `/proc/meminfo`, for the did:webvh log cache,
+/// which calls this as it is about to grow, at most once a second (bead
+/// mimid-hehk.328). A blocking read, but of procfs, which answers from
+/// memory without waiting on a device.
+fn read_mem_available() -> Option<u64> {
+    let available = std::fs::read_to_string("/proc/meminfo")
+        .ok()
         .as_deref()
-        .and_then(mimi_mls::didwebvh::mem_available)
-}
-
-/// Sizes the process-wide did:webvh log cache from the memory available
-/// every [`DID_WEBVH_MEMORY_RECHECK`], after the size `main` set at start
-/// (bead mimid-hehk.321). A read that fails keeps the last share. Never
-/// returns.
-async fn follow_did_webvh_memory() {
-    let mut recheck = tokio::time::interval(DID_WEBVH_MEMORY_RECHECK);
-    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first tick is now, and `main` has just sized the cache.
-    recheck.tick().await;
-    loop {
-        recheck.tick().await;
-        match mem_available(tokio::fs::read_to_string("/proc/meminfo").await.ok()) {
-            Some(available) => {
-                let share = mimi_mls::didwebvh::set_log_cache_memory(available);
-                tracing::debug!(
-                    name: "agent_did_webvh_cache_resized",
-                    available,
-                    share,
-                    "did:webvh log cache resized from available memory"
-                );
-            }
-            None => tracing::debug!(
-                name: "agent_did_webvh_cache_resized",
-                "available memory unknown; the did:webvh log cache keeps its share"
-            ),
-        }
-    }
+        .and_then(mimi_mls::didwebvh::mem_available);
+    tracing::debug!(
+        name: "agent_did_webvh_cache_memory_read",
+        available,
+        "available memory read for the did:webvh log cache"
+    );
+    available
 }

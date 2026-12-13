@@ -60,6 +60,14 @@
 //!   codec are the draft's.
 //! - In an MLS `Credential`, the structure is carried inside an
 //!   `opaque<V>`, which the draft does not say (decision mimid-1wgh.4.81.8).
+//! - [`VerifiedLog::memory_size`] and [`LogPrefix::memory_size`] count
+//!   from the layout of std's collections and serde_json's `Value`
+//!   without `preserve_order`, measured on x86-64: exact for strings and
+//!   arrays, up to half again over for a JSON object of more than eleven
+//!   members. A change to either layout makes them estimates. The
+//!   prefix's fields are crate-jmap's, so its size is counted from the
+//!   versions it is built from (INVENTED, NOT FROM SPEC; bead
+//!   mimid-hehk.328).
 //! - [`controller`] writes no witness proofs and no `witness` parameter, and
 //!   its JCS handles only integers within ±(2^53 - 1). It does not publish
 //!   the log: [`controller::DidLog::did_log`] gives the bytes to publish.
@@ -72,6 +80,7 @@ mod credential;
 pub mod heads;
 mod json;
 mod keys;
+mod memory;
 pub mod rules;
 mod tls;
 mod verify;
