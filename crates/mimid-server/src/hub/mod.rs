@@ -104,21 +104,33 @@ pub(crate) use state::{
 const SUITE_1: u16 = 0x0001;
 
 /// The most standalone proposals that may be pending in one epoch of a
-/// room. A proposal request that would take the epoch past it is refused
-/// whole, and nothing in it is stored.
+/// room, beyond one for each leaf in its tree and one for each user on
+/// its `participant_list`: the room-wide proposals (a GroupContextExtensions
+/// or a room policy update). A proposal request that would take the epoch
+/// past [`pending_proposal_cap`] is refused whole, and nothing in it is
+/// stored.
 ///
 /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.376): protocol-07 §2 has
 /// the hub require the next Commit to include every cached proposal
 /// (decision mimid-1wgh.6.5) and sets no bound, so without one a member
-/// could grow the set that Commit must carry without limit. Real use puts
-/// a handful in an epoch (a user leaving with all their clients, an
-/// operator removal, a cascade); a Commit naming 1024 by reference is
-/// about 35 KB.
-///
-/// ponytail: one fixed number for every room; the ceiling is a room that
-/// needs more in one epoch, which is refused until a member commits.
-/// Upgrade path: a hub setting.
-pub const MAX_PENDING_PROPOSALS: usize = 1024;
+/// could grow the set that Commit must carry without limit. 16 leaves room
+/// for the few room-wide changes an epoch sees; the rest of the cap grows
+/// with the room.
+pub const PENDING_PROPOSAL_SLACK: usize = 16;
+
+/// The most standalone proposals that may be pending in one epoch of a
+/// room with `leaves` members in its tree and `listed` users on its
+/// `participant_list`: `leaves + listed` plus [`PENDING_PROPOSAL_SLACK`]
+/// (decision mimid-1wgh.376). Each leaf can be removed once in an epoch
+/// and each listed user's entry changed once, so nothing legitimate goes
+/// past it. Computed from the room as it stands at the epoch's start, on
+/// each request, so it follows the room as it grows or shrinks.
+#[must_use]
+pub fn pending_proposal_cap(leaves: usize, listed: usize) -> usize {
+    leaves
+        .saturating_add(listed)
+        .saturating_add(PENDING_PROPOSAL_SLACK)
+}
 
 /// A source of the current time, injectable for tests.
 pub trait Clock: Send + Sync {

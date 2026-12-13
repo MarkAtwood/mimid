@@ -35,7 +35,7 @@ use mimi_mls::{ErrorSource, Identity};
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADATA};
 use mimi_protocol::{ParticipantListUpdate, UpdateResult, UserRolePair};
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
-use mimid_server::hub::{Hub, MAX_PENDING_PROPOSALS};
+use mimid_server::hub::{Hub, PENDING_PROPOSAL_SLACK};
 use mimid_server::store::Store;
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension};
 use openmls::messages::proposals::AppDataUpdateProposal;
@@ -173,12 +173,14 @@ async fn room_with(hub: &Hub, group_id: &[u8], with_metadata: bool, safe_aad: &[
         safe_aad,
         roles_list(),
         base_room_policy(),
+        &[ALICE, DAVE],
     )
     .await
 }
 
-/// [`room_with`], with `roles` as the room's `roles_list` and `base` as
-/// its `base_room_policy`.
+/// [`room_with`], with `roles` as the room's `roles_list`, `base` as
+/// its `base_room_policy` and `listed` (which must start with alice and
+/// dave) as its `participant_list`.
 async fn room_of(
     hub: &Hub,
     group_id: &[u8],
@@ -186,6 +188,7 @@ async fn room_of(
     safe_aad: &[u8],
     roles: Vec<u8>,
     base: Vec<u8>,
+    listed: &[&[u8]],
 ) -> Room {
     let key = *hub.signature_public_key();
     let alice = Identity::generate(ALICE, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
@@ -199,9 +202,7 @@ async fn room_of(
         (FRANKING_AGENT, franking_agent(&key, HUB_IDENTITY)),
         (
             PARTICIPANT_LIST,
-            members_list(&[ALICE, DAVE])
-                .tls_serialize_detached()
-                .unwrap(),
+            members_list(listed).tls_serialize_detached().unwrap(),
         ),
         (ROLES_LIST, roles),
         (BASE_ROOM_POLICY, base),
@@ -761,17 +762,36 @@ async fn safe_aad_update_dropping_frank_aad_is_refused() {
     close_hub(store, hub).await;
 }
 
-/// The per-epoch cap of bead mimid-hehk.46 (INVENTED, NOT FROM SPEC): dave
-/// fills the epoch with [`MAX_PENDING_PROPOSALS`] list additions in one
-/// request, which is accepted; one more is refused. alice's Commit of the
-/// pending ones is accepted, as every Commit must include them all.
-#[tokio::test]
-async fn proposals_past_the_pending_cap_are_refused() {
+/// The per-epoch cap of bead mimid-hehk.46 (INVENTED, NOT FROM SPEC),
+/// computed from the room (decision mimid-1wgh.376): a room of alice's and
+/// dave's leaves listing alice, dave and `others` more users. dave fills
+/// the epoch to the cap, leaves + listed + [`PENDING_PROPOSAL_SLACK`], with
+/// list additions in one request, which is accepted; one more is refused.
+/// alice's Commit of the pending ones is accepted, as every Commit must
+/// include them all.
+async fn fill_to_the_pending_cap(group_id: &[u8], others: usize) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
-    let mut room = room(&hub, b"group-cap", false).await;
-    let users: Vec<Vec<u8>> = (0..=MAX_PENDING_PROPOSALS)
+    let others: Vec<Vec<u8>> = (0..others)
+        .map(|n| format!("mimi://c.example/u/listed{n}").into_bytes())
+        .collect();
+    let listed: Vec<&[u8]> = [ALICE, DAVE]
+        .into_iter()
+        .chain(others.iter().map(Vec::as_slice))
+        .collect();
+    let mut room = room_of(
+        &hub,
+        group_id,
+        false,
+        &FRANK_AAD_ONLY,
+        roles_list(),
+        base_room_policy(),
+        &listed,
+    )
+    .await;
+    let cap = 2 + listed.len() + PENDING_PROPOSAL_SLACK;
+    let users: Vec<Vec<u8>> = (0..=cap)
         .map(|n| format!("mimi://c.example/u/n{n}").into_bytes())
         .collect();
     let mut proposals: Vec<Vec<u8>> = users
@@ -790,12 +810,27 @@ async fn proposals_past_the_pending_cap_are_refused() {
     )
     .await;
     let pending: Vec<&[u8]> = proposals.iter().map(Vec::as_slice).collect();
-    let added: Vec<&[u8]> = users[..MAX_PENDING_PROPOSALS]
+    let added: Vec<&[u8]> = others
         .iter()
+        .chain(&users[..cap])
         .map(Vec::as_slice)
         .collect();
     alice_commits(&hub, &mut room, &pending, list_apply(&added), NOW + 1).await;
     close_hub(store, hub).await;
+}
+
+/// [`fill_to_the_pending_cap`] in a room listing its two members only: a
+/// cap of 2 + 2 + 16.
+#[tokio::test]
+async fn proposals_past_the_pending_cap_are_refused() {
+    fill_to_the_pending_cap(b"group-cap", 0).await;
+}
+
+/// [`fill_to_the_pending_cap`] in a room listing 30 users beside its two
+/// members: a cap of 2 + 32 + 16, which grows with the list.
+#[tokio::test]
+async fn the_pending_cap_grows_with_the_participant_list() {
+    fill_to_the_pending_cap(b"group-cap-listed", 30).await;
 }
 
 // --- Bead mimid-hehk.46, step 2 ---------------------------------------------
@@ -837,6 +872,7 @@ async fn roles_list_update_with_a_participant_change_is_refused() {
         &FRANK_AAD_ONLY,
         roles_changeable(),
         base_room_policy(),
+        &[ALICE, DAVE],
     )
     .await;
     let roles = room.dave.propose(&update(ROLES_LIST, &roles_changeable()));
@@ -911,6 +947,7 @@ async fn list_addition_past_max_users_is_refused() {
         &FRANK_AAD_ONLY,
         roles_list(),
         base,
+        &[ALICE, DAVE],
     )
     .await;
     let listing = room.dave.propose(&add_users(&[CAROL]));
