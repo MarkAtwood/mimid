@@ -132,15 +132,17 @@
 //!   [`Agent::join`], pending invites and Welcomes waiting for their tree
 //!   together: past it a new Welcome evicts the oldest Welcome waiting
 //!   for its tree, else the oldest pending invite whose inviter is not a
-//!   contact (in no room this device is in), with an [`Event::Problem`]
+//!   contact, with an [`Event::Problem`]
 //!   naming it, its held messages deleted with it (bead mimid-hehk.318).
 //!   A Welcome waiting for its tree goes first because its inviter cannot
 //!   be read yet, so a contact's can go that way. When every pending
 //!   invite is a contact's, the new one is an [`Event::Problem`] and is
 //!   not kept, until the user joins or declines some (bead
-//!   mimid-hehk.8). A user who shares a room is a contact: a stranger
-//!   who once shared one with the user, or a contact who no longer
-//!   does, is weighed by the rooms of now. Choosing which invite to
+//!   mimid-hehk.8). A contact is anyone the user has ever shared a room
+//!   with (bead mimid-hehk.324), but the agent knows only the rooms of
+//!   now: someone who shared only a room since left is a contact only
+//!   if the caller says so ([`Agent::set_contacts`]), as the store does
+//!   from its person records. Choosing which invite to
 //!   evict stages every pending Welcome once, kept for
 //!   [`Agent::invite_details`]. An invite's Welcome and tree, a Welcome
 //!   waiting for its tree and the digest of a used Welcome are each

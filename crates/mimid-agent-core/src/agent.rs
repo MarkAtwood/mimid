@@ -1275,6 +1275,10 @@ pub struct Agent {
     /// invite had its ratchet tree then (bead mimid-hehk.9). In memory
     /// only.
     staged_invites: BTreeMap<u64, StagedInvite>,
+    /// The users [`Agent::set_contacts`] last gave, normalized: those the
+    /// user has shared a room with, as the caller's records keep them. In
+    /// memory only; empty until set.
+    contacts: BTreeSet<String>,
     /// [`Agent::binding_generation`]. In memory only.
     binding_generation: u64,
     /// [`Agent::set_self_room_enabled`]: the daemon's `[self_room]
@@ -1578,6 +1582,7 @@ impl Agent {
             x509_checked_at: 0,
             leaf_cache: LeafCache::default(),
             staged_invites: BTreeMap::new(),
+            contacts: BTreeSet::new(),
             binding_generation: 0,
             self_room_enabled: false,
             outbox_not_before: BTreeMap::new(),
@@ -4235,6 +4240,20 @@ impl Agent {
     /// is then (bead mimid-1wgh.177.1.40, invariant I3).
     pub fn set_chats(&mut self, chats: ChatList) {
         self.chats = Some(chats);
+    }
+
+    /// Keeps `users`, everyone the user has ever shared a room with as
+    /// the caller's records hold them, as contacts for a full invite
+    /// list's eviction (`Agent::evict_invite`; Mark 2026-12-13, bead
+    /// mimid-hehk.324): their invites are kept over a stranger's. The
+    /// agent keeps no such list of its own, since its rooms are only
+    /// those of now; the users in those are contacts whether given here
+    /// or not. Replaces the set given before.
+    pub fn set_contacts(&mut self, users: impl IntoIterator<Item = String>) {
+        self.contacts = users
+            .into_iter()
+            .map(|user| normalized_uri(&user).into_owned())
+            .collect();
     }
 
     /// [`Agent::join_own_rooms`] from the Chats last given to
@@ -9273,8 +9292,10 @@ impl Agent {
     /// a contact's: a contact's invite is never evicted, and the new one
     /// is refused instead.
     ///
-    /// A contact is a user in the participant list of a room this device
-    /// is in, the user included, as the Welcome's verified signer names
+    /// A contact is anyone the user has ever shared a room with (Mark
+    /// 2026-12-13, bead mimid-hehk.324): a user in the participant list
+    /// of a room this device is in, the user included, or one given to
+    /// [`Agent::set_contacts`], as the Welcome's verified signer names
     /// them ([`Member::welcome_details`]). An inviter that cannot be read
     /// (a Welcome that does not stage) is no contact.
     ///
@@ -9299,7 +9320,7 @@ impl Agent {
             self.state.consume_welcome(evicted.digest);
             return Some(welcome);
         }
-        let contacts: BTreeSet<String> = self
+        let mut contacts: BTreeSet<String> = self
             .state
             .rooms
             .keys()
@@ -9308,6 +9329,7 @@ impl Agent {
             .flatten()
             .map(|user| normalized_uri(&user).into_owned())
             .collect();
+        contacts.extend(self.contacts.iter().cloned());
         let mut numbers: Vec<u64> = self.state.invites.iter().map(|i| i.number).collect();
         numbers.sort_unstable();
         let (number, inviter) = numbers.into_iter().find_map(|number| {
@@ -9343,7 +9365,7 @@ impl Agent {
             room,
             description: format!(
                 "{what} was dropped to make room for a new invite: {} pending invites are \
-                 kept at most, and it was the oldest from someone you share no room with",
+                 kept at most, and it was the oldest from someone you have shared no room with",
                 crate::state::MAX_PENDING_INVITES
             ),
         });

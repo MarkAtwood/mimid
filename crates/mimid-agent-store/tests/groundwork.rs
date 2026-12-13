@@ -989,6 +989,98 @@ async fn a_pending_invite_is_staged_once_not_at_every_sync() {
     assert_eq!(stagings().await, after_two + 1);
 }
 
+/// Bead mimid-hehk.324 (Mark 2026-12-13): a contact, whose invite a full
+/// pending-invite list keeps over a stranger's, is anyone the user has
+/// ever shared a room with, not only someone in a room the device is in
+/// now. alice shared a room with bob and removed him from it, so no room
+/// of bob's has her; her invite, the oldest pending, survives a full
+/// list's eviction, and carol's oldest goes instead. Before, alice was
+/// weighed by the rooms of now and her invite was the one evicted.
+///
+/// Oracle: bob's pending invites, by inviter and room, against the rooms
+/// alice and carol hosted. No clock: each wait is on the store's change
+/// signal.
+#[tokio::test]
+async fn a_full_invite_list_keeps_the_invite_of_someone_once_shared_a_room_with() {
+    use mimid_agent_core::MAX_PENDING_INVITES;
+    use mimid_agent_store::record::RoomStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let mut carol = agent(&server, CAROL, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
+    bob.open_database().await.unwrap();
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(u32::try_from(MAX_PENDING_INVITES).unwrap() + 2)
+        .await
+        .unwrap();
+    let changes = server.changes.clone();
+
+    // A room shared once, and left: alice removes bob.
+    let past = alice.host_room(&HostOptions::named("past")).await.unwrap();
+    alice.invite(&past, BOB).await.unwrap();
+    until_store(&bob, &changes, |s| !s.state().invites.is_empty()).await;
+    let number = bob.state().invites[0].number;
+    bob.accept_invite(number).await.unwrap();
+    until_store(&bob, &changes, |s| s.state().room_of_uri(&past).is_some()).await;
+    alice.remove(&past, BOB).await.unwrap();
+    until_store(&bob, &changes, |s| {
+        let state = s.state();
+        state
+            .room_of_uri(&past)
+            .is_some_and(|key| state.rooms[key].status == RoomStatus::Left)
+    })
+    .await;
+    assert!(
+        !bob.agent()
+            .lock()
+            .await
+            .participants(&past)
+            .is_ok_and(|users| users.iter().any(|u| u == ALICE)),
+        "no room of bob's has alice now"
+    );
+
+    // alice's invite, the oldest, then carol's until the list is full,
+    // and one more.
+    let kept = alice.host_room(&HostOptions::named("kept")).await.unwrap();
+    alice.invite(&kept, BOB).await.unwrap();
+    until_store(&bob, &changes, |s| s.state().invites.len() == 1).await;
+    let mut carols = Vec::new();
+    for n in 0..MAX_PENDING_INVITES {
+        let room = carol
+            .host_room(&HostOptions::named(format!("carol-{n}")))
+            .await
+            .unwrap();
+        carol.invite(&room, BOB).await.unwrap();
+        carols.push(room);
+    }
+    let last = carols.last().unwrap().clone();
+    until_store(&bob, &changes, |s| {
+        s.state()
+            .invites
+            .iter()
+            .any(|i| i.room.as_deref() == Some(last.as_str()))
+    })
+    .await;
+
+    let invites = bob.state().invites.clone();
+    assert_eq!(invites.len(), MAX_PENDING_INVITES, "{invites:?}");
+    assert!(
+        invites.iter().any(
+            |i| i.room.as_deref() == Some(kept.as_str()) && i.inviter.as_deref() == Some(ALICE)
+        ),
+        "alice's invite was kept: {invites:?}"
+    );
+    assert!(
+        !invites
+            .iter()
+            .any(|i| i.room.as_deref() == Some(carols[0].as_str())),
+        "carol's oldest was evicted: {invites:?}"
+    );
+}
+
 /// alice hosts a room named `name` and invites bob, whose store keeps
 /// every invite pending; bob's agent takes the Welcome (as the receive
 /// of a sync would) and nothing stages it yet. The path of bob's agent

@@ -754,8 +754,9 @@ pub(crate) type StoredInvites = BTreeMap<u64, bool>;
 /// The most Welcomes a device keeps for [`crate::Agent::join`]: the
 /// invites pending ([`crate::Agent::invites`]) and the Welcomes waiting
 /// for their ratchet tree, together. Past it a new one takes the place
-/// of the oldest from a non-contact (`Agent::evict_invite`; bead
-/// mimid-hehk.318); when every one is a contact's, the new one is
+/// of the oldest from a non-contact, someone the user has never shared
+/// a room with (`Agent::evict_invite`; beads mimid-hehk.318,
+/// mimid-hehk.324); when every one is a contact's, the new one is
 /// refused with an [`crate::Event::Problem`] and not kept, so the
 /// invites already pending stay; joining or declining one makes room,
 /// and the inviter has to invite again (bead mimid-hehk.8). INVENTED,
