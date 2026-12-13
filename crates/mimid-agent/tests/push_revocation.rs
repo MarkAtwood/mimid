@@ -27,13 +27,24 @@
 
 mod common;
 
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
 use common::irc::{Irc, Msg};
 use common::webpush::{ClientKeys, FakePushService};
-use common::{ALICE, BOB, Running, config, server};
+use common::{ALICE, BOB, Running, config, config_toml, server};
 use mimid_agent::Config;
 use mimid_agent::config::IrcSetting;
+use mimid_agent_irc::name_store::NameStore;
+use mimid_agent_irc::names_db::{DATABASE_FILE, DbNames};
+use mimid_agent_irc::{IrcFrontEnd, IrcOptions};
+use mimid_agent_store::push::PushSubscriptions;
+use mimid_frontend::flow;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
 const CORE: &str = "urn:ietf:params:jmap:core";
@@ -52,7 +63,17 @@ fn with_irc(mut config: Config) -> Config {
 /// Logs in to `daemon`'s IRC front end with `password` and registers
 /// `endpoint` for Web Push with `keys`; returns the connection.
 async fn irc_subscribe(daemon: &Running, password: &str, endpoint: &str, keys: &ClientKeys) -> Irc {
-    let (mut irc, _) = Irc::register(daemon.irc.unwrap(), password, "bob", &[]).await;
+    irc_subscribe_at(daemon.irc.unwrap(), password, endpoint, keys).await
+}
+
+/// [`irc_subscribe`] to the IRC front end at `addr`.
+async fn irc_subscribe_at(
+    addr: SocketAddr,
+    password: &str,
+    endpoint: &str,
+    keys: &ClientKeys,
+) -> Irc {
+    let (mut irc, _) = Irc::register(addr, password, "bob", &[]).await;
     irc.send(&format!(
         "WEBPUSH REGISTER {endpoint} {}",
         keys.register_keys()
@@ -404,6 +425,207 @@ async fn revoking_a_password_ends_the_jmap_pushes_it_registered() {
     }
     assert_eq!(listed(&by_laptop).await, [laptop_id]);
 
+    alice.stop().await;
+    bob.stop().await;
+}
+
+// ---- Out of the agent's process (bead mimid-hehk.255; decision
+// mimid-1wgh.382) ----
+
+/// bob's daemon with no `[irc]` and its front-end socket on.
+fn bob_with_socket(server: &common::Server, dir: &Path) -> Config {
+    Config::parse(&config_toml(
+        server,
+        BOB,
+        dir,
+        "any",
+        "[frontend]\nenabled = true\n",
+    ))
+    .unwrap()
+}
+
+/// The IRC front end outside bob's agent, as the `mimid-irc` program
+/// runs it: connected to the agent's socket with the agent token, its
+/// names and push subscriptions in its own `irc.sqlite` in `dir`, Web
+/// Push on, serving on a free loopback port until stopped.
+struct Remote {
+    addr: SocketAddr,
+    push: Arc<PushSubscriptions>,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Remote {
+    async fn start(config: &Config, token: &str, dir: &Path, instance: &str) -> Self {
+        let names = DbNames::open_async(&dir.join(DATABASE_FILE)).await.unwrap();
+        let push = names.push_subscriptions().expect("irc.sqlite keeps them");
+        let irc = IrcFrontEnd::connect(
+            mimid_frontend_client::Config::new(
+                config.state_dir.join(flow::SOCKET_NAME),
+                "irc",
+                instance,
+                token.as_bytes().to_vec(),
+            ),
+            IrcOptions::new("127.0.0.1:0".parse().unwrap(), "mimid.invalid"),
+            None,
+            Box::new(names),
+        )
+        .await
+        .unwrap();
+        irc.enable_web_push(Arc::clone(&push)).await.unwrap();
+        let addr = irc.local_addr();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(irc.serve(stopped));
+        Self {
+            addr,
+            push,
+            stop,
+            task,
+        }
+    }
+
+    /// The endpoints of the subscriptions it keeps.
+    fn endpoints(&self) -> Vec<String> {
+        self.push
+            .list("irc")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.endpoint)
+            .collect()
+    }
+
+    async fn stop(self) {
+        self.stop.send_replace(true);
+        self.task.await.unwrap();
+    }
+}
+
+/// The regression test of bug mimid-hehk.255: out of the agent's process
+/// (`mimid-irc`), a password revoked while the front end was not running
+/// has its subscription dropped when it starts again, before anything is
+/// pushed, and another password's subscription is kept and pushed to.
+/// Before decision mimid-1wgh.382 the new connection knew of no
+/// revocation, since the agent pushes those only for credentials it was
+/// told of on it, and the lost phone went on getting pushes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn out_of_process_a_password_revoked_while_the_front_end_was_stopped_pushes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let irc_dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob_config = bob_with_socket(&server, dir.path());
+    let bob = Running::start(&bob_config).await;
+    let token = bob.token();
+    let (_, phone) = bob.credentials.add("phone", "test").await.unwrap();
+    let (_, laptop) = bob.credentials.add("laptop", "test").await.unwrap();
+    let mut lost = FakePushService::start(201).await;
+    let mut kept = FakePushService::start(201).await;
+    let lost_endpoint = format!("http://{}/push/lost-phone", lost.addr);
+    let kept_endpoint = format!("http://{}/push/laptop", kept.addr);
+    let lost_keys = ClientKeys::new();
+    let kept_keys = ClientKeys::new();
+
+    let remote = Remote::start(&bob_config, token.trim(), irc_dir.path(), "first").await;
+    drop(irc_subscribe_at(remote.addr, phone.shown(), &lost_endpoint, &lost_keys).await);
+    drop(irc_subscribe_at(remote.addr, laptop.shown(), &kept_endpoint, &kept_keys).await);
+    let mut a = alice_irc(&alice).await;
+    query(&mut a, "before").await;
+    assert_eq!(irc_line(&lost_keys, &lost.next().await).text(), "before");
+    assert_eq!(irc_line(&kept_keys, &kept.next().await).text(), "before");
+    remote.stop().await;
+
+    // Revoked while no front end is connected: nothing tells one later.
+    bob.credentials.revoke("phone", "test").await.unwrap();
+
+    let remote = Remote::start(&bob_config, token.trim(), irc_dir.path(), "second").await;
+    query(&mut a, "after").await;
+    assert_eq!(irc_line(&kept_keys, &kept.next().await).text(), "after");
+    assert_eq!(
+        remote.endpoints(),
+        std::slice::from_ref(&kept_endpoint),
+        "the subscription of a password revoked while the front end was stopped must be dropped"
+    );
+    assert!(
+        matches!(lost.received.try_recv(), Err(TryRecvError::Empty)),
+        "nothing may be pushed to the revoked password's device"
+    );
+
+    remote.stop().await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Bug mimid-hehk.255 at a reconnection: the front end keeps running
+/// while the agent is down, a password is revoked by the CLI meanwhile,
+/// and when the client connects to the agent again the subscription is
+/// dropped before anything that connection brings is pushed; the other
+/// password's is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn out_of_process_a_password_revoked_while_the_agent_was_down_pushes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let irc_dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob_config = bob_with_socket(&server, dir.path());
+    let bob = Running::start(&bob_config).await;
+    let token = bob.token();
+    let (_, phone) = bob.credentials.add("phone", "test").await.unwrap();
+    let (_, laptop) = bob.credentials.add("laptop", "test").await.unwrap();
+    let mut lost = FakePushService::start(201).await;
+    let mut kept = FakePushService::start(201).await;
+    let lost_endpoint = format!("http://{}/push/lost-phone", lost.addr);
+    let kept_endpoint = format!("http://{}/push/laptop", kept.addr);
+    let lost_keys = ClientKeys::new();
+    let kept_keys = ClientKeys::new();
+
+    let remote = Remote::start(&bob_config, token.trim(), irc_dir.path(), "kept").await;
+    drop(irc_subscribe_at(remote.addr, phone.shown(), &lost_endpoint, &lost_keys).await);
+    // The laptop stays connected, to be told when the agent is back.
+    let mut watcher =
+        irc_subscribe_at(remote.addr, laptop.shown(), &kept_endpoint, &kept_keys).await;
+    let mut a = alice_irc(&alice).await;
+    query(&mut a, "before").await;
+    assert_eq!(irc_line(&lost_keys, &lost.next().await).text(), "before");
+    assert_eq!(irc_line(&kept_keys, &kept.next().await).text(), "before");
+
+    bob.stop().await;
+    watcher
+        .until("the agent-gone NOTICE", |m| {
+            m.command == "NOTICE" && m.text().starts_with("mimid: the agent is not running")
+        })
+        .await;
+    let cli = bob_config.clone();
+    tokio::task::spawn_blocking(move || {
+        mimid_agent::cli::app_password(
+            &cli,
+            &["revoke".to_owned(), "phone".to_owned()],
+            &mut Vec::new(),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let bob = Running::start(&bob_config).await;
+    watcher
+        .until("the agent-back NOTICE", |m| {
+            m.command == "NOTICE" && m.text() == "mimid: the agent is back"
+        })
+        .await;
+
+    query(&mut a, "after").await;
+    assert_eq!(irc_line(&kept_keys, &kept.next().await).text(), "after");
+    assert_eq!(
+        remote.endpoints(),
+        std::slice::from_ref(&kept_endpoint),
+        "the subscription of a password revoked while the agent was down must be dropped"
+    );
+    assert!(
+        matches!(lost.received.try_recv(), Err(TryRecvError::Empty)),
+        "nothing may be pushed to the revoked password's device"
+    );
+
+    drop(watcher);
+    remote.stop().await;
     alice.stop().await;
     bob.stop().await;
 }

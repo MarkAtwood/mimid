@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * The messages of version 1 (docs/design/agent-frontend-protocol.md
- * §4.3): decoding both ends' messages as crates/mimid-frontend/src/
+ * The messages of versions 1 and 2 (docs/design/agent-frontend-protocol.md
+ * §4.3; decision mimid-1wgh.382): decoding both ends' messages as crates/mimid-frontend/src/
  * message.rs does, member by member in its order, so that a frame is
  * refused for the same reason; building requests; and keys.
  */
@@ -23,7 +23,7 @@ static const char *const OP_NAMES[] = {
     "SetMessageExpiry", "MarkRead", "Allow", "Deny", "Consents", "Devices",
     "ForgetDevice", "AcceptInvite", "DeclineInvite", "StartCall",
     "SendCallSignal", "LookupRoom", "JoinCatalogueRoom",
-    "ForgetCatalogueRoom", "SetRoomAccess",
+    "ForgetCatalogueRoom", "SetRoomAccess", "CredentialActive",
 };
 #define OP_COUNT (sizeof OP_NAMES / sizeof OP_NAMES[0])
 
@@ -242,6 +242,7 @@ enum kind {
     K_KEYS_NONEMPTY,  /* Report messages */
     K_ENUM,
     K_U8,             /* Report reason */
+    K_INT,            /* CredentialActive credential: major type 0 or 1 */
     K_ROLES, K_FILES, K_EXPIRY, K_TOPIC
 };
 
@@ -329,6 +330,7 @@ static const member S_LOOKUP_ROOM[] = {M(K_TEXT, "uri"), M(K_OPT_BOOL, "again"),
 static const member S_URI[] = {M(K_TEXT, "uri"), END};
 static const member S_SET_ROOM_ACCESS[] = {
     M(K_KEY, "room"), M(K_OPT_BOOL, "discoverable"), M(K_OPT_BOOL, "openJoin"), END};
+static const member S_CREDENTIAL_ACTIVE[] = {M(K_INT, "credential"), END};
 
 /* Indexed by mfe_op. */
 static const member *const SPECS[] = {
@@ -346,7 +348,7 @@ static const member *const SPECS[] = {
     S_NONE /* Consents */, S_NONE /* Devices */, S_FORGET_DEVICE,
     S_NUMBER /* AcceptInvite */, S_NUMBER /* DeclineInvite */, S_START_CALL,
     S_SEND_CALL_SIGNAL, S_LOOKUP_ROOM, S_URI /* JoinCatalogueRoom */,
-    S_URI /* ForgetCatalogueRoom */, S_SET_ROOM_ACCESS,
+    S_URI /* ForgetCatalogueRoom */, S_SET_ROOM_ACCESS, S_CREDENTIAL_ACTIVE,
 };
 
 /* RoleChange::read, OutgoingFile::read, MessageExpiry::read. */
@@ -463,6 +465,17 @@ static int read_member(fields *f, const member *m)
         if (v->n > 255)
             return fail(f->err, MFE_E_INVALID, m->key, 0);
         return MFE_OK;
+    case K_INT: {
+        /* fields.rs Fields::int: the type first, then the range. */
+        int64_t n;
+        if ((rc = need(f, m->key, &v)) != MFE_OK)
+            return rc;
+        if (v->type != MFE_UINT && v->type != MFE_NINT)
+            return fail(f->err, MFE_E_WRONG_TYPE, m->key, 0);
+        if (!mfe_as_int(v, &n))
+            return fail(f->err, MFE_E_INVALID, m->key, 0);
+        return MFE_OK;
+    }
     case K_ROLES:
     case K_FILES:
         v = take(f->map, m->key);
@@ -656,7 +669,7 @@ static int read_agent(fields *f, const mfe_value *t, mfe_message *m)
         m->type = MFE_MSG_AGENT_HELLO;
         if ((rc = uint_of(f, "v", &m->v)) != MFE_OK)
             return rc;
-        if (m->v != MFE_VERSION)
+        if (m->v < MFE_OLDEST_VERSION || m->v > MFE_VERSION)
             return fail(e, MFE_E_UNKNOWN_VERSION, NULL, m->v);
         if ((rc = req(f, "boot", MFE_BYTES, &v)) != MFE_OK)
             return rc;
@@ -790,7 +803,7 @@ static int read_front_end(fields *f, const mfe_value *t, mfe_message *m)
         m->type = MFE_MSG_FRONT_END_HELLO;
         if ((rc = uint_of(f, "v", &m->v)) != MFE_OK)
             return rc;
-        if (m->v != MFE_VERSION)
+        if (m->v < MFE_OLDEST_VERSION || m->v > MFE_VERSION)
             return fail(e, MFE_E_UNKNOWN_VERSION, NULL, m->v);
         if ((rc = req(f, "frontEnd", MFE_TEXT, &v)) != MFE_OK ||
             (rc = check_len(f, "frontEnd", v->n, MFE_MAX_FRONT_END_LEN)) != MFE_OK ||

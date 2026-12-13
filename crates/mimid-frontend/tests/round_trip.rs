@@ -268,6 +268,8 @@ fn ops() -> Vec<Op> {
             discoverable: None,
             open_join: None,
         },
+        Op::CredentialActive { credential: 7 },
+        Op::CredentialActive { credential: -1 },
     ]
 }
 

@@ -1,6 +1,6 @@
-//! The messages of version 1 (docs/design/agent-frontend-protocol.md §4.3,
-//! whose CDDL each type mirrors). INVENTED, NOT FROM SPEC (decisions
-//! mimid-1wgh.261 to mimid-1wgh.272).
+//! The messages of versions 1 and 2 (docs/design/agent-frontend-protocol.md
+//! §4.3, whose CDDL each type mirrors). INVENTED, NOT FROM SPEC (decisions
+//! mimid-1wgh.261 to mimid-1wgh.272, mimid-1wgh.382).
 
 use mimid_live::cbor::{self, Value};
 
@@ -9,7 +9,7 @@ use crate::frame::{self, FrameError};
 use crate::payload::{Payload, RecordImage};
 use crate::{
     BLOB_CHUNK_LEN, BOOT_LEN, DecodeError, MAX_CAPABILITY_LEN, MAX_FRAME_LEN, MAX_FRONT_END_LEN,
-    MAX_INSTANCE_LEN, MAX_SCRAM_LEN, MAX_SECRET_LEN, MessageError, VERSION,
+    MAX_INSTANCE_LEN, MAX_SCRAM_LEN, MAX_SECRET_LEN, MessageError, OLDEST_VERSION, VERSION,
 };
 
 /// A closed set of text values: an enum, its wire names, and a reader
@@ -647,6 +647,14 @@ pub enum Op {
         /// Whether anyone may join it, if that changes.
         open_join: Option<bool>,
     },
+    /// `CredentialActive`: whether a credential of the user's is still
+    /// active (`Credentials::is_active`), answered `true` or `false`.
+    /// Version 2 only: on a connection whose hello said version 1 it is
+    /// no message of that version (decision mimid-1wgh.382).
+    CredentialActive {
+        /// The credential's id, as `Login`'s answer gave it.
+        credential: i64,
+    },
 }
 
 /// Every `Op` message type, in the order of [`Op`].
@@ -704,6 +712,7 @@ pub(crate) const OP_NAMES: &[&str] = &[
     "JoinCatalogueRoom",
     "ForgetCatalogueRoom",
     "SetRoomAccess",
+    "CredentialActive",
 ];
 
 fn non_empty<T>(key: &'static str, items: Vec<T>) -> Result<Vec<T>, DecodeError> {
@@ -771,6 +780,7 @@ impl Op {
             Self::JoinCatalogueRoom { .. } => "JoinCatalogueRoom",
             Self::ForgetCatalogueRoom { .. } => "ForgetCatalogueRoom",
             Self::SetRoomAccess { .. } => "SetRoomAccess",
+            Self::CredentialActive { .. } => "CredentialActive",
         }
     }
 
@@ -1020,6 +1030,9 @@ impl Op {
                 room: f.key("room")?,
                 discoverable: f.opt_bool("discoverable")?,
                 open_join: f.opt_bool("openJoin")?,
+            },
+            "CredentialActive" => Self::CredentialActive {
+                credential: f.int("credential")?,
             },
             _ => return Ok(None),
         }))
@@ -1300,6 +1313,21 @@ impl Op {
                     .opt_bool("discoverable", *discoverable)
                     .opt_bool("openJoin", *open_join);
             }
+            Self::CredentialActive { credential } => {
+                w.int("credential", *credential);
+            }
+        }
+    }
+
+    /// The oldest version that has this request: a front end sends it
+    /// only on a connection whose hello agreed that version or a later
+    /// one, and the agent refuses it, as no message of the version, on
+    /// one whose hello said an earlier.
+    #[must_use]
+    pub fn since(&self) -> u64 {
+        match self {
+            Self::CredentialActive { .. } => 2,
+            _ => 1,
         }
     }
 }
@@ -1949,7 +1977,7 @@ fn body(bytes: &[u8]) -> Result<Fields, DecodeError> {
 }
 
 fn check_version(v: u64) -> Result<(), DecodeError> {
-    if v == VERSION {
+    if (OLDEST_VERSION..=VERSION).contains(&v) {
         Ok(())
     } else {
         Err(DecodeError::UnknownVersion(v))

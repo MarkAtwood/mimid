@@ -318,7 +318,7 @@ fn step1_cases() -> Vec<Case> {
     add("hello without credential", FrontEnd, body(&pairs));
     pairs.push(("credential", text("token")));
     add("hello credential as text", FrontEnd, body(&pairs));
-    add("hello v 2", FrontEnd, hello(&[("v", Value::Uint(2))]));
+    add("hello v 3", FrontEnd, hello(&[("v", Value::Uint(3))]));
     let agent_hello = |boot: Vec<u8>, v: u64| {
         body(&[
             ("t", text("AgentHello")),
@@ -540,6 +540,68 @@ fn step1_cases() -> Vec<Case> {
         Agent,
         revoked(Value::Nint(i64::MAX as u64)),
     );
+    // CredentialActive's credential, as CredentialRevoked's (decision
+    // mimid-1wgh.382), and the hellos of each version.
+    let active = |credential: Value| request("CredentialActive", &[("credential", credential)]);
+    add(
+        "active at i64::MAX",
+        FrontEnd,
+        active(Value::Uint(i64::MAX as u64)),
+    );
+    add(
+        "active past i64",
+        FrontEnd,
+        active(Value::Uint(i64::MAX as u64 + 1)),
+    );
+    add(
+        "active at i64::MIN",
+        FrontEnd,
+        active(Value::Nint(i64::MAX as u64)),
+    );
+    add(
+        "active below i64",
+        FrontEnd,
+        active(Value::Nint(i64::MAX as u64 + 1)),
+    );
+    add("active as text", FrontEnd, active(text("3")));
+    add("active as null", FrontEnd, active(Value::Null));
+    add("active missing", FrontEnd, request("CredentialActive", &[]));
+    for (v, front_end, agent) in [
+        (0, "front-end hello v 0", "agent hello v 0"),
+        (1, "front-end hello v 1", "agent hello v 1"),
+        (2, "front-end hello v 2", "agent hello v 2"),
+        (3, "front-end hello v 3", "agent hello v 3"),
+        (u64::MAX, "front-end hello v max", "agent hello v max"),
+    ] {
+        let hello = |t: &str, pairs: &[(&str, Value)]| {
+            let mut all = vec![("t", text(t)), ("v", Value::Uint(v))];
+            all.extend(pairs.iter().cloned());
+            body(&all)
+        };
+        add(
+            front_end,
+            FrontEnd,
+            hello(
+                "FrontEndHello",
+                &[
+                    ("frontEnd", text("irc")),
+                    ("instance", text("i")),
+                    ("credential", Value::Bytes(b"t".to_vec())),
+                ],
+            ),
+        );
+        add(
+            agent,
+            Agent,
+            hello(
+                "AgentHello",
+                &[
+                    ("boot", Value::Bytes(vec![0; 16])),
+                    ("user", text("mimi://a/u/a")),
+                ],
+            ),
+        );
+    }
     add(
         "unknown member kept",
         FrontEnd,
@@ -818,6 +880,12 @@ fn step1_hostile_cases_are_refused_alike() {
         "report reason 255",
         "expiry at u32",
         "credential at i64::MIN",
+        "active at i64::MAX",
+        "active at i64::MIN",
+        "front-end hello v 1",
+        "front-end hello v 2",
+        "agent hello v 1",
+        "agent hello v 2",
         "unknown member kept",
         "stub",
         "stub in Changed",
@@ -1119,6 +1187,10 @@ fn every_op() -> Vec<Op> {
             room: s("R1"),
             discoverable: Some(false),
             open_join: Some(true),
+        },
+        Op::CredentialActive { credential: -3 },
+        Op::CredentialActive {
+            credential: i64::MAX,
         },
     ]
 }

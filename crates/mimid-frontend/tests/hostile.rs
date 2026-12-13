@@ -8,8 +8,8 @@ use mimid_frontend::result::{ActionResult, AnswerResult, BlobChunk, HistoryEntry
 use mimid_frontend::{
     AgentMessage, BLOB_CHUNK_LEN, DecodeError, ErrorCode, FRAME_PREFIX_LEN, FrontEndMessage,
     MAX_CAPABILITY_LEN, MAX_FRAME_LEN, MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN,
-    MAX_LIST_LEN, MAX_RECORD_DEPTH, MAX_SCRAM_LEN, MAX_SECRET_LEN, Op, Payload, RecordEntry,
-    Request,
+    MAX_LIST_LEN, MAX_RECORD_DEPTH, MAX_SCRAM_LEN, MAX_SECRET_LEN, OLDEST_VERSION, Op, Payload,
+    RecordEntry, Request, VERSION,
 };
 
 fn text(t: &str) -> Value {
@@ -468,9 +468,20 @@ fn hello_text_and_secret_limits() {
 
 #[test]
 fn a_hello_of_another_version_is_refused() {
+    // Versions 1 and 2 are read (decision mimid-1wgh.382); 0, 3 and the
+    // largest are not.
+    for v in [OLDEST_VERSION, VERSION] {
+        assert!(FrontEndMessage::decode(&hello(&[("v", Value::Uint(v))])).is_ok());
+    }
+    for v in [0, VERSION + 1, u64::MAX] {
+        assert_eq!(
+            front_end_error(&hello(&[("v", Value::Uint(v))])),
+            DecodeError::UnknownVersion(v)
+        );
+    }
     assert_eq!(
-        front_end_error(&hello(&[("v", Value::Uint(2))])),
-        DecodeError::UnknownVersion(2)
+        front_end_error(&hello(&[("v", Value::Nint(0))])),
+        DecodeError::WrongType("v")
     );
     let agent = |boot: Vec<u8>, v: u64| {
         body(&[
@@ -481,10 +492,13 @@ fn a_hello_of_another_version_is_refused() {
         ])
     };
     assert!(AgentMessage::decode(&agent(vec![0; 16], 1)).is_ok());
-    assert_eq!(
-        agent_error(&agent(vec![0; 16], 0)),
-        DecodeError::UnknownVersion(0)
-    );
+    assert!(AgentMessage::decode(&agent(vec![0; 16], 2)).is_ok());
+    for v in [0, 3] {
+        assert_eq!(
+            agent_error(&agent(vec![0; 16], v)),
+            DecodeError::UnknownVersion(v)
+        );
+    }
     for n in [15, 17] {
         assert_eq!(
             agent_error(&agent(vec![0; n], 1)),
@@ -494,6 +508,51 @@ fn a_hello_of_another_version_is_refused() {
             }
         );
     }
+}
+
+/// `CredentialActive`'s `credential` is an `int` within `i64`, at both
+/// ends of which it is read; anything else is refused with the request's
+/// id (decision mimid-1wgh.382).
+#[test]
+fn credential_active_reads_an_int_and_nothing_else() {
+    let active = |credential: Value| request("CredentialActive", &[("credential", credential)]);
+    for (value, id) in [
+        (Value::Uint(0), 0),
+        (Value::Uint(i64::MAX as u64), i64::MAX),
+        (Value::Nint(0), -1),
+        (Value::Nint(i64::MAX as u64), i64::MIN),
+    ] {
+        let decoded = FrontEndMessage::decode(&active(value)).unwrap();
+        let FrontEndMessage::Request(request) = &decoded else {
+            panic!("{decoded:?}");
+        };
+        assert_eq!(request.op, Op::CredentialActive { credential: id });
+        assert_eq!(request.op.since(), 2);
+    }
+    for (value, error) in [
+        (
+            Value::Uint(i64::MAX as u64 + 1),
+            DecodeError::Invalid("credential"),
+        ),
+        (
+            Value::Nint(i64::MAX as u64 + 1),
+            DecodeError::Invalid("credential"),
+        ),
+        (Value::Nint(u64::MAX), DecodeError::Invalid("credential")),
+        (text("3"), DecodeError::WrongType("credential")),
+        (Value::Bytes(vec![3]), DecodeError::WrongType("credential")),
+        (Value::Null, DecodeError::WrongType("credential")),
+        (Value::Bool(true), DecodeError::WrongType("credential")),
+    ] {
+        let refused = FrontEndMessage::decode(&active(value)).unwrap_err();
+        assert_eq!(refused.id, Some(1));
+        assert_eq!(refused.error, error);
+    }
+    let missing = FrontEndMessage::decode(&request("CredentialActive", &[])).unwrap_err();
+    assert_eq!(missing.error, DecodeError::MissingMember("credential"));
+    // A name in its place, even one that looks like a secret, is no id.
+    let named = FrontEndMessage::decode(&active(text("alice.s3cret"))).unwrap_err();
+    assert_eq!(named.error, DecodeError::WrongType("credential"));
 }
 
 #[test]

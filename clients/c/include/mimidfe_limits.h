@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * The named limits of the mimid front-end protocol, version 1
+ * The named limits of the mimid front-end protocol, versions 1 and 2
  * (docs/design/agent-frontend-protocol.md §4; decisions mimid-1wgh.266
  * and mimid-1wgh.272). Every value is INVENTED, NOT FROM SPEC.
  *
@@ -13,8 +13,14 @@
 #ifndef MIMIDFE_LIMITS_H
 #define MIMIDFE_LIMITS_H
 
-/* VERSION: `v` of both hellos. */
-#define MFE_VERSION 1u
+/* VERSION: the newest `v` of both hellos the decoders read: 2 added
+ * CredentialActive (decision mimid-1wgh.382). */
+#define MFE_VERSION 2u
+
+/* OLDEST_VERSION: the oldest `v` the decoders read, and the one
+ * mfe_conn_hello says: the library sends no request of version 2, so it
+ * speaks to an agent of version 1 and of 2 alike. */
+#define MFE_OLDEST_VERSION 1u
 
 /* FRAME_PREFIX_LEN: the octets of a frame's big-endian length prefix. */
 #define MFE_FRAME_PREFIX_LEN 4u

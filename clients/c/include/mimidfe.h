@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * libmimidfe: a client of the mimid front-end protocol, version 1, in
- * C99 (docs/design/agent-frontend-protocol.md §4; decision
+ * C99; its decoders read version 2 as well (decision mimid-1wgh.382) (docs/design/agent-frontend-protocol.md §4; decision
  * mimid-1wgh.271).
  *
  * A front end opens a connection to the agent, says FrontEndHello with
@@ -221,7 +221,10 @@ typedef enum mfe_op {
     MFE_OP_START_CALL, MFE_OP_SEND_CALL_SIGNAL,
     /* The room catalogue and a room's access (decision mimid-1wgh.345). */
     MFE_OP_LOOKUP_ROOM, MFE_OP_JOIN_CATALOGUE_ROOM,
-    MFE_OP_FORGET_CATALOGUE_ROOM, MFE_OP_SET_ROOM_ACCESS
+    MFE_OP_FORGET_CATALOGUE_ROOM, MFE_OP_SET_ROOM_ACCESS,
+    /* Version 2 (decision mimid-1wgh.382): an agent of version 1 refuses
+     * it, and this library's connection says version 1. */
+    MFE_OP_CREDENTIAL_ACTIVE
 } mfe_op;
 
 /* `change` of Changed. */

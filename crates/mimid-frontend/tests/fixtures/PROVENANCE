@@ -57,11 +57,20 @@
 #   error-not-allowed-capability.hex  notAllowed naming the capability;
 #   error-refused-hub.hex             refused with hub true.
 #
-# Four files are frames a receiver must refuse, each good CBOR:
+# Version 2 (bead mimid-hehk.255, added 2026-12-12, hand-encoded the
+# same way, each string's ASCII looked up and printed as hex; decision
+# mimid-1wgh.382):
+#   credential-active.hex         CredentialActive, a negative id;
+#   answer-credential-active.hex  its Answer, result false;
+#   front-end-hello-v2.hex        front-end-hello.hex with v 2;
+#   agent-hello-v2.hex            agent-hello.hex with v 2.
+#
+# Five files are frames a receiver must refuse, each good CBOR:
 #   records-ext.hex               a record image with its "ext" member;
 #   noncanonical-ping.hex         map keys out of the core deterministic
 #                                 order;
 #   unknown-type.hex              a "t" no message of version 1 has;
+#   front-end-hello-v3.hex        a hello of a version no reader speaks;
 #   error-capability-refused.hex  a capability with a code other than
 #                                 notAllowed.
 #
@@ -70,8 +79,10 @@
 # be refused, it requires the decoder's refusal instead.
 #
 # SHA-256:
+#   6683458cbbba6f7c702d360893a0da07d79db92a41dbee37537efd61a8e38074  agent-hello-v2.hex
 #   fcd7834bf2af4e6954c0391ddd21bf6590b6d383bb14bf27e900c035a72e1cf1  agent-hello.hex
 #   0478856747e5275cf0c9773bde868af5924388c1821fa47584b5c32d112415f8  answer-action-queued.hex
+#   e24f298b6b86cdfe73228b84465d2e6c4625cb679de1d984e62c946067cfa379  answer-credential-active.hex
 #   2f2f130a45055da0607f209f8ba2bd5974bae94e48959726a37e8d13778e0f55  answer-history-stub.hex
 #   8c947642126539af344f18935f1ebd8390a25eb19e10a65ea568a681b10a96a7  answer-scram-challenge.hex
 #   8d39097c50958e520f38cd9dcc509e32a812c48ca3337440a588fe7e69e27da8  answer-unknown-member.hex
@@ -84,12 +95,15 @@
 #   4ab5aac8740392fff772ec829aaa8b7a9d08180e8672cdfa6cca98a9896f58e5  changed-room-forgotten.hex
 #   d22090217d420ddc3778b7645a434cd8f80b7bef1372389bd7d1d9374830ddea  changed-stub.hex
 #   e8885fee1f264826f0a63e5f85531405c878ae9cb3e9315585d333c68021bc44  create-room-access.hex
+#   11eeaf9a84f377a7f6eab6ef44e17ee915eef7b8578850e4a55fd6c2289ddd18  credential-active.hex
 #   0a05a11cd5015ecc4b59a1d3c8147860294444fd7290da1fca0974e68262dab7  credential-revoked.hex
 #   3d1210d3e8d09f098a5b074e1302a712cb3035d49af4500da27ac818e3478a05  error-busy.hex
 #   a416af16b64414266e95f4e9a5f06a561022c32aa5659e5e97c64fce048ec4e5  error-capability-refused.hex
 #   53e7db5254407cc20c5e3e077df7f8148712b2fe06fac538f22c318a9625485e  error-not-allowed-capability.hex
 #   0cbe8295a0effa6f6d5e486079f1c6eef0a4ad4fa15971c36e946ffee1754491  error-refused-hub.hex
 #   e74533e32000f0baf5584c4f8cf9cc3521358a054235f133a21c54bec559e558  forget-catalogue-room.hex
+#   c1ce23bf046e1b8ace4ec9718257ac20832e7e892f6f9afb5144e93cccd409d1  front-end-hello-v2.hex
+#   4a04676de6ac88ca98d9380ad100d753516745bd5048a0f0a7fddc089de977c3  front-end-hello-v3.hex
 #   452e65a309ca3c9d0b55e171a20deaa2d3f61c100005690295e8d5ae536a2189  front-end-hello.hex
 #   663cf5c04071e13acafe634ae89f6eca603484dde5ec4566b08b885857577e9b  history.hex
 #   5918f89338cb0575f912172bb62b2d1c014772ee357da9b4e7a6e9132d0d1b26  join-catalogue-room.hex
@@ -112,4 +126,4 @@
 #   03df2891be428696d74208e4342ad2cd70411aff3bbfb3bd4701710e4c8cc17e  too-old.hex
 #   816429793f29a7af90c4053c6cfce15fc66ee3ebcd29d35a19e1a68156c286c5  unknown-type.hex
 #   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
-#   ea6d8a9188aa45bd14a93f8ffaa547f6eaf34ea11a8c30d9d027572c3f03c9d0  oracle/cbor2_check.out
+#   03ec95d1a55a152ba1a1328425a3a33a9741e2063fa0451fd4494f691e732b9d  oracle/cbor2_check.out

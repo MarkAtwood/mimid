@@ -111,9 +111,19 @@ impl Fe {
     }
 
     async fn hello_with(path: &Path, credential: &[u8], instance: &str) -> (Self, AgentMessage) {
+        Self::hello_at(path, credential, instance, VERSION).await
+    }
+
+    /// [`Fe::hello_with`] saying version `v`.
+    async fn hello_at(
+        path: &Path,
+        credential: &[u8],
+        instance: &str,
+        v: u64,
+    ) -> (Self, AgentMessage) {
         let mut fe = Self::connect(path).await;
         fe.send(&FrontEndMessage::Hello(FrontEndHello {
-            v: VERSION,
+            v,
             front_end: "test".to_owned(),
             instance: instance.to_owned(),
             credential: Secret::new(credential.to_vec()),
@@ -1038,5 +1048,85 @@ async fn a_revoked_credential_is_pushed_and_the_hellos_closes_the_connection() {
         other => panic!("{other:?}"),
     }
     fe.closed().await;
+    alice.stop().await;
+}
+
+/// `CredentialActive`'s answer (decision mimid-1wgh.382).
+async fn credential_active(fe: &mut Fe, id: i64) -> bool {
+    let asked = fe.request(Op::CredentialActive { credential: id }).await;
+    match fe.answer(asked).await {
+        AgentMessage::Answer(a) => match a.result.as_ref().map(mimid_frontend::Payload::value) {
+            Some(Value::Bool(active)) => *active,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Decision mimid-1wgh.382 (bead mimid-hehk.255): on a version 2
+/// connection `CredentialActive` answers `true` for an active app
+/// password of the user's and for the agent token, `false` for a revoked
+/// one and for an id never issued; one answered `true` is watched, so its
+/// revocation is pushed though the connection never logged in with it.
+/// A hello of version 1 is answered at version 1, and there
+/// `CredentialActive` is no message of the version: `badMessage`, and
+/// the connection closes. A hello of version 3 is `unsupportedVersion`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_active_answers_on_version_2_and_is_no_message_of_version_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let (_, front_password) = alice.credentials.add("frontend", "test").await.unwrap();
+    let (phone, _) = alice.credentials.add("phone", "test").await.unwrap();
+    let (gone, _) = alice.credentials.add("gone", "test").await.unwrap();
+    alice.credentials.revoke("gone", "test").await.unwrap();
+    let token = alice.token();
+    let operator = alice
+        .credentials
+        .logins()
+        .check_hello(token.trim().as_bytes())
+        .expect("the agent token")
+        .id;
+
+    let (mut fe, hello) = Fe::hello(&path, front_password.shown(), "two").await;
+    assert_eq!(hello.v, 2);
+    assert!(credential_active(&mut fe, phone.id.0).await);
+    assert!(credential_active(&mut fe, operator.0).await);
+    assert!(!credential_active(&mut fe, gone.id.0).await);
+    assert!(!credential_active(&mut fe, 999_999).await);
+    assert!(!credential_active(&mut fe, i64::MIN).await);
+
+    alice.credentials.revoke("phone", "test").await.unwrap();
+    match fe.recv().await.unwrap() {
+        AgentMessage::CredentialRevoked(r) => assert_eq!(r.credential, phone.id.0),
+        other => panic!("{other:?}"),
+    }
+    assert!(!credential_active(&mut fe, phone.id.0).await);
+    drop(fe);
+
+    let (mut old, answer) = Fe::hello_at(&path, front_password.shown().as_bytes(), "one", 1).await;
+    match answer {
+        AgentMessage::Hello(hello) => assert_eq!(hello.v, 1),
+        other => panic!("{other:?}"),
+    }
+    let id = old.request(Op::Ping).await;
+    assert!(matches!(old.answer(id).await, AgentMessage::Answer(_)));
+    let id = old
+        .request(Op::CredentialActive {
+            credential: operator.0,
+        })
+        .await;
+    match old.answer(id).await {
+        AgentMessage::Error(e) => assert_eq!(e.code, ErrorCode::BadMessage),
+        other => panic!("{other:?}"),
+    }
+    old.closed().await;
+
+    let (mut newer, answer) =
+        Fe::hello_at(&path, front_password.shown().as_bytes(), "three", 3).await;
+    assert_eq!(error_code(&answer), ErrorCode::UnsupportedVersion);
+    newer.closed().await;
     alice.stop().await;
 }

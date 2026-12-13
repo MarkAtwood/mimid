@@ -1,7 +1,11 @@
+agent-hello-v2.hex: ok
+  {'t': 'AgentHello', 'v': 2, 'boot': h'000102030405060708090a0b0c0d0e0f', 'user': 'mimi://a.example/u/alice'}
 agent-hello.hex: ok
   {'t': 'AgentHello', 'v': 1, 'boot': h'000102030405060708090a0b0c0d0e0f', 'user': 'mimi://a.example/u/alice'}
 answer-action-queued.hex: ok
   {'t': 'Answer', 'id': 8, 'result': {'outcome': 'queued'}}
+answer-credential-active.hex: ok
+  {'t': 'Answer', 'id': 9, 'result': false}
 answer-history-stub.hex: ok
   {'t': 'Answer', 'id': 9, 'result': {'more': true, 'messages': [{'key': 'M1', 'room': 'R1', 'text': 'hi'}, {'key': 'M2', 'room': 'R1', 'size': 1048577, 'type': 'Message', 'tooLarge': true}]}}
 answer-scram-challenge.hex: ok
@@ -26,6 +30,8 @@ changed-stub.hex: ok
   {'t': 'Changed', 'key': 'P1', 'seq': 304, 'stub': {'key': 'P1', 'size': 1048600, 'type': 'Person', 'tooLarge': true}, 'change': 'PersonChanged'}
 create-room-access.hex: ok
   {'t': 'CreateRoom', 'id': 20, 'key': 'R5', 'name': 'club', 'invite': [], 'openJoin': true, 'discoverable': true}
+credential-active.hex: ok
+  {'t': 'CredentialActive', 'id': 9, 'credential': -2}
 credential-revoked.hex: ok
   {'t': 'CredentialRevoked', 'credential': 3}
 error-busy.hex: ok
@@ -38,6 +44,10 @@ error-refused-hub.hex: ok
   {'t': 'Error', 'id': 8, 'hub': true, 'code': 'refused', 'text': 'Commit was refused: notAllowed'}
 forget-catalogue-room.hex: ok
   {'t': 'ForgetCatalogueRoom', 'id': 23, 'uri': 'mimi://b.example/r/club'}
+front-end-hello-v2.hex: ok
+  {'t': 'FrontEndHello', 'v': 2, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
+front-end-hello-v3.hex: ok
+  {'t': 'FrontEndHello', 'v': 3, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
 front-end-hello.hex: ok
   {'t': 'FrontEndHello', 'v': 1, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
 history.hex: ok

@@ -225,7 +225,7 @@ int mfe_conn_hello(mfe_conn *c, const char *front_end, const char *instance,
     if (!map)
         return MFE_ENOMEM;
     if ((rc = mfe_put_textz(map, "t", "FrontEndHello")) != MFE_OK ||
-        (rc = mfe_put_uint(map, "v", MFE_VERSION)) != MFE_OK ||
+        (rc = mfe_put_uint(map, "v", MFE_OLDEST_VERSION)) != MFE_OK ||
         (rc = mfe_put_textz(map, "frontEnd", front_end)) != MFE_OK ||
         (rc = mfe_put_textz(map, "instance", instance)) != MFE_OK ||
         (rc = mfe_put_bytes(map, "credential", credential, credential_len)) != MFE_OK) {
@@ -459,6 +459,9 @@ static int match(mfe_conn *c, mfe_message *m, mfe_decode_error *err)
         if (m->type == MFE_MSG_AGENT_HELLO) {
             const char *u;
             size_t n;
+            /* The agent answers the version the hello said. */
+            if (m->v != MFE_OLDEST_VERSION)
+                return unexpected(c, err, "an AgentHello of another version", m);
             mfe_as_text(m->user, &u, &n);
             c->user = malloc(n + 1);
             if (!c->user)

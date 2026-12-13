@@ -571,8 +571,13 @@ Revoking a credential:
   change of the table and before each round of pushes, so nothing more
   is pushed to the device, and a revocation the CLI made while the agent
   was down is caught as well (mimid-agent-store `push::list_active`;
-  bead mimid-hehk.118). Out of process, `mimid-irc` learns only the
-  revocations the agent pushes to its connection.
+  bead mimid-hehk.118). Out of process, `mimid-irc` learns the
+  revocations the agent pushes to its connection, and at each connection
+  asks the agent about every subscription's credential with
+  `CredentialActive` (agent-frontend-protocol.md §4.6; decision
+  mimid-1wgh.382; bead mimid-hehk.255), so a revocation made while it
+  was not connected is caught too, except against an agent of protocol
+  version 1.
 
 Every connection and session therefore records which credential opened
 it. That id is the one new thing each front end has to carry.

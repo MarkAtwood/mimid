@@ -75,6 +75,46 @@ fn front_end_hello() {
     );
 }
 
+/// Version 2 (decision mimid-1wgh.382): both hellos at v 2, the request
+/// it added and its answer; a hello of v 3 is refused.
+#[test]
+fn version_2_and_credential_active() {
+    front_end(
+        "front-end-hello-v2.hex",
+        FrontEndMessage::Hello(FrontEndHello {
+            v: 2,
+            front_end: "irc".to_owned(),
+            instance: "irc-1".to_owned(),
+            credential: Secret::new(b"token".to_vec()),
+            extra: Vec::new(),
+        }),
+    );
+    agent(
+        "agent-hello-v2.hex",
+        AgentMessage::Hello(AgentHello {
+            v: 2,
+            boot: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            user: "mimi://a.example/u/alice".to_owned(),
+            extra: Vec::new(),
+        }),
+    );
+    front_end(
+        "credential-active.hex",
+        request(9, Op::CredentialActive { credential: -2 }),
+    );
+    agent(
+        "answer-credential-active.hex",
+        AgentMessage::Answer(Answer {
+            id: 9,
+            result: Some(Payload::new(Value::Bool(false)).unwrap()),
+            extra: Vec::new(),
+        }),
+    );
+    let refused = FrontEndMessage::decode(&fixture("front-end-hello-v3.hex")).unwrap_err();
+    assert_eq!(refused.id, None);
+    assert_eq!(refused.error, DecodeError::UnknownVersion(3));
+}
+
 #[test]
 fn load_and_subscribe() {
     front_end("load.hex", request(1, Op::Load));

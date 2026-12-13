@@ -143,6 +143,41 @@ impl Client {
         }
     }
 
+    /// Asks the agent whether credential `id` is still active
+    /// (`CredentialActive`, version 2; decision mimid-1wgh.382), for a
+    /// credential the front end keeps something of from before this
+    /// connection, which the agent pushes no `CredentialRevoked` for.
+    /// `Some(false)` is also kept: [`Authenticator::is_active`] answers
+    /// `false` for it from then on, and [`Authenticator::changes`] ticks.
+    /// After `Some(true)` the agent pushes its revocation while the
+    /// connection lasts. `None` from an agent of version 1, which has no
+    /// such request: the front end then knows only the revocations
+    /// pushed to it.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: [`RemoteError::AgentDown`] while down, the
+    /// connection lost, or an answer that is no bool.
+    pub async fn credential_active(&self, id: CredentialId) -> Result<Option<bool>, RemoteError> {
+        let link = self.shared.link().ok_or(RemoteError::AgentDown)?;
+        let op = Op::CredentialActive { credential: id.0 };
+        if op.since() > link.version {
+            return Ok(None);
+        }
+        let active = match link.request(op).await?.as_ref().map(Payload::value) {
+            Some(Value::Bool(active)) => *active,
+            other => {
+                return Err(RemoteError::BadAnswer(format!(
+                    "CredentialActive answered {other:?}"
+                )));
+            }
+        };
+        if !active && lock(&self.shared.revoked).insert(id.0) {
+            self.shared.credential_changes.send_modify(|n| *n += 1);
+        }
+        Ok(Some(active))
+    }
+
     /// [`Authenticator::scram_start`] with the address the front end's
     /// user came from (see [`Client::check_plain_from`]).
     ///
