@@ -55,7 +55,7 @@
 //!   hub refuses a standalone AppDataUpdate naming it as it refuses any
 //!   unknown component's.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use mimi_mls::member::ComponentOp;
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ComponentID, PREAUTH_LIST, ROLES_LIST};
@@ -153,20 +153,36 @@ pub struct ParticipantChange {
 /// update in the same commit that operates on one again is rejected. As
 /// each user is operated on at most once, the updates' order changes only
 /// the order of the appended additions.
+///
+/// [`apply`](Self::apply) checks an update against an index of the
+/// epoch-start users before changing anything, so its cost is that of the
+/// update, not of the list; the list itself is built once, by
+/// [`into_list`](Self::into_list) (bead mimid-hehk.12).
 #[derive(Debug, Clone)]
 pub struct ParticipantListCommit {
     start: ParticipantListData,
+    /// How many epoch-start entries name each user.
+    start_users: HashMap<Vec<u8>, usize>,
+    /// Epoch-start entries not yet removed that repeat a user listed
+    /// before them: the list after the updates so far holds a user more
+    /// than once while this is above 0.
+    repeats: usize,
     roles: Vec<u32>,
     removed: Vec<bool>,
     added: Vec<UserRolePair>,
     touched: HashSet<Vec<u8>>,
-    list: ParticipantListData,
 }
 
 impl ParticipantListCommit {
     /// Starts a commit on the list at the start of the epoch.
     pub fn new(start: ParticipantListData) -> Self {
+        let mut start_users = HashMap::with_capacity(start.participants.len());
+        for entry in &start.participants {
+            *start_users.entry(entry.user.clone()).or_insert(0) += 1;
+        }
         Self {
+            repeats: start.participants.len() - start_users.len(),
+            start_users,
             roles: start
                 .participants
                 .iter()
@@ -175,14 +191,15 @@ impl ParticipantListCommit {
             removed: vec![false; start.participants.len()],
             added: Vec::new(),
             touched: HashSet::new(),
-            list: start.clone(),
             start,
         }
     }
 
-    /// The list after the updates applied so far.
-    pub fn list(&self) -> &ParticipantListData {
-        &self.list
+    /// Builds the list after the updates applied so far, copying every
+    /// entry; [`into_list`](Self::into_list) builds the final one without
+    /// copying.
+    pub fn to_list(&self) -> ParticipantListData {
+        self.clone().into_list()
     }
 
     /// Applies one update, its indices referring to the list at the start
@@ -191,8 +208,10 @@ impl ParticipantListCommit {
     ///
     /// # Errors
     ///
-    /// The first rule the update breaks. On error the list is unchanged:
-    /// no part of the update is applied.
+    /// The first rule the update breaks, checking its role changes, then
+    /// its removals, then its additions, in order, and last whether the
+    /// list would hold a user more than once. On error the list is
+    /// unchanged: no part of the update is applied.
     pub fn apply(
         &mut self,
         update: &ParticipantListUpdate,
@@ -205,24 +224,30 @@ impl ParticipantListCommit {
                 .filter(|&position| position < len)
                 .ok_or(ComponentError::IndexOutOfRange { index, len })
         };
-        let mut touched = self.touched.clone();
+        // Users this update operates on; merged into `self.touched` only
+        // once the whole update is valid.
+        let mut touched_now = HashSet::new();
+        let previously_touched = &self.touched;
         let mut touch = |user: &[u8]| {
-            if touched.insert(user.to_vec()) {
+            if !previously_touched.contains(user) && touched_now.insert(user.to_vec()) {
                 Ok(())
             } else {
                 Err(ComponentError::UserChangedTwice)
             }
         };
-        let mut roles = self.roles.clone();
-        let mut removed = self.removed.clone();
-        let mut added = self.added.clone();
-        let mut changes = Vec::new();
+        let mut changes = Vec::with_capacity(
+            update.changed_role_participants.len()
+                + update.removed_indices.len()
+                + update.added_participants.len(),
+        );
         let mut seen_indices = HashSet::new();
+        let mut role_changes = Vec::with_capacity(update.changed_role_participants.len());
         for pair in &update.changed_role_participants {
             let position = position(pair.user_index)?;
             if !seen_indices.insert(position) {
                 return Err(ComponentError::DuplicateIndex(pair.user_index));
             }
+            visit();
             let entry = &start[position];
             touch(&entry.user)?;
             changes.push(ParticipantChange {
@@ -230,25 +255,39 @@ impl ParticipantListCommit {
                 from_role_index: entry.role_index,
                 target_role_index: pair.role_index,
             });
-            roles[position] = pair.role_index;
+            role_changes.push((position, pair.role_index));
         }
+        let mut removals = Vec::with_capacity(update.removed_indices.len());
+        let mut repeats = self.repeats;
         for &removed_index in &update.removed_indices {
             let position = position(removed_index)?;
             if !seen_indices.insert(position) {
                 return Err(ComponentError::DuplicateIndex(removed_index));
             }
+            visit();
             let entry = &start[position];
             touch(&entry.user)?;
+            // A user is operated on at most once per commit, so a repeated
+            // user loses at most one entry, and each such removal leaves
+            // one repeat fewer.
+            if self
+                .start_users
+                .get(entry.user.as_slice())
+                .is_some_and(|&count| count > 1)
+            {
+                repeats = repeats.saturating_sub(1);
+            }
             changes.push(ParticipantChange {
                 user: entry.user.clone(),
                 from_role_index: entry.role_index,
                 target_role_index: 0,
             });
-            removed[position] = true;
+            removals.push(position);
         }
         for addition in &update.added_participants {
             touch(&addition.user)?;
-            if start.iter().any(|entry| entry.user == addition.user) {
+            visit();
+            if self.start_users.contains_key(addition.user.as_slice()) {
                 return Err(ComponentError::DuplicateUser);
             }
             changes.push(ParticipantChange {
@@ -256,38 +295,55 @@ impl ParticipantListCommit {
                 from_role_index: 0,
                 target_role_index: addition.role_index,
             });
-            added.push(addition.clone());
         }
-        let participants: Vec<_> = start
-            .iter()
-            .zip(&roles)
-            .zip(&removed)
-            .filter(|&(_, &removed)| !removed)
-            .map(|((entry, &role_index), _)| UserRolePair {
-                user: entry.user.clone(),
-                role_index,
-            })
-            .chain(added.iter().cloned())
-            .collect();
-        let mut users = HashSet::new();
-        if !participants
-            .iter()
-            .all(|entry| users.insert(entry.user.as_slice()))
-        {
+        // An addition is neither an epoch-start user nor another addition
+        // (each user is operated on once), so only epoch-start entries
+        // can repeat a user.
+        if repeats > 0 {
             return Err(ComponentError::DuplicateUser);
         }
-        self.roles = roles;
-        self.removed = removed;
-        self.added = added;
-        self.touched = touched;
-        self.list.participants = participants;
+        for (position, role_index) in role_changes {
+            self.roles[position] = role_index;
+        }
+        for position in removals {
+            self.removed[position] = true;
+        }
+        self.added.extend(update.added_participants.iter().cloned());
+        self.touched.extend(touched_now);
+        self.repeats = repeats;
         Ok(changes)
     }
 
     /// The list after every update.
     pub fn into_list(self) -> ParticipantListData {
-        self.list
+        let participants = self
+            .start
+            .participants
+            .into_iter()
+            .zip(self.roles)
+            .zip(self.removed)
+            .filter(|&(_, removed)| !removed)
+            .map(|((entry, role_index), _)| UserRolePair {
+                user: entry.user,
+                role_index,
+            })
+            .chain(self.added)
+            .collect();
+        ParticipantListData { participants }
     }
+}
+
+// Counts the epoch-start entries `ParticipantListCommit::apply` visits
+// (reads by index or looks up), so a test can bound its work without a
+// clock (bead mimid-hehk.12). Outside tests `visit` does nothing.
+#[cfg(test)]
+thread_local! {
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn visit() {
+    #[cfg(test)]
+    VISITS.with(|visits| visits.set(visits.get() + 1));
 }
 
 /// Decodes `bytes` as the data or update of `component_id`, rejecting
@@ -375,7 +431,7 @@ pub fn apply_updates(
             for update in updates {
                 commit.apply(&decode::<ParticipantListUpdate>(component_id, update)?)?;
             }
-            encode_participant_list(commit.list())
+            encode_participant_list(&commit.into_list())
         }
         ROLES_LIST => replace::<RoleData>(component_id, updates),
         PREAUTH_LIST => replace::<PreAuthData>(component_id, updates),
@@ -449,4 +505,82 @@ fn replace<T: Deserialize>(
         .last()
         .map(|last| last.to_vec())
         .ok_or(ComponentError::NoUpdates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(n: usize) -> Vec<u8> {
+        format!("user{n}").into_bytes()
+    }
+
+    fn big_list(len: usize) -> ParticipantListData {
+        ParticipantListData {
+            participants: (0..len)
+                .map(|n| UserRolePair {
+                    user: user(n),
+                    role_index: 2,
+                })
+                .collect(),
+        }
+    }
+
+    /// The visits `f` makes.
+    fn visits(f: impl FnOnce()) -> usize {
+        VISITS.with(|visits| visits.set(0));
+        f();
+        VISITS.with(std::cell::Cell::get)
+    }
+
+    const LEN: usize = 10_000;
+    const OPS: usize = 100;
+
+    #[test]
+    fn additions_cost_does_not_grow_with_the_list() {
+        let mut commit = ParticipantListCommit::new(big_list(LEN));
+        let update = ParticipantListUpdate {
+            changed_role_participants: Vec::new(),
+            removed_indices: Vec::new(),
+            added_participants: (LEN..LEN + OPS)
+                .map(|n| UserRolePair {
+                    user: user(n),
+                    role_index: 2,
+                })
+                .collect(),
+        };
+        let mut result = None;
+        let work = visits(|| result = Some(commit.apply(&update)));
+        assert_eq!(
+            result.map(|changes| changes.map(|c| c.len())),
+            Some(Ok(OPS))
+        );
+        // A quadratic scan makes LEN visits per addition.
+        assert!(work <= 2 * OPS, "{work} visits for {OPS} additions");
+        assert_eq!(commit.into_list().participants.len(), LEN + OPS);
+    }
+
+    #[test]
+    fn many_small_updates_do_not_copy_the_list_each() {
+        let mut commit = ParticipantListCommit::new(big_list(LEN));
+        let work = visits(|| {
+            for index in 0..OPS {
+                let update = ParticipantListUpdate {
+                    changed_role_participants: vec![crate::UserindexRolePair {
+                        user_index: u32::try_from(index).unwrap(),
+                        role_index: 3,
+                    }],
+                    removed_indices: Vec::new(),
+                    added_participants: Vec::new(),
+                };
+                assert!(commit.apply(&update).is_ok());
+            }
+        });
+        // Rebuilding the list per update makes LEN visits per update.
+        assert!(work <= 2 * OPS, "{work} visits for {OPS} updates");
+        let list = commit.into_list();
+        assert_eq!(list.participants.len(), LEN);
+        assert!(list.participants[..OPS].iter().all(|e| e.role_index == 3));
+        assert!(list.participants[OPS..].iter().all(|e| e.role_index == 2));
+    }
 }
