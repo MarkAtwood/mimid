@@ -93,6 +93,25 @@ const MAX_CONSUMED_WELCOMES: usize = 16;
 const MAX_DECLINING: usize = 64;
 /// Messages kept for rooms not joined yet.
 const MAX_HELD: usize = 256;
+
+/// The [`Event::Problem`] of a Welcome refused because
+/// [`crate::state::MAX_PENDING_INVITES`] are pending, in `chat_room`, the
+/// Chat the server stored it in, if it named one.
+fn invites_full_problem(chat_room: Option<String>) -> Event {
+    tracing::warn!(
+        name: "agent_invite_refused_full",
+        limit = crate::state::MAX_PENDING_INVITES,
+        "an invite was refused: the most pending invites are kept already"
+    );
+    Event::Problem {
+        room: chat_room,
+        description: format!(
+            "an invite was refused: {} pending invites are kept already; join or decline \
+             one, and ask for the invite again",
+            crate::state::MAX_PENDING_INVITES
+        ),
+    }
+}
 /// "member" in [`default_roles`] (room-policy-04 §8.1.3 reserves 1 for
 /// "banned"): the role this agent gives the users it adds in an open room;
 /// in a room with roles it is the one named "member"
@@ -2778,7 +2797,9 @@ impl Agent {
         Ok(room_access(self.member(room)?).1)
     }
 
-    /// The Welcomes waiting for [`Agent::join`].
+    /// The Welcomes waiting for [`Agent::join`], at most
+    /// [`crate::MAX_PENDING_INVITES`] with the Welcomes waiting for their
+    /// tree: past it an invite is refused with an [`Event::Problem`].
     pub fn invites(&self) -> Vec<PendingInvite> {
         self.state
             .invites
@@ -7560,7 +7581,8 @@ impl Agent {
         // Within a transaction the turn is already this thread's, and
         // this is a turn within it.
         let _turn = self.gate.enter();
-        crate::state::save(self.db(), &self.state, &self.undelivered)
+        let db = self.tenant.on(self.identity.store().connection());
+        crate::state::save(db, &mut self.state, &self.undelivered)
             .map_err(|e| self.dir.database_error("writing the state", e))?;
         self.undelivered.clear();
         Ok(())
@@ -7681,11 +7703,16 @@ impl Agent {
         self.deferred_commit = None;
         match crate::state::read(self.db(), &self.me) {
             Ok(state) => self.state = state,
-            Err(why) => tracing::error!(
-                name: "agent_state_not_reread",
-                reason = why,
-                "after a rollback the agent state could not be read again"
-            ),
+            Err(why) => {
+                // What the invite table holds is no longer known: the next
+                // save writes every row of it again.
+                self.state.stored_invites = None;
+                tracing::error!(
+                    name: "agent_state_not_reread",
+                    reason = why,
+                    "after a rollback the agent state could not be read again"
+                );
+            }
         }
         self.load_members();
     }
@@ -8772,7 +8799,7 @@ impl Agent {
                     if ratchet_tree_option.representation()
                         == RatchetTreeRepresentation::DistributionService =>
                 {
-                    self.await_tree(welcome, chat_room);
+                    self.await_tree(welcome, chat_room, events);
                 }
                 Ok(welcome) => self.add_invite(
                     welcome,
@@ -8792,12 +8819,16 @@ impl Agent {
     /// Keeps `welcome`, which came without its ratchet tree, and the
     /// `roomId` of its Chat, for [`Agent::fetch_trees`], unless it is known
     /// already.
-    fn await_tree(&mut self, welcome: Vec<u8>, chat_room: Option<String>) {
+    fn await_tree(&mut self, welcome: Vec<u8>, chat_room: Option<String>, events: &mut Vec<Event>) {
         let welcome_hex = hex::encode(&welcome);
         if self.state.awaiting_tree.contains(&welcome_hex)
             || self.state.consumed_welcomes.contains(&welcome_hex)
             || self.state.invites.iter().any(|i| i.welcome == welcome_hex)
         {
+            return;
+        }
+        if self.state.invites_full() {
+            events.push(invites_full_problem(chat_room));
             return;
         }
         if let Some(room) = chat_room {
@@ -9033,6 +9064,10 @@ impl Agent {
             return;
         }
         if self.state.consumed_welcomes.contains(&welcome_hex) {
+            return;
+        }
+        if self.state.invites_full() {
+            events.push(invites_full_problem(chat_room));
             return;
         }
         let number =

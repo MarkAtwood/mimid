@@ -128,6 +128,16 @@
 //!   for it, which a provider keeping to docs/design/binary-live-stream.md
 //!   §6.1 does not send, still adds an entry to a list kept until the
 //!   receive ends, and each save writes the whole list.
+//! - A device keeps at most [`MAX_PENDING_INVITES`] Welcomes for
+//!   [`Agent::join`], pending invites and Welcomes waiting for their tree
+//!   together: past it a new invite is an [`Event::Problem`] and is not
+//!   kept, so invites from strangers that the user leaves pending can
+//!   shut out a wanted one until the user joins or declines some (bead
+//!   mimid-hehk.8). An invite's Welcome and tree are written to their own
+//!   table once, not with every save, but every pending one is held in
+//!   memory too, each tree up to a live-stream message's size. The
+//!   messages held for rooms not joined yet, up to 256 of them, are still
+//!   in the state row and written with every save.
 //! - Proposals a hub's operator dropped (decision mimid-1wgh.378) are
 //!   discarded only after a Commit of this device's that includes them is
 //!   refused: the agent then asks the hub for the epoch's pending
@@ -307,8 +317,8 @@ pub use provider::{
 pub use server_tls::ServerTls;
 pub use state::RoomStatus;
 pub use state::{
-    DATABASE_FILE, SCHEMA_VERSION, StoredRooms, create_database_file, describe_state,
-    mark_out_of_sync, rooms_at,
+    DATABASE_FILE, MAX_PENDING_INVITES, SCHEMA_VERSION, StoredRooms, create_database_file,
+    describe_state, mark_out_of_sync, rooms_at,
 };
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]

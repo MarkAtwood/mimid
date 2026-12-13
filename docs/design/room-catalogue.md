@@ -307,6 +307,11 @@ A blocked sender's messages are dropped before they are stored
   stays as it is. If invites ever expire, the expiry makes the same
   sighting.
 
+An invite past the agent's `MAX_PENDING_INVITES`
+(crates/mimid-agent-core/src/state.rs; bead mimid-hehk.8) is refused
+with a Problem before it is kept, so it never becomes pending and makes
+no sighting.
+
 A refused invite (the invite policy refused it, `Invite::refused`)
 stays pending, so it is not yet a sighting; it becomes one when the user
 declines it.

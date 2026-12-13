@@ -10,6 +10,11 @@
 //!   user's rows in OpenMLS's tables ([`crate::UserId::mls_owner`]);
 //! - `agent_state`: one row per user, the user and the public bookkeeping
 //!   ([`State`]) as JSON;
+//! - `pending_invite`: the Welcome and ratchet tree of each invite
+//!   pending ([`Invite`]), one row per invite written when it changes, so
+//!   the `agent_state` row that every message rewrites does not carry
+//!   them (bead mimid-hehk.8), the `schema_version` part
+//!   `pending_invite`;
 //! - `journal`: the delivery journal ([`crate::journal`]);
 //! - `outbox`: what this agent is sending, until the provider's answer is
 //!   handled ([`crate::outbox`]);
@@ -75,6 +80,29 @@ pub const SCHEMA_VERSION: i64 = 5;
 
 /// This crate's row in `schema_version`.
 pub(crate) const SCHEMA_PART: &str = "agent";
+
+/// The `schema_version` part of the `pending_invite` table, made when a
+/// database has none (bead mimid-hehk.8): a version 5 database made
+/// before it gains the table at its next open, without a new version of
+/// [`SCHEMA_PART`], and its invites move there from the `agent_state`
+/// row ([`read`]).
+const INVITES_SCHEMA_PART: &str = "pending_invite";
+
+/// The schema of the `pending_invite` table.
+const INVITES_SCHEMA_VERSION: i64 = 1;
+
+/// One row per invite pending ([`Invite`]): its Welcome and, when it has
+/// one, its ratchet tree. The number and the room stay in the
+/// `agent_state` row.
+const INVITES_SCHEMA: &str = "
+CREATE TABLE pending_invite (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    number INTEGER NOT NULL,
+    welcome BLOB NOT NULL,
+    ratchet_tree BLOB,
+    PRIMARY KEY (user_id, number)
+) STRICT;
+";
 
 /// The files of the layouts before [`DATABASE_FILE`], which are not read:
 /// the JSON state with the MLS and chat databases beside it, and the one
@@ -142,11 +170,20 @@ pub(crate) struct Room {
 }
 
 /// A Welcome waiting for [`crate::Agent::join`].
+///
+/// The Welcome and the tree are kept in the `pending_invite` table, one
+/// row per invite written when it changes, and not in the `agent_state`
+/// row, which every message rewrites: a tree is about 400 octets a
+/// member (bead mimid-hehk.8). The row keeps the number and the room. A
+/// state saved before holds both in the row, read from there once and
+/// moved to the table at the next start ([`read`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Invite {
     /// The MLSMessage carrying the Welcome, hex.
+    #[serde(default, skip_serializing)]
     pub welcome: String,
     /// The full ratchet tree, hex, when it came with the Welcome.
+    #[serde(default, skip_serializing)]
     pub ratchet_tree: Option<String>,
     /// The number [`crate::Agent::join`] takes; stable while other
     /// invites come and go.
@@ -370,7 +407,32 @@ pub(crate) struct State {
     /// replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_hello: Option<serde_json::Value>,
+    /// What the `pending_invite` table holds for this user as of the last
+    /// [`save`] or [`read`]: each invite's number, and whether its row
+    /// has a tree. [`save`] writes the rows of the invites that differ
+    /// from it and deletes the rows of those gone, and nothing when none
+    /// changed. `None` when it is not known (after a rollback whose state
+    /// could not be read again), and then [`save`] writes every row.
+    #[serde(skip)]
+    pub stored_invites: Option<StoredInvites>,
 }
+
+/// [`State::stored_invites`]: by invite number, whether its row has a
+/// ratchet tree. A row's Welcome never changes, and its tree only comes
+/// later ([`crate::Agent`]'s `add_invite`), so this is what tells a row
+/// to write.
+pub(crate) type StoredInvites = BTreeMap<u64, bool>;
+
+/// The most Welcomes a device keeps for [`crate::Agent::join`]: the
+/// invites pending ([`crate::Agent::invites`]) and the Welcomes waiting
+/// for their ratchet tree, together. Past it a new one is refused with
+/// an [`crate::Event::Problem`] and not kept, so the invites already
+/// pending stay; joining or declining one makes room, and the inviter
+/// has to invite again (bead mimid-hehk.8). INVENTED, NOT FROM SPEC: the
+/// value. A tree's size is bounded by the live stream's message, at most
+/// [`mimid_live::MAX_MESSAGE_BYTES`], so this bounds the octets the
+/// invites hold.
+pub const MAX_PENDING_INVITES: usize = 32;
 
 /// The most contacts [`State::presented_scids`] keeps an SCID for; past
 /// it the oldest entry goes, so a contact whose change was seen long ago
@@ -513,6 +575,21 @@ impl State {
             room,
         });
         number
+    }
+
+    /// What the `pending_invite` table should hold for [`State::invites`]
+    /// ([`State::stored_invites`]).
+    fn invite_rows(&self) -> StoredInvites {
+        self.invites
+            .iter()
+            .map(|invite| (invite.number, invite.ratchet_tree.is_some()))
+            .collect()
+    }
+
+    /// Whether the invites pending and the Welcomes waiting for their
+    /// tree are [`MAX_PENDING_INVITES`] already, so no other may be kept.
+    pub fn invites_full(&self) -> bool {
+        self.invites.len() + self.awaiting_tree.len() >= MAX_PENDING_INVITES
     }
 
     /// The room URI of MLS group `group_id`, if this user knows the group.
@@ -730,6 +807,32 @@ impl StateDir {
                     )
                     .map_err(schema)?;
             }
+            let invites: Option<i64> = connection
+                .query_row(
+                    "SELECT version FROM schema_version WHERE part = ?1",
+                    [INVITES_SCHEMA_PART],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(schema)?;
+            match invites {
+                Some(INVITES_SCHEMA_VERSION) => {}
+                None => {
+                    connection.execute_batch(INVITES_SCHEMA).map_err(schema)?;
+                    connection
+                        .execute(
+                            "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
+                            params![INVITES_SCHEMA_PART, INVITES_SCHEMA_VERSION],
+                        )
+                        .map_err(schema)?;
+                }
+                Some(other) => {
+                    return Err(self.refused(format!(
+                        "has the pending_invite table at schema version {other}; this agent \
+                         reads only version {INVITES_SCHEMA_VERSION} and converts none"
+                    )));
+                }
+            }
             match whose {
                 Whose::Single { live_token } => {
                     crate::users::single_user(connection, user_uri, live_token).map_err(|e| match e
@@ -798,7 +901,14 @@ impl StateDir {
         did_webvh: &crate::DidWebvhConfig,
         store: mimi_mls::Store,
     ) -> Result<(Identity, State), AgentError> {
-        let state = read(user.on(store.connection()), user_uri).map_err(|e| self.refused(e))?;
+        let mut state = read(user.on(store.connection()), user_uri).map_err(|e| self.refused(e))?;
+        // Invites in the row, as a state saved before bead mimid-hehk.8
+        // holds them, move to their table now, in one transaction.
+        if state.stored_invites.as_ref() != Some(&state.invite_rows()) {
+            let _turn = self.gate().enter();
+            save(user.on(store.connection()), &mut state, &[])
+                .map_err(|e| self.database_error("moving the invites to their table", e))?;
+        }
         let public_key = hex::decode(&state.signature_public_key)
             .map_err(|_| self.refused("signature_public_key is not hex"))?;
         let identity = match &state.did_webvh_credential {
@@ -869,6 +979,7 @@ impl StateDir {
             last_seen: BTreeMap::new(),
             gaps: BTreeMap::new(),
             provider_hello: None,
+            stored_invites: Some(StoredInvites::new()),
         };
         let connection = identity.store().connection();
         let record = record_of(&state).map_err(|e| self.refused(e))?;
@@ -1042,7 +1153,7 @@ pub(crate) fn read(db: Db<'_>, user_uri: &str) -> Result<State, String> {
     let Some(record) = record else {
         return Err("holds no agent state".to_owned());
     };
-    let state: State = serde_json::from_str(&record)
+    let mut state: State = serde_json::from_str(&record)
         .map_err(|e| format!("the agent state does not parse: {e}"))?;
     if state.user_uri != user_uri {
         return Err(format!(
@@ -1050,15 +1161,99 @@ pub(crate) fn read(db: Db<'_>, user_uri: &str) -> Result<State, String> {
             state.user_uri
         ));
     }
+    read_invites(db, &mut state).map_err(|e| format!("cannot read the pending invites: {e}"))?;
+    if let Some(invite) = state.invites.iter().find(|i| i.welcome.is_empty()) {
+        return Err(format!("invite {} has no Welcome", invite.number));
+    }
     Ok(state)
+}
+
+/// Fills `state`'s invites from the `pending_invite` table, and sets
+/// [`State::stored_invites`] to what it holds. A row wins over a Welcome
+/// the `agent_state` row still holds; a row of no invite of the state is
+/// counted as stored, so the next [`save`] deletes it.
+fn read_invites(db: Db<'_>, state: &mut State) -> rusqlite::Result<()> {
+    let mut select = db
+        .connection()
+        .prepare("SELECT number, welcome, ratchet_tree FROM pending_invite WHERE user_id = ?1")?;
+    let rows = select.query_map([db.user()], |row| {
+        Ok((
+            row.get::<_, u64>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, Option<Vec<u8>>>(2)?,
+        ))
+    })?;
+    let mut stored = StoredInvites::new();
+    for row in rows {
+        let (number, welcome, tree) = row?;
+        stored.insert(number, tree.is_some());
+        if let Some(invite) = state.invites.iter_mut().find(|i| i.number == number) {
+            invite.welcome = hex::encode(welcome);
+            invite.ratchet_tree = tree.map(hex::encode);
+        }
+    }
+    state.stored_invites = Some(stored);
+    Ok(())
+}
+
+/// Brings `user`'s rows of the `pending_invite` table to `state`'s
+/// invites: the rows of invites new or changed since
+/// [`State::stored_invites`] are written, those of invites gone are
+/// deleted, and with nothing changed nothing is. Returns what the table
+/// then holds.
+fn write_invites(db: Db<'_>, state: &State) -> rusqlite::Result<StoredInvites> {
+    let (connection, user) = (db.connection(), db.user());
+    let wanted = state.invite_rows();
+    let empty = StoredInvites::new();
+    let stored = match &state.stored_invites {
+        Some(stored) => stored,
+        None => {
+            connection.execute("DELETE FROM pending_invite WHERE user_id = ?1", [user])?;
+            &empty
+        }
+    };
+    for number in stored.keys().filter(|n| !wanted.contains_key(n)) {
+        connection.execute(
+            "DELETE FROM pending_invite WHERE user_id = ?1 AND number = ?2",
+            params![user, number],
+        )?;
+    }
+    let not_hex = |what: &str, number: u64| {
+        rusqlite::Error::ToSqlConversionFailure(
+            format!("the {what} of invite {number} is not hex").into(),
+        )
+    };
+    for invite in &state.invites {
+        if stored.get(&invite.number) == wanted.get(&invite.number) {
+            continue;
+        }
+        let welcome =
+            hex::decode(&invite.welcome).map_err(|_| not_hex("Welcome", invite.number))?;
+        let tree = invite
+            .ratchet_tree
+            .as_deref()
+            .map(hex::decode)
+            .transpose()
+            .map_err(|_| not_hex("ratchet tree", invite.number))?;
+        connection.execute(
+            "INSERT OR REPLACE INTO pending_invite (user_id, number, welcome, ratchet_tree)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![user, invite.number, welcome, tree],
+        )?;
+    }
+    Ok(wanted)
 }
 
 /// Whether `user`'s `agent_state` row already holds what [`save`] would
 /// write for `state`: the same serialisation, compared as the text the
 /// row holds, so a difference is a difference of state and never of
-/// formatting. A row that cannot be read, or is not there, answers
-/// `false` and the caller writes.
+/// formatting; and its invites are the ones [`State::stored_invites`]
+/// says the `pending_invite` table holds. A row that cannot be read, or
+/// is not there, answers `false` and the caller writes.
 pub(crate) fn is_saved(db: Db<'_>, state: &State) -> bool {
+    if state.stored_invites.as_ref() != Some(&state.invite_rows()) {
+        return false;
+    }
     let (connection, user) = (db.connection(), db.user());
     let Ok(record) = record_of(state) else {
         return false;
@@ -1074,10 +1269,15 @@ pub(crate) fn is_saved(db: Db<'_>, state: &State) -> bool {
     stored.as_deref() == Some(record.as_str())
 }
 
-/// Writes `user`'s `state` and appends `undelivered` to its journal, both
-/// or neither: inside a transaction the caller has open, or in one of its
-/// own.
-pub(crate) fn save(db: Db<'_>, state: &State, undelivered: &[Journaled]) -> rusqlite::Result<()> {
+/// Writes `user`'s `state`, the rows of its invites that changed
+/// ([`State::stored_invites`]), and appends `undelivered` to its journal,
+/// all or none: inside a transaction the caller has open, or in one of
+/// its own.
+pub(crate) fn save(
+    db: Db<'_>,
+    state: &mut State,
+    undelivered: &[Journaled],
+) -> rusqlite::Result<()> {
     let connection = db.connection();
     let record = record_of(state).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
     connection.execute_batch("SAVEPOINT agent_save")?;
@@ -1093,9 +1293,14 @@ pub(crate) fn save(db: Db<'_>, state: &State, undelivered: &[Journaled]) -> rusq
                 Err(rusqlite::Error::QueryReturnedNoRows)
             }
         })
-        .and_then(|()| crate::journal::append(db, undelivered));
+        .and_then(|()| write_invites(db, state))
+        .and_then(|invites| crate::journal::append(db, undelivered).map(|()| invites));
     match written {
-        Ok(()) => connection.execute_batch("RELEASE agent_save"),
+        Ok(invites) => {
+            connection.execute_batch("RELEASE agent_save")?;
+            state.stored_invites = Some(invites);
+            Ok(())
+        }
         Err(error) => {
             let _ = connection.execute_batch("ROLLBACK TO agent_save; RELEASE agent_save");
             Err(error)
@@ -1529,7 +1734,7 @@ mod tests {
         assert!(!is_saved(user.on(connection), &state), "one field changed");
         {
             let _turn = state_dir.gate().enter();
-            save(user.on(connection), &state, &[]).unwrap();
+            save(user.on(connection), &mut state, &[]).unwrap();
         }
         assert!(is_saved(user.on(connection), &state), "saved again");
 
@@ -1545,6 +1750,151 @@ mod tests {
             )
             .unwrap();
         assert!(!is_saved(user.on(connection), &mine));
+    }
+
+    /// An invite's Welcome and tree live in the `pending_invite` table
+    /// and not in the `agent_state` row; a state saved before, with them
+    /// in the row, has them moved at its next open; a row is written when
+    /// its invite comes or changes and deleted when it goes, and a save
+    /// that changes no invite writes none (bead mimid-hehk.8).
+    ///
+    /// Oracle: the table's rows, the stored row's JSON, and an
+    /// `AFTER INSERT` and `AFTER DELETE` trigger counting the table's
+    /// writes.
+    #[test]
+    fn invites_are_kept_in_their_table_and_written_when_they_change() {
+        const BOB: &str = "mimi://a.example/u/bob";
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+            let (identity, state, user) = state_dir
+                .load_or_create(
+                    BOB,
+                    Whose::Single {
+                        live_token: "token",
+                    },
+                    &crate::DidWebvhConfig::default(),
+                )
+                .unwrap();
+            (state_dir, identity, state, user)
+        };
+        let (state_dir, identity, _, _) = open();
+        let turn = state_dir.gate().enter();
+        // A row as saved before the table: both invites' octets in it.
+        identity
+            .store()
+            .connection()
+            .execute(
+                "UPDATE agent_state SET record =
+                   json_set(record, '$.invites', json(?1), '$.next_invite', 3)",
+                [r#"[{"welcome":"0a0b","ratchet_tree":"0c","number":1},
+                     {"welcome":"0d","ratchet_tree":null,"number":2,"room":"mimi://a.example/r/x"}]"#],
+            )
+            .unwrap();
+        drop((turn, state_dir, identity));
+
+        let (state_dir, identity, mut state, user) = open();
+        let connection = identity.store().connection();
+        let invites = |state: &State| {
+            state
+                .invites
+                .iter()
+                .map(|i| (i.number, i.welcome.clone(), i.ratchet_tree.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            invites(&state),
+            [
+                (1, "0a0b".to_owned(), Some("0c".to_owned())),
+                (2, "0d".to_owned(), None)
+            ]
+        );
+        assert_eq!(
+            state.invites[1].room.as_deref(),
+            Some("mimi://a.example/r/x")
+        );
+        let record: String = connection
+            .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            !record.contains("\"welcome\"") && !record.contains("\"ratchet_tree\""),
+            "{record}"
+        );
+        let rows = || -> Vec<(u64, Vec<u8>, Option<Vec<u8>>)> {
+            connection
+                .prepare("SELECT number, welcome, ratchet_tree FROM pending_invite ORDER BY number")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            rows(),
+            [
+                (1, vec![0x0a, 0x0b], Some(vec![0x0c])),
+                (2, vec![0x0d], None)
+            ]
+        );
+        assert!(is_saved(user.on(connection), &state), "moved at the open");
+
+        let turn = state_dir.gate().enter();
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE invite_write (n INTEGER);
+                 CREATE TEMP TRIGGER invite_inserted AFTER INSERT ON pending_invite
+                 BEGIN INSERT INTO invite_write VALUES (1); END;
+                 CREATE TEMP TRIGGER invite_deleted AFTER DELETE ON pending_invite
+                 BEGIN INSERT INTO invite_write VALUES (1); END;",
+            )
+            .unwrap();
+        drop(turn);
+        let written = || -> i64 {
+            connection
+                .query_row("SELECT count(*) FROM invite_write", [], |row| row.get(0))
+                .unwrap()
+        };
+        let save_now = |state: &mut State| {
+            let _turn = state_dir.gate().enter();
+            save(user.on(connection), state, &[]).unwrap();
+        };
+
+        // A change elsewhere in the state writes no invite.
+        state.message_state = Some("7".to_owned());
+        save_now(&mut state);
+        assert_eq!(written(), 0, "a save of no invite change");
+
+        // A tree that comes later, a new invite and one gone.
+        state.invites[1].ratchet_tree = Some("0e".to_owned());
+        state.push_invite("0f".to_owned(), None, None);
+        state.invites.remove(0);
+        save_now(&mut state);
+        assert_eq!(
+            rows(),
+            [(2, vec![0x0d], Some(vec![0x0e])), (3, vec![0x0f], None)]
+        );
+        // The row of the invite gone deleted, and two rows inserted: the
+        // one replaced (its delete fires no trigger without
+        // recursive_triggers) and the new one.
+        assert_eq!(written(), 3);
+
+        // Not known: every row written again, a stale one deleted.
+        let turn = state_dir.gate().enter();
+        connection
+            .execute(
+                "INSERT INTO pending_invite (user_id, number, welcome) VALUES (?1, 9, x'00')",
+                [user.user_id()],
+            )
+            .unwrap();
+        drop(turn);
+        state.stored_invites = None;
+        assert!(!is_saved(user.on(connection), &state));
+        save_now(&mut state);
+        assert_eq!(
+            rows(),
+            [(2, vec![0x0d], Some(vec![0x0e])), (3, vec![0x0f], None)]
+        );
+        assert!(is_saved(user.on(connection), &state));
     }
 
     /// [`State::presented_scids`] keeps one SCID per contact, the

@@ -33,7 +33,7 @@ use std::path::Path;
 use common::{ALICE, BOB, Server, device, look_again, poll_until, server};
 use mimid_agent_core::mls_didwebvh::PublicKey;
 use mimid_agent_core::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
-use mimid_agent_core::{Agent, Event, HostOptions};
+use mimid_agent_core::{Agent, Event, HostOptions, MAX_PENDING_INVITES};
 
 /// Every write of an agent's `agent_state` row, as SQLite reports it.
 struct StateWrites {
@@ -393,4 +393,165 @@ async fn a_restart_mid_catch_up_delivers_every_message_once() {
         assert_eq!(came.get(text), Some(&1), "{text}");
     }
     assert_eq!(came.len(), texts.len(), "nothing else came: {came:?}");
+}
+
+/// The octets a state write may differ by from the row before an invite
+/// arrived: the invite's number and room, a Chat's last handled id and
+/// a KeyPackage fewer, far less than a Welcome and its ratchet tree.
+const INVITE_SLACK: i64 = 512;
+
+/// alice invites bob to a room of hers, `name`, and bob polls until the
+/// invite arrives; he does not join it. Returns its number.
+async fn pending_invite(server: &Server, alice: &mut Agent, bob: &mut Agent, name: &str) -> u64 {
+    let room = alice.host_room(&HostOptions::named(name)).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    poll_until(bob, server, |event| match event {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await
+}
+
+/// A pending invite, its Welcome and ratchet tree, is not in the state
+/// row, so the writes of every message after it are the size they were
+/// before it came, and it is still there to join after a restart (bead
+/// mimid-hehk.8). Before, the Welcome and the room's whole ratchet tree
+/// were hex in the row and every save wrote them again.
+///
+/// Oracle: SQLite's report of each UPDATE of bob's row and its length,
+/// against the row's length before the invite; SQLite's JSON functions
+/// on the stored row for the invite's entry; the join after a restart,
+/// which needs the Welcome and the tree.
+#[tokio::test]
+async fn a_pending_invite_is_not_written_with_every_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut alice, mut bob, room) = joined(dir.path()).await;
+    bob.publish_key_packages(1).await.unwrap();
+    let mut writes = StateWrites::watch(&bob);
+    let before: i64 = writes
+        .database
+        .query_row("SELECT length(record) FROM agent_state", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let number = pending_invite(&server, &mut alice, &mut bob, "pending").await;
+    assert!(
+        bob.invites()
+            .iter()
+            .any(|invite| invite.number == number && invite.has_ratchet_tree),
+        "the invite is pending with its tree: {:?}",
+        bob.invites()
+    );
+    let welcome_in_row: bool = writes
+        .database
+        .query_row(
+            "SELECT json_extract(record, '$.invites[0].welcome') IS NOT NULL
+               OR json_extract(record, '$.invites[0].ratchet_tree') IS NOT NULL
+             FROM agent_state",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!welcome_in_row, "the row holds the invite's octets");
+
+    let texts = backlog(&server, &mut alice, &room, "after-invite").await;
+    let came = receive_all(&mut bob, &server, &texts).await;
+    for text in &texts {
+        assert_eq!(came.get(text), Some(&1), "{text}");
+    }
+    let written = writes.take_written();
+    assert!(!written.is_empty(), "the messages wrote the state");
+    for write in &written {
+        assert!(
+            (write.octets - before).abs() < INVITE_SLACK,
+            "a write of {} octets after a row of {before}: {written:?}",
+            write.octets
+        );
+    }
+
+    // The process dies and starts again: the invite is still joinable.
+    drop(bob);
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    assert!(
+        bob.invites()
+            .iter()
+            .any(|invite| invite.number == number && invite.has_ratchet_tree),
+        "the invite survived the restart: {:?}",
+        bob.invites()
+    );
+    bob.join(number).await.unwrap();
+    assert!(bob.invites().is_empty());
+}
+
+/// An agent keeps at most `MAX_PENDING_INVITES` pending invites: the one
+/// that reaches the limit is taken, and the one past it is refused with
+/// a Problem and not kept, so the invites already pending stay as they
+/// were (bead mimid-hehk.8).
+///
+/// bob's row is given all but one of the limit's invites by hand while
+/// his agent is closed (Welcomes no group has, which only count), in the
+/// row's layout before the bead: his agent moves them to their table at
+/// its next start. Oracle: the events of bob's polls and his list of
+/// invites.
+#[tokio::test]
+async fn invites_past_the_limit_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    alice.publish_key_packages(1).await.unwrap();
+    bob.publish_key_packages(2).await.unwrap();
+    let path = bob.database_path().to_owned();
+    drop(bob);
+
+    let filled = MAX_PENDING_INVITES - 1;
+    let invites: Vec<serde_json::Value> = (1..=filled)
+        .map(|n| serde_json::json!({"welcome": format!("{n:04x}"), "ratchet_tree": null, "number": n}))
+        .collect();
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database
+        .execute(
+            "UPDATE agent_state SET record =
+               json_set(record, '$.invites', json(?1), '$.next_invite', ?2)",
+            rusqlite::params![
+                serde_json::Value::from(invites).to_string(),
+                i64::try_from(filled + 1).unwrap()
+            ],
+        )
+        .unwrap();
+    drop(database);
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    assert_eq!(bob.invites().len(), filled, "the invites given by hand");
+
+    let at_limit = pending_invite(&server, &mut alice, &mut bob, "at-limit").await;
+    assert_eq!(bob.invites().len(), MAX_PENDING_INVITES);
+    assert!(bob.invites().iter().any(|invite| invite.number == at_limit));
+
+    let past = alice
+        .host_room(&HostOptions::named("past-limit"))
+        .await
+        .unwrap();
+    alice.invite(&past, BOB).await.unwrap();
+    let mut changed = server.changed();
+    let refused = loop {
+        let events = bob.poll().await.unwrap();
+        if let Some(event) = events
+            .iter()
+            .find(|event| matches!(event, Event::Problem { .. } | Event::InviteArrived { .. }))
+        {
+            break event.clone();
+        }
+        if events.is_empty() {
+            let stream = bob.stream_wake();
+            look_again("the invite past the limit", &mut changed, Some(&stream)).await;
+        }
+    };
+    match refused {
+        Event::Problem { description, .. } => {
+            assert!(description.contains("pending invites"), "{description}")
+        }
+        other => panic!("the invite past the limit was taken: {other:?}"),
+    }
+    assert_eq!(bob.invites().len(), MAX_PENDING_INVITES);
+    assert!(bob.invites().iter().any(|invite| invite.number == at_limit));
 }
