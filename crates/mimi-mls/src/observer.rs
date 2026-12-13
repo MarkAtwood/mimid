@@ -464,6 +464,9 @@ pub struct Observer {
     /// The code points under which the draft-atwood-mls-didwebvh-credential-00
     /// rules are enforced, once [`Observer::enforce_did_webvh`] is called.
     did_webvh: Option<mls_didwebvh::CodePoints>,
+    /// The `did_webvh` credentials of the tree, counted toward the shared
+    /// log cache's capacity while rules are enforced (bead mimid-hehk.289).
+    held: crate::didwebvh::Holding,
 }
 
 impl Observer {
@@ -549,6 +552,7 @@ impl Observer {
                 pending_commit: None,
                 committer: None,
                 did_webvh: None,
+                held: crate::didwebvh::Holding::new(crate::didwebvh::shared()),
             },
         })
     }
@@ -583,7 +587,17 @@ impl Observer {
         )
         .map_err(ObserverError::DidWebvh)?;
         self.did_webvh = Some(code_points);
+        self.hold_leaves();
         Ok(())
+    }
+
+    /// Counts the tree's `did_webvh` credentials toward the shared log
+    /// cache's capacity, when the rules are enforced.
+    fn hold_leaves(&mut self) {
+        if let Some(code_points) = self.did_webvh {
+            self.held
+                .set(code_points, self.group.members().map(|m| m.credential));
+        }
     }
 
     /// Processes one TLS-encoded `MLSMessage` carrying a PublicMessage
@@ -1135,6 +1149,7 @@ impl Observer {
             .merge_commit(store.provider().storage(), staged)
             .map_err(|e| ObserverError::Merge(e.into()))?;
         self.committer = Some(committer);
+        self.hold_leaves();
         Ok(())
     }
 
