@@ -38,9 +38,9 @@ use std::sync::Arc;
 
 use common::{ALICE, BOB, Client, Running, Server, config, server};
 use mimid_agent::{Config, Daemon};
-use mimid_agent_store::Store;
 use mimid_agent_store::convert::parse_utc_date;
 use mimid_agent_store::record::Sender;
+use mimid_agent_store::{Change, State, Store};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -115,6 +115,21 @@ fn has_everything(store: &Store) -> bool {
     from_alice.len() == 2 && from_alice.contains(&EDITED) && admin && banned
 }
 
+/// Whether a save since `seq` published a change `shown` picks.
+///
+/// A sync applies what it receives to the records as it goes and has the
+/// JMAP projection show it only at the save that ends the round
+/// (`Store::save`, which publishes the round's changes after the
+/// projection ran), so the records holding something does not yet mean
+/// JMAP shows it; that change published does (bead mimid-hehk.322).
+fn published_since(store: &Store, seq: u64, shown: impl Fn(&State, &Change) -> bool) -> bool {
+    let changes = store
+        .changes_since(seq)
+        .expect("the feed keeps the test's changes");
+    let state = store.state();
+    changes.iter().any(|(_, change)| shown(&state, change))
+}
+
 /// What bob's JMAP client reads: every object of each type, by id.
 type Snapshot = BTreeMap<&'static str, BTreeMap<String, Value>>;
 
@@ -159,11 +174,12 @@ fn normalized(snapshot: &Snapshot, account: &str) -> Value {
         names.insert(id.clone(), format!("chat {}", chat["name"]));
     }
     let mut messages: Vec<&Value> = snapshot["Message"].values().collect();
+    // By the date, not its text, which leaves out a fraction of zero.
     // Two messages can share a sentAt; the map iterates in id order,
     // and ids differ between runs, so the body breaks the tie.
     messages.sort_by_key(|m| {
         (
-            m["sentAt"].as_str().unwrap().to_owned(),
+            parse_utc_date(m["sentAt"].as_str().unwrap()).unwrap(),
             m["body"].as_str().unwrap_or_default().to_owned(),
         )
     });
@@ -217,8 +233,9 @@ fn normalized(snapshot: &Snapshot, account: &str) -> Value {
     Value::Object(out)
 }
 
-/// alice's side of the scenario, up to bob's records holding all of it.
+/// alice's side of the scenario, up to bob's store publishing all of it.
 async fn alice_acts(server: &Server, dir: &std::path::Path, bob: &Store) -> Running {
+    let seq = bob.last_seq();
     let alice = Running::start(&config(server, ALICE, dir, "from-allowed")).await;
     let a = alice.client().await;
     let mut contacts = Vec::new();
@@ -265,7 +282,17 @@ async fn alice_acts(server: &Server, dir: &std::path::Path, bob: &Store) -> Runn
         json!({"chatId": chat, "userId": contacts[1], "reason": "spam"}),
     )
     .await;
-    common::until_store("bob's records hold the scenario", bob, has_everything).await;
+    // carol's ban is alice's last act, and bob's syncs apply the room's
+    // messages in the hub's order, so the save that publishes the ban has
+    // shown everything before it.
+    common::until_store("bob's store has published the scenario", bob, |store| {
+        has_everything(store)
+            && published_since(store, seq, |state, change| {
+                matches!(change, Change::BanAdded(key)
+                    if state.bans.get(key).is_some_and(|b| b.user == CAROL))
+            })
+    })
+    .await;
     alice
 }
 
@@ -277,9 +304,10 @@ async fn with_jmap_on() -> (Snapshot, String) {
     let bob = Bob::start(&config(&server, BOB, dir.path(), "any")).await;
     let alice = alice_acts(&server, dir.path(), &bob.store).await;
     let b = bob.client().await;
-    // `alice_acts` returned, so bob's records already hold the whole
-    // scenario, and JMAP is a view over those records: one snapshot
-    // shows it or the view is wrong. Polling here would hide that.
+    // `alice_acts` returned, so bob's store has published the whole
+    // scenario, and the JMAP view over its records is made before each
+    // publish: one snapshot shows it or the view is wrong. Polling here
+    // would hide that.
     let seen = snapshot(&b).await;
     assert!(
         shows_everything(&seen),
@@ -396,6 +424,7 @@ async fn records_kept_with_jmap_off_are_shown_when_jmap_is_on_again() {
         }
         states
     };
+    let seq = bob.store.last_seq();
     let a = Client::connect(&format!("http://{}", alice.addr), &alice.token()).await;
     let alice_chat = a.get("Chat", None).await[0]["id"].clone();
     a.create(
@@ -403,12 +432,17 @@ async fn records_kept_with_jmap_off_are_shown_when_jmap_is_on_again() {
         json!({"chatId": alice_chat, "body": THIRD, "sentAt": "2026-11-20T12:00:02Z"}),
     )
     .await;
-    // The change feed says when the message is in bob's records; the
-    // JMAP view is made from them, so one `/changes` call then names it.
+    // The change feed says when the save that shows the message in JMAP
+    // has run, so one `/changes` call then names it.
     common::until_store(
-        "alice's third message in bob's records",
+        "alice's third message published by bob's store",
         &bob.store,
-        |store| store.state().messages.values().any(|m| m.body == THIRD),
+        |store| {
+            published_since(store, seq, |state, change| {
+                matches!(change, Change::MessageAdded(key)
+                    if state.messages.get(key).is_some_and(|m| m.body == THIRD))
+            })
+        },
     )
     .await;
     let created = b
@@ -447,4 +481,24 @@ async fn records_kept_with_jmap_off_are_shown_when_jmap_is_on_again() {
     bob.stop().await;
     carol.stop().await;
     alice.stop().await;
+}
+
+/// `normalized` names Messages in the order they were sent, though a
+/// UTCDate leaves out a fraction of zero (`utc_date`), so `…:00Z` comes
+/// before `…:00.500Z` while sorting after it as text (bead mimid-hehk.322).
+#[test]
+fn normalized_orders_messages_by_their_date_not_its_text() {
+    let mut snapshot: Snapshot = TYPES.iter().map(|t| (*t, BTreeMap::new())).collect();
+    for (id, sent_at, body) in [
+        ("m1", "2026-12-13T10:00:00Z", "sent first"),
+        ("m2", "2026-12-13T10:00:00.500Z", "a body that sorts first"),
+    ] {
+        snapshot.get_mut("Message").unwrap().insert(
+            id.to_owned(),
+            json!({"id": id, "senderMsgId": format!("s{id}"), "sentAt": sent_at, "body": body}),
+        );
+    }
+    let messages = &normalized(&snapshot, "account")["Message"];
+    assert_eq!(messages[0]["id"], json!("message 0"), "{messages}");
+    assert_eq!(messages[0]["body"], json!("sent first"), "{messages}");
 }
