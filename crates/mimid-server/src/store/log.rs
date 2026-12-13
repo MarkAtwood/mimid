@@ -650,14 +650,17 @@ mod tests {
             .await
             .unwrap();
         store
-            .insert_room(&RoomSnapshot {
-                room_id: "mimi://a.example/r/one".to_owned(),
-                group_id: b"g".to_vec(),
-                epoch: 1,
-                group_info: vec![1],
-                ratchet_tree: vec![2],
-                created_at: 0,
-            })
+            .insert_room(
+                &RoomSnapshot {
+                    room_id: "mimi://a.example/r/one".to_owned(),
+                    group_id: b"g".to_vec(),
+                    epoch: 1,
+                    group_info: vec![1],
+                    ratchet_tree: vec![2],
+                    created_at: 0,
+                },
+                b"mimi://a.example/u/alice",
+            )
             .await
             .unwrap();
         store
@@ -689,14 +692,17 @@ mod tests {
     /// be per room.
     async fn add_room(store: &Store, name: &str) {
         store
-            .insert_room(&RoomSnapshot {
-                room_id: format!("mimi://a.example/r/{name}"),
-                group_id: name.as_bytes().to_vec(),
-                epoch: 1,
-                group_info: vec![1],
-                ratchet_tree: vec![2],
-                created_at: 0,
-            })
+            .insert_room(
+                &RoomSnapshot {
+                    room_id: format!("mimi://a.example/r/{name}"),
+                    group_id: name.as_bytes().to_vec(),
+                    epoch: 1,
+                    group_info: vec![1],
+                    ratchet_tree: vec![2],
+                    created_at: 0,
+                },
+                b"mimi://a.example/u/alice",
+            )
             .await
             .unwrap();
     }

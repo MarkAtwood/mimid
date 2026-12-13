@@ -28,6 +28,10 @@
 //!    operator sets `require_room_policy = false` (bead mimid-jf20), and
 //!    franking only with `require_franking` (decision mimid-1wgh.52).
 //!
+//! Past the rules, a creator already alone in as many hosted rooms as
+//! [`crate::hub::solo_room_cap`] allows is refused `overQuota` (the hub
+//! checks; bead mimid-hehk.302).
+//!
 //! On success the room is hosted, the account's Chat is bound to it, and
 //! the answer is the Chat's id.
 //!
@@ -94,7 +98,7 @@ fn is_base32_of(text: &str, octets: usize) -> bool {
 ///
 /// # Errors
 ///
-/// The operation's `invalidArguments` and `serverFail`.
+/// The operation's `invalidArguments`, `overQuota` and `serverFail`.
 pub(crate) async fn create_core(
     hub: &Hub,
     store: &Store,
@@ -183,6 +187,15 @@ pub(crate) async fn create_core(
         .await
     {
         Ok(()) => {}
+        Err(error @ HubError::OverQuota { .. }) => {
+            tracing::debug!(
+                name: "room_create_over_quota",
+                user,
+                error = &error as &dyn std::error::Error,
+                "Room/create refused: the account is alone in too many rooms"
+            );
+            return Err(OpError::over_quota(error.to_string()));
+        }
         Err(HubError::RoomExists | HubError::GroupExists) => {
             return Err(invalid("the room ID or group ID is already in use"));
         }

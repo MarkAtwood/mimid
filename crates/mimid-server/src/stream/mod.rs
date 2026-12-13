@@ -194,6 +194,11 @@ impl OpError {
         Self::new(mimid_live::code::TOO_LARGE, Some(description.into()))
     }
 
+    /// `overQuota`, saying which limit of the account is reached.
+    pub(crate) fn over_quota(description: impl Into<String>) -> Self {
+        Self::new("overQuota", Some(description.into()))
+    }
+
     /// `forbidden`.
     pub(crate) fn forbidden() -> Self {
         Self::new(mimid_live::code::FORBIDDEN, None)

@@ -60,6 +60,15 @@
 //!   rows on its next pass.
 //! - The hub's signing key and franking key are stored unencrypted; see
 //!   [`crate::store`].
+//! - Rooms a user is alone in are capped per user ([`solo_room_cap`]),
+//!   counted by the users the group's leaves name. A user with a second
+//!   account can share rooms with it to raise the cap, one room per room
+//!   shared; the cap bounds rooms per account, not per person. Idle rooms
+//!   left to their creator or to no one are closed automatically
+//!   (`close.rs`), but a closed room's rows, its snapshot included, are
+//!   kept (decision mimid-1wgh.374), so the disk a user's closed rooms
+//!   take grows with time, at most a cap's worth of rooms per retention
+//!   window (bead mimid-hehk.302).
 
 mod abuse;
 pub mod assets;
@@ -130,6 +139,28 @@ pub fn pending_proposal_cap(leaves: usize, listed: usize) -> usize {
     leaves
         .saturating_add(listed)
         .saturating_add(PENDING_PROPOSAL_SLACK)
+}
+
+/// The rooms a user may be the only member of beyond one for each hosted
+/// room they share with another user ([`solo_room_cap`]; bead
+/// mimid-hehk.302). A `CreateRoom` past it is refused
+/// ([`HubError::OverQuota`]).
+///
+/// INVENTED, NOT FROM SPEC: protocol-07 sets no bound on the rooms one
+/// user may have a hub host, and each hosted room holds memory and disk
+/// until it is closed. 16 covers the user's self room
+/// (docs/design/self-room.md) and the rooms a user makes and has not yet
+/// had anyone join; a room someone joins stops counting and raises the
+/// cap by one, so the cap follows the account's use.
+pub const SOLO_ROOM_SLACK: usize = 16;
+
+/// The most hosted rooms a user may be the only member of while sharing
+/// `shared` hosted rooms with other users: `shared` plus
+/// [`SOLO_ROOM_SLACK`] (bead mimid-hehk.302). Computed on each
+/// `CreateRoom` from the rooms as they stand.
+#[must_use]
+pub fn solo_room_cap(shared: usize) -> usize {
+    shared.saturating_add(SOLO_ROOM_SLACK)
 }
 
 /// A source of the current time, injectable for tests.
@@ -902,7 +933,9 @@ impl Hub {
     /// [`HubError::InvalidRoomMetadata`] or [`HubError::RoomUriNotRoomId`]
     /// if it breaks a hub rule, [`HubError::ParentNotHosted`] or
     /// [`HubError::NotInParent`] if it is a parent-dependent room this hub
-    /// cannot host under room-policy-04 §5, and [`HubError::MlsStore`], [`HubError::Mls`],
+    /// cannot host under room-policy-04 §5, [`HubError::OverQuota`] if
+    /// `creator` is alone in as many rooms here as [`solo_room_cap`]
+    /// allows, and [`HubError::MlsStore`], [`HubError::Mls`],
     /// [`HubError::GroupContext`] or [`HubError::Store`] for internal
     /// failures. Nothing is stored on
     /// error.
@@ -964,6 +997,13 @@ impl Hub {
                 return Err(HubError::GroupExists);
             }
             room::check_parent(&map, room_id, &observer)?;
+            // Bead mimid-hehk.302: the new room has the creator alone in
+            // it, so it must fit under the creator's cap.
+            let (alone, shared) = registry::rooms_of(&map, creator);
+            let cap = solo_room_cap(shared);
+            if alone >= cap {
+                return Err(HubError::OverQuota { alone, cap });
+            }
             drop(map);
             self.rooms
                 .reserve(room_id, registry::RoomFacts::of(&observer, room_id))
@@ -977,7 +1017,7 @@ impl Hub {
             ratchet_tree: ratchet_tree.to_vec(),
             created_at: self.clock.now_ms(),
         };
-        if let Err(error) = self.store.insert_room(&snapshot).await {
+        if let Err(error) = self.store.insert_room(&snapshot, creator).await {
             self.rooms.remove(room_id, &slot);
             return Err(error.into());
         }
@@ -1782,6 +1822,17 @@ pub enum HubError {
     /// mimid-1wgh.374). INVENTED, NOT FROM SPEC.
     #[error("the room is not abandoned: a member is left who could commit")]
     NotAbandoned,
+    /// A room creation by a user who is already the only member of
+    /// `alone` hosted rooms, `cap` being all they may be
+    /// ([`solo_room_cap`]; bead mimid-hehk.302). INVENTED, NOT FROM
+    /// SPEC. Nothing was written.
+    #[error("the creator is alone in {alone} rooms here, the most allowed being {cap}")]
+    OverQuota {
+        /// The hosted rooms the creator is the only member of.
+        alone: usize,
+        /// The most they may be.
+        cap: usize,
+    },
     /// An operator close ([`Hub::close_room`]) of a room closed already
     /// (decision mimid-1wgh.374). INVENTED, NOT FROM SPEC.
     #[error("the room is closed already")]

@@ -1234,6 +1234,26 @@ Client guidance:
   it; some clients do not show an invitation to a room without room
   metadata.
 
+The provider MUST refuse the request with `overQuota` if the account's
+user is already the only member of as many rooms this provider hosts as
+it may be: one for each hosted room it shares with some other user, plus
+`SOLO_ROOM_SLACK` (16; INVENTED, NOT FROM SPEC; bead mimid-hehk.302).
+Members are the users the group's leaves name; a room the user shares
+with anyone never counts against the cap and raises it by one. The count
+is taken when the request is handled, so the cap follows the account's
+rooms as members join and leave. The slack covers the user's self room
+(docs/design/self-room.md) and rooms made and not yet joined by anyone
+else; nothing is written for a refused request.
+
+A room the provider hosts is closed automatically, as `mimid admin
+close-room` closes one (decision mimid-1wgh.374 as amended 2026-12-12),
+once it has had no event accepted for the `messageRetention` interval
+(Section 4.2) and either its pending proposals remove every member or
+its creator is its only member. A user's self room (its GroupContext
+carries the self-room marker) is kept. With no `messageRetention`
+(unlimited), nothing is closed automatically. A closed room is answered
+as a room this provider does not host, and its Chat stays listed.
+
 On success the provider hosts the room and creates a Chat bound to it,
 whatever kind of room it is: a Chat is a room's message container.
 
@@ -1245,7 +1265,7 @@ client of a participant does.
 `chatId` (tstr):
 : The new Chat.
 
-Errors: `invalidArguments`; `serverFail`.
+Errors: `invalidArguments`; `overQuota`; `serverFail`.
 
 ### 8.5. Update
 

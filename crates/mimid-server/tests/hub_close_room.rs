@@ -398,3 +398,164 @@ async fn the_local_route_closes_lists_and_refuses() {
     let hub = Arc::into_inner(hub).unwrap();
     close_hub(store, hub).await;
 }
+
+/// A room alice alone is in, hosted as `room_id`; with `marker`, it
+/// carries the self-room marker (docs/design/self-room.md §3.4) in its
+/// GroupContext. Returns alice and her member of the group.
+async fn alone(
+    hub: &Hub,
+    room_id: &str,
+    group_id: &[u8],
+    marker: bool,
+) -> (mimi_mls::Identity, mimi_mls::member::Member) {
+    use mimi_mls::member::{ExternalSender, Member};
+    let mut components = components(hub, &members_list(&[ALICE]));
+    let leaf: &[u16] = if marker {
+        // ComponentsList with 0xF023 appended (mls-extensions-11 §5), and
+        // the marker `MimidSelfRoom { uint8 version = 1; }` last, since
+        // component ids ascend.
+        let mut list = vec![ROOM_APP_COMPONENTS[0] + 2];
+        list.extend_from_slice(&ROOM_APP_COMPONENTS[1..]);
+        list.extend_from_slice(&[0xF0, 0x23]);
+        components[0].1 = list;
+        components.push((mimi_protocol::component_id::MIMID_SELF_ROOM, vec![0x01]));
+        &[mimi_protocol::component_id::MIMID_SELF_ROOM]
+    } else {
+        &[]
+    };
+    let senders = [ExternalSender {
+        signature_key: hub.signature_public_key().to_vec(),
+        identity: HUB_IDENTITY.to_vec(),
+    }];
+    let alice =
+        mimi_mls::Identity::generate(ALICE, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
+    let mut group =
+        Member::create_with_leaf_components(&alice, group_id, &senders, &components, leaf).unwrap();
+    let bundle = group.commit(&alice, &[], &[], &[], no_components).unwrap();
+    group.merge_pending_commit(&alice).unwrap();
+    let tree = group.ratchet_tree().unwrap();
+    hub.create_room(room_id, ALICE, &bundle.group_info, &tree)
+        .await
+        .unwrap();
+    (alice, group)
+}
+
+/// Whether the hub still hosts `room_id`, checked against both the hub
+/// and the store.
+async fn is_hosted(store: &Store, hub: &Hub, room_id: &str) -> bool {
+    let hosted = hub.public_state(room_id).await.is_ok();
+    let open = store.room_closed_at(room_id).await.unwrap() == Some(None);
+    assert_eq!(hosted, open, "{room_id}: hub and store agree");
+    hosted
+}
+
+/// An abandoned room, and one its creator is alone in, are closed once
+/// they have been idle for the retention window (bead mimid-hehk.302;
+/// decision mimid-1wgh.374 as amended), as an operator close would close
+/// them: answered as a room not hosted, not rebuilt at start. A room with
+/// someone besides its creator, one its creator was active in within the
+/// window, the user's self room, and a room whose creator the hub did
+/// not record are kept.
+#[tokio::test]
+async fn idle_rooms_left_to_their_creator_or_to_no_one_are_closed() {
+    const T0: u64 = 1_700_000_000_000;
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+    const WINDOW_MS: u64 = 3_600_000;
+    const SOLO: &str = "mimi://a.example/r/solo";
+    const BUSY: &str = "mimi://a.example/r/busy";
+    const SELF: &str = "mimi://a.example/r/self";
+    // Created before the hub recorded creators (migration 0035).
+    const OLD: &str = "mimi://a.example/r/old";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let store = Store::open_without_fsync(&path, &domain()).await.unwrap();
+    let clock = common_fanout::ManualClock::new(T0);
+    let hub = Hub::open(store.clone(), domain(), clock.clone())
+        .await
+        .unwrap();
+    alone(&hub, SOLO, b"group-solo", false).await;
+    let (alice, mut busy) = alone(&hub, BUSY, b"group-busy", false).await;
+    alone(&hub, SELF, b"group-self", true).await;
+    alone(&hub, OLD, b"group-old", false).await;
+    sqlx::query("UPDATE room SET creator = NULL WHERE room_id = ?")
+        .bind(OLD)
+        .execute(&connect(&path).await)
+        .await
+        .unwrap();
+    let shared = hosted(&hub, ROOM_ID, b"group-shared").await;
+    abandoned(&hub, ABANDONED).await;
+
+    // Half a window in, alice commits in BUSY.
+    clock.set(T0 + WINDOW_MS / 2);
+    let bundle = busy.commit(&alice, &[], &[], &[], no_components).unwrap();
+    busy.merge_pending_commit(&alice).unwrap();
+    let request = commit_request(
+        &bundle.commit,
+        None,
+        &bundle.group_info,
+        &busy.ratchet_tree().unwrap(),
+    );
+    let answer = hub.update(BUSY, &from(DOMAIN), &request).await.unwrap();
+    assert!(
+        matches!(
+            response(&answer).0,
+            mimi_protocol::UpdateResult::Success { .. }
+        ),
+        "{:?}",
+        response(&answer)
+    );
+
+    // A millisecond short of the window: nothing is idle long enough.
+    clock.set(T0 + WINDOW_MS - 1);
+    assert_eq!(hub.close_idle_rooms(WINDOW).await.unwrap(), 0);
+    for room in [SOLO, BUSY, SELF, OLD, ROOM_ID, ABANDONED] {
+        assert!(is_hosted(&store, &hub, room).await, "{room}");
+    }
+
+    // The window: the solo room and the abandoned one close. The
+    // abandoned room's second proposal was stamped a millisecond after
+    // its first (decision mimid-1wgh.244), so its window ends then.
+    clock.set(T0 + 1 + WINDOW_MS);
+    assert_eq!(hub.close_idle_rooms(WINDOW).await.unwrap(), 2);
+    for (room, hosted) in [
+        (SOLO, false),
+        (ABANDONED, false),
+        (BUSY, true),
+        (SELF, true),
+        (OLD, true),
+        (ROOM_ID, true),
+    ] {
+        assert_eq!(is_hosted(&store, &hub, room).await, hosted, "{room}");
+    }
+    assert_eq!(
+        store.room_closed_at(SOLO).await.unwrap(),
+        Some(Some(T0 + 1 + WINDOW_MS)),
+        "closed at the hub's clock"
+    );
+
+    // A window after alice's commit, BUSY closes too, through the
+    // message sweep that the server runs.
+    clock.set(T0 + WINDOW_MS / 2 + WINDOW_MS);
+    mimid_server::retention::MessageSweeper::new(store.clone(), clock.clone(), WINDOW)
+        .with_hub(std::sync::Arc::new(hub))
+        .sweep()
+        .await
+        .unwrap();
+    store.close().await;
+
+    // Restarted, the closed rooms are not rebuilt.
+    let store = Store::open_without_fsync(&path, &domain()).await.unwrap();
+    let hub = Hub::open(store.clone(), domain(), clock).await.unwrap();
+    for (room, hosted) in [
+        (SOLO, false),
+        (ABANDONED, false),
+        (BUSY, false),
+        (SELF, true),
+        (OLD, true),
+        (ROOM_ID, true),
+    ] {
+        assert_eq!(is_hosted(&store, &hub, room).await, hosted, "{room}");
+    }
+    drop(shared);
+    close_hub(store, hub).await;
+}

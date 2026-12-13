@@ -127,6 +127,10 @@ pub(super) struct RoomFacts {
     pub(super) parent_room: Option<String>,
     /// The participant list's users.
     pub(super) participants: BTreeSet<Vec<u8>>,
+    /// The users the group's leaves name, whatever the policy state: what
+    /// [`super::Hub::create_room`] counts an account's rooms by (bead
+    /// mimid-hehk.302).
+    pub(super) members: BTreeSet<Vec<u8>>,
 }
 
 impl RoomFacts {
@@ -134,6 +138,11 @@ impl RoomFacts {
     pub(super) fn of(observer: &Observer, room_id: &str) -> Self {
         let mut facts = Self {
             group_id: observer.group_id().to_vec(),
+            members: observer
+                .members()
+                .into_iter()
+                .map(|(_, user)| user)
+                .collect(),
             ..Self::default()
         };
         if let Ok(state) = room_state(observer, room_id) {
@@ -163,6 +172,25 @@ impl RoomFacts {
         (self.usable && !self.open && self.fixed_membership && !self.parent_dependent)
             .then_some(&self.participants)
     }
+}
+
+/// How many hosted rooms in `map` have `user` as their only member, and
+/// how many have `user` and someone else (bead mimid-hehk.302).
+///
+/// ponytail: a scan of every room on each `CreateRoom`, under the map's
+/// lock; a per-user count kept as facts change is the upgrade if a hub
+/// hosts enough rooms for the scan to show.
+pub(super) fn rooms_of(map: &BTreeMap<String, Entry>, user: &[u8]) -> (usize, usize) {
+    map.values()
+        .map(|entry| &entry.facts.members)
+        .filter(|members| members.contains(user))
+        .fold((0, 0), |(alone, shared), members| {
+            if members.len() == 1 {
+                (alone + 1, shared)
+            } else {
+                (alone, shared + 1)
+            }
+        })
 }
 
 /// One entry of the map.

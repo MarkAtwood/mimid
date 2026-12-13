@@ -972,6 +972,90 @@ async fn an_account_over_its_queue_is_rate_limited_and_another_is_not() {
     assert_eq!(events().await, before + 2);
 }
 
+/// A room an account is alone in counts against a cap that grows with
+/// the rooms it shares with others (bead mimid-hehk.302; decision
+/// mimid-1wgh.374 as amended): alice fills hers with one-member rooms and
+/// the next `CreateRoom` is `overQuota`, writing nothing, while carol, a
+/// second account, still creates a room. Once carol is added to one of
+/// alice's rooms, alice has a room with someone else in it, and two more
+/// one-member rooms fit: the one carol joined stops counting and the cap
+/// grows by one.
+#[tokio::test]
+async fn an_account_alone_in_too_many_rooms_is_over_quota_and_another_is_not() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let slack = mimid_server::hub::SOLO_ROOM_SLACK;
+    let mut first = None;
+    for _ in 0..slack {
+        let (group_info, tree, room_id, member) = group_member(&f.hub, &alice, Spec::default());
+        let created = f.create(&mut live, &group_info, &tree, &room_id).await;
+        assert!(
+            matches!(created, Ok(AckResult::CreateRoom { .. })),
+            "{created:?}"
+        );
+        first.get_or_insert((room_id, member));
+    }
+    let rooms = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM room")
+            .fetch_one(&f.db)
+            .await
+            .unwrap()
+    };
+    let before = rooms().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let refused = f
+        .create(&mut live, &group_info, &tree, &room_id)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "overQuota", "{refused:?}");
+    assert_eq!(rooms().await, before, "a refusal writes nothing");
+    assert!(f.hub.public_state(&room_id).await.is_err(), "not hosted");
+
+    // carol's rooms are her own count.
+    let carol =
+        Identity::generate(CAROL.as_bytes(), mimi_mls::Store::open_in_memory().unwrap()).unwrap();
+    f.key_packages
+        .upload_key_package(
+            &LocalUser::authenticated(&domain(), CAROL).unwrap(),
+            &carol.key_package(KeyPackageKind::OneTime).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut carol_live = Live::open(&f.base, &f.carol().await.expose_secret()).await;
+    let carols = Spec {
+        participants: Some(&[CAROL.as_bytes()]),
+        ..Spec::default()
+    };
+    let (group_info, tree, carol_room) = group(&f.hub, &carol, carols);
+    let created = f
+        .create(&mut carol_live, &group_info, &tree, &carol_room)
+        .await;
+    assert!(
+        matches!(created, Ok(AckResult::CreateRoom { .. })),
+        "carol is not limited by alice's rooms: {created:?}"
+    );
+
+    // alice shares a room with carol: it no longer counts, and the cap
+    // grows by one, so two more fit and a third does not.
+    let (shared, mut member) = first.unwrap();
+    add_carol(&f, &mut live, &alice, &mut member, &shared).await;
+    for _ in 0..2 {
+        let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+        let created = f.create(&mut live, &group_info, &tree, &room_id).await;
+        assert!(
+            matches!(created, Ok(AckResult::CreateRoom { .. })),
+            "{created:?}"
+        );
+    }
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let refused = f
+        .create(&mut live, &group_info, &tree, &room_id)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "overQuota", "{refused:?}");
+}
+
 /// `identity` encrypts `data` with a `frank_aad` item over it
 /// (protocol-07 §5.4.1.1).
 fn franked(identity: &Identity, member: &mut Member, data: &[u8]) -> Vec<u8> {
