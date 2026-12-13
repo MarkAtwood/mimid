@@ -323,6 +323,33 @@ mod tests {
         );
     }
 
+    /// [`Member::delete`] given another owner's identity fails with
+    /// `WrongIdentity` and deletes nothing: neither that owner's state of
+    /// the same group, which the identity's store would reach, nor the
+    /// member's own (bead mimid-hehk.16).
+    #[test]
+    fn delete_with_another_identity_deletes_nothing() {
+        let db = TempDb::new("delete-wrong-identity");
+        let group_id = b"one-room-two-owners";
+        let alice = Identity::generate(b"alice", db.store_for(b"alice")).unwrap();
+        let bob = Identity::generate(b"bob", db.store_for(b"bob")).unwrap();
+        let alice_group = Member::create(&alice, group_id, &[], &[]).unwrap();
+        let bob_group = Member::create(&bob, group_id, &[], &[]).unwrap();
+        let bob_epoch = bob_group.epoch_authenticator().to_vec();
+        drop(bob_group);
+
+        let result = alice_group.delete(&bob);
+        assert!(
+            matches!(result, Err(crate::member::MemberError::WrongIdentity)),
+            "{result:?}"
+        );
+        assert_eq!(
+            Member::load(&bob, group_id).unwrap().epoch_authenticator(),
+            bob_epoch
+        );
+        assert!(Member::load(&alice, group_id).is_ok());
+    }
+
     /// [`Store::group_ids`] lists each group of its owner once, whatever
     /// the number of rows OpenMLS keeps for it, none of another owner's,
     /// and not a group once it is deleted.

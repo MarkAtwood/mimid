@@ -2621,9 +2621,14 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberError::Merge`] if the store fails; part of the state
-    /// may then remain.
+    /// Returns [`MemberError::WrongIdentity`] if `identity` does not own
+    /// this member's leaf, and deletes nothing: the state is reached
+    /// through `identity`'s store by group ID alone, so another identity's
+    /// would be that identity's own state of the same group, lost for
+    /// good (bead mimid-hehk.16). Returns [`MemberError::Merge`] if the
+    /// store fails; part of the state may then remain.
     pub fn delete(mut self, identity: &Identity) -> Result<(), MemberError> {
+        self.check_identity(identity)?;
         self.group
             .delete(identity.provider().storage())
             .map_err(|e| MemberError::Merge(e.into()))
