@@ -64,6 +64,14 @@ pub struct InsertOptions {
     /// The most clients (bound signature keys) the user may have, if
     /// limited (docs/design/binary-live-stream.md §4.2 `maxClients`).
     pub max_clients: Option<u64>,
+    /// The time, in seconds since the UNIX epoch, from which a stored
+    /// KeyPackage whose `not_after` is before it is expired: the user's
+    /// expired ones are then deleted in the same transaction, before the
+    /// count against `max_key_packages` (bead mimid-hehk.312). `None`
+    /// treats none as expired.
+    /// [`crate::follower::key_packages::KeyPackages`] always sets it from
+    /// its clock.
+    pub expired_before: Option<u64>,
 }
 
 /// A stored KeyPackage.
@@ -217,6 +225,9 @@ impl Store {
                     .await?;
             }
         }
+        if let Some(before) = options.expired_before {
+            expire_key_packages(&mut tx, before, Some(key_package.user_uri), i64::MAX).await?;
+        }
         if let Some(maximum) = options.max_key_packages {
             let stored: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM key_package kp JOIN client c \
@@ -261,8 +272,8 @@ impl Store {
         )
     }
 
-    /// Every stored KeyPackage of `user_uri`'s clients, expired ones
-    /// included, ordered by client, then one-time before last-resort, then
+    /// Every stored KeyPackage of `user_uri`'s clients, expired ones not
+    /// yet deleted included, ordered by client, then one-time before last-resort, then
     /// soonest `not_after` first.
     ///
     /// # Errors
@@ -426,6 +437,31 @@ impl Store {
 }
 
 impl Store {
+    /// Deletes at most `batch` KeyPackages, of any user, whose `not_after`
+    /// is before `before` (seconds since the UNIX epoch), which no claim
+    /// may hand out any more (bead mimid-hehk.312). Returns the users who
+    /// lost one, each once, in order.
+    ///
+    /// A deleted KeyPackage's lifetime still counts as a KeyPackage record
+    /// for [`Store::unbind_idle_clients`]: its client's activity time is
+    /// moved to the end of its `not_after` second if that is later.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `before` or `batch` exceeds
+    /// `i64::MAX`, and [`StoreError::Sqlx`] if a query fails; nothing is
+    /// deleted then.
+    pub async fn delete_expired_key_packages(
+        &self,
+        before: u64,
+        batch: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let users = expire_key_packages(&mut tx, before, None, to_sql_int(batch)?).await?;
+        tx.commit().await?;
+        Ok(users)
+    }
+
     /// `user_uri`'s KeyPackage state: the highest number of the change
     /// log among the user's rows, or 0 (findings log F9). The log keeps
     /// only that row per user (migration 0028; bead
@@ -443,6 +479,53 @@ impl Store {
         .await?;
         from_sql_int(modseq)
     }
+}
+
+/// Deletes at most `limit` KeyPackages whose `not_after` is before
+/// `before`, of `user_uri` or of every user, in `tx`; returns their users,
+/// each once, in order. Each one's lifetime is first recorded as its
+/// client's activity, as [`Store::delete_expired_key_packages`] says.
+async fn expire_key_packages(
+    tx: &mut sqlx::SqliteConnection,
+    before: u64,
+    user_uri: Option<&str>,
+    limit: i64,
+) -> Result<Vec<String>, StoreError> {
+    let expired: Vec<(Vec<u8>, String, i64, String)> = sqlx::query_as(
+        "SELECT kp.ref, kp.client_id, kp.not_after, c.user_uri \
+         FROM key_package kp JOIN client c ON c.client_id = kp.client_id \
+         WHERE kp.not_after < ?1 AND (?2 IS NULL OR c.user_uri = ?2) \
+         ORDER BY c.user_uri, kp.ref LIMIT ?3",
+    )
+    .bind(to_sql_int(before)?)
+    .bind(user_uri)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut users: Vec<String> = Vec::new();
+    for (reference, client_id, not_after, user) in expired {
+        // The idle rule asks for a KeyPackage whose not_after is in the
+        // period; the end of its last millisecond keeps that answer.
+        let lasted_ms = not_after.saturating_mul(1_000).saturating_add(999);
+        sqlx::query(
+            "UPDATE client SET last_active_ms = MAX(COALESCE(last_active_ms, 0), ?) \
+             WHERE client_id = ?",
+        )
+        .bind(lasted_ms)
+        .bind(&client_id)
+        .execute(&mut *tx)
+        .await?;
+        // The trigger logs the deletion, so the user's KeyPackage state
+        // moves.
+        sqlx::query("DELETE FROM key_package WHERE ref = ?")
+            .bind(&reference)
+            .execute(&mut *tx)
+            .await?;
+        if users.last() != Some(&user) {
+            users.push(user);
+        }
+    }
+    Ok(users)
 }
 
 #[cfg(test)]
@@ -725,6 +808,111 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// Bead mimid-hehk.312: the sweep deletes expired KeyPackages a batch
+    /// at a time, leaves the unexpired ones, moves the owner's KeyPackage
+    /// state, and records each one's lifetime as its client's activity.
+    #[tokio::test]
+    async fn expired_key_packages_are_deleted_in_batches() {
+        let (_dir, store) = open().await;
+        let bob = "mimi://b.example/u/bob";
+        for reference in [&b"r1"[..], b"r2"] {
+            store
+                .insert_key_package(&new("c1", reference, false))
+                .await
+                .unwrap();
+        }
+        store
+            .insert_key_package(&NewKeyPackage {
+                not_after: 3_000,
+                ..new("c1", b"r3", false)
+            })
+            .await
+            .unwrap();
+        let state = store.key_package_modseq(bob).await.unwrap();
+        // not_after 2_000 is expired from 2_001 on, not at 2_000.
+        assert!(
+            store
+                .delete_expired_key_packages(2_000, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.delete_expired_key_packages(2_001, 1).await.unwrap(),
+            [bob]
+        );
+        assert_eq!(
+            store.delete_expired_key_packages(2_001, 10).await.unwrap(),
+            [bob]
+        );
+        assert!(
+            store
+                .delete_expired_key_packages(2_001, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let left: Vec<_> = store
+            .key_packages_of_user(bob)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|kp| kp.reference)
+            .collect();
+        assert_eq!(left, [b"r3".to_vec()]);
+        assert!(store.key_package_modseq(bob).await.unwrap() > state);
+        let active: Option<i64> =
+            sqlx::query_scalar("SELECT last_active_ms FROM client WHERE client_id = 'c1'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(active, Some(2_000_999));
+    }
+
+    /// Bead mimid-hehk.312: with `expired_before`, the user's expired
+    /// KeyPackages are deleted before the quota is counted.
+    #[tokio::test]
+    async fn expired_key_packages_do_not_count_toward_the_quota() {
+        let (_dir, store) = open().await;
+        let quota = InsertOptions {
+            max_key_packages: Some(1),
+            ..InsertOptions::default()
+        };
+        let insert = |reference: &'static [u8], options| {
+            let store = &store;
+            async move {
+                store
+                    .insert_key_package_with(
+                        &NewKeyPackage {
+                            not_after: 9_000,
+                            ..new("c1", reference, false)
+                        },
+                        options,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        store
+            .insert_key_package(&new("c1", b"old", false))
+            .await
+            .unwrap();
+        assert_eq!(insert(b"r1", quota).await, KeyPackageInsert::OverQuota);
+        let later = InsertOptions {
+            expired_before: Some(2_001),
+            ..quota
+        };
+        assert_eq!(insert(b"r1", later).await, KeyPackageInsert::Inserted);
+        let left: Vec<_> = store
+            .key_packages_of_user("mimi://b.example/u/bob")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|kp| kp.reference)
+            .collect();
+        assert_eq!(left, [b"r1".to_vec()]);
     }
 
     async fn change_rows(store: &Store, user_uri: &str) -> Vec<i64> {

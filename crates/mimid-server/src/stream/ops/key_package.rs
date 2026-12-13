@@ -136,6 +136,8 @@ pub(crate) async fn create_one(
         replace_last_resort: true,
         max_key_packages: Some(max_key_packages),
         max_clients: key_packages.max_clients(),
+        // Set from the clock by `upload_key_package_with`.
+        expired_before: None,
     };
     match key_packages
         .upload_key_package_with(caller.user(), bytes, options)
