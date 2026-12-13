@@ -55,7 +55,24 @@ struct Fixture {
     alice: BearerToken,
     bob: BearerToken,
     follower: Arc<Follower>,
+    store: Store,
 }
+
+/// Binds `count` spare clients to `user`, so that a test holding more
+/// live connections than an account with no bound client may (bead
+/// mimid-hehk.299: two per bound client, plus two) keeps them all.
+async fn bind_spare_clients(store: &Store, user: &str, count: usize) {
+    for i in 0..count {
+        let id = format!("{SPARE_CLIENT}{i}");
+        store
+            .bind_client(user, &id, id.as_bytes(), None)
+            .await
+            .unwrap();
+    }
+}
+
+/// The client ID prefix of [`bind_spare_clients`].
+const SPARE_CLIENT: &str = "mimi://a.example/d/spare-client-";
 
 async fn fixture() -> Fixture {
     fixture_with(BTreeMap::new()).await
@@ -119,7 +136,7 @@ async fn fixture_with(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
     let listener = Listener::bind().await;
     let app = stream::router(
         &BaseUrl::try_from(listener.base.clone()).unwrap(),
-        store,
+        store.clone(),
         hub,
         Arc::clone(&follower),
         StreamOptions::default(),
@@ -134,6 +151,7 @@ async fn fixture_with(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
         alice,
         bob,
         follower,
+        store,
     }
 }
 
@@ -497,6 +515,8 @@ async fn a_peer_that_does_not_know_the_user_is_invalid_properties() {
 async fn every_consent_change_section_7_names_is_pushed() {
     let (peers, _seen) = peer(StatusCode::ACCEPTED).await;
     let f = fixture_with(peers).await;
+    // `live` and five watchers.
+    bind_spare_clients(&f.store, ALICE, 2).await;
     let mut live = f.open(&f.alice).await;
     let watch = || async {
         let mut watcher = f.open(&f.alice).await;

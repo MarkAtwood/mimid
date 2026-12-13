@@ -466,6 +466,24 @@ its own hello (Section 4.3), authentication (Section 4.4), request
 (Section 13). A provider MUST accept such a connection and answer it
 as it answers any other.
 
+A provider MAY cap the number of connections one account holds at
+once, so that one account (a stolen token used from many networks, a
+client that leaks connections) cannot raise every other account's cost
+or the provider's memory. A provider that does MUST take the new
+connection and close the account's oldest one, never refuse the new
+hello: a device that reconnects from a new network must not be locked
+out by its own connection on the old one, which the keepalive (Section
+13) has not yet found dead. It closes the oldest with a
+connection-level `Error` `rateLimited`, with `retryAfter` and a
+`detail` naming the connection cap. A client that receives it SHOULD
+wait `retryAfter` before it opens a connection again (Section 5.6);
+mimid's agent does not yet, and reopens as after any lost connection
+(Appendix B).
+mimid caps an account at two connections per client bound to its user
+(the subscribed and the bulk connection below), plus one more device's
+two, computed at each hello from the clients bound then (Appendix B;
+bead mimid-hehk.299).
+
 A connection need not subscribe. One that never sends `Subscribe`
 receives no `Deliver`, `Position` or `Changed` (Sections 6.3, 7), and
 its requests are answered as on a subscribed connection, except
@@ -628,7 +646,7 @@ The stream's own codes (INVENTED, NOT FROM SPEC):
 | `unauthorized` | The token does not authenticate an account, or no longer does |
 | `cannotResume` | The provider cannot resume from the position given (Section 6.5) |
 | `tooLarge` | A frame over a limit of Section 3.5, without `id`; or, with `id`, a KeyPackage over `maxMlsObjectSize` (Section 9.1), a blob over the provider's limit (Section 12.1), or a room's GroupInfo and ratchet tree too large for the hub to send (Section 8.9) |
-| `rateLimited` | Too many outstanding requests, or an account limit (Section 5.6) |
+| `rateLimited` | Too many outstanding requests, or an account limit (Section 5.6); without `id`, the account's oldest connection closed for a newer one past the account's connection cap (Section 4.6) |
 | `serverFail` | The provider failed. The request may have had an effect. |
 
 Codes named after RFC 8620 and the provider's checks:
@@ -2380,8 +2398,9 @@ notice-type = "Chat" / "KeyPackage" / "Consent" / "Client" / tstr
   all closes the connection.
 - **Denial of service.** The provider bounds the requests outstanding
   per connection (Section 5.1), the time to the hello (Section 4.3),
-  the uploads per account, and the key material requests per account
-  (Section 5.6). The keepalive (Section 13) closes connections whose
+  the uploads per account, the key material requests per account
+  (Section 5.6), and may bound the connections per account (Section
+  4.6). The keepalive (Section 13) closes connections whose
   far end is gone.
 - **The keepalive asserts little.** A Pong proves the far end's read
   loop is turning, not that the provider can serve requests (Section
@@ -2674,6 +2693,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | CBOR nesting depth | 16 | decision mimid-1wgh.76 |
 | CBOR items in one frame (Section 3.3; `cbor::MAX_ITEMS`) | 2^20 (1 048 576), every array element, map key and map value counted, a frame past it refused as one that does not decode (Section 3.3): a decoded tree of at most about 32 MiB. The largest legitimate frames are far under it except a `ListChats` or `ListConsent` answer of more than about 70 000 entries | bead mimid-hehk.277 |
 | Outstanding requests | 16 per connection | decision mimid-1wgh.78 |
+| Connections per account (Section 4.6) | 2 per client bound to the account's user, plus 2 (`ACCOUNT_CONNECTION_SLACK`: a device not yet bound), counted at each hello; past it the oldest is closed with `rateLimited` and a `retryAfter` drawn from `[retry_after_s, 2 × retry_after_s)` of `[admission]`. An account's requests waiting for its places are capped at that number × 16 (the outstanding requests per connection) unless `[admission] account_waiting` sets a number | bead mimid-hehk.299 (Mark, 2026-12-12: option B) |
 | Hello deadline | 10 s | decision mimid-1wgh.73 |
 | Client request timeout | 30 s (mimid's agent); for `Subscribe`, 30 s with no `Deliver` (Section 6.2); a late answer to a request that timed out is dropped, the connection kept | bead mimid-hehk.138 |
 | Idle period of the agent's connection for attachments | 30 s (mimid's agent; Section 4.6) | decision mimid-1wgh.184 |

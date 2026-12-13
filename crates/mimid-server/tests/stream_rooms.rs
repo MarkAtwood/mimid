@@ -792,6 +792,14 @@ async fn a_second_client_fetches_the_group_info() {
 async fn every_chat_change_section_7_names_is_pushed() {
     let f = fixture().await;
     let alice = f.alice(true).await;
+    // `live` and five watchers: two spare clients bound, so that the
+    // account's connection cap (bead mimid-hehk.299) keeps them all.
+    for spare in ["mimi://a.example/d/spare-0", "mimi://a.example/d/spare-1"] {
+        f.store
+            .bind_client(ALICE, spare, spare.as_bytes(), None)
+            .await
+            .unwrap();
+    }
     let mut live = f.live().await;
     let watch = || async {
         let mut watcher = f.live().await;
@@ -889,7 +897,7 @@ async fn every_chat_change_section_7_names_is_pushed() {
 async fn an_account_over_its_queue_is_rate_limited_and_another_is_not() {
     let accounts = Arc::new(Accounts::new(AdmissionLimits {
         account_in_flight: 1,
-        account_waiting: 1,
+        account_waiting: Some(1),
         ..AdmissionLimits::default()
     }));
     let mut options = StreamOptions::default();

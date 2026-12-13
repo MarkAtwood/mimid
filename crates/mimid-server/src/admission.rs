@@ -48,6 +48,15 @@
 //! penalty box for accounts: mimid's agents back off with jitter, and a
 //! client that does not is held to its few places anyway.
 //!
+//! An account also holds at most [`account_connection_cap`] live
+//! connections, computed at each hello from the clients bound to its
+//! user ([`Accounts::open_connection`]; bead mimid-hehk.299): past it
+//! the account's oldest connection is told to close, never the new one,
+//! so a device reconnecting from a new network is not locked out by its
+//! stale connection on the old. Its waiting requests are capped at that
+//! number of connections' worth ([`Accounts::account_waiting`]), which
+//! is all its connections could have outstanding.
+//!
 //! # The penalty box
 //!
 //! A peer told to come back after a time and coming back sooner is in
@@ -82,6 +91,9 @@
 //!
 //! # Limitations
 //!
+//! - An account's connection cap is computed at each hello: a client
+//!   unbound meanwhile lowers it only at the next one, which then closes
+//!   as many of the oldest as it takes.
 //! - The state lives in memory: a restart forgets it.
 //! - A peer's queue is per authenticated `From` domain. A request whose
 //!   `From` header is missing or malformed is not counted; it is refused
@@ -103,7 +115,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// The delay target: how long a request may wait for admission before
 /// the wait counts as standing queue. INVENTED, NOT FROM SPEC (decision
@@ -137,13 +149,26 @@ pub const DEFAULT_ROOM_WAITING: usize = 1_024;
 /// of the store writer.
 pub const DEFAULT_ACCOUNT_IN_FLIGHT: usize = 8;
 
-/// The most requests of one local account waiting at once, past which
-/// one is refused whatever the delay. Each holds its decoded operation,
-/// at most `mimid_live::MAX_REQUEST_BYTES`; one connection has at most
-/// `mimid_live::MAX_OUTSTANDING` (16) requests running, so this is
-/// sixteen connections' worth. INVENTED, NOT FROM SPEC (bead
-/// mimid-1wgh.6.95).
-pub const DEFAULT_ACCOUNT_WAITING: usize = 256;
+/// The live connections one local account may hold beyond two per
+/// bound client ([`account_connection_cap`]; bead mimid-hehk.299).
+/// INVENTED, NOT FROM SPEC: one more device's pair, so that a device not
+/// yet bound (it binds at its first `PublishKeyPackage`) can open its
+/// subscribed and its bulk connection, an account with no bound client
+/// among them.
+pub const ACCOUNT_CONNECTION_SLACK: usize = 2;
+
+/// The most live connections a local account with `bound_clients` bound
+/// clients may hold at once: a subscribed and a bulk connection per
+/// client (decision mimid-1wgh.184), plus [`ACCOUNT_CONNECTION_SLACK`].
+/// Computed at each hello from the clients bound then (bead
+/// mimid-hehk.299).
+#[must_use]
+pub fn account_connection_cap(bound_clients: u64) -> usize {
+    usize::try_from(bound_clients)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(2)
+        .saturating_add(ACCOUNT_CONNECTION_SLACK)
+}
 
 /// The least `Retry-After` given, in seconds; the one given is drawn from
 /// `[retry_after_s, 2 × retry_after_s]`. INVENTED, NOT FROM SPEC
@@ -185,8 +210,11 @@ pub struct AdmissionLimits {
     pub room_waiting: usize,
     /// [`DEFAULT_ACCOUNT_IN_FLIGHT`].
     pub account_in_flight: usize,
-    /// [`DEFAULT_ACCOUNT_WAITING`].
-    pub account_waiting: usize,
+    /// The most requests of one local account waiting at once, past
+    /// which one is refused whatever the delay; `None` (the default) for
+    /// [`Accounts::account_waiting`]'s computed ceiling (bead
+    /// mimid-hehk.299).
+    pub account_waiting: Option<usize>,
     /// [`DEFAULT_RETRY_AFTER_S`].
     pub retry_after_s: u64,
 }
@@ -200,7 +228,7 @@ impl Default for AdmissionLimits {
             peer_waiting: DEFAULT_PEER_WAITING,
             room_waiting: DEFAULT_ROOM_WAITING,
             account_in_flight: DEFAULT_ACCOUNT_IN_FLIGHT,
-            account_waiting: DEFAULT_ACCOUNT_WAITING,
+            account_waiting: None,
             retry_after_s: DEFAULT_RETRY_AFTER_S,
         }
     }
@@ -737,13 +765,60 @@ impl Peers {
 
 /// The local accounts' admission on the live stream (bead
 /// mimid-1wgh.6.95; see the module documentation): a queue per account,
-/// no penalty box.
+/// no penalty box, and the account's live connections.
 pub struct Accounts {
     limits: AdmissionLimits,
     /// `[admission.accounts]`: places by user URI, for an account that
     /// needs more (or fewer) than [`AdmissionLimits::account_in_flight`].
     places_by_user: BTreeMap<String, usize>,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
+    /// The open live connections, by account id; an account's entry goes
+    /// when its last connection does.
+    live: Mutex<HashMap<String, Live>>,
+}
+
+/// One account's open live connections.
+#[derive(Debug, Default)]
+struct Live {
+    /// The id the next connection gets: ids rise, so the smallest open is
+    /// the oldest.
+    next: u64,
+    /// The cap computed at the latest hello.
+    cap: usize,
+    /// Each open connection's signal to close, by id.
+    open: BTreeMap<u64, oneshot::Sender<()>>,
+}
+
+/// A live connection counted in its account's cap
+/// ([`Accounts::open_connection`]); dropping it uncounts it.
+#[derive(Debug)]
+pub struct LiveConnection {
+    accounts: Arc<Accounts>,
+    account_id: String,
+    id: u64,
+    closed: oneshot::Receiver<()>,
+}
+
+impl LiveConnection {
+    /// Resolves once a newer connection of the account, past its cap,
+    /// took this one's place: the connection is then to close. Not to be
+    /// awaited again once it has resolved.
+    pub async fn superseded(&mut self) {
+        // The sender goes only by being sent on, or with `Accounts`.
+        let _ = (&mut self.closed).await;
+    }
+}
+
+impl Drop for LiveConnection {
+    fn drop(&mut self) {
+        let mut live = self.accounts.live();
+        if let Some(account) = live.get_mut(&self.account_id) {
+            account.open.remove(&self.id);
+            if account.open.is_empty() {
+                live.remove(&self.account_id);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for Accounts {
@@ -763,7 +838,67 @@ impl Accounts {
             limits,
             places_by_user: BTreeMap::new(),
             gates: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn live(&self) -> std::sync::MutexGuard<'_, HashMap<String, Live>> {
+        // Each change under the lock is one insert or remove.
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts a new live connection of the account `account_id`, whose
+    /// user has `bound_clients` clients bound, and, while the account
+    /// then holds more than [`account_connection_cap`] of
+    /// `bound_clients`, tells its oldest to close
+    /// ([`LiveConnection::superseded`]): never the new one, since the cap
+    /// is at least [`ACCOUNT_CONNECTION_SLACK`]. Returns how many it told.
+    pub fn open_connection(
+        self: &Arc<Self>,
+        account_id: &str,
+        bound_clients: u64,
+    ) -> (LiveConnection, usize) {
+        let cap = account_connection_cap(bound_clients);
+        let (close, closed) = oneshot::channel();
+        let mut live = self.live();
+        let account = live.entry(account_id.to_owned()).or_default();
+        account.cap = cap;
+        let id = account.next;
+        account.next += 1;
+        account.open.insert(id, close);
+        let mut superseded = 0;
+        while account.open.len() > cap {
+            if let Some((_, oldest)) = account.open.pop_first() {
+                // Gone already if that connection is closing anyway.
+                let _ = oldest.send(());
+                superseded += 1;
+            }
+        }
+        drop(live);
+        (
+            LiveConnection {
+                accounts: Arc::clone(self),
+                account_id: account_id.to_owned(),
+                id,
+                closed,
+            },
+            superseded,
+        )
+    }
+
+    /// The most requests of `account_id` waiting at once:
+    /// [`AdmissionLimits::account_waiting`] if set, else the account's
+    /// connection cap at its latest hello times
+    /// `mimid_live::MAX_OUTSTANDING`, the requests each of its
+    /// connections may have outstanding (bead mimid-hehk.299).
+    #[must_use]
+    pub fn account_waiting(&self, account_id: &str) -> usize {
+        self.limits.account_waiting.unwrap_or_else(|| {
+            self.live()
+                .get(account_id)
+                .map_or(ACCOUNT_CONNECTION_SLACK, |live| live.cap)
+                .saturating_mul(mimid_live::MAX_OUTSTANDING)
+        })
     }
 
     /// The same, giving the account of each user URI in `places` that
@@ -793,7 +928,8 @@ impl Accounts {
                 .unwrap_or(self.limits.account_in_flight)
                 .max(1)
         });
-        gate.enter(self.limits.account_waiting, &self.limits).await
+        gate.enter(self.account_waiting(account_id), &self.limits)
+            .await
     }
 }
 
@@ -863,7 +999,7 @@ mod tests {
 
         let accounts = Accounts::new(AdmissionLimits {
             account_in_flight: 1,
-            account_waiting: 1,
+            account_waiting: Some(1),
             ..AdmissionLimits::default()
         })
         .with_places_by_user(BTreeMap::from([("mimi://a.example/u/bot".to_owned(), 3)]));
@@ -895,6 +1031,74 @@ mod tests {
         waiting.await.unwrap();
     }
 
+    /// Bead mimid-hehk.299: an account's connections past its cap tell
+    /// the oldest to close, never the newest; another account's are not
+    /// touched; the cap follows the bound clients at each hello; a closed
+    /// connection is uncounted, and the account forgotten with its last.
+    #[tokio::test]
+    async fn past_its_connection_cap_an_account_closes_its_oldest() {
+        let accounts = Arc::new(Accounts::new(AdmissionLimits::default()));
+        let cap = account_connection_cap(1);
+        assert_eq!(cap, 2 + ACCOUNT_CONNECTION_SLACK);
+        let mut open: Vec<LiveConnection> = (0..cap)
+            .map(|_| {
+                let (connection, superseded) = accounts.open_connection("A", 1);
+                assert_eq!(superseded, 0);
+                connection
+            })
+            .collect();
+        let (other, superseded) = accounts.open_connection("B", 0);
+        assert_eq!(superseded, 0);
+        let (newest, superseded) = accounts.open_connection("A", 1);
+        assert_eq!(superseded, 1);
+        open[0].superseded().await;
+        let told = |connection: &mut LiveConnection| connection.closed.try_recv().is_ok();
+        assert!(open[1..].iter_mut().all(|c| !told(c)), "only the oldest");
+        let mut newest = newest;
+        let mut other = other;
+        assert!(!told(&mut newest) && !told(&mut other));
+        // A second bound client: two more fit.
+        drop(open.remove(0));
+        open.push(newest);
+        for _ in 0..2 {
+            let (connection, superseded) = accounts.open_connection("A", 2);
+            assert_eq!(superseded, 0);
+            open.push(connection);
+        }
+        // Back to none bound: the next hello leaves the newest
+        // `account_connection_cap(0)`, telling the rest.
+        let (last, superseded) = accounts.open_connection("A", 0);
+        assert_eq!(superseded, open.len() + 1 - account_connection_cap(0));
+        drop((open, last, other));
+        assert!(accounts.live().is_empty(), "nothing left behind");
+    }
+
+    /// Bead mimid-hehk.299: the waiting ceiling is the account's
+    /// connection cap at its latest hello times `MAX_OUTSTANDING`, unless
+    /// `account_waiting` sets one.
+    #[test]
+    fn the_waiting_ceiling_follows_the_connection_cap() {
+        let accounts = Arc::new(Accounts::new(AdmissionLimits::default()));
+        let outstanding = mimid_live::MAX_OUTSTANDING;
+        assert_eq!(
+            accounts.account_waiting("A"),
+            ACCOUNT_CONNECTION_SLACK * outstanding
+        );
+        let (_first, _) = accounts.open_connection("A", 3);
+        assert_eq!(accounts.account_waiting("A"), (3 * 2 + 2) * outstanding);
+        let (_second, _) = accounts.open_connection("A", 5);
+        assert_eq!(accounts.account_waiting("A"), (5 * 2 + 2) * outstanding);
+        assert_eq!(
+            accounts.account_waiting("B"),
+            ACCOUNT_CONNECTION_SLACK * outstanding
+        );
+        let set = Accounts::new(AdmissionLimits {
+            account_waiting: Some(7),
+            ..AdmissionLimits::default()
+        });
+        assert_eq!(set.account_waiting("A"), 7);
+    }
+
     /// Bead mimid-1wgh.6.95: a burst of one account's requests, many more
     /// than its places, queues and is taken as places free up.
     #[tokio::test]
@@ -903,6 +1107,8 @@ mod tests {
             account_in_flight: 2,
             ..AdmissionLimits::default()
         }));
+        // One bound client: 4 connections' worth of waiting, the 64.
+        let (_live, _) = accounts.open_connection("A", 1);
         let tasks: Vec<_> = (0..64)
             .map(|_| {
                 let accounts = Arc::clone(&accounts);

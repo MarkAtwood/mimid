@@ -1037,7 +1037,7 @@ async fn survive_flooding_local_user() {
         ),
         // The flooder's tasks all wait; the ceiling is not what is
         // measured.
-        account_waiting: 1 << 20,
+        account_waiting: Some(1 << 20),
         ..AdmissionLimits::default()
     }));
     let mut quiet = load_rooms(&rig.hub, QUIET_ROOMS, "q").await;

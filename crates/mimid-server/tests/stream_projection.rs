@@ -1008,6 +1008,12 @@ async fn stored_messages_reach_every_subscriber_without_a_later_write() {
         }));
     }
 
+    // Four connections of alice's: one client bound, so that the
+    // account's connection cap (bead mimid-hehk.299) keeps them all.
+    f.store
+        .bind_client(ALICE, "mimi://a.example/d/spare-0", b"spare-0", None)
+        .await
+        .unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let mut pressure = Vec::new();
     for _ in 0..PRESSURE {
