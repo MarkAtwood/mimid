@@ -76,6 +76,14 @@
 //!   front end cannot be told one happened, and the room is left
 //!   joined, blocking being neither leaving nor anything MIMI can say
 //!   (bead mimid-1wgh.155).
+//! - A full invite list keeps the invites of anyone with a person
+//!   record that is not blocked over a stranger's (bead mimid-hehk.324):
+//!   anyone the user has ever shared a room with, but also anyone named
+//!   on another device through the self room or added by hand
+//!   ([`Store::add_person`]), neither of whom need have shared one. A
+//!   forgotten person ([`Store::forget_person`]) is a stranger again.
+//!   The person records have no bound of their own: they grow with the
+//!   rooms the user is in.
 //! - Blocks and contact names reach the user's other devices only
 //!   through the self room, with `[self_room] enabled` on each
 //!   ([`self_state`]; docs/design/self-room.md), and read positions only

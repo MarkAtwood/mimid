@@ -791,3 +791,53 @@ async fn a_full_list_of_contacts_invites_refuses_the_newest() {
     let numbers: Vec<u64> = bob.invites().iter().map(|invite| invite.number).collect();
     assert_eq!(numbers, listed, "no contact's invite was evicted");
 }
+
+/// Bead mimid-hehk.324 (Mark 2026-12-13): a contact is anyone the user
+/// has ever shared a room with, which the agent, knowing only the rooms
+/// of now, learns from `Agent::set_contacts`. alice shares no room with
+/// bob here; her invite is the oldest pending, the rest are Welcomes no
+/// group has, whose inviter cannot be read. Given alice as a contact, a
+/// new invite past the limit evicts the oldest of the others and keeps
+/// hers; without, hers would be the one evicted (as the test above shows
+/// for mallory). Oracle: bob's invites and the Problem's text.
+#[tokio::test]
+async fn a_contact_the_caller_names_keeps_her_invite_without_a_shared_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    bob.publish_key_packages(2).await.unwrap();
+    let room = alice.host_room(&HostOptions::named("hers")).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let hers = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    let mut bob = fill_invites_by_hand(&server, dir.path(), bob, None).await;
+    let oldest_other = bob
+        .invites()
+        .iter()
+        .map(|invite| invite.number)
+        .filter(|number| *number != hers)
+        .min()
+        .unwrap();
+    bob.set_contacts([ALICE.to_owned()]);
+
+    let events = one_more_invite(&server, &mut alice, &mut bob, "past-limit").await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Problem { description, .. }
+                if description.starts_with(&format!("invite {oldest_other} was dropped"))
+        )),
+        "{events:?}"
+    );
+    let numbers: Vec<u64> = bob.invites().iter().map(|invite| invite.number).collect();
+    assert_eq!(numbers.len(), MAX_PENDING_INVITES);
+    assert!(
+        numbers.contains(&hers),
+        "alice's invite was kept: {numbers:?}"
+    );
+    assert!(!numbers.contains(&oldest_other), "{numbers:?}");
+}

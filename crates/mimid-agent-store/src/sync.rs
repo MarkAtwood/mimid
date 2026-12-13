@@ -53,7 +53,10 @@
 //!   person's did:webvh DID and client count are set again whenever an
 //!   active room's epoch moves ([`Store::sync`]), from each room's leaves
 //!   as of its epoch, read again only for a room whose epoch moved
-//!   ([`leaves`]).
+//!   ([`leaves`]). The users of the records not blocked are the agent's
+//!   contacts (`Agent::set_contacts`), set at the start of each sync:
+//!   a full invite list keeps their invites over a stranger's (bead
+//!   mimid-hehk.324).
 //! - **Messages**: a received message is stored once per room and
 //!   reference octets, with its first MIMI message ID; a reply resolves
 //!   within the room, to any version. Edits and retractions change the
@@ -358,6 +361,19 @@ impl Store {
         if let Some(chats) = chats {
             agent.set_chats(chats);
         }
+        // Whose invites a full invite list keeps over a stranger's: anyone
+        // the user has ever shared a room with, which the person records
+        // keep after the rooms are left, until the user forgets them (Mark
+        // 2026-12-13, bead mimid-hehk.324). A blocked person is none.
+        // ponytail: the set is copied at every sync, O(people); past
+        // that, hand the agent a lookup into the records instead.
+        agent.set_contacts(
+            self.state()
+                .people
+                .values()
+                .filter(|person| !person.blocked)
+                .map(|person| person.user.clone()),
+        );
         let mut changes = Vec::new();
         self.expire_bans(&mut agent, &mut changes, &mut report.problems)
             .await;

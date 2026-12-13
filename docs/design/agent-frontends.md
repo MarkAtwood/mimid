@@ -34,10 +34,14 @@ the agent's whole plaintext layer, written in JMAP terms.
   (sync.rs:204-253). Refused invites stay pending in the agent, with no
   JMAP object (crates/mimid-agent-jmap/src/lib.rs:177-178). The agent
   keeps at most `MAX_PENDING_INVITES` (32); past it a new invite evicts
-  the oldest pending one from a non-contact (an inviter in no room the
-  user is in), with an `Event::Problem` naming it, and is refused only
-  when every pending invite is a contact's (beads mimid-hehk.8,
-  mimid-hehk.318). Consent
+  the oldest pending one from a non-contact, with an `Event::Problem`
+  naming it, and is refused only when every pending invite is a
+  contact's (beads mimid-hehk.8, mimid-hehk.318). A contact is anyone
+  the user has ever shared a room with (Mark 2026-12-13, bead
+  mimid-hehk.324): a user in a room the device is in now, or one with
+  a person record that is not blocked, which a shared room makes and
+  which stays after the room is left, until the user forgets them;
+  each sync hands that set to the agent (`Agent::set_contacts`). Consent
   decisions have no JMAP method at all
   (crates/mimid-agent/src/lib.rs:97-100).
 - **New devices.** `Agent::join_own_rooms` runs at each sync
