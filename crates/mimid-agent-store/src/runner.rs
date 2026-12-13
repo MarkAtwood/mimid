@@ -8,8 +8,12 @@
 //!   write of a front end, the server's push) or after
 //!   [`RunnerOptions::sync_interval`] without a wake-up. Before each sync
 //!   it runs the caller's [`BeforeSync`] hook, if any; after it, it hands
-//!   the outcome to the caller's [`AfterSync`] hook, if any, and tops the
-//!   KeyPackages up ([`Store::top_up_key_packages`]): it lists them only
+//!   the outcome to the caller's [`AfterSync`] hook, if any, destroys at
+//!   the provider the KeyPackages that would expire before the next
+//!   round and an adder's clock skew
+//!   ([`Store::retire_expiring_key_packages`]; bead mimid-hehk.320), and
+//!   tops the KeyPackages up ([`Store::top_up_key_packages`]), which
+//!   replaces them: it lists them only
 //!   when the provider's notice says they changed or the last top-up
 //!   ended short, and publishes without the agent's lock. When the sync
 //!   succeeded it then deletes the private keys of KeyPackages whose
@@ -58,6 +62,12 @@
 //!   blocks holds the next sync up.
 //! - Nothing here watches the state lock or takes an account over; that
 //!   is the embedder's.
+//! - KeyPackages near their expiry are destroyed before their
+//!   replacements are published, so for the round trips between the two
+//!   the provider holds fewer than the target; and a round held up past
+//!   [`RunnerOptions::sync_interval`] (a slow sync, a stopped agent) can
+//!   still let them expire first. The provider's own sweep then destroys
+//!   them and its `Changed` brings the replacements.
 //! - Nothing lists the KeyPackages again on a timer: a KeyPackage handed
 //!   out with no `Changed` from the provider is replaced at the next
 //!   subscription (a reconnect, a restart), not before.
@@ -501,6 +511,69 @@ impl Store {
         }
     }
 
+    /// Destroys at the provider the agent's outstanding KeyPackages whose
+    /// lifetime ends within `lead` of `now` (seconds since the Unix epoch;
+    /// `Agent::key_packages_expiring`, bead mimid-hehk.320), so the next
+    /// [`Store::top_up_key_packages`] replaces them before they expire:
+    /// how many are no longer outstanding. Each is destroyed without the
+    /// agent's lock and recorded under it (`Agent::record_destroyed`), as
+    /// a publish is; one the provider no longer has (`notFound`: handed
+    /// out, or expired) is recorded too. Any other failure stops it, is
+    /// logged, and sets the provider's notice, so the next top-up lists;
+    /// the next round tries again.
+    ///
+    /// The runner calls it before each top-up with `lead` its
+    /// [`RunnerOptions::sync_interval`] plus
+    /// [`mimid_agent_core::KEY_PACKAGE_EXPIRY_MARGIN`]: a KeyPackage
+    /// still outstanding after one round lasts at least until the next
+    /// round, plus the clock skew an adder may have.
+    pub async fn retire_expiring_key_packages(&self, now: u64, lead: Duration) -> u32 {
+        let expiring = self.agent.lock().await.key_packages_expiring(now, lead);
+        let ids = match expiring {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(
+                    name: "agent_key_packages_renewal_failed",
+                    error = &error as &dyn std::error::Error,
+                    "KeyPackages near their expiry could not be renewed"
+                );
+                return 0;
+            }
+        };
+        let provider = self.provider();
+        let mut retired = 0;
+        for id in &ids {
+            let destroyed = match provider.destroy_key_package(id).await {
+                Err(AgentError::Method { kind, .. }) if kind == "notFound" => Ok(()),
+                other => other,
+            };
+            let recorded = match destroyed {
+                Ok(()) => self.agent.lock().await.record_destroyed(id).await,
+                Err(error) => {
+                    provider.mark_changed(Notice::KeyPackage);
+                    Err(error)
+                }
+            };
+            if let Err(error) = recorded {
+                tracing::warn!(
+                    name: "agent_key_packages_renewal_failed",
+                    error = &error as &dyn std::error::Error,
+                    "KeyPackages near their expiry could not be renewed"
+                );
+                break;
+            }
+            retired += 1;
+        }
+        if retired > 0 {
+            tracing::info!(
+                name: "agent_key_packages_retired",
+                count = retired,
+                "KeyPackages near their expiry destroyed, to be replaced"
+            );
+        }
+        retired
+    }
+
     /// Deletes the private keys of the agent's KeyPackages whose lifetime
     /// ended and that no pending invite names
     /// (`Agent::forget_expired_key_packages`; bead mimid-hehk.285), given
@@ -647,6 +720,12 @@ async fn sync_loop(
         if let Some(hook) = hooks.after_sync.as_mut() {
             hook.after_sync(&store, outcome.as_ref()).await;
         }
+        store
+            .retire_expiring_key_packages(
+                crate::sync::now_ms() / 1000,
+                interval.saturating_add(mimid_agent_core::KEY_PACKAGE_EXPIRY_MARGIN),
+            )
+            .await;
         store.top_up_key_packages(key_packages).await;
         if outcome.is_ok() {
             store.forget_expired_key_packages(began).await;

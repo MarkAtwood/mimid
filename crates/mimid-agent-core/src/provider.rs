@@ -448,6 +448,24 @@ impl ProviderHandle {
         }
     }
 
+    /// Destroys the account's KeyPackage `id`, the unpadded base64url of
+    /// its KeyPackageRef (`DestroyKeyPackage`,
+    /// docs/design/binary-live-stream.md §9.3), as
+    /// [`crate::Agent::key_packages_expiring`] names it.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Invalid`] for an `id` that is not base64url, and the
+    /// errors of reaching the server, and its refusal: `notFound` when the
+    /// account no longer has it (handed out, or expired and destroyed).
+    pub async fn destroy_key_package(&self, id: &str) -> Result<(), AgentError> {
+        let key_package_ref = URL_SAFE_NO_PAD
+            .decode(id)
+            .map_err(|_| AgentError::Invalid(format!("not a KeyPackage id: {id}")))?;
+        let op = Op::DestroyKeyPackage { key_package_ref };
+        self.stream().ok("KeyPackage/set", op).await.map(drop)
+    }
+
     /// Fetches the stored octets of the attachment at `url` of a message
     /// of `room` (`FetchAsset`), through the server. They are opened with
     /// [`crate::asset::open`].

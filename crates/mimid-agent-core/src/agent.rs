@@ -3118,6 +3118,66 @@ impl Agent {
         self.save_now().await
     }
 
+    /// The ids of this device's outstanding KeyPackages
+    /// ([`Agent::key_packages_outstanding`]) whose lifetime ends within
+    /// `lead` of `now` (seconds since the Unix epoch), to be destroyed at
+    /// the provider ([`ProviderHandle::destroy_key_package`], then
+    /// [`Agent::record_destroyed`]) and replaced before they expire (bead
+    /// mimid-hehk.320). Once destroyed, the provider no longer hands them
+    /// out near their end, when an adder whose clock runs ahead would
+    /// refuse them, nor counts them against `maxKeyPackages`, so the
+    /// replacements fit. Their private keys stay until
+    /// [`Agent::forget_expired_key_packages`], for a Welcome to one handed
+    /// out before.
+    ///
+    /// The lead used for a KeyPackage is at most half its lifetime, so a
+    /// lead as long as the lifetime cannot retire each replacement as soon
+    /// as it is published. INVENTED, NOT FROM SPEC: the half; with it a
+    /// KeyPackage serves on the provider for at least half its lifetime,
+    /// and is renewed at most twice per lifetime.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Mls`] if the KeyPackages held cannot be read.
+    pub fn key_packages_expiring(
+        &self,
+        now: u64,
+        lead: std::time::Duration,
+    ) -> Result<Vec<String>, AgentError> {
+        let held = self
+            .identity
+            .store()
+            .key_packages()
+            .map_err(|e| AgentError::mls("listing the KeyPackages held", e))?;
+        Ok(held
+            .into_iter()
+            .filter(|held| {
+                let half_lifetime = held.not_after.saturating_sub(held.not_before) / 2;
+                let lead = lead.as_secs().min(half_lifetime);
+                held.not_after < now.saturating_add(lead)
+            })
+            .map(|held| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(held.reference.as_bytes())
+            })
+            .filter(|id| self.state.key_packages.contains(id))
+            .collect())
+    }
+
+    /// Records that this device's KeyPackage `id` is no longer on the
+    /// provider: destroyed by [`ProviderHandle::destroy_key_package`], or
+    /// not found there. It no longer counts as outstanding. Its private
+    /// keys stay ([`Agent::key_packages_expiring`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the state cannot be written.
+    pub async fn record_destroyed(&mut self, id: &str) -> Result<(), AgentError> {
+        self.state.key_packages.retain(|kept| kept != id);
+        self.key_package_sequences.remove(id);
+        self.save_now().await
+    }
+
     /// Deletes the private keys of this device's KeyPackages that no
     /// Welcome can use any more (RFC 9420 §16.8; bead mimid-hehk.285):
     /// those whose lifetime ended ([`KEY_PACKAGE_EXPIRY_MARGIN`] before

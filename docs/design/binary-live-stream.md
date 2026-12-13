@@ -1602,6 +1602,11 @@ The provider destroys the record.
 Errors: `notFound` for a KeyPackageRef the account does not have;
 `serverFail`.
 
+mimid's agent destroys its own KeyPackages that would expire before its
+next KeyPackage top-up plus an adder's clock skew, then publishes their
+replacements, so a set published at once is renewed before it expires
+and the replacements fit under `maxKeyPackages` (bead mimid-hehk.320).
+
 ### 9.4. Handing Out KeyPackages
 
 This section governs what the provider does as the target user's
@@ -2682,6 +2687,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | `credentialTypes` | `[1, 8]`: basic and the did:webvh credential type at the code point draft-atwood-mls-didwebvh-credential suggests; the configured one in place of 8 when `[did_webvh] credential_type` is set. Absent only from a server without KeyPackages. Not invented: the types are what the upload check accepts, the code points RFC 9420 §17.5's and the draft's | bead mimid-1wgh.177.1.6 |
 | `maxKeyPackages` | 97 by default, configurable | |
 | Destroying expired KeyPackages (Section 9.2) | by the sweep every hour (`client_idle::IDLE_SWEEP_INTERVAL`), 100 per transaction, each account that lost one told by `Changed`; also the account's own at each publish. Left out of the list and the count at once. No renewal before expiry | bead mimid-hehk.312 |
+| Renewing KeyPackages before they expire (Section 9.3) | mimid's agent destroys, before each top-up, its own whose `not_after` is within its sync interval plus `KEY_PACKAGE_EXPIRY_MARGIN` (1 hour) of now, the lead capped at half the KeyPackage's lifetime, and the top-up replaces them | bead mimid-hehk.320 |
 | `maxKeyPackageLifetime` | 365 days + 1 hour | decision mimid-1wgh.7.25 |
 | `messageRetention` | 7 days by default, configurable, or unlimited | decision mimid-1wgh.82 |
 | Key material limit | per account, a bucket of 30, refilled one per second; `retryAfter` the whole seconds until a token is back, at least 1 | bead mimid-e64f.21 |
