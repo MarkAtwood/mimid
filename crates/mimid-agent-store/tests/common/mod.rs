@@ -253,6 +253,38 @@ impl Watch {
     }
 }
 
+/// Waits until `hub`'s outbox in `store` is empty: every fanout it
+/// accepted has reached the follower.
+///
+/// An agent's call returns once the hub accepts its request, and the
+/// follower stores the accepted FanoutMessage for the local users then,
+/// ahead of the hub's own delivery of it (protocol-07 §5.5; decision
+/// mimid-1wgh.7.30). That delivery comes later, from the fanout worker,
+/// and stores the message again if it is gone. A test that deletes
+/// events by hand calls this first, or the delivery can put back what it
+/// deleted (beads mimid-hehk.281, mimid-hehk.316).
+///
+/// Woken by the fanout worker, which notifies after each pass over the
+/// outbox; the waiter is registered before the look, so a pass that ends
+/// in between is waiting rather than missed. A row that never leaves
+/// hangs the test and says so. mimid-agent-core's tests/common has the
+/// same wait.
+pub async fn drained(hub: &mimid_server::hub::Hub, store: &mimid_server::store::Store) {
+    let passed = Arc::clone(
+        hub.fanout()
+            .expect("the test server's hub has the fanout worker")
+            .passed(),
+    );
+    eprintln!("waiting for every fanout row to be delivered");
+    loop {
+        let next_pass = passed.notified();
+        if store.outbox_heads().await.unwrap().is_empty() {
+            return;
+        }
+        next_pass.await;
+    }
+}
+
 /// What a turn of a [`Watch::until`] loop decided.
 ///
 /// The three cases are the point of the type. A wait on a change feed

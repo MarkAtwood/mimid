@@ -40,8 +40,10 @@ struct Server {
     tokens: BTreeMap<&'static str, String>,
     /// What a wait is woken by.
     changes: common::Changes,
+    /// The hub and the server's store, for [`common::drained`].
+    hub: Arc<Hub>,
+    store: mimid_server::store::Store,
 }
-
 /// a.example's stack as mimid-server's `main.rs` wires it, on
 /// `127.0.0.1:0`, with an account for each of `users` (as
 /// mimid-agent-core's tests/common does).
@@ -92,19 +94,21 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     }
     let stream_routes = stream::router(
         &base,
-        store,
+        store.clone(),
         Arc::clone(&hub),
         Arc::clone(&follower),
         StreamOptions::default(),
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(stream_routes);
+    let app = router(directory(&base), Arc::clone(&hub), follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
         tokens,
         changes,
+        hub,
+        store,
     }
 }
 
@@ -176,8 +180,12 @@ async fn one_notice_for_messages_lost_while_away() {
     let mut carol = agent(&server, CAROL, dir.path()).await;
     carol.publish_key_packages(1).await.unwrap();
     alice.invite(&room, CAROL).await.unwrap();
+    // The hub's own delivery of the Commit would put it back if it came
+    // after the delete, and bob would then find no gap (bead
+    // mimid-hehk.316).
+    common::drained(&server.hub, &server.store).await;
     let path = dir.path().join("mimid.sqlite");
-    tokio::task::spawn_blocking(move || {
+    let deleted = tokio::task::spawn_blocking(move || {
         let db = rusqlite::Connection::open(path).unwrap();
         db.busy_timeout(Duration::from_secs(10)).unwrap();
         db.execute("DELETE FROM follower_event WHERE kind = 'commit'", [])
@@ -185,6 +193,7 @@ async fn one_notice_for_messages_lost_while_away() {
     })
     .await
     .unwrap();
+    assert_eq!(deleted, 2, "alice's Commits adding bob and carol");
     alice.send_text(&room, "after the gap").await.unwrap();
 
     let bob = open_bob(&server, dir.path()).await;

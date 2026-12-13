@@ -66,6 +66,8 @@ struct Server {
     token: String,
     /// What a wait is woken by.
     changes: common::Changes,
+    /// The hub, for [`common::drained`].
+    hub: Arc<Hub>,
 }
 
 /// a.example's stack as mimid-server's `main.rs` wires it, on
@@ -127,13 +129,14 @@ async fn server(dir: &Path, message_retention: Option<u64>) -> Server {
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(stream_routes);
+    let app = router(directory(&base), Arc::clone(&hub), follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
         store,
         token,
         changes,
+        hub,
     }
 }
 
@@ -610,6 +613,9 @@ async fn a_forgotten_contact_does_not_come_back_from_an_old_laptop_past_the_hori
         rekeyed
     })
     .await;
+    // The hub's own delivery of the Commit would put it back if it came
+    // after the delete (bead mimid-hehk.316).
+    common::drained(&server.hub, &server.store).await;
     let path = dir.path().join("mimid.sqlite");
     tokio::task::spawn_blocking(move || {
         let db = rusqlite::Connection::open(path).unwrap();
