@@ -27,7 +27,9 @@
 //!   `not-running`; an enable whose start fails leaves the row as it was,
 //!   enabled or disabled; a token the hub says is another user's leaves
 //!   only its user out, whose credentials then reach nothing (bead
-//!   mimid-hehk.266).
+//!   mimid-hehk.266); learned while serving, it stops only its user,
+//!   whose connections close, and the others keep receiving (bead
+//!   mimid-hehk.278).
 //!
 //! Oracles: the users' rows are made by `mimid_agent_core::users`, as
 //! enrolment will (bead mimid-vc8m.7), and their app passwords by the
@@ -500,6 +502,70 @@ async fn a_token_the_hub_says_is_another_users_leaves_only_that_user_out() {
     let mut live = config.clone();
     live.listen = Some(daemon.addr);
     assert_eq!(state_listed(&live, "bob").await, "not-running");
+    daemon.stop().await;
+}
+
+/// A user outside the table: carol runs a daemon of her own.
+const CAROL: &str = "mimi://a.example/u/carol";
+
+/// The hub naming another user for a token while the daemon serves
+/// stops that user only, as `users disable` does (Mark, 2026-12-12; bead
+/// mimid-hehk.278; docs/design/multi-user-agent.md §5). Both users open
+/// from the hellos they saved, with the hub down; bob's row now holds
+/// alice's token, which the hub, once back, says is alice's. bob's open
+/// connection is closed, his logins fail and `users list` shows him
+/// `not-running`; alice's connection stays open and a room carol makes
+/// with her reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_the_hub_says_is_another_users_while_serving_stops_only_that_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
+        .ok()
+        .unwrap();
+    let config = table_config(
+        &server,
+        dir.path(),
+        "[irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"irc.test\"\n",
+    );
+    // A first start saves each user's hello.
+    Multi::start(&config).await.stop().await;
+    Connection::open(database(dir.path()))
+        .unwrap()
+        .execute(
+            "UPDATE users SET live_token = ?1 WHERE id = ?2",
+            rusqlite::params![server.tokens[ALICE], bob.tenant.user_id().get()],
+        )
+        .unwrap();
+    server.push.refuse(true);
+    let daemon = Multi::start(&config).await;
+    assert_eq!(daemon.users, 2, "both open from their saved hellos");
+    let irc = daemon.irc.unwrap();
+    let (mut alice_irc, _) = Irc::register(irc, &alice.password, "alice", &[]).await;
+    let (mut bob_irc, _) = Irc::register(irc, &bob.password, "bob", &[]).await;
+
+    // The hub is back, and names alice for the token bob's agent holds.
+    server.push.refuse(false);
+    assert!(bob_irc.closes().await);
+    assert_eq!(session_status(&daemon.base(), &bob.password).await, 401);
+    assert_eq!(irc_answer(irc, &bob.password, "bob").await, "464");
+    let mut live = config.clone();
+    live.listen = Some(daemon.addr);
+    assert_eq!(state_listed(&live, "bob").await, "not-running");
+    assert_eq!(state_listed(&live, "alice").await, "enabled");
+
+    // alice is still served, and still receives.
+    assert_eq!(session_status(&daemon.base(), &alice.password).await, 200);
+    let carol = common::Running::start(&common::config(&server, CAROL, dir.path(), "any")).await;
+    carol
+        .store
+        .create_room(carol.store.new_key(), "after-bob", &[ALICE.to_owned()])
+        .await
+        .unwrap();
+    let invite = alice_irc.until_command("INVITE").await;
+    assert!(invite.raw.contains("after-bob"), "{}", invite.raw);
+    drop(alice_irc);
+    carol.stop().await;
     daemon.stop().await;
 }
 

@@ -236,8 +236,10 @@
 //!   `agent_user_not_started` again, as is an add whose start fails. `users list` shows the user as
 //!   `not-running` only when it can ask the daemon, at a `listen` address
 //!   with a port; otherwise it shows the row's state. A hub naming
-//!   another user for a token while the daemon serves still stops the
-//!   whole daemon.
+//!   another user for a token while the daemon serves stops that user
+//!   only, as `users disable` does but with its row left enabled, logged
+//!   as `agent_user_stopping_wrong_user` (bead mimid-hehk.278); nothing
+//!   tries it again until `users enable <name>`.
 //! - The JMAP client is authenticated by the local token alone, not by
 //!   peer credentials on a Unix socket: any process that can read the
 //!   token file can act as the user. The front-end socket of
