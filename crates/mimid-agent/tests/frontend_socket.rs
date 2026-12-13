@@ -388,9 +388,10 @@ async fn a_wrong_or_missing_credential_is_refused_from_the_same_uid() {
     alice.stop().await;
 }
 
-/// Bead mimid-hehk.11: a hello body past `flow::MAX_HELLO_LEN` is refused
-/// `tooLarge` before it is decoded, whatever its credential; one at the
-/// limit is decoded and let in.
+/// Beads mimid-hehk.11, mimid-hehk.277: a hello body past
+/// `flow::MAX_HELLO_LEN`, 8 KiB, is refused `tooLarge` before it is
+/// decoded, whatever its credential; one at the limit is decoded and let
+/// in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hello_past_its_limit_is_too_large_and_at_it_let_in() {
     let dir = tempfile::tempdir().unwrap();
@@ -415,15 +416,17 @@ async fn a_hello_past_its_limit_is_too_large_and_at_it_let_in() {
         padded(len - empty - 2)
     };
 
-    let past = hello_of(flow::MAX_HELLO_LEN + 1);
-    assert_eq!(past.len(), flow::MAX_HELLO_LEN + 1);
+    const LIMIT: usize = 8 * 1024;
+    assert_eq!(flow::MAX_HELLO_LEN, LIMIT);
+    let past = hello_of(LIMIT + 1);
+    assert_eq!(past.len(), LIMIT + 1);
     let mut fe = Fe::connect(&path).await;
     fe.send_body(&past).await;
     assert_eq!(error_code(&fe.recv().await.unwrap()), ErrorCode::TooLarge);
     fe.closed().await;
 
-    let at = hello_of(flow::MAX_HELLO_LEN);
-    assert_eq!(at.len(), flow::MAX_HELLO_LEN);
+    let at = hello_of(LIMIT);
+    assert_eq!(at.len(), LIMIT);
     let mut fe = Fe::connect(&path).await;
     fe.send_body(&at).await;
     assert!(matches!(fe.recv().await, Some(AgentMessage::Hello(_))));

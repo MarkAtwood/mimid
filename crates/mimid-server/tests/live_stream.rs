@@ -518,9 +518,10 @@ async fn only_a_frame_that_passes_section_3_3_is_answered_with_its_id() {
     ));
 }
 
-/// Bead mimid-hehk.11: a `ClientHello` is held to `MAX_HELLO_BYTES`, far
-/// under `maxRequestBytes`, and one past it is refused `tooLarge` before
-/// it is decoded or its token checked; one at it is accepted.
+/// Beads mimid-hehk.11, mimid-hehk.277: a `ClientHello` is held to
+/// `MAX_HELLO_BYTES`, 8 KiB, far under `maxRequestBytes`, and one past it
+/// is refused `tooLarge` before it is decoded or its token checked; one
+/// at it is accepted.
 #[tokio::test]
 async fn a_hello_past_its_limit_is_too_large_and_at_it_accepted() {
     use mimid_live::cbor::Value;
@@ -541,8 +542,10 @@ async fn a_hello_past_its_limit_is_too_large_and_at_it_accepted() {
         let empty = padded(0).encode().len();
         padded(len - empty - 2)
     };
-    let at = hello_of(mimid_live::MAX_HELLO_BYTES);
-    assert_eq!(at.encode().len(), mimid_live::MAX_HELLO_BYTES);
+    const LIMIT: usize = 8 * 1024;
+    assert_eq!(mimid_live::MAX_HELLO_BYTES, LIMIT);
+    let at = hello_of(LIMIT);
+    assert_eq!(at.encode().len(), LIMIT);
     let mut socket = server.connect().await;
     send(&mut socket, &at).await;
     assert!(matches!(
@@ -550,8 +553,8 @@ async fn a_hello_past_its_limit_is_too_large_and_at_it_accepted() {
         Some(ProviderMessage::Hello(_))
     ));
 
-    let past = hello_of(mimid_live::MAX_HELLO_BYTES + 1);
-    assert_eq!(past.encode().len(), mimid_live::MAX_HELLO_BYTES + 1);
+    let past = hello_of(LIMIT + 1);
+    assert_eq!(past.encode().len(), LIMIT + 1);
     let mut socket = server.connect().await;
     send(&mut socket, &past).await;
     expect_error(&mut socket, None, code::TOO_LARGE, true).await;

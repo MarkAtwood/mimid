@@ -13,6 +13,7 @@
 //! - floats, tags, `undefined` and every simple value but `false`,
 //!   `true` and `null`, which the protocol never uses;
 //! - nesting deeper than [`MAX_DEPTH`];
+//! - more than [`MAX_ITEMS`] items in all;
 //! - bytes after the item.
 //!
 //! Map keys may come in any order. [`encode`] writes shortest forms and
@@ -25,6 +26,23 @@ use std::fmt;
 /// The deepest nesting of arrays and maps accepted. A message is a map
 /// of maps at most three deep; the rest is margin for unknown members.
 pub const MAX_DEPTH: usize = 16;
+
+/// The most data items one decoded input may hold, counting the outer
+/// item and every array element, map key and map value at every depth:
+/// 2^20 (1 048 576). Each decoded item is a [`Value`] of 32 octets (a
+/// map entry 64), so the tree a frame decodes into stays near 32 MiB
+/// however small its items, where a `maxMessageBytes` frame of one-octet
+/// items would otherwise make about 16 million of them (bead
+/// mimid-hehk.277). INVENTED, NOT FROM SPEC.
+///
+/// The largest legitimate frames are far under it: a `Deliver` or an
+/// `Upload` of the largest blob is a dozen items, a `ListKeyPackages`
+/// answer of `maxKeyPackages` (97) under 1 000, and a `ListChats` or
+/// `ListConsent` answer 9 and 15 items an entry, so it takes
+/// over 60 000 consent records in one account to come near. A
+/// front-end frame (mimid-frontend's `MAX_FRAME_LEN`, 1 MiB) cannot
+/// reach it, since every item takes at least one octet.
+pub const MAX_ITEMS: usize = 1 << 20;
 
 /// One CBOR data item of the accepted subset.
 #[derive(Clone, PartialEq, Eq)]
@@ -105,6 +123,9 @@ pub enum CborError {
     /// Nesting deeper than [`MAX_DEPTH`].
     #[error("nesting deeper than {MAX_DEPTH}")]
     TooDeep,
+    /// More than [`MAX_ITEMS`] items.
+    #[error("more than {MAX_ITEMS} items")]
+    TooManyItems,
     /// A map key that is not a text string (docs/design/binary-live-stream.md
     /// §3.3; bead mimid-1wgh.177.1.25).
     #[error("a map key is not a text string")]
@@ -117,7 +138,11 @@ pub enum CborError {
 ///
 /// The first [`CborError`] found.
 pub fn decode(bytes: &[u8]) -> Result<Value, CborError> {
-    let mut reader = Reader { bytes, at: 0 };
+    let mut reader = Reader {
+        bytes,
+        at: 0,
+        items: 0,
+    };
     let value = reader.item(0)?;
     match bytes.len() - reader.at {
         0 => Ok(value),
@@ -128,6 +153,8 @@ pub fn decode(bytes: &[u8]) -> Result<Value, CborError> {
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// The items begun so far, against [`MAX_ITEMS`].
+    items: usize,
 }
 
 impl Reader<'_> {
@@ -188,6 +215,11 @@ impl Reader<'_> {
     }
 
     fn item(&mut self, depth: usize) -> Result<Value, CborError> {
+        // Counted as each item begins, before anything is built for it.
+        self.items += 1;
+        if self.items > MAX_ITEMS {
+            return Err(CborError::TooManyItems);
+        }
         let head = self.byte()?;
         let (major, info) = (head >> 5, head & 0x1f);
         Ok(match major {
