@@ -181,12 +181,94 @@ impl Store {
             .collect()
     }
 
+    /// The KeyPackages whose private keys this store's owner holds, in no
+    /// particular order: every one [`crate::Identity::key_package`] minted
+    /// that no join has consumed and [`Store::delete_key_package`] has not
+    /// deleted, published or not. What a caller weighs to delete those no
+    /// Welcome can use any more (RFC 9420 §16.8; bead mimid-hehk.285).
+    /// Read from OpenMLS's KeyPackage table, as [`Store::group_ids`] reads
+    /// its group table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StoreRead`] if the table cannot be read or holds a
+    /// row that does not decode.
+    pub fn key_packages(&self) -> Result<Vec<StoredKeyPackage>, Error> {
+        use openmls::prelude::{KeyPackageBundle, KeyPackageRef};
+        use tls_codec::{Deserialize as _, Serialize as _};
+
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT key_package_ref, key_package FROM openmls_key_packages WHERE owner = ?1",
+            )
+            .map_err(|e| Error::StoreRead(e.into()))?;
+        let rows = statement
+            .query_map([self.owner.as_slice()], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|e| Error::StoreRead(e.into()))?;
+        rows.iter()
+            .map(|(key, bundle)| {
+                let reference = <JsonCodec as Codec>::from_slice::<KeyPackageRef>(key)
+                    .map_err(|e| Error::StoreRead(e.into()))?
+                    .tls_serialize_detached()
+                    .and_then(crate::wire::KeyPackageRef::tls_deserialize_exact)
+                    .map_err(|e| Error::StoreRead(e.into()))?;
+                let bundle = <JsonCodec as Codec>::from_slice::<KeyPackageBundle>(bundle)
+                    .map_err(|e| Error::StoreRead(e.into()))?;
+                Ok(StoredKeyPackage {
+                    reference,
+                    not_after: bundle.key_package().life_time().not_after(),
+                })
+            })
+            .collect()
+    }
+
+    /// Deletes the private keys of this store's owner's KeyPackage
+    /// `reference` (its init and leaf encryption keys), so no Welcome to it
+    /// can be read any more. Deleting one the store does not hold does
+    /// nothing. Any KeyPackage may be deleted, a last-resort one too: which
+    /// ones to delete is the caller's choice ([`Store::key_packages`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StoreWrite`] if `reference` does not decode or the
+    /// row cannot be deleted.
+    pub fn delete_key_package(&self, reference: &crate::wire::KeyPackageRef) -> Result<(), Error> {
+        use openmls::prelude::KeyPackageRef;
+        use openmls_traits::storage::StorageProvider as _;
+        use tls_codec::Deserialize as _;
+
+        let reference = KeyPackageRef::tls_deserialize_exact(reference.as_bytes())
+            .map_err(|e| Error::StoreWrite(e.into()))?;
+        self.provider()
+            .storage()
+            .delete_key_package(&reference)
+            .map_err(|e| Error::StoreWrite(e.into()))
+    }
+
     pub(crate) fn provider(&self) -> Provider<'_> {
         Provider {
             crypto: &self.crypto,
             storage: SqliteStorageProvider::with_owner(&self.connection, self.owner.as_slice()),
         }
     }
+}
+
+/// A KeyPackage whose private keys a [`Store`] holds
+/// ([`Store::key_packages`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoredKeyPackage {
+    /// Its `KeyPackageRef` (RFC 9420 §5.2), by which a Welcome names it
+    /// ([`crate::wire::Welcome::new_member_refs`]) and
+    /// [`Store::delete_key_package`] deletes it.
+    pub reference: crate::wire::KeyPackageRef,
+    /// Its LeafNode's `lifetime.not_after` (RFC 9420 §7.2), seconds since
+    /// the Unix epoch: the last second at which a member may add it.
+    pub not_after: u64,
 }
 
 impl std::fmt::Debug for Store {
@@ -374,6 +456,96 @@ mod tests {
         let mut bobs = bob.store().group_ids().unwrap();
         bobs.sort();
         assert_eq!(bobs, vec![b"bob alone".to_vec(), b"first group".to_vec()]);
+    }
+
+    /// [`Store::key_packages`] lists each KeyPackage its owner holds, a
+    /// last-resort one too, with the reference and `not_after` that
+    /// verifying it reports, and none of another owner's;
+    /// [`Store::delete_key_package`] deletes the one it names and only
+    /// that one, after which a Welcome to it cannot be joined (bead
+    /// mimid-hehk.285). Deleting it again, or deleting another owner's,
+    /// does nothing.
+    #[test]
+    fn key_packages_are_listed_and_deleted_by_reference() {
+        use tls_codec::Deserialize as _;
+
+        use crate::KeyPackageKind;
+        use crate::member::ComponentOp;
+
+        fn verified(identity: &Identity, kind: KeyPackageKind) -> StoredKeyPackage {
+            let bytes = identity.key_package(kind).unwrap();
+            let info = crate::wire::KeyPackage::tls_deserialize_exact(&bytes)
+                .unwrap()
+                .verify(std::time::SystemTime::now())
+                .unwrap();
+            StoredKeyPackage {
+                reference: info.reference().clone(),
+                not_after: info.not_after(),
+            }
+        }
+        fn sorted(mut held: Vec<StoredKeyPackage>) -> Vec<StoredKeyPackage> {
+            held.sort_by(|a, b| a.reference.as_bytes().cmp(b.reference.as_bytes()));
+            held
+        }
+
+        let db = TempDb::new("key-packages");
+        let alice = Identity::generate(b"alice", db.store_for(b"alice")).unwrap();
+        let bob = Identity::generate(b"bob", db.store_for(b"bob")).unwrap();
+        assert!(bob.store().key_packages().unwrap().is_empty());
+        let one_time = verified(&bob, KeyPackageKind::OneTime);
+        let last_resort = verified(&bob, KeyPackageKind::LastResort);
+        let alices = verified(&alice, KeyPackageKind::OneTime);
+        assert_eq!(
+            sorted(bob.store().key_packages().unwrap()),
+            sorted(vec![one_time.clone(), last_resort.clone()])
+        );
+        assert_eq!(
+            alice.store().key_packages().unwrap(),
+            std::slice::from_ref(&alices)
+        );
+
+        // A Welcome to the one-time KeyPackage, made before it is deleted.
+        let mut group = Member::create(&alice, b"key-package-room", &[], &[]).unwrap();
+        let bundle = group
+            .commit(
+                &alice,
+                &[&bob.key_package(KeyPackageKind::OneTime).unwrap()],
+                &[],
+                &[],
+                |id, _: Option<&[u8]>, _: ComponentOp<'_>| {
+                    Err::<Option<Vec<u8>>, crate::ErrorSource>(format!("{id:#06x}").into())
+                },
+            )
+            .unwrap();
+        group.merge_pending_commit(&alice).unwrap();
+        let tree = group.ratchet_tree().unwrap();
+        let welcome = bundle.welcome.unwrap();
+        // RFC 9420 §6: the MLSMessage header, mls10 and mls_welcome(3).
+        let bare = welcome.strip_prefix(&[0x00, 0x01, 0x00, 0x03]).unwrap();
+        let invited = crate::wire::Welcome::tls_deserialize_exact(bare)
+            .unwrap()
+            .new_member_refs()
+            .to_vec();
+        assert_eq!(invited.len(), 1);
+        bob.store().delete_key_package(&invited[0]).unwrap();
+        assert!(
+            Member::join_welcome(&bob, &welcome, Some(&tree)).is_err(),
+            "a Welcome to a deleted KeyPackage was joined"
+        );
+
+        for _ in 0..2 {
+            bob.store().delete_key_package(&one_time.reference).unwrap();
+            assert_eq!(
+                bob.store().key_packages().unwrap(),
+                std::slice::from_ref(&last_resort)
+            );
+        }
+        bob.store().delete_key_package(&alices.reference).unwrap();
+        assert_eq!(alice.store().key_packages().unwrap(), [alices]);
+        bob.store()
+            .delete_key_package(&last_resort.reference)
+            .unwrap();
+        assert!(bob.store().key_packages().unwrap().is_empty());
     }
 
     /// [`Store::from_connection`] is the empty owner: what it stores,

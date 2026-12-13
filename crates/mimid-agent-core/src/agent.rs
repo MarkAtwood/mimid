@@ -87,6 +87,12 @@ const BASIC_CREDENTIAL_TYPE: u16 = 0x0001;
 /// RFC 9420 §6 MLSMessage headers: mls10, then wire_format.
 pub(crate) const GROUP_INFO_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x04];
 const WELCOME_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
+/// How long past a KeyPackage's `not_after` its private keys are kept
+/// ([`Agent::forget_expired_key_packages`]): the clock skew between an
+/// adder and this agent that a Welcome made at the end of the lifetime may
+/// carry. INVENTED, NOT FROM SPEC: the value, the hour OpenMLS backdates
+/// every KeyPackage's `not_before` by for the same skew.
+pub const KEY_PACKAGE_EXPIRY_MARGIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// Joined Welcomes remembered, so a second copy is dropped.
 const MAX_CONSUMED_WELCOMES: usize = 16;
 /// Rooms kept in the state's `declining` list (decision mimid-1wgh.358).
@@ -3107,6 +3113,71 @@ impl Agent {
         self.state.key_packages.push(id);
         self.state.signature_key_bound = true;
         self.save_now().await
+    }
+
+    /// Deletes the private keys of this device's KeyPackages that no
+    /// Welcome can use any more (RFC 9420 §16.8; bead mimid-hehk.285):
+    /// those whose lifetime ended ([`KEY_PACKAGE_EXPIRY_MARGIN`] before
+    /// `caught_up_at`) and that no pending invite's Welcome names. Every
+    /// KeyPackage the identity holds is weighed, published or not, handed
+    /// out or not, last-resort or not: a member must check the lifetime
+    /// of a KeyPackage it adds (RFC 9420 §7.3), so none is added after its
+    /// `not_after`. Returns how many were deleted.
+    ///
+    /// `caught_up_at` is when, in seconds since the Unix epoch, the last
+    /// sync that succeeded began: a Welcome the hub took before then has
+    /// been received and is a pending invite, or joined, or refused, so
+    /// one made while its KeyPackage was valid is not lost by deleting.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Mls`] if the KeyPackages cannot be read or one cannot
+    /// be deleted; those deleted before it stay deleted.
+    pub async fn forget_expired_key_packages(
+        &mut self,
+        caught_up_at: u64,
+    ) -> Result<u32, AgentError> {
+        // OpenMLS writes and deletes the keys a statement at a time.
+        let _turn = self.turn().await;
+        let store = self.identity.store();
+        // RFC 9420 §7.2: the lifetime includes its not_after second.
+        let expired: Vec<_> = store
+            .key_packages()
+            .map_err(|e| AgentError::mls("listing the KeyPackages held", e))?
+            .into_iter()
+            .filter(|held| {
+                held.not_after
+                    .saturating_add(KEY_PACKAGE_EXPIRY_MARGIN.as_secs())
+                    < caught_up_at
+            })
+            .collect();
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        // A Welcome that does not decode cannot be joined, so it keeps
+        // nothing.
+        let invited: Vec<_> = self
+            .state
+            .invites
+            .iter()
+            .filter_map(|invite| {
+                let bytes = hex::decode(&invite.welcome).ok()?;
+                let bare = bytes.strip_prefix(&WELCOME_HEADER)?;
+                Welcome::tls_deserialize_exact(bare).ok()
+            })
+            .flat_map(|welcome| welcome.new_member_refs().to_vec())
+            .collect();
+        let mut deleted = 0;
+        for held in expired
+            .iter()
+            .filter(|held| !invited.contains(&held.reference))
+        {
+            store
+                .delete_key_package(&held.reference)
+                .map_err(|e| AgentError::mls("deleting an expired KeyPackage", e))?;
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 
     /// [`AgentError::CredentialTypeNotAccepted`] if the provider listed
