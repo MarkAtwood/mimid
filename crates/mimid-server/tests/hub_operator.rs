@@ -122,3 +122,56 @@ async fn only_listed_users_in_hosted_rooms_can_be_removed() {
     ));
     close_hub(store, hub).await;
 }
+
+/// Bead mimid-hehk.301: the users of a domain who share a hosted room
+/// with a user, counted from the rooms' participant lists, which bound
+/// that domain's open consent requests for the user.
+#[tokio::test]
+async fn users_sharing_a_hosted_room_are_counted_by_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
+    let mut spec = GroupSpec::valid_for(&hub);
+    spec.participant_list = Some(participant_list(&[
+        ALICE,
+        BOB,
+        b"mimi://b.example/u/carol",
+        b"mimi://c.example/u/dave",
+    ]));
+    let group = build_group(&spec, b"sharing-room");
+    hub.create_room(ROOM_ID, ALICE, &group.group_info, &group.ratchet_tree)
+        .await
+        .unwrap();
+    let rooms = [
+        ROOM_ID.to_owned(),
+        "mimi://a.example/r/elsewhere".to_owned(),
+    ];
+    let alice = std::str::from_utf8(ALICE).unwrap();
+    let count = |user: &'static str, domain: &'static str| {
+        let rooms = &rooms;
+        let hub = &hub;
+        async move {
+            hub.users_sharing_room(
+                rooms,
+                user,
+                &mimid_server::config::Domain::try_from(domain.to_owned()).unwrap(),
+            )
+            .await
+        }
+    };
+    assert_eq!(count(alice, "b.example").await, 2);
+    assert_eq!(count(alice, "c.example").await, 1);
+    assert_eq!(count(alice, "d.example").await, 0);
+    // A user the room does not list shares it with nobody.
+    assert_eq!(count("mimi://a.example/u/erin", "b.example").await, 0);
+    // A room not hosted here adds nobody.
+    assert_eq!(
+        hub.users_sharing_room(
+            &rooms[1..],
+            alice,
+            &mimid_server::config::Domain::try_from("b.example".to_owned()).unwrap()
+        )
+        .await,
+        0
+    );
+    close_hub(store, hub).await;
+}

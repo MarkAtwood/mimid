@@ -5,8 +5,10 @@
 //! §11.7; bead mimid-1wgh.12.43).
 //!
 //! A received entry is checked and stored: a requestConsent `request` is
-//! kept until a `cancel` with the same scope deletes it, and the latest
-//! updateConsent `grant` or `revoke` per scope is kept (migration 0007). It
+//! kept until a `cancel` with the same scope deletes it, the message
+//! retention window passes ([`Follower::sweep_consent`]), or the sending
+//! peer's bound evicts it (below), and the latest updateConsent `grant` or
+//! `revoke` per scope is kept (migration 0007). It
 //! also updates the local user's Consent record (migration 0008), which is
 //! what the user sees over JMAP. An entry whose local URI is not a user URI
 //! (protocol-07 §2.1; decision mimid-1wgh.6.76) or names a user who has
@@ -15,6 +17,13 @@
 //! endpoint does not take is refused as unprocessable (protocol-07 §5.7;
 //! decision mimid-1wgh.7.42), and a domain §5.7 does not allow as invalid
 //! (decision mimid-1wgh.7.37).
+//!
+//! A peer holds at most [`Follower::consent_request_bound`] open requests
+//! per local user: the users of that peer who share a room this provider
+//! hosts with the user, plus [`CONSENT_REQUEST_SLACK`]. A new request past
+//! it evicts that peer's oldest for the user, which also withdraws it from
+//! the user's Consent record; no other peer's request is touched (bead
+//! mimid-hehk.301; decision mimid-1wgh.7.35).
 //!
 //! The key material check ([`refusal`]) follows the JMAP draft: the target
 //! user's own `grant` or `revoke` for the requester decides, one for the
@@ -31,8 +40,20 @@
 //!   mimid-1wgh.7.41). The `From` header is authenticated in front of the
 //!   follower ([`crate::provider_auth`]); for a peer in observe mode it is
 //!   not, so a party that can reach the endpoint can still store an entry
-//!   by claiming to be that peer. Nothing caps how many
-//!   entries a peer stores per user.
+//!   by claiming to be that peer.
+//! - The shared-room count sees only rooms this provider hosts: a room
+//!   hosted elsewhere, the peer's own included, adds nobody, since this
+//!   provider does not follow its participant list. A peer whose users
+//!   meet the user only in such rooms gets the slack alone.
+//! - With `message_retention_secs = "unlimited"` nothing expires: open
+//!   requests stay until cancelled, answered or evicted, and destroyed
+//!   Consent records are never pruned. Within the window, destroyed
+//!   records (one per evicted or cancelled request) are bounded only by
+//!   the rate at which peers send requests.
+//! - Updates (`grant`, `revoke`) are one per scope and are not capped:
+//!   they name a user of this provider as requester, so a peer can only
+//!   answer requests that user sent or invent scopes for them; the latter
+//!   is not bounded.
 //! - An unknown local user is answered `404` (decision mimid-1wgh.7.36), so
 //!   a peer can learn which users exist.
 
@@ -42,11 +63,34 @@ use mimi_protocol::{
     ConsentEntry, ConsentOperation, IdentifierUri, KeyMaterialRequestTbs, KeyMaterialUserCode,
 };
 
+use std::time::Duration;
+
 use super::{Follower, FollowerError};
 use crate::config::Domain;
 use crate::hub::{identity_domain, lookup_uri, user_uri_domain};
 use crate::peer::PeerError;
 use crate::store::{ConsentDecision, ConsentKey, ConsentPatch, ReceivedConsent, Store, StoreError};
+
+/// Open requests a peer may hold per local user beyond its users who
+/// share a hosted room with that user (bead mimid-hehk.301). INVENTED, NOT
+/// FROM SPEC: it covers first contact, when no user of the peer shares a
+/// room with the target yet, or shares only rooms this provider does not
+/// host; sixteen lets a few of the peer's users each ask about a few rooms
+/// before the oldest is evicted, and keeps what one peer can make a user's
+/// account hold small.
+pub const CONSENT_REQUEST_SLACK: usize = 16;
+
+/// What one [`Follower::sweep_consent`] ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConsentSwept {
+    /// Received requests deleted (`consent_request`).
+    pub requests: u64,
+    /// Accounts whose Consent records lost an outstanding request.
+    pub accounts: usize,
+    /// Destroyed Consent records pruned (`consent_destroyed`).
+    pub destroyed: u64,
+}
 
 /// Why the target user refuses `request`, if they do: the target's own
 /// `revoke` for the requester, for the request's room
@@ -300,7 +344,32 @@ impl Follower {
         };
         // Decision mimid-1wgh.7.35.
         match entry.consent_operation {
-            ConsentOperation::Request => self.store.put_consent_request(&key, &received).await?,
+            ConsentOperation::Request => {
+                // Bead mimid-hehk.301: the peer's oldest past its bound go.
+                let bound = self.consent_request_bound(local, from).await?;
+                let evicted = self
+                    .store
+                    .put_consent_request(&key, &received, bound)
+                    .await?;
+                for gone in &evicted {
+                    let gone_key = ConsentKey {
+                        requester_uri: &gone.requester_uri,
+                        target_uri: &target,
+                        room_id: gone.room_id.as_deref(),
+                    };
+                    self.record_received(local, ConsentOperation::Cancel, &gone_key)
+                        .await?;
+                }
+                if !evicted.is_empty() {
+                    tracing::info!(
+                        name: "consent_requests_evicted",
+                        from = from.as_str(),
+                        evicted = evicted.len(),
+                        bound,
+                        "a peer's oldest consent requests for a user evicted past its bound"
+                    );
+                }
+            }
             ConsentOperation::Cancel => {
                 // §5.7: a cancel with no matching request needs no action.
                 self.store.delete_consent_request(&key).await?;
@@ -324,6 +393,99 @@ impl Follower {
             "consent entry stored"
         );
         Ok(())
+    }
+
+    /// How many open requests `peer` may hold for the local user `target`
+    /// (RFC 3986 normal form): the users of `peer` who share a room this
+    /// provider hosts with `target`, plus [`CONSENT_REQUEST_SLACK`] (bead
+    /// mimid-hehk.301). Computed again for each new request, so it follows
+    /// the rooms as they change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the target's rooms cannot be read.
+    pub async fn consent_request_bound(
+        &self,
+        target: &str,
+        peer: &Domain,
+    ) -> Result<usize, StoreError> {
+        let sharing = match self.relay.get() {
+            Some(relay) => {
+                let rooms = self.store.follower_rooms(target).await?;
+                relay.hub().users_sharing_room(&rooms, target, peer).await
+            }
+            None => 0,
+        };
+        Ok(sharing.saturating_add(CONSENT_REQUEST_SLACK))
+    }
+
+    /// Ends what the message retention window has passed (bead
+    /// mimid-hehk.301; decision mimid-1wgh.7.35): received requests
+    /// unanswered for `retention`, the outstanding requests of Consent
+    /// records not changed for it (each account told), and destroyed
+    /// records destroyed longer ago, after which a `Consent/changes` from
+    /// before them answers `cannotCalculateChanges`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error; what an earlier step ended stays ended,
+    /// and the next sweep goes on.
+    pub async fn sweep_consent(&self, retention: Duration) -> Result<ConsentSwept, StoreError> {
+        let now = self.clock.now_ms();
+        let retention_ms = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
+        // Received at or before now - retention: expired, as for messages
+        // (crate::retention). A retention longer than the clock's reading
+        // expires nothing.
+        let cutoff = now
+            .checked_sub(retention_ms)
+            .map_or(0, |oldest_kept| oldest_kept.saturating_add(1));
+        let requests = self.store.delete_expired_consent_requests(cutoff).await?;
+        let owners = self.store.expire_consent_requests(cutoff, now).await?;
+        for owner in &owners {
+            self.announce_consent(owner);
+        }
+        let destroyed = self.store.prune_consent_destroyed(cutoff).await?;
+        Ok(ConsentSwept {
+            requests,
+            accounts: owners.len(),
+            destroyed,
+        })
+    }
+
+    /// Runs [`Follower::sweep_consent`] now and then every
+    /// [`MESSAGE_SWEEP_INTERVAL`](crate::retention::MESSAGE_SWEEP_INTERVAL),
+    /// until the task is aborted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
+    pub fn spawn_consent_sweep(
+        self: &std::sync::Arc<Self>,
+        retention: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let follower = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(crate::retention::MESSAGE_SWEEP_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                match follower.sweep_consent(retention).await {
+                    Ok(swept) if swept != ConsentSwept::default() => tracing::info!(
+                        name: "consent_sweep",
+                        requests = swept.requests,
+                        accounts = swept.accounts,
+                        destroyed = swept.destroyed,
+                        "expired consent requests and destroyed records ended"
+                    ),
+                    Ok(_) => tracing::debug!(name: "consent_sweep", "nothing expired"),
+                    Err(error) => tracing::warn!(
+                        name: "consent_sweep_failed",
+                        error = &error as &dyn std::error::Error,
+                        "expired consent rows not all ended; the next sweep goes on"
+                    ),
+                }
+            }
+        })
     }
 
     /// Whether `user` (RFC 3986 normal form) is a user of this provider

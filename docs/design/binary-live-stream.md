@@ -1953,6 +1953,18 @@ record as if it had sent and received the entry.
   sets `requested` to false.
 - It MAY destroy a record whose `requested` is false and whose
   `decision` is null.
+- A request ends. mimid sets `requested` to false on a record not
+  changed for the message retention window (`messageRetention`, Section
+  4.2), deleting the received request with it, and destroys the record
+  if its `decision` is null. It holds at most a bound of open requests
+  from one provider for one user: that provider's users who share a
+  room mimid hosts with the user, plus a slack of 16 (INVENTED, NOT
+  FROM SPEC, for first contact). A new request past it evicts that
+  provider's oldest for the user as a `cancel` would; no other
+  provider's are touched. mimid forgets a destroyed record the same
+  window after destroying it, so a change set from a state before that
+  is `cannotCalculateChanges`. With an unlimited retention nothing
+  expires. (Bead mimid-hehk.301; decision mimid-1wgh.7.35.)
 - It answers 404 only for a user it does not know: one with neither an
   account nor a client. A user who has an account but has not yet
   published a KeyPackage is known, because consent is asked before the

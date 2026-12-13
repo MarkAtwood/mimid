@@ -5,8 +5,15 @@
 //! An account holds one record per ConsentScope in which its user is the
 //! requester or the target. Every change takes the next value of one
 //! modseq counter shared by all accounts; an account's state is the highest
-//! modseq among its records and destroyed records, so `Consent/changes` is
-//! a range read.
+//! modseq among its records, its destroyed records and its pruning floor,
+//! so `Consent/changes` is a range read.
+//!
+//! Destroyed records are pruned the message retention window after they
+//! were destroyed, and an outstanding request (`requested`) not changed
+//! for that window is withdrawn (bead mimid-hehk.301; decision
+//! mimid-1wgh.7.35). Pruning raises the account's floor in
+//! `consent_pruned` (migration 0034) to the highest modseq it pruned: a
+//! `Consent/changes` from a state below it cannot be answered.
 
 use sqlx::{Sqlite, Transaction};
 
@@ -221,6 +228,7 @@ async fn destroy(
     tx: &mut Transaction<'_, Sqlite>,
     owner_uri: &str,
     id: &str,
+    now_ms: u64,
 ) -> Result<bool, StoreError> {
     let created: Option<i64> = sqlx::query_scalar(
         "DELETE FROM consent_record WHERE owner_uri = ? AND id = ? RETURNING created_modseq",
@@ -234,12 +242,14 @@ async fn destroy(
     };
     let modseq = next_modseq(tx).await?;
     sqlx::query(
-        "INSERT INTO consent_destroyed (id, owner_uri, created_modseq, modseq) VALUES (?, ?, ?, ?)",
+        "INSERT INTO consent_destroyed (id, owner_uri, created_modseq, modseq, destroyed_ms) \
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(owner_uri)
     .bind(created)
     .bind(modseq)
+    .bind(to_sql_int(now_ms)?)
     .execute(&mut **tx)
     .await?;
     Ok(true)
@@ -263,8 +273,8 @@ impl Store {
         rows.into_iter().map(record).collect()
     }
 
-    /// `owner_uri`'s Consent state: the highest modseq among its records
-    /// and destroyed records, or 0.
+    /// `owner_uri`'s Consent state: the highest modseq among its records,
+    /// its destroyed records and its pruning floor, or 0.
     ///
     /// # Errors
     ///
@@ -272,7 +282,8 @@ impl Store {
     pub async fn consent_state(&self, owner_uri: &str) -> Result<u64, StoreError> {
         let state: i64 = sqlx::query_scalar(
             "SELECT MAX(COALESCE((SELECT MAX(modseq) FROM consent_record WHERE owner_uri = ?1), 0), \
-             COALESCE((SELECT MAX(modseq) FROM consent_destroyed WHERE owner_uri = ?1), 0))",
+             COALESCE((SELECT MAX(modseq) FROM consent_destroyed WHERE owner_uri = ?1), 0), \
+             COALESCE((SELECT modseq FROM consent_pruned WHERE owner_uri = ?1), 0))",
         )
         .bind(owner_uri)
         .fetch_one(&self.reader)
@@ -281,8 +292,9 @@ impl Store {
     }
 
     /// What changed in `owner_uri`'s records since state `since`, or `None`
-    /// if `since` is later than the current state or more than
-    /// `max_changes` ids changed.
+    /// if `since` is later than the current state, earlier than the
+    /// account's pruning floor (a destroyed record it should report may be
+    /// gone), or more than `max_changes` ids changed.
     ///
     /// # Errors
     ///
@@ -309,14 +321,21 @@ impl Store {
         .bind(owner_uri)
         .fetch_all(&mut *tx)
         .await?;
+        let floor: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(modseq), 0) FROM consent_pruned WHERE owner_uri = ?",
+        )
+        .bind(owner_uri)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
         let state = live
             .iter()
             .chain(&gone)
             .map(|(_, _, modseq)| *modseq)
             .max()
-            .unwrap_or(0);
-        if since > state {
+            .unwrap_or(0)
+            .max(floor);
+        if since > state || since < floor {
             return Ok(None);
         }
         let mut changes = ConsentChanges {
@@ -435,7 +454,7 @@ impl Store {
             .unwrap_or(current.as_ref().and_then(|r| r.decision));
         let result = match current {
             Some(current) if drop_if_empty && !requested && decision.is_none() => {
-                destroy(&mut tx, owner_uri, &current.id).await?;
+                destroy(&mut tx, owner_uri, &current.id, now_ms).await?;
                 None
             }
             Some(current) => Some(apply(&mut tx, current, patch, now_ms).await?),
@@ -446,20 +465,98 @@ impl Store {
         Ok(result)
     }
 
-    /// Destroys `owner_uri`'s record `id`; returns whether it existed.
+    /// Destroys `owner_uri`'s record `id` at `now_ms`; returns whether it
+    /// existed.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Sqlx`] if a query fails.
+    /// [`StoreError::Sqlx`] if a query fails, and
+    /// [`StoreError::OutOfRange`] if `now_ms` exceeds `i64::MAX`.
     pub async fn destroy_consent_record(
         &self,
         owner_uri: &str,
         id: &str,
+        now_ms: u64,
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let destroyed = destroy(&mut tx, owner_uri, id).await?;
+        let destroyed = destroy(&mut tx, owner_uri, id, now_ms).await?;
         tx.commit().await?;
         Ok(destroyed)
+    }
+
+    /// Withdraws every outstanding request (`requested`) of a record not
+    /// changed since before `cutoff_ms`, unanswered for the message
+    /// retention window (bead mimid-hehk.301): the record is no longer
+    /// requested, and one with no decision either is destroyed. Returns
+    /// the accounts whose records changed, each once, in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlx`] if a query fails, and
+    /// [`StoreError::OutOfRange`] for a time past `i64::MAX`; then nothing
+    /// changed.
+    pub async fn expire_consent_requests(
+        &self,
+        cutoff_ms: u64,
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows: Vec<RecordRow> = sqlx::query_as(concat!(
+            select!(),
+            " WHERE requested = 1 AND updated_ms < ? ORDER BY owner_uri, id"
+        ))
+        .bind(to_sql_int(cutoff_ms)?)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut owners: Vec<String> = Vec::new();
+        for row in rows {
+            let current = record(row)?;
+            if owners.last() != Some(&current.owner_uri) {
+                owners.push(current.owner_uri.clone());
+            }
+            if current.decision.is_none() {
+                destroy(&mut tx, &current.owner_uri, &current.id, now_ms).await?;
+            } else {
+                let patch = ConsentPatch {
+                    requested: Some(false),
+                    decision: None,
+                };
+                apply(&mut tx, current, patch, now_ms).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(owners)
+    }
+
+    /// Deletes every destroyed record destroyed before `cutoff_ms`, past
+    /// the message retention window (bead mimid-hehk.301), raising each
+    /// account's pruning floor to the highest modseq it lost, in one
+    /// transaction. Returns how many were deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlx`] if a query fails, and
+    /// [`StoreError::OutOfRange`] if `cutoff_ms` exceeds `i64::MAX`; then
+    /// nothing changed.
+    pub async fn prune_consent_destroyed(&self, cutoff_ms: u64) -> Result<u64, StoreError> {
+        let cutoff_ms = to_sql_int(cutoff_ms)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO consent_pruned (owner_uri, modseq) \
+             SELECT owner_uri, MAX(modseq) FROM consent_destroyed WHERE destroyed_ms < ? \
+             GROUP BY owner_uri \
+             ON CONFLICT (owner_uri) DO UPDATE SET modseq = MAX(modseq, excluded.modseq)",
+        )
+        .bind(cutoff_ms)
+        .execute(&mut *tx)
+        .await?;
+        let deleted = sqlx::query("DELETE FROM consent_destroyed WHERE destroyed_ms < ?")
+            .bind(cutoff_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     /// The decision `target_uri` gave `requester_uri` that applies to room
@@ -563,7 +660,12 @@ mod tests {
             .unwrap();
         assert_eq!(changes.created, std::slice::from_ref(&room.id));
         assert_eq!(changes.updated, std::slice::from_ref(&any.id));
-        assert!(store.destroy_consent_record(ALICE, &any.id).await.unwrap());
+        assert!(
+            store
+                .destroy_consent_record(ALICE, &any.id, 5)
+                .await
+                .unwrap()
+        );
         let changes = store
             .consent_changes(ALICE, s1, None)
             .await
@@ -680,5 +782,181 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!kept.requested);
+    }
+
+    /// Bead mimid-hehk.301: destroyed records are pruned past the window,
+    /// and a Consent/changes from before what was pruned cannot be
+    /// answered, while the account's state does not fall back.
+    #[tokio::test]
+    async fn destroyed_records_past_the_window_are_pruned() {
+        let (_dir, store) = store().await;
+        let old = store
+            .create_consent_record(ALICE, &key(None), true, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let before = store.consent_state(ALICE).await.unwrap();
+        assert!(
+            store
+                .destroy_consent_record(ALICE, &old.id, 10)
+                .await
+                .unwrap()
+        );
+        let after_old = store.consent_state(ALICE).await.unwrap();
+        let recent = store
+            .create_consent_record(ALICE, &key(Some(ROOM)), true, None, 11)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .destroy_consent_record(ALICE, &recent.id, 20)
+                .await
+                .unwrap()
+        );
+        let state = store.consent_state(ALICE).await.unwrap();
+        // Another account's destroyed record, inside the window.
+        let erin = store
+            .create_consent_record(ERIN, &key(None), true, None, 12)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .destroy_consent_record(ERIN, &erin.id, 20)
+                .await
+                .unwrap()
+        );
+        let erin_state = store.consent_state(ERIN).await.unwrap();
+
+        // The cutoff is exclusive: destroyed at 10 stays at cutoff 10.
+        assert_eq!(store.prune_consent_destroyed(10).await.unwrap(), 0);
+        assert_eq!(store.prune_consent_destroyed(11).await.unwrap(), 1);
+        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM consent_destroyed ORDER BY id")
+            .fetch_all(&store.reader)
+            .await
+            .unwrap();
+        let mut expected = vec![recent.id.clone(), erin.id.clone()];
+        expected.sort();
+        assert_eq!(left, expected);
+        // From before the pruned destroy: cannot be answered.
+        assert!(
+            store
+                .consent_changes(ALICE, before, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // From the pruned destroy on: answered, with the later destroy.
+        let changes = store
+            .consent_changes(ALICE, after_old, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(changes.destroyed.is_empty() && changes.created.is_empty());
+        assert_eq!(changes.new_state, state);
+        assert_eq!(store.consent_state(ALICE).await.unwrap(), state);
+        // Pruning the last one leaves the state where it was.
+        assert_eq!(store.prune_consent_destroyed(21).await.unwrap(), 2);
+        assert_eq!(store.consent_state(ALICE).await.unwrap(), state);
+        assert!(
+            store
+                .consent_changes(ALICE, after_old, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let none = store
+            .consent_changes(ALICE, state, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            none,
+            ConsentChanges {
+                new_state: state,
+                ..ConsentChanges::default()
+            }
+        );
+        assert_eq!(store.consent_state(ERIN).await.unwrap(), erin_state);
+    }
+
+    /// Bead mimid-hehk.301: an outstanding request unchanged past the
+    /// window is withdrawn; a record left with no decision goes.
+    #[tokio::test]
+    async fn requests_unchanged_past_the_window_are_withdrawn() {
+        let (_dir, store) = store().await;
+        let bare = store
+            .create_consent_record(ALICE, &key(None), true, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let decided = store
+            .create_consent_record(
+                ALICE,
+                &key(Some(ROOM)),
+                true,
+                Some(ConsentDecision::Grant),
+                2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let other = "mimi://a.example/r/other";
+        let fresh = store
+            .create_consent_record(ALICE, &key(Some(other)), true, None, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        let since = store.consent_state(ALICE).await.unwrap();
+        // Exclusive cutoff: changed at 2 stays at cutoff 2.
+        assert_eq!(
+            store.expire_consent_requests(2, 6).await.unwrap(),
+            [ALICE.to_owned()]
+        );
+        assert!(
+            store
+                .consent_record(ALICE, &bare.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let kept = store
+            .consent_record(ALICE, &decided.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(kept.requested);
+        assert!(store.expire_consent_requests(3, 7).await.unwrap() == [ALICE.to_owned()]);
+        let kept = store
+            .consent_record(ALICE, &decided.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!kept.requested);
+        assert_eq!(kept.decision, Some(ConsentDecision::Grant));
+        assert!(
+            store
+                .consent_record(ALICE, &fresh.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .requested
+        );
+        let changes = store
+            .consent_changes(ALICE, since, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(changes.destroyed, [bare.id]);
+        assert_eq!(changes.updated, [decided.id]);
+        // Nothing more is due.
+        assert!(
+            store
+                .expire_consent_requests(3, 8)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

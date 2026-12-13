@@ -1054,6 +1054,52 @@ impl Hub {
         summaries
     }
 
+    /// How many distinct users of `domain` are listed in the
+    /// `participant_list` (protocol-07 §7.5) of a room among `room_ids`
+    /// that this hub hosts and whose list also names `user` (RFC 3986
+    /// normal form). A room not hosted here, or whose list does not
+    /// decode, adds nobody: the hub cannot see who is in it. The bound on
+    /// a peer's open consent requests per user counts these (bead
+    /// mimid-hehk.301).
+    pub async fn users_sharing_room(
+        &self,
+        room_ids: &[String],
+        user: &str,
+        domain: &Domain,
+    ) -> usize {
+        let _gate = self.gate.read().await;
+        let mut users = std::collections::BTreeSet::new();
+        for room_id in room_ids {
+            // One room at a time: this waits for that room's lock only.
+            let Ok(held) = self.hold(room_id).await else {
+                continue;
+            };
+            let Ok(room) = held.get() else {
+                continue;
+            };
+            // ponytail: decodes the whole summary for its participants;
+            // the target's rooms are few, and each is read once per new
+            // consent request.
+            let Some(participants) = summary(room_id, &room.observer, None).participants else {
+                continue;
+            };
+            let listed: Vec<String> = participants
+                .iter()
+                .filter_map(|(bytes, _)| std::str::from_utf8(bytes).ok())
+                .map(|text| lookup_uri(text, "participant").into_owned())
+                .collect();
+            if !listed.iter().any(|listed| listed == user) {
+                continue;
+            }
+            users.extend(
+                listed
+                    .into_iter()
+                    .filter(|listed| identity_domain(listed.as_bytes()).as_ref() == Some(domain)),
+            );
+        }
+        users.len()
+    }
+
     /// The summary of a closed room, from its stored snapshot and pending
     /// proposals. One that cannot be rebuilt is summarized from the
     /// snapshot alone, with no members, participants or roles.

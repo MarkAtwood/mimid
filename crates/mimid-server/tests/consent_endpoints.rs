@@ -68,6 +68,7 @@ fn with_operation(entry: &[u8], operation: u8) -> Vec<u8> {
 struct Provider {
     _dir: TempDir,
     store: Store,
+    follower: Arc<Follower>,
     app: Router,
 }
 
@@ -108,13 +109,16 @@ async fn provider(domain: &str, local_users: &[&str], peers: &[&str]) -> Provide
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let follower = Follower::new(domain.clone(), store.clone(), clock)
-        .with_peers(PeerClient::new(&domain, peers).unwrap());
+    let follower = Arc::new(
+        Follower::new(domain.clone(), store.clone(), clock)
+            .with_peers(PeerClient::new(&domain, peers).unwrap()),
+    );
     let base = BaseUrl::try_from(format!("https://mimi.{domain}")).unwrap();
-    let app = router(directory(&base), Arc::new(hub), Arc::new(follower));
+    let app = router(directory(&base), Arc::new(hub), Arc::clone(&follower));
     Provider {
         _dir: dir,
         store,
+        follower,
         app,
     }
 }
@@ -461,4 +465,119 @@ async fn an_entry_with_an_over_long_uri_is_refused_and_not_stored() {
         post(&b.app, REQUEST_CONSENT, FROM_A, REQUEST).await,
         StatusCode::ACCEPTED
     );
+}
+
+/// Bead mimid-hehk.301: a peer holds at most its bound of open requests
+/// per local user (the peer's users sharing a room with the user, none
+/// here, plus `CONSENT_REQUEST_SLACK`); one more evicts that peer's
+/// oldest, and another peer's request for the same user stays.
+#[tokio::test]
+async fn a_peer_past_its_bound_evicts_its_own_oldest_request_only() {
+    let slack = mimid_server::follower::consent::CONSENT_REQUEST_SLACK;
+    let b = provider("b.example", &[BOB], &["a.example", "c.example"]).await;
+    // carol@c.example asks first, so hers is the oldest request bob has.
+    const CAROL: &str = "mimi://c.example/u/carol";
+    let carol = with_uri(REQUEST, ALICE, CAROL);
+    assert_eq!(
+        post(&b.app, REQUEST_CONSENT, Some("mimi@c.example"), &carol).await,
+        StatusCode::ACCEPTED
+    );
+    // alice@a.example asks once per room, one more time than her bound.
+    let rooms: Vec<String> = (0..=slack)
+        .map(|n| format!("mimi://a.example/r/room-{n:03}"))
+        .collect();
+    for room in &rooms {
+        let request = with_uri(REQUEST, ROOM1, room);
+        assert_eq!(
+            post(&b.app, REQUEST_CONSENT, FROM_A, &request).await,
+            StatusCode::ACCEPTED,
+            "{room}"
+        );
+    }
+    let scope = |requester, room| ConsentKey {
+        requester_uri: requester,
+        target_uri: BOB,
+        room_id: Some(room),
+    };
+    // a.example's oldest went, with bob's record of it.
+    assert_eq!(
+        b.store
+            .consent_request(&scope(ALICE, &rooms[0]))
+            .await
+            .unwrap(),
+        None
+    );
+    for room in &rooms[1..] {
+        assert!(
+            b.store
+                .consent_request(&scope(ALICE, room))
+                .await
+                .unwrap()
+                .is_some(),
+            "{room}"
+        );
+    }
+    // c.example's request is untouched.
+    assert!(
+        b.store
+            .consent_request(&scope(CAROL, ROOM1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let records = b.store.consent_records(BOB).await.unwrap();
+    assert_eq!(records.len(), slack + 1);
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.room_id.as_deref() == Some(rooms[0].as_str()))
+    );
+    // Asking again for a scope already held replaces it and evicts nothing.
+    let again = with_uri(REQUEST, ROOM1, &rooms[slack]);
+    assert_eq!(
+        post(&b.app, REQUEST_CONSENT, FROM_A, &again).await,
+        StatusCode::ACCEPTED
+    );
+    assert!(
+        b.store
+            .consent_request(&scope(ALICE, &rooms[1]))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Bead mimid-hehk.301: an unanswered request ends with the message
+/// retention window, with the target's record of it and, past the same
+/// window, the record's tombstone.
+#[tokio::test]
+async fn an_unanswered_request_expires_with_the_retention_window() {
+    use mimid_server::follower::consent::ConsentSwept;
+    use std::time::Duration;
+    let b = provider("b.example", &[BOB], &["a.example"]).await;
+    assert_eq!(
+        post(&b.app, REQUEST_CONSENT, FROM_A, REQUEST).await,
+        StatusCode::ACCEPTED
+    );
+    let mut told = b.follower.subscribe_consent();
+    // Received now: inside an hour's window, nothing ends.
+    let swept = b
+        .follower
+        .sweep_consent(Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!(swept, ConsentSwept::default());
+    assert!(
+        b.store
+            .consent_request(&ROOM1_SCOPE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A window of nothing: everything received is past it.
+    let swept = b.follower.sweep_consent(Duration::ZERO).await.unwrap();
+    assert_eq!((swept.requests, swept.accounts, swept.destroyed), (1, 1, 1));
+    assert_eq!(b.store.consent_request(&ROOM1_SCOPE).await.unwrap(), None);
+    assert!(b.store.consent_records(BOB).await.unwrap().is_empty());
+    assert_eq!(told.try_recv().unwrap(), BOB);
 }
