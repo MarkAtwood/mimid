@@ -206,6 +206,18 @@ pub enum AgentError {
     /// No pending invite with that number.
     #[error("no pending invite {0}")]
     NoSuchInvite(u64),
+    /// Pending invite `number`'s Welcome failed staging for good (it is
+    /// malformed, fails verification, or is for none of this device's
+    /// KeyPackages), so the invite was discarded, with an
+    /// [`crate::Event::Problem`] (bead mimid-hehk.279).
+    #[error("invite {number} could not be verified and was discarded")]
+    InviteDiscarded {
+        /// The invite's number.
+        number: u64,
+        /// Why staging failed.
+        #[source]
+        source: Source,
+    },
     /// A fetched attachment could not be opened.
     #[error("the attachment: {0}")]
     Asset(#[from] crate::asset::AssetError),

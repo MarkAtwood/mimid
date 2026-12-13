@@ -91,6 +91,21 @@ async fn forged_invite(
     room_uri: Option<&str>,
     chat_room: &str,
 ) -> u64 {
+    forged_invite_with(server, bob, group_id, room_uri, chat_room, false).await
+}
+
+/// [`forged_invite`], whose Welcome carries, if `stale_tree`, the tree of
+/// mallory's group from before she added bob: one whose hash is not the
+/// GroupInfo's `tree_hash`, so staging the Welcome fails verification
+/// (RFC 9420 §12.4.3.1).
+async fn forged_invite_with(
+    server: &Server,
+    bob: &mut Agent,
+    group_id: &[u8],
+    room_uri: Option<&str>,
+    chat_room: &str,
+    stale_tree: bool,
+) -> u64 {
     bob.publish_key_packages(1).await.unwrap();
     let stored = server
         .store
@@ -145,12 +160,17 @@ async fn forged_invite(
         None => Vec::new(),
     };
     let mut group = Member::create(&mallory, group_id, &[], &components).unwrap();
+    let before = group.ratchet_tree().unwrap();
     let bundle = group
         .commit(&mallory, &[&stored.bytes], &[], &[], no_components)
         .unwrap();
     group.merge_pending_commit(&mallory).unwrap();
     let welcome = MLSMessage::tls_deserialize_exact(&bundle.welcome.unwrap()[..]).unwrap();
-    let tree = group.ratchet_tree().unwrap();
+    let tree = if stale_tree {
+        before
+    } else {
+        group.ratchet_tree().unwrap()
+    };
 
     let timestamp = now_ms();
     let fanout = FanoutMessage {
@@ -374,5 +394,63 @@ async fn a_removed_user_joins_the_room_again_by_invite() {
     .await;
     assert_eq!(bob.join(number).await.unwrap(), room);
     catch_up(&mut bob, &alice, &server, &room).await;
+    still_alices_room(&server, &mut alice, &mut bob, &room).await;
+}
+
+/// Bead mimid-hehk.279 (Mark 2026-12-12): a pending invite whose Welcome
+/// fails verification, here a ratchet tree whose hash is not the signed
+/// GroupInfo's `tree_hash`, is discarded at its first staging: the invite
+/// is gone, the user is told once, and the call says it was discarded.
+#[tokio::test]
+async fn a_welcome_failing_verification_is_discarded_with_one_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    let room = shared_room(&server, &mut alice, &mut bob).await;
+
+    let number = forged_invite_with(
+        &server,
+        &mut bob,
+        b"forged-stale-tree",
+        Some(&room),
+        &room,
+        true,
+    )
+    .await;
+    let discarded = bob.invite_details(number).await;
+
+    assert!(
+        matches!(&discarded, Err(AgentError::InviteDiscarded { number: n, .. }) if *n == number),
+        "{discarded:?}"
+    );
+    assert!(bob.invites().is_empty());
+    let again = bob.invite_details(number).await;
+    assert!(
+        matches!(again, Err(AgentError::NoSuchInvite(n)) if n == number),
+        "{again:?}"
+    );
+    // The Problem is journaled with the discard, so the next poll has it.
+    let problems: Vec<String> = bob
+        .poll()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Problem {
+                room: at,
+                description,
+            } => {
+                assert_eq!(at.as_deref(), Some(room.as_str()), "in the Chat it came in");
+                Some(description)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("could not be verified and was discarded"),
+        "{problems:?}"
+    );
     still_alices_room(&server, &mut alice, &mut bob, &room).await;
 }

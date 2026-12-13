@@ -141,11 +141,15 @@
 //! - [`Agent::invite_details`] keeps, in memory, what staging each
 //!   pending invite's Welcome gave, and stages it again only when its
 //!   tree arrives, after a rollback or a restart (bead mimid-hehk.9). A
-//!   staging that failed is not kept, so a Welcome that cannot be read is
-//!   staged again at every call, which is every sync while it is
-//!   pending, up to [`MAX_PENDING_INVITES`] of them. A KeyPackage key
-//!   lost while its invite is pending is noticed at [`Agent::join`],
-//!   which stages the Welcome afresh, and not in the details.
+//!   staging that fails for good discards the invite; one that fails in
+//!   this device's storage is not kept, so that Welcome is staged again
+//!   at every call, which is every sync, while the storage keeps failing
+//!   (bead mimid-hehk.279). Which failures are for good is read from
+//!   mimi-mls's error kinds: OpenMLS's own `LibraryError` counts as one,
+//!   and an error kind staging is not documented to return does not. A
+//!   KeyPackage key lost after its invite was staged is noticed at
+//!   [`Agent::join`], which stages the Welcome afresh, and not in the
+//!   details.
 //! - Proposals a hub's operator dropped (decision mimid-1wgh.378) are
 //!   discarded only after a Commit of this device's that includes them is
 //!   refused: the agent then asks the hub for the epoch's pending

@@ -12,8 +12,8 @@ use mimi_content::{
 };
 use mimi_mls::label::LabelSigner;
 use mimi_mls::member::{
-    AppDataUpdate, CommitBundle, CommitSummary, ExternalSender, Incoming, Member, OutOfSync,
-    Sender, WelcomeDetails,
+    AppDataUpdate, CommitBundle, CommitSummary, ExternalSender, Incoming, Member, MemberError,
+    OutOfSync, Sender, WelcomeDetails,
 };
 use mimi_mls::tls_codec::{Deserialize, Serialize, VLBytes};
 use mimi_mls::wire::{
@@ -113,6 +113,36 @@ fn invites_full_problem(chat_room: Option<String>) -> Event {
         ),
     }
 }
+/// Whether staging a pending invite's Welcome failed for good: because of
+/// the Welcome itself, so that staging it again fails again (bead
+/// mimid-hehk.279, Mark 2026-12-12). Malformed ([`MemberError::Decode`],
+/// [`MemberError::UnexpectedMessage`]), failing verification (the
+/// GroupInfo signature, the tree hash and leaf signatures, decryption,
+/// and none of this device's KeyPackages, all [`MemberError::Join`];
+/// [`MemberError::InvalidGroupInfo`], [`MemberError::MissingRatchetTree`])
+/// or a signer's credential that does not bind
+/// ([`MemberError::X509`], [`MemberError::DidWebvh`]; mimi-mls does no
+/// I/O, so neither waits on a fetch). [`MemberError::Storage`], this
+/// device's database failing, may pass; so is anything else, which
+/// staging is not documented to return, so that an unforeseen error
+/// keeps the invite rather than losing it.
+///
+/// ponytail: OpenMLS's `LibraryError` (a bug of OpenMLS's own) comes as
+/// [`MemberError::Join`] and discards the invite too; staging the same
+/// input again would meet the same bug.
+fn welcome_fails_for_good(error: &MemberError) -> bool {
+    matches!(
+        error,
+        MemberError::Decode(_)
+            | MemberError::UnexpectedMessage
+            | MemberError::Join(_)
+            | MemberError::InvalidGroupInfo(_)
+            | MemberError::MissingRatchetTree
+            | MemberError::X509(_)
+            | MemberError::DidWebvh(_)
+    )
+}
+
 /// "member" in [`default_roles`] (room-policy-04 §8.1.3 reserves 1 for
 /// "banned"): the role this agent gives the users it adds in an open room;
 /// in a room with roles it is the one named "member"
@@ -1912,6 +1942,41 @@ impl Agent {
         Ok(())
     }
 
+    /// Inside a transaction: pending invite `number`, whose Welcome
+    /// failed staging for good with `why`, is no longer pending, its
+    /// Welcome is not taken again, and the user is told; nothing is sent
+    /// (bead mimid-hehk.279). Its place under [`MAX_PENDING_INVITES`]
+    /// is free again.
+    ///
+    /// [`MAX_PENDING_INVITES`]: crate::state::MAX_PENDING_INVITES
+    fn discard_invite(&mut self, number: u64, why: &MemberError) -> Result<(), AgentError> {
+        let index = self
+            .state
+            .invites
+            .iter()
+            .position(|i| i.number == number)
+            .ok_or(AgentError::NoSuchInvite(number))?;
+        let discarded = self.state.invites.remove(index);
+        self.consume_welcome(discarded.welcome);
+        // The whole chain: MemberError::Join alone says only "cannot
+        // join the group".
+        let why = std::iter::successors(Some(why as &dyn std::error::Error), |e| e.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ");
+        tracing::warn!(
+            name: "agent_invite_discarded",
+            number,
+            error = %why,
+            "a pending invite's Welcome failed staging for good; the invite was discarded"
+        );
+        self.deliver(vec![Event::Problem {
+            room: discarded.room,
+            description: format!("an invite could not be verified and was discarded: {why}"),
+        }]);
+        self.save()
+    }
+
     /// Notes `welcome` (hex) as used, so that it is not taken again, the
     /// list kept at [`MAX_CONSUMED_WELCOMES`].
     fn consume_welcome(&mut self, welcome: String) {
@@ -3574,12 +3639,23 @@ impl Agent {
     /// tree arrives: a later call answers from what it gave (bead
     /// mimid-hehk.9), since nothing it verified can change while the
     /// invite is pending. [`Agent::join`] stages the Welcome again
-    /// whatever this kept. A staging that failed is not kept.
+    /// whatever this kept.
+    ///
+    /// A staging that fails for good, because of the Welcome itself
+    /// (malformed, failing verification, or for none of this device's
+    /// KeyPackages), discards the invite in one transaction: it leaves
+    /// [`Agent::invites`] and the `pending_invite` table, its Welcome is
+    /// not taken again if delivered again, and an [`Event::Problem`]
+    /// tells the user (bead mimid-hehk.279, Mark 2026-12-12). One that
+    /// fails in this device's storage keeps the invite, and the next call
+    /// stages it again.
     ///
     /// # Errors
     ///
-    /// As [`Agent::inviter`].
-    pub fn invite_details(&mut self, number: u64) -> Result<InviteDetails, AgentError> {
+    /// [`AgentError::NoSuchInvite`]; [`AgentError::InviteDiscarded`] when
+    /// the invite was discarded; the MLS error of a staging that may pass
+    /// later; and the errors of saving the state.
+    pub async fn invite_details(&mut self, number: u64) -> Result<InviteDetails, AgentError> {
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::ReadInvite)?;
         // An invite gone (joined or declined) leaves the cache here, the
@@ -3597,11 +3673,9 @@ impl Agent {
         // device's KeyPackage keys, none of which changes while the
         // invite is pending under this number but the tree, which only
         // arrives (bead mimid-hehk.9). Only a staging that succeeded is
-        // kept: one that failed is tried again at the next call, as a
-        // storage error reading the KeyPackage may pass.
-        // ponytail: a Welcome that keeps failing is staged again at every
-        // sync, up to MAX_PENDING_INVITES of them; cache the failure too
-        // if hostile Welcomes that fail late ever make that matter.
+        // kept: one that failed for good discards the invite, and one
+        // that failed in storage is tried again at the next call (bead
+        // mimid-hehk.279).
         let cached = self
             .staged_invites
             .get(&number)
@@ -3614,8 +3688,19 @@ impl Agent {
                 {
                     self.welcome_stagings += 1;
                 }
-                let details = Member::welcome_details(&self.identity, &welcome, tree.as_deref())
-                    .map_err(|e| AgentError::mls("reading the Welcome", e))?;
+                let details =
+                    match Member::welcome_details(&self.identity, &welcome, tree.as_deref()) {
+                        Ok(details) => details,
+                        Err(e) if welcome_fails_for_good(&e) => {
+                            self.transaction(|agent| agent.discard_invite(number, &e))
+                                .await?;
+                            return Err(AgentError::InviteDiscarded {
+                                number,
+                                source: e.into(),
+                            });
+                        }
+                        Err(e) => return Err(AgentError::mls("reading the Welcome", e)),
+                    };
                 self.staged_invites.insert(
                     number,
                     StagedInvite {

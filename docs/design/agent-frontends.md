@@ -2064,7 +2064,13 @@ Added on 2026-11-20:
       KeyPackage only when a staged Welcome becomes a group
       (`StagedWelcome::into_group`), so the later join still has it.
       The inviter was already read this way for the invite policy; the
-      same staging now gives all three.
+      same staging now gives all three. A Welcome whose staging fails
+      for good (malformed, failing verification, or for none of this
+      device's KeyPackages) discards its invite, with a problem notice,
+      and the invite's INVITE is withdrawn as any gone invite's is; one
+      that fails in this device's storage stays pending, shown without
+      details, and is staged again at the next sync (bead
+      mimid-hehk.279).
     - The invite is shown as `INVITE <nick> #<channel>`, the channel
       made from the name and URI by the §4 "Names" rules, against the
       channels already shown and the names other invites hold. The name
