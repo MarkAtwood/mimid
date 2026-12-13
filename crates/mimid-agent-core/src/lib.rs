@@ -136,8 +136,14 @@
 //!   mimid-hehk.8). An invite's Welcome and tree are written to their own
 //!   table once, not with every save, but every pending one is held in
 //!   memory too, each tree up to a live-stream message's size. The
-//!   messages held for rooms not joined yet, up to 256 of them, are still
-//!   in the state row and written with every save.
+//!   messages held for rooms not joined yet are bounded by octets, one
+//!   live-stream message's size a room and one for each pending invite
+//!   or Welcome waiting for its tree plus one in all, the oldest dropped
+//!   first, and deleted with the invite or Welcome whose group they are
+//!   for when it is dropped (bead mimid-hehk.284). All rooms share that
+//!   total, so a stranger's messages for groups of their own can push out
+//!   those held for a wanted invite; and they are still in the state
+//!   row, hex, and written with every save, up to about a GiB.
 //! - [`Agent::invite_details`] keeps, in memory, what staging each
 //!   pending invite's Welcome gave, and stages it again only when its
 //!   tree arrives, after a rollback or a restart (bead mimid-hehk.9). A

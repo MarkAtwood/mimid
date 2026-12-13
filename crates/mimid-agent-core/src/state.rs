@@ -211,6 +211,14 @@ pub(crate) struct Held {
     pub frank: Option<String>,
 }
 
+impl Held {
+    /// The octets the message and its Frank came in, as counted against
+    /// [`HELD_OCTETS_PER_ROOM`].
+    pub fn octets(&self) -> usize {
+        (self.message.len() + self.frank.as_ref().map_or(0, String::len)) / 2
+    }
+}
+
 /// One Message in [`State::handled`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -434,6 +442,14 @@ pub(crate) type StoredInvites = BTreeMap<u64, bool>;
 /// invites hold.
 pub const MAX_PENDING_INVITES: usize = 32;
 
+/// The most octets of MLSMessages (and their Franks) [`State::held`]
+/// keeps for one room not joined yet, the oldest dropped first: one
+/// live-stream frame's worth, so the largest message the provider can
+/// send is held, and a room's held messages cost no more than one more
+/// pending Welcome's tree (bead mimid-hehk.284). The total is
+/// [`State::held_budget`].
+pub(crate) const HELD_OCTETS_PER_ROOM: usize = mimid_live::MAX_MESSAGE_BYTES;
+
 /// The most contacts [`State::presented_scids`] keeps an SCID for; past
 /// it the oldest entry goes, so a contact whose change was seen long ago
 /// is accepted again only after it presents its SCID again.
@@ -590,6 +606,67 @@ impl State {
     /// tree are [`MAX_PENDING_INVITES`] already, so no other may be kept.
     pub fn invites_full(&self) -> bool {
         self.invites.len() + self.awaiting_tree.len() >= MAX_PENDING_INVITES
+    }
+
+    /// The octets [`State::held`] may hold, all rooms together: one
+    /// [`HELD_OCTETS_PER_ROOM`] for each pending invite and each Welcome
+    /// waiting for its tree, the rooms whose join replays them, and one
+    /// for messages that come before their Welcome (bead
+    /// mimid-hehk.284). [`MAX_PENDING_INVITES`] bounds it.
+    pub fn held_budget(&self) -> usize {
+        HELD_OCTETS_PER_ROOM * (self.invites.len() + self.awaiting_tree.len() + 1)
+    }
+
+    /// Keeps `held`, then [`State::trim_held`].
+    pub fn hold(&mut self, held: Held) {
+        self.held.push(held);
+        self.trim_held();
+    }
+
+    /// Drops the held messages of the rooms in `keys` (room URIs or
+    /// `group:<hex>`), then [`State::trim_held`]: for an invite or a
+    /// Welcome that is dropped, whose join will not replay them (bead
+    /// mimid-hehk.284).
+    pub fn drop_held(&mut self, keys: &[String]) {
+        self.held.retain(|held| !keys.contains(&held.room));
+        self.trim_held();
+    }
+
+    /// Holds [`State::held`] to [`HELD_OCTETS_PER_ROOM`] a room and
+    /// [`State::held_budget`] in all, dropping the oldest first. A room
+    /// keeps a run of its newest messages: once one of its messages is
+    /// dropped, every older one of the room goes too, since a replay
+    /// with a gap would fail at the gap anyway.
+    // ponytail: all rooms share the budget, so a stranger's messages for
+    // groups of their own can push out those of a pending invite's room;
+    // giving each pending invite's group a share of its own needs the
+    // group ID of every pending Welcome, which takes decrypting it.
+    pub fn trim_held(&mut self) {
+        let budget = self.held_budget();
+        let mut per_room: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut total = 0usize;
+        let mut full = false;
+        let mut keep = vec![false; self.held.len()];
+        for (index, held) in self.held.iter().enumerate().rev() {
+            let octets = held.octets();
+            let room = per_room.entry(held.room.as_str()).or_default();
+            if full || *room == usize::MAX {
+                continue;
+            }
+            if total + octets > budget {
+                full = true;
+                continue;
+            }
+            if *room + octets > HELD_OCTETS_PER_ROOM {
+                *room = usize::MAX;
+                continue;
+            }
+            *room += octets;
+            total += octets;
+            keep[index] = true;
+        }
+        let mut keep = keep.into_iter();
+        self.held.retain(|_| keep.next().unwrap_or(false));
     }
 
     /// The room URI of MLS group `group_id`, if this user knows the group.
@@ -1590,6 +1667,84 @@ mod tests {
                 if *p == path && detail == "is not a regular file"),
             "{err:?}"
         );
+    }
+
+    /// A held MLSMessage for `room` of `octets` octets, hex as the state
+    /// keeps it.
+    fn held_of(room: &str, octets: usize, accepted_at: u64) -> Held {
+        Held {
+            room: room.to_owned(),
+            message: "00".repeat(octets),
+            accepted_at,
+            frank: None,
+        }
+    }
+
+    /// Bead mimid-hehk.284: held messages are bounded by their octets,
+    /// not their count. Three messages of most of a frame each, far
+    /// fewer than any count limit, hold one room's worth at most: the
+    /// oldest go first, and the newest of each room stays. With no
+    /// invite pending, all rooms together hold one frame's worth; each
+    /// pending invite or Welcome waiting for its tree adds one.
+    #[test]
+    fn held_messages_are_bounded_by_octets_per_room_and_per_pending_invite() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let (_, mut s, _) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                Whose::Single {
+                    live_token: "token",
+                },
+                &crate::DidWebvhConfig::default(),
+            )
+            .unwrap();
+        let big = mimid_live::MAX_MESSAGE_BYTES / 2 + 1;
+        let kept = |s: &State| -> Vec<(String, u64)> {
+            s.held
+                .iter()
+                .map(|h| (h.room.clone(), h.accepted_at))
+                .collect()
+        };
+
+        // One room: two big messages pass its frame's worth, so the older
+        // goes at once.
+        s.hold(held_of("group:aa", big, 1));
+        s.hold(held_of("group:aa", big, 2));
+        assert_eq!(kept(&s), [("group:aa".to_owned(), 2)]);
+        // A message of the room's very size still fits, alone.
+        s.hold(held_of("group:aa", mimid_live::MAX_MESSAGE_BYTES, 3));
+        assert_eq!(kept(&s), [("group:aa".to_owned(), 3)]);
+
+        // No invite pending: two rooms share one frame's worth.
+        s.held.clear();
+        s.hold(held_of("group:aa", big, 4));
+        s.hold(held_of("group:bb", big, 5));
+        assert_eq!(kept(&s), [("group:bb".to_owned(), 5)]);
+
+        // One pending invite and one Welcome waiting for its tree: three
+        // frames' worth, a room's worth each.
+        s.push_invite("w1".into(), None, None);
+        s.awaiting_tree.push("w2".into());
+        s.held.clear();
+        let most = mimid_live::MAX_MESSAGE_BYTES - 1;
+        for (at, room) in ["group:aa", "group:bb", "group:cc"].iter().enumerate() {
+            s.hold(held_of(room, most, at as u64));
+        }
+        assert_eq!(s.held.len(), 3);
+        // A fourth room pushes the oldest out.
+        s.hold(held_of("group:dd", most, 9));
+        assert_eq!(
+            kept(&s).into_iter().map(|(r, _)| r).collect::<Vec<_>>(),
+            ["group:bb", "group:cc", "group:dd"]
+        );
+
+        // Many small messages of one room are not cut at a count.
+        s.held.clear();
+        for at in 0..1000 {
+            s.hold(held_of("group:aa", 100, at));
+        }
+        assert_eq!(s.held.len(), 1000);
     }
 
     #[test]
