@@ -11,7 +11,8 @@
 //! fake salt (an unknown name's SCRAM exchange and PLAIN login, and a
 //! valid password under another username, are among the logins; bead
 //! mimid-vc8m.5), nor a WebSocket ticket used and then refused as spent,
-//! and has the start event with both listen addresses.
+//! and has the start event with both listen addresses and the accepted
+//! JMAP and IRC logins of the app password.
 
 #![forbid(unsafe_code)]
 
@@ -360,6 +361,26 @@ async fn no_token_reaches_the_log() {
     assert!(log.contains(&addr.to_string()), "{log}");
     assert!(log.contains(&irc_addr.to_string()), "{log}");
     assert!(log.contains("mimid-agent stopped"), "{log}");
+    // The accepted logins are in it too (§7.2; bead mimid-hehk.186),
+    // with the credential's name and nothing secret beside it: the app
+    // password's first, over JMAP, at INFO; its IRC logins after that at
+    // DEBUG, the first use being counted across the front ends.
+    assert!(
+        log.lines().any(|line| line.contains(" INFO ")
+            && line.contains("JMAP login")
+            && line.contains("front_end=\"jmap\"")
+            && line.contains("credential=canary")),
+        "no accepted JMAP login at INFO: {log}"
+    );
+    for mechanism in ["PASS", "PLAIN", "SCRAM-SHA-256"] {
+        assert!(
+            log.lines().any(|line| line.contains("DEBUG")
+                && line.contains("IRC login ")
+                && line.contains(&format!("mechanism=\"{mechanism}\""))
+                && line.contains("credential=canary")),
+            "no accepted IRC {mechanism} login: {log}"
+        );
+    }
     // The refused reconnections failed syncs, and were logged as such.
     assert!(log.contains("sync with the server failed"), "{log}");
     assert!(!log.contains(&token), "the local token is in the log");

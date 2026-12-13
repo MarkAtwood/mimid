@@ -1000,6 +1000,12 @@ impl Authenticator for Client {
         let _ = (id, by);
     }
 
+    fn first_use(&self, id: CredentialId) -> bool {
+        // Since this client was made: the front end's own run, not the
+        // agent's, which logs its own line for the login.
+        lock(&self.shared.used_this_run).insert(id.0)
+    }
+
     fn limiter(&self) -> &Arc<Limiter> {
         &self.shared.limiter
     }

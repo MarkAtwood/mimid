@@ -435,6 +435,9 @@ struct Shared {
     hook: Option<Arc<dyn ChangeHook>>,
     /// The credentials the agent said were revoked.
     revoked: Mutex<BTreeSet<i64>>,
+    /// The credentials whose logins were taken since this client was
+    /// made (`Authenticator::first_use`).
+    used_this_run: Mutex<BTreeSet<i64>>,
     credential_changes: watch::Sender<u64>,
     limiter: Arc<Limiter>,
     /// The agent's run and the feed number the mirror stands at.
@@ -536,6 +539,7 @@ impl Client {
             keys: Mutex::new(ulid::Generator::new()),
             hook,
             revoked: Mutex::default(),
+            used_this_run: Mutex::default(),
             credential_changes,
             limiter: Arc::new(Limiter::new()),
             at: Mutex::new(None),

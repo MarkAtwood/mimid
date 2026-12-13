@@ -789,6 +789,9 @@ pub trait Authenticator: Send + Sync {
     fn is_active(&self, id: CredentialId) -> bool;
     /// [`Logins::note_used`].
     fn note_used(&self, id: CredentialId, by: &str);
+    /// [`Logins::first_use`]: whether this is `id`'s first successful
+    /// login this run, which a loopback login logs at INFO.
+    fn first_use(&self, id: CredentialId) -> bool;
     /// [`Logins::limiter`]: the failed-login slowdown and the cap on
     /// connections not logged in, per source and per name.
     fn limiter(&self) -> &Arc<Limiter>;
@@ -836,6 +839,10 @@ impl Authenticator for Logins {
 
     fn note_used(&self, id: CredentialId, by: &str) {
         Logins::note_used(self, id, by);
+    }
+
+    fn first_use(&self, id: CredentialId) -> bool {
+        Logins::first_use(self, id)
     }
 
     fn limiter(&self) -> &Arc<Limiter> {

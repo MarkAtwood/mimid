@@ -312,19 +312,39 @@ impl Ctx {
         login.tenant() == Some(self.store.tenant())
     }
 
-    fn note_login(&self, login: &Login, source: IpAddr) {
+    /// Notes a login of a front end's user by `mechanism` from `source`,
+    /// and logs it (docs/design/frontend-auth.md §7.2): at INFO, except
+    /// from a loopback source, where only the credential's first login
+    /// this run is INFO and later ones DEBUG
+    /// ([`mimid_agent_store::credentials::Logins::first_use`]).
+    fn note_login(&self, login: &Login, mechanism: &'static str, source: IpAddr) {
         lock(&self.seen).insert(login.id);
         self.credentials.limiter().succeeded(source);
         self.credentials.note_used(
             login.id,
             &format!("{} {} {source}", self.front_end, self.instance),
         );
-        tracing::debug!(
-            front_end = %self.front_end,
-            instance = %self.instance,
-            credential = %login.name,
-            "front-end user login checked at the agent"
-        );
+        let first = self.credentials.logins().first_use(login.id);
+        if source.is_loopback() && !first {
+            tracing::debug!(
+                front_end = %self.front_end,
+                instance = %self.instance,
+                peer = %source,
+                mechanism,
+                credential = %login.name,
+                "front-end user login checked at the agent"
+            );
+        } else {
+            tracing::info!(
+                name: "agent_login",
+                front_end = %self.front_end,
+                instance = %self.instance,
+                peer = %source,
+                mechanism,
+                credential = %login.name,
+                "front-end user login checked at the agent"
+            );
+        }
     }
 
     /// Counts a failed login of a front end's user from `source` and
@@ -1119,7 +1139,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                     .filter(|login| ctx.bound(login));
             match login {
                 Some(login) => {
-                    ctx.note_login(&login, source);
+                    ctx.note_login(&login, "plain", source);
                     Ok(Some(
                         Credential {
                             id: login.id.0,
@@ -1199,7 +1219,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                     }
                 }) {
                 Ok((login, server_final)) => {
-                    ctx.note_login(&login, open.source);
+                    ctx.note_login(&login, "scram-sha-256", open.source);
                     Ok(Some(
                         ScramFinal {
                             credential: Credential {

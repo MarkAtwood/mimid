@@ -5,7 +5,8 @@
 //! wrong secret over plain TCP, TLS and the WebSocket (on its own
 //! listener and on `[jmap] listen_tls`; bead mimid-wmdj.1.15), and a
 //! `Login` right and wrong over each, holds none of those secrets, and
-//! has the listeners' start and each transport's failed hello.
+//! has the listeners' start, each transport's failed hello, and the
+//! accepted hellos and `Login`s.
 //!
 //! Its own test binary, because it installs the process's subscriber.
 
@@ -160,6 +161,23 @@ async fn no_secret_of_the_network_transports_reaches_the_log() {
     assert!(
         websocket >= 2,
         "{websocket} WebSocket hello failures logged: {log}"
+    );
+    // The accepted hellos and logins are in it too (§7.2; bead
+    // mimid-hehk.186), at INFO over TLS and the WebSocket.
+    for transport in ["frontend-tls", "frontend-websocket"] {
+        assert!(
+            log.lines().any(|line| line.contains(" INFO ")
+                && line.contains("front-end connection admitted")
+                && line.contains(transport)
+                && line.contains("credential=canary")),
+            "no accepted hello logged for {transport}: {log}"
+        );
+    }
+    assert!(
+        log.lines().any(|line| line.contains(" INFO ")
+            && line.contains("front-end user login checked at the agent")
+            && line.contains("credential=canary")),
+        "no accepted Login logged: {log}"
     );
     assert!(!log.contains(&token), "the local token is in the log");
     for secret in [&password, &wrong] {

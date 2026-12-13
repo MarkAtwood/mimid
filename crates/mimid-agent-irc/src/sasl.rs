@@ -266,7 +266,7 @@ impl Unregistered {
         // them (docs/design/multi-user-agent.md §5). The login was routed
         // when it was checked; one whose user is not served is refused.
         if !self.attach(&login) {
-            self.sasl_failed("no-such-credential").await;
+            self.sasl_failed("user-not-served").await;
             return;
         }
         self.lobby()
