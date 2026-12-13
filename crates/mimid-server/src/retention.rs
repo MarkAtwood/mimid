@@ -19,6 +19,12 @@
 //! module; rows deleted by an operator are handled the same way (decision
 //! mimid-1wgh.83).
 //!
+//! With [`MessageSweeper::with_hub`], each sweep also closes the hub's
+//! rooms that have had no event for the same retention and that are
+//! abandoned or left to their creator alone
+//! ([`crate::hub::Hub::close_idle_rooms`]; bead mimid-hehk.302). With
+//! unlimited retention there is no sweep and no room is closed this way.
+//!
 //! # Limitations
 //!
 //! - A request the hub accepted more than the retention ago is no longer
@@ -33,7 +39,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::hub::Clock;
+use crate::hub::{Clock, Hub};
 use crate::store::{ExpiredEvents, Store, StoreError};
 
 /// The default retention, 7 days in seconds (Mark, 2026-11-21; decision
@@ -106,6 +112,8 @@ pub struct MessageSweeper {
     store: Store,
     clock: Arc<dyn Clock>,
     retention: Duration,
+    /// The hub whose idle rooms each sweep closes, if any.
+    hub: Option<Arc<Hub>>,
 }
 
 impl std::fmt::Debug for MessageSweeper {
@@ -125,7 +133,17 @@ impl MessageSweeper {
             store,
             clock,
             retention,
+            hub: None,
         }
+    }
+
+    /// The same sweeper, which after each sweep also closes `hub`'s rooms
+    /// that have been idle for the retention and are abandoned or left to
+    /// their creator ([`Hub::close_idle_rooms`]; bead mimid-hehk.302).
+    #[must_use]
+    pub fn with_hub(mut self, hub: Arc<Hub>) -> Self {
+        self.hub = Some(hub);
+        self
     }
 
     /// Deletes every event accepted `retention` or longer ago, batch by
@@ -170,6 +188,22 @@ impl MessageSweeper {
             }
             // Requests run between batches.
             tokio::task::yield_now().await;
+        }
+        if let Some(hub) = &self.hub {
+            // Failures are logged there, and the next sweep goes on.
+            match hub.close_idle_rooms(self.retention).await {
+                Ok(0) => {}
+                Ok(closed) => tracing::info!(
+                    name: "idle_rooms_closed",
+                    closed,
+                    "idle rooms closed"
+                ),
+                Err(error) => tracing::warn!(
+                    name: "room_close_idle_failed",
+                    error = &error as &dyn std::error::Error,
+                    "idle rooms not read; the next sweep goes on"
+                ),
+            }
         }
         if total.follower > 0 || total.hub > 0 {
             tracing::info!(

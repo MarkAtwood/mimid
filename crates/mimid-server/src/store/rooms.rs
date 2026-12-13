@@ -22,17 +22,19 @@ pub struct RoomSnapshot {
 }
 
 impl Store {
-    /// Inserts a new room.
+    /// Inserts a new room, created by the user `creator` (the
+    /// BasicCredential identity of its one leaf; bead mimid-hehk.302).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::OutOfRange`] if `epoch` or `created_at`
     /// exceeds `i64::MAX`, and [`StoreError::Sqlx`] if the insert fails,
     /// including when the room ID or group ID is already stored.
-    pub async fn insert_room(&self, room: &RoomSnapshot) -> Result<(), StoreError> {
+    pub async fn insert_room(&self, room: &RoomSnapshot, creator: &[u8]) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO room (room_id, group_id, epoch, group_info, ratchet_tree, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO room \
+             (room_id, group_id, epoch, group_info, ratchet_tree, created_at, creator) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&room.room_id)
         .bind(&room.group_id)
@@ -40,9 +42,40 @@ impl Store {
         .bind(&room.group_info)
         .bind(&room.ratchet_tree)
         .bind(to_sql_int(room.created_at)?)
+        .bind(creator)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Every hosted room with no activity since `cutoff`: created at or
+    /// before it, and no event accepted in it after it
+    /// (`last_accepted_at`, which retention does not lower). Each comes
+    /// with its creator, `None` for a room created before the hub kept
+    /// one (bead mimid-hehk.302). Ordered by room ID.
+    ///
+    /// ponytail: a scan of the `room` table, run once a sweep interval;
+    /// an index on the activity time is the upgrade if a hub hosts
+    /// enough rooms for the scan to show.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `cutoff` exceeds `i64::MAX`,
+    /// and [`StoreError::Sqlx`] if the query fails.
+    pub async fn idle_rooms(
+        &self,
+        cutoff: u64,
+    ) -> Result<Vec<(String, Option<Vec<u8>>)>, StoreError> {
+        let cutoff = to_sql_int(cutoff)?;
+        Ok(sqlx::query_as(
+            "SELECT room_id, creator FROM room \
+             WHERE closed_at IS NULL AND created_at <= ? AND last_accepted_at <= ? \
+             ORDER BY room_id",
+        )
+        .bind(cutoff)
+        .bind(cutoff)
+        .fetch_all(&self.reader)
+        .await?)
     }
 
     /// Returns the snapshot of every room the hub hosts, ordered by room

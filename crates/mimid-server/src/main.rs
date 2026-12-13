@@ -393,6 +393,8 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&clock),
             Duration::from_secs(seconds),
         )
+        // Bead mimid-hehk.302: idle rooms close on the same window.
+        .with_hub(Arc::clone(&hub))
         .spawn()
     });
     // Decision mimid-1wgh.37.104.11: a follower cannot tell from its own
