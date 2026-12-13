@@ -25,7 +25,13 @@
 //!
 //! The live stream's operations record it (`crate::stream`).
 //!
-//! The [`IdleClientSweeper`] looks every [`IDLE_SWEEP_INTERVAL`].
+//! The [`IdleClientSweeper`] looks every [`IDLE_SWEEP_INTERVAL`]. It
+//! first deletes every KeyPackage whose lifetime has ended, which no
+//! claim may hand out any more, so that it neither piles up nor leaves
+//! its client believing it is still published: each user who lost one is
+//! told, as by a delete (bead mimid-hehk.312). It does so with no idle
+//! period too. A deleted KeyPackage still counts, for the idle rule
+//! above, as a KeyPackage record up to its `not_after`.
 //!
 //! # Limitations
 //!
@@ -41,6 +47,13 @@
 //!   bound until that KeyPackage expires and the period passes.
 //! - Unbinding does not remove the client from any room
 //!   (docs/design/binary-live-stream.md §10.2).
+//! - Between sweeps, a KeyPackage that has expired is left out of the
+//!   list and the count against `maxKeyPackages` at once, and deleted by
+//!   the account's next publish, but its client is told only by the
+//!   sweep, up to [`IDLE_SWEEP_INTERVAL`] late. The provider renews
+//!   nothing before expiry: a client that published all its KeyPackages
+//!   together has none claimable from their `not_after` until it
+//!   publishes more.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,12 +71,13 @@ pub const DEFAULT_CLIENT_IDLE_SECS: u64 = 90 * 24 * 60 * 60;
 /// INVENTED, NOT FROM SPEC.
 pub const MIN_CLIENT_IDLE_SECS: u64 = 24 * 60 * 60;
 
-/// How often [`IdleClientSweeper::spawn`] looks for idle clients.
+/// How often [`IdleClientSweeper::spawn`] looks for expired KeyPackages
+/// and idle clients.
 /// INVENTED, NOT FROM SPEC.
 pub const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// Clients one sweep transaction unbinds at most. INVENTED, NOT FROM
-/// SPEC.
+/// Clients one sweep transaction unbinds, or KeyPackages it deletes as
+/// expired, at most. INVENTED, NOT FROM SPEC.
 pub const IDLE_SWEEP_BATCH: u64 = 100;
 
 /// How long a client may be idle before it is unbound.
@@ -112,10 +126,11 @@ impl<'de> Deserialize<'de> for ClientIdle {
     }
 }
 
-/// Unbinds idle clients (module documentation).
+/// Deletes expired KeyPackages and unbinds idle clients (module
+/// documentation).
 pub struct IdleClientSweeper {
     key_packages: Arc<KeyPackages>,
-    period: Duration,
+    period: Option<Duration>,
 }
 
 impl std::fmt::Debug for IdleClientSweeper {
@@ -127,29 +142,55 @@ impl std::fmt::Debug for IdleClientSweeper {
 }
 
 impl IdleClientSweeper {
-    /// A sweeper that unbinds the clients of `key_packages` idle for
-    /// `period`, by its clock.
+    /// A sweeper that deletes the expired KeyPackages of `key_packages`
+    /// and unbinds its clients idle for `period`, if one is given, by its
+    /// clock.
     #[must_use]
-    pub fn new(key_packages: Arc<KeyPackages>, period: Duration) -> Self {
+    pub fn new(key_packages: Arc<KeyPackages>, period: Option<Duration>) -> Self {
         Self {
             key_packages,
             period,
         }
     }
 
-    /// Unbinds every client idle for the period, and logs how many: one
-    /// event per sweep besides one per client.
+    /// Deletes every expired KeyPackage, then unbinds every client idle
+    /// for the period, if there is one; returns how many clients were
+    /// unbound. Each part logs one event per sweep, besides one per
+    /// unbound client.
     ///
-    /// A sweep that unbound a client is INFO, because a client losing
-    /// its binding is visible to it; one that found none is DEBUG,
-    /// since nothing changed. Both carry the name, as `blob_sweep` and
-    /// `message_sweep` do, so one query shows every sweep.
+    /// A sweep that changed something is INFO, because a client losing
+    /// its binding or KeyPackages is visible to it; one that found
+    /// nothing is DEBUG. Each event carries its name, as `blob_sweep`
+    /// and `message_sweep` do, so one query shows every sweep.
     ///
     /// # Errors
     ///
     /// Returns the store's error, already logged; the next sweep goes on.
     pub async fn sweep(&self) -> Result<u64, StoreError> {
-        match self.key_packages.unbind_idle_clients(self.period).await {
+        match self.key_packages.delete_expired_key_packages().await {
+            Ok(0) => tracing::debug!(
+                name: "key_package_expiry_sweep",
+                users = 0,
+                "no expired KeyPackages"
+            ),
+            Ok(users) => tracing::info!(
+                name: "key_package_expiry_sweep",
+                users,
+                "expired KeyPackages deleted"
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    name: "key_package_expiry_sweep_failed",
+                    error = &error as &dyn std::error::Error,
+                    "expired KeyPackages not all deleted; the next sweep goes on"
+                );
+                return Err(error);
+            }
+        }
+        let Some(period) = self.period else {
+            return Ok(0);
+        };
+        match self.key_packages.unbind_idle_clients(period).await {
             Ok(0) => {
                 tracing::debug!(name: "client_idle_sweep", unbound = 0, "no idle clients");
                 Ok(0)

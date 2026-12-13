@@ -1038,9 +1038,9 @@ Among the changes that move a kind's state:
 
 - Chat: a Chat created, bound or unbound; its accepted record set
   (Section 8.3); the room's name, for a room the provider hosts.
-- KeyPackage: a KeyPackage published, destroyed, replaced, or handed out
-  to a key material request (Section 9.4), so the client can replenish
-  its KeyPackages.
+- KeyPackage: a KeyPackage published, destroyed, replaced, expired
+  (Section 9.2), or handed out to a key material request (Section 9.4),
+  so the client can replenish its KeyPackages.
 - Client: a signature key bound or unbound.
 - Consent: a record created, changed or destroyed, including by a
   request or decision from another provider (Section 11.7).
@@ -1549,7 +1549,11 @@ When `maxClients` keys are already bound, the provider refuses with
 Each client has at most one last-resort KeyPackage: publishing one
 destroys that client's previous last-resort KeyPackage. The provider
 MUST refuse with `overQuota` a KeyPackage that would make the account
-hold more than `maxKeyPackages`, counted after that replacement.
+hold more than `maxKeyPackages`, counted after that replacement. An
+expired KeyPackage (its lifetime, which includes its `not_after` second,
+ended by the provider's clock; RFC 9420 §7.2) is not counted: mimid
+destroys the account's expired ones in the same transaction (bead
+mimid-hehk.312).
 
 `Ack` fields:
 
@@ -1577,7 +1581,10 @@ Lists the account's KeyPackage records. No request fields.
   octets as published) and `lastResort` (bool).
 
 A KeyPackage handed out (Section 9.4) is no longer listed, except a
-last-resort one a provider keeps.
+last-resort one a provider keeps. Nor is an expired one, which can no
+longer be handed out: the provider destroys it, which moves the state
+(Section 7), so the client learns it is gone and replenishes (bead
+mimid-hehk.312).
 
 Errors: `serverFail`.
 
@@ -2674,6 +2681,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | `cipherSuites` | `[1]` | |
 | `credentialTypes` | `[1, 8]`: basic and the did:webvh credential type at the code point draft-atwood-mls-didwebvh-credential suggests; the configured one in place of 8 when `[did_webvh] credential_type` is set. Absent only from a server without KeyPackages. Not invented: the types are what the upload check accepts, the code points RFC 9420 §17.5's and the draft's | bead mimid-1wgh.177.1.6 |
 | `maxKeyPackages` | 97 by default, configurable | |
+| Destroying expired KeyPackages (Section 9.2) | by the sweep every hour (`client_idle::IDLE_SWEEP_INTERVAL`), 100 per transaction, each account that lost one told by `Changed`; also the account's own at each publish. Left out of the list and the count at once. No renewal before expiry | bead mimid-hehk.312 |
 | `maxKeyPackageLifetime` | 365 days + 1 hour | decision mimid-1wgh.7.25 |
 | `messageRetention` | 7 days by default, configurable, or unlimited | decision mimid-1wgh.82 |
 | Key material limit | per account, a bucket of 30, refilled one per second; `retryAfter` the whole seconds until a token is back, at least 1 | bead mimid-e64f.21 |

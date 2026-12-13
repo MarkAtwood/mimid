@@ -377,15 +377,17 @@ async fn main() -> anyhow::Result<()> {
     // one that never restarts.
     let _catch_up_probe = (config.catch_up_probe_secs > 0)
         .then(|| follower.spawn_probe(Duration::from_secs(config.catch_up_probe_secs)));
-    // Clean-room finding C6: idle signature keys are unbound; the sweep
-    // runs until exit.
-    let _idle_client_sweep = config.client_idle_unbind_secs.seconds().map(|seconds| {
-        mimid_server::client_idle::IdleClientSweeper::new(
-            Arc::clone(&key_packages),
-            Duration::from_secs(seconds),
-        )
-        .spawn()
-    });
+    // Clean-room finding C6: idle signature keys are unbound; expired
+    // KeyPackages are deleted with or without that (bead
+    // mimid-hehk.312). The sweep runs until exit.
+    let _idle_client_sweep = mimid_server::client_idle::IdleClientSweeper::new(
+        Arc::clone(&key_packages),
+        config
+            .client_idle_unbind_secs
+            .seconds()
+            .map(Duration::from_secs),
+    )
+    .spawn();
     let stream = stream::router(
         &config.base_url,
         store.clone(),

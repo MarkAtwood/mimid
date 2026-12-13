@@ -583,7 +583,10 @@ impl KeyPackages {
                     last_resort: entry.last_resort,
                     not_after: entry.not_after,
                 },
-                options,
+                InsertOptions {
+                    expired_before: Some(self.now_ms() / 1_000),
+                    ..options
+                },
             )
             .await?;
         match outcome {
@@ -607,7 +610,9 @@ impl KeyPackages {
         }
     }
 
-    /// `user`'s stored KeyPackages, expired ones included.
+    /// `user`'s stored KeyPackages that have not expired by the clock:
+    /// those a keyMaterial request may still be given (bead
+    /// mimid-hehk.312).
     ///
     /// # Errors
     ///
@@ -617,12 +622,51 @@ impl KeyPackages {
         user: &LocalUser,
     ) -> Result<Vec<KeyPackageEntry>, StoreError> {
         Ok(self
-            .store
-            .key_packages_of_user(user.as_str())
+            .unexpired_key_packages(user)
             .await?
             .into_iter()
             .map(KeyPackageEntry::from)
             .collect())
+    }
+
+    /// `user`'s stored KeyPackages whose lifetime, which includes its
+    /// `not_after` second (RFC 9420 §7.2), has not ended by the clock.
+    async fn unexpired_key_packages(
+        &self,
+        user: &LocalUser,
+    ) -> Result<Vec<StoredKeyPackage>, StoreError> {
+        let now = self.now_ms() / 1_000;
+        let mut stored = self.store.key_packages_of_user(user.as_str()).await?;
+        stored.retain(|kp| kp.not_after >= now);
+        Ok(stored)
+    }
+
+    /// Deletes every stored KeyPackage expired by the clock, a batch of
+    /// [`crate::client_idle::IDLE_SWEEP_BATCH`] per transaction, and
+    /// announces each user who lost one (bead mimid-hehk.312). Returns
+    /// how many users were announced, counting a user once per batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the store fails; what earlier batches
+    /// deleted stays deleted.
+    pub async fn delete_expired_key_packages(&self) -> Result<u64, StoreError> {
+        let before = self.now_ms() / 1_000;
+        let mut total = 0;
+        loop {
+            let users = self
+                .store
+                .delete_expired_key_packages(before, crate::client_idle::IDLE_SWEEP_BATCH)
+                .await?;
+            for user_uri in &users {
+                self.announce(user_uri);
+            }
+            total += users.len() as u64;
+            if users.is_empty() {
+                return Ok(total);
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     /// As [`KeyPackages::list_key_packages`], with each KeyPackage's bytes
@@ -636,8 +680,7 @@ impl KeyPackages {
         user: &LocalUser,
     ) -> Result<Vec<(KeyPackageEntry, Vec<u8>)>, StoreError> {
         Ok(self
-            .store
-            .key_packages_of_user(user.as_str())
+            .unexpired_key_packages(user)
             .await?
             .into_iter()
             .map(|stored| {
