@@ -98,7 +98,11 @@ pub enum Part {
 /// The fields of an `ExternalPart` after `cardinality` (§4.4, §4.5).
 ///
 /// Integer widths follow the CDDL `.size` controls.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` output shows the length of `key` and `nonce`, never their
+/// octets (AGENTS.md, Security invariants), so a [`MimiContent`] holding
+/// one can be logged without giving away the attachment's key.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExternalPart {
     /// IANA media type of the referenced content.
     pub content_type: String,
@@ -125,6 +129,28 @@ pub struct ExternalPart {
     pub description: String,
     /// Optional suggested filename; empty if absent.
     pub filename: String,
+}
+
+impl std::fmt::Debug for ExternalPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalPart")
+            .field("content_type", &self.content_type)
+            .field("url", &self.url)
+            .field("expires", &self.expires)
+            .field("size", &self.size)
+            .field("enc_alg", &self.enc_alg)
+            .field("key", &format_args!("<{} octets redacted>", self.key.len()))
+            .field(
+                "nonce",
+                &format_args!("<{} octets redacted>", self.nonce.len()),
+            )
+            .field("aad", &self.aad)
+            .field("hash_alg", &self.hash_alg)
+            .field("content_hash", &self.content_hash)
+            .field("description", &self.description)
+            .field("filename", &self.filename)
+            .finish()
+    }
 }
 
 /// A part disposition, 0..=255 (§4.4, §8.2.2).
@@ -166,4 +192,47 @@ pub enum PartSemantics {
     SingleUnit,
     /// `processAll` (2): the receiver processes each part on its own.
     ProcessAll,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AGENTS.md, Security invariants: "secret-bearing types redact their
+    /// `Debug` output". The key and nonce may appear in neither the hex
+    /// nor the decimal array form, at any depth of a message.
+    #[test]
+    fn external_part_debug_redacts_key_and_nonce() {
+        let external = ExternalPart {
+            content_type: "image/png".to_owned(),
+            url: "https://example.com/a".to_owned(),
+            expires: 0,
+            size: 7,
+            enc_alg: 16,
+            key: [0xde, 0xad, 0xbe, 0xef].repeat(4),
+            nonce: [0xc0, 0xff, 0xee].repeat(4),
+            aad: b"aad".to_vec(),
+            hash_alg: 1,
+            content_hash: vec![0x42; 32],
+            description: String::new(),
+            filename: "a.png".to_owned(),
+        };
+        let nested = NestedPart {
+            disposition: Disposition::ATTACHMENT,
+            language: String::new(),
+            part: Part::External(external.clone()),
+        };
+        for debug in [format!("{external:?}"), format!("{nested:#?}")] {
+            let flat = debug.to_lowercase().replace([' ', '\n', ','], "");
+            for secret in ["deadbeef", "222173190239", "c0ffee", "192255238"] {
+                assert!(!flat.contains(secret), "{secret} in {debug}");
+            }
+            assert!(
+                debug.contains("a.png") && debug.contains("image/png"),
+                "{debug}"
+            );
+            assert!(debug.contains("<16 octets redacted>"), "{debug}");
+            assert!(debug.contains("<12 octets redacted>"), "{debug}");
+        }
+    }
 }
