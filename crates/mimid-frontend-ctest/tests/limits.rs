@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 use mimid_frontend::{
     BLOB_CHUNK_LEN, BOOT_LEN, FRAME_PREFIX_LEN, MAX_CAPABILITY_LEN, MAX_FRAME_LEN,
     MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN, MAX_LIST_LEN, MAX_RECORD_DEPTH,
-    MAX_SCRAM_LEN, MAX_SECRET_LEN, VERSION, cbor, flow,
+    MAX_SCRAM_LEN, MAX_SECRET_LEN, OLDEST_VERSION, VERSION, cbor, flow,
 };
 use mimid_frontend_ctest::tool;
 
 fn rust() -> BTreeMap<&'static str, String> {
     [
         ("VERSION", VERSION.to_string()),
+        ("OLDEST_VERSION", OLDEST_VERSION.to_string()),
         ("FRAME_PREFIX_LEN", FRAME_PREFIX_LEN.to_string()),
         ("MAX_FRAME_LEN", MAX_FRAME_LEN.to_string()),
         ("BLOB_CHUNK_LEN", BLOB_CHUNK_LEN.to_string()),

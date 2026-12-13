@@ -106,7 +106,13 @@
 //! - Revocations are told for the credentials the agent checked on the
 //!   current connection; after a reconnection, a credential checked on
 //!   an earlier one is not watched by the agent until it is checked
-//!   again (decision mimid-1wgh.286).
+//!   again (decision mimid-1wgh.286), by a login or by
+//!   [`Client::credential_active`] (decision mimid-1wgh.382), which a
+//!   front end calls at each connection for what it keeps per credential.
+//! - The client says version 2 and, refused `unsupportedVersion`,
+//!   connects again saying version 1, logging that once
+//!   (`frontend_client_old_agent`); against such an agent
+//!   [`Client::credential_active`] answers `None`.
 //! - The per-source limiter of failed logins is the agent's: the trait's
 //!   `check_plain` and `scram_start` give it no source, and count against
 //!   the socket's own; [`Client::check_plain_from`] and
@@ -133,7 +139,7 @@ use std::time::Duration;
 use mimid_agent_store::api::{ApiFuture, RemoteError};
 use mimid_agent_store::credentials::limits::Limiter;
 use mimid_agent_store::{Boot, Change, State};
-use mimid_frontend::{AgentHello, AgentMessage, Op, Payload, Secret};
+use mimid_frontend::{AgentHello, AgentMessage, OLDEST_VERSION, Op, Payload, Secret, VERSION};
 use tokio::sync::{broadcast, watch};
 
 use crate::link::{Call, Link, Pushed};
@@ -433,11 +439,14 @@ struct Shared {
     status: watch::Sender<Status>,
     keys: Mutex<ulid::Generator>,
     hook: Option<Arc<dyn ChangeHook>>,
-    /// The credentials the agent said were revoked.
+    /// The credentials the agent said were revoked, pushed or answered
+    /// so (`Client::credential_active`).
     revoked: Mutex<BTreeSet<i64>>,
     /// The credentials whose logins were taken since this client was
     /// made (`Authenticator::first_use`).
     used_this_run: Mutex<BTreeSet<i64>>,
+    /// Whether an agent of an older version was logged.
+    told_old: AtomicBool,
     credential_changes: watch::Sender<u64>,
     limiter: Arc<Limiter>,
     /// The agent's run and the feed number the mirror stands at.
@@ -515,14 +524,8 @@ impl Client {
         config: Config,
         hook: Option<Arc<dyn ChangeHook>>,
     ) -> Result<Self, ConnectError> {
-        let (link, hello, pushed) = Link::open(
-            &config.transport,
-            &config.front_end,
-            &config.instance,
-            &config.credential,
-            1,
-        )
-        .await?;
+        let told_old = AtomicBool::new(false);
+        let (link, hello, pushed) = open(&config, 1, &told_old).await?;
         let (ticks, _) = broadcast::channel(16);
         let (status, _) = watch::channel(Status::Down);
         let (credential_changes, _) = watch::channel(0);
@@ -540,6 +543,7 @@ impl Client {
             hook,
             revoked: Mutex::default(),
             used_this_run: Mutex::default(),
+            told_old,
             credential_changes,
             limiter: Arc::new(Limiter::new()),
             at: Mutex::new(None),
@@ -778,16 +782,40 @@ async fn serve(shared: &Arc<Shared>, session: &mut Session, stop: &mut watch::Re
 /// Connects again: a new connection, its hello and [`begin`].
 async fn reconnect(shared: &Arc<Shared>) -> Result<Session, ConnectError> {
     let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let config = &shared.config;
-    let (link, hello, pushed) = Link::open(
-        &config.transport,
-        &config.front_end,
-        &config.instance,
-        &config.credential,
-        generation,
-    )
-    .await?;
+    let (link, hello, pushed) = open(&shared.config, generation, &shared.told_old).await?;
     begin(shared, link, &hello, pushed).await
+}
+
+/// A new connection and its hello, of [`VERSION`]; with an agent that
+/// refuses it as `unsupportedVersion`, one more of [`OLDEST_VERSION`],
+/// logged once per client (decision mimid-1wgh.382).
+async fn open(
+    config: &Config,
+    generation: u64,
+    told_old: &AtomicBool,
+) -> Result<(Link, AgentHello, Pushed), ConnectError> {
+    let hello = |version| {
+        Link::open(
+            &config.transport,
+            &config.front_end,
+            &config.instance,
+            &config.credential,
+            (generation, version),
+        )
+    };
+    match hello(VERSION).await {
+        Err(ConnectError::Refused { code, .. }) if code == "unsupportedVersion" => {
+            if !told_old.swap(true, Ordering::SeqCst) {
+                tracing::warn!(
+                    name: "frontend_client_old_agent",
+                    version = OLDEST_VERSION,
+                    "the agent speaks an older version of the front-end protocol: it cannot be asked whether a credential is still active, so a credential revoked while this front end was not connected is not noticed"
+                );
+            }
+            hello(OLDEST_VERSION).await
+        }
+        other => other,
+    }
 }
 
 /// The connection task: serves a session, and when it ends connects

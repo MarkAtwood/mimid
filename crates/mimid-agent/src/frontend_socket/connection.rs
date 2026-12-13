@@ -19,7 +19,7 @@ use mimid_agent_store::credentials::{Credentials, Login};
 use mimid_frontend::frame::{self, FrameError};
 use mimid_frontend::{
     AgentHello, AgentMessage, DecodeError, ErrorCode, ErrorMessage, FrontEndMessage, MAX_FRAME_LEN,
-    Request, VERSION, flow,
+    OLDEST_VERSION, Request, VERSION, flow,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
@@ -225,6 +225,8 @@ impl Drop for Instance {
 /// A connection past its hello.
 struct Session {
     login: Login,
+    /// The version the hello said, which the connection speaks.
+    version: u64,
     front_end: String,
     instance: Instance,
     /// The one user's store and credentials, the connection's for its
@@ -333,6 +335,7 @@ pub(crate) async fn admit(
             if let Some(session) = session {
                 let Session {
                     login,
+                    version,
                     front_end,
                     instance,
                     user,
@@ -349,6 +352,7 @@ pub(crate) async fn admit(
                         front_end,
                         instance.name.clone(),
                         peer.source(),
+                        version,
                     ),
                     stop.clone(),
                     place.closing(),
@@ -522,7 +526,7 @@ async fn hello(
                 error(
                     None,
                     ErrorCode::UnsupportedVersion,
-                    format!("this agent speaks version {VERSION}"),
+                    format!("this agent speaks versions {OLDEST_VERSION} to {VERSION}"),
                 ),
             )
             .await;
@@ -631,8 +635,10 @@ async fn hello(
     };
     send(
         tx,
+        // The version the front end said, which this agent speaks if the
+        // hello decoded (decision mimid-1wgh.382).
         AgentMessage::Hello(AgentHello {
-            v: VERSION,
+            v: hello.v,
             boot: store.boot(),
             user: store.user().to_owned(),
             extra: Vec::new(),
@@ -641,6 +647,7 @@ async fn hello(
     .await;
     Some(Session {
         login,
+        version: hello.v,
         front_end: hello.front_end,
         instance,
         user: (store, credentials),
@@ -727,6 +734,22 @@ async fn serve(
 /// (decision mimid-1wgh.275).
 async fn dispatch(ctx: &Arc<Ctx>, tasks: &mut JoinSet<()>, request: Request) -> bool {
     let Request { id, op, .. } = request;
+    // A request of a later version than the hello's is no message of the
+    // connection's version (§4.1; decision mimid-1wgh.382).
+    if op.since() > ctx.version {
+        ctx.send(error(
+            Some(id),
+            ErrorCode::BadMessage,
+            format!(
+                "{} is a request of version {}, and this connection speaks version {}",
+                op.name(),
+                op.since(),
+                ctx.version
+            ),
+        ))
+        .await;
+        return false;
+    }
     let refusal = {
         let mut outstanding = ctx
             .outstanding

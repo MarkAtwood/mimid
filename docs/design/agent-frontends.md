@@ -3054,8 +3054,11 @@ Added on 2026-11-20:
     - **Revocation.** A subscription keeps the credential the
       connection logged in with and ends with it: once that credential
       is no longer active it is dropped and nothing more is pushed to it
-      (frontend-auth.md §3.7; bead mimid-hehk.118). A connection a
-      tailnet node let in with no credential cannot register.
+      (frontend-auth.md §3.7; bead mimid-hehk.118). Out of process the
+      agent is asked about each subscription's credential at every
+      connection (`CredentialActive`; decision mimid-1wgh.382; bead
+      mimid-hehk.255). A connection a tailnet node let in with no
+      credential cannot register.
     - Tests: mimid-agent-store `push_crypto::tests` (RFC 8291 §5, padding,
       key checks, a VAPID token verified), `webpush::tests`;
       mimid-agent-store `push::tests`; mimid-agent `tests/irc_v2.rs`

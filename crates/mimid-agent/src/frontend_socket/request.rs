@@ -13,6 +13,7 @@
 //! | `Login` | [`Logins::check_plain`](mimid_agent_store::credentials::Logins::check_plain), the limiter per `source` and name |
 //! | `ScramStart`, `ScramFinish` | [`Logins::scram_start`](mimid_agent_store::credentials::Logins::scram_start), [`Logins::scram_finish`](mimid_agent_store::credentials::Logins::scram_finish) |
 //! | `PeerIdentify` | the daemon's [`crate::tailnet::Tailnet::identify`] |
+//! | `CredentialActive` (version 2) | [`Credentials::is_active`], for a credential of the user's or the agent token; one active joins those the connection was told of |
 //! | `Ping` | the agent's lock taken and let go (decision mimid-1wgh.132) |
 //! | `RecordCounts` | [`Store::record_counts`] |
 //! | `CreateRoom` | [`Store::create_room_with`], its access absent as false, then [`Store::save`] |
@@ -199,12 +200,17 @@ pub(super) struct Ctx {
     /// `ScramStart` with no `source` is counted against (decisions
     /// mimid-1wgh.274, mimid-1wgh.334 item 3).
     pub(super) source: IpAddr,
+    /// The version the hello said, which the connection speaks: a
+    /// request of a later one is refused (decision mimid-1wgh.382).
+    pub(super) version: u64,
     /// The store's boot when the hello was answered.
     boot: Boot,
     /// The ids of the requests not yet answered.
     pub(super) outstanding: Mutex<HashSet<u64>>,
-    /// The credentials this connection was told of: the hello's, and
-    /// those `Login` and `ScramFinish` answered.
+    /// The credentials this connection was told of: the hello's, those
+    /// `Login` and `ScramFinish` answered, and those `CredentialActive`
+    /// answered active. Bounded by the user's active credentials, since
+    /// a revoked one leaves it (`check_revocations`).
     seen: Mutex<BTreeSet<CredentialId>>,
     /// Whether a `Subscribe` is live.
     pub(super) subscribed: AtomicBool,
@@ -217,6 +223,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Ctx {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "what the hello settled, each its own field"
+    )]
     pub(super) fn new(
         shared: Arc<Shared>,
         (store, credentials): (Arc<Store>, Arc<Credentials>),
@@ -225,6 +235,7 @@ impl Ctx {
         front_end: String,
         instance: String,
         source: IpAddr,
+        version: u64,
     ) -> Self {
         let boot = store.boot();
         let seen = BTreeSet::from([login.id]);
@@ -237,6 +248,7 @@ impl Ctx {
             front_end,
             instance,
             source,
+            version,
             boot,
             outstanding: Mutex::default(),
             seen: Mutex::new(seen),
@@ -417,6 +429,7 @@ fn is_store_action(op: &Op) -> bool {
             | Op::PeerIdentify { .. }
             | Op::Ping
             | Op::RecordCounts
+            | Op::CredentialActive { .. }
     )
 }
 
@@ -1256,6 +1269,23 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 }
                 .to_payload()
             }))
+        }
+        Op::CredentialActive { credential } => {
+            // Decision mimid-1wgh.382: true only for an active credential
+            // of this connection's user or the agent token; an id of
+            // another user's is false, as one never issued is, so the
+            // answer says nothing of other users' credentials. One that
+            // is active joins those the connection was told of, so its
+            // revocation is pushed (§4.5).
+            let id = CredentialId(credential);
+            let active = ctx.credentials.is_active(id)
+                && (id.0 < 0 || ctx.credentials.list().iter().any(|c| c.id == id));
+            if active {
+                lock(&ctx.seen).insert(id);
+            }
+            Ok(Some(Payload::new(Value::Bool(active)).map_err(|e| {
+                refused(ErrorCode::ServerFail, e.to_string())
+            })?))
         }
         Op::Ping => {
             // Decision mimid-1wgh.132: answered once the agent is free.

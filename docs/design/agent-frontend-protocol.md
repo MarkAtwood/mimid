@@ -283,7 +283,11 @@ message is `badMessage` (decision mimid-1wgh.334 item 6).
    agent answers `AgentHello` (version, `boot`, the user's URI) or an
    `Error` without `id` (`unsupportedVersion`, `unauthorized`, `busy`
    for an instance already connected; decision mimid-1wgh.266) and
-   closes.
+   closes. The versions are 1 and 2 (`OLDEST_VERSION` to `VERSION`); the
+   agent's `AgentHello` says the version the front end's hello said, and
+   the connection speaks it. A front end that says 2 and is answered
+   `unsupportedVersion`, by an agent of version 1, connects again saying
+   1 (decision mimid-1wgh.382).
 2. Every later frame from the front end is a request with an `id`,
    unique among its outstanding requests, of which it may have
    `MAX_OUTSTANDING` (16). Each is answered by an `Answer` or an
@@ -297,7 +301,8 @@ message is `badMessage` (decision mimid-1wgh.334 item 6).
 
 A frame that is no message of this version is answered `Error` with
 code `badMessage` (with the request's `id` if it was read) and the
-connection is dropped, since the stream may not be in step.
+connection is dropped, since the stream may not be in step. A request
+of version 2 (`CredentialActive`) on a connection of version 1 is one.
 
 Members that the CDDL below does not name may appear in any message
 map: a reader keeps them and writes them back unchanged (mimid-live's
@@ -373,7 +378,9 @@ a daemon.
 ### 4.3 Messages
 
 ```cddl
-; Version 1. A frame body is one map, as §4.1 and §4.2 have it.
+; Versions 1 and 2. A frame body is one map, as §4.1 and §4.2 have it.
+; Version 2 added CredentialActive and nothing else (decision
+; mimid-1wgh.382).
 front-end-message = FrontEndHello / Request
 agent-message = AgentHello / Records / Loaded / Changed / TooOld /
                 Answer / Error / CredentialRevoked
@@ -385,15 +392,16 @@ uri = tstr                         ; a user's URI
 list<T> = [0*1024 T]               ; MAX_LIST_LEN
 signal-kind = "offer" / "answer" / "candidate"
 
+version = 1 / 2                    ; OLDEST_VERSION to VERSION
 FrontEndHello = {
-  t: "FrontEndHello", v: 1,
+  t: "FrontEndHello", v: version,
   frontEnd: tstr .size (1..64),    ; "irc", "xmpp", "purple": MAX_FRONT_END_LEN
   instance: tstr .size (1..64),    ; one connection each: MAX_INSTANCE_LEN
   credential: bstr .size (1..256), ; agent token or app password: MAX_SECRET_LEN
   unknown
 }
 AgentHello = {
-  t: "AgentHello", v: 1,
+  t: "AgentHello", v: version,     ; the one the front end's hello said
   boot: bstr .size 16,             ; new at each start of the store
   user: uri,
   unknown
@@ -401,7 +409,8 @@ AgentHello = {
 
 Request = Load / Subscribe / History / AttachmentLink / BlobPut /
           BlobGet / BlobInfo / Service / Login / ScramStart /
-          ScramFinish / PeerIdentify / Ping / RecordCounts / StoreAction
+          ScramFinish / PeerIdentify / Ping / RecordCounts /
+          CredentialActive / StoreAction
 
 Load = {t: "Load", req}
 Subscribe = {t: "Subscribe", from: uint, req}
@@ -423,6 +432,10 @@ ScramFinish = {t: "ScramFinish", session: uint,
 PeerIdentify = {t: "PeerIdentify", addr: tstr, req}
 Ping = {t: "Ping", req}
 RecordCounts = {t: "RecordCounts", req}
+; Version 2 only. Whether a credential, by the id Login's or ScramFinish's
+; answer gave (the agent token's is negative), is still active: never a
+; secret or a name (decision mimid-1wgh.382).
+CredentialActive = {t: "CredentialActive", credential: int, req}
 
 ; The user's actions, one per mimid_agent_store::Store method. A request
 ; that makes a record names its key, which the front end makes (a ULID,
@@ -573,7 +586,9 @@ members, not values of a closed set, so they took no new `v`. The
 catalogue's record, change and
 requests were added on 2026-12-05 (bead mimid-7n7n.41.12) without a new
 `v`, since no reader of the version before them was released (item 5);
-the next addition to a closed set takes one. `Send` carries no
+the next addition to a closed set takes one. `CredentialActive` was that
+addition, and took version 2 (decision mimid-1wgh.382; bead
+mimid-hehk.255). `Send` carries no
 mimi-content-10 §4.3 extensions of the front end's: no front end out of
 process needs one yet.
 
@@ -602,6 +617,7 @@ ScramChallenge = {session: uint, serverFirst: bstr .size (1..1024),
 ScramFinal = {credential: Credential,
               serverFinal: bstr .size (1..1024), unknown}  ; ScramFinish
 PeerName = {node: tstr, matched: tstr, unknown}   ; PeerIdentify
+CredentialActive = bool                           ; CredentialActive
 RecordCounts = {roomsActive: uint, roomsLeaving: uint, roomsLeft: uint,
                 messages: uint, people: uint, invitesPending: uint,
                 changeFeedAt: uint, unknown}
@@ -619,6 +635,12 @@ A reader refuses a stub there of any other type, as `Invalid("type")`
 `record` stays an image only: a record too large for a frame is left
 out of it and logged, and the action's `Changed` carries its stub
 (decision mimid-1wgh.346 item 3).
+
+`CredentialActive` is answered `true` only for an active credential of
+the connection's user (an unrevoked app password, the user enabled) or
+the current agent token, and `false` for any other id, one never issued
+or another user's included, so the answer says nothing of other users'
+credentials; it has no error of its own (decision mimid-1wgh.382).
 
 `Subscribe`, `Ping`, `HideRoom`, `Allow`, `Deny`, `DeclineInvite` and
 `SendCallSignal` have no result, and nor does a `PeerIdentify` whose
@@ -721,9 +743,13 @@ A request that names the user's self room, or a record of it,
 is `notFound` like an unknown key (decision mimid-1wgh.276). `Login`
 and the SCRAM steps are checked by the credential table with the
 front end's `source` given to the limiter; the credentials a
-connection was told of are pushed as `CredentialRevoked` when revoked,
-and the revocation of the hello's own closes the connection (decision
-mimid-1wgh.274). Every Store action is followed by a save, as the
+connection was told of (the hello's, those `Login` and `ScramFinish`
+answered, and those `CredentialActive` answered `true`) are pushed as
+`CredentialRevoked` when revoked, and the revocation of the hello's own
+closes the connection (decision mimid-1wgh.274). That set is bounded by
+the user's active credentials, since a revoked one leaves it. A request
+of a later version than the hello's is `badMessage` and the connection
+closes (decision mimid-1wgh.382). Every Store action is followed by a save, as the
 in-process front ends do, and so is every `Service` request, whose
 commands (`create`, `forget-room`, `access`) change the store too.
 
@@ -762,6 +788,19 @@ everything else is a request, matched by `id`, at most
 the agent answered is made with `Login::from_agent`, which
 `Credentials::mint_ticket` refuses, so a WebSocket ticket still follows
 only a check of the agent's own table (decision mimid-1wgh.284).
+
+**Revocations.** The client's `Authenticator::is_active` answers from
+the `CredentialRevoked` frames it was pushed and from
+`Client::credential_active`'s answers. A front end that keeps something
+per credential across connections (mimid-irc's Web Push subscriptions)
+asks `credential_active` for each such credential at every connection,
+first and reconnection alike, since the agent pushes revocations only
+for credentials that connection was told of. The client says version 2
+and, refused `unsupportedVersion`, connects again saying 1, logging
+that once (`frontend_client_old_agent`); against such an agent
+`credential_active` answers `None` and a revocation made while the
+front end was away is not learned (decision mimid-1wgh.382; bead
+mimid-hehk.255).
 
 **Resuming.** On the agent's same run (`boot`) the client subscribes
 from where its mirror stands; on a new run, or on `TooOld`, it loads

@@ -78,6 +78,9 @@
 //! - `Send` carries no mimi-content-10 §4.3 extensions besides those the
 //!   store adds itself (`SendOptions::extensions` in mimid-agent-store):
 //!   no front end out of process needs one yet.
+//! - The decoder reads a request of any version it speaks whatever the
+//!   connection's version is: [`Op::since`] says which version a request
+//!   came in, and the agent refuses one newer than its connection's.
 //! - Floats, tags and the other refused items are refused inside unknown
 //!   members too, so a later version cannot add one without a new
 //!   version number.
@@ -110,9 +113,17 @@ pub use message::{
 };
 pub use payload::{Payload, RecordImage};
 
-/// The protocol version this crate speaks (`v`, in both hellos).
-/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.272).
-pub const VERSION: u64 = 1;
+/// The newest protocol version this crate speaks (`v`, in both hellos):
+/// 2 added [`Op::CredentialActive`]. INVENTED, NOT FROM SPEC (decisions
+/// mimid-1wgh.272, mimid-1wgh.382).
+pub const VERSION: u64 = 2;
+
+/// The oldest protocol version this crate still speaks. A hello of any
+/// `v` from this to [`VERSION`] is read, and the connection speaks the
+/// one the front end's hello said, which the agent's echoes; a request
+/// newer than that version ([`Op::since`]) is no message of it.
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.382).
+pub const OLDEST_VERSION: u64 = 1;
 
 /// The octets of a frame's length prefix (decision mimid-1wgh.272).
 pub const FRAME_PREFIX_LEN: usize = 4;

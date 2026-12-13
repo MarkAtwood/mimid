@@ -23,7 +23,7 @@ use futures_util::{SinkExt, StreamExt};
 use mimid_agent_store::api::RemoteError;
 use mimid_frontend::{
     AgentHello, AgentMessage, Changed, ErrorMessage, FrontEndHello, FrontEndMessage, MAX_FRAME_LEN,
-    Op, Payload, RecordEntry, Request, Secret, VERSION, flow, frame,
+    Op, Payload, RecordEntry, Request, Secret, flow, frame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UnixStream};
@@ -107,12 +107,16 @@ pub(crate) struct Link {
     /// Which connection of this client this is, from 1: a SCRAM exchange
     /// started on one is no exchange on the next.
     pub(crate) generation: u64,
+    /// The version the hello agreed, which the connection speaks
+    /// (decision mimid-1wgh.382).
+    pub(crate) version: u64,
 }
 
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Link")
             .field("generation", &self.generation)
+            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
@@ -490,18 +494,18 @@ async fn websocket(
 }
 
 impl Link {
-    /// Connects over `transport` and says `FrontEndHello`.
+    /// Connects over `transport` and says `FrontEndHello` of `version`.
     ///
     /// # Errors
     ///
     /// [`ConnectError`]: the transport, the agent's refusal of the hello,
-    /// or an answer that is no hello.
+    /// or an answer that is no hello or a hello of another version.
     pub(crate) async fn open(
         transport: &Transport,
         front_end: &str,
         instance: &str,
         credential: &Secret,
-        generation: u64,
+        (generation, version): (u64, u64),
     ) -> Result<(Self, AgentHello, Pushed), ConnectError> {
         let (read, write) = connect(transport).await?;
         let pending: Arc<Pending> = Arc::new(Mutex::new(Some(HashMap::new())));
@@ -534,9 +538,10 @@ impl Link {
             closer,
             tasks: Mutex::new(vec![reader, writer]),
             generation,
+            version,
         };
         let hello = FrontEndMessage::Hello(FrontEndHello {
-            v: VERSION,
+            v: version,
             front_end: front_end.to_owned(),
             instance: instance.to_owned(),
             credential: credential.clone(),
@@ -554,7 +559,13 @@ impl Link {
             ConnectError::Protocol("the agent closed the connection unanswered".to_owned())
         })?;
         match answer {
-            AgentMessage::Hello(hello) => Ok((link, hello, Pushed { changes, revoked })),
+            AgentMessage::Hello(hello) if hello.v == version => {
+                Ok((link, hello, Pushed { changes, revoked }))
+            }
+            AgentMessage::Hello(hello) => Err(ConnectError::Protocol(format!(
+                "the agent answered a hello of version {version} with version {}",
+                hello.v
+            ))),
             AgentMessage::Error(error) => Err(ConnectError::Refused {
                 code: error.code.name().to_owned(),
                 text: error.text,

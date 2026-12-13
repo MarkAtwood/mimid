@@ -56,9 +56,13 @@
 //!   stays in the file, though nothing is pushed to it.
 //! - In an out-of-process front end's own file the check is only as good
 //!   as that front end's `is_active`, which over the front-end socket
-//!   knows only the revocations the agent pushed to its connection
-//!   (docs/design/agent-frontend-protocol.md §4.5): a credential revoked
-//!   while the front end was not connected is taken as active.
+//!   knows the revocations the agent pushed to its connection and those
+//!   it answered to `CredentialActive`, which the front end asks for its
+//!   subscriptions' credentials at each connection
+//!   (docs/design/agent-frontend-protocol.md §4.5, §4.6; decision
+//!   mimid-1wgh.382). Against an agent of protocol version 1, which has
+//!   no such request, a credential revoked while the front end was not
+//!   connected is taken as active.
 //! - Every call reads or writes the database at once, under one lock;
 //!   front ends call it rarely (a registration, a push).
 //! - [`PushSubscriptions::changed`] fires for the writes made through

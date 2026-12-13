@@ -637,6 +637,7 @@ static int cmd_build(const char *name)
 static int cmd_limits(void)
 {
     printf("VERSION=%u\n", MFE_VERSION);
+    printf("OLDEST_VERSION=%u\n", MFE_OLDEST_VERSION);
     printf("FRAME_PREFIX_LEN=%u\n", MFE_FRAME_PREFIX_LEN);
     printf("MAX_FRAME_LEN=%u\n", MFE_MAX_FRAME_LEN);
     printf("BLOB_CHUNK_LEN=%u\n", MFE_BLOB_CHUNK_LEN);

@@ -52,9 +52,12 @@
 //! - A revoked credential's subscriptions are dropped at the front end's
 //!   start, on each change of the credential table and before each round
 //!   of pushes. Out of process (the `mimid-irc` program) the front end
-//!   knows only the revocations the agent pushed to its connection, so a
-//!   credential revoked while it was not connected to the agent still
-//!   gets pushes ([`mimid_agent_store::push`]'s limitations).
+//!   asks the agent about each subscription's credential at each
+//!   connection to it (`CredentialActive`; decision mimid-1wgh.382), and
+//!   then knows the revocations the agent pushes. Against an agent of
+//!   protocol version 1, which cannot be asked, a credential revoked
+//!   while the front end was not connected still gets pushes
+//!   ([`mimid_agent_store::push`]'s limitations).
 //! - A tailnet node let in with no credential cannot register: a
 //!   subscription would have nothing to end with.
 
@@ -68,7 +71,7 @@ use mimid_agent_store::record::{Message, Reply, RoomStatus, Sender};
 use serde_json::json;
 use tokio::sync::{broadcast, watch};
 
-use crate::conn::{Session, Shared, Wire, stopped};
+use crate::conn::{Agent, Session, Shared, Wire, stopped};
 use crate::line::{Line, Out, unescape_tag_value};
 use crate::render::{data, server_time};
 use mimid_agent_store::push_crypto::{self, ClientKeys, SecretKey};
@@ -580,11 +583,68 @@ async fn active(shared: &Shared, push: &WebPush) -> Option<Vec<Subscription>> {
     }
 }
 
+/// Out of the agent's process: asks the agent whether the credential of
+/// each stored subscription is still active
+/// ([`mimid_frontend_client::Client::credential_active`]), since it
+/// pushes no revocation of a credential this connection was not told of
+/// (bead mimid-hehk.255; decision mimid-1wgh.382). The client's
+/// `is_active` then answers `false` for one that is not, so [`active`]
+/// drops its subscriptions. Against an agent that cannot be asked (protocol
+/// version 1, which the client logs) nothing changes.
+async fn ask_agent(client: &mimid_frontend_client::Client, push: &WebPush) {
+    let credentials: std::collections::BTreeSet<_> = match push.subscriptions.list(FRONT_END) {
+        Ok(subscriptions) => subscriptions.iter().map(|s| s.credential).collect(),
+        Err(error) => {
+            tracing::warn!(
+                name: "agent_irc_push_failed",
+                error = &error as &dyn std::error::Error,
+                "the push subscriptions could not be read"
+            );
+            return;
+        }
+    };
+    for id in credentials {
+        match client.credential_active(id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(error) => {
+                // The connection ended: the next one asks again.
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "a push subscription's credential could not be checked at the agent"
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Resolves when the connection to the agent is up again; never in the
+/// agent's process, nor once the client is gone.
+async fn reconnected(status: &mut Option<watch::Receiver<mimid_frontend_client::Status>>) {
+    loop {
+        let Some(receiver) = status.as_mut() else {
+            return std::future::pending().await;
+        };
+        if receiver.changed().await.is_err() {
+            *status = None;
+        } else if matches!(
+            *receiver.borrow_and_update(),
+            mimid_frontend_client::Status::Up { .. }
+        ) {
+            return;
+        }
+    }
+}
+
 /// Follows the store's change feed until `stop`, pushing what
 /// [`lines_of`] gives to every subscription whose credential is active.
 /// A revoked credential's subscriptions are dropped at the start, on
 /// each change of the credential table, and before each round of pushes
-/// (docs/design/frontend-auth.md §3.7; bead mimid-hehk.118).
+/// (docs/design/frontend-auth.md §3.7; bead mimid-hehk.118). Out of the
+/// agent's process the agent is asked about every subscription's
+/// credential first, at the start and at each reconnection, before
+/// anything that connection brings is pushed ([`ask_agent`]).
 pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch::Receiver<bool>) {
     let store = Arc::clone(&shared.store);
     let mut feed = store.subscribe();
@@ -593,10 +653,33 @@ pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch
     // not missed.
     let mut credentials = shared.credentials.changes();
     let mut watching = true;
+    let remote = match &shared.agent {
+        Agent::Remote(client) => Some(client),
+        Agent::InProcess { .. } => None,
+    };
+    // Taken before the first question, so a reconnection after it is
+    // seen; the client sets the status up before it applies anything
+    // the new connection brings.
+    let mut status = remote.map(|client| {
+        let mut status = client.status();
+        status.borrow_and_update();
+        status
+    });
+    if let Some(client) = remote {
+        ask_agent(client, &push).await;
+    }
     active(&shared, &push).await;
     loop {
         tokio::select! {
+            biased;
             () = stopped(&mut stop) => return,
+            () = reconnected(&mut status) => {
+                if let Some(client) = remote {
+                    ask_agent(client, &push).await;
+                }
+                active(&shared, &push).await;
+                continue;
+            }
             changed = credentials.changed(), if watching => {
                 // A table that went away changes no more; the check
                 // before each round still runs.
