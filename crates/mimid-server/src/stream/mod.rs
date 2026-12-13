@@ -43,6 +43,7 @@ mod ops;
 pub mod projection;
 pub mod rate;
 mod states;
+mod upgrade;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

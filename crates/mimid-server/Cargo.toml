@@ -21,9 +21,11 @@ test-no-fsync = []
 
 [dependencies]
 anyhow.workspace = true
-# ws: the live stream (docs/design/binary-live-stream.md); its
-# tokio-tungstenite is the version already in the lockfile.
-axum = { workspace = true, features = ["ws"] }
+axum.workspace = true
+# The live stream's WebSocket (docs/design/binary-live-stream.md), upgraded
+# by stream::upgrade so the hello has its own limit (bead mimid-hehk.300);
+# the version axum's ws feature brings, already in the lockfile.
+tokio-tungstenite = "=0.29.0"
 # Splits the live stream's WebSocket into reader and writer; already in
 # the lockfile.
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
@@ -109,7 +111,4 @@ openmls.workspace = true
 openmls_basic_credential = "=0.6.0"
 openmls_rust_crypto.workspace = true
 tempfile = "=3.23.0"
-# A WebSocket client for the live stream tests; the version already in
-# the lockfile.
-tokio-tungstenite = "=0.29.0"
 tower = { version = "=0.5.2", features = ["util"] }
