@@ -92,8 +92,19 @@ const MAX_CONSUMED_WELCOMES: usize = 16;
 /// Rooms kept in the state's `declining` list (decision mimid-1wgh.358).
 /// INVENTED, NOT FROM SPEC: the value.
 const MAX_DECLINING: usize = 64;
-/// Messages kept for rooms not joined yet.
-const MAX_HELD: usize = 256;
+
+/// The keys [`crate::state::State::held`] files the messages of MLS group
+/// `group_id` under while it is not joined ([`Agent::incoming_mls`]): its
+/// ID when that is a room URI, and `group:<hex>`.
+fn held_keys(group_id: &[u8]) -> Vec<String> {
+    let mut keys = vec![format!("group:{}", hex::encode(group_id))];
+    if let Ok(uri) = std::str::from_utf8(group_id)
+        && IdentifierUri::new(uri).is_ok()
+    {
+        keys.push(uri.to_owned());
+    }
+    keys
+}
 
 /// The [`Event::Problem`] of a Welcome refused because
 /// [`crate::state::MAX_PENDING_INVITES`] are pending, in `chat_room`, the
@@ -1932,6 +1943,7 @@ impl Agent {
             .position(|i| i.number == number)
             .ok_or(AgentError::NoSuchInvite(number))?;
         let declined = self.state.invites.remove(index);
+        self.drop_held_of_welcome(&declined.welcome);
         self.consume_welcome(declined.welcome);
         self.save()?;
         tracing::info!(
@@ -1957,6 +1969,7 @@ impl Agent {
             .position(|i| i.number == number)
             .ok_or(AgentError::NoSuchInvite(number))?;
         let discarded = self.state.invites.remove(index);
+        self.drop_held_of_welcome(&discarded.welcome);
         self.consume_welcome(discarded.welcome);
         // The whole chain: MemberError::Join alone says only "cannot
         // join the group".
@@ -1975,6 +1988,38 @@ impl Agent {
             description: format!("an invite could not be verified and was discarded: {why}"),
         }]);
         self.save()
+    }
+
+    /// Inside a transaction, for `welcome` (hex), a Welcome no longer kept
+    /// as an invite or waiting for its tree: drops the messages held for
+    /// its group, which no join will replay, unless another Welcome kept
+    /// is for the same group (bead mimid-hehk.284). A Welcome this device
+    /// cannot open names no group; then the held messages are only held
+    /// to the smaller budget ([`crate::state::State::trim_held`]).
+    fn drop_held_of_welcome(&mut self, welcome: &str) {
+        let group_of = |welcome: &str| {
+            hex::decode(welcome)
+                .ok()
+                .and_then(|w| Member::welcome_group(&self.identity, &w).ok())
+                .map(|group| group.group_id)
+        };
+        let Some(group_id) = group_of(welcome) else {
+            self.state.trim_held();
+            return;
+        };
+        let shared = self
+            .state
+            .invites
+            .iter()
+            .map(|i| i.welcome.as_str())
+            .chain(self.state.awaiting_tree.iter().map(String::as_str))
+            .filter(|w| *w != welcome)
+            .any(|w| group_of(w).as_deref() == Some(&group_id[..]));
+        if shared {
+            self.state.trim_held();
+        } else {
+            self.state.drop_held(&held_keys(&group_id));
+        }
     }
 
     /// Notes `welcome` (hex) as used, so that it is not taken again, the
@@ -3881,7 +3926,12 @@ impl Agent {
                 reason = why.as_str(),
                 "a Welcome naming a room it cannot be for was refused"
             );
+            // Its held messages are of a group this device no longer has
+            // (bead mimid-hehk.284); those under `room` are not, `room`
+            // being one the forged Welcome only claims.
+            let keys = held_keys(member.group_id());
             forget_group(&self.identity, member);
+            self.state.drop_held(&keys);
             self.deliver(vec![Event::Problem {
                 room: None,
                 description: format!("an invite was refused: {why}"),
@@ -9066,6 +9116,9 @@ impl Agent {
             }
             self.state.awaiting_tree.retain(|w| *w != welcome_hex);
             self.state.awaiting_tree_rooms.remove(&welcome_hex);
+            if !self.state.invites.iter().any(|i| i.welcome == welcome_hex) {
+                self.drop_held_of_welcome(&welcome_hex);
+            }
             self.deliver(events);
             self.save_now().await?;
         }
@@ -9294,14 +9347,12 @@ impl Agent {
                         return;
                     }
                 };
-                self.state.held.push(Held {
+                self.state.hold(Held {
                     room,
                     message: hex::encode(&bytes),
                     accepted_at,
                     frank,
                 });
-                let excess = self.state.held.len().saturating_sub(MAX_HELD);
-                self.state.held.drain(..excess);
                 return;
             }
             Some(RoomStatus::Left) => return,

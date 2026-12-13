@@ -34,7 +34,9 @@ use mimi_mls::wire::{MLSMessage, RatchetTreeOption};
 use mimi_mls::{ErrorSource, Identity, Store as MlsStore};
 use mimi_protocol::component_id::ROOM_METADATA;
 use mimi_protocol::{FanoutEvent, FanoutMessage, IdentifierUri, RoomMetaData, Utf8String};
-use mimid_agent_core::{Agent, AgentError, Declined, Event, HostOptions, NotSent, RoomStatus};
+use mimid_agent_core::{
+    Agent, AgentError, Declined, Event, HostOptions, NotSent, RoomStatus, describe_state,
+};
 use mimid_server::config::Domain;
 use mimid_server::store::{ClaimCandidate, FanoutKind, KeyPackageClaim, NewFanout};
 use sha2::{Digest, Sha256};
@@ -60,6 +62,16 @@ fn now_ms() -> u64 {
             .as_millis(),
     )
     .unwrap()
+}
+
+/// How many MLSMessages `agent` holds for groups it has not joined, from
+/// its state row as its database has it.
+fn held(agent: &Agent) -> u64 {
+    let database = rusqlite::Connection::open(agent.database_path()).unwrap();
+    let record: String = database
+        .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
+        .unwrap();
+    describe_state(&record).unwrap()["held"].as_u64().unwrap()
 }
 
 /// A room alice hosts with bob in it, joined, and caught up.
@@ -91,13 +103,15 @@ async fn forged_invite(
     room_uri: Option<&str>,
     chat_room: &str,
 ) -> u64 {
-    forged_invite_with(server, bob, group_id, room_uri, chat_room, false).await
+    forged_invite_with(server, bob, group_id, room_uri, chat_room, false, false).await
 }
 
 /// [`forged_invite`], whose Welcome carries, if `stale_tree`, the tree of
 /// mallory's group from before she added bob: one whose hash is not the
 /// GroupInfo's `tree_hash`, so staging the Welcome fails verification
-/// (RFC 9420 §12.4.3.1).
+/// (RFC 9420 §12.4.3.1). With `with_message`, mallory's application
+/// message of the new epoch is stored just before the Welcome, so bob
+/// holds it for a group he has not joined.
 async fn forged_invite_with(
     server: &Server,
     bob: &mut Agent,
@@ -105,6 +119,7 @@ async fn forged_invite_with(
     room_uri: Option<&str>,
     chat_room: &str,
     stale_tree: bool,
+    with_message: bool,
 ) -> u64 {
     bob.publish_key_packages(1).await.unwrap();
     let stored = server
@@ -172,6 +187,20 @@ async fn forged_invite_with(
         group.ratchet_tree().unwrap()
     };
 
+    if with_message {
+        let message = group.send(&mallory, b"held", &[]).unwrap();
+        let message = MLSMessage::tls_deserialize_exact(&message[..]).unwrap();
+        let timestamp = now_ms();
+        let fanout = FanoutMessage {
+            timestamp,
+            event: FanoutEvent::Application {
+                message: message.clone(),
+                frank: None,
+            },
+        };
+        store_fanout(server, chat_room, &fanout, &message, &[]).await;
+    }
+
     let timestamp = now_ms();
     let fanout = FanoutMessage {
         timestamp,
@@ -179,9 +208,32 @@ async fn forged_invite_with(
             message: welcome.clone(),
             ratchet_tree_option: RatchetTreeOption::full(&tree).unwrap(),
         },
-    }
-    .tls_serialize_detached()
-    .unwrap();
+    };
+    store_fanout(server, chat_room, &fanout, &welcome, &[&stored.reference]).await;
+    poll_until(bob, server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await
+}
+
+/// Stores `fanout`, which carries `message`, in `chat_room` as a hostile
+/// provider would, and wakes the follower: a Welcome if `welcome_refs`
+/// name its KeyPackages, else an application message.
+async fn store_fanout(
+    server: &Server,
+    chat_room: &str,
+    fanout: &FanoutMessage,
+    message: &MLSMessage,
+    welcome_refs: &[&[u8]],
+) {
+    let (kind, group_id) = if welcome_refs.is_empty() {
+        (FanoutKind::Application, message.group_id())
+    } else {
+        (FanoutKind::Welcome, None)
+    };
+    let timestamp = fanout.timestamp;
+    let fanout = fanout.tls_serialize_detached().unwrap();
     let hash: [u8; 32] = Sha256::digest(&fanout).into();
     let mut sender_msg_id = [0; 16];
     sender_msg_id[..6].copy_from_slice(&timestamp.to_be_bytes()[2..]);
@@ -195,28 +247,23 @@ async fn forged_invite_with(
             &[NewFanout {
                 bytes: &fanout,
                 hash,
-                message_hash: Sha256::digest(welcome.as_bytes()).into(),
+                message_hash: Sha256::digest(message.as_bytes()).into(),
                 sender_msg_id,
                 hub_timestamp: timestamp,
-                kind: FanoutKind::Welcome,
-                group_id: None,
-                welcome_refs: vec![&stored.reference],
+                kind,
+                group_id,
+                welcome_refs: welcome_refs.to_vec(),
             }],
         )
         .await
         .unwrap();
     let [seq] = appended.new_seqs.as_slice() else {
-        panic!("the Welcome was not stored: {appended:?}");
+        panic!("the fanout was not stored: {appended:?}");
     };
     let _ = server
         .follower
         .appended_sender()
         .send((chat_room.to_owned(), *seq));
-    poll_until(bob, server, |e| match e {
-        Event::InviteArrived { number } => Some(*number),
-        _ => None,
-    })
-    .await
 }
 
 /// Polls `bob` until the problem notice of a refused Welcome; fails on
@@ -416,6 +463,7 @@ async fn a_welcome_failing_verification_is_discarded_with_one_problem() {
         Some(&room),
         &room,
         true,
+        false,
     )
     .await;
     let discarded = bob.invite_details(number).await;
@@ -453,4 +501,65 @@ async fn a_welcome_failing_verification_is_discarded_with_one_problem() {
         "{problems:?}"
     );
     still_alices_room(&server, &mut alice, &mut bob, &room).await;
+}
+
+/// Bead mimid-hehk.284: the messages held for the group of an invite
+/// that is dropped, here declined and refused because it names a room
+/// bob holds under another group, are deleted with the invite, not left
+/// for later eviction to push out.
+#[tokio::test]
+async fn a_dropped_invite_s_held_messages_are_deleted_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    let room = shared_room(&server, &mut alice, &mut bob).await;
+    let before = held(&bob);
+
+    let number = forged_invite_with(
+        &server,
+        &mut bob,
+        b"forged-held",
+        Some(&room),
+        &room,
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(held(&bob), before + 1, "mallory's message is held");
+    let declined = bob.decline_invite(number).await.unwrap();
+    assert!(matches!(&declined, Declined::Kept { .. }), "{declined:?}");
+    assert!(bob.invites().is_empty());
+    assert_eq!(held(&bob), before, "the dropped invite's message is gone");
+}
+
+/// Bead mimid-hehk.284: an invite discarded because its Welcome fails
+/// verification (bead mimid-hehk.279) takes its group's held messages
+/// with it.
+#[tokio::test]
+async fn a_discarded_invite_s_held_messages_are_deleted_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    let room = shared_room(&server, &mut alice, &mut bob).await;
+    let before = held(&bob);
+
+    let number = forged_invite_with(
+        &server,
+        &mut bob,
+        b"forged-held-stale",
+        Some(&room),
+        &room,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(held(&bob), before + 1, "mallory's message is held");
+    let discarded = bob.invite_details(number).await;
+    assert!(
+        matches!(&discarded, Err(AgentError::InviteDiscarded { number: n, .. }) if *n == number),
+        "{discarded:?}"
+    );
+    assert_eq!(held(&bob), before, "the discarded invite's message is gone");
 }
