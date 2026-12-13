@@ -1327,10 +1327,26 @@ no rate the agent allows makes online guessing work. So:
   is per attempt and not per credential. It also tames WeeChat's default
   `sasl_fail = reconnect`, which retries a wrong password forever
   (§2.1).
-- **Unauthenticated connections are capped**: at most 32 at once in
-  total and 8 per source address (INVENTED), each closed if it has not
-  logged in within 30 seconds (soju's `downstreamRegisterTimeout` is
-  30 s too, §2.1).
+- **Unauthenticated connections are capped**: at most 8 per source
+  address (INVENTED), IPv6 counted per /56 here (INVENTED: a /56 is
+  what an ISP commonly hands one subscriber, and per /64 one subscriber
+  would hold 256 allowances), each closed if it has not logged in
+  within 30 seconds (soju's `downstreamRegisterTimeout` is 30 s too,
+  §2.1). The total is computed, not fixed (Mark, 2026-12-12, option A
+  of bead mimid-hehk.294, which replaced "32 in total"): the pool is
+  the users running times `connections_per_user` (16 for an agent of
+  one user, and for `mimid-irc`, which counts its own), the most
+  connections they could log in on, and it follows `users add`,
+  `enable` and `disable`. Each of three classes of source has a pool
+  of that size to itself, so no class takes another's places:
+  loopback; sources that have logged in successfully since the agent
+  started (the IPv4 address or IPv6 /64 of the login, at most 4,096
+  remembered, the oldest forgotten first); and every other source.
+  Four strangers holding 8 connections each fill the strangers' pool
+  and no more, and the user's own clients, on loopback or from an
+  address they have logged in from, still connect. A client from an
+  address not seen since the start shares the strangers' pool, which a
+  flood can fill; it gets in once the flood's connections time out.
 - **A slowed source still gets a clear answer**, the protocol's normal
   failure (IRC 904 or 464, HTTP 401, Matrix `M_FORBIDDEN`, XMPP
   `not-authorized`), never a silent drop, so a user with a wrong

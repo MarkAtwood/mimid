@@ -19,13 +19,24 @@
 //!   count an attacker is building. The name is the one the login named
 //!   (the `<name>` of `<name>.<secret>`, or the SCRAM username), known
 //!   user or not, and is never logged.
-//! - **Unauthenticated connections are capped**: [`MAX_UNAUTHENTICATED`] in
-//!   all and [`MAX_UNAUTHENTICATED_PER_SOURCE`] per source, each to log in
-//!   within [`LOGIN_WITHIN`].
+//! - **Unauthenticated connections are capped**:
+//!   [`MAX_UNAUTHENTICATED_PER_SOURCE`] per source, IPv6 counted per /56
+//!   here, each to log in within [`LOGIN_WITHIN`]. The total is computed
+//!   (bead mimid-hehk.294): the pool ([`Limiter::set_pool`]) is the users
+//!   running times `connections_per_user`, and each of three classes of
+//!   source has a pool of that size to itself, so no class takes
+//!   another's places: loopback; sources a login has succeeded from
+//!   ([`Limiter::succeeded`]); and strangers, every other source.
 //!
 //! # Limitations
 //!
-//! - Counts are in memory: a restart forgets them.
+//! - Counts are in memory: a restart forgets them, and with them which
+//!   sources have logged in before.
+//! - A client from an address no login has succeeded from shares the
+//!   strangers' pool, which a flood from many sources can fill until its
+//!   connections time out.
+//! - At most [`MAX_SOURCES`] sources that logged in are remembered; past
+//!   that the one whose last login is oldest is forgotten first.
 //! - At most [`MAX_SOURCES`] sources and [`MAX_NAMES`] names are
 //!   tracked; past that the oldest window is dropped first, so a spray of
 //!   made-up names can push a real one's count out early.
@@ -53,16 +64,16 @@ pub const FIRST_DELAY: Duration = Duration::from_secs(1);
 /// The longest delay.
 pub const MAX_DELAY: Duration = Duration::from_secs(30);
 
-/// Connections not yet logged in, in all.
-pub const MAX_UNAUTHENTICATED: usize = 32;
-
-/// Connections not yet logged in, per source.
+/// Connections not yet logged in, per source: an IPv4 address or an
+/// IPv6 /56 (INVENTED: a /56 is what an ISP commonly hands one
+/// subscriber, who per /64 would hold 256 allowances).
 pub const MAX_UNAUTHENTICATED_PER_SOURCE: usize = 8;
 
 /// How long a connection has to log in.
 pub const LOGIN_WITHIN: Duration = Duration::from_secs(30);
 
-/// The most sources whose failures are tracked.
+/// The most sources whose failures are tracked, and the most sources
+/// remembered as having logged in.
 pub const MAX_SOURCES: usize = 4096;
 
 /// Failures naming one user in [`FAILURE_WINDOW`], from any sources,
@@ -79,15 +90,40 @@ pub const MAX_NAMES: usize = 4096;
 struct Source(u128);
 
 impl Source {
+    /// The IPv4 address, or the IPv6 /64.
     fn of(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(v4) => Self(u128::from(u32::from(v4))),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => Self(u128::from(u32::from(v4))),
-                // The /64, tagged with bit 63, which no IPv4 key has.
-                None => Self((u128::from(v6) & !((1u128 << 64) - 1)) | 1u128 << 63),
-            },
+        Self::within(ip, 64)
+    }
+
+    /// The IPv4 address, or the IPv6 /56: what unauthenticated
+    /// connections are counted by.
+    fn block(ip: IpAddr) -> Self {
+        Self::within(ip, 56)
+    }
+
+    /// The IPv4 address, or the IPv6 prefix of `bits` (at most 64),
+    /// tagged with bit 0, which no IPv4 key, shifted clear of it, has.
+    fn within(ip: IpAddr, bits: u32) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => Self(u128::from(u32::from(v4)) << 1),
+            IpAddr::V6(v6) => Self((u128::from(v6) & !(u128::MAX >> bits)) | 1),
         }
+    }
+}
+
+/// Which pool an unauthenticated connection takes its place in
+/// (bead mimid-hehk.294).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Loopback,
+    /// A source a login has succeeded from.
+    Known,
+    Stranger,
+}
+
+impl Class {
+    fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -97,14 +133,35 @@ struct Failures {
     count: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Inner {
     failures: HashMap<Source, Failures>,
     /// By the name's first [`crate::credentials::MAX_LOGIN_NAME_LEN`]
     /// octets.
     names: HashMap<Vec<u8>, Failures>,
+    /// By [`Source::block`].
     unauthenticated: HashMap<Source, usize>,
-    total: usize,
+    /// Connections not logged in, by [`Class::index`].
+    by_class: [usize; 3],
+    /// The sources ([`Source::of`]) a login has succeeded from, and
+    /// when the last did.
+    known: HashMap<Source, Instant>,
+    /// Each class's pool ([`Limiter::set_pool`]).
+    pool: usize,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            failures: HashMap::new(),
+            names: HashMap::new(),
+            unauthenticated: HashMap::new(),
+            by_class: [0; 3],
+            known: HashMap::new(),
+            // One user's, until the daemon says how many run.
+            pool: crate::connections::MAX_CONNECTIONS_PER_USER,
+        }
+    }
 }
 
 /// What a failed login is to be answered with.
@@ -223,36 +280,74 @@ impl Limiter {
         }
     }
 
-    /// Forgets the failures from `ip` after a successful login.
+    /// Forgets the failures from `ip` after a successful login, and
+    /// remembers its source as one that has logged in, whose
+    /// connections take their places in a pool strangers cannot fill.
     pub fn succeeded(&self, ip: IpAddr) {
-        self.inner().failures.remove(&Source::of(ip));
-    }
-
-    /// Admits a new connection from `ip` that has not logged in, if the
-    /// caps allow; the guard counts it until dropped (at login or close).
-    #[must_use]
-    pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Unauthenticated> {
         let source = Source::of(ip);
         let mut inner = self.inner();
+        inner.failures.remove(&source);
+        if inner.known.len() >= MAX_SOURCES
+            && !inner.known.contains_key(&source)
+            && let Some(oldest) = inner
+                .known
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| *k)
+        {
+            inner.known.remove(&oldest);
+        }
+        inner.known.insert(source, Instant::now());
+    }
+
+    /// Sizes each class's pool of connections not logged in to `users`
+    /// running times `connections_per_user`, the most connections they
+    /// could log in on (at least one user's and one connection's).
+    /// Connections already admitted stay; a smaller pool admits no more
+    /// until enough have gone.
+    pub fn set_pool(&self, users: usize, connections_per_user: usize) {
+        self.inner().pool = users.max(1).saturating_mul(connections_per_user.max(1));
+    }
+
+    /// Each class's pool ([`Limiter::set_pool`]).
+    #[must_use]
+    pub fn pool(&self) -> usize {
+        self.inner().pool
+    }
+
+    /// Admits a new connection from `ip` that has not logged in, if its
+    /// source and its class's pool have room; the guard counts it until
+    /// dropped (at login or close).
+    #[must_use]
+    pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Unauthenticated> {
+        let source = Source::block(ip);
+        let mut inner = self.inner();
+        let class = if ip.to_canonical().is_loopback() {
+            Class::Loopback
+        } else if inner.known.contains_key(&Source::of(ip)) {
+            Class::Known
+        } else {
+            Class::Stranger
+        };
         let count = inner.unauthenticated.get(&source).copied().unwrap_or(0);
-        if inner.total >= MAX_UNAUTHENTICATED || count >= MAX_UNAUTHENTICATED_PER_SOURCE {
+        if inner.by_class[class.index()] >= inner.pool || count >= MAX_UNAUTHENTICATED_PER_SOURCE {
             return None;
         }
         inner.unauthenticated.insert(source, count + 1);
-        inner.total += 1;
+        inner.by_class[class.index()] += 1;
         Some(Unauthenticated {
             limiter: Arc::clone(self),
             source,
+            class,
         })
     }
 
     /// How many connections [`Limiter::admit`] let in that have not
-    /// logged in or closed: the count [`MAX_UNAUTHENTICATED`] bounds,
-    /// over every boundary that admits a connection, since one limiter
-    /// serves the whole agent.
+    /// logged in or closed, in every class, over every boundary that
+    /// admits a connection, since one limiter serves the whole agent.
     #[must_use]
     pub fn unauthenticated(&self) -> usize {
-        self.inner().total
+        self.inner().by_class.iter().sum()
     }
 
     /// Waits until at most `count` connections are counted as not logged
@@ -281,13 +376,15 @@ impl Limiter {
 pub struct Unauthenticated {
     limiter: Arc<Limiter>,
     source: Source,
+    class: Class,
 }
 
 impl Drop for Unauthenticated {
     fn drop(&mut self) {
         {
             let mut inner = self.limiter.inner();
-            inner.total = inner.total.saturating_sub(1);
+            let class = &mut inner.by_class[self.class.index()];
+            *class = class.saturating_sub(1);
             if let Some(count) = inner.unauthenticated.get_mut(&self.source) {
                 *count -= 1;
                 if *count == 0 {
@@ -408,13 +505,86 @@ mod tests {
         assert!(limiter.admit(ip).is_none());
         drop(held);
         let mut held = Vec::new();
-        for i in 0..MAX_UNAUTHENTICATED {
+        for i in 0..limiter.pool() {
             let ip: IpAddr = format!("192.0.2.{}", i / 4 + 10).parse().unwrap();
             held.push(limiter.admit(ip).unwrap());
         }
         assert!(limiter.admit("198.51.100.1".parse().unwrap()).is_none());
         held.pop();
         assert!(limiter.admit("198.51.100.1".parse().unwrap()).is_some());
+    }
+
+    /// Bead mimid-hehk.294: the pool is the users running times
+    /// `connections_per_user`, so a second user doubles what strangers
+    /// may hold, and a user stopping halves it again without dropping
+    /// the connections already let in.
+    #[test]
+    fn the_pool_grows_and_shrinks_with_the_users_running() {
+        let limiter = Arc::new(Limiter::new());
+        assert_eq!(limiter.pool(), crate::connections::MAX_CONNECTIONS_PER_USER);
+        limiter.set_pool(1, 4);
+        let stranger = |i: usize| -> IpAddr { format!("192.0.2.{}", i + 10).parse().unwrap() };
+        let mut held: Vec<_> = (0..4)
+            .map(|i| limiter.admit(stranger(i)).unwrap())
+            .collect();
+        assert!(limiter.admit(stranger(4)).is_none());
+        limiter.set_pool(2, 4);
+        assert_eq!(limiter.pool(), 8);
+        held.extend((4..8).map(|i| limiter.admit(stranger(i)).unwrap()));
+        assert!(limiter.admit(stranger(8)).is_none());
+        limiter.set_pool(1, 4);
+        assert_eq!(limiter.unauthenticated(), 8);
+        held.truncate(4);
+        assert!(limiter.admit(stranger(9)).is_none(), "4 of a pool of 4");
+        held.pop();
+        assert!(limiter.admit(stranger(9)).is_some());
+        // No running user still leaves one user's worth of one place.
+        limiter.set_pool(0, 0);
+        assert_eq!(limiter.pool(), 1);
+    }
+
+    /// Bead mimid-hehk.294: four sources off loopback, each holding its
+    /// whole allowance, leave room for a loopback login and for a source
+    /// that has logged in before; a third stranger source past the pool
+    /// is refused.
+    #[test]
+    fn strangers_filling_their_share_lock_out_neither_loopback_nor_known_sources() {
+        let limiter = Arc::new(Limiter::new());
+        let known: IpAddr = "198.51.100.7".parse().unwrap();
+        limiter.succeeded(known);
+        let mut held = Vec::new();
+        for source in 1..=4 {
+            let ip: IpAddr = format!("192.0.2.{source}").parse().unwrap();
+            while let Some(guard) = limiter.admit(ip) {
+                held.push(guard);
+                assert!(held.len() <= 4 * MAX_UNAUTHENTICATED_PER_SOURCE);
+            }
+        }
+        assert!(
+            limiter.admit("203.0.113.1".parse().unwrap()).is_none(),
+            "a further stranger is refused once strangers fill their share"
+        );
+        assert!(limiter.admit("127.0.0.1".parse().unwrap()).is_some());
+        assert!(limiter.admit("::1".parse().unwrap()).is_some());
+        assert!(limiter.admit(known).is_some());
+    }
+
+    /// Bead mimid-hehk.294: unauthenticated connections from IPv6 are
+    /// counted per /56, so the /64s of one /56 share one allowance, and
+    /// the next /56 has its own.
+    #[test]
+    fn ipv6_unauthenticated_connections_are_counted_per_slash_56() {
+        let limiter = Arc::new(Limiter::new());
+        let held: Vec<_> = (0..MAX_UNAUTHENTICATED_PER_SOURCE)
+            .map(|_| limiter.admit("2001:db8:0:1::1".parse().unwrap()).unwrap())
+            .collect();
+        assert!(limiter.admit("2001:db8:0:ff::1".parse().unwrap()).is_none());
+        assert!(
+            limiter
+                .admit("2001:db8:0:100::1".parse().unwrap())
+                .is_some()
+        );
+        drop(held);
     }
 
     /// The count of connections not logged in falls as each one logs in

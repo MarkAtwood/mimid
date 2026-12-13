@@ -664,6 +664,10 @@ impl Daemon {
             }
         }
         let not_started = failed.into_uris(users.is_empty())?;
+        // docs/design/frontend-auth.md §7.1; bead mimid-hehk.294.
+        logins
+            .limiter()
+            .set_pool(users.len(), config.connections_per_user);
         // `[frontend] listen` and `listen_tls` (bead
         // mimid-wmdj.1.10). Config::check refuses a non-loopback listen
         // and listen_tls without [tls].
@@ -1491,7 +1495,16 @@ impl Roster {
             "the daemon runs a user it did not start with"
         );
         running.push(user);
+        self.size_pool(running);
         Ok(())
+    }
+
+    /// Sizes the pool of connections not logged in to the users running
+    /// (docs/design/frontend-auth.md §7.1; bead mimid-hehk.294).
+    fn size_pool(&self, running: &[User]) {
+        self.logins
+            .limiter()
+            .set_pool(running.len(), self.config.connections_per_user);
     }
 
     /// Lets `user` go: no route reaches the user from now on; every
@@ -1540,6 +1553,7 @@ impl Roster {
             .position(|user| user.store.tenant() == &tenant)
         {
             let user = running.remove(at);
+            self.size_pool(&running);
             self.stop_user(user).await;
         }
     }
@@ -1677,6 +1691,7 @@ impl Roster {
         match (disabled, at) {
             (true, Some(at)) => {
                 let user = running.remove(at);
+                self.size_pool(&running);
                 self.stop_user(user).await;
                 // Every credential check sees it now, not at its next read.
                 self.refresh_logins();

@@ -417,6 +417,11 @@ async fn a_user_who_cannot_be_opened_keeps_no_other_user_from_being_served() {
     assert_eq!(daemon.not_started, vec![BOB.to_owned()]);
     assert_eq!(session_status(&daemon.base(), &alice.password).await, 200);
     assert_eq!(session_status(&daemon.base(), &bob.password).await, 401);
+    // The pool of connections not logged in is the users running times
+    // `connections_per_user` (frontend-auth.md §7.1; bead
+    // mimid-hehk.294): one user's worth while bob does not run.
+    let per_user = mimid_agent_store::connections::MAX_CONNECTIONS_PER_USER;
+    assert_eq!(daemon.logins.limiter().pool(), per_user);
 
     // `users list` asks the running daemon, and shows bob as enabled but
     // not running (bead mimid-hehk.266).
@@ -443,6 +448,9 @@ async fn a_user_who_cannot_be_opened_keeps_no_other_user_from_being_served() {
     users(&live, &["enable", "bob"]).await.unwrap();
     assert_eq!(session_status(&daemon.base(), &bob.password).await, 200);
     assert_eq!(state_listed(&live, "bob").await, "enabled");
+    assert_eq!(daemon.logins.limiter().pool(), 2 * per_user);
+    users(&live, &["disable", "bob"]).await.unwrap();
+    assert_eq!(daemon.logins.limiter().pool(), per_user);
     daemon.stop().await;
 
     // No user opens: the start fails.
