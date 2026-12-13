@@ -148,11 +148,11 @@ fn participant_list_update_apply_table() {
         match expected {
             Ok((expected_list, expected_changes)) => {
                 assert_eq!(result, Ok(expected_changes), "{why}");
-                assert_eq!(commit.list(), &expected_list, "{why}");
+                assert_eq!(commit.to_list(), expected_list, "{why}");
             }
             Err(expected) => {
                 assert_eq!(result, Err(expected), "{why}");
-                assert_eq!(commit.list(), &before(), "{why}: nothing applied");
+                assert_eq!(commit.to_list(), before(), "{why}: nothing applied");
             }
         }
     }
@@ -166,7 +166,7 @@ fn rejected_update_leaves_list_and_users_untouched() {
         commit.apply(&update(&[(0, 3)], &[9], &[])),
         Err(ComponentError::IndexOutOfRange { index: 9, len: 3 })
     );
-    assert_eq!(commit.list(), &before());
+    assert_eq!(commit.to_list(), before());
     // alice was not marked as operated on, so a later update may change her.
     assert_eq!(
         commit.apply(&update(&[(0, 3)], &[], &[])),
@@ -243,16 +243,16 @@ fn updates_in_one_commit_share_epoch_start_indices() {
     for (why, [first, second], expected) in rows {
         let mut commit = ParticipantListCommit::new(before());
         assert!(commit.apply(&first).is_ok(), "{why}: first update");
-        let after_first = commit.list().clone();
+        let after_first = commit.to_list();
         let result = commit.apply(&second);
         match expected {
             Ok((expected_list, expected_changes)) => {
                 assert_eq!(result, Ok(expected_changes), "{why}");
-                assert_eq!(commit.list(), &expected_list, "{why}");
+                assert_eq!(commit.to_list(), expected_list, "{why}");
             }
             Err(expected) => {
                 assert_eq!(result, Err(expected), "{why}");
-                assert_eq!(commit.list(), &after_first, "{why}: nothing applied");
+                assert_eq!(commit.to_list(), after_first, "{why}: nothing applied");
             }
         }
     }
@@ -270,8 +270,8 @@ fn commit_operates_on_each_user_once() {
         Err(ComponentError::UserChangedTwice)
     );
     assert_eq!(
-        commit.list(),
-        &list(&[("alice", 2), ("bob", 3), ("carol", 3)])
+        commit.to_list(),
+        list(&[("alice", 2), ("bob", 3), ("carol", 3)])
     );
 }
 
@@ -282,6 +282,115 @@ fn existing_duplicate_rejects_any_update() {
         commit.apply(&update(&[], &[], &[])),
         Err(ComponentError::DuplicateUser)
     );
+}
+
+#[test]
+fn epoch_start_duplicates_table() {
+    // A list that already holds a user twice is valid after an update only
+    // if the update removes one of the entries (the resulting list must
+    // not repeat a user), and each check fires in the order role changes,
+    // removals, additions, resulting duplicates.
+    type Expected = Result<(ParticipantListData, Vec<ParticipantChange>), ComponentError>;
+    let twice = || list(&[("alice", 2), ("alice", 3), ("bob", 2)]);
+    let thrice = || list(&[("alice", 2), ("alice", 3), ("alice", 4)]);
+    let rows: Vec<(&str, ParticipantListData, ParticipantListUpdate, Expected)> = vec![
+        (
+            "an empty update leaves the duplicate",
+            twice(),
+            update(&[], &[], &[]),
+            Err(ComponentError::DuplicateUser),
+        ),
+        (
+            "a role change leaves the duplicate",
+            twice(),
+            update(&[(0, 3)], &[], &[]),
+            Err(ComponentError::DuplicateUser),
+        ),
+        (
+            "an addition leaves the duplicate",
+            twice(),
+            update(&[], &[], &[("dave", 2)]),
+            Err(ComponentError::DuplicateUser),
+        ),
+        (
+            "removing one entry resolves it",
+            twice(),
+            update(&[], &[1], &[("dave", 2)]),
+            Ok((
+                list(&[("alice", 2), ("bob", 2), ("dave", 2)]),
+                vec![change("alice", 3, 0), change("dave", 0, 2)],
+            )),
+        ),
+        (
+            "removing both entries operates on the user twice",
+            twice(),
+            update(&[], &[0, 1], &[]),
+            Err(ComponentError::UserChangedTwice),
+        ),
+        (
+            "changing one entry and removing the other operates twice",
+            twice(),
+            update(&[(0, 3)], &[1], &[]),
+            Err(ComponentError::UserChangedTwice),
+        ),
+        (
+            "an index error comes before the duplicate",
+            twice(),
+            update(&[], &[9], &[]),
+            Err(ComponentError::IndexOutOfRange { index: 9, len: 3 }),
+        ),
+        (
+            "adding a repeated epoch-start user",
+            twice(),
+            update(&[], &[], &[("alice", 2)]),
+            Err(ComponentError::DuplicateUser),
+        ),
+        (
+            "a third entry cannot be resolved by one removal",
+            thrice(),
+            update(&[], &[2], &[]),
+            Err(ComponentError::DuplicateUser),
+        ),
+    ];
+    for (why, start, update, expected) in rows {
+        let mut commit = ParticipantListCommit::new(start.clone());
+        let result = commit.apply(&update);
+        match expected {
+            Ok((expected_list, expected_changes)) => {
+                assert_eq!(result, Ok(expected_changes), "{why}");
+                assert_eq!(commit.into_list(), expected_list, "{why}");
+            }
+            Err(expected) => {
+                assert_eq!(result, Err(expected), "{why}");
+                assert_eq!(commit.into_list(), start, "{why}: nothing applied");
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_removal_of_a_duplicate_does_not_resolve_it() {
+    let mut commit = ParticipantListCommit::new(list(&[("alice", 2), ("alice", 3)]));
+    // The removal is valid but a later index is not: nothing is applied.
+    assert_eq!(
+        commit.apply(&update(&[], &[1, 9], &[])),
+        Err(ComponentError::IndexOutOfRange { index: 9, len: 2 })
+    );
+    assert_eq!(
+        commit.apply(&update(&[], &[], &[])),
+        Err(ComponentError::DuplicateUser)
+    );
+    // A later update in the same commit may still resolve it, and once it
+    // has, later updates see a list without the duplicate.
+    assert_eq!(
+        commit.apply(&update(&[], &[1], &[])),
+        Ok(vec![change("alice", 3, 0)])
+    );
+    assert_eq!(
+        commit.apply(&update(&[], &[], &[("bob", 2)])),
+        Ok(vec![change("bob", 0, 2)])
+    );
+    assert_eq!(commit.into_list(), list(&[("alice", 2), ("bob", 2)]));
 }
 
 // --- apply_updates over hand-encoded bytes ---------------------------------
