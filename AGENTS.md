@@ -115,7 +115,17 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
   Commit them with a `PROVENANCE` file (source, commit, SHA-256). Commit any generator script next to its output.
 - **Sign and hash the exact bytes as received.** Never re-encode before verifying.
 - **Decode strictly.** Reject non-canonical encodings, trailing bytes and invalid enum values.
-- **Every size, depth and count limit is a named constant**, enforced at parse time. Fail closed.
+- **Every size, depth and count limit is named and enforced at parse time. Fail closed.**
+  Compute the limit from what it guards (a room's devices and listed
+  users, the bytes left in the frame, the host's resources), while
+  running rather than once, in preference to a fixed number (Mark,
+  2026-12-12: "instead of fixed numbers, compute what is reasonable").
+  A fixed number is the last resort, labelled `INVENTED, NOT FROM SPEC`
+  with its reasoning. Whatever the limits, no one tenant may deny
+  service to the others (the agent serves several users, the server
+  many), and nothing half-done may pile up: every record of an
+  unfinished operation ends, by completion, refusal or an expiry that
+  deletes it.
 - **Unknown extensions and fields round-trip unchanged.** In MLS, copy unknown GroupContext extensions through unchanged. Untrusted extensions get caps; drop a malformed or oversized one without failing the containing object.
 - **Test hostile input:** values at and past every limit, deep nesting, huge arrays, invalid UTF-8, null bytes, and bidi or zero-width characters.
 - **A bug fix starts with a regression test**, and that test must fail before the fix.
