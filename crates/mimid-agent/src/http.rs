@@ -135,8 +135,8 @@
 //! 1. the body size, at most [`MAX_SIZE_REQUEST`] (`limit`
 //!    `maxSizeRequest`);
 //! 2. `Content-Type: application/json` (`notJSON`);
-//! 3. at most [`MAX_CONCURRENT_REQUESTS`] requests in flight (`limit`
-//!    `maxConcurrentRequests`);
+//! 3. at most [`MAX_CONCURRENT_REQUESTS`] of the user's requests in
+//!    flight, across both listeners (`limit` `maxConcurrentRequests`);
 //! 4. nesting at most [`MAX_REQUEST_DEPTH`] deep, then a JSON parse
 //!    (`notJSON`);
 //! 5. the Request shape and at most [`MAX_CALLS_IN_REQUEST`] method calls
@@ -149,8 +149,10 @@
 //! request with a `Chat/set` or `Message/set` call wakes the sync loop.
 //!
 //! An upload names the agent's account, or it is `404`. At most
-//! [`MAX_CONCURRENT_UPLOAD`] run at once (`maxConcurrentUpload`), and
-//! another is `429`. The body, read with its own cap rather than the API's
+//! [`MAX_CONCURRENT_UPLOAD`] of the user's run at once, across both
+//! listeners (`maxConcurrentUpload`), and another is `429`. Both limits
+//! are each user's, as the Session that states them is: one user's
+//! requests never use up another's ([`Permits`]; bead mimid-hehk.283). The body, read with its own cap rather than the API's
 //! [`MAX_SIZE_REQUEST`], is at most [`MAX_SIZE_UPLOAD`] octets
 //! (`maxSizeUpload`) and otherwise `413`. Both refusals carry an RFC 7807
 //! body of type `urn:ietf:params:jmap:error:limit` naming the limit, as
@@ -420,10 +422,6 @@ pub(crate) struct Listener {
     pub(crate) base: String,
     /// Every user's store ([`Endpoint::stores`]).
     pub(crate) stores: Stores,
-    /// Requests in flight, across users ([`Endpoint::in_flight`]).
-    pub(crate) in_flight: Arc<Semaphore>,
-    /// Uploads in flight, across users ([`Endpoint::uploads`]).
-    pub(crate) uploads: Arc<Semaphore>,
     /// The daemon's stop ([`Endpoint::stop`]).
     pub(crate) stop: watch::Receiver<bool>,
     /// Origins allowed cross-origin access (CORS), exactly as configured.
@@ -458,7 +456,8 @@ impl Listener {
     /// Serves `store`'s user from now on: an endpoint over `store` and
     /// `credentials`, with JMAP over `chat` when JMAP is on, and its
     /// routes. `changes` ticks when the user's JMAP states may have
-    /// moved, one channel for both listeners.
+    /// moved, one channel for both listeners; `permits` are the user's
+    /// own, one pair for both listeners ([`Permits`]).
     ///
     /// # Errors
     ///
@@ -469,6 +468,7 @@ impl Listener {
         credentials: &Arc<Credentials>,
         chat: Option<&Arc<AgentChat>>,
         changes: &broadcast::Sender<()>,
+        permits: &Permits,
     ) -> Result<(), serde_json::Error> {
         let jmap = match chat {
             Some(chat) => {
@@ -494,8 +494,8 @@ impl Listener {
             store: Arc::clone(store),
             stores: Arc::clone(&self.stores),
             jmap,
-            in_flight: Arc::clone(&self.in_flight),
-            uploads: Arc::clone(&self.uploads),
+            in_flight: Arc::clone(&permits.in_flight),
+            uploads: Arc::clone(&permits.uploads),
             changes: changes.clone(),
             // The store's own: its write methods wake the loop too.
             sync_now: Arc::clone(store.sync_wanted()),
@@ -530,6 +530,31 @@ impl Listener {
     }
 }
 
+/// One user's `maxConcurrentRequests` and `maxConcurrentUpload` permits,
+/// shared by the user's endpoints on both listeners and by no other
+/// user's: RFC 8620 §2 states both limits in the Session, which is the
+/// user's, so one user's requests in flight never refuse another's (bead
+/// mimid-hehk.283). The daemon makes a pair as it starts a user and drops
+/// it with the user.
+///
+/// ponytail: no agent-wide ceiling. The total in flight is these limits
+/// times the users running, which the operator bounds by the users it
+/// adds; a host too small for that is the operator's to size.
+pub(crate) struct Permits {
+    in_flight: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
+}
+
+impl Permits {
+    /// A fresh pair, every permit free.
+    pub(crate) fn new() -> Self {
+        Self {
+            in_flight: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            uploads: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOAD)),
+        }
+    }
+}
+
 /// What one user's routes share.
 pub(crate) struct Endpoint {
     /// The credentials a bearer token is checked against.
@@ -541,8 +566,11 @@ pub(crate) struct Endpoint {
     pub(crate) stores: Stores,
     /// The JMAP Chat front end; `None` with `[jmap] enabled = false`.
     pub(crate) jmap: Option<Jmap>,
+    /// The user's API requests in flight, at most
+    /// [`MAX_CONCURRENT_REQUESTS`] ([`Permits`]).
     pub(crate) in_flight: Arc<Semaphore>,
-    /// Uploads in flight, at most [`MAX_CONCURRENT_UPLOAD`].
+    /// The user's uploads in flight, at most [`MAX_CONCURRENT_UPLOAD`]
+    /// ([`Permits`]).
     pub(crate) uploads: Arc<Semaphore>,
     /// Ticks whenever the account's states may have moved.
     pub(crate) changes: broadcast::Sender<()>,

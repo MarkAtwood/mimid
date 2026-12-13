@@ -29,7 +29,9 @@
 //!   only its user out, whose credentials then reach nothing (bead
 //!   mimid-hehk.266); learned while serving, it stops only its user,
 //!   whose connections close, and the others keep receiving (bead
-//!   mimid-hehk.278).
+//!   mimid-hehk.278);
+//! - one user holding every upload permit of theirs open leaves the
+//!   other user's uploads taken (bead mimid-hehk.283).
 //!
 //! Oracles: the users' rows are made by `mimid_agent_core::users`, as
 //! enrolment will (bead mimid-vc8m.7), and their app passwords by the
@@ -699,4 +701,100 @@ async fn dump_and_danger_name_their_user_with_several() {
         .unwrap();
     assert_eq!(marked(&alices), json!([]));
     let _ = bob;
+}
+
+/// An upload to `account` with `password`, sent over raw TCP with
+/// `Expect: 100-continue` and its three octets held back, and the status
+/// line it is first answered with. `100` means the daemon took an upload
+/// permit and asked for the body: the permit is held while the stream is
+/// (bead mimid-hehk.283).
+async fn upload_started(
+    addr: std::net::SocketAddr,
+    account: &str,
+    password: &str,
+) -> (tokio::io::BufReader<tokio::net::TcpStream>, String) {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST /jmap/upload/{account}/ HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer \
+         {password}\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\n\
+         Expect: 100-continue\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut stream = tokio::io::BufReader::new(stream);
+    let status = status_line(&mut stream).await;
+    (stream, status)
+}
+
+/// The status line of the next response on `stream`, its headers read
+/// past.
+async fn status_line(stream: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> String {
+    use tokio::io::AsyncBufReadExt;
+    let mut status = String::new();
+    stream.read_line(&mut status).await.unwrap();
+    loop {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line.is_empty() {
+            return status;
+        }
+    }
+}
+
+/// Sends the held-back body of an [`upload_started`] upload; the final
+/// answer's status line.
+async fn upload_finished(stream: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> String {
+    use tokio::io::AsyncWriteExt;
+    stream.get_mut().write_all(b"abc").await.unwrap();
+    status_line(stream).await
+}
+
+/// RFC 8620 §2: `maxConcurrentUpload` is the Session's, so each user's.
+/// alice holds every upload permit of hers open; bob's upload is still
+/// taken, and alice's next is `429` until one of hers ends (bead
+/// mimid-hehk.283).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_users_uploads_in_flight_do_not_take_another_users_permits() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
+        .ok()
+        .unwrap();
+    let config = table_config(&server, dir.path(), "");
+    let daemon = Multi::start(&config).await;
+    let as_alice = Client::connect(&daemon.base(), &alice.password).await;
+    let as_bob = Client::connect(&daemon.base(), &bob.password).await;
+    let limit =
+        as_alice.session["capabilities"]["urn:ietf:params:jmap:core"]["maxConcurrentUpload"]
+            .as_u64()
+            .unwrap();
+    assert_eq!(
+        as_bob.session["capabilities"]["urn:ietf:params:jmap:core"]["maxConcurrentUpload"],
+        json!(limit)
+    );
+
+    let mut held = Vec::new();
+    for _ in 0..limit {
+        let (stream, status) =
+            upload_started(daemon.addr, &as_alice.account, &alice.password).await;
+        assert!(status.starts_with("HTTP/1.1 100"), "{status}");
+        held.push(stream);
+    }
+    // bob's upload is not alice's to refuse.
+    let (mut bobs, status) = upload_started(daemon.addr, &as_bob.account, &bob.password).await;
+    assert!(status.starts_with("HTTP/1.1 100"), "bob refused: {status}");
+    let status = upload_finished(&mut bobs).await;
+    assert!(status.starts_with("HTTP/1.1 201"), "{status}");
+    // alice's next is past her limit.
+    let (_, status) = upload_started(daemon.addr, &as_alice.account, &alice.password).await;
+    assert!(status.starts_with("HTTP/1.1 429"), "{status}");
+    // One of hers ends, and her next is taken.
+    let status = upload_finished(&mut held[0]).await;
+    assert!(status.starts_with("HTTP/1.1 201"), "{status}");
+    let (mut next, status) = upload_started(daemon.addr, &as_alice.account, &alice.password).await;
+    assert!(status.starts_with("HTTP/1.1 100"), "{status}");
+    let status = upload_finished(&mut next).await;
+    assert!(status.starts_with("HTTP/1.1 201"), "{status}");
+    drop(held);
+    daemon.stop().await;
 }
