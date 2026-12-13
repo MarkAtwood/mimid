@@ -67,7 +67,8 @@
 //! peer_waiting = 4096     # ceiling on one peer's waiting requests
 //! room_waiting = 1024     # ceiling on one room's waiting writes
 //! account_in_flight = 8   # one local account's live stream requests at once
-//! account_waiting = 256   # ceiling on one local account's waiting requests
+//! # account_waiting = 64  # ceiling on one local account's waiting requests;
+//! #                       # left out, its connection cap x 16 (bead mimid-hehk.299)
 //! retry_after_s = 2       # Retry-After drawn from [2, 4) seconds
 //! # Before authentication, by source address (crate::connections,
 //! # decision mimid-1wgh.365); an IPv6 source is its /64.
@@ -462,8 +463,10 @@ pub struct Admission {
     pub room_waiting: usize,
     /// [`crate::admission::DEFAULT_ACCOUNT_IN_FLIGHT`], at least 1.
     pub account_in_flight: usize,
-    /// [`crate::admission::DEFAULT_ACCOUNT_WAITING`], at least 1.
-    pub account_waiting: usize,
+    /// [`crate::admission::AdmissionLimits::account_waiting`], at least 1
+    /// when set; left out, computed from the account's connection cap
+    /// (bead mimid-hehk.299).
+    pub account_waiting: Option<usize>,
     /// `[admission.accounts]`: places for the account of each user URI
     /// named, instead of `account_in_flight`
     /// ([`crate::admission::Accounts::with_places_by_user`]). Each URI
@@ -497,7 +500,7 @@ impl Default for Admission {
             peer_waiting: crate::admission::DEFAULT_PEER_WAITING,
             room_waiting: crate::admission::DEFAULT_ROOM_WAITING,
             account_in_flight: crate::admission::DEFAULT_ACCOUNT_IN_FLIGHT,
-            account_waiting: crate::admission::DEFAULT_ACCOUNT_WAITING,
+            account_waiting: None,
             accounts: BTreeMap::new(),
             retry_after_s: crate::admission::DEFAULT_RETRY_AFTER_S,
             source_connections: crate::connections::DEFAULT_SOURCE_CONNECTIONS,
@@ -777,7 +780,10 @@ impl Config {
             ("peer_waiting", config.admission.peer_waiting),
             ("room_waiting", config.admission.room_waiting),
             ("account_in_flight", config.admission.account_in_flight),
-            ("account_waiting", config.admission.account_waiting),
+            (
+                "account_waiting",
+                config.admission.account_waiting.unwrap_or(1),
+            ),
             (
                 "retry_after_s",
                 usize::try_from(config.admission.retry_after_s).unwrap_or(usize::MAX),
@@ -1427,9 +1433,14 @@ mod tests {
                 .unwrap()
                 .admission;
         assert_eq!(admission.limits().account_in_flight, 4);
+        assert_eq!(admission.limits().account_waiting, None);
         assert_eq!(
-            admission.limits().account_waiting,
-            crate::admission::DEFAULT_ACCOUNT_WAITING
+            with("account_waiting = 64")
+                .unwrap()
+                .admission
+                .limits()
+                .account_waiting,
+            Some(64)
         );
         assert_eq!(admission.accounts.get("mimi://a.example/u/bot"), Some(&64));
         assert!(matches!(

@@ -297,6 +297,13 @@ async fn a_wrong_malformed_or_revoked_token_is_refused_alike() {
 #[tokio::test]
 async fn revoking_a_token_by_id_closes_its_idle_connections() {
     let server = server().await;
+    // Three connections: past the cap of an account with no bound
+    // client (bead mimid-hehk.299).
+    server
+        .store
+        .bind_client(ALICE, "mimi://a.example/d/one", b"key-one", None)
+        .await
+        .unwrap();
     let account = server
         .store
         .account_for_token(&server.token)
@@ -1388,5 +1395,83 @@ async fn a_hello_whose_keepalive_leaves_no_room_is_refused() {
             .await
             .expect("the frame goes out");
         expect_error(&mut socket, None, code::BAD_KEEPALIVE, true).await;
+    }
+}
+
+/// Bead mimid-hehk.299: an account's live connections are capped at two
+/// per bound client (a subscribed and a bulk one, decision
+/// mimid-1wgh.184) plus `ACCOUNT_CONNECTION_SLACK`, computed at each
+/// hello. Past it the account's oldest connection is closed with a
+/// connection-level `rateLimited` (docs/design/binary-live-stream.md
+/// §4.6), the newest is let in, and another account still connects.
+/// Binding a client raises the cap at the next hello.
+#[tokio::test]
+async fn an_account_past_its_connection_cap_loses_its_oldest_and_another_connects() {
+    let server = server().await;
+    server
+        .store
+        .bind_client(ALICE, "mimi://a.example/d/one", b"key-one", None)
+        .await
+        .unwrap();
+    let cap = mimid_server::admission::account_connection_cap(1);
+    assert_eq!(cap, 2 + mimid_server::admission::ACCOUNT_CONNECTION_SLACK);
+    let mut open = Vec::new();
+    for _ in 0..cap {
+        open.push(server.open().await);
+    }
+    // One past the cap: the oldest is closed, saying why.
+    open.push(server.open().await);
+    match receive(&mut open[0], None).await {
+        Some(ProviderMessage::Error(error)) => {
+            assert_eq!((error.id, error.code.as_str()), (None, code::RATE_LIMITED));
+            assert!(
+                error.retry_after.is_some_and(|after| after >= 1),
+                "{error:?}"
+            );
+        }
+        other => panic!("expected Error rateLimited, got {other:?}"),
+    }
+    assert!(receive(&mut open[0], None).await.is_none(), "closed");
+    // The rest, the newest among them, are served.
+    for (id, socket) in open.iter_mut().enumerate().skip(1) {
+        send(socket, &request(id as u64, Op::ListChats)).await;
+        assert!(matches!(
+            receive(socket, Some(OpKind::ListChats)).await,
+            Some(ProviderMessage::Ack(_))
+        ));
+    }
+    // Another account connects meanwhile.
+    let domain = Domain::try_from("a.example".to_owned()).unwrap();
+    let bob = server
+        .store
+        .create_account(&domain, "mimi://a.example/u/bob", 5)
+        .await
+        .unwrap();
+    let bob = server.store.issue_token(&bob, 5).await.unwrap();
+    let mut other = server.connect().await;
+    send(&mut other, &hello(&bob.expose_secret())).await;
+    assert!(matches!(
+        receive(&mut other, None).await,
+        Some(ProviderMessage::Hello(_))
+    ));
+    send(&mut other, &request(1, Op::ListChats)).await;
+    assert!(matches!(
+        receive(&mut other, Some(OpKind::ListChats)).await,
+        Some(ProviderMessage::Ack(_))
+    ));
+    // A second bound client: two more connections close nothing.
+    server
+        .store
+        .bind_client(ALICE, "mimi://a.example/d/two", b"key-two", None)
+        .await
+        .unwrap();
+    open.push(server.open().await);
+    open.push(server.open().await);
+    for (id, socket) in open.iter_mut().enumerate().skip(1) {
+        send(socket, &request(100 + id as u64, Op::ListChats)).await;
+        assert!(matches!(
+            receive(socket, Some(OpKind::ListChats)).await,
+            Some(ProviderMessage::Ack(_))
+        ));
     }
 }

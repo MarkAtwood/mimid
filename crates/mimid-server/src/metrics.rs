@@ -50,6 +50,8 @@ pub struct Metrics {
     /// `mimid.admission.refusals`: requests refused `429` or
     /// `rateLimited` before any work, by `queue` (`peer`, `claimed`,
     /// `account` for a local user's account (bead mimid-1wgh.6.95),
+    /// `account_connections` for a local account's oldest live
+    /// connections closed past its connection cap (bead mimid-hehk.299),
     /// `room`, or `retry` for a submitMessage sent again before its first
     /// copy committed; `crate::admission`, decision mimid-1wgh.361, bead
     /// mimid-1wgh.6.94).

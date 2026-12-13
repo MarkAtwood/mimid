@@ -443,7 +443,8 @@ peer_in_flight = 32
 peer_waiting = 4096    # ceiling on one peer's waiting requests
 room_waiting = 1024    # ceiling on one room's waiting writes
 account_in_flight = 8  # one local account's live stream requests at once
-account_waiting = 256  # ceiling on one local account's waiting requests
+# account_waiting = 64 # ceiling on one local account's waiting requests;
+                       # left out, computed (below)
 retry_after_s = 2      # Retry-After is drawn from [2, 4) seconds
 
 [admission.accounts]   # optional: other numbers of places, by user URI
@@ -454,11 +455,13 @@ Every key may be left out. The counts and `retry_after_s` must be at least 1. Ea
 
 A local user refused by its account's queue gets `rateLimited` with a jittered `retryAfter`, and no penalty box: mimid's agents wait as told, with jitter, and a client that does not is held to its few places anyway.
 
+A local account holds at most two live stream connections per device (client) bound to its user, plus two for a device not yet bound, counted afresh at each hello (bead mimid-hehk.299). A hello past that is let in and the account's oldest connection is closed with `rateLimited` and a jittered `retryAfter`, so a device reconnecting from a new network is not locked out by its stale connection on the old one. With `account_waiting` left out, an account's waiting ceiling follows the same number: its connection cap times 16, the requests one connection may have outstanding, which is all its connections could have waiting anyway.
+
 A peer that comes back before the `Retry-After` it was given is put in the penalty box: each early request is refused at once, with a `Retry-After` whose base doubles for each such violation, up to 600 seconds, until the peer waits as told. Violations are forgotten after ten minutes without one. Requests arriving within a second of a refusal are refused without counting, since they may have been sent before it arrived. Only an authenticated peer is boxed, never a `From` header that did not authenticate, so nobody can get a peer boxed by claiming to be it. A peer boxed after authenticating with a client certificate is refused before its request body is read.
 
 A submitMessage sent again while the first copy's write is still on its way to disk (accepted, not yet committed) cannot be answered from the request log yet. It is answered `429`, or `rateLimited` on the live stream, with a `Retry-After` of 1 or 2 seconds, and the next try gets the first copy's answer (bead mimid-1wgh.6.94). That base is fixed, not in `[admission]`: it is about the time a commit takes, which is milliseconds.
 
-Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, `account` for a local user's account, `room`, `retry` for a submitMessage sent again before its first copy committed, `peer_connections` for a boxed peer over its connections, and `source_connections`, `source_handshakes` or `source_bodies` for the limits below).
+Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, `account` for a local user's account, `account_connections` for a local account's oldest connection closed past its connection cap, `room`, `retry` for a submitMessage sent again before its first copy committed, `peer_connections` for a boxed peer over its connections, and `source_connections`, `source_handshakes` or `source_bodies` for the limits below).
 
 ### Limits before authentication
 

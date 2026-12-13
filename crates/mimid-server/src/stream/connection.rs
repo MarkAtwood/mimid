@@ -39,6 +39,13 @@
 //!    ([`Store::revoke_token_id`](crate::store::Store::revoke_token_id))
 //!    does the same at once, without waiting for the next request (bead
 //!    mimid-v9co).
+//! 6. The account holds at most
+//!    [`account_connection_cap`](crate::admission::account_connection_cap)
+//!    connections, computed at each hello from the clients bound to its
+//!    user. A hello past it is answered, and the account's oldest
+//!    connection is sent `Error` `rateLimited` without `id`, with
+//!    `retryAfter`, and closed (docs/design/binary-live-stream.md §4.6;
+//!    bead mimid-hehk.299).
 //!
 //! A text frame, a frame over the limits ([`MAX_MESSAGE_BYTES`],
 //! [`MAX_REQUEST_BYTES`], and [`MAX_HELLO_BYTES`](mimid_live::MAX_HELLO_BYTES) for the hello, checked
@@ -217,6 +224,7 @@ async fn connection(state: StreamState, socket: WebSocket) {
         account,
         token,
         keepalive,
+        live,
     }) = hello(&state, &sender, &mut source).await
     {
         Connection {
@@ -227,7 +235,7 @@ async fn connection(state: StreamState, socket: WebSocket) {
             outstanding: Arc::new(AtomicUsize::new(0)),
             keepalive,
         }
-        .run(&mut source)
+        .run(&mut source, live)
         .await;
     }
     let _ = sender.0.send(Out::Close).await;
@@ -282,6 +290,8 @@ struct Opened {
     /// stated neither (draft-atwood-mimi-keepalive-00 §4.3; decision
     /// mimid-1wgh.137).
     keepalive: Keepalive,
+    /// The connection counted in its account's cap.
+    live: crate::admission::LiveConnection,
 }
 
 /// The hello exchange: what it settled, or `None` after the refusal was
@@ -335,6 +345,36 @@ async fn hello(state: &StreamState, sender: &Sender, source: &mut Source) -> Opt
             return None;
         }
     };
+    // The account's connection cap, from the clients bound now (bead
+    // mimid-hehk.299).
+    let bound_clients = match state.0.store.client_count(account.user().as_str()).await {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::error!(
+                name: "live_stream_client_count_failed",
+                error = &error as &dyn std::error::Error,
+                "live stream: counting the account's clients failed"
+            );
+            sender.fail(code::SERVER_FAIL).await;
+            return None;
+        }
+    };
+    let (live, superseded) = state
+        .0
+        .admission
+        .open_connection(account.account_id(), bound_clients);
+    if superseded > 0 {
+        crate::metrics::instruments().admission_refusals.add(
+            superseded as u64,
+            &[opentelemetry::KeyValue::new("queue", "account_connections")],
+        );
+        tracing::debug!(
+            account_id = account.account_id(),
+            bound_clients,
+            superseded,
+            "live stream: past the account's connection cap; closing its oldest"
+        );
+    }
     let welcome = ProviderMessage::Hello(ProviderHello {
         version: VERSION,
         user_uri: account.user().as_str().to_owned(),
@@ -377,6 +417,7 @@ async fn hello(state: &StreamState, sender: &Sender, source: &mut Source) -> Opt
         // provider just stated: a number that client has been told, not a
         // default invented here (decision mimid-1wgh.137).
         keepalive: hello.keepalive.unwrap_or(state.0.live_keepalive),
+        live,
     })
 }
 
@@ -432,7 +473,7 @@ struct Subscription {
 }
 
 impl Connection {
-    async fn run(self, source: &mut Source) {
+    async fn run(self, source: &mut Source, mut live: crate::admission::LiveConnection) {
         // Subscribed before any Subscribe, so no change falls between a
         // replay and the first wake-up.
         let mut changes = self.state.0.bus.subscribe();
@@ -467,6 +508,26 @@ impl Connection {
             };
             tokio::select! {
                 () = stopping => return,
+                () = live.superseded() => {
+                    tracing::debug!(
+                        account_id = self.account.account_id(),
+                        "live stream closed: superseded past the account's connection cap"
+                    );
+                    let retry_after =
+                        crate::admission::retry_after(self.state.0.admission.limits().retry_after_s);
+                    self.sender
+                        .error(ErrorMessage {
+                            detail: Some(
+                                "the account's connection cap: closed for a newer connection"
+                                    .to_owned(),
+                            ),
+                            retry_after: Some(retry_after),
+                            ..ErrorMessage::new(None, code::RATE_LIMITED)
+                        })
+                        .await;
+                    let _ = self.sender.0.send(Out::Close).await;
+                    return;
+                }
                 () = self.account.revoked(&self.state.0.store) => {
                     tracing::debug!(
                         account_id = self.account.account_id(),

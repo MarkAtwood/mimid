@@ -25,7 +25,7 @@ use mimid_live::{AckResult, ClientEntry, ErrorMessage, KeyPackageEntry, code};
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
-use mimid_server::store::BearerToken;
+use mimid_server::store::{BearerToken, Store};
 use mimid_server::stream::{self, StreamOptions};
 
 use key_packages::{Ask, DAY, NO_REQUIREMENTS, client, key_package, now_ms, reference, request};
@@ -37,7 +37,24 @@ struct Fixture {
     base: String,
     key_packages: Arc<KeyPackages>,
     token: BearerToken,
+    store: Store,
 }
+
+/// Binds `count` spare clients to `user`, so that a test holding more
+/// live connections than an account with no bound client may (bead
+/// mimid-hehk.299: two per bound client, plus two) keeps them all.
+async fn bind_spare_clients(store: &Store, user: &str, count: usize) {
+    for i in 0..count {
+        let id = format!("{SPARE_CLIENT}{i}");
+        store
+            .bind_client(user, &id, id.as_bytes(), None)
+            .await
+            .unwrap();
+    }
+}
+
+/// The client ID prefix of [`bind_spare_clients`].
+const SPARE_CLIENT: &str = "mimi://a.example/d/spare-client-";
 
 async fn fixture(max_key_packages: u64) -> Fixture {
     fixture_with(max_key_packages, Some(10)).await
@@ -68,7 +85,7 @@ async fn fixture_from(
     let listener = Listener::bind().await;
     let app = stream::router(
         &BaseUrl::try_from(listener.base.clone()).unwrap(),
-        store,
+        store.clone(),
         Arc::new(hub),
         Arc::new(follower),
         options,
@@ -79,6 +96,7 @@ async fn fixture_from(
         base: listener.serve(app),
         key_packages,
         token,
+        store,
     }
 }
 
@@ -505,6 +523,8 @@ async fn refusals_say_which_check_failed() {
 #[tokio::test]
 async fn every_key_package_and_client_change_section_7_names_is_pushed() {
     let f = fixture(10).await;
+    // `live` and five watchers.
+    bind_spare_clients(&f.store, ALICE, 2).await;
     let mut live = f.live().await;
     let watch = || async {
         let mut watcher = f.live().await;
@@ -567,6 +587,11 @@ async fn every_key_package_and_client_change_section_7_names_is_pushed() {
 
     // The key unbound, with its KeyPackage.
     let (_, records) = clients(&mut live).await;
+    let records: Vec<_> = records
+        .into_iter()
+        // A record's id is its client URI's last segment.
+        .filter(|record| !record.client_id.starts_with("spare-client-"))
+        .collect();
     assert_eq!(records.len(), 1);
     let mut watcher = watch().await;
     assert_eq!(
