@@ -158,9 +158,15 @@
 //!   live-stream message's size a room and one for each pending invite
 //!   or Welcome waiting for its tree plus one in all, the oldest dropped
 //!   first, and deleted with the invite or Welcome whose group they are
-//!   for when it is dropped (bead mimid-hehk.284). All rooms share that
-//!   total, so a stranger's messages for groups of their own can push out
-//!   those held for a wanted invite. Each is written to a row of its own
+//!   for when it is dropped (bead mimid-hehk.284). Each pending
+//!   invite's group and each Welcome waiting for its tree has its own
+//!   share of that total, and messages for groups no kept Welcome names
+//!   (strangers', and those that come before their Welcome) share the
+//!   one left, so they push out only each other (bead mimid-hehk.325).
+//!   A Welcome's group is read unverified, once when it comes; one this
+//!   device cannot open names no group and gets no share, and a message
+//!   held before its Welcome came may already have been pushed out of
+//!   the shared one. Each is written to a row of its own
 //!   once and read back only for its replay (bead mimid-hehk.274); what
 //!   is kept of each in memory (its room, time and size) is not bounded
 //!   by count, so many tiny messages cost some tens of octets each.

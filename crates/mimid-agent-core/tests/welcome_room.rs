@@ -567,6 +567,53 @@ async fn a_discarded_invite_s_held_messages_are_deleted_with_it() {
     assert_eq!(held(&bob), before, "the discarded invite's message is gone");
 }
 
+/// The `group` the agent's state row keeps for its first pending
+/// invite.
+fn first_invite_group(agent: &Agent) -> Option<String> {
+    let database = rusqlite::Connection::open(agent.database_path()).unwrap();
+    database
+        .query_row(
+            "SELECT json_extract(record, '$.invites[0].group') FROM agent_state",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Bead mimid-hehk.325: the group a Welcome names, whose held messages
+/// get a share of their own, is read once when the Welcome comes and
+/// kept with the invite; and read at the opening for an invite a state
+/// saved before kept without it.
+#[tokio::test]
+async fn an_invites_group_is_learned_when_it_comes_and_at_the_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    let room = shared_room(&server, &mut alice, &mut bob).await;
+    let number = forged_invite(&server, &mut bob, b"forged-group", None, &room).await;
+    let group = Some(hex::encode(b"forged-group"));
+    assert_eq!(first_invite_group(&bob), group);
+
+    // As a state saved before the field: the row without it.
+    let path = bob.database_path().to_owned();
+    drop(bob);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE agent_state SET record = json_remove(record, '$.invites[0].group')",
+            [],
+        )
+        .unwrap();
+    let bob = device(&server, BOB, dir.path(), "bob").await;
+    assert_eq!(
+        first_invite_group(&bob),
+        group,
+        "the opening reads and saves it"
+    );
+    assert_eq!(bob.invites()[0].number, number);
+}
+
 /// Adds pending invites to `bob`'s database while his agent is closed,
 /// each numbered after the last, until he has `MAX_PENDING_INVITES`:
 /// copies of invite `copy_of`'s row (its Welcome and tree, so each stages
