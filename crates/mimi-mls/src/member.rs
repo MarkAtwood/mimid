@@ -358,7 +358,11 @@ pub enum Incoming {
     Application {
         /// The sender's leaf index.
         sender: u32,
-        /// The sender's BasicCredential identity.
+        /// The sender's member identity, as [`Member::members`] gives it:
+        /// the BasicCredential identity, a `did_webvh` leaf's user URI, or
+        /// an `x509` leaf's URI SAN, bound to the leaf's key but not
+        /// validated against a trust store until [`Member::x509_members`]
+        /// reports no problem for that leaf (decision mimid-1wgh.190).
         sender_identity: Vec<u8>,
         /// The application data.
         data: Vec<u8>,
@@ -408,16 +412,20 @@ pub struct CommitBundle {
 pub struct WelcomeJoin {
     /// The new member.
     pub member: Member,
-    /// The BasicCredential identity of the member that sent the Welcome:
-    /// the signer of its GroupInfo (RFC 9420 §12.4.3.1).
+    /// The member identity of the member that sent the Welcome, the signer
+    /// of its GroupInfo (RFC 9420 §12.4.3.1), as [`Member::welcome_sender`]
+    /// gives it. For an `x509` signer it is not validated against a trust
+    /// store until [`Member::x509_members`] reports no problem for it.
     pub inviter: Vec<u8>,
 }
 
 /// What a Welcome says of its group. From [`Member::welcome_group`],
 /// before the ratchet tree is at hand: read from the GroupInfo the Welcome
 /// carries, which is decrypted but not verified, since its signer's leaf is
-/// in the tree. From [`Member::welcome_details`]: verified, as
-/// [`Member::join_welcome`] verifies it all.
+/// in the tree. From [`Member::welcome_details`]: verified by the
+/// GroupInfo's signature over a tree whose hash and leaf signatures were
+/// checked; the rest of what [`Member::join_welcome`] checks of the tree
+/// is not checked (see [`Member::welcome_sender`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WelcomeGroup {
@@ -431,7 +439,8 @@ pub struct WelcomeGroup {
 }
 
 /// What one staging of a Welcome says ([`Member::welcome_details`]),
-/// verified as [`Member::join_welcome`] verifies it, without joining.
+/// without joining. Its sender and GroupContext are checked as
+/// [`Member::welcome_sender`] says; a join checks more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WelcomeDetails {
@@ -949,9 +958,12 @@ impl Member {
     /// identity's included, does not list a component the GroupContext
     /// requires, [`MemberError::ComponentNotListed`] if the GroupContext
     /// holds state for a component its `app_components` list does not name,
-    /// and [`MemberError::InvalidComponentsList`] if the GroupContext's
+    /// [`MemberError::InvalidComponentsList`] if the GroupContext's
     /// `safe_aad` or `app_components` data is malformed (decisions
-    /// mimid-1wgh.4.57, mimid-1wgh.4.59).
+    /// mimid-1wgh.4.57, mimid-1wgh.4.59), [`MemberError::X509`] if a
+    /// leaf's `x509` credential does not decode or its end entity is not
+    /// the leaf's key (RFC 9420 §5.3), and [`MemberError::DidWebvh`] if the
+    /// `did_webvh` rules refuse the signer or the group.
     pub fn join_welcome(
         identity: &Identity,
         welcome: &[u8],
@@ -1007,17 +1019,33 @@ impl Member {
         Ok(WelcomeJoin { member, inviter })
     }
 
-    /// The BasicCredential identity of the member that sent a Welcome (the
-    /// signer of its GroupInfo, RFC 9420 §12.4.3.1), found by staging the
-    /// Welcome as [`Member::join_welcome`] does, without joining: nothing
-    /// is stored and the KeyPackage stays usable. Lets a client decide
-    /// whether to join from who invited it.
+    /// The member identity of the member that sent a Welcome (the signer
+    /// of its GroupInfo, RFC 9420 §12.4.3.1), found by staging the Welcome
+    /// as [`Member::join_welcome`] does, without joining: nothing is stored
+    /// and the KeyPackage stays usable. Lets a client decide whether to
+    /// join from who invited it.
+    ///
+    /// The identity is the BasicCredential identity (a claim, as any
+    /// BasicCredential is), a `did_webvh` signer's user URI from its log,
+    /// verified and bound to the leaf here, or an `x509` signer's URI SAN,
+    /// whose end entity must be bound to the leaf's signature key (RFC
+    /// 9420 §5.3), checked here as the join checks it (bead
+    /// mimid-hehk.15). The `x509` chain is not validated: that is reported
+    /// by [`Member::x509_members`] once joined (decision mimid-1wgh.190).
+    /// The GroupInfo signature and the tree's hash and leaf signatures are
+    /// verified by the staging. The join's other checks are not run here:
+    /// the other leaves' credentials, the components the GroupContext
+    /// requires, and the `did_webvh` group rules, so a Welcome this names
+    /// a sender for can still be refused by [`Member::join_welcome`].
     ///
     /// # Errors
     ///
     /// As [`Member::join_welcome`] for a Welcome that cannot be staged:
     /// [`MemberError::Decode`], [`MemberError::UnexpectedMessage`] and
-    /// [`MemberError::Join`].
+    /// [`MemberError::Join`]; [`MemberError::X509`] if the signer's `x509`
+    /// credential does not decode or its end entity is not the leaf's key;
+    /// [`MemberError::DidWebvh`] if the signer's `did_webvh` log does not
+    /// verify or bind.
     pub fn welcome_sender(
         identity: &Identity,
         welcome: &[u8],
@@ -1118,12 +1146,16 @@ fn group_of_context(context: &GroupContext) -> WelcomeGroup {
 }
 
 /// The member identity ([`member_identity`]) of the leaf that signed a
-/// staged Welcome's GroupInfo. A `did_webvh` leaf's log is verified and
-/// bound to the leaf here, since nothing else has checked it yet.
+/// staged Welcome's GroupInfo. The leaf's credential is checked here as
+/// [`Member::join_welcome`] checks every leaf, since nothing else has
+/// checked it yet on the preview paths: an `x509` end entity must be bound
+/// to the leaf's key ([`check_credential`]; bead mimid-hehk.15), and a
+/// `did_webvh` log is verified and bound to the leaf.
 fn welcome_signer(identity: &Identity, staged: &StagedWelcome) -> Result<Vec<u8>, MemberError> {
     let leaf = staged
         .welcome_sender()
         .map_err(|e| MemberError::Join(e.into()))?;
+    check_credential(leaf)?;
     if let Some(code_points) = identity.did_webvh_code_points()
         && let Some(log) = didwebvh::shared()
             .verify_leaf(code_points, leaf)
@@ -2658,8 +2690,12 @@ impl Member {
     }
 
     /// The current members as (leaf index, member identity): the
-    /// BasicCredential identity, or for a `did_webvh` leaf the MIMI user URI
-    /// its log names ([`crate::didwebvh::mimi_user_uri`]; empty if none).
+    /// BasicCredential identity, for a `did_webvh` leaf the MIMI user URI
+    /// its log names ([`crate::didwebvh::mimi_user_uri`]; empty if none),
+    /// or for an `x509` leaf the URI SAN its end entity presents (empty if
+    /// none), bound to the leaf's key but not validated against a trust
+    /// store until [`Member::x509_members`] reports no problem for that
+    /// leaf (decision mimid-1wgh.190).
     pub fn members(&self) -> Vec<(u32, Vec<u8>)> {
         self.group
             .members()

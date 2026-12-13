@@ -502,8 +502,10 @@ impl Identity {
         Ok(components)
     }
 
-    /// The BasicCredential identity bytes, or for a `did_webvh` identity
-    /// the SCID as ASCII bytes.
+    /// The BasicCredential identity bytes, for a `did_webvh` identity the
+    /// SCID as ASCII bytes, or with an `x509` credential the URI SAN its end
+    /// entity presents, checked when [`Identity::set_x509_credential`] set
+    /// it.
     pub fn identity(&self) -> &[u8] {
         &self.identity
     }

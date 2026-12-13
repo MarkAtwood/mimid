@@ -3562,8 +3562,10 @@ impl Agent {
     }
 
     /// The inviter, room URI and room name of pending invite `number`,
-    /// from one staging of its Welcome (RFC 9420 §12.4.3.1), verified as
-    /// [`Agent::join`] verifies it. Read without joining, as
+    /// from one staging of its Welcome (RFC 9420 §12.4.3.1), checked as
+    /// [`Member::welcome_details`] checks it: the GroupInfo signature, the
+    /// tree, and the inviter's credential bound to its leaf; the rest of
+    /// what [`Agent::join`] checks is left to the join. Read without joining, as
     /// [`Agent::inviter`] is: OpenMLS consumes the KeyPackage only when a
     /// staged Welcome becomes a group, so the invite stays pending and
     /// [`Agent::join`] can still use it.

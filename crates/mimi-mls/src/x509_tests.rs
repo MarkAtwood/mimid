@@ -205,6 +205,46 @@ fn a_leaf_whose_end_entity_is_not_its_key_is_refused() {
 }
 
 #[test]
+fn a_welcome_signed_by_a_stolen_certificate_names_no_inviter() {
+    // Bead mimid-hehk.15: the previews check the signer's leaf as the join
+    // does (RFC 9420 §5.3). mallory's leaf carries alice's certificate over
+    // mallory's own key, so it must not be named as alice.
+    let mut mallory = basic_client(b"mallory", Some(ec_trust()));
+    let stolen =
+        X509Credential::new(vec![fixture("alice.der"), fixture("ec-int.der")]).expect("cert");
+    mallory.set_credential_unchecked(Credential::new(CredentialType::X509, stolen.content()));
+    let bob = x509_client("bob", ec_trust(), NOW);
+    let mut group = Member::create(&mallory, b"x509-room", &[], &[]).expect("create");
+    let key_package = bob
+        .key_package(KeyPackageKind::OneTime)
+        .expect("key package");
+    let bundle = group
+        .commit(&mallory, &[&key_package], &[], &[], no_components)
+        .expect("add bob");
+    group.merge_pending_commit(&mallory).expect("merge");
+    let welcome = bundle.welcome.expect("Welcome");
+    let tree = group.ratchet_tree().expect("tree");
+
+    let sender = Member::welcome_sender(&bob, &welcome, Some(&tree));
+    assert!(
+        matches!(sender, Err(MemberError::X509(X509Error::KeyMismatch))),
+        "{sender:?}"
+    );
+    let details = Member::welcome_details(&bob, &welcome, Some(&tree));
+    assert!(
+        matches!(details, Err(MemberError::X509(X509Error::KeyMismatch))),
+        "{:?}",
+        details.map(|details| details.sender)
+    );
+    let joined = Member::join_welcome(&bob, &welcome, Some(&tree));
+    assert!(
+        matches!(joined, Err(MemberError::X509(X509Error::KeyMismatch))),
+        "{:?}",
+        joined.map(|joined| joined.inviter)
+    );
+}
+
+#[test]
 fn a_leaf_whose_x509_credential_does_not_decode_is_refused() {
     let alice = basic_client(b"mimi://a.example/u/alice", Some(ec_trust()));
     let mut mallory = basic_client(b"mallory", Some(ec_trust()));
