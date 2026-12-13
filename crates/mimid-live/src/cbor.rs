@@ -175,8 +175,9 @@ impl Reader<'_> {
     }
 
     /// A length or count, which cannot exceed what is left of the input
-    /// (each item takes at least one byte), so nothing is allocated for
-    /// a count the input cannot hold.
+    /// (each item takes at least one byte). A length is only taken
+    /// after this check; a count is never reserved from (see
+    /// [`Reader::item`]).
     fn length(&mut self, info: u8) -> Result<usize, CborError> {
         let n = self.argument(info)?;
         let left = (self.bytes.len() - self.at) as u64;
@@ -207,14 +208,20 @@ impl Reader<'_> {
                     return Err(CborError::TooDeep);
                 }
                 let n = self.length(info)?;
+                // Nothing is reserved from the count: a Value takes 24
+                // octets or more, so a count of one-octet items that just
+                // fits the input would reserve many times the frame, and
+                // again at each level of nesting, before any item was
+                // read (bead mimid-hehk.11). The vectors grow with the
+                // items actually read.
                 if major == 4 {
-                    let mut items = Vec::with_capacity(n);
+                    let mut items = Vec::new();
                     for _ in 0..n {
                         items.push(self.item(depth + 1)?);
                     }
                     Value::Array(items)
                 } else {
-                    let mut entries: Vec<(Value, Value)> = Vec::with_capacity(n / 2);
+                    let mut entries: Vec<(Value, Value)> = Vec::new();
                     // The encodings of the keys read so far, borrowed from
                     // the input: a set, so a map of n keys costs n lookups
                     // and not n^2/2 comparisons, which one frame read before

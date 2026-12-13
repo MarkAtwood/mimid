@@ -41,7 +41,8 @@
 //!    mimid-v9co).
 //!
 //! A text frame, a frame over the limits ([`MAX_MESSAGE_BYTES`],
-//! [`MAX_REQUEST_BYTES`]), a frame that does not decode before the hello
+//! [`MAX_REQUEST_BYTES`], and [`MAX_HELLO_BYTES`] for the hello, checked
+//! before it is decoded), a frame that does not decode before the hello
 //! ends, or a second hello, ends the connection after an `Error`. A
 //! request that does not decode gets `Error` `badMessage`, with its `id`
 //! only when the frame passed the strict CBOR rules and has a uint `id`
@@ -56,7 +57,10 @@
 //!   recomputes every state the `Changed` notice watches, not only the
 //!   one the change could have moved.
 //! - A frame up to a little over [`MAX_MESSAGE_BYTES`] is read whole
-//!   before its size is checked.
+//!   before its size is checked, the hello too: the WebSocket layer's
+//!   limit is set once at the upgrade, so a client not yet authenticated
+//!   can make the connection buffer that much, though no more than
+//!   [`MAX_HELLO_BYTES`] of it is decoded.
 //! - A request's task is not cancelled when the connection closes; its
 //!   answer is dropped.
 
@@ -74,7 +78,7 @@ use mimi_protocol::{GroupInfoCode, KeyMaterialResponse, SubmitResult, UpdateResu
 use mimid_live::keepalive::{Outcome, Prober};
 use mimid_live::{
     AckResult, ChatEntry, ClientEntry, ClientMessage, ConsentEntry, DecodeError, Deliver,
-    ErrorMessage, Keepalive, KeyPackageEntry, MAX_MESSAGE_BYTES, MAX_OUTSTANDING,
+    ErrorMessage, Keepalive, KeyPackageEntry, MAX_HELLO_BYTES, MAX_MESSAGE_BYTES, MAX_OUTSTANDING,
     MAX_REQUEST_BYTES, Op, Position, ProviderHello, ProviderMessage, VERSION, code,
 };
 use tokio::sync::broadcast::{
@@ -274,7 +278,13 @@ async fn hello(state: &StreamState, sender: &Sender, source: &mut Source) -> Opt
             Frame::Alive => {}
         }
     };
-    if frame.len() > MAX_REQUEST_BYTES {
+    // Before anything is decoded: the sender is not yet authenticated
+    // (bead mimid-hehk.11).
+    if frame.len() > MAX_HELLO_BYTES {
+        tracing::debug!(
+            len = frame.len(),
+            "live stream: the ClientHello is too large"
+        );
         sender.fail(code::TOO_LARGE).await;
         return None;
     }

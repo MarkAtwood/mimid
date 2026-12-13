@@ -388,6 +388,48 @@ async fn a_wrong_or_missing_credential_is_refused_from_the_same_uid() {
     alice.stop().await;
 }
 
+/// Bead mimid-hehk.11: a hello body past `flow::MAX_HELLO_LEN` is refused
+/// `tooLarge` before it is decoded, whatever its credential; one at the
+/// limit is decoded and let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hello_past_its_limit_is_too_large_and_at_it_let_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let token = alice.token();
+    let hello_of = |len: usize| {
+        let padded = |n: usize| {
+            FrontEndMessage::Hello(FrontEndHello {
+                v: VERSION,
+                front_end: "test".to_owned(),
+                instance: "one".to_owned(),
+                credential: Secret::new(token.as_bytes().to_vec()),
+                extra: vec![(Value::Text("pad".into()), Value::Bytes(vec![0; n]))],
+            })
+            .encode()
+        };
+        // The bstr head grows from 1 to 3 octets for these lengths.
+        let empty = padded(0).len();
+        padded(len - empty - 2)
+    };
+
+    let past = hello_of(flow::MAX_HELLO_LEN + 1);
+    assert_eq!(past.len(), flow::MAX_HELLO_LEN + 1);
+    let mut fe = Fe::connect(&path).await;
+    fe.send_body(&past).await;
+    assert_eq!(error_code(&fe.recv().await.unwrap()), ErrorCode::TooLarge);
+    fe.closed().await;
+
+    let at = hello_of(flow::MAX_HELLO_LEN);
+    assert_eq!(at.len(), flow::MAX_HELLO_LEN);
+    let mut fe = Fe::connect(&path).await;
+    fe.send_body(&at).await;
+    assert!(matches!(fe.recv().await, Some(AgentMessage::Hello(_))));
+    alice.stop().await;
+}
+
 /// A second connection naming an `instance` that is connected is `busy`;
 /// another instance is not, and the name is free again once its
 /// connection has closed (decision mimid-1wgh.266).

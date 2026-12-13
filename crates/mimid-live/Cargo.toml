@@ -7,3 +7,9 @@ description = "Messages and strict CBOR codec of mimid's live stream between age
 
 [dependencies]
 thiserror.workspace = true
+
+[dev-dependencies]
+# tests/allocation.rs counts the decoder's allocations (bead
+# mimid-hehk.11); a counting allocator needs `unsafe impl GlobalAlloc`,
+# which the test crate's `forbid(unsafe_code)` rules out writing here.
+stats_alloc = "=0.1.10"
