@@ -560,6 +560,57 @@ async fn a_hello_past_its_limit_is_too_large_and_at_it_accepted() {
     expect_error(&mut socket, None, code::TOO_LARGE, true).await;
 }
 
+/// Bead mimid-hehk.300: before the hello, a frame header announcing more
+/// than `MAX_HELLO_BYTES` is refused `tooLarge` as soon as the header
+/// arrives, without the server waiting for (and buffering) the body, and
+/// so is a fragmented first message whose fragments add up past it. The
+/// body is never sent: a server that waited for it would answer
+/// `badMessage` at the hello timeout instead.
+#[tokio::test]
+async fn a_hello_header_past_its_limit_is_refused_before_its_body() {
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let server = server().await;
+    let limit = mimid_live::MAX_HELLO_BYTES as u64;
+    // A client frame header (RFC 6455 §5.2): FIN and `opcode`, then the
+    // mask bit and the 64-bit length form, then a zero masking key.
+    let header = |fin: bool, opcode: u8, len: u64| {
+        let mut header = vec![u8::from(fin) << 7 | opcode, 0x80 | 127];
+        header.extend_from_slice(&len.to_be_bytes());
+        header.extend_from_slice(&[0; 4]);
+        header
+    };
+    let server = &server;
+    let raw = |prefix: Vec<u8>| async move {
+        let tcp = tokio::net::TcpStream::connect(server.base.trim_start_matches("http://"))
+            .await
+            .unwrap();
+        let (socket, _) = tokio_tungstenite::client_async(server.url(), tcp)
+            .await
+            .unwrap();
+        let mut tcp = socket.into_inner();
+        tcp.write_all(&prefix).await.unwrap();
+        tokio_tungstenite::WebSocketStream::from_raw_socket(
+            tokio_tungstenite::MaybeTlsStream::Plain(tcp),
+            Role::Client,
+            None,
+        )
+        .await
+    };
+
+    // One binary frame announcing one octet past the limit.
+    let mut socket = raw(header(true, 2, limit + 1)).await;
+    expect_error(&mut socket, None, code::TOO_LARGE, true).await;
+
+    // A first fragment of half the limit, sent whole, then a continuation
+    // announcing the rest and one more.
+    let mut prefix = header(false, 2, limit / 2);
+    prefix.extend(std::iter::repeat_n(0, (limit / 2) as usize));
+    prefix.extend(header(true, 0, limit - limit / 2 + 1));
+    let mut socket = raw(prefix).await;
+    expect_error(&mut socket, None, code::TOO_LARGE, true).await;
+}
+
 /// Bead mimid-1wgh.177.1.25 (clean-room finding S13), §4.3 rule 3: a
 /// `ClientHello` with an empty `versions` is not well formed, so it is
 /// `badMessage`, not `unsupportedVersion`, and not `badKeepalive` even

@@ -270,7 +270,8 @@ The provider MUST answer a frame larger than `maxMessageBytes`, and a
 request other than `Upload` larger than `maxRequestBytes`, with a
 connection-level `Error` `tooLarge`, and close the connection. It MAY
 refuse the same way, before decoding it, a `ClientHello` larger than it
-is willing to decode before authentication. A client SHOULD keep its
+is willing to decode before authentication, and may do so as soon as a
+WebSocket frame header announces it, before reading its payload. A client SHOULD keep its
 hello to a few KiB (bead mimid-hehk.277). A
 structure over `maxMlsObjectSize` inside a request of acceptable size is
 refused by that request alone: `invalidArguments` for a room operation,
@@ -2656,7 +2657,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Version | 2; hellos 1 | bead mimid-mm42 |
 | `maxMessageBytes` | 16 MiB + 64 KiB (16 842 752): mimid's largest blob, 16 MiB, plus room for the frame | decision mimid-1wgh.78 |
 | `maxRequestBytes` | 2 × 4 MiB + 64 KiB (8 454 144): two MLS objects of 4 MiB, more than two of `maxMlsObjectSize`, the most one request carries (`CreateRoom`'s GroupInfo and ratchet tree) | decision mimid-1wgh.78, updated for findings log F10 |
-| Largest `ClientHello` decoded (Section 3.5; `MAX_HELLO_BYTES`) | 8 KiB (8 192); a larger one is `tooLarge` before decoding. mimid's own hello is about 120 octets with its 43-character token; the rest is room for a provider's longer bearer token (a JWT) and for members a later version adds | beads mimid-hehk.11, mimid-hehk.277 |
+| Largest `ClientHello` decoded (Section 3.5; `MAX_HELLO_BYTES`) | 8 KiB (8 192); a larger one is `tooLarge` before decoding, and before its payload is read once a frame header announces more (bead mimid-hehk.300). mimid's own hello is about 120 octets with its 43-character token; the rest is room for a provider's longer bearer token (a JWT) and for members a later version adds | beads mimid-hehk.11, mimid-hehk.277, mimid-hehk.300 |
 | `maxMlsObjectSize` | 4 MiB − 64 KiB (4 128 768): the 4 MiB body cap of mimid's MIMI routes less room for the envelope an object travels in to and from the hub | findings log F10; bead mimid-e64f.18 |
 | CBOR nesting depth | 16 | decision mimid-1wgh.76 |
 | CBOR items in one frame (Section 3.3; `cbor::MAX_ITEMS`) | 2^20 (1 048 576), every array element, map key and map value counted, a frame past it refused as one that does not decode (Section 3.3): a decoded tree of at most about 32 MiB. The largest legitimate frames are far under it except a `ListChats` or `ListConsent` answer of more than about 70 000 entries | bead mimid-hehk.277 |

@@ -41,8 +41,8 @@
 //!    mimid-v9co).
 //!
 //! A text frame, a frame over the limits ([`MAX_MESSAGE_BYTES`],
-//! [`MAX_REQUEST_BYTES`], and [`MAX_HELLO_BYTES`] for the hello, checked
-//! before it is decoded), a frame that does not decode before the hello
+//! [`MAX_REQUEST_BYTES`], and [`MAX_HELLO_BYTES`](mimid_live::MAX_HELLO_BYTES) for the hello, checked
+//! before it is decoded, the hello's before its payload is read), a frame that does not decode before the hello
 //! ends, or a second hello, ends the connection after an `Error`. A
 //! request that does not decode gets `Error` `badMessage`, with its `id`
 //! only when the frame passed the strict CBOR rules and has a uint `id`
@@ -56,11 +56,10 @@
 //!   that concerns the account runs the delivery step, but that step
 //!   recomputes every state the `Changed` notice watches, not only the
 //!   one the change could have moved.
-//! - A frame up to a little over [`MAX_MESSAGE_BYTES`] is read whole
-//!   before its size is checked, the hello too: the WebSocket layer's
-//!   limit is set once at the upgrade, so a client not yet authenticated
-//!   can make the connection buffer that much, though no more than
-//!   [`MAX_HELLO_BYTES`] of it is decoded.
+//! - After the hello, a frame up to a little over [`MAX_MESSAGE_BYTES`]
+//!   is read whole before its size is checked. Before it, a header
+//!   taking the first message past [`MAX_HELLO_BYTES`](mimid_live::MAX_HELLO_BYTES) is refused as it
+//!   arrives ([`super::upgrade`]; bead mimid-hehk.300).
 //! - A request's task is not cancelled when the connection closes; its
 //!   answer is dropped.
 
@@ -69,8 +68,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::extract::Request;
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
@@ -78,7 +77,7 @@ use mimi_protocol::{GroupInfoCode, KeyMaterialResponse, SubmitResult, UpdateResu
 use mimid_live::keepalive::{Outcome, Prober};
 use mimid_live::{
     AckResult, ChatEntry, ClientEntry, ClientMessage, ConsentEntry, DecodeError, Deliver,
-    ErrorMessage, Keepalive, KeyPackageEntry, MAX_HELLO_BYTES, MAX_MESSAGE_BYTES, MAX_OUTSTANDING,
+    ErrorMessage, Keepalive, KeyPackageEntry, MAX_MESSAGE_BYTES, MAX_OUTSTANDING,
     MAX_REQUEST_BYTES, Op, Position, ProviderHello, ProviderMessage, VERSION, code,
 };
 use tokio::sync::broadcast::{
@@ -87,6 +86,9 @@ use tokio::sync::broadcast::{
 };
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use super::auth::{Account, AuthRejection};
 use super::bus::Change;
@@ -94,6 +96,7 @@ use super::ops::{
     chat_set, client, consent, group_info, key_material, key_package, room_create,
     room_report_abuse, room_send, room_unbind, room_update,
 };
+use super::upgrade::{self, HelloGuard};
 use super::{
     ASSET_URL_TEMPLATE, CIPHER_SUITES, MAX_KEY_PACKAGE_LIFETIME, OpError, Refusal, StreamState,
 };
@@ -111,15 +114,34 @@ const READ_SLACK: usize = 1024;
 /// Frames queued for a slow client before senders wait.
 const OUT_BUFFER: usize = 64;
 
+/// The connection after the upgrade, its reads through the hello limit.
+type WebSocket = WebSocketStream<HelloGuard<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>>;
+
 /// `GET /mimid/live`.
-pub(super) async fn get_live(
-    State(state): State<StreamState>,
-    upgrade: WebSocketUpgrade,
-) -> Response {
-    upgrade
-        .max_message_size(MAX_MESSAGE_BYTES + READ_SLACK)
-        .max_frame_size(MAX_MESSAGE_BYTES + READ_SLACK)
-        .on_upgrade(move |socket| connection(state, socket))
+pub(super) async fn get_live(State(state): State<StreamState>, mut request: Request) -> Response {
+    let Some(accept) = upgrade::accept(&request) else {
+        return upgrade::refusal();
+    };
+    let on_upgrade = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        let upgraded = match on_upgrade.await {
+            Ok(upgraded) => upgraded,
+            Err(error) => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "live stream: the upgrade failed"
+                );
+                return;
+            }
+        };
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = Some(MAX_MESSAGE_BYTES + READ_SLACK);
+        config.max_frame_size = Some(MAX_MESSAGE_BYTES + READ_SLACK);
+        let io = HelloGuard::new(hyper_util::rt::TokioIo::new(upgraded));
+        let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
+        connection(state, socket).await;
+    });
+    upgrade::switching(accept)
 }
 
 /// What the writer task sends.
@@ -230,7 +252,8 @@ enum Frame {
 async fn next_frame(source: &mut Source, sender: &Sender) -> Option<Frame> {
     match source.next().await? {
         Ok(Message::Binary(bytes)) => Some(Frame::Binary(bytes.to_vec())),
-        Ok(Message::Ping(_) | Message::Pong(_)) => Some(Frame::Alive),
+        // A raw frame is only ever written, never read.
+        Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => Some(Frame::Alive),
         Ok(Message::Text(_)) => {
             tracing::debug!("live stream: text frame, closing");
             sender.fail(code::BAD_MESSAGE).await;
@@ -242,7 +265,8 @@ async fn next_frame(source: &mut Source, sender: &Sender) -> Option<Frame> {
                 error = &error as &dyn std::error::Error,
                 "live stream: read failed"
             );
-            // Most likely a frame past the WebSocket layer's limit.
+            // Most likely a frame past the WebSocket layer's limit, or,
+            // before the hello, past `MAX_HELLO_BYTES` (`HelloGuard`).
             sender.fail(code::TOO_LARGE).await;
             None
         }
@@ -278,16 +302,9 @@ async fn hello(state: &StreamState, sender: &Sender, source: &mut Source) -> Opt
             Frame::Alive => {}
         }
     };
-    // Before anything is decoded: the sender is not yet authenticated
-    // (bead mimid-hehk.11).
-    if frame.len() > MAX_HELLO_BYTES {
-        tracing::debug!(
-            len = frame.len(),
-            "live stream: the ClientHello is too large"
-        );
-        sender.fail(code::TOO_LARGE).await;
-        return None;
-    }
+    // `HelloGuard` has held the frame to `MAX_HELLO_BYTES` before it was
+    // read, so before anything is decoded (beads mimid-hehk.11,
+    // mimid-hehk.300).
     let hello = match ClientMessage::decode(&frame) {
         Ok(ClientMessage::Hello(hello)) => hello,
         // A pair that leaves a prober no legal base period has its own
