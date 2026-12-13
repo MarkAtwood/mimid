@@ -1,7 +1,7 @@
 //! Hostile frames: each is refused with the right error (decision
 //! mimid-1wgh.76), and nothing panics.
 
-use mimid_live::cbor::{self, CborError, MAX_DEPTH, Value};
+use mimid_live::cbor::{self, CborError, MAX_DEPTH, MAX_ITEMS, Value};
 use mimid_live::keepalive::{KeepaliveError, MAX_KEEPALIVE_SECONDS};
 use mimid_live::{ClientMessage, DecodeError, Keepalive, OpKind, ProviderMessage, VERSION};
 
@@ -312,6 +312,60 @@ fn nesting_past_the_limit_is_refused() {
     );
 }
 
+/// A Subscribe whose member `x` holds `inner`, which begins with an
+/// array head of `count` items; the frame has 9 items besides `inner`'s.
+fn subscribe_holding(count: usize, inner: &[u8]) -> Vec<u8> {
+    let mut member = text("x");
+    if count < 24 {
+        member.push(0x80 | u8::try_from(count).unwrap());
+    } else {
+        member.push(0x9a);
+        member.extend(u32::try_from(count).unwrap().to_be_bytes());
+    }
+    member.extend(inner);
+    subscribe_with(1, &member)
+}
+
+/// Bead mimid-hehk.277: a frame of more than `MAX_ITEMS` items is
+/// refused however few octets they take, counted as they are read: the
+/// item past the limit is refused before it is looked at.
+#[test]
+fn items_past_the_limit_are_refused() {
+    // The map, its three pairs, the key "x" and the array: 9 items.
+    let frame_items = 9;
+    let elements = MAX_ITEMS - frame_items;
+    let at = subscribe_holding(elements, &vec![0x00; elements]);
+    assert!(ClientMessage::decode(&at).is_ok());
+
+    // One element more, and that one an indefinite-length break the
+    // decoder would refuse as such had it read it.
+    let mut zeros = vec![0x00; elements];
+    zeros.push(0xff);
+    assert_eq!(
+        client_error(&subscribe_holding(elements + 1, &zeros)),
+        DecodeError::Cbor(CborError::TooManyItems)
+    );
+
+    // Map keys and values count one each: the array holding one map of
+    // n pairs makes the frame 10 + 2n items.
+    let map_of = |pairs: usize| {
+        let mut inner = vec![0xba];
+        inner.extend(u32::try_from(pairs).unwrap().to_be_bytes());
+        for i in 0..pairs {
+            inner.extend(text(&format!("{i}")));
+            inner.push(0x00);
+        }
+        subscribe_holding(1, &inner)
+    };
+    let pairs = (MAX_ITEMS - frame_items - 1) / 2;
+    assert_eq!(frame_items + 1 + 2 * pairs, MAX_ITEMS);
+    assert!(ClientMessage::decode(&map_of(pairs)).is_ok());
+    assert_eq!(
+        client_error(&map_of(pairs + 1)),
+        DecodeError::Cbor(CborError::TooManyItems)
+    );
+}
+
 #[test]
 fn invalid_utf8_is_refused() {
     let mut member = text("x");
@@ -581,19 +635,22 @@ fn wide_map(n: u32, extra_pairs: u32, tail: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A map of a million distinct keys decodes, and one more key equal to
-/// the first is refused, each in time linear in the map (bead
-/// mimid-hehk.10): the decode runs before a hello's token is checked, so
-/// a check that compares each key with every one before it lets one
-/// unauthenticated frame hold a thread for hours.
+/// A map of as many distinct keys as `MAX_ITEMS` allows (half a
+/// million) decodes, and one more key equal to the first is refused,
+/// each in time linear in the map (bead mimid-hehk.10): the decode runs
+/// before a hello's token is checked, so a check that compares each key
+/// with every one before it lets one unauthenticated frame hold a thread
+/// for hours.
 ///
 /// Oracle: RFC 8949 §5.6 and decision mimid-1wgh.76 (a duplicate key is
-/// refused); the size is what fits in a live-stream frame. A quadratic
-/// check makes 5 * 10^11 comparisons here, which nextest's ten-minute
-/// limit ends.
+/// refused); the size is the most items a frame may hold (bead
+/// mimid-hehk.277). A quadratic check makes 1.4 * 10^11 comparisons
+/// here, which nextest's ten-minute limit ends.
 #[test]
-fn a_map_of_a_million_keys_is_read_in_linear_time() {
-    const KEYS: u32 = 1_000_000;
+fn a_map_of_half_a_million_keys_is_read_in_linear_time() {
+    // The map and its keys and values: 1 + 2 * KEYS items, the last key
+    // of `again` being item MAX_ITEMS, refused before its value is read.
+    const KEYS: u32 = (MAX_ITEMS as u32 - 2) / 2;
     let distinct = wide_map(KEYS, 0, &[]);
     match cbor::decode(&distinct) {
         Ok(Value::Map(entries)) => assert_eq!(entries.len(), KEYS as usize),

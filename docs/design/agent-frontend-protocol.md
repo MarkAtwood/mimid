@@ -692,10 +692,11 @@ limit and one set of instance names (decision mimid-1wgh.334 item 4).
 2. at most `MAX_CONNECTIONS` (8) are open; one more is answered
    `rateLimited` and closed;
 3. the first frame is `FrontEndHello`, within `HELLO_TIMEOUT` (10 s),
-   and no longer than `MAX_HELLO_LEN` (64 KiB); a longer one is
+   and no longer than `MAX_HELLO_LEN` (8 KiB); a longer one is
    answered `tooLarge` and closed before it is decoded, since off the
-   Unix socket its sender is not yet known (bead mimid-hehk.11). The
-   largest hello without unknown members is under 500 octets;
+   Unix socket its sender is not yet known (beads mimid-hehk.11,
+   mimid-hehk.277). The largest hello without unknown members is under
+   500 octets;
 4. its `credential` passes `Credentials::check_bearer` (as built since bead mimid-vc8m.5, `Logins::check_hello`); a wrong,
    empty or missing one is `unauthorized`, after the delay the
    per-source limiter gives, the Unix socket counting as the loopback

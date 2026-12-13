@@ -82,10 +82,12 @@
 //!   members too, so a later version cannot add one without a new
 //!   version number.
 //! - Decoding is mimid-live's [`cbor::decode`], which builds a tree of
-//!   values of 24 octets or more each: a frame of one-octet items takes
-//!   tens of times its size in memory while it is decoded, bounded by
-//!   the items it holds (nothing is reserved for a declared count; bead
+//!   values of 32 octets each: a frame of one-octet items takes tens of
+//!   times its size in memory while it is decoded, bounded by the items
+//!   it holds (nothing is reserved for a declared count; bead
 //!   mimid-hehk.11) and, before the hello, by [`flow::MAX_HELLO_LEN`].
+//!   mimid-live's item cap, [`mimid_live::cbor::MAX_ITEMS`], is no
+//!   tighter than [`MAX_FRAME_LEN`] here: every item takes an octet.
 
 #![forbid(unsafe_code)]
 
@@ -178,15 +180,16 @@ pub mod flow {
     /// connection, as mimid-live's `MAX_OUTSTANDING`.
     pub const MAX_OUTSTANDING: usize = 16;
 
-    /// The largest `FrontEndHello` body: 64 KiB, far under
+    /// The largest `FrontEndHello` body: 8 KiB, far under
     /// [`MAX_FRAME_LEN`](crate::MAX_FRAME_LEN). The agent refuses a larger
     /// one `tooLarge` before decoding it, since over TCP, TLS and the
-    /// WebSocket its sender is not yet authenticated (bead
-    /// mimid-hehk.11). The largest hello with no unknown members is
-    /// under 500 octets (`frontEnd` and `instance` of 64 octets, a
-    /// `credential` of [`MAX_SECRET_LEN`](crate::MAX_SECRET_LEN), `v`, `t`
-    /// and the keys); the rest is room for members a later version adds.
-    pub const MAX_HELLO_LEN: usize = 64 * 1024;
+    /// WebSocket its sender is not yet authenticated (beads
+    /// mimid-hehk.11, mimid-hehk.277). The largest hello with no unknown
+    /// members is under 500 octets (`frontEnd` and `instance` of 64
+    /// octets, a `credential` of [`MAX_SECRET_LEN`](crate::MAX_SECRET_LEN),
+    /// `v`, `t` and the keys); the rest is room for members a later
+    /// version adds.
+    pub const MAX_HELLO_LEN: usize = 8 * 1024;
 
     /// The most front-end connections one agent holds at once.
     pub const MAX_CONNECTIONS: usize = 8;

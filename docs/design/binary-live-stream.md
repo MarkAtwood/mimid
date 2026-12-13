@@ -205,6 +205,11 @@ strictly (decision mimid-1wgh.76). A receiver MUST reject a frame that:
   new version number;
 - nests arrays and maps more than 16 deep (`MAX_DEPTH`).
 
+A receiver MAY also reject a frame holding more data items, counting
+every array element, map key and map value, than it is willing to
+decode; it SHOULD count them as it reads, so it refuses such a frame
+before building it. mimid's limit is in Appendix B.
+
 Map keys may come in any order on input. A sender SHOULD write the core
 deterministic encoding of RFC 8949 §4.2.1: shortest forms, and the keys
 of each map sorted by their encoded bytes. mimid always does, so a value
@@ -263,13 +268,10 @@ decision mimid-1wgh.78):
 
 The provider MUST answer a frame larger than `maxMessageBytes`, and a
 request other than `Upload` larger than `maxRequestBytes`, with a
-connection-level `Error` `tooLarge`, and close the connection. A
-`ClientHello` MUST NOT be larger than 64 KiB (65 536 octets), and the
-provider MUST refuse a larger one the same way before decoding it. The
-client learns no limit before its hello, so this one is fixed here
-rather than stated, and it keeps what anyone who can reach the endpoint
-makes the provider decode before authentication far under
-`maxRequestBytes` (bead mimid-hehk.11). A
+connection-level `Error` `tooLarge`, and close the connection. It MAY
+refuse the same way, before decoding it, a `ClientHello` larger than it
+is willing to decode before authentication. A client SHOULD keep its
+hello to a few KiB (bead mimid-hehk.277). A
 structure over `maxMlsObjectSize` inside a request of acceptable size is
 refused by that request alone: `invalidArguments` for a room operation,
 and `tooLarge` naming `keyPackage` in `properties` for a KeyPackage
@@ -2358,10 +2360,11 @@ notice-type = "Chat" / "KeyPackage" / "Consent" / "Client" / tstr
   (Section 12.1). A client uploads only ciphertext.
 - **Hostile input.** Both ends decode strictly (Section 3.3) and check
   every limit before they decode or allocate: frame sizes (Section
-  3.5), nesting depth, the keepalive values (Section 13.1), and counts
-  that cannot exceed the bytes left in the frame. A request that does
-  not decode costs the sender its request, not the connection; a frame
-  that is not a message of this version at all closes the connection.
+  3.5), nesting depth, the items in a frame, the keepalive values
+  (Section 13.1), and counts that cannot exceed the bytes left in the
+  frame. A request that does not decode costs the sender its request,
+  not the connection; a frame that is not a message of this version at
+  all closes the connection.
 - **Denial of service.** The provider bounds the requests outstanding
   per connection (Section 5.1), the time to the hello (Section 4.3),
   the uploads per account, and the key material requests per account
@@ -2653,9 +2656,10 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Version | 2; hellos 1 | bead mimid-mm42 |
 | `maxMessageBytes` | 16 MiB + 64 KiB (16 842 752): mimid's largest blob, 16 MiB, plus room for the frame | decision mimid-1wgh.78 |
 | `maxRequestBytes` | 2 × 4 MiB + 64 KiB (8 454 144): two MLS objects of 4 MiB, more than two of `maxMlsObjectSize`, the most one request carries (`CreateRoom`'s GroupInfo and ratchet tree) | decision mimid-1wgh.78, updated for findings log F10 |
-| Largest `ClientHello` (Section 3.5; `MAX_HELLO_BYTES`) | 64 KiB (65 536): mimid's own hello is about 120 octets with its 43-character token; the rest is room for a provider's longer bearer token and for members a later version adds | bead mimid-hehk.11 |
+| Largest `ClientHello` decoded (Section 3.5; `MAX_HELLO_BYTES`) | 8 KiB (8 192); a larger one is `tooLarge` before decoding. mimid's own hello is about 120 octets with its 43-character token; the rest is room for a provider's longer bearer token (a JWT) and for members a later version adds | beads mimid-hehk.11, mimid-hehk.277 |
 | `maxMlsObjectSize` | 4 MiB − 64 KiB (4 128 768): the 4 MiB body cap of mimid's MIMI routes less room for the envelope an object travels in to and from the hub | findings log F10; bead mimid-e64f.18 |
 | CBOR nesting depth | 16 | decision mimid-1wgh.76 |
+| CBOR items in one frame (Section 3.3; `cbor::MAX_ITEMS`) | 2^20 (1 048 576), every array element, map key and map value counted, a frame past it refused as one that does not decode (Section 3.3): a decoded tree of at most about 32 MiB. The largest legitimate frames are far under it except a `ListChats` or `ListConsent` answer of more than about 70 000 entries | bead mimid-hehk.277 |
 | Outstanding requests | 16 per connection | decision mimid-1wgh.78 |
 | Hello deadline | 10 s | decision mimid-1wgh.73 |
 | Client request timeout | 30 s (mimid's agent); for `Subscribe`, 30 s with no `Deliver` (Section 6.2); a late answer to a request that timed out is dropped, the connection kept | bead mimid-hehk.138 |
@@ -3033,7 +3037,7 @@ The tests as planned:
   frames (text frames, duplicate keys, a second hello, an unknown `t`
   answered with its `id`, unknown versions) and, in the codec,
   indefinite lengths, non-shortest integers, trailing bytes, deep
-  nesting, invalid UTF-8 and every one-byte corruption of a frame; the
+  nesting, items at and past the cap, invalid UTF-8 and every one-byte corruption of a frame; the
   keepalive pair at and past the rule's boundary, a zero, half a pair, a
   value past the cap and `u64::MAX`, the pacing, the jitter's bounds and
   the two unanswered probes, a `ClientHello` that breaks the rule, a
