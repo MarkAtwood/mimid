@@ -575,6 +575,61 @@ async fn a_key_package_handed_out_is_topped_up_after_changed() {
     assert_eq!(bob.agent().lock().await.key_packages_outstanding(), 2);
 }
 
+/// KeyPackages that end within the renewal lead are destroyed at the
+/// provider and replaced before their `not_after`, so a user whose set
+/// was published at once is never left with none claimable until the
+/// provider's sweep (bead mimid-hehk.320); fresh ones are not touched,
+/// even with a lead longer than half their lifetime. Before the fix
+/// nothing renewed them.
+///
+/// Oracles: the agent's own KeyPackage lifetime, OpenMLS's default of
+/// 84 days (mimi-mls `# Limitations`), so ten minutes short of it is
+/// within an hour's lead of the end; and the account's KeyPackages as
+/// the provider lists them.
+#[tokio::test]
+async fn key_packages_near_their_end_are_replaced_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let bob = store_over(
+        device(&server, BOB, dir.path(), "bob").await,
+        InvitePolicy::Never,
+    )
+    .await;
+    bob.top_up_key_packages(2).await;
+    let old = bob.provider().key_package_ids().await.unwrap();
+    assert_eq!(old.ids().len(), 2);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lead = Duration::from_secs(60 * 60);
+    let a_year = Duration::from_secs(365 * 24 * 60 * 60);
+    assert_eq!(bob.retire_expiring_key_packages(now, lead).await, 0);
+    assert_eq!(
+        bob.retire_expiring_key_packages(now, a_year).await,
+        0,
+        "a fresh KeyPackage was retired: the lead is not capped"
+    );
+
+    let near_the_end = now + 84 * 24 * 60 * 60 - 10 * 60;
+    assert_eq!(
+        bob.retire_expiring_key_packages(near_the_end, lead).await,
+        2,
+        "KeyPackages within the lead of their end were not retired"
+    );
+    assert_eq!(sent(&bob, OpKind::DestroyKeyPackage), 2);
+    assert_eq!(bob.agent().lock().await.key_packages_outstanding(), 0);
+    bob.top_up_key_packages(2).await;
+    let new = bob.provider().key_package_ids().await.unwrap();
+    assert_eq!(new.ids().len(), 2, "the provider holds old and new ones");
+    assert!(
+        new.ids().iter().all(|id| !old.ids().contains(id)),
+        "an old KeyPackage is still at the provider"
+    );
+    assert_eq!(bob.agent().lock().await.key_packages_outstanding(), 2);
+}
+
 /// bob, a store that joins invites only from people he allowed
 /// (`InvitePolicy::FromAllowed`), in a room of his own, with alice's
 /// invite to another room left pending. The key of his own room.

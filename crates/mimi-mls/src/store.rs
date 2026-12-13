@@ -218,9 +218,11 @@ impl Store {
                     .map_err(|e| Error::StoreRead(e.into()))?;
                 let bundle = <JsonCodec as Codec>::from_slice::<KeyPackageBundle>(bundle)
                     .map_err(|e| Error::StoreRead(e.into()))?;
+                let lifetime = bundle.key_package().life_time();
                 Ok(StoredKeyPackage {
                     reference,
-                    not_after: bundle.key_package().life_time().not_after(),
+                    not_before: lifetime.not_before(),
+                    not_after: lifetime.not_after(),
                 })
             })
             .collect()
@@ -266,6 +268,9 @@ pub struct StoredKeyPackage {
     /// ([`crate::wire::Welcome::new_member_refs`]) and
     /// [`Store::delete_key_package`] deletes it.
     pub reference: crate::wire::KeyPackageRef,
+    /// Its LeafNode's `lifetime.not_before` (RFC 9420 §7.2), seconds since
+    /// the Unix epoch: the first second at which a member may add it.
+    pub not_before: u64,
     /// Its LeafNode's `lifetime.not_after` (RFC 9420 §7.2), seconds since
     /// the Unix epoch: the last second at which a member may add it.
     pub not_after: u64,
@@ -459,7 +464,7 @@ mod tests {
     }
 
     /// [`Store::key_packages`] lists each KeyPackage its owner holds, a
-    /// last-resort one too, with the reference and `not_after` that
+    /// last-resort one too, with the reference and lifetime that
     /// verifying it reports, and none of another owner's;
     /// [`Store::delete_key_package`] deletes the one it names and only
     /// that one, after which a Welcome to it cannot be joined (bead
@@ -480,6 +485,7 @@ mod tests {
                 .unwrap();
             StoredKeyPackage {
                 reference: info.reference().clone(),
+                not_before: info.not_before(),
                 not_after: info.not_after(),
             }
         }

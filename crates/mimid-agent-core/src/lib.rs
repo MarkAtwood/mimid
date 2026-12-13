@@ -171,6 +171,11 @@
 //!   in one lifetime. One a pending invite's Welcome names is kept while
 //!   the invite is. Deleting trusts that a sync that succeeded received
 //!   every Welcome the hub took before the sync began.
+//! - A KeyPackage is renewed ahead of its expiry only by a caller that
+//!   asks [`Agent::key_packages_expiring`] and destroys what it names
+//!   before topping up, as mimid-agent-store's runner does each round
+//!   (bead mimid-hehk.320); [`Agent::publish_key_packages`] alone does
+//!   not, and while nothing runs, KeyPackages expire at the provider.
 //! - Proposals a hub's operator dropped (decision mimid-1wgh.378) are
 //!   discarded only after a Commit of this device's that includes them is
 //!   refused: the agent then asks the hub for the epoch's pending

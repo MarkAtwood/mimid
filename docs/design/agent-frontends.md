@@ -3781,7 +3781,10 @@ section described before (below, under History) is gone from both ends.
   runner's KeyPackage top-up (`Store::top_up_key_packages`) lists the
   KeyPackages only when the `KeyPackage` notice is set or its last
   top-up ended short, and publishes each one through the handle, taking
-  the agent only to apply the list, mint one and record it. The Consent
+  the agent only to apply the list, mint one and record it. Before it,
+  `Store::retire_expiring_key_packages` destroys through the handle the
+  ones that would expire before the next round plus an adder's clock
+  skew, so the top-up replaces them in time (bead mimid-hehk.320). The Consent
   records a pending invite is weighed against are cached by the store,
   listed before the sync takes the agent when the `Consent` notice is
   set, and `Store::consents` reads the same cache; each Consent record
