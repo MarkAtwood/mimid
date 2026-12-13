@@ -404,37 +404,54 @@ fn credentials(name: &str, count: usize) -> Vec<Credential> {
         .collect()
 }
 
-/// Bead mimid-hehk.289: with more distinct logs held by the process's
-/// groups than the floor of 256, a Commit's walk over every leaf finds
-/// each held log cached, even after a burst of logs no group holds; and
-/// however many logs the groups hold, the cache never holds more than its
-/// ceiling. Before the fix the cache held 256 whatever the groups held,
-/// and every cycle over 300 leaves verified every log again.
+/// Bead mimid-hehk.321: the cache holds what fits its share of the
+/// available memory, each log counted as its credential's length times
+/// [`LOG_MEMORY_FACTOR`](super::cache::LOG_MEMORY_FACTOR). With logs far
+/// smaller than the largest, 1000 held logs and a burst of 300 that no
+/// group holds all stay cached, where the ceiling of bead
+/// mimid-hehk.289 (a quarter of the available memory over 16 MiB a log,
+/// never below 256) kept 256 for any host with under 16 GiB available.
+/// Less memory available evicts the logs no group holds first, then the
+/// held ones, down to the share, and never below the floor. Bead
+/// mimid-hehk.289: a burst of logs no group holds never evicts a held
+/// one, so a Commit's walk over the leaves verifies none again.
 #[test]
-fn held_logs_past_the_floor_stay_cached_under_the_ceiling() {
-    use super::cache::{Holding, LOG_CACHE_FLOOR, LogCache, PREFIX_CACHE_CAPACITY};
-    const CEILING: usize = 400;
+fn the_cache_holds_what_fits_its_share_of_available_memory() {
+    use super::cache::{Holding, LOG_CACHE_FLOOR, LOG_MEMORY_FACTOR, LogCache};
     let cache: &'static LogCache = Box::leak(Box::new(LogCache::new(
         LOG_CACHE_FLOOR,
-        PREFIX_CACHE_CAPACITY,
+        super::cache::PREFIX_CACHE_CAPACITY,
     )));
-    cache.set_ceiling(CEILING);
     let verify = |credential: &Credential| {
         cache
             .verify(CP, credential)
             .expect("verifies")
             .expect("did_webvh");
     };
+    let octets = |credentials: &[Credential]| -> usize {
+        credentials
+            .iter()
+            .map(|c| c.serialized_content().len() * LOG_MEMORY_FACTOR)
+            .sum()
+    };
+    let cached = |credentials: &[Credential]| {
+        credentials
+            .iter()
+            .filter(|c| cache.contains(c.serialized_content()))
+            .count()
+    };
 
-    // One room of 300 devices: each Commit walks every leaf.
-    let room = credentials("cache-held-room", 300);
+    // One room of 1000 devices: each Commit walks every leaf.
+    let room = credentials("cache-octets-room", 1000);
+    // A burst of logs no group holds (KeyPackages, refused joins).
+    let burst = credentials("cache-octets-burst", 300);
+    let (room_octets, burst_octets) = (octets(&room), octets(&burst));
+    let share = room_octets + burst_octets;
+    assert!(share < 1 << 30, "far below 16 GiB / 4: {share}");
+    assert_eq!(cache.set_memory(4 * share as u64), share);
     let mut held = Holding::new(cache);
     held.set(CP, room.iter());
-    for _ in 0..3 {
-        room.iter().for_each(verify);
-    }
-    // A burst of logs no group holds (KeyPackages, refused joins).
-    let burst = credentials("cache-held-burst", 300);
+    room.iter().for_each(verify);
     burst.iter().for_each(verify);
     room.iter().for_each(verify);
     for (n, credential) in room.iter().enumerate() {
@@ -444,21 +461,32 @@ fn held_logs_past_the_floor_stay_cached_under_the_ceiling() {
             "held log {n} was verified again"
         );
     }
-    assert!(cache.len() <= CEILING);
+    assert_eq!(cache.len(), 1300, "everything fits the share");
+    assert_eq!(cache.octets(), share);
 
-    // Another room takes the logs held past the ceiling.
-    let other = credentials("cache-held-other", 200);
-    let mut other_held = Holding::new(cache);
-    other_held.set(CP, other.iter());
-    other.iter().for_each(verify);
-    room.iter().for_each(verify);
-    assert_eq!(cache.len(), CEILING, "the ceiling bounds the cache");
+    // Less memory: the logs no group holds go first, down to the share.
+    let share = room_octets + burst_octets / 2;
+    assert_eq!(cache.set_memory(4 * share as u64), share);
+    assert!(cache.octets() <= share, "{} > {share}", cache.octets());
+    assert_eq!(cached(&room), 1000, "no held log is evicted");
+    let left = cached(&burst);
+    assert!((100..=150).contains(&left), "{left} of the burst left");
 
-    // Groups gone, the cache shrinks back to the floor.
-    drop(held);
-    drop(other_held);
-    burst[0..1].iter().for_each(verify);
-    assert!(cache.len() <= LOG_CACHE_FLOOR, "{}", cache.len());
+    // Less than the held logs take: every unheld one goes, then held ones.
+    let share = room_octets / 2;
+    cache.set_memory(4 * share as u64);
+    assert!(cache.octets() <= share, "{} > {share}", cache.octets());
+    assert_eq!(cached(&burst), 0);
+    assert!((LOG_CACHE_FLOOR..=500).contains(&cached(&room)));
+
+    // No memory at all: the floor is kept, the most recently used.
+    cache.set_memory(0);
+    assert_eq!(cache.len(), LOG_CACHE_FLOOR);
+    assert!(
+        room[1000 - LOG_CACHE_FLOOR..]
+            .iter()
+            .all(|c| cache.contains(c.serialized_content()))
+    );
 }
 
 /// A Member and an Observer hold their tree's did_webvh credentials from
@@ -493,21 +521,21 @@ fn groups_hold_their_leaves_logs_while_they_live() {
     assert!(!held(&alice_log) && !held(&bob_log));
 }
 
-/// The ceiling is a quarter of the available memory divided by the bound
-/// on one log, never below the floor; `MemAvailable` is read from
-/// `/proc/meminfo`'s text, and a missing or malformed line gives `None`.
+/// The share is a quarter of the available memory, whatever it is;
+/// `MemAvailable` is read from `/proc/meminfo`'s text, and a missing or
+/// malformed line gives `None`.
 #[test]
-fn the_ceiling_comes_from_available_memory() {
-    use super::cache::{LOG_CACHE_FLOOR, LOG_MEMORY_BOUND, log_cache_ceiling, mem_available};
-    assert_eq!(LOG_MEMORY_BOUND, 16 << 20);
+fn the_share_comes_from_available_memory() {
+    use super::cache::{LOG_CACHE_FLOOR, LOG_MEMORY_FACTOR, mem_available};
+    assert_eq!(LOG_MEMORY_FACTOR, 128);
+    let cache = super::LogCache::new(LOG_CACHE_FLOOR, 1);
     let gib = 1u64 << 30;
-    assert_eq!(log_cache_ceiling(0), LOG_CACHE_FLOOR);
-    assert_eq!(log_cache_ceiling(16 * gib), LOG_CACHE_FLOOR);
-    assert_eq!(log_cache_ceiling(64 * gib), 1024);
-    assert_eq!(log_cache_ceiling(64 * gib + 1), 1024);
+    assert_eq!(cache.set_memory(0), 0);
+    assert_eq!(cache.set_memory(3), 0);
+    assert_eq!(cache.set_memory(16 * gib + 3), (4 * gib) as usize);
     assert_eq!(
-        log_cache_ceiling(u64::MAX),
-        (u64::MAX / 4 / (16 << 20)) as usize
+        cache.set_memory(u64::MAX),
+        usize::try_from(u64::MAX / 4).unwrap_or(usize::MAX)
     );
 
     let meminfo = "MemTotal:       65536000 kB\nMemFree:  1000 kB\nMemAvailable:   33554432 kB\n";

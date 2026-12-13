@@ -28,40 +28,51 @@
 //! is logged as `did_webvh_log_rewritten`, rate limited (mimid-telemetry
 //! `Refusal`).
 //!
-//! The logs are bounded by what they guard (bead mimid-hehk.289): the
-//! distinct `did_webvh` credentials in the leaves of the groups this
-//! process holds, counted by each group's [`Holding`] as its tree
-//! changes, plus a headroom of [`LOG_CACHE_FLOOR`] for logs no group holds
-//! yet; never fewer than [`LOG_CACHE_FLOOR`], never more than the ceiling
-//! the binary computes from the host's available memory
-//! ([`set_log_cache_memory`]: a quarter of it, divided by
-//! [`LOG_MEMORY_BOUND`]). When full, the least recently used log that no
-//! group holds is evicted first, so a burst of logs no group holds (a
-//! flood of KeyPackages) does not evict a room's members, and a Commit's
-//! walk over a room's leaves finds them all. Prefixes are bounded by
-//! [`PREFIX_CACHE_CAPACITY`], least recently used evicted first.
-//! INVENTED, NOT FROM SPEC (decisions mimid-1wgh.227, mimid-1wgh.228).
+//! The logs are bounded by the memory they take (beads mimid-hehk.289,
+//! mimid-hehk.321): each counts as its credential's length times
+//! [`LOG_MEMORY_FACTOR`], and together they stay within a quarter of the
+//! memory the host has available, which the binary reads while running
+//! and passes in ([`set_log_cache_memory`]); never fewer than
+//! [`LOG_CACHE_FLOOR`] logs are kept, whatever the memory. Past the
+//! share, the least recently used log that no group holds is evicted
+//! first (each group counts the distinct `did_webvh` credentials of its
+//! leaves in a [`Holding`] as its tree changes), so a burst of logs no
+//! group holds (a flood of KeyPackages) does not evict a room's members,
+//! and a Commit's walk over a room's leaves finds them all. Prefixes are
+//! bounded by [`PREFIX_CACHE_CAPACITY`], least recently used evicted
+//! first. INVENTED, NOT FROM SPEC (decisions mimid-1wgh.227,
+//! mimid-1wgh.228).
 //!
 //! # Limitations
 //!
-//! - Eviction scans every entry for the victim: up to the capacity in
-//!   comparisons on a miss, against a log verification the miss costs
-//!   anyway; resizing down scans once for each entry evicted.
+//! - Eviction scans every entry for the victim: one comparison per cached
+//!   log on a miss past the share, against a log verification the miss
+//!   costs anyway; less memory available scans once for each entry
+//!   evicted.
 //! - A group's [`Holding`] hashes every `did_webvh` credential of its
 //!   tree each time the tree changes (each merged Commit), as the
 //!   Commit's checks already do.
 //! - Only groups loaded in memory count: a group the agent has stored but
-//!   not loaded holds nothing, and its logs compete with the headroom.
-//! - The ceiling is computed once, from the memory available when the
-//!   binary starts; until a binary sets it (and in a process that never
-//!   does, such as a test or another embedder) it is [`LOG_CACHE_FLOOR`].
-//!   When the groups hold more distinct logs than the ceiling, they evict
-//!   one another and a Commit over them verifies some again.
-//! - The bounds count entries, not octets. A verified log can take up to
-//!   [`LOG_MEMORY_BOUND`] in memory (chiefly its head document, held as a
-//!   `serde_json::Value`), which the ceiling assumes of every entry; a
-//!   prefix holds every version's document, so a hostile peer can make the
-//!   prefixes hold about 1 GiB as well. A real log's entry is a few KiB.
+//!   not loaded holds nothing, and its logs are evicted as soon as any
+//!   that no group holds.
+//! - A log's size is its credential's length times [`LOG_MEMORY_FACTOR`],
+//!   the most a log of that length can take, not what it takes: a real
+//!   log's head document takes about four times its JSON, so the share
+//!   holds a few tens of times fewer real logs than would fit it.
+//! - The share follows the memory available only as often as the binary
+//!   reads it (once a minute in mimid and mimid-agent), and counts the
+//!   cache's own memory as used: as the cache fills, the memory available
+//!   and so its share fall by up to a fifth. Until a binary sets it (and in
+//!   a process that never does, such as a test or another embedder) the
+//!   share is zero, and the cache keeps [`LOG_CACHE_FLOOR`] logs. When the
+//!   groups hold more than the share, they evict one another and a Commit
+//!   over them verifies some again.
+//! - The floor is kept whatever the memory: [`LOG_CACHE_FLOOR`] logs of
+//!   the largest kind, a hostile peer's, can take 32 GiB, 128 MiB each.
+//!   Prefixes are counted, not sized: a prefix holds every version's
+//!   document, up to 128 MiB for a log of
+//!   [`MAX_DID_LOG_LENGTH`](mls_didwebvh::MAX_DID_LOG_LENGTH), so a hostile
+//!   peer can make the [`PREFIX_CACHE_CAPACITY`] prefixes hold 8 GiB.
 //! - Looking up a prefix hashes the new log's lines from the last down
 //!   until one matches: on a miss, every line, about the cost of one
 //!   SHA-256 over the log.
@@ -78,52 +89,45 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use mimid_telemetry::refusals::Refusal;
 use mls_didwebvh::{
-    CodePoints, DidWebvhCredential, LogPrefix, MAX_DID_LOG_LENGTH, Resumption, VerifiedLog,
-    verify_credential_from,
+    CodePoints, DidWebvhCredential, LogPrefix, Resumption, VerifiedLog, verify_credential_from,
 };
 use openmls::prelude::{Credential, CredentialType};
 use sha2::{Digest, Sha256};
 
 use super::DidWebvhError;
 
-/// The fewest verified logs the process-wide cache keeps, and its
-/// headroom past the logs the process's groups hold: room for the logs
-/// no group holds yet (KeyPackages, joins, the leaf an Update replaces)
-/// and for the current logs of a few hundred contacts.
+/// The fewest verified logs the process-wide cache keeps, whatever the
+/// memory available: the current logs of a few hundred contacts.
 /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.227).
 pub const LOG_CACHE_FLOOR: usize = 256;
 
-/// A bound on the memory one cached log takes: 16 times
-/// [`MAX_DID_LOG_LENGTH`], since its head document is held as a
-/// `serde_json::Value` of 32 octets for each JSON value, and the
-/// smallest JSON value in an array takes two octets (`0,`).
-/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.227).
-pub const LOG_MEMORY_BOUND: usize = 16 * MAX_DID_LOG_LENGTH;
+/// The most memory a verified log takes per octet of its credential,
+/// measured (bead mimid-hehk.321): its head document is held as a
+/// `serde_json::Value`, and the worst JSON for that is an array of
+/// nested one-member objects, `{"":{"":0}}`, each five octets of
+/// `{"":` and `}` costing a B-tree leaf node of 632 octets, about 126
+/// times the text. Flat arrays such as `[0,0,…]` reach 32 times
+/// (32 octets a value, in a vector up to twice its length); a real DID
+/// document about 4 times. Measured with a counting allocator against
+/// serde_json 1.0.157 on x86-64.
+pub const LOG_MEMORY_FACTOR: usize = 128;
 
-/// The share of the host's available memory that cached logs of
-/// [`LOG_MEMORY_BOUND`] each may fill: one quarter, so a hostile peer
-/// that fills the cache with the largest logs leaves the rest of the
-/// process, and the host, three quarters. INVENTED, NOT FROM SPEC
-/// (decision mimid-1wgh.227).
+/// The share of the host's available memory that cached logs may fill:
+/// one quarter, so a hostile peer that fills the cache with the largest
+/// logs leaves the rest of the process, and the host, three quarters.
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.227).
 const MEMORY_SHARE_DIVISOR: u64 = 4;
 
-/// The ceiling of the process-wide cache for a host with
-/// `available_octets` of memory available: its share divided by
-/// [`LOG_MEMORY_BOUND`], never below [`LOG_CACHE_FLOOR`].
-pub fn log_cache_ceiling(available_octets: u64) -> usize {
-    let entries = available_octets / MEMORY_SHARE_DIVISOR / LOG_MEMORY_BOUND as u64;
-    usize::try_from(entries)
-        .unwrap_or(usize::MAX)
-        .max(LOG_CACHE_FLOOR)
-}
-
-/// Sizes the process-wide cache's ceiling for a host with
-/// `available_octets` of memory available ([`log_cache_ceiling`]). Until
-/// it is called the ceiling is [`LOG_CACHE_FLOOR`]. mimi-mls does no I/O:
-/// the binary reads the host's memory, for example with
-/// [`mem_available`], and calls this once at start.
-pub fn set_log_cache_memory(available_octets: u64) {
-    shared().set_ceiling(log_cache_ceiling(available_octets));
+/// Sizes the process-wide cache for a host with `available_octets` of
+/// memory available: its logs stay within a quarter of it, the least
+/// recently used that no group holds evicted first, never fewer than
+/// [`LOG_CACHE_FLOOR`]. Returns that share in octets. Until it is called
+/// the share is zero and the cache keeps [`LOG_CACHE_FLOOR`] logs.
+/// mimi-mls does no I/O: the binary reads the host's memory, for example
+/// with [`mem_available`], and calls this again while running, so the
+/// share follows the memory available.
+pub fn set_log_cache_memory(available_octets: u64) -> u64 {
+    shared().set_memory(available_octets) as u64
 }
 
 /// The `MemAvailable` line of Linux's `/proc/meminfo`, in octets, or
@@ -163,75 +167,94 @@ pub(crate) struct LogCache {
 }
 
 struct Inner {
+    /// Weighed in octets ([`LOG_MEMORY_FACTOR`]).
     logs: Lru<Key, Arc<VerifiedLog>>,
+    /// Weighed one each.
     prefixes: Lru<PrefixKey, Arc<LogPrefix>>,
     /// For each `did_webvh` credential some group holds, how many groups
     /// hold it ([`Holding`]).
     held: HashMap<Key, usize>,
-    /// `logs`' capacity with no group holding anything, and its headroom
-    /// past what they hold.
-    floor: usize,
-    /// The most `logs` may hold, whatever the groups hold.
-    ceiling: usize,
     /// Advanced on every lookup; an entry's `used` is the tick of its
     /// last lookup.
     tick: u64,
 }
 
-/// A map that evicts its least recently used entry when full.
+/// A map whose entries each have a weight, that evicts its least
+/// recently used entries while their weights sum past its budget and it
+/// holds more than its floor of entries.
 struct Lru<K, V> {
-    capacity: usize,
-    entries: HashMap<K, (V, u64)>,
+    budget: usize,
+    floor: usize,
+    /// The sum of the entries' weights.
+    weight: usize,
+    /// Each entry's value, tick of last use and weight.
+    entries: HashMap<K, (V, u64, usize)>,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
-    fn new(capacity: usize) -> Self {
+    fn new(budget: usize, floor: usize) -> Self {
         Lru {
-            capacity,
+            budget,
+            floor,
+            weight: 0,
             entries: HashMap::new(),
         }
     }
 
     fn get(&mut self, key: &K, tick: u64) -> Option<V> {
-        let (value, used) = self.entries.get_mut(key)?;
+        let (value, used, _) = self.entries.get_mut(key)?;
         *used = tick;
         Some(value.clone())
     }
 
-    /// Removes the least recently used entry, one for which `keep` is
-    /// false if there is one.
-    fn evict(&mut self, keep: impl Fn(&K) -> bool) {
-        let victim = self
-            .entries
-            .iter()
-            .min_by_key(|(key, (_, used))| (keep(key), *used))
-            .map(|(key, _)| key.clone());
-        if let Some(victim) = victim {
-            self.entries.remove(&victim);
+    /// Evicts the least recently used entries, those for which `keep` is
+    /// false first, until the weights fit the budget or the floor is
+    /// reached.
+    fn trim(&mut self, keep: impl Fn(&K) -> bool) {
+        while self.weight > self.budget && self.entries.len() > self.floor {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(key, (_, used, _))| (keep(key), *used))
+                .map(|(key, _)| key.clone());
+            let Some((_, _, weight)) = victim.and_then(|victim| self.entries.remove(&victim))
+            else {
+                return;
+            };
+            self.weight -= weight;
         }
     }
 
-    /// Sets the capacity, evicting down to it.
-    fn resize(&mut self, capacity: usize, keep: impl Fn(&K) -> bool) {
-        self.capacity = capacity;
-        while self.entries.len() > capacity {
-            self.evict(&keep);
-        }
+    /// Sets the budget, evicting down to it as [`Lru::trim`] does.
+    fn set_budget(&mut self, budget: usize, keep: impl Fn(&K) -> bool) {
+        self.budget = budget;
+        self.trim(keep);
     }
 
-    /// Inserts `value` unless `key` is already there, evicting first as
-    /// [`Lru::evict`] does, and returns what the map holds for `key` (with
-    /// a capacity of zero, `value`).
-    fn insert(&mut self, key: K, value: V, tick: u64, keep: impl Fn(&K) -> bool) -> V {
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
-            self.evict(keep);
-        }
-        if self.capacity == 0 {
-            return value;
-        }
-        let (held, used) = self.entries.entry(key).or_insert((value, tick));
-        *used = tick;
-        held.clone()
+    /// Inserts `value` of `weight` unless `key` is already there, evicts
+    /// as [`Lru::trim`] does, and returns what the map held for `key` (or
+    /// `value`, even if it was evicted at once).
+    fn insert(
+        &mut self,
+        key: K,
+        value: V,
+        weight: usize,
+        tick: u64,
+        keep: impl Fn(&K) -> bool,
+    ) -> V {
+        let Lru {
+            entries,
+            weight: total,
+            ..
+        } = self;
+        let entry = entries.entry(key).or_insert_with(|| {
+            *total = total.saturating_add(weight);
+            (value, tick, weight)
+        });
+        entry.1 = tick;
+        let value = entry.0.clone();
+        self.trim(keep);
+        value
     }
 }
 
@@ -242,30 +265,31 @@ fn first_scid(lines: &[&[u8]]) -> Option<String> {
 }
 
 impl LogCache {
-    /// A cache of at least `floor` logs, whose ceiling is `floor` until
-    /// [`LogCache::set_ceiling`], and of `prefix_capacity` prefixes.
+    /// A cache of at least `floor` logs, whose memory share is zero
+    /// until [`LogCache::set_memory`], and of `prefix_capacity` prefixes.
     pub(crate) fn new(floor: usize, prefix_capacity: usize) -> Self {
         LogCache {
             inner: Mutex::new(Inner {
-                logs: Lru::new(floor),
-                prefixes: Lru::new(prefix_capacity),
+                logs: Lru::new(0, floor),
+                prefixes: Lru::new(prefix_capacity, 0),
                 held: HashMap::new(),
-                floor,
-                ceiling: floor,
                 tick: 0,
             }),
         }
     }
 
-    /// Sets the most logs the cache may hold, never below its floor.
-    pub(crate) fn set_ceiling(&self, ceiling: usize) {
-        let mut inner = self.lock();
-        inner.ceiling = ceiling.max(inner.floor);
-        inner.resize();
+    /// Keeps the logs within a quarter of `available_octets`, evicting
+    /// those no group holds first, and returns that share.
+    pub(crate) fn set_memory(&self, available_octets: u64) -> usize {
+        let share = usize::try_from(available_octets / MEMORY_SHARE_DIVISOR).unwrap_or(usize::MAX);
+        let Inner { logs, held, .. } = &mut *self.lock();
+        logs.set_budget(share, |key| held.contains_key(key));
+        share
     }
 
     /// Counts `added` as held by one more group and `removed` by one
-    /// fewer, and resizes.
+    /// fewer. Only which logs are held changes, never the bound, so
+    /// nothing is evicted here.
     fn hold(&self, added: impl Iterator<Item = Key>, removed: impl Iterator<Item = Key>) {
         let mut inner = self.lock();
         for key in added {
@@ -279,7 +303,6 @@ impl LogCache {
                 }
             }
         }
-        inner.resize();
     }
 
     /// The verified log of `credential`, or `None` if it is not a
@@ -333,12 +356,18 @@ impl LogCache {
         let tick = inner.tick;
         if let (Some(scid), Some(next), Some(last)) = (scid, verification.prefix, lines.last()) {
             let key = (scid, next.entry_count(), Sha256::digest(last).into());
-            inner.prefixes.insert(key, Arc::new(next), tick, |_| false);
+            inner
+                .prefixes
+                .insert(key, Arc::new(next), 1, tick, |_| false);
         }
+        // ponytail: the most a log of this length can take, not what it
+        // takes; ceiling: real logs fill the share some 30 times sooner
+        // than their memory would. Upgrade: weigh the VerifiedLog itself.
+        let weight = content.len().saturating_mul(LOG_MEMORY_FACTOR);
         let Inner { logs, held, .. } = &mut *inner;
-        Ok(Some(
-            logs.insert(key, log, tick, |key| held.contains_key(key)),
-        ))
+        Ok(Some(logs.insert(key, log, weight, tick, |key| {
+            held.contains_key(key)
+        })))
     }
 
     /// The longest cached prefix of `lines` under `scid`: the one whose
@@ -397,6 +426,11 @@ impl LogCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn octets(&self) -> usize {
+        self.lock().logs.weight
+    }
+
+    #[cfg(test)]
     pub(crate) fn prefixes(&self) -> usize {
         self.lock().prefixes.entries.len()
     }
@@ -410,18 +444,8 @@ impl LogCache {
     }
 }
 
-impl Inner {
-    /// Resizes `logs` to the logs the groups hold plus the floor, within
-    /// the ceiling, evicting logs no group holds first.
-    fn resize(&mut self) {
-        let capacity = self.held.len().saturating_add(self.floor).min(self.ceiling);
-        let held = &self.held;
-        self.logs.resize(capacity, |key| held.contains_key(key));
-    }
-}
-
-/// The `did_webvh` credentials of one group's leaves, counted toward the
-/// cache's capacity while the group lives (decision mimid-1wgh.227).
+/// The `did_webvh` credentials of one group's leaves, evicted after the
+/// logs no group holds while the group lives (decision mimid-1wgh.227).
 /// A [`Member`](crate::member::Member) or
 /// [`Observer`](crate::observer::Observer) that enforces the rules sets
 /// it whenever its tree changes; dropping it stops the count.

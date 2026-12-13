@@ -455,14 +455,16 @@ async fn json_log_format_writes_named_events() {
         .iter()
         .filter_map(|line| line["event"].as_str())
         .collect();
-    // The did:webvh log cache's ceiling, sized at start from the host's
-    // available memory, never below its floor (bead mimid-hehk.289).
+    // The did:webvh log cache's share, sized at start from the host's
+    // available memory: a quarter of it (beads mimid-hehk.289,
+    // mimid-hehk.321).
     let sized = lines
         .iter()
         .find(|line| line["event"] == "did_webvh_cache_sized")
-        .expect("the did:webvh log cache's ceiling is logged");
+        .expect("the did:webvh log cache's share is logged");
     if sized["level"] == "INFO" {
-        assert!(sized["fields"]["ceiling"].as_u64().expect("a ceiling") >= 256);
+        let available = sized["fields"]["available"].as_u64().expect("available");
+        assert_eq!(sized["fields"]["share"].as_u64(), Some(available / 4));
     }
     assert_eq!(
         events,
