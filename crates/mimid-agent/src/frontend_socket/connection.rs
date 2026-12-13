@@ -15,6 +15,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use mimid_agent_store::Store;
 use mimid_agent_store::connections::ConnectionGuard;
+use mimid_agent_store::credentials::limits::Unauthenticated;
 use mimid_agent_store::credentials::{Credentials, Login};
 use mimid_frontend::frame::{self, FrameError};
 use mimid_frontend::{
@@ -22,7 +23,7 @@ use mimid_frontend::{
     OLDEST_VERSION, Request, VERSION, flow,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinSet;
 
 use super::request::{self, Ctx};
@@ -236,6 +237,9 @@ struct Session {
     /// ended: a daemon stopping the user closes the connection through it
     /// and waits for it (bead mimid-vc8m.7.2).
     place: ConnectionGuard,
+    /// The connection's place in its transport's pool ([`Shared::slots`]),
+    /// taken once the hello's credential passed.
+    slot: OwnedSemaphorePermit,
 }
 
 fn error(id: Option<u64>, code: ErrorCode, text: impl Into<String>) -> AgentMessage {
@@ -306,30 +310,38 @@ pub(crate) async fn admit(
     }
     let (tx, rx) = mpsc::channel(OUT_QUEUE);
     let writer = tokio::spawn(write_frames(output, rx));
-    let permit = Arc::clone(&shared.permits).try_acquire_owned().ok();
+    // Before its hello a network connection is a stranger's, counted by
+    // the limiter's unauthenticated caps like an IRC connection before
+    // its login; it takes a front-end slot only once its credential has
+    // passed (decision mimid-1wgh.275 as amended by bead mimid-hehk.295).
+    // The Unix socket's peer is the agent's own uid: it is bounded by
+    // its own pool after the hello, and by `HELLO_TIMEOUT` before it.
+    let unauthenticated = match peer {
+        Peer::Unix { .. } => Some(None),
+        Peer::Tcp(_) | Peer::Tls(_) | Peer::WebSocket(_) => {
+            shared.logins.limiter().admit(peer.source()).map(Some)
+        }
+    };
     let mut held = None;
-    match &permit {
+    match unauthenticated {
         None => {
-            refused(peer, "too-many-connections");
+            refused(peer, "too-many-unauthenticated");
             send(
                 &tx,
                 error(
                     None,
                     ErrorCode::RateLimited,
-                    format!(
-                        "the agent holds {} front-end connections already",
-                        flow::MAX_CONNECTIONS
-                    ),
+                    "too many connections from this address have not sent their hello",
                 ),
             )
             .await;
         }
-        Some(_) => {
+        Some(unauthenticated) => {
             let mut input = input;
             // A daemon that stops does not wait out a hello, nor the
             // limiter's delay after a wrong one.
             let session = tokio::select! {
-                session = hello(&mut input, &tx, &shared, peer) => session,
+                session = hello(&mut input, &tx, &shared, peer, unauthenticated) => session,
                 () = stopped(&mut stop) => None,
             };
             if let Some(session) = session {
@@ -340,6 +352,7 @@ pub(crate) async fn admit(
                     instance,
                     user,
                     place,
+                    slot,
                 } = session;
                 admitted(&shared, peer, &login, &front_end, &instance.name);
                 serve(
@@ -362,7 +375,7 @@ pub(crate) async fn admit(
                 // user's is left in it; a front end that does not read
                 // must not hold up a daemon stopping the user.
                 drop(place);
-                held = Some(instance);
+                held = Some((instance, slot));
             }
         }
     }
@@ -381,7 +394,6 @@ pub(crate) async fn admit(
         }
     };
     drop(held);
-    drop(permit);
     if let Some(mut output) = output {
         output.close().await;
     }
@@ -469,12 +481,14 @@ fn is_credential_error(error: &DecodeError) -> bool {
 }
 
 /// Reads and checks the hello, and answers it: the session, or `None`
-/// once the refusal is queued.
+/// once the refusal is queued. `unauthenticated`, the limiter's count of
+/// a network connection, is given back once the credential has passed.
 async fn hello(
     input: &mut Input,
     tx: &mpsc::Sender<AgentMessage>,
     shared: &Arc<Shared>,
     peer: Peer,
+    unauthenticated: Option<Unauthenticated>,
 ) -> Option<Session> {
     let body = match tokio::time::timeout(flow::HELLO_TIMEOUT, input.next()).await {
         Err(_) => {
@@ -592,6 +606,28 @@ async fn hello(
         return None;
     };
     shared.logins.limiter().succeeded(peer.source());
+    drop(unauthenticated);
+    let Some(slot) = shared.slots(peer).try_acquire_owned().ok() else {
+        refused(peer, "too-many-connections");
+        send(
+            tx,
+            error(
+                None,
+                ErrorCode::RateLimited,
+                format!(
+                    "the agent holds {} front-end connections {} already",
+                    flow::MAX_CONNECTIONS,
+                    if matches!(peer, Peer::Unix { .. }) {
+                        "on its socket"
+                    } else {
+                        "over the network"
+                    }
+                ),
+            ),
+        )
+        .await;
+        return None;
+    };
     shared.logins.note_used(
         login.id,
         &format!(
@@ -652,6 +688,7 @@ async fn hello(
         instance,
         user: (store, credentials),
         place,
+        slot,
     })
 }
 

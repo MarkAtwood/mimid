@@ -216,6 +216,117 @@ async fn every_transport_refuses_a_wrong_or_missing_credential() {
     alice.stop().await;
 }
 
+/// The address the strangers of
+/// [`strangers_before_their_hello_take_no_front_end_slot`] come from:
+/// another loopback address than the front end's 127.0.0.1, so the
+/// limiter counts them as another source (Linux answers all of
+/// 127.0.0.0/8 on its loopback interface).
+const STRANGER: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+
+/// A TLS connection to `addr` as `localhost`, from `from`.
+async fn tls_from(
+    from: std::net::IpAddr,
+    addr: SocketAddr,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(from, 0)).unwrap();
+    let stream = socket.connect(addr).await.unwrap();
+    tokio_rustls::TlsConnector::from(tls_client_config())
+        .connect("localhost".try_into().unwrap(), stream)
+        .await
+        .unwrap()
+}
+
+/// Oracle: decision mimid-1wgh.275 as Mark amended it on 2026-12-12
+/// (bead mimid-hehk.295). Strangers over TLS and the WebSocket that never
+/// send a hello, as many as the agent lets in, hold no front-end slot:
+/// a front end with the token still connects over the Unix socket, TCP
+/// and TLS. The strangers are opened past every cap, and the test goes
+/// on only once the surplus has been answered `rateLimited`, so those
+/// let in are known to be held (by the slots before the fix, by the
+/// limiter's per-source cap after it), not merely not yet accepted.
+/// Then the network's slots are filled by front ends with the token:
+/// one more over TLS is answered `rateLimited` after its hello, and the
+/// Unix socket, a pool of its own, still lets one in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_before_their_hello_take_no_front_end_slot() {
+    use mimid_agent_store::credentials::limits::MAX_UNAUTHENTICATED_PER_SOURCE;
+    use mimid_frontend::flow::MAX_CONNECTIONS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = every_transport(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let token = alice.token();
+
+    let held_at_most = MAX_CONNECTIONS.max(MAX_UNAUTHENTICATED_PER_SOURCE);
+    let opened = 2 * held_at_most;
+    let ws = alice.frontend_ws.unwrap();
+    let url = format!("wss://localhost:{}{WEBSOCKET_PATH}", ws.port());
+    let mut strangers = Vec::new();
+    for n in 0..opened {
+        strangers.push(if n % 2 == 0 {
+            Raw::Stream(
+                Box::new(tls_from(STRANGER, alice.frontend_tls.unwrap()).await),
+                frame::Reader::new(),
+            )
+        } else {
+            let stream: Box<dyn Io> = Box::new(tls_from(STRANGER, ws).await);
+            let socket = handshake(request(&url, &[("origin", ALLOWED_ORIGIN)]), stream)
+                .await
+                .unwrap();
+            Raw::WebSocket(Box::new(socket))
+        });
+    }
+    {
+        let mut answers: futures::stream::FuturesUnordered<_> =
+            strangers.iter_mut().map(Raw::recv).collect();
+        for _ in 0..opened - held_at_most {
+            match answers.next().await.unwrap() {
+                Some(AgentMessage::Error(e)) => assert_eq!(e.code, ErrorCode::RateLimited),
+                other => panic!("a stranger past the caps is refused: {other:?}"),
+            }
+        }
+    }
+
+    // Held open: the TCP and TLS ones take two of the network's slots.
+    let mut clients = Vec::new();
+    for (name, transport) in transports(&config, &alice)
+        .into_iter()
+        .filter(|(name, _)| ["unix", "tcp", "tls"].contains(name))
+    {
+        let client = connect(transport, &format!("after-strangers-{name}"), &token).await;
+        clients.push(client.unwrap_or_else(|e| panic!("{name}: {e}")));
+    }
+
+    // The rest of the network's pool, filled by front ends with the
+    // token; the strangers, still open, hold none of it.
+    for n in 2..MAX_CONNECTIONS {
+        let client = connect(
+            Transport::Tcp(alice.frontend_tcp.unwrap()),
+            &format!("net-{n}"),
+            &token,
+        )
+        .await;
+        clients.push(client.unwrap_or_else(|e| panic!("net-{n}: {e}")));
+    }
+    let (_, tls) = transports(&config, &alice).swap_remove(2);
+    let over = connect(tls, "net-over", &token).await;
+    assert!(
+        matches!(&over, Err(ConnectError::Refused { code, .. }) if code == "rateLimited"),
+        "{over:?}"
+    );
+    let unix = connect(
+        Transport::Unix(config.frontend.socket_path(&config.state_dir)),
+        "unix-own-pool",
+        &token,
+    )
+    .await;
+    assert!(unix.is_ok(), "{:?}", unix.err());
+    drop((clients, strangers));
+    alice.stop().await;
+}
+
 /// Oracle: config.rs's rule, which AGENTS.md's plaintext-on-loopback
 /// invariant asks for. `[frontend] listen` off loopback is refused
 /// when the file is read, and by `Daemon::start` for a configuration
