@@ -922,6 +922,73 @@ async fn open_direct_finds_an_accepted_room_the_records_do_not_have() {
     );
 }
 
+/// Bead mimid-hehk.9: a pending invite's Welcome is staged (decrypted,
+/// its tree built and every leaf signature verified) once, not again at
+/// every sync while the invite waits. The details a sync shows it under
+/// are still the staged ones.
+///
+/// Oracle: alice's room names and her user URI, which she put in the
+/// rooms; the count is the agent's own (`Agent::welcome_stagings`).
+/// No clock: each sync is awaited, and the third invite is waited for
+/// on the store's change signal.
+#[tokio::test]
+async fn a_pending_invite_is_staged_once_not_at_every_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    // Never: every invite stays pending, as one from a stranger does
+    // under the default policy.
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
+    bob.open_database().await.unwrap();
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(4)
+        .await
+        .unwrap();
+    let changes = server.changes.clone();
+    for name in ["one", "two"] {
+        let room = alice.host_room(&HostOptions::named(name)).await.unwrap();
+        alice.invite(&room, BOB).await.unwrap();
+    }
+    until_store(&bob, &changes, |s| s.state().invites.len() == 2).await;
+    let stagings = || async { bob.agent().lock().await.welcome_stagings() };
+    let after_two = stagings().await;
+    assert_eq!(after_two, 2, "each Welcome was staged once");
+
+    for _ in 0..3 {
+        bob.sync().await.unwrap();
+    }
+
+    assert_eq!(
+        stagings().await,
+        after_two,
+        "syncs with the invites still pending stage nothing again"
+    );
+    let mut names: Vec<_> = bob
+        .state()
+        .invites
+        .iter()
+        .map(|i| {
+            assert_eq!(i.inviter.as_deref(), Some(ALICE));
+            i.room_name.clone().unwrap()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["one", "two"],
+        "still shown under the staged details"
+    );
+
+    // A new invite is staged once, and the two before it not again.
+    let three = alice.host_room(&HostOptions::named("three")).await.unwrap();
+    alice.invite(&three, BOB).await.unwrap();
+    until_store(&bob, &changes, |s| s.state().invites.len() == 3).await;
+    bob.sync().await.unwrap();
+    assert_eq!(stagings().await, after_two + 1);
+}
+
 /// Oracle: docs/design/agent-frontends.md §7.29 and §7.9, and the
 /// decision on bead mimid-6vsk: writing to a user whose one-to-one room
 /// was deleted here reopens that room, with the record the next sync

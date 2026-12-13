@@ -12,7 +12,8 @@ use mimi_content::{
 };
 use mimi_mls::label::LabelSigner;
 use mimi_mls::member::{
-    AppDataUpdate, CommitBundle, CommitSummary, ExternalSender, Incoming, Member, OutOfSync, Sender,
+    AppDataUpdate, CommitBundle, CommitSummary, ExternalSender, Incoming, Member, OutOfSync,
+    Sender, WelcomeDetails,
 };
 use mimi_mls::tls_codec::{Deserialize, Serialize, VLBytes};
 use mimi_mls::wire::{
@@ -1206,6 +1207,10 @@ pub struct Agent {
     /// Test only: the whole deliveries [`Agent::receive`] has applied.
     #[cfg(feature = "fail-points")]
     deliveries: usize,
+    /// Test only: the Welcomes [`Agent::invite_details`] has staged
+    /// ([`Agent::welcome_stagings`]).
+    #[cfg(feature = "fail-points")]
+    welcome_stagings: usize,
     /// Test only: building a credential-update Commit fails, to exercise
     /// the fallback of [`Agent::use_did_webvh_credential`] through a real
     /// hub.
@@ -1219,6 +1224,11 @@ pub struct Agent {
     /// which a received message's sender binding is read (module
     /// [`crate::binding`]). In memory only.
     leaf_cache: LeafCache,
+    /// What one staging of each pending invite's Welcome gave
+    /// [`Agent::invite_details`], by invite number, with whether the
+    /// invite had its ratchet tree then (bead mimid-hehk.9). In memory
+    /// only.
+    staged_invites: BTreeMap<u64, StagedInvite>,
     /// [`Agent::binding_generation`]. In memory only.
     binding_generation: u64,
     /// [`Agent::set_self_room_enabled`]: the daemon's `[self_room]
@@ -1248,6 +1258,16 @@ pub struct Agent {
     /// ([`Agent::advance_clock`]).
     #[cfg(feature = "fail-points")]
     clock_ahead: std::time::Duration,
+}
+
+/// A pending invite's Welcome as [`Agent::invite_details`] staged it.
+#[derive(Debug)]
+struct StagedInvite {
+    /// Whether the invite had its ratchet tree when it was staged: a
+    /// tree that arrives later ([`Agent::add_invite`]) is new input, so
+    /// the Welcome is staged again.
+    has_ratchet_tree: bool,
+    details: WelcomeDetails,
 }
 
 /// Test only: a step of the agent that [`Agent::fail_next`] makes fail
@@ -1505,10 +1525,13 @@ impl Agent {
             delivery_hook: None,
             #[cfg(feature = "fail-points")]
             deliveries: 0,
+            #[cfg(feature = "fail-points")]
+            welcome_stagings: 0,
             #[cfg(test)]
             fail_credential_commits: false,
             x509_checked_at: 0,
             leaf_cache: LeafCache::default(),
+            staged_invites: BTreeMap::new(),
             binding_generation: 0,
             self_room_enabled: false,
             outbox_not_before: BTreeMap::new(),
@@ -3545,15 +3568,62 @@ impl Agent {
     /// staged Welcome becomes a group, so the invite stays pending and
     /// [`Agent::join`] can still use it.
     ///
+    /// The staging is done once per invite, and once more when its ratchet
+    /// tree arrives: a later call answers from what it gave (bead
+    /// mimid-hehk.9), since nothing it verified can change while the
+    /// invite is pending. [`Agent::join`] stages the Welcome again
+    /// whatever this kept. A staging that failed is not kept.
+    ///
     /// # Errors
     ///
     /// As [`Agent::inviter`].
     pub fn invite_details(&mut self, number: u64) -> Result<InviteDetails, AgentError> {
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::ReadInvite)?;
-        let (welcome, tree) = self.invite_material(number)?;
-        let details = Member::welcome_details(&self.identity, &welcome, tree.as_deref())
-            .map_err(|e| AgentError::mls("reading the Welcome", e))?;
+        // An invite gone (joined or declined) leaves the cache here, the
+        // one place that reads it.
+        let invites = &self.state.invites;
+        self.staged_invites
+            .retain(|n, _| invites.iter().any(|i| i.number == *n));
+        let has_ratchet_tree = invites
+            .iter()
+            .find(|i| i.number == number)
+            .ok_or(AgentError::NoSuchInvite(number))?
+            .ratchet_tree
+            .is_some();
+        // The staging is a function of the Welcome, the tree and this
+        // device's KeyPackage keys, none of which changes while the
+        // invite is pending under this number but the tree, which only
+        // arrives (bead mimid-hehk.9). Only a staging that succeeded is
+        // kept: one that failed is tried again at the next call, as a
+        // storage error reading the KeyPackage may pass.
+        // ponytail: a Welcome that keeps failing is staged again at every
+        // sync, up to MAX_PENDING_INVITES of them; cache the failure too
+        // if hostile Welcomes that fail late ever make that matter.
+        let cached = self
+            .staged_invites
+            .get(&number)
+            .filter(|staged| staged.has_ratchet_tree == has_ratchet_tree);
+        let details = match cached {
+            Some(staged) => staged.details.clone(),
+            None => {
+                let (welcome, tree) = self.invite_material(number)?;
+                #[cfg(feature = "fail-points")]
+                {
+                    self.welcome_stagings += 1;
+                }
+                let details = Member::welcome_details(&self.identity, &welcome, tree.as_deref())
+                    .map_err(|e| AgentError::mls("reading the Welcome", e))?;
+                self.staged_invites.insert(
+                    number,
+                    StagedInvite {
+                        has_ratchet_tree,
+                        details: details.clone(),
+                    },
+                );
+                details
+            }
+        };
         let metadata = details.group.components.get(&ROOM_METADATA);
         // room-policy-04 §5, as `Agent::base_room_policy` reads it from
         // a joined room: the Welcome carries the same component.
@@ -7399,6 +7469,16 @@ impl Agent {
         self.delivery_hook = hook;
     }
 
+    /// Test only: how many Welcomes [`Agent::invite_details`] has staged
+    /// since the agent was opened, rather than answered from what an
+    /// earlier staging gave (feature `fail-points`; bead mimid-hehk.9).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn welcome_stagings(&self) -> usize {
+        self.welcome_stagings
+    }
+
     /// Test only: moves the clock the outbox's not-before times are read
     /// against ([`Agent::now`]) forward by `by`, so a test reaches a
     /// `retryAfter` without waiting it out (feature `fail-points`).
@@ -7701,6 +7781,9 @@ impl Agent {
         self.peers.reload(self.identity.store().connection());
         self.undelivered.clear();
         self.deferred_commit = None;
+        // The invite counter goes back with the state, so a number may
+        // name another Welcome after this.
+        self.staged_invites.clear();
         match crate::state::read(self.db(), &self.me) {
             Ok(state) => self.state = state,
             Err(why) => {

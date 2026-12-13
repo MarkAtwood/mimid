@@ -609,7 +609,9 @@ impl Store {
             // which a front end shows the invite under (bead
             // mimid-br6m), its parent when it has one (bead
             // mimid-1wgh.130), and whether it carries the call marker
-            // (decision mimid-1wgh.205).
+            // (decision mimid-1wgh.205). The agent stages each Welcome
+            // once and answers later syncs from that (bead mimid-hehk.9);
+            // the policy and the call exception are weighed afresh here.
             let details = agent.invite_details(invite.number);
             // A call's own room is joined whatever the policy says
             // (decision on bead mimid-1wgh.114.16, Mark 2026-11-25).
