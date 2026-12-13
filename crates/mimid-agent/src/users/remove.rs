@@ -52,7 +52,7 @@ use std::time::SystemTime;
 
 use mimid_agent_core::uri::{room_uri_domain, user_uri_domain};
 use mimid_agent_core::write_gate::WriteGate;
-use mimid_agent_core::{Agent, RoomStatus, StateLock, StoredRooms, Tenant, rooms_at};
+use mimid_agent_core::{Agent, AgentError, RoomStatus, StateLock, StoredRooms, Tenant, rooms_at};
 use mimid_agent_store::blobs::{BlobStore, MIN_UNREFERENCED_AGE};
 use mimid_agent_store::remove::delete_user;
 
@@ -259,7 +259,11 @@ impl<'a> Removal<'a> {
             }))?;
             // Decision mimid-1wgh.375: the leaf is in that group already.
             if let Some(invite) = agent.invites().first().map(|invite| invite.number) {
-                let room = agent.invite_details(invite).ok().and_then(|i| i.room);
+                let room = match agent.invite_details(invite).await {
+                    // Gone, and nothing to leave (bead mimid-hehk.279).
+                    Err(AgentError::InviteDiscarded { .. }) => continue,
+                    details => details.ok().and_then(|i| i.room),
+                };
                 let room = room.as_deref().unwrap_or(UNNAMED);
                 agent
                     .join(invite)

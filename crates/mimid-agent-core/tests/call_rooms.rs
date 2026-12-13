@@ -359,7 +359,7 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
         _ => None,
     })
     .await;
-    let details = bob.invite_details(invite).unwrap();
+    let details = bob.invite_details(invite).await.unwrap();
     assert_eq!(details.room.as_deref(), Some(chat.as_str()));
     assert_eq!(
         details.parent, None,
@@ -381,7 +381,7 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
         _ => None,
     })
     .await;
-    let details = bob.invite_details(invite).unwrap();
+    let details = bob.invite_details(invite).await.unwrap();
     assert_eq!(details.parent.as_deref(), Some(chat.as_str()));
     assert!(!details.call, "a sub-room's invite is not a call's");
     assert_eq!(bob.join(invite).await.unwrap(), sub);
@@ -395,7 +395,7 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
         _ => None,
     })
     .await;
-    let details = bob.invite_details(invite).unwrap();
+    let details = bob.invite_details(invite).await.unwrap();
     assert_eq!(details.room.as_deref(), Some(call.as_str()));
     assert_eq!(
         details.parent.as_deref(),

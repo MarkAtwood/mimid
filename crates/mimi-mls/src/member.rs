@@ -173,11 +173,12 @@ use openmls::group::{
 use openmls::messages::group_info::VerifiableGroupInfo;
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal, Proposal};
 use openmls::prelude::{
-    AppDataDictionary, AppDataDictionaryExtension, BasicCredential, ContentType, Credential,
-    Extension, Extensions, ExternalCommitBuilderError, GroupContext, GroupId, KeyPackageIn,
-    LeafNode, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
-    ProcessMessageError, ProcessedMessage, ProcessedMessageContent, ProposalStore, ProtocolMessage,
-    ProtocolVersion, PublicGroup, RatchetTreeIn,
+    AppDataDictionary, AppDataDictionaryExtension, BasicCredential, ContentType,
+    CreationFromExternalError, Credential, Extension, Extensions, ExternalCommitBuilderError,
+    GroupContext, GroupId, KeyPackageIn, LeafNode, LeafNodeIndex, LeafNodeParameters,
+    MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider, ProcessMessageError, ProcessedMessage,
+    ProcessedMessageContent, ProposalStore, ProtocolMessage, ProtocolVersion, PublicGroup,
+    RatchetTreeIn, WelcomeError,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize, Serialize};
@@ -544,6 +545,12 @@ pub enum MemberError {
     /// processed.
     #[error("cannot join the group")]
     Join(#[source] ErrorSource),
+    /// Processing a Welcome failed in this identity's MLS state database
+    /// (reading its KeyPackage, or storing the group), not in the
+    /// Welcome: the same call may pass once the database reads and writes
+    /// again (bead mimid-hehk.279).
+    #[error("cannot read or write the MLS state database")]
+    Storage(#[source] ErrorSource),
     /// No ratchet tree was given, and the GroupInfo has no `ratchet_tree`
     /// extension (RFC 9420 §12.4.3.3).
     #[error("no ratchet tree was given and the GroupInfo carries none")]
@@ -953,6 +960,7 @@ impl Member {
     /// Returns [`MemberError::Decode`] for malformed input,
     /// [`MemberError::UnexpectedMessage`] if the message is not a Welcome,
     /// [`MemberError::Join`] if the Welcome cannot be processed,
+    /// [`MemberError::Storage`] if the MLS state database fails meanwhile,
     /// [`MemberError::MissingSafeAadComponent`] or
     /// [`MemberError::MissingAppComponent`] if a leaf in the tree, this
     /// identity's included, does not list a component the GroupContext
@@ -1010,9 +1018,7 @@ impl Member {
             )
             .map_err(MemberError::DidWebvh)?;
         }
-        let group = staged
-            .into_group(provider)
-            .map_err(|e| MemberError::Join(e.into()))?;
+        let group = staged.into_group(provider).map_err(welcome_error)?;
         // The Welcome was decrypted with this identity's KeyPackage, so the
         // new leaf belongs to it.
         let member = Self::from_group(group, identity);
@@ -1041,8 +1047,9 @@ impl Member {
     /// # Errors
     ///
     /// As [`Member::join_welcome`] for a Welcome that cannot be staged:
-    /// [`MemberError::Decode`], [`MemberError::UnexpectedMessage`] and
-    /// [`MemberError::Join`]; [`MemberError::X509`] if the signer's `x509`
+    /// [`MemberError::Decode`], [`MemberError::UnexpectedMessage`],
+    /// [`MemberError::Join`] and [`MemberError::Storage`];
+    /// [`MemberError::X509`] if the signer's `x509`
     /// credential does not decode or its end entity is not the leaf's key;
     /// [`MemberError::DidWebvh`] if the signer's `did_webvh` log does not
     /// verify or bind.
@@ -1108,7 +1115,8 @@ impl Member {
     ///
     /// [`MemberError::Decode`] for malformed input,
     /// [`MemberError::UnexpectedMessage`] if the message is not a Welcome,
-    /// and [`MemberError::Join`] if this identity cannot decrypt it.
+    /// [`MemberError::Join`] if this identity cannot decrypt it, and
+    /// [`MemberError::Storage`] if its KeyPackage cannot be read.
     pub fn welcome_group(identity: &Identity, welcome: &[u8]) -> Result<WelcomeGroup, MemberError> {
         let message = MlsMessageIn::tls_deserialize_exact(welcome)
             .map_err(|e| MemberError::Decode(e.into()))?;
@@ -1119,8 +1127,8 @@ impl Member {
             .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
             .build();
         let provider = &identity.provider();
-        let builder = StagedWelcome::build_from_welcome(provider, &config, welcome)
-            .map_err(|e| MemberError::Join(e.into()))?;
+        let builder =
+            StagedWelcome::build_from_welcome(provider, &config, welcome).map_err(welcome_error)?;
         let group_info = builder.processed_welcome().unverified_group_info();
         Ok(group_of_context(group_info.group_context()))
     }
@@ -1191,7 +1199,7 @@ fn stage_welcome(
         .build();
     let provider = &identity.provider();
     let mut builder = StagedWelcome::build_from_welcome(provider, &config, welcome)
-        .map_err(|e| MemberError::Join(e.into()))?
+        .map_err(welcome_error)?
         // RFC 9420 §7.3; decision mimid-1wgh.4.56.
         .skip_lifetime_validation();
     // The tree build stages, chosen as OpenMLS chooses it: the
@@ -1206,8 +1214,24 @@ fn stage_welcome(
     if let Some(ratchet_tree) = ratchet_tree {
         builder = builder.with_ratchet_tree(ratchet_tree);
     }
-    let staged = builder.build().map_err(|e| MemberError::Join(e.into()))?;
+    let staged = builder.build().map_err(welcome_error)?;
     Ok((staged, tree))
+}
+
+/// An OpenMLS Welcome error as a [`MemberError`]: [`MemberError::Storage`]
+/// when the storage provider failed, [`MemberError::Join`] for the rest,
+/// which are failures of the Welcome itself (or OpenMLS's own
+/// `LibraryError`).
+fn welcome_error<E: std::error::Error + Send + Sync + 'static>(
+    error: WelcomeError<E>,
+) -> MemberError {
+    match error {
+        WelcomeError::StorageError(_)
+        | WelcomeError::PublicGroupError(CreationFromExternalError::WriteToStorageError(_)) => {
+            MemberError::Storage(error.into())
+        }
+        error => MemberError::Join(error.into()),
+    }
 }
 
 impl Member {

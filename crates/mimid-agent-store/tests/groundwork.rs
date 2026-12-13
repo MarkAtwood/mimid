@@ -989,6 +989,147 @@ async fn a_pending_invite_is_staged_once_not_at_every_sync() {
     assert_eq!(stagings().await, after_two + 1);
 }
 
+/// alice hosts a room named `name` and invites bob, whose store keeps
+/// every invite pending; bob's agent takes the Welcome (as the receive
+/// of a sync would) and nothing stages it yet. The path of bob's agent
+/// database.
+async fn invite_received_not_staged(
+    server: &Server,
+    alice: &mut Agent,
+    bob: &Store,
+    name: &str,
+) -> std::path::PathBuf {
+    bob.open_database().await.unwrap();
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(1)
+        .await
+        .unwrap();
+    let room = alice.host_room(&HostOptions::named(name)).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let mut watch = {
+        let agent = bob.agent().lock().await;
+        server.changes.watch_agent(&agent)
+    };
+    watch
+        .until("the Welcome at bob's agent", async || {
+            let mut agent = bob.agent().lock().await;
+            // The events stay in the journal for the store's sync.
+            let (_events, _receipt) = agent.receive().await.unwrap();
+            if agent.invites().is_empty() {
+                common::Outcome::Waiting
+            } else {
+                common::Outcome::Ready(())
+            }
+        })
+        .await;
+    let agent = bob.agent().lock().await;
+    assert_eq!(agent.welcome_stagings(), 0, "nothing staged it yet");
+    agent.database_path().to_owned()
+}
+
+/// Bead mimid-hehk.279 (Mark 2026-12-12): a pending invite whose Welcome
+/// fails staging for good is discarded at the sync that stages it, and
+/// the user is told once; it is not staged again at later syncs.
+///
+/// The failure is a Welcome for none of this device's KeyPackages
+/// (OpenMLS's `NoMatchingKeyPackage`): the test deletes bob's KeyPackage
+/// rows after his agent took the Welcome, which no retry undoes.
+///
+/// Oracle: the invite's absence from the agent and the store, the
+/// problem text the agent defines, and the agent's own staging count.
+#[tokio::test]
+async fn an_invite_whose_welcome_fails_for_good_is_discarded_and_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
+    let database = invite_received_not_staged(&server, &mut alice, &bob, "gone").await;
+    let deleted = rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute("DELETE FROM openmls_key_packages", [])
+        .unwrap();
+    assert!(deleted > 0, "bob's KeyPackages were stored");
+
+    let report = bob.sync().await.unwrap();
+
+    let told = |problems: &[String]| {
+        problems
+            .iter()
+            .filter(|p| p.contains("could not be verified and was discarded"))
+            .count()
+    };
+    assert_eq!(told(&report.problems), 1, "{:?}", report.problems);
+    assert!(bob.agent().lock().await.invites().is_empty());
+    assert!(bob.state().invites.is_empty(), "the store shows no invite");
+    assert!(report.pending_invites.is_empty());
+    assert_eq!(bob.agent().lock().await.welcome_stagings(), 1);
+
+    let again = bob.sync().await.unwrap();
+    assert_eq!(told(&again.problems), 0, "told once: {:?}", again.problems);
+    assert_eq!(
+        bob.agent().lock().await.welcome_stagings(),
+        1,
+        "a discarded invite is not staged again"
+    );
+}
+
+/// Bead mimid-hehk.279: a pending invite whose Welcome fails staging
+/// because this device's storage failed (its KeyPackage row does not
+/// decode) is kept, with nothing told, and shows under its details once
+/// the storage reads again.
+///
+/// Oracle: alice's room name and user URI, which she put in the room.
+#[tokio::test]
+async fn an_invite_whose_staging_fails_in_storage_is_kept_and_shows_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
+    let database = invite_received_not_staged(&server, &mut alice, &bob, "kept").await;
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    let stored: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = connection
+        .prepare("SELECT owner, key_package_ref, key_package FROM openmls_key_packages")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!stored.is_empty(), "bob's KeyPackages were stored");
+    connection
+        .execute("UPDATE openmls_key_packages SET key_package = x'00'", [])
+        .unwrap();
+
+    let report = bob.sync().await.unwrap();
+
+    assert!(
+        report.problems.iter().all(|p| !p.contains("discarded")),
+        "{:?}",
+        report.problems
+    );
+    assert_eq!(bob.agent().lock().await.invites().len(), 1, "kept");
+    let shown = bob.state().invites.clone();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].inviter, None, "no details while storage fails");
+
+    for (owner, reference, key_package) in &stored {
+        connection
+            .execute(
+                "UPDATE openmls_key_packages SET key_package = ?3
+                 WHERE owner = ?1 AND key_package_ref = ?2",
+                rusqlite::params![owner, reference, key_package],
+            )
+            .unwrap();
+    }
+    bob.sync().await.unwrap();
+
+    let shown = bob.state().invites.clone();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].inviter.as_deref(), Some(ALICE));
+    assert_eq!(shown[0].room_name.as_deref(), Some("kept"));
+}
+
 /// Oracle: docs/design/agent-frontends.md §7.29 and §7.9, and the
 /// decision on bead mimid-6vsk: writing to a user whose one-to-one room
 /// was deleted here reopens that room, with the record the next sync

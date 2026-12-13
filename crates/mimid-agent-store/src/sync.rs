@@ -571,8 +571,11 @@ impl Store {
         }
     }
 
-    /// Joins the pending invites the policy allows; returns how many. The
-    /// rest are kept in [`State::invites`], refused.
+    /// Joins the pending invites the policy allows; returns how many it
+    /// joined or the agent discarded, each of which leaves events in the
+    /// journal for another round to read (a discard's
+    /// [`Event::Problem`], bead mimid-hehk.279). The rest are kept in
+    /// [`State::invites`], refused.
     async fn accept_invites(
         &self,
         agent: &mut Agent,
@@ -602,7 +605,7 @@ impl Store {
             .collect(),
             _ => Vec::new(),
         };
-        let mut joined = 0;
+        let mut settled = 0;
         let mut pending = Vec::new();
         for invite in invites {
             // One staging gives the inviter, the room's URI and name,
@@ -612,7 +615,13 @@ impl Store {
             // (decision mimid-1wgh.205). The agent stages each Welcome
             // once and answers later syncs from that (bead mimid-hehk.9);
             // the policy and the call exception are weighed afresh here.
-            let details = agent.invite_details(invite.number);
+            let details = agent.invite_details(invite.number).await;
+            // A Welcome that failed for good is gone, and the agent tells
+            // the user (bead mimid-hehk.279); set_invites drops its record.
+            if let Err(AgentError::InviteDiscarded { .. }) = details {
+                settled += 1;
+                continue;
+            }
             // A call's own room is joined whatever the policy says
             // (decision on bead mimid-1wgh.114.16, Mark 2026-11-25).
             //
@@ -690,7 +699,7 @@ impl Store {
             match agent.join(invite.number).await {
                 Ok(room) => {
                     report.joined.push(room);
-                    joined += 1;
+                    settled += 1;
                 }
                 Err(e) => report
                     .problems
@@ -698,7 +707,7 @@ impl Store {
             }
         }
         self.set_invites(pending, changes);
-        Ok(joined)
+        Ok(settled)
     }
 
     /// Replaces the pending invites with `pending`: an

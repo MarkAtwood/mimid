@@ -344,7 +344,7 @@ async fn two_agents_chat_through_their_server() {
     // The room's URI and name, from the staged Welcome, before joining;
     // reading them uses nothing the join needs (bead mimid-br6m).
     for _ in 0..2 {
-        let details = bob.invite_details(number).unwrap();
+        let details = bob.invite_details(number).await.unwrap();
         assert_eq!(details.inviter, ALICE);
         assert_eq!(details.room.as_deref(), Some(room.as_str()));
         assert_eq!(details.room_name.as_deref(), Some("planning"));
@@ -602,7 +602,7 @@ async fn a_welcome_without_room_metadata_joins_by_the_chats_room_id() {
         _ => None,
     })
     .await;
-    let details = bob.invite_details(number).unwrap();
+    let details = bob.invite_details(number).await.unwrap();
     assert_eq!(details.inviter, ALICE);
     assert_eq!(details.room.as_deref(), Some(room.as_str()));
     assert_eq!(details.room_name, None);
