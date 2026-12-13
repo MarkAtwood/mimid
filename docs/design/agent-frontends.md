@@ -360,6 +360,14 @@ a trait, so this needs no write to crate-jmap.
   `Store::changes_since(seq)`. A consumer that fell behind the log gets
   `TooOld` and reloads what it needs: the JMAP projector reseeds; an IRC
   session resends NAMES for its channels and plays back from its mark.
+- A save or sync whose future is dropped part way (an HTTP handler
+  hyper drops when its client goes away, a front-end connection that
+  closes) loses no change: what the sync made is recorded in the feed
+  as it unwinds, and what the save took is put back before anything
+  recorded since, so the next save publishes it and hands it to the
+  front ends again (bead mimid-hehk.21). A front end's `before_save`
+  must therefore come out the same when run twice on the same changes,
+  as the JMAP projection, which writes only what differs, does.
 - Any number of consumers can subscribe: the projector, each IRC
   connection, and later front ends. None of them acknowledges anything to
   the agent. The store acknowledges once, after its own save, so the

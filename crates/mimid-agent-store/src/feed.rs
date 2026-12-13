@@ -21,6 +21,11 @@
 //! - A change is published at the save that follows it, whether or not
 //!   that save could write the database: the records in memory hold it
 //!   already, and the next save that succeeds writes it.
+//! - A save or a sync whose future is dropped part way (an HTTP request
+//!   whose client went away) publishes nothing of what it had; the next
+//!   save publishes it, and hands it to the front ends again (bead
+//!   mimid-hehk.21). Until some save runs, the next sync's at the
+//!   latest, a subscriber is not told of it.
 
 use std::collections::VecDeque;
 
@@ -93,6 +98,12 @@ impl Feed {
         std::mem::take(&mut self.pending)
     }
 
+    /// Puts `changes`, taken and not published, back before those
+    /// recorded since: a save dropped part way (bead mimid-hehk.21).
+    pub(crate) fn untake(&mut self, changes: Vec<Change>) {
+        self.pending.splice(0..0, changes);
+    }
+
     /// Logs `changes` under the next sequence numbers and returns the
     /// last one, or `None` if there are none.
     pub(crate) fn publish(&mut self, changes: Vec<Change>) -> Option<u64> {
@@ -149,6 +160,11 @@ mod tests {
         let taken = feed.take();
         assert_eq!(taken, [added(1), added(2), added(3)]);
         assert!(feed.take().is_empty());
+        // A save dropped part way puts them back before what came since.
+        feed.record([added(4)]);
+        feed.untake(taken);
+        assert_eq!(feed.take(), [added(1), added(2), added(3), added(4)]);
+        let taken = vec![added(1), added(2), added(3)];
         assert_eq!(feed.publish(taken), Some(3));
         assert_eq!(feed.last(), 3);
         assert_eq!(feed.since(1), Ok(vec![(2, added(2)), (3, added(3))]));
