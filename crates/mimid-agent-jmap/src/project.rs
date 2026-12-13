@@ -18,7 +18,10 @@
 //!
 //! The JMAP front end's own writes come through the feed too. A record
 //! added whose object exists was made by a JMAP write hook, which shows
-//! it already: nothing is written. A changed record writes only what
+//! it already: nothing is written, and the same when the hook stores it
+//! between this save's look and its insert, a save other than the
+//! write's own having taken the write's changes (bead mimid-hehk.307).
+//! A changed record writes only what
 //! differs, which for a JMAP write is nothing, except a Chat's `members`,
 //! which a member change shows again from the room's participants, as the
 //! sync that follows it would.
@@ -659,6 +662,22 @@ impl JmapExt {
         Ok(found.pop())
     }
 
+    /// Stores `object`, made for a record added whose object
+    /// [`Self::stored`] did not find, unless a JMAP write hook stored it
+    /// since ([`crate::AgentChat::insert_shown`]): a save that is not the
+    /// write's own can take the write's changes between the hook's
+    /// record and its object, and the hook's object, which the `/set`
+    /// response shows, is then kept. Failing on it would leave the rest
+    /// of the save's changes unshown (bead mimid-hehk.307).
+    async fn insert_unshown<O: SetObject + Send + Sync>(&self, object: O) -> Result<(), SyncError> {
+        match self.inner.insert_object(&self.account, object).await {
+            Err(BackendSetError::SetError(e)) if e.error_type == SetErrorType::AlreadyExists => {
+                Ok(())
+            }
+            inserted => inserted.map(drop).map_err(SyncError::from),
+        }
+    }
+
     /// Destroys object `key` of type `O`, whose record is gone, if the
     /// backend holds it; a failure is logged, since the record is gone
     /// already.
@@ -912,7 +931,7 @@ impl JmapExt {
                 if left && let Some(members) = &mut chat.members {
                     members.retain(|m| m.id != self.account);
                 }
-                self.inner.insert_object(&self.account, chat).await?;
+                self.insert_unshown(chat).await?;
                 return Ok(());
             }
             // A Chat a client is destroying.
@@ -997,7 +1016,7 @@ impl JmapExt {
                     .new_message(&message)
                     .map_err(SyncError::Store)?;
                 jmap.delivery_state = delivery_state(message.delivery);
-                self.inner.insert_object(&self.account, jmap).await?;
+                self.insert_unshown(jmap).await?;
             }
             // A Message a client is destroying.
             None => {}
@@ -1057,7 +1076,7 @@ impl JmapExt {
                     )));
                 }
                 let chat_ban = self.render(&store.state()).new_ban(&ban, now());
-                self.inner.insert_object(&self.account, chat_ban).await?;
+                self.insert_unshown(chat_ban).await?;
             }
             (None, Some(_)) => {
                 self.inner
@@ -1076,6 +1095,9 @@ mod tests {
     use mimid_agent_store::notice;
     use mimid_agent_store::record::{Message as MessageRecord, NoticeKind, Sender};
 
+    use jmap_chat_types::ChatBan;
+    use jmap_server::Id;
+
     use super::message_content;
 
     const ALICE: &str = "mimi://a.example/u/alice";
@@ -1084,6 +1106,49 @@ mod tests {
     const SCID: &str = "QmPinnedScid";
     const NEW_SCID: &str = "QmPresentedScid";
     const FINGERPRINT: &str = "123456789012345678901234567890";
+
+    /// A save that is not a JMAP write's own can take the write's
+    /// changes between the write hook's record and its object
+    /// ([`crate::AgentChat::insert_shown`]): the save then finds no
+    /// object, and by the time it stores one the hook has. The hook's
+    /// object stays, and the save goes on to the rest of its changes,
+    /// where it used to fail and leave them unshown: the system Chat's
+    /// answer to a request, here (bead mimid-hehk.307).
+    #[tokio::test]
+    async fn an_object_a_write_hook_stored_since_the_save_looked_is_kept() {
+        let inner = jmap_chat_server::memory::MemoryBackend::new();
+        let account = Id::from("A1");
+        inner.register_account(&account);
+        let ext = crate::persist::JmapExt {
+            inner,
+            account,
+            user: ALICE.to_owned(),
+        };
+        let ban = |reason: &str| {
+            let mut ban = ChatBan::new(
+                Id::from("B1"),
+                Id::from("R1"),
+                Id::from("P1"),
+                Id::from("P2"),
+                super::now(),
+            );
+            ban.reason = Some(reason.to_owned());
+            ban
+        };
+        assert!(
+            ext.stored::<ChatBan>(&Id::from("B1"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        ext.inner
+            .insert_object(&ext.account, ban("the hook's"))
+            .await
+            .unwrap();
+        ext.insert_unshown(ban("the save's")).await.unwrap();
+        let kept = ext.stored::<ChatBan>(&Id::from("B1")).await.unwrap();
+        assert_eq!(kept.unwrap().reason.as_deref(), Some("the hook's"));
+    }
 
     /// A notice of the agent's as the store keeps it: `text` from
     /// `mimid_agent_store::notice`, `kind` what it says.
