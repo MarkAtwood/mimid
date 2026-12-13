@@ -249,6 +249,16 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
         said[0].starts_with("accepted alice-a-cr3p without a did:webvh identity"),
         "{said:?}"
     );
+    // The command saves before it answers, so its notice follows the
+    // answer at once rather than with some later sync (bead
+    // mimid-hehk.327): `ask` reads it among these lines, and no later
+    // answer starts with it.
+    assert!(
+        said.iter().any(|l| l.starts_with(&format!(
+            "Security warning from your mimid agent: you accepted {ALICE} without"
+        ))),
+        "{said:?}"
+    );
 
     // A device by its fingerprint's first group.
     common::until_store("the basic device's record", &bob.store, |s| {
@@ -274,9 +284,15 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     .await;
     assert_eq!(
         said,
-        [format!(
-            "verified the device of alice-a-cr3p with fingerprint {basic_print}"
-        )]
+        [
+            format!("verified the device of alice-a-cr3p with fingerprint {basic_print}"),
+            format!(
+                "Notice from your mimid agent: you verified the device of {ALICE} with \
+                 fingerprint {} ....",
+                basic_print.first_group()
+            ),
+        ],
+        "the answer, then the notice its save published"
     );
     basic.send_text(&two, "basic again").await.unwrap();
     let again = line_of(&mut irc, "basic again").await;

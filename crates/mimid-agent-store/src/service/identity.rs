@@ -47,6 +47,12 @@
 //! takes a confirm word after its warning instead (decision
 //! mimid-1wgh.210, "allowed with a warning").
 //!
+//! `verify`, `unverify` and `accept` save the store once the store
+//! has done what they asked ([`Store::save`]): the notice each stores
+//! and the records it changed are published then, so a front end shows
+//! the notice right after the answer instead of with the next sync's
+//! save, which nothing may start soon (bead mimid-hehk.327).
+//!
 //! # Limitations
 //!
 //! - `devices` with no user lists the clients the provider binds to the
@@ -627,7 +633,9 @@ pub async fn verify_command<C: Caller + Send>(caller: &mut C, name: &str, rest: 
                 ));
                 return;
             }
-            match store.verify_person(&user, &comparison.scid).await {
+            let verified = store.verify_person(&user, &comparison.scid).await;
+            save(caller, &store).await;
+            match verified {
                 Ok(changed) => {
                     let what = if changed {
                         "verified"
@@ -669,7 +677,9 @@ pub async fn verify_command<C: Caller + Send>(caller: &mut C, name: &str, rest: 
                 .and_then(|f| f.get(..GROUP_DIGITS))
                 .unwrap_or_default()
                 .to_owned();
-            match store.verify_client(&client.key).await {
+            let verified = store.verify_client(&client.key).await;
+            save(caller, &store).await;
+            match verified {
                 Ok(true) => caller.say(&format!(
                     "verified the device of {nick} with fingerprint {}",
                     client.fingerprint.as_deref().map_or(group, grouped)
@@ -692,7 +702,9 @@ pub async fn unverify_command<C: Caller + Send>(caller: &mut C, name: &str, rest
     let contact = normalized_uri(&user).into_owned();
     let nick = caller.handle(&user);
     if rest.is_empty() {
-        if store.unverify_person(&user).await {
+        let unverified = store.unverify_person(&user).await;
+        save(caller, &store).await;
+        if unverified {
             caller.say(&format!("{nick}'s identity is no longer verified"));
         } else {
             caller.say(&format!(
@@ -705,7 +717,9 @@ pub async fn unverify_command<C: Caller + Send>(caller: &mut C, name: &str, rest
     let Some(client) = device_named(caller, &store, &contact, &nick, rest) else {
         return;
     };
-    match store.unverify_client(&client.key).await {
+    let unverified = store.unverify_client(&client.key).await;
+    save(caller, &store).await;
+    match unverified {
         Ok(true) => caller.say(&format!(
             "the device of {nick} with fingerprint {} ... is no longer verified",
             rest.concat()
@@ -715,6 +729,14 @@ pub async fn unverify_command<C: Caller + Send>(caller: &mut C, name: &str, rest
             rest.concat()
         )),
         Err(error) => caller.say(&format!("unverify {nick} failed: {error}")),
+    }
+}
+
+/// Saves the store after one of the commands here changed it, saying so
+/// if it fails.
+async fn save<C: Caller + Send>(caller: &mut C, store: &Store) {
+    if let Err(error) = store.save().await {
+        caller.say(&format!("  saving failed: {error}"));
     }
 }
 
@@ -752,7 +774,9 @@ pub async fn accept_identity<C: Caller + Send>(caller: &mut C, name: &str, rest:
         ["basic", "confirm", ..] => None,
         [scid, ..] => Some(*scid),
     };
-    match store.accept_identity(&user, scid).await {
+    let accepted = store.accept_identity(&user, scid).await;
+    save(caller, &store).await;
+    match accepted {
         Ok(accepted) if accepted.is_downgrade() => {
             caller.say(&format!(
                 "accepted {nick} without a did:webvh identity: the pin is removed"
