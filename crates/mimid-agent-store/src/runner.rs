@@ -29,7 +29,10 @@
 //! - The expiry loop deletes messages at their expiry
 //!   ([`Store::expire_now`]): at once, then at each next deadline, when a
 //!   nearer one may have come ([`Store::expiry_wanted`]), and at least
-//!   every [`EXPIRY_RECHECK`].
+//!   every [`EXPIRY_RECHECK`]. It also sweeps the blob store of files
+//!   nothing names that are past an upload's hour
+//!   ([`Store::sweep_blobs`]): when it starts, so a crash's leftovers go
+//!   at the next start, and then every [`SWEEP_INTERVAL`].
 //! - With the live stream ([`RunnerOptions::stream_wake`]), each
 //!   `Deliver`, `Position` or `Changed` wakes the sync loop, and so does
 //!   each reconnection delay as it runs out while the stream is down
@@ -75,6 +78,15 @@ use crate::{Store, SyncError, SyncReport};
 /// The longest the expiry loop sleeps without looking again, so a clock
 /// set forward is noticed. INVENTED VALUE, NOT FROM SPEC.
 pub const EXPIRY_RECHECK: Duration = Duration::from_secs(60);
+
+/// How often the expiry loop sweeps the blob store
+/// ([`Store::sweep_blobs`]): a quarter of the hour an unreferenced upload
+/// is kept ([`crate::blobs::MIN_UNREFERENCED_AGE`]), so a file nothing
+/// names is gone at most a quarter past its hour, while the sweep, which
+/// lists the directory and reads every record, runs four times an hour.
+/// Derived from that hour; the quarter is INVENTED, NOT FROM SPEC.
+pub const SWEEP_INTERVAL: Duration =
+    Duration::from_secs(crate::blobs::MIN_UNREFERENCED_AGE.as_secs() / 4);
 
 /// The rounds of a [`Runner`]'s sync loop so far, as
 /// [`Store::sync_rounds`] publishes them at the end of each: its sync,
@@ -658,7 +670,26 @@ async fn sync_loop(
 /// The expiry loop (module documentation).
 async fn expiry_loop(store: Arc<Store>, mut stop: watch::Receiver<bool>) {
     let wanted = Arc::clone(store.expiry_wanted());
+    let mut next_sweep = tokio::time::Instant::now();
     loop {
+        if tokio::time::Instant::now() >= next_sweep {
+            next_sweep += SWEEP_INTERVAL;
+            // Lists the directory and reads every record: off the
+            // runtime's threads.
+            let sweeping = Arc::clone(&store);
+            let swept = tokio::task::spawn_blocking(move || {
+                sweeping.sweep_blobs(std::time::SystemTime::now())
+            })
+            .await
+            .unwrap_or(0);
+            if swept > 0 {
+                tracing::info!(
+                    name: "agent_blobs_swept",
+                    count = swept,
+                    "blob files nothing names were deleted"
+                );
+            }
+        }
         match store.expire_now().await {
             Ok(0) => {}
             Ok(count) => tracing::info!(
@@ -676,6 +707,7 @@ async fn expiry_loop(store: Arc<Store>, mut stop: watch::Receiver<bool>) {
             let now = crate::sync::now_ms();
             Duration::from_millis(at.saturating_sub(now)).min(EXPIRY_RECHECK)
         });
+        let wait = wait.min(next_sweep.saturating_duration_since(tokio::time::Instant::now()));
         tokio::select! {
             () = stopped(&mut stop) => return,
             () = tokio::time::sleep(wait) => {}

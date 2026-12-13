@@ -345,10 +345,12 @@ impl State {
     /// a [`Tombstone`] for its first version and each alias, of the next
     /// [`State::tombstone_generation`], so that the journal delivering it
     /// again, after a crash or a failed save, does not store it again
-    /// ([`State::is_deleted`]). Returns the message, or `None` if there is
-    /// none.
+    /// ([`State::is_deleted`]). Its attachments waiting for a retry go
+    /// too, so no fetch stores a file for it after (bead mimid-hehk.291).
+    /// Returns the message, or `None` if there is none.
     pub fn delete_message(&mut self, key: &str) -> Option<Message> {
         let message = self.messages.remove(key)?;
+        self.pending_attachments.retain(|p| p.message != key);
         self.tombstone_generation = self.tombstone_generation.saturating_add(1);
         let generation = self.tombstone_generation;
         let references = reference_of(&message.sender_msg_id)
@@ -373,13 +375,11 @@ impl State {
     }
 
     /// Deletes message `key` at its expiry ([`crate::expiry`]): as
-    /// [`State::delete_message`], with its tombstones, and with its
-    /// attachments waiting for a retry. Returns the message, or `None` if
-    /// there is none.
+    /// [`State::delete_message`], with its tombstones and its attachments
+    /// waiting for a retry. Returns the message, or `None` if there is
+    /// none.
     pub fn expire_message(&mut self, key: &str) -> Option<Message> {
-        let message = self.delete_message(key)?;
-        self.pending_attachments.retain(|p| p.message != key);
-        Some(message)
+        self.delete_message(key)
     }
 
     /// Edits message `key` to `body` of `body_type` at `at`, in

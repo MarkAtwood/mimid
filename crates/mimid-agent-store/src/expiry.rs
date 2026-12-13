@@ -55,7 +55,8 @@
 //! - [`crate::Store::next_expiry`] and [`crate::Store::expire_due`] walk
 //!   every message.
 //! - Deleted blobs go after the save; a crash between the two leaves them
-//!   to the blob store's quota, which evicts unreferenced blobs.
+//!   to the blob store's sweep ([`crate::Store::sweep_blobs`]), an hour
+//!   after they were stored at the earliest.
 //! - What a front end showed before the deletion stays on the user's
 //!   screen: an IRC client keeps its lines.
 //! - With `[self_room] share_reads` off on either device (the default),
@@ -71,8 +72,6 @@
 //! - A message with both `burnOnRead` and `expiresAfterReadSeconds` and
 //!   no sender's time is sent as `[true, 0]` alone: burn wins at the
 //!   receiver, which sees no `expiresAfterReadSeconds`.
-
-use std::collections::BTreeSet;
 
 use mimi_content::{Expiration, ExtensionKey, MimiContent, RawValue};
 use mimid_agent_core::ContentOptions;
@@ -404,8 +403,10 @@ impl Store {
             return false;
         };
         self.record([Change::MessageExpired(key.to_owned())]);
-        let blobs: BTreeSet<String> = message.attachments.into_iter().map(|a| a.blob_id).collect();
-        self.delete_blobs_of_expired(blobs);
+        self.drop_blobs(
+            crate::store::blobs_of(&message.attachments),
+            std::time::SystemTime::now(),
+        );
         true
     }
 

@@ -107,7 +107,7 @@ use crate::record::{
 };
 use crate::self_state::codec::{Block, Contact, Op};
 use crate::state::RemovedRoom;
-use crate::store::Store;
+use crate::store::{Store, blobs_of};
 use crate::sync::{MAX_ALIASES, RoomRoles, now_ms};
 
 pub mod identity;
@@ -2224,6 +2224,10 @@ impl Store {
     /// loses its content at the hub's acceptance time
     /// ([`crate::State::retract_message`]) and takes the retraction's ID as
     /// an alias. That the user sent the message is the caller's to check.
+    /// Its attachments' blobs go after the next save that writes, if
+    /// nothing names them then (`Store::drop_blobs`; bead
+    /// mimid-hehk.291); a retraction the agent queued keeps them until
+    /// it is sent, and the sweep takes them after ([`Store::sweep_blobs`]).
     ///
     /// # Errors
     ///
@@ -2237,9 +2241,13 @@ impl Store {
                 .send_retraction(&uri, &first, self.silent_edits())
                 .await,
         )?;
-        let retracted = {
+        let (retracted, taken) = {
             let mut state = self.state();
             let before = state.messages.get(key).map(Content::of);
+            let taken = before
+                .as_ref()
+                .map(|b| blobs_of(&b.attachments))
+                .unwrap_or_default();
             state.retract_message(key, sent.accepted_at);
             if let Some(before) = before {
                 sent.keep(&mut state, key, || Undo::Retraction {
@@ -2247,9 +2255,13 @@ impl Store {
                 });
             }
             state.add_alias(key, &sent.message_id);
-            state.messages.get(key).cloned()
+            (state.messages.get(key).cloned(), taken)
         };
         drop(agent);
+        // Gone everywhere, as at an expiry: the user's uploads too. A
+        // queued retraction still names them (`Store::blobs_in_use`), so
+        // they stay until the sweep (bead mimid-hehk.291).
+        self.drop_blobs(taken, std::time::SystemTime::now());
         Ok((self.changed_message(key, retracted)?, sent.outcome()))
     }
 
@@ -2385,10 +2397,23 @@ impl Store {
 
     /// Deletes message `key` here, in every front end, with a tombstone
     /// so the journal does not bring it back ([`crate::State::delete_message`]);
-    /// nothing is sent.
+    /// nothing is sent. Its attachments' blobs go after the next save
+    /// that writes, if nothing names them then (`Store::drop_blobs`;
+    /// bead mimid-hehk.291), except that the user's own message's are the
+    /// user's uploads, which go only if last stored or sent at least
+    /// [`MIN_UNREFERENCED_AGE`] ago, as [`Store::delete_blobs`] says; the
+    /// sweep takes them later ([`Store::sweep_blobs`]).
     pub fn delete_message(&self, key: &str) -> Option<Message> {
         let message = self.state().delete_message(key)?;
         self.record([Change::MessageDeleted(key.to_owned())]);
+        let now = std::time::SystemTime::now();
+        let stored_by = if message.sender == Sender::User(self.user.clone()) {
+            now.checked_sub(MIN_UNREFERENCED_AGE)
+                .unwrap_or(std::time::UNIX_EPOCH)
+        } else {
+            now
+        };
+        self.drop_blobs(blobs_of(&message.attachments), stored_by);
         Some(message)
     }
 

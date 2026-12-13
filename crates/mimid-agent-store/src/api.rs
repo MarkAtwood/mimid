@@ -141,6 +141,10 @@ pub enum BlobAccessError {
     /// The blob store's own error.
     #[error(transparent)]
     Blob(#[from] BlobError),
+    /// What is in use could not be read, so an upload could not be held
+    /// to the quota of unreferenced blobs ([`crate::Store::put_blob`]).
+    #[error("the blobs in use could not be read")]
+    InUse(#[source] FileError),
     /// Over the front-end socket: the agent refused or could not be
     /// asked, or what it gave does not match its id.
     #[error(transparent)]

@@ -141,6 +141,21 @@ save has written the records that name it (bead mimid-hehk.66);
 `mimid-agent users remove`, in a process of its own, cannot see the
 holds and spares any file younger than `MIN_UNREFERENCED_AGE` instead.
 
+Every blob file ends (bead mimid-hehk.291). A message deleted here, at
+its expiry or by a retraction, and a retry's fetch for a message deleted
+meanwhile, leave its blobs to the save after it, which deletes those no
+user's rows or holds name (`Store::drop_blobs`); the user's own upload
+in a message deleted here keeps its hour, as in a deleted chat. A
+queued retraction names what it took until it is sent, to give back on
+a refusal. The rest (a crash between a save and its deletions, an
+upload never sent, a sent retraction's files) the sweep deletes:
+`Store::sweep_blobs`, in each running user's expiry loop when it starts
+and every quarter hour, deletes every file nothing names that is older
+than `MIN_UNREFERENCED_AGE`, and a write's temporary file as old. Every
+upload but JMAP's (`BlobPut`, IRC's DCC, the drive) goes through
+`Store::put_blob`, under the quota of unreferenced blobs as JMAP's
+upload is.
+
 The directory is shared, but reading a blob is not: a blob's id is the
 SHA-256 of its content, so a read by id that only checked the file
 would let one user fetch another's file whose id leaked, or learn

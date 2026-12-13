@@ -1820,6 +1820,13 @@ async fn blob_put(ctx: &Ctx, upload: Option<u64>, data: Vec<u8>, last: bool) -> 
             }
             .to_payload(),
         )),
+        // The quota of unreferenced blobs, as JMAP's upload answers 403
+        // (bead mimid-hehk.291).
+        Err(
+            e @ mimid_agent_store::api::BlobAccessError::Blob(
+                mimid_agent_store::blobs::BlobError::OverQuota,
+            ),
+        ) => Err(refused(ErrorCode::Forbidden, e.to_string())),
         Err(e) => Err(refused(ErrorCode::ServerFail, e.to_string())),
     }
 }

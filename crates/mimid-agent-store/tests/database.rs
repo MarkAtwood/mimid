@@ -319,10 +319,11 @@ fn a_save_writes_only_what_changed() {
 
     state.messages.get_mut("M2").unwrap().body = "changed".to_owned();
     assert_eq!(db.save(&state).unwrap(), 1);
-    // A local delete: the message row goes, two tombstone rows come (its
-    // first version and its alias), and the tombstone generation moves.
+    // A local delete: the message row goes with its pending attachment
+    // (bead mimid-hehk.291), two tombstone rows come (its first version
+    // and its alias), and the tombstone generation moves.
     state.delete_message("M1").unwrap();
-    assert_eq!(db.save(&state).unwrap(), 4);
+    assert_eq!(db.save(&state).unwrap(), 5);
     state.clear_message_tombstones(state.tombstone_generation);
     assert_eq!(db.save(&state).unwrap(), 3, "three message tombstones go");
     drop(db);

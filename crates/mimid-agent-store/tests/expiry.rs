@@ -29,7 +29,7 @@ use std::time::Duration;
 use mimi_content::Expiration;
 use mimid_agent_core::{Agent, AgentConfig, ContentOptions, FailPoint};
 use mimid_agent_store::action::OutgoingFile;
-use mimid_agent_store::blobs::BlobStore;
+use mimid_agent_store::blobs::{BlobStore, MIN_UNREFERENCED_AGE};
 use mimid_agent_store::content::BodyType;
 use mimid_agent_store::expiry::ExpiryError;
 use mimid_agent_store::record::{Key, MessageExpiry, Tombstone};
@@ -923,4 +923,128 @@ async fn deletions_survive_a_restart_and_a_failed_save() {
     let (bob, _saves) = open(&server, BOB, dir.path()).await;
     assert_eq!(key_of(&bob, "later"), None);
     assert_eq!(rows_with(&bob, "later"), 0);
+}
+
+/// Sends `text` from alice with an attachment of `content`, saved, and
+/// waits until bob stored it: alice's key and upload, bob's key and blob.
+async fn send_file(pair: &Pair, text: &str, content: &[u8]) -> (Key, String, Key, String) {
+    let upload = pair.alice.put_blob(content).unwrap().id.to_string();
+    let key_a = pair.alice.new_key();
+    pair.alice
+        .send_with(
+            key_a.clone(),
+            &pair.room_a,
+            text,
+            &[OutgoingFile::new(&upload, "text/plain", "a.txt")],
+            MessageExpiry::default(),
+        )
+        .await
+        .unwrap();
+    pair.alice.save().await.unwrap();
+    let key_b = sync_until_stored(&pair.bob, &pair.changes, text).await;
+    let received = pair.bob.state().messages[&key_b].attachments[0]
+        .blob_id
+        .clone();
+    assert!(pair.bob.blobs().unwrap().get(&received).unwrap().is_some());
+    (key_a, upload, key_b, received)
+}
+
+/// Whether `store`'s blob store has blob `id`.
+fn has_blob(store: &Store, id: &str) -> bool {
+    store.blobs().unwrap().info(id).unwrap().is_some()
+}
+
+/// Bead mimid-hehk.291 (regression): a retraction emptied the message's
+/// attachments and left their files in the blob store for good. Now the
+/// save after it deletes them, at the sender, whose upload the message
+/// was sent in, and at the receiver, when the retraction arrives.
+#[tokio::test]
+async fn a_retracted_messages_attachment_blob_goes_after_the_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    let (key_a, upload, key_b, received) = send_file(&pair, "retracted", b"taken back").await;
+    let kept = send_file(&pair, "kept", b"stays").await;
+
+    pair.alice.retract(&key_a).await.unwrap();
+    pair.alice.save().await.unwrap();
+    assert!(!has_blob(&pair.alice, &upload), "the sender's file stayed");
+
+    let mut watch = pair.changes.watch(&pair.bob);
+    watch
+        .until("bob to apply the retraction", async || {
+            pair.bob.sync().await.unwrap();
+            match pair.bob.state().messages[&key_b].deleted {
+                Some(_) => common::Outcome::Ready(()),
+                None => common::Outcome::Waiting,
+            }
+        })
+        .await;
+    assert!(
+        !has_blob(&pair.bob, &received),
+        "the receiver's file stayed"
+    );
+    assert!(has_blob(&pair.alice, &kept.1) && has_blob(&pair.bob, &kept.3));
+}
+
+/// Bead mimid-hehk.291 (regression): a message deleted here left its
+/// attachments' files in the blob store for good. Now the save after
+/// the deletion deletes a received one; the user's own upload stays its
+/// hour (RFC 8620 §6), as a deleted chat's does, for the sweep.
+#[tokio::test]
+async fn a_deleted_messages_attachment_blob_goes_after_the_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    let (key_a, upload, key_b, received) = send_file(&pair, "deleted", b"deleted here").await;
+
+    assert!(pair.bob.delete_message(&key_b).is_some());
+    pair.bob.save().await.unwrap();
+    assert!(!has_blob(&pair.bob, &received), "the received file stayed");
+
+    assert!(pair.alice.delete_message(&key_a).is_some());
+    pair.alice.save().await.unwrap();
+    assert!(has_blob(&pair.alice, &upload), "an upload keeps its hour");
+}
+
+/// Sets the time of blob `id`'s file in the blob directory `blobs` to
+/// `ago` before now: how old the sweep finds it, without waiting.
+fn age_blob(blobs: &Path, id: &str, ago: Duration) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(blobs.join(id))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() - ago)
+        .unwrap();
+}
+
+/// Bead mimid-hehk.291 (regression): a file no record names (a crash's
+/// leftover, an upload never sent) stayed until an upload needed room.
+/// The sweep deletes it once it is older than the hour an upload is
+/// kept (RFC 8620 §6), and keeps a younger upload and a file a record
+/// names however old.
+#[tokio::test]
+async fn the_sweep_deletes_old_files_nothing_names_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    let (_, _, _, received) = send_file(&pair, "named", b"named by a record").await;
+    let orphan = pair
+        .bob
+        .blobs()
+        .unwrap()
+        .put(b"left behind")
+        .unwrap()
+        .id
+        .to_string();
+    let fresh = pair.bob.put_blob(b"just uploaded").unwrap().id.to_string();
+    let hour_and_a_bit = MIN_UNREFERENCED_AGE + Duration::from_secs(60);
+    let blobs = dir.path().join("bob-blobs");
+    age_blob(&blobs, &orphan, hour_and_a_bit);
+    age_blob(&blobs, &received, hour_and_a_bit);
+
+    assert_eq!(pair.bob.sweep_blobs(std::time::SystemTime::now()), 1);
+    assert!(!has_blob(&pair.bob, &orphan), "the old orphan stayed");
+    assert!(has_blob(&pair.bob, &fresh), "the fresh upload went");
+    assert!(has_blob(&pair.bob, &received), "the named file went");
 }
