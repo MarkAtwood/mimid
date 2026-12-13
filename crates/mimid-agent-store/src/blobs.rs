@@ -33,7 +33,18 @@
 //! than [`MIN_UNREFERENCED_AGE`] (docs/design/agent-frontends.md §7.9),
 //! and except a blob a sync has fetched that no saved record names yet:
 //! the sync holds it as in use until its save, for every store in the
-//! process that opens this directory (bead mimid-hehk.66).
+//! process that opens this directory (bead mimid-hehk.66). So are those
+//! of a message deleted, expired or retracted, after the save that
+//! writes it (`Store::drop_blobs`, bead mimid-hehk.291).
+//!
+//! Whatever is left, no record naming it, goes at the next sweep
+//! ([`BlobStore::sweep`], through [`crate::Store::sweep_blobs`], which the
+//! runner calls when it starts and every
+//! [`crate::runner::SWEEP_INTERVAL`]): every unreferenced blob and every
+//! temporary file at least [`MIN_UNREFERENCED_AGE`] old. Uploads go
+//! through [`BlobStore::put_upload`] and its quota (JMAP's, and
+//! [`crate::Store::put_blob`] for every other front end); [`BlobStore::put`]
+//! is for a blob a record names at once.
 //!
 //! The store knows no users: [`BlobStore::get`] and [`BlobStore::info`]
 //! answer for any blob in the directory, which every user of the agent
@@ -42,8 +53,16 @@
 //!
 //! # Limitations
 //!
-//! - Other unreferenced blobs are deleted only when an upload needs room:
-//!   there is no sweep, so they stay on disk up to the quota.
+//! - An unreferenced blob younger than [`MIN_UNREFERENCED_AGE`] is kept
+//!   (RFC 8620 §6's hour), so within the hour the quota bounds the
+//!   uploads but not a received attachment of a message deleted at once,
+//!   which the save after it deletes. One user's uploads can fill the
+//!   quota for all (bead mimid-hehk.292).
+//! - A sweep lists the directory and reads every record, and runs every
+//!   [`crate::runner::SWEEP_INTERVAL`] only, so a leftover lasts up to
+//!   its hour and that much more. Each user's store opens the directory
+//!   with a lock of its own, so a sweep can race another user's touch of
+//!   an old blob it is about to send, which then fails as not found.
 //! - Referenced blobs (received attachments and those of kept Messages)
 //!   have no quota.
 //! - Each upload lists the directory, and the caller reads every stored
@@ -503,6 +522,11 @@ impl BlobStore {
     /// The stored blobs whose ids are not in `referenced`. Temporary files
     /// and anything else that is not named by a blob id are left out.
     fn unreferenced(&self, referenced: &BTreeSet<String>) -> Result<Vec<Unreferenced>, BlobError> {
+        self.files(|name| digest_of(name).is_some() && !referenced.contains(name))
+    }
+
+    /// The files in the directory whose names `wanted` takes.
+    fn files(&self, wanted: impl Fn(&str) -> bool) -> Result<Vec<Unreferenced>, BlobError> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&self.dir).map_err(io(&self.dir, "list"))? {
             let entry = entry.map_err(io(&self.dir, "list"))?;
@@ -510,7 +534,7 @@ impl BlobStore {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if digest_of(name).is_none() || referenced.contains(name) {
+            if !wanted(name) {
                 continue;
             }
             let path = entry.path();
@@ -530,6 +554,48 @@ impl BlobStore {
             });
         }
         Ok(found)
+    }
+
+    /// Deletes every blob not in `referenced` whose time is at least
+    /// [`MIN_UNREFERENCED_AGE`] before `now`, and every temporary file of
+    /// a write as old (one a crash left): what no record names any more
+    /// and no upload's hour keeps (bead mimid-hehk.291). `referenced` is
+    /// every blob id in use (`Store::blobs_in_use`). Returns how many
+    /// files it deleted.
+    ///
+    /// Done under the lock, so a blob stored, uploaded or touched
+    /// meanwhile is either seen young or stored again after.
+    ///
+    /// # Errors
+    ///
+    /// [`BlobError::Io`] if the directory cannot be listed or a file
+    /// inspected or deleted; what was deleted before stays deleted.
+    pub fn sweep(
+        &self,
+        referenced: &BTreeSet<String>,
+        now: SystemTime,
+    ) -> Result<usize, BlobError> {
+        let _writing = self.lock();
+        let unnamed = |name: &str| {
+            let blob = digest_of(name).is_some() && !referenced.contains(name);
+            let temporary = name.starts_with('.') && name.ends_with(".tmp");
+            blob || temporary
+        };
+        let mut swept = 0;
+        for file in self.files(unnamed)? {
+            let old = now
+                .duration_since(file.modified)
+                .is_ok_and(|age| age >= MIN_UNREFERENCED_AGE);
+            if !old {
+                continue;
+            }
+            match std::fs::remove_file(&file.path) {
+                Ok(()) => swept += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io(&file.path, "delete")(e)),
+            }
+        }
+        Ok(swept)
     }
 
     /// Writes `content` (or finds it already written) and sets its time
@@ -1007,6 +1073,35 @@ mod tests {
         ));
         assert!(has(&store, &old));
         assert!(has(&store, &young));
+    }
+
+    /// Bead mimid-hehk.291: the sweep deletes what nothing names once
+    /// it is older than an upload's hour (RFC 8620 §6), a crash's
+    /// temporary file too, and keeps a younger blob, a referenced one
+    /// however old, and a file that is neither a blob nor a temporary.
+    #[test]
+    fn the_sweep_deletes_only_old_unreferenced_files() {
+        let (dir, store) = store();
+        let none = BTreeSet::new();
+        let orphan = store.put_upload(b"orphan", &none, t0()).unwrap();
+        let named = store.put_upload(b"named", &none, t0()).unwrap();
+        let fresh = store.put_upload(b"fresh", &none, t0() + mins(61)).unwrap();
+        let blobs = dir.path().join("blobs");
+        let leftover = blobs.join(format!(".{}.1.0.tmp", orphan.id));
+        let other = blobs.join("not-a-blob");
+        for path in [&leftover, &other] {
+            std::fs::write(path, b"x").unwrap();
+            set_modified(path, t0()).unwrap();
+        }
+        let referenced = BTreeSet::from([named.id.to_string()]);
+        let hour = t0() + MIN_UNREFERENCED_AGE;
+
+        let before = hour - Duration::from_secs(1);
+        assert_eq!(store.sweep(&referenced, before).unwrap(), 0);
+        assert_eq!(store.sweep(&referenced, hour).unwrap(), 2);
+        assert!(!has(&store, &orphan));
+        assert!(!leftover.exists());
+        assert!(has(&store, &named) && has(&store, &fresh) && other.exists());
     }
 
     #[test]

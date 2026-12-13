@@ -183,9 +183,11 @@ pub struct Store {
     // message names yet is the uploader's no more; the upgrade is a
     // per-user table, which needs a schema version.
     uploads: Mutex<BTreeMap<String, std::time::SystemTime>>,
-    /// The blobs of messages deleted at their expiry, with when, which go
-    /// after the next save that writes ([`crate::expiry`]).
-    expired_blobs: Mutex<Vec<(BTreeSet<String>, std::time::SystemTime)>>,
+    /// The blobs messages no longer name (deleted at their expiry or
+    /// here, retracted), each set with the time a blob must not have been
+    /// stored again since, which go after the next save that writes
+    /// (`Store::drop_blobs`).
+    dropped_blobs: Mutex<Vec<(BTreeSet<String>, std::time::SystemTime)>>,
     /// Wakes whatever waits for the next expiry
     /// ([`Store::expiry_wanted`]).
     pub(crate) expiry_wake: Arc<Notify>,
@@ -312,7 +314,7 @@ impl Store {
             wake: Arc::new(Notify::new()),
             rounds: tokio::sync::watch::Sender::new(crate::runner::SyncRound::default()),
             forgotten: Mutex::new(Vec::new()),
-            expired_blobs: Mutex::new(Vec::new()),
+            dropped_blobs: Mutex::new(Vec::new()),
             fetched: Mutex::new(Vec::new()),
             unsaved: Mutex::new(Vec::new()),
             uploads: Mutex::new(BTreeMap::new()),
@@ -432,8 +434,9 @@ impl Store {
     ///    save that succeeds writes them;
     /// 4. after a write that succeeded (or with no database), the blobs of
     ///    rooms deleted since ([`Store::forget_room`]) that nothing names
-    ///    any more are deleted ([`Store::delete_blobs`]); a failure is
-    ///    logged.
+    ///    any more are deleted ([`Store::delete_blobs`]), and so are
+    ///    those of messages deleted or retracted since
+    ///    (`Store::drop_blobs`); a failure is logged.
     ///
     /// The store's write methods ([`crate::action`]) do not save: the
     /// front end that called one shows the result, then saves.
@@ -501,7 +504,7 @@ impl Store {
         if result.is_ok() {
             drop(unsaved);
             self.delete_forgotten_blobs();
-            self.delete_expired_blobs();
+            self.delete_dropped_blobs();
         } else {
             lock(&self.unsaved).extend(unsaved);
         }
@@ -577,55 +580,78 @@ impl Store {
         lock(&self.unsaved).extend(fetched);
     }
 
-    /// Keeps `blobs`, those of messages deleted at their expiry now, for
-    /// deletion after the next save that writes.
-    pub(crate) fn delete_blobs_of_expired(&self, blobs: BTreeSet<String>) {
+    /// Keeps `blobs`, those a message named until now (deleted at its
+    /// expiry or here, retracted, or a retry's fetch for a message gone),
+    /// for deletion after the next save that writes, unless something
+    /// still names them then or one was stored again after `stored_by`
+    /// (bead mimid-hehk.291).
+    pub(crate) fn drop_blobs(&self, blobs: BTreeSet<String>, stored_by: std::time::SystemTime) {
         if blobs.is_empty() {
             return;
         }
-        self.expired_blobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((blobs, std::time::SystemTime::now()));
+        lock(&self.dropped_blobs).push((blobs, stored_by));
     }
 
-    /// Deletes the blobs of the messages deleted at their expiry since the
-    /// last save that wrote, unless something still names them or they
-    /// were stored again since (draft-atwood-jmap-chat-00 §Message
+    /// Deletes the blobs [`Store::drop_blobs`] kept since the last save
+    /// that wrote, unless something still names them or they were stored
+    /// again since (for an expiry, draft-atwood-jmap-chat-00 §Message
     /// `senderExpiresAt`: "After hard deletion, stored attachment blobs
-    /// referenced by the message SHOULD also be purged"). The user's own
-    /// uploads go too: the message they were sent in is gone everywhere.
-    fn delete_expired_blobs(&self) {
-        let expired = std::mem::take(
-            &mut *self
-                .expired_blobs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        let Some(blobs) = self.blobs.get().filter(|_| !expired.is_empty()) else {
+    /// referenced by the message SHOULD also be purged").
+    fn delete_dropped_blobs(&self) {
+        let dropped = std::mem::take(&mut *lock(&self.dropped_blobs));
+        let Some(blobs) = self.blobs.get().filter(|_| !dropped.is_empty()) else {
             return;
         };
         let in_use = match self.blobs_in_use() {
             Ok(in_use) => in_use,
             Err(error) => {
                 tracing::error!(
-                    name: "agent_expired_blob_not_deleted",
+                    name: "agent_dropped_blob_not_deleted",
                     error = &error as &dyn std::error::Error,
-                    "the attachments of expired messages were not deleted: what is in use \
-                     could not be read"
+                    "the attachments of deleted or retracted messages were not deleted: what \
+                     is in use could not be read"
                 );
                 return;
             }
         };
-        for (ids, at) in &expired {
+        for (ids, stored_by) in &dropped {
             for id in ids {
-                if let Err(error) = blobs.delete_if_unreferenced(id, &in_use, *at) {
+                if let Err(error) = blobs.delete_if_unreferenced(id, &in_use, *stored_by) {
                     tracing::error!(
-                        name: "agent_expired_blob_not_deleted",
+                        name: "agent_dropped_blob_not_deleted",
                         error = &error as &dyn std::error::Error,
-                        "an attachment of an expired message was not deleted"
+                        "an attachment of a deleted or retracted message was not deleted"
                     );
                 }
+            }
+        }
+    }
+
+    /// Deletes every file in the blob store that nothing names
+    /// ([`Store::blobs_in_use`]) and that was stored at least
+    /// [`crate::blobs::MIN_UNREFERENCED_AGE`] before `now`
+    /// ([`BlobStore::sweep`]): what a crash between a save and its
+    /// deletions left, an upload never sent, a retraction's attachment
+    /// that was queued. Returns how many it deleted; a failure is logged
+    /// and counts none. The runner calls it when it starts and every
+    /// [`crate::runner::SWEEP_INTERVAL`] (bead mimid-hehk.291).
+    pub fn sweep_blobs(&self, now: std::time::SystemTime) -> usize {
+        let Some(blobs) = self.blobs.get() else {
+            return 0;
+        };
+        let swept = self
+            .blobs_in_use()
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+            .and_then(|in_use| blobs.sweep(&in_use, now).map_err(|e| Box::new(e) as _));
+        match swept {
+            Ok(swept) => swept,
+            Err(error) => {
+                tracing::error!(
+                    name: "agent_blob_sweep_failed",
+                    error = &*error,
+                    "the blob store was not swept; the next sweep tries again"
+                );
+                0
             }
         }
     }
@@ -843,7 +869,8 @@ impl Store {
     /// Every blob id a message's attachments name: the referenced blobs
     /// of the blob store's quota (decision mimid-1wgh.68). A deleted
     /// message names none, nor does a retracted one, whose attachments
-    /// are emptied. Attachments waiting for a retry name a URL, not a
+    /// are emptied, except while its retraction is queued, which keeps
+    /// them to give back on a refusal ([`crate::queued`]). Attachments waiting for a retry name a URL, not a
     /// blob. [`Store::blobs_in_use`] adds what the front ends' `ext`
     /// names.
     #[must_use]
@@ -897,14 +924,22 @@ impl Store {
         uploads.insert(id.to_owned(), now);
     }
 
-    /// Stores `content` in the blob store ([`BlobStore::put`]) as this
-    /// user's upload ([`Store::record_upload`]), and returns its id, size
-    /// and digest.
+    /// Stores `content` in the blob store as this user's upload
+    /// ([`BlobStore::put_upload`], under the quota of unreferenced blobs,
+    /// with what is in use now, [`Store::blobs_in_use`]; bead
+    /// mimid-hehk.291), records it ([`Store::record_upload`]), and
+    /// returns its id, size and digest. Every upload of a front end but
+    /// JMAP's comes here: the front-end socket's `BlobPut`, IRC's DCC, the
+    /// drive's attach.
     ///
     /// # Errors
     ///
     /// [`crate::api::BlobAccessError::NoBlobStore`] without a blob store,
-    /// and the blob store's own error.
+    /// [`crate::api::BlobAccessError::InUse`] if what is in use cannot be
+    /// read, and the blob store's own error, [`BlobError::OverQuota`]
+    /// among them.
+    ///
+    /// [`BlobError::OverQuota`]: crate::blobs::BlobError::OverQuota
     pub fn put_blob(
         &self,
         content: &[u8],
@@ -912,8 +947,12 @@ impl Store {
         let blobs = self
             .blobs()
             .ok_or(crate::api::BlobAccessError::NoBlobStore)?;
-        let info = blobs.put(content)?;
-        self.record_upload(info.id.as_ref(), std::time::SystemTime::now());
+        let in_use = self
+            .blobs_in_use()
+            .map_err(crate::api::BlobAccessError::InUse)?;
+        let now = std::time::SystemTime::now();
+        let info = blobs.put_upload(content, &in_use, now)?;
+        self.record_upload(info.id.as_ref(), now);
         Ok(info)
     }
 
@@ -1255,11 +1294,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The blob ids `attachments` name.
+pub(crate) fn blobs_of(attachments: &[crate::record::Attachment]) -> BTreeSet<String> {
+    attachments.iter().map(|a| a.blob_id.clone()).collect()
+}
+
 /// [`Store::referenced_blobs`] of `state`.
 fn referenced_blobs_of(state: &State) -> BTreeSet<String> {
+    // A queued retraction keeps what it took, to give back if the hub
+    // refuses it (crate::queued).
+    let queued = state.queued_changes.iter().filter_map(|q| match &q.undo {
+        crate::queued::Undo::Retraction { before } => Some(before.attachments.iter()),
+        _ => None,
+    });
     state
         .messages
         .values()
-        .flat_map(|m| m.attachments.iter().map(|a| a.blob_id.clone()))
+        .map(|m| m.attachments.iter())
+        .chain(queued)
+        .flatten()
+        .map(|a| a.blob_id.clone())
         .collect()
 }

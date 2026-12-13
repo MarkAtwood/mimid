@@ -165,7 +165,15 @@ impl Store {
         }
         match replacement {
             Replacement::Retraction => {
+                let taken = state
+                    .messages
+                    .get(&key)
+                    .map(|m| crate::store::blobs_of(&m.attachments))
+                    .unwrap_or_default();
                 state.retract_message(&key, at);
+                // Gone everywhere: its files go after the save (bead
+                // mimid-hehk.291).
+                self.drop_blobs(taken, std::time::SystemTime::now());
             }
             Replacement::Edit(text, body_type, attachments) => {
                 if attachments > 0 {

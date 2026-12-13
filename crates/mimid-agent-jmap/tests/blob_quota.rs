@@ -247,8 +247,9 @@ async fn referenced_blobs_stay_and_a_destroyed_messages_blob_is_evictable() {
     ));
     assert!(alice.has(&c));
 
-    // The Message destroyed, A is unreferenced and, being older, goes
-    // first: with C two hours old too, both go to make room for D.
+    // The Message destroyed, A is unreferenced and, past an upload's
+    // hour, deleted by the save after it (bead mimid-hehk.291); C, two
+    // hours old too, is evicted to make room for D.
     let destroyed = alice
         .call("Message/set", json!({"destroy": [message]}))
         .await;
@@ -261,10 +262,9 @@ async fn referenced_blobs_stay_and_a_destroyed_messages_blob_is_evictable() {
             .unwrap()
             .contains(a.id.as_ref())
     );
-    alice.age(&a, 2 * TWO_HOURS);
+    assert!(!alice.has(&a), "a destroyed Message's old blob is deleted");
     alice.age(&c, TWO_HOURS);
     let d = alice.upload(b"d", SystemTime::now()).await.unwrap();
-    assert!(!alice.has(&a), "a destroyed Message's blob is evictable");
     assert!(!alice.has(&c));
     assert!(alice.has(&d));
 }
@@ -304,4 +304,25 @@ async fn a_retracted_messages_blob_is_unreferenced() {
             .unwrap()
             .contains(a.id.as_ref())
     );
+}
+
+/// Bead mimid-hehk.291 (regression): `Store::put_blob`, every upload
+/// path but JMAP's own (the front-end socket's `BlobPut`, IRC's DCC, the
+/// drive), stored with no quota. Now it is held to the same quota of
+/// unreferenced blobs: with room for one, a second fresh upload is
+/// refused, and once the first is past its hour it makes room.
+#[tokio::test]
+async fn every_other_upload_path_is_held_to_the_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = Client::open(dir.path()).await;
+    let first = alice.chat.store().put_blob(b"first").unwrap();
+    assert!(matches!(
+        alice.chat.store().put_blob(b"second"),
+        Err(mimid_agent_store::api::BlobAccessError::Blob(
+            BlobError::OverQuota
+        ))
+    ));
+    alice.age(&first, TWO_HOURS);
+    let second = alice.chat.store().put_blob(b"second").unwrap();
+    assert!(!alice.has(&first) && alice.has(&second));
 }

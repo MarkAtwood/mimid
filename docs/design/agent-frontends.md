@@ -1958,8 +1958,8 @@ Added on 2026-11-20:
      the blobs that nothing names any more (`Store::delete_blobs`): at
      once for received attachments; for the user's own, which were
      uploads, only if stored or sent at least an hour before (RFC 8620
-     §6 keeps an unreferenced upload for an hour), else the quota takes
-     them later. A blob stored again after the deletion is kept.
+     §6 keeps an unreferenced upload for an hour), else the sweep takes
+     them later (`Store::sweep_blobs`, bead mimid-hehk.291). A blob stored again after the deletion is kept.
    - The database sets `PRAGMA secure_delete`, so a deleted row's text is
      overwritten rather than left in a free page. Since §7.37 the
      database runs in a write-ahead log, which makes that overwrite

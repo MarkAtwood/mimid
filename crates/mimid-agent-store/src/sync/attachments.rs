@@ -18,10 +18,11 @@
 //!   did not foresee (`Store::attachments_wanted`) is fetched under the
 //!   lock, in the second.
 //! - An attachment fetched for a message the second phase does not keep
-//!   (one deleted, or a room deleted, between the phases), and a retry
-//!   that arrives after its message was deleted, leave their blobs
-//!   unreferenced in the blob store, which deletes such blobs only when
-//!   an upload needs room ([`crate::blobs`]). A blob fetched is named by
+//!   (one deleted, or a room deleted, between the phases) leaves its blob
+//!   unreferenced in the blob store until the sweep, an hour after the
+//!   fetch at the earliest ([`crate::Store::sweep_blobs`]); a retry that
+//!   arrives after its message was deleted has its blob deleted after the
+//!   save (bead mimid-hehk.291). A blob fetched is named by
 //!   no saved record until the round's save, and is held as in use
 //!   (`Store::blobs_in_use`) until a save that writes its records has
 //!   succeeded, so neither a chat's deletion, an expiry nor an upload's
@@ -149,7 +150,7 @@ impl Store {
     ///
     /// Read before the round's records are written, so it may be wrong
     /// either way. An attachment fetched and then not kept leaves its blob
-    /// unreferenced in the blob store; one not fetched here is fetched
+    /// unreferenced in the blob store, for the sweep; one not fetched here is fetched
     /// under the agent's lock in the second phase.
     pub(crate) fn attachments_wanted(&self, events: &[Event]) -> Vec<Wanted> {
         if self.blobs.get().is_none() {
@@ -279,11 +280,17 @@ impl Store {
             let mut keep = None;
             match outcome {
                 Ok(attachment) => {
-                    // None: the message was deleted meanwhile.
+                    // None: the message was deleted meanwhile, and the
+                    // file goes after the save (bead mimid-hehk.291).
                     if let Some(message) = state.messages.get_mut(&entry.message) {
                         message.attachments.push(attachment);
                         changes.push(Change::MessageChanged(entry.message.clone()));
                         report.attachments_retried += 1;
+                    } else {
+                        self.drop_blobs(
+                            crate::store::blobs_of(std::slice::from_ref(&attachment)),
+                            std::time::SystemTime::now(),
+                        );
                     }
                 }
                 Err((e, true, after)) if entry.attempts + 1 < MAX_ATTEMPTS => {
