@@ -635,7 +635,10 @@ impl KeyForExternalReceiver {
 ///   uint32 sender_leaf_index;
 /// } PerMessageKeyAndNonces;
 /// ~~~
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its `Debug` output shows the length of `key` and `nonce`, never their
+/// octets (AGENTS.md, Security invariants).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PerMessageKeyAndNonces {
     /// The AEAD key for this message's ciphertext.
     pub key: VLBytes,
@@ -646,6 +649,23 @@ pub struct PerMessageKeyAndNonces {
     pub reuse_guard: [u8; 4],
     /// Which leaf sent the message.
     pub sender_leaf_index: u32,
+}
+
+impl std::fmt::Debug for PerMessageKeyAndNonces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PerMessageKeyAndNonces")
+            .field(
+                "key",
+                &format_args!("<{} octets redacted>", self.key.as_slice().len()),
+            )
+            .field(
+                "nonce",
+                &format_args!("<{} octets redacted>", self.nonce.as_slice().len()),
+            )
+            .field("reuse_guard", &self.reuse_guard)
+            .field("sender_leaf_index", &self.sender_leaf_index)
+            .finish()
+    }
 }
 
 impl PerMessageKeyAndNonces {
@@ -1096,5 +1116,32 @@ impl SemiPrivateMessage {
             content,
             sender_leaf_index: keys.sender_leaf_index,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AGENTS.md, Security invariants: "secret-bearing types redact their
+    /// `Debug` output". The key and nonce may appear in neither the hex
+    /// nor the decimal array form.
+    #[test]
+    fn per_message_key_and_nonces_debug_redacts_key_and_nonce() {
+        let keys = PerMessageKeyAndNonces {
+            key: [0xde, 0xad, 0xbe, 0xef].repeat(8).into(),
+            nonce: [0xc0, 0xff, 0xee].repeat(4).into(),
+            reuse_guard: [1, 2, 3, 4],
+            sender_leaf_index: 77,
+        };
+        for debug in [format!("{keys:?}"), format!("{keys:#?}")] {
+            let flat = debug.to_lowercase().replace([' ', '\n', ','], "");
+            for secret in ["deadbeef", "222173190239", "c0ffee", "192255238"] {
+                assert!(!flat.contains(secret), "{secret} in {debug}");
+            }
+            assert!(debug.contains("77"), "{debug}");
+            assert!(debug.contains("<32 octets redacted>"), "{debug}");
+            assert!(debug.contains("<12 octets redacted>"), "{debug}");
+        }
     }
 }

@@ -41,6 +41,10 @@
 //!   unchanged; rendering them safely is the caller's job.
 //! - It will never encrypt or decrypt external parts. Attachment encryption
 //!   lives elsewhere in mimid.
+//! - `Debug` hides only an [`ExternalPart`]'s `key` and `nonce`. A
+//!   message's text, inline content and attachment URLs are printed, so
+//!   `Debug` of a [`MimiContent`] is not fit for a log that must not hold
+//!   message plaintext.
 
 #![forbid(unsafe_code)]
 
