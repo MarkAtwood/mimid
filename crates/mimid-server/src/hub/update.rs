@@ -80,9 +80,11 @@
 //! arrival what no Commit could include (bead mimid-hehk.46):
 //!
 //! 4. The request may not take the epoch's pending proposals past
-//!    [`MAX_PENDING_PROPOSALS`] (INVENTED, NOT FROM SPEC; decision
-//!    mimid-1wgh.376). Then, for `proposalOrCommit` and each
-//!    `moreProposals` entry:
+//!    [`pending_proposal_cap`](super::pending_proposal_cap): one for each
+//!    leaf in the room's tree and each user on its `participant_list`,
+//!    plus [`PENDING_PROPOSAL_SLACK`](super::PENDING_PROPOSAL_SLACK)
+//!    (INVENTED, NOT FROM SPEC; decision mimid-1wgh.376). Then, for
+//!    `proposalOrCommit` and each `moreProposals` entry:
 //! 5. [`Observer::process_proposal`](mimi_mls::observer::Observer::process_proposal) validates and stores it.
 //! 6. The `From` domain must be the domain of `proposalOrCommit`'s sender.
 //! 7. An AppDataUpdate's fields must be within the hub's limits, as a
@@ -179,6 +181,11 @@
 //!   member and is never logged abandoned. Its last members cannot leave
 //!   and `close-room` refuses it, as a room with a member who could
 //!   commit; it ends only if its members lower the minimum.
+//! - The cap of step 4 is computed from the room as of its last Commit,
+//!   so the users a pending list addition brings do not raise it until a
+//!   Commit includes them: a room of 2 leaves and 2 listed users can take
+//!   at most 20 list additions in one epoch, and the next is refused
+//!   until a member commits (decision mimid-1wgh.376).
 //! - A proposal is judged with the epoch's pending ones only by the checks
 //!   above. A room already outside a limit of step 11 before the request
 //!   (a role's minimum not yet met at creation, say) is not refused a
@@ -241,7 +248,7 @@ use super::refusal::Reason;
 use super::registry::{Entry, Held, RoomFacts};
 use super::room::{self, GROUP_INFO_MESSAGE_HEADER};
 use super::state::{identity_domain, member_domains, room_state};
-use super::{Hub, HubError, MAX_PENDING_PROPOSALS, PendingAppData, Room, group_info, restore_room};
+use super::{Hub, HubError, PendingAppData, Room, group_info, pending_proposal_cap, restore_room};
 use crate::config::Domain;
 use crate::store::{EpochSnapshot, EventKind, NewEvent, OutboxEntry};
 use mimi_protocol::components;
@@ -1294,7 +1301,10 @@ fn stage_proposals(
     };
     // INVENTED, NOT FROM SPEC: decision mimid-1wgh.376; bead mimid-hehk.46.
     let count = 1 + more_proposals.len();
-    if room.pending.len().saturating_add(count) > MAX_PENDING_PROPOSALS {
+    // The room as it stands, from the policy state just decoded: no
+    // second read of the tree or the list.
+    let cap = pending_proposal_cap(state.members.len(), state.participants.participants.len());
+    if room.pending.len().saturating_add(count) > cap {
         return refuse(
             room_id,
             "too many proposals are pending in this epoch",
