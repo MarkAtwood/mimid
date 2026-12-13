@@ -355,8 +355,10 @@ As built (bead mimid-vc8m.6):
   fails the row stays as it was, enabled, so the user is still one the
   daemon does not run. A `users enable` or `users add` on the running
   daemon whose start fails logs the same `agent_user_not_started`
-  (bead mimid-hehk.266), so every user the daemon does not run has a
-  line in its log saying why. `users list`, with an address in `listen`, asks
+  (bead mimid-hehk.266), and a user stopped because the hub named
+  another user for its token logs `agent_user_stopping_wrong_user`
+  (below), so every user the daemon does not run has a line in its log
+  saying why. `users list`, with an address in `listen`, asks
   the running daemon (`GET /mimid/users/status`, the operator's
   endpoint below) and shows such a user as `not-running`; with no
   daemon answering it shows the rows.
@@ -368,9 +370,17 @@ As built (bead mimid-vc8m.6):
   subscriptions and its own JMAP `AgentChat`. A provider that names
   another user for one user's live-stream token while the daemon serves
   (an agent started from its saved hello learns it at its first
-  connection) stops the whole daemon, as it does with one; at the start
-  it leaves only that user out, above. The did:webvh log watch is the one user's, so it
-  runs only with a configured user.
+  connection) stops that user only (Mark, 2026-12-12; bead
+  mimid-hehk.278), as `users disable` does: its routes serve nothing,
+  its connections are closed, its loops end and its store is saved. Its
+  row stays enabled, so `users list` and `GET /mimid/users/status` show
+  it `not-running`, and the daemon logs `agent_user_stopping_wrong_user`
+  at ERROR with the user and the provider's answer; the other users keep
+  running, and `users enable <name>` tries again (which, with the token
+  still wrong, fails as at the start, above). With a configured user,
+  the daemon's only one, it stops the daemon, as it did, and
+  `Daemon::serve` returns the error. The did:webvh log watch is the one
+  user's, so it runs only with a configured user.
 - **Routing, one place per front end.** The listeners are shared and a
   login picks the store: for HTTP, `http::Listener` holds one router per
   user behind one guard, which checks the credential through `Logins`

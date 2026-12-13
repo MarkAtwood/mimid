@@ -25,8 +25,10 @@
 //!   runs (anything but the `users` commands, which ask the daemon) is
 //!   started or stopped at the next start.
 //! - A provider that names another user for one user's live-stream token
-//!   stops the whole daemon, as it did with one user: the token in the
-//!   table is wrong and the operator must see it.
+//!   while the daemon serves stops that user only, as `users disable`
+//!   does, leaving its row enabled (bead mimid-hehk.278); nothing tries
+//!   the user again until the operator's `users enable`. With a
+//!   configured user, the daemon's only one, it stops the daemon.
 //! - The users' writes to the one database file wait for one another at
 //!   the write gate (`mimid_agent_core::write_gate`), in the order they
 //!   came.
@@ -150,6 +152,9 @@ struct User {
 /// and the reload), and [`Roster`] is the one place that adds a user to
 /// all of them, or takes one out of all of them and lets the user go.
 pub(crate) struct Roster {
+    /// The roster itself, for a user's sync hook that stops its user
+    /// ([`StopOnWrongUser`]).
+    me: std::sync::Weak<Roster>,
     config: Config,
     database: PathBuf,
     logins: Arc<Logins>,
@@ -168,9 +173,11 @@ pub(crate) struct Roster {
     stores: http::Stores,
     reload: Option<Arc<crate::reload::Reloader>>,
     /// The daemon's stop, which a user's stop follows, and which a
-    /// provider naming another user raises.
+    /// provider naming another user for a configured user's token
+    /// raises.
     stop: watch::Sender<bool>,
-    /// Set when the provider names another user (StopOnWrongUser).
+    /// Set when the provider names another user for a configured user's
+    /// token ([`StopOnWrongUser`]).
     wrong_user: Arc<std::sync::Mutex<Option<String>>>,
     sync_interval: Duration,
     key_packages: u32,
@@ -620,7 +627,8 @@ impl Daemon {
             }
             None => None,
         };
-        let roster = Arc::new(Roster {
+        let roster = Arc::new_cyclic(|me| Roster {
+            me: me.clone(),
             config: config.clone(),
             database: database.clone(),
             logins: Arc::clone(&logins),
@@ -897,7 +905,9 @@ impl Daemon {
     ///
     /// # Errors
     ///
-    /// The HTTP listener's I/O error.
+    /// The HTTP listener's I/O error; with a configured user, the
+    /// provider naming another user for its token, which stopped the
+    /// daemon (with the users table it stops that user only).
     pub async fn serve(
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
@@ -1202,7 +1212,7 @@ impl NotStarted {
     /// the agent was refused before any state of the user's was made,
     /// so nothing runs under that identity (bead mimid-hehk.266;
     /// docs/design/multi-user-agent.md §5). While the daemon serves it
-    /// still stops the whole daemon ([`StopOnWrongUser`]).
+    /// stops that user only ([`StopOnWrongUser`]; bead mimid-hehk.278).
     fn not_started(&mut self, user_uri: &str, error: StartError) {
         log_not_started(user_uri, &error);
         self.uris.push(user_uri.to_owned());
@@ -1422,8 +1432,8 @@ impl Roster {
         };
         user.tasks.push(("user stop", follows));
         let hooks = RunnerHooks::new().after(Box::new(StopOnWrongUser {
-            stop: self.stop.clone(),
-            error: Arc::clone(&self.wrong_user),
+            roster: self.me.clone(),
+            told: false,
         }) as Box<dyn AfterSync>);
         let hooks = match log_watch {
             Some(watch) => hooks.before(Box::new(watch) as Box<dyn BeforeSync>),
@@ -1519,6 +1529,22 @@ impl Roster {
             user = %user.store.user(),
             "the daemon stopped a user"
         );
+    }
+
+    /// Stops the user of `tenant`, as `users disable` does, because the
+    /// provider named another user for its token (bead mimid-hehk.278):
+    /// its row stays enabled, so it is listed as one the daemon does not
+    /// run ([`Roster::not_running`]). Nothing if it no longer runs (a
+    /// `users disable` or the daemon's stop came first).
+    async fn stop_wrong_user(&self, tenant: Tenant) {
+        let mut running = self.running.lock().await;
+        if let Some(at) = running
+            .iter()
+            .position(|user| user.store.tenant() == &tenant)
+        {
+            let user = running.remove(at);
+            self.stop_user(user).await;
+        }
     }
 
     /// Stops every user's tasks, once the daemon has stopped serving.
@@ -1742,38 +1768,67 @@ async fn join(user: &mut User) {
     }
 }
 
-/// Stops the daemon when a sync fails because the provider names another
-/// user for the token ([`AgentError::WrongUser`]): the live stream has
-/// closed for good (docs/design/purple-mimi.md §7.2), and an agent
-/// started from its saved hello (bead mimid-7n7n.18) learns it only at
-/// its first connection. [`Daemon::serve`] then returns the error, as
-/// [`Daemon::start`] would have.
+/// What a sync failing because the provider names another user for the
+/// token ([`AgentError::WrongUser`]) stops: the live stream has closed
+/// for good (docs/design/purple-mimi.md §7.2), and an agent started from
+/// its saved hello (bead mimid-7n7n.18) learns it only at its first
+/// connection.
+///
+/// With the users table it stops that user only, as `users disable`
+/// does, on a task of its own (the stop waits for this sync loop to
+/// end), and the other users keep running (Mark, 2026-12-12; bead
+/// mimid-hehk.278; docs/design/multi-user-agent.md §5). With a
+/// configured user, the daemon's only one, it stops the daemon, and
+/// [`Daemon::serve`] returns the error, as [`Daemon::start`] would have.
 ///
 /// One exception to the sync loop's "failures are retried": this one
 /// cannot succeed, and serving local history under it would hide it.
 struct StopOnWrongUser {
-    stop: watch::Sender<bool>,
-    error: Arc<std::sync::Mutex<Option<String>>>,
+    roster: std::sync::Weak<Roster>,
+    /// Whether this user's stop was asked for already: the syncs before
+    /// it lands fail the same way.
+    told: bool,
 }
 
 impl AfterSync for StopOnWrongUser {
     fn after_sync<'a>(
         &'a mut self,
-        _store: &'a mimid_agent_store::Store,
+        store: &'a mimid_agent_store::Store,
         outcome: Result<&'a SyncReport, &'a SyncError>,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            if let Err(SyncError::Agent(error @ AgentError::WrongUser { .. })) = outcome {
+            let Err(SyncError::Agent(error @ AgentError::WrongUser { .. })) = outcome else {
+                return;
+            };
+            if self.told {
+                return;
+            }
+            self.told = true;
+            let Some(roster) = self.roster.upgrade() else {
+                return;
+            };
+            if roster.table().is_ok() {
+                tracing::error!(
+                    name: "agent_user_stopping_wrong_user",
+                    user = %store.user(),
+                    error = error as &dyn std::error::Error,
+                    "the provider names another user for this user's token; stopping this \
+                     user only, its row left enabled; the others keep running, and `users \
+                     enable` tries again"
+                );
+                let tenant = store.tenant().clone();
+                tokio::spawn(async move { roster.stop_wrong_user(tenant).await });
+            } else {
                 tracing::error!(
                     name: "agent_stopping_wrong_user",
                     error = error as &dyn std::error::Error,
                     "the provider names another user for the token; stopping"
                 );
-                *self
-                    .error
+                *roster
+                    .wrong_user
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
-                self.stop.send_replace(true);
+                roster.stop.send_replace(true);
             }
         })
     }

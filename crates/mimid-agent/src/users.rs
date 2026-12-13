@@ -694,8 +694,10 @@ async fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
     if any_not_running {
         writeln!(
             out,
-            "not-running: enabled, but the running daemon could not start it; its log says \
-             why (agent_user_not_started), and `users enable <name>` tries again."
+            "not-running: enabled, but the running daemon could not start it, or stopped it \
+             because the hub said its token is another user's; its log says why \
+             (agent_user_not_started, agent_user_stopping_wrong_user), and `users enable \
+             <name>` tries again."
         )?;
     }
     if let Some(error) = unasked {
