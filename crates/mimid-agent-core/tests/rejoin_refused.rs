@@ -201,7 +201,12 @@ async fn a_kicked_device_whose_rejoin_was_refused_leaves() {
 /// Runs `statement` on the server's database at `path` as an operator
 /// with the sqlite3 CLI would, on a thread of its own so the server goes
 /// on meanwhile.
-async fn by_hand(path: &Path, statement: &'static str) {
+///
+/// First waits for the hub's fanout to drain ([`Server::drained`]): a
+/// delivery still queued would store again what the statement deletes
+/// (bead mimid-hehk.281).
+async fn by_hand(server: &Server, path: &Path, statement: &'static str) {
+    server.drained().await;
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
         let db = rusqlite::Connection::open(path).unwrap();
@@ -259,6 +264,7 @@ async fn a_gap_rejoin_refused_for_its_epoch_is_made_again_by_the_next_sync() {
         .await
         .unwrap();
     by_hand(
+        &server,
         &dir.path().join("mimid.sqlite"),
         "DELETE FROM follower_event WHERE kind = 'commit'",
     )

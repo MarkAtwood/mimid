@@ -46,7 +46,12 @@ async fn device(server: &Server, user: &'static str, dir: &std::path::Path) -> A
 /// Runs `statements` on the server's database as an operator with the
 /// sqlite3 CLI would (foreign keys off), on a thread of its own so the
 /// server goes on meanwhile; returns the rows deleted.
-async fn by_hand(path: &std::path::Path, statements: &[&'static str]) -> usize {
+///
+/// First waits for the hub's fanout to drain ([`Server::drained`]): a
+/// delivery still queued would store again what the statements delete
+/// (bead mimid-hehk.281).
+async fn by_hand(server: &Server, path: &std::path::Path, statements: &[&'static str]) -> usize {
+    server.drained().await;
     let path = path.to_owned();
     let statements = statements.to_vec();
     tokio::task::spawn_blocking(move || {
@@ -156,6 +161,7 @@ async fn away_past_retention(loss: Loss) {
         Loss::ByHand => {
             // Every Commit, the oldest event, and every third one.
             let deleted = by_hand(
+                &server,
                 &dir.path().join("mimid.sqlite"),
                 &[
                     "DELETE FROM follower_event WHERE kind = 'commit' \
@@ -260,6 +266,7 @@ async fn a_room_that_refuses_the_rejoin_is_left_for_a_new_invite() {
     carol.publish_key_packages(1).await.unwrap();
     alice.invite(&room, CAROL).await.unwrap();
     by_hand(
+        &server,
         &dir.path().join("mimid.sqlite"),
         &["DELETE FROM follower_event WHERE kind = 'commit'"],
     )
@@ -338,6 +345,7 @@ async fn a_device_that_missed_its_kick_does_not_rejoin() {
     // The kick bob misses.
     alice.kick(&room, BOB).await.unwrap();
     by_hand(
+        &server,
         &dir.path().join("mimid.sqlite"),
         &["DELETE FROM follower_event WHERE kind = 'commit'"],
     )
