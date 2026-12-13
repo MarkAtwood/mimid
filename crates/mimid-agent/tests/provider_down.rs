@@ -449,8 +449,12 @@ fn both_of(alice: &Running, bob: &Running, key: &str) -> (Message, Option<Messag
 /// Lets connections through again once alice's store has said the
 /// provider cannot be reached, and waits until a sync of hers has
 /// reached it: the notice that it is reachable again (bead
-/// mimid-7n7n.20), which follows a sync whose first step sent everything
-/// the agent's outbox kept.
+/// mimid-7n7n.20), which follows a sync that succeeded. That sync need
+/// not have sent what the agent's outbox kept: when connections are let
+/// through between its send and its fetch, the send fails and holds the
+/// room back (decision mimid-1wgh.349), the fetch succeeds, and a later
+/// sync sends it (bead mimid-hehk.310). A test that needs the outbox
+/// sent waits for that itself ([`until_round`]).
 async fn provider_back(server: &Server, alice: &Running) {
     until_store("the unreachable notice", &alice.store, |s| {
         notices(s, UNREACHABLE) > 0
@@ -464,13 +468,41 @@ async fn provider_back(server: &Server, alice: &Running) {
     .await;
 }
 
+/// Waits until `ready` holds of `store`, looked at now and again after
+/// each round of its runner's sync loop (`Store::sync_rounds`), one each
+/// sync interval or sooner when woken.
+///
+/// For a condition the change feed may not announce: the sync that reads
+/// the hub's answer to a queued edit drops the queued change and records
+/// nothing, the edit being recorded already, so [`until_store`] could
+/// wait for good (bead mimid-hehk.310). Each look is after a round has
+/// finished, so a condition that holds once a sync has applied what it
+/// read is never seen half-applied.
+async fn until_round(what: &str, store: &Store, ready: impl Fn(&Store) -> bool) {
+    let mut rounds = store.sync_rounds();
+    let mut woken = 0u64;
+    while !ready(store) {
+        if woken.is_multiple_of(32) {
+            eprintln!("waiting for {what}: {woken} sync rounds so far");
+        }
+        woken += 1;
+        rounds
+            .changed()
+            .await
+            .unwrap_or_else(|_| panic!("the runner stopped before {what}"));
+    }
+}
+
 /// Regression test for bead mimid-7n7n.26 at the store: an edit, a
 /// reaction, the take-back of a reaction and a retraction made while the
 /// provider is cut are not errors and are applied to alice's records at
 /// once; once the provider is back, each reaches bob once. Once is
 /// checked by the records' versions (one revision, one alias) and
 /// reactions, after a later message has reached bob, since the hub
-/// delivers in order.
+/// delivers in order. The later message is sent once alice's queued
+/// changes have been taken, so the hub has them before it: the sync that
+/// tells her the provider is back may not have sent them (bead
+/// mimid-hehk.310; [`provider_back`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -535,6 +567,11 @@ async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once
     }
 
     provider_back(&server, &alice).await;
+    // Nothing is kept for a change the hub took (bead mimid-7n7n.30).
+    until_round("the queued changes taken", &alice.store, |s| {
+        s.state().queued_changes.is_empty()
+    })
+    .await;
     let after = "sent once the provider is back";
     alice
         .store
@@ -545,8 +582,6 @@ async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once
         !records(s, after).is_empty()
     })
     .await;
-
-    // Nothing is kept for a change the hub took (bead mimid-7n7n.30).
     assert!(alice.store.state().queued_changes.is_empty());
     let (mine, theirs) = both_of(&alice, &bob, &keys[0]);
     let theirs = theirs.expect("bob has the edited message");
@@ -1298,7 +1333,8 @@ async fn liked_while_retracted<'a>(
 /// Waits until bob's later message has reached alice, so she has read
 /// his reaction before it (the hub delivers in order), and until bob's
 /// record of alice's message `key` is retracted or not as `retracted`
-/// says the hub's answer to her retraction left it; then requires
+/// says the hub's answer to her retraction left it, and until her
+/// agent has read that answer; then requires
 /// alice's record to be bob's: retracted or not at the same time, with
 /// the same text and the same reactions.
 async fn alice_ends_as_bob(
@@ -1325,7 +1361,12 @@ async fn alice_ends_as_bob(
             .any(|m| m.mimi_id == mimi_id && m.deleted.is_some() == retracted)
     })
     .await;
-    assert!(alice.store.state().queued_changes.is_empty());
+    // The sync that reads the hub's answer to her retraction may come
+    // after both (bead mimid-hehk.310).
+    until_round("alice's queued retraction answered", &alice.store, |s| {
+        s.state().queued_changes.is_empty()
+    })
+    .await;
     let (mine, theirs) = both_of(alice, bob, key);
     let theirs = theirs.expect("bob has the message");
     assert_eq!(mine.deleted, theirs.deleted, "{mine:#?} {theirs:#?}");
