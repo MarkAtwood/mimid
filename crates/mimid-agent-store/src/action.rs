@@ -52,7 +52,9 @@
 //! - A reaction is one emoji sequence per message; several at once
 //!   (mimi-content-10 Appendix B.2) are received, not sent.
 //! - A send whose outcome is unknown (the provider could not be reached,
-//!   or its answer was lost) is not a failure (bead mimid-7n7n.19):
+//!   or its answer was lost), or that waits in the agent's outbox behind
+//!   an earlier one of its room (bead mimid-hehk.314), is not a failure
+//!   (bead mimid-7n7n.19):
 //!   [`Store::send_message`] and [`Store::send_call`] record it as
 //!   [`Delivery::Pending`], and the sync that sends it settles that
 //!   record.
@@ -183,9 +185,9 @@ impl Sending {
 pub enum Outcome {
     /// The hub accepted it, or there was nothing to send.
     Accepted,
-    /// The provider could not be reached, or its answer was lost: the
-    /// agent keeps it in its outbox and sends the same bytes at a later
-    /// sync. It is not a failure, and making it again would make it
+    /// The provider could not be reached, its answer was lost, or an
+    /// earlier send of its room waits (bead mimid-hehk.314): the agent
+    /// keeps it in its outbox and sends the same bytes at a later sync. It is not a failure, and making it again would make it
     /// twice. A front end says it is queued.
     Queued,
 }

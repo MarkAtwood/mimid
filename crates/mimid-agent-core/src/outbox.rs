@@ -34,7 +34,12 @@
 //! (findings log F18). One that cannot be sent then holds back only its
 //! own room: that room's later entries, and the Messages of its Chat,
 //! which may need the epoch its Commit makes, wait for a later sync,
-//! while every other room goes on (decision mimid-1wgh.349). One the hub
+//! while every other room goes on (decision mimid-1wgh.349). So does a
+//! message or set of proposals made while an entry of its room waits: it
+//! is written behind that entry and not sent then (the caller is told it
+//! is queued, [`crate::AgentError::HeldBehind`]), and goes after it, so
+//! the room's peers see the user's actions in the order made (decision
+//! mimid-1wgh.349 as amended for bead mimid-hehk.314). One the hub
 //! accepted that the agent then cannot end (the group refuses to merge
 //! it, or is gone) is given up, its room's group marked out of sync, and
 //! the sync goes on (bead mimid-hehk.130). A room whose

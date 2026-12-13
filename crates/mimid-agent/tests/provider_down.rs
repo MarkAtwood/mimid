@@ -502,7 +502,9 @@ async fn until_round(what: &str, store: &Store, ready: impl Fn(&Store) -> bool) 
 /// delivers in order. The later message is sent once alice's queued
 /// changes have been taken, so the hub has them before it: the sync that
 /// tells her the provider is back may not have sent them (bead
-/// mimid-hehk.310; [`provider_back`]).
+/// mimid-hehk.310; [`provider_back`]). Sent before, it would wait in her
+/// outbox behind them (bead mimid-hehk.314), but her queue could still
+/// hold a change whose answer her store has not read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once() {
     let dir = tempfile::tempdir().unwrap();

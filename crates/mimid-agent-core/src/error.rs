@@ -141,8 +141,9 @@ pub enum AgentError {
         reason: String,
     },
     /// A message was encrypted and kept in the outbox, but the provider
-    /// could not be asked to send it, its answer was lost, or the provider
-    /// asked for it later (`cause`, whose
+    /// could not be asked to send it, its answer was lost, the provider
+    /// asked for it later, or an earlier entry of its room waits
+    /// ([`AgentError::HeldBehind`]) (`cause`, whose
     /// [`AgentError::request_outcome`] is not
     /// [`RequestOutcome::Refused`]): whether the hub has it is not known,
     /// or it does not yet. This is not a refusal. The next
@@ -161,7 +162,8 @@ pub enum AgentError {
     /// A Commit or proposals of this device (a membership or role
     /// change, a subject change, a leave) were made and kept in the
     /// outbox, but the provider could not be asked to send them, their
-    /// answer was lost, or the provider asked for them later (`cause`,
+    /// answer was lost, the provider asked for them later, or an earlier
+    /// entry of their room waits ([`AgentError::HeldBehind`]) (`cause`,
     /// whose [`AgentError::request_outcome`] is not
     /// [`RequestOutcome::Refused`]): whether the hub has them is not
     /// known, or it does not yet. This is not a refusal. The group keeps
@@ -177,6 +179,16 @@ pub enum AgentError {
         what: String,
         /// Why it could not be sent now.
         cause: Box<AgentError>,
+    },
+    /// The `cause` of [`AgentError::Queued`] or
+    /// [`AgentError::UpdateQueued`] for a send made while an earlier
+    /// outbox entry of its room waits: it is not sent yet, but kept in
+    /// the outbox behind that entry, and goes when it does (decision
+    /// mimid-1wgh.349 as amended for bead mimid-hehk.314).
+    #[error("an earlier message or change in {room} waits to be sent, and goes first")]
+    HeldBehind {
+        /// The room URI.
+        room: String,
     },
     /// The user has no usable key material for us.
     #[error("keyMaterial for {user}: {code}")]
