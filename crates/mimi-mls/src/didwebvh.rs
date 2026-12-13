@@ -62,9 +62,10 @@
 //! - A pending AppDataUpdate that records an SCID with no leaf cannot be
 //!   undone by a later update (entries are never removed), so every Commit
 //!   that covers it fails (decision mimid-1wgh.4.65).
-//! - Verified logs are cached in memory for the whole process, as many
-//!   as the groups it holds have distinct `did_webvh` credentials plus
-//!   256, within a ceiling from the host's memory
+//! - Verified logs are cached in memory for the whole process, within a
+//!   quarter of the memory the host has available, each counted as its
+//!   credential's length times [`LOG_MEMORY_FACTOR`] (the most it can
+//!   take, some 30 times what a real log takes), never fewer than 256
 //!   ([`set_log_cache_memory`]; 256 until it is called), least recently
 //!   used evicted first among the logs no group holds (`cache`; decision
 //!   mimid-1wgh.227), with up to 64 prefixes from which a log that grew
@@ -99,9 +100,7 @@ use crate::member::AppDataUpdate;
 mod cache;
 
 pub(crate) use cache::{Holding, LogCache, shared};
-pub use cache::{
-    LOG_CACHE_FLOOR, LOG_MEMORY_BOUND, log_cache_ceiling, mem_available, set_log_cache_memory,
-};
+pub use cache::{LOG_CACHE_FLOOR, LOG_MEMORY_FACTOR, mem_available, set_log_cache_memory};
 
 /// Why a `did_webvh` check failed.
 #[derive(Debug, thiserror::Error)]
