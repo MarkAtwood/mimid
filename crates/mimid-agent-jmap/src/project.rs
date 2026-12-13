@@ -1179,6 +1179,7 @@ mod tests {
             sender_client: None,
             sender_trust: None,
             notice: Some(kind),
+            withheld: None,
             expiry: Default::default(),
             read_at: None,
             delivery: Default::default(),

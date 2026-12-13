@@ -17,6 +17,10 @@
 //! - An edit or retraction of a message not stored here (sent before this
 //!   device joined, skipped, or deleted here) is dropped and listed in
 //!   [`super::SyncReport::skipped`]; it is not held.
+//! - An edit whose text is past
+//!   [`crate::content::MAX_RECEIVED_TEXT_LEN`] leaves the message without
+//!   text ([`crate::record::Message::withheld`]; decision mimid-1wgh.381),
+//!   and a later edit's revision of that version has an empty body.
 //! - A retracted message's kept report record is dropped with its
 //!   content, so it cannot be reported. Its attachment blobs stay in the
 //!   blob store.
@@ -105,12 +109,25 @@ impl Store {
             return;
         }
         let content = &received.content;
-        let replacement = match (&content.nested_part.part, received.text.clone()) {
+        // An edit's text past the receive limit is never cut, and not
+        // copied, as a new message's (decision mimid-1wgh.381).
+        let withheld = received
+            .text
+            .as_ref()
+            .map(String::len)
+            .filter(|&len| len > crate::content::MAX_RECEIVED_TEXT_LEN)
+            .map(|len| len as u64);
+        let replacement = match (&content.nested_part.part, &received.text) {
             (Part::Null, _) => Replacement::Retraction,
             (_, text) => {
                 let attachments = received.attachments().len();
                 match text {
                     Some(text) => {
+                        let text = if withheld.is_some() {
+                            String::new()
+                        } else {
+                            text.clone()
+                        };
                         Replacement::Edit(text, crate::content::body_type(content), attachments)
                     }
                     None if attachments > 0 => {
@@ -173,10 +190,24 @@ impl Store {
                 // What is reported is what is shown: the latest version.
                 let kept = keep_reportable(received, report);
                 state.edit_message(&key, text, body_type, at);
-                if let Some(message) = state.messages.get_mut(&key)
-                    && kept.is_some()
-                {
-                    message.kept_frank = kept;
+                if let Some(message) = state.messages.get_mut(&key) {
+                    message.withheld = withheld;
+                    if kept.is_some() {
+                        message.kept_frank = kept;
+                    }
+                }
+                if let Some(octets) = withheld {
+                    self.store_too_long_notice(
+                        &mut state,
+                        &stored.room,
+                        uri,
+                        &key,
+                        &received.message_id,
+                        &received.sender,
+                        octets,
+                        true,
+                        changes,
+                    );
                 }
             }
         }

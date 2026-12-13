@@ -14,6 +14,10 @@
 //! - A call's URL is a link only if it is `https` or `wss` and plain
 //!   ASCII ([`is_call_link`]); the check is by characters, not a URL
 //!   parser.
+//! - A received text past [`MAX_RECEIVED_TEXT_LEN`] is not kept at all,
+//!   so a front end can show only that it came and its size (decision
+//!   mimid-1wgh.381). The text is still held whole while it is decoded,
+//!   and in the agent's journal until the sync acknowledges it.
 
 use mimi_content::{MimiContent, NestedPart, Part};
 
@@ -34,6 +38,14 @@ pub const MAX_CALLS_PER_MESSAGE: usize = 4;
 /// The longest file name kept for a received attachment, in characters;
 /// a longer one is cut. INVENTED, NOT FROM SPEC.
 pub const MAX_FILENAME_CHARS: usize = 255;
+
+/// The longest received text a message keeps, in octets of its UTF-8.
+/// A longer one is never cut: the message is kept without it, its size in
+/// [`crate::record::Message::withheld`], and the room gets one
+/// [`crate::record::NoticeKind::TextTooLong`]. mimi-content-10 sets no
+/// length; this bounds what one peer's message costs every recipient.
+/// INVENTED, NOT FROM SPEC; decision mimid-1wgh.381.
+pub const MAX_RECEIVED_TEXT_LEN: usize = 256 * 1024;
 
 /// The file name of a received attachment that has none.
 pub const FALLBACK_FILENAME: &str = "attachment";

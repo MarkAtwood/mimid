@@ -717,6 +717,17 @@ pub enum NoticeKind {
         /// The name that replaced it.
         by: String,
     },
+    /// A received message's text, or its edit's, was longer than
+    /// [`crate::content::MAX_RECEIVED_TEXT_LEN`] and was not kept: the
+    /// message is shown without it ([`Message::withheld`]). INVENTED,
+    /// NOT FROM SPEC; decision mimid-1wgh.381.
+    #[serde(rename_all = "camelCase")]
+    TextTooLong {
+        /// The key of the message kept without its text.
+        message: Key,
+        /// The text's size in octets.
+        octets: u64,
+    },
 }
 
 /// What a change named by [`NoticeKind::ChangeRefused`] was.
@@ -743,8 +754,9 @@ impl NoticeKind {
     ///
     /// Room-level: a removal from this room
     /// ([`NoticeKind::RemovedWithoutAppDataUpdate`]), this room's
-    /// lost messages ([`NoticeKind::MessagesLost`]) and a change to one of
-    /// its messages the room refused ([`NoticeKind::ChangeRefused`]).
+    /// lost messages ([`NoticeKind::MessagesLost`]), a change to one of
+    /// its messages the room refused ([`NoticeKind::ChangeRefused`]) and
+    /// a text too long to keep ([`NoticeKind::TextTooLong`]).
     /// Every other kind is
     /// account-level: the provider's reachability is a fact about this
     /// device; a changed or accepted identity, a new device, a
@@ -755,7 +767,8 @@ impl NoticeKind {
         match self {
             Self::RemovedWithoutAppDataUpdate { .. }
             | Self::MessagesLost { .. }
-            | Self::ChangeRefused { .. } => false,
+            | Self::ChangeRefused { .. }
+            | Self::TextTooLong { .. } => false,
             Self::IdentityChanged { .. }
             | Self::CertificateUnverified { .. }
             | Self::ProviderUnreachable
@@ -968,6 +981,14 @@ pub struct Message {
     /// What a notice says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<NoticeKind>,
+    /// For a received message whose text, or whose latest edit's text,
+    /// was longer than [`crate::content::MAX_RECEIVED_TEXT_LEN`]: that
+    /// text's size in octets. Such a text is not kept, never cut, so
+    /// [`Message::body`] is empty, and the room has a
+    /// [`NoticeKind::TextTooLong`] saying so. INVENTED, NOT FROM SPEC;
+    /// decision mimid-1wgh.381.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<u64>,
     /// When it is to be deleted, as its sender asked ([`crate::expiry`]).
     #[serde(default, skip_serializing_if = "MessageExpiry::is_none")]
     pub expiry: MessageExpiry,

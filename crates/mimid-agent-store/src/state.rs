@@ -414,6 +414,7 @@ impl State {
         };
         message.deleted = Some(Deletion { at, for_all: true });
         message.body = String::new();
+        message.withheld = None;
         message.attachments.clear();
         message.calls.clear();
         message.edit_history.clear();
@@ -906,6 +907,7 @@ mod tests {
             sender_client: None,
             sender_trust: None,
             notice: None,
+            withheld: None,
             expiry: Default::default(),
             read_at: None,
             delivery: Default::default(),

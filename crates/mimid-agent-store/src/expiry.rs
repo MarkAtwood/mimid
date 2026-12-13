@@ -745,6 +745,7 @@ mod tests {
             sender_client: None,
             sender_trust: None,
             notice: None,
+            withheld: None,
             expiry: MessageExpiry::default(),
             read_at: None,
             delivery: Default::default(),

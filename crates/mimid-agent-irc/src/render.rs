@@ -74,11 +74,12 @@ pub(crate) const TOO_LARGE: &str = "a message too large to show here";
 /// much was left out. INVENTED, NOT FROM SPEC: IRC presentation (bead
 /// mimid-hehk.104).
 ///
-/// Nothing bounds a received text but the hub's request body (4 MiB):
-/// mimid's own sender stops at `mimid_agent_core::MAX_TEXT_LEN` (16 KiB),
-/// a modified peer does not, and a body of one-character lines would
-/// otherwise be two million PRIVMSGs queued at once in the agent that
-/// holds every user's MLS state. 100 shows whole any text of mimid's
+/// The store keeps a received text of up to
+/// `mimid_agent_store::content::MAX_RECEIVED_TEXT_LEN` (256 KiB; decision
+/// mimid-1wgh.381): mimid's own sender stops at
+/// `mimid_agent_core::MAX_TEXT_LEN` (16 KiB), a modified peer does not,
+/// and a body of one-character lines would otherwise be 131 072 PRIVMSGs
+/// queued at once in the agent that holds every user's MLS state. 100 shows whole any text of mimid's
 /// own without line breaks, which at the [`MIN_PIECE_ROOM`] floor is 82
 /// lines (16384 / 200), and a paste of up to 100 lines; past that an IRC
 /// window is the wrong place to read it, and the whole text is still in

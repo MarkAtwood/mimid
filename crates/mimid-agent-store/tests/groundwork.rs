@@ -20,8 +20,8 @@ use std::time::Duration;
 use mimi_content::MessageId;
 use mimid_agent_core::{Agent, AgentConfig, Event, HostOptions, ReceivedMessage};
 use mimid_agent_store::action::{SendOptions, Topic};
-use mimid_agent_store::content::BodyType;
-use mimid_agent_store::record::{Octets, Reply};
+use mimid_agent_store::content::{BodyType, MAX_RECEIVED_TEXT_LEN};
+use mimid_agent_store::record::{NoticeKind, Octets, Reply, Sender};
 use mimid_agent_store::{InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -2384,4 +2384,129 @@ async fn the_provider_handle_answers_while_the_agent_is_locked() {
         .expect("ListKeyPackages did not answer")
         .unwrap();
     drop(held);
+}
+
+/// alice's `text` in `room` as one `text/plain` part, replacing
+/// `replaces` when given, built by hand: the plain agent's own senders
+/// stop at `MAX_TEXT_LEN`, and a peer's need not.
+async fn send_raw(
+    alice: &mut Agent,
+    room: &str,
+    text: &str,
+    salt: u8,
+    replaces: Option<MessageId>,
+) -> MessageId {
+    let content = mimi_content::MimiContent {
+        salt: [salt; 16],
+        replaces,
+        topic_id: Vec::new(),
+        expires: None,
+        in_reply_to: None,
+        mimi_extensions: mimi_content::Extensions {
+            sender_uri: Some(ALICE.to_owned()),
+            room_uri: Some(room.to_owned()),
+            other: BTreeMap::new(),
+        },
+        nested_part: mimi_content::NestedPart {
+            disposition: mimi_content::Disposition::RENDER,
+            language: String::new(),
+            part: mimi_content::Part::Single {
+                content_type: "text/plain;charset=utf-8".to_owned(),
+                content: text.as_bytes().to_vec(),
+            },
+        },
+    };
+    alice.send_content(room, &content).await.unwrap().message_id
+}
+
+/// Oracle: decision mimid-1wgh.381 (a received text past
+/// `MAX_RECEIVED_TEXT_LEN` octets is never cut: its record keeps sender,
+/// time and size and no text, and the room gets one notice; an edit the
+/// same). Regression test for bead mimid-hehk.253: a received text was
+/// kept whole whatever its length, up to the hub's 4 MiB body.
+#[tokio::test]
+async fn a_received_text_past_the_limit_is_a_stub_and_one_notice() {
+    const LIMIT: usize = MAX_RECEIVED_TEXT_LEN;
+    assert_eq!(LIMIT, 256 * 1024, "the decision's number");
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, room_key, changes) = alice_and_bob(dir.path()).await;
+    // At the limit, ending in a two-octet character: kept whole.
+    let at = format!("{}\u{e9}", "a".repeat(LIMIT - 2));
+    assert_eq!(at.len(), LIMIT);
+    send_raw(&mut alice, &room, &at, 1, None).await;
+    // One octet past, the same character straddling the limit: a cut on
+    // a character boundary would keep LIMIT - 1 octets and read whole.
+    let past = format!("{}\u{e9}", "a".repeat(LIMIT - 1));
+    assert_eq!(past.len(), LIMIT + 1);
+    send_raw(&mut alice, &room, &past, 2, None).await;
+    // Hostile: bidi and zero-width characters, a four-octet character
+    // straddling the limit by three octets.
+    let short = send_raw(&mut alice, &room, "short", 3, None).await;
+    let hostile = format!("\u{202e}\u{200b}{}\u{1f600}", "b".repeat(LIMIT - 6 - 1));
+    assert_eq!(hostile.len(), LIMIT + 3);
+    send_raw(&mut alice, &room, &hostile, 4, Some(short)).await;
+    alice.send_text(&room, "after").await.unwrap();
+    until_store(&bob, &changes, |s| key_of(s, "after").is_some()).await;
+    // A sync again stores nothing more.
+    bob.sync().await.unwrap();
+
+    let state = bob.state();
+    let in_room = |m: &&mimid_agent_store::record::Message| m.room == room_key;
+    let from_alice: Vec<_> = state
+        .messages
+        .values()
+        .filter(in_room)
+        .filter(|m| m.sender == Sender::User(ALICE.to_owned()))
+        .collect();
+    assert_eq!(from_alice.len(), 4, "each stub is a record of its own");
+    let whole = from_alice
+        .iter()
+        .find(|m| m.body == at)
+        .expect("at the limit, whole");
+    assert_eq!(whole.withheld, None);
+    let stub = from_alice
+        .iter()
+        .find(|m| m.withheld == Some(LIMIT as u64 + 1))
+        .expect("the stub keeps the size");
+    assert_eq!(stub.body, "", "never cut");
+    assert!(stub.mimi_id.is_some(), "and its ids");
+    let edited = from_alice
+        .iter()
+        .find(|m| m.withheld == Some(LIMIT as u64 + 3))
+        .expect("an edit past the limit leaves a stub");
+    assert_eq!(edited.body, "", "never cut");
+    assert_eq!(edited.edit_history.len(), 1);
+    assert_eq!(edited.edit_history[0].body, "short");
+
+    let notices: Vec<_> = state
+        .messages
+        .values()
+        .filter(in_room)
+        .filter(|m| m.sender == Sender::Agent)
+        .collect();
+    assert_eq!(
+        notices.len(),
+        2,
+        "one each, after a sync again: {notices:#?}"
+    );
+    for (message, octets, said) in [
+        (stub, LIMIT as u64 + 1, "sent a message of 257 KiB"),
+        (
+            edited,
+            LIMIT as u64 + 3,
+            "sent an edit of a message of 257 KiB",
+        ),
+    ] {
+        let notice = notices
+            .iter()
+            .find(|n| {
+                n.notice
+                    == Some(NoticeKind::TextTooLong {
+                        message: message.key.clone(),
+                        octets,
+                    })
+            })
+            .expect("the notice names the stub and the size");
+        assert!(notice.body.contains(said), "{}", notice.body);
+    }
 }
