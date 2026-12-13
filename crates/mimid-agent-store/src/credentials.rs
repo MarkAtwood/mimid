@@ -54,7 +54,10 @@
 //! - **Per user** ([`Credentials`], opened for one [`Tenant`]): listing,
 //!   adding and revoking one's own app passwords.
 //! - **Revocation** ([`Credentials::revoke`]) marks the row; a revoked row
-//!   is kept [`REVOKED_KEPT_MS`] so a listing can say so, then deleted.
+//!   is kept [`REVOKED_KEPT_MS`] so a listing can say so, then deleted at
+//!   the user's next open, revoke or replace, and only the user's newest
+//!   [`MAX_REVOKED`] are kept (bead mimid-hehk.293). Revoked rows are not
+//!   held in memory: a listing reads them by the user's index.
 //!   Another process (the `app-password` CLI) may write the table: a
 //!   running daemon notices through SQLite's `PRAGMA data_version`
 //!   ([`Logins::refresh`], which every check runs first, and which the
@@ -75,7 +78,13 @@
 //! # Limitations
 //!
 //! - At most [`MAX_ACTIVE`] unrevoked credentials per user. INVENTED
-//!   VALUE.
+//!   VALUE: it bounds the SCRAM candidates of a login (§3.1); nothing the
+//!   agent knows (devices, front ends) counts a user's clients before they
+//!   log in, so there is nothing to compute it from. At most
+//!   [`MAX_REVOKED`] revoked ones, the same number.
+//! - A revoked row past [`REVOKED_KEPT_MS`] is deleted at its user's next
+//!   open, revoke or replace, not on a timer: until then it is listed,
+//!   one of at most [`MAX_REVOKED`].
 //! - A SCRAM client must type an app password in the form it was shown,
 //!   with its name and hyphens: SCRAM proves knowledge of the exact
 //!   octets, so the agent cannot normalise them. A plain login takes any
@@ -89,14 +98,16 @@
 //!   last use.
 //! - The Bearer cache holds at most [`MAX_CACHED`] entries and is emptied
 //!   when full.
-//! - Every user's rows are read again on each change to the database
-//!   file, as one user's were: the users are tens (note §5).
+//! - Every user's unrevoked rows are read again on each change to the
+//!   database file, which any user's sync makes: at most [`MAX_ACTIVE`]
+//!   per user, and the users are tens (note §5). A check then walks its
+//!   own user's rows only.
 
 pub mod limits;
 pub mod scram;
 pub mod tickets;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -190,6 +201,13 @@ pub const MAX_SECRET_LEN: usize = 64;
 /// How long a revoked row is kept, in milliseconds: 30 days. INVENTED
 /// VALUE, NOT FROM SPEC (§3.1).
 pub const REVOKED_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The most revoked rows kept per user, the newest: as many as the user
+/// may have unrevoked ([`MAX_ACTIVE`]), so a listing can name every
+/// device the user could have had at once as revoked, and a loop of adds
+/// and revokes leaves no more than that (bead mimid-hehk.293). Derived
+/// from [`MAX_ACTIVE`], itself INVENTED.
+pub const MAX_REVOKED: usize = MAX_ACTIVE;
 
 /// How often `last_used_at` is written per credential, at most, in
 /// milliseconds. INVENTED VALUE, NOT FROM SPEC (§3.1).
@@ -567,7 +585,6 @@ pub enum CredentialError {
 /// A credential as loaded.
 #[derive(Debug, Clone)]
 struct Row {
-    user: UserId,
     info: CredentialInfo,
     verifier: Verifier,
 }
@@ -583,7 +600,12 @@ struct Operator {
 #[derive(Default)]
 struct Loaded {
     accounts: Vec<Account>,
-    rows: Vec<Row>,
+    /// The unrevoked rows, by user, so a check for one user walks that
+    /// user's only (bead mimid-hehk.293). Revoked rows are not held: only
+    /// a listing reads them ([`Credentials::list`]).
+    rows: BTreeMap<UserId, Vec<Row>>,
+    /// Whose each row of `rows` is.
+    owners: HashMap<CredentialId, UserId>,
     operator: Option<Operator>,
     /// `PRAGMA data_version` when read.
     data_version: i64,
@@ -607,22 +629,37 @@ impl Loaded {
         }
     }
 
-    /// Unrevoked rows of enabled users.
-    fn active(&self) -> impl Iterator<Item = &Row> {
-        self.rows.iter().filter(|r| {
-            r.info.revoked_at.is_none() && self.account(r.user).is_some_and(|a| !a.is_disabled())
-        })
+    fn is_enabled(&self, user: UserId) -> bool {
+        self.account(user).is_some_and(|a| !a.is_disabled())
     }
 
-    fn active_of(&self, user: UserId) -> impl Iterator<Item = &Row> {
-        self.active().filter(move |r| r.user == user)
+    /// The unrevoked rows of `user`, enabled or not.
+    fn rows_of(&self, user: UserId) -> &[Row] {
+        self.rows.get(&user).map_or(&[], Vec::as_slice)
+    }
+
+    /// Unrevoked rows of enabled users.
+    fn active(&self) -> impl Iterator<Item = &Row> {
+        self.rows
+            .iter()
+            .filter(|(user, _)| self.is_enabled(**user))
+            .flat_map(|(_, rows)| rows)
+    }
+
+    /// Unrevoked rows of `user`, if enabled: that user's only.
+    fn active_of(&self, user: UserId) -> &[Row] {
+        if self.is_enabled(user) {
+            self.rows_of(user)
+        } else {
+            &[]
+        }
     }
 
     fn is_active(&self, id: CredentialId) -> bool {
         if id.0 < 0 {
             self.operator.as_ref().is_some_and(|o| o.id == id)
         } else {
-            self.active().any(|r| r.info.id == id)
+            self.owners.get(&id).is_some_and(|u| self.is_enabled(*u))
         }
     }
 
@@ -645,6 +682,13 @@ impl Loaded {
             (Some(tenant), true) => self.sole_user().is_some_and(|a| a.tenant() == tenant),
             _ => true,
         }
+    }
+
+    /// The rows a check for `user` walks ([`Loaded::active_of`]), and
+    /// all the rows in memory: what the tests measure a lookup by.
+    #[cfg(test)]
+    fn rows_read_for(&self, user: UserId) -> (usize, usize) {
+        (self.active_of(user).len(), self.owners.len())
     }
 
     fn operator_is(&self, presented: &[u8]) -> Option<CredentialId> {
@@ -740,6 +784,122 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; KEY_LEN] {
         .unwrap_or_else(|_| unreachable!("HMAC takes a key of any length"));
     mac.update(message);
     mac.finalize().into_bytes().into()
+}
+
+/// Deletes `user`'s revoked rows past [`REVOKED_KEPT_MS`] and those past
+/// the newest [`MAX_REVOKED`], on `connection`, which the caller holds
+/// with a turn of the write gate: at the user's open, revoke and replace,
+/// so a revoked row ends by one of those or by its count (bead
+/// mimid-hehk.293). Walks the user's rows only (`credentials_user_id`).
+fn purge_revoked(connection: &Connection, user: UserId) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM credentials
+         WHERE user_id = ?1 AND revoked_at IS NOT NULL
+           AND (revoked_at < ?2
+                OR id NOT IN (SELECT id FROM credentials
+                              WHERE user_id = ?1 AND revoked_at IS NOT NULL
+                              ORDER BY revoked_at DESC, id DESC LIMIT ?3))",
+        params![
+            user,
+            to_i64(now_ms().saturating_sub(REVOKED_KEPT_MS)),
+            to_i64(MAX_REVOKED as u64)
+        ],
+    )
+}
+
+/// Why [`read_rows`] failed.
+enum ReadError {
+    Database(rusqlite::Error),
+    /// The id of a row that does not parse.
+    Malformed(i64),
+}
+
+/// The rows of `credentials` matching `filter` (an SQL condition over
+/// `params`), by id: each its `user_id`, its information and its
+/// verifier.
+fn read_rows(
+    connection: &Connection,
+    filter: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<(i64, CredentialInfo, Verifier)>, ReadError> {
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT id, user_id, name, kind, salt, iterations, stored_key, server_key,
+                    created_at, created_by, last_used_at, last_used_by, revoked_at
+             FROM credentials WHERE {filter} ORDER BY id"
+        ))
+        .map_err(ReadError::Database)?;
+    type Raw = (
+        i64,
+        i64,
+        String,
+        String,
+        Vec<u8>,
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+        i64,
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+    );
+    let raws: Vec<Raw> = statement
+        .query_map(params, |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+                row.get(11)?,
+                row.get(12)?,
+            ))
+        })
+        .and_then(Iterator::collect)
+        .map_err(ReadError::Database)?;
+    let unsigned = |v: i64| u64::try_from(v).unwrap_or(0);
+    raws.into_iter()
+        .map(
+            |(
+                id,
+                user,
+                name,
+                kind,
+                row_salt,
+                iterations,
+                stored,
+                server,
+                created_at,
+                created_by,
+                used_at,
+                used_by,
+                revoked_at,
+            )| {
+                let kind = Kind::parse(&kind).ok_or(ReadError::Malformed(id))?;
+                let iterations = u32::try_from(iterations).map_err(|_| ReadError::Malformed(id))?;
+                let verifier = Verifier::from_parts(row_salt, iterations, &stored, &server)
+                    .ok_or(ReadError::Malformed(id))?;
+                let info = CredentialInfo {
+                    id: CredentialId(id),
+                    name,
+                    kind,
+                    created_at: unsigned(created_at),
+                    created_by,
+                    last_used_at: used_at.map(unsigned),
+                    last_used_by: used_by,
+                    revoked_at: revoked_at.map(unsigned),
+                };
+                Ok((user, info, verifier))
+            },
+        )
+        .collect()
 }
 
 impl Logins {
@@ -908,8 +1068,9 @@ impl Logins {
     }
 
     /// `tenant`'s own credentials over these checks, after deleting the
-    /// user's rows revoked more than [`REVOKED_KEPT_MS`] ago (only the
-    /// user's: an open for one user deletes nothing of another's).
+    /// user's revoked rows past [`REVOKED_KEPT_MS`] or [`MAX_REVOKED`]
+    /// (only the user's: an open for one user deletes nothing of
+    /// another's).
     ///
     /// # Errors
     ///
@@ -920,19 +1081,7 @@ impl Logins {
         if lock(&self.loaded).account(tenant.user_id()).is_none() {
             return Err(CredentialError::NoUser);
         }
-        let cutoff = now_ms().saturating_sub(REVOKED_KEPT_MS);
-        let purged = self
-            .writing()
-            .0
-            .execute(
-                "DELETE FROM credentials
-                 WHERE user_id = ?1 AND revoked_at IS NOT NULL AND revoked_at < ?2",
-                params![tenant.user_id(), to_i64(cutoff)],
-            )
-            .map_err(self.database_error())?;
-        if purged > 0 {
-            self.reload()?;
-        }
+        purge_revoked(&self.writing().0, tenant.user_id()).map_err(self.database_error())?;
         Ok(Credentials {
             logins: Arc::clone(self),
             tenant: tenant.clone(),
@@ -943,6 +1092,13 @@ impl Logins {
         |source| CredentialError::Database {
             path: self.path.clone(),
             source,
+        }
+    }
+
+    fn read_error(&self, error: ReadError) -> CredentialError {
+        match error {
+            ReadError::Database(e) => self.database_error()(e),
+            ReadError::Malformed(id) => CredentialError::Malformed(format!("credential {id}")),
         }
     }
 
@@ -964,73 +1120,12 @@ impl Logins {
             )
             .optional()
             .map_err(self.database_error())?;
-        let mut statement = connection
-            .prepare(
-                "SELECT id, user_id, name, kind, salt, iterations, stored_key, server_key,
-                        created_at, created_by, last_used_at, last_used_by, revoked_at
-                 FROM credentials ORDER BY id",
-            )
-            .map_err(self.database_error())?;
-        type Raw = (
-            i64,
-            i64,
-            String,
-            String,
-            Vec<u8>,
-            i64,
-            Vec<u8>,
-            Vec<u8>,
-            i64,
-            String,
-            Option<i64>,
-            Option<String>,
-            Option<i64>,
-        );
-        let raws: Vec<Raw> = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                    row.get(12)?,
-                ))
-            })
-            .and_then(Iterator::collect)
-            .map_err(self.database_error())?;
-        drop(statement);
+        let read = read_rows(&connection, "revoked_at IS NULL", []);
         drop(connection);
-        let unsigned = |v: i64| u64::try_from(v).unwrap_or(0);
-        let mut rows = Vec::with_capacity(raws.len());
-        for (
-            id,
-            user,
-            name,
-            kind,
-            row_salt,
-            iterations,
-            stored,
-            server,
-            created_at,
-            created_by,
-            used_at,
-            used_by,
-            revoked_at,
-        ) in raws
-        {
-            let malformed = || CredentialError::Malformed(format!("credential {id}"));
-            let kind = Kind::parse(&kind).ok_or_else(malformed)?;
-            let iterations = u32::try_from(iterations).map_err(|_| malformed())?;
-            let verifier = Verifier::from_parts(row_salt, iterations, &stored, &server)
-                .ok_or_else(malformed)?;
+        let read = read.map_err(|e| self.read_error(e))?;
+        let mut rows: BTreeMap<UserId, Vec<Row>> = BTreeMap::new();
+        let mut owners = HashMap::new();
+        for (user, info, verifier) in read {
             // A row of a user not in `users` cannot be: the foreign key
             // keeps it out. Kept out of every check all the same.
             let Some(user) = accounts
@@ -1040,20 +1135,8 @@ impl Logins {
             else {
                 continue;
             };
-            rows.push(Row {
-                user,
-                info: CredentialInfo {
-                    id: CredentialId(id),
-                    name,
-                    kind,
-                    created_at: unsigned(created_at),
-                    created_by,
-                    last_used_at: used_at.map(unsigned),
-                    last_used_by: used_by,
-                    revoked_at: revoked_at.map(unsigned),
-                },
-                verifier,
-            });
+            owners.insert(info.id, user);
+            rows.entry(user).or_default().push(Row { info, verifier });
         }
         let operator = match operator {
             Some((id, digest)) => Some(Operator {
@@ -1069,6 +1152,7 @@ impl Logins {
         *loaded = Loaded {
             accounts,
             rows,
+            owners,
             operator,
             data_version,
         };
@@ -1244,6 +1328,7 @@ impl Logins {
                 .map(|a| {
                     loaded
                         .active_of(a.tenant().user_id())
+                        .iter()
                         .map(|r| (r.info.id, r.info.name.clone(), r.verifier.clone()))
                         .collect()
                 })
@@ -1363,6 +1448,7 @@ impl Logins {
             .map(|account| {
                 loaded
                     .active_of(account.tenant().user_id())
+                    .iter()
                     .map(|row| {
                         (
                             Some(Login::checked(
@@ -1485,10 +1571,16 @@ impl Logins {
         }
         // The connection's own write does not move data_version, so the
         // rows in memory are not read again after it.
-        if let Some(row) = lock(&self.loaded).rows.iter_mut().find(|r| r.info.id == id) {
+        let mut loaded = lock(&self.loaded);
+        let user = loaded.owners.get(&id).copied();
+        if let Some(row) = user
+            .and_then(|u| loaded.rows.get_mut(&u))
+            .and_then(|rows| rows.iter_mut().find(|r| r.info.id == id))
+        {
             row.info.last_used_at = Some(now);
             row.info.last_used_by = Some(by.to_owned());
         }
+        drop(loaded);
         let write = {
             let by = by.to_owned();
             move |connection: &Connection| {
@@ -1605,18 +1697,35 @@ impl Credentials {
         self.logins.tickets()
     }
 
-    /// Every credential of the user's, revoked ones of the last
-    /// [`REVOKED_KEPT_MS`] included, oldest first.
+    /// Every credential of the user's, the revoked ones kept
+    /// ([`REVOKED_KEPT_MS`], [`MAX_REVOKED`]) included, oldest first. The
+    /// unrevoked ones come from memory, the revoked ones from the
+    /// database by the user's index; if those cannot be read, that is
+    /// logged and the listing has the unrevoked ones only.
     #[must_use]
     pub fn list(&self) -> Vec<CredentialInfo> {
         self.logins.refresh_quietly();
         let user = self.tenant.user_id();
-        lock(&self.logins.loaded)
-            .rows
+        let mut list: Vec<CredentialInfo> = lock(&self.logins.loaded)
+            .rows_of(user)
             .iter()
-            .filter(|r| r.user == user)
             .map(|r| r.info.clone())
-            .collect()
+            .collect();
+        let revoked = read_rows(
+            &lock(&self.logins.connection),
+            "user_id = ?1 AND revoked_at IS NOT NULL",
+            [user.get()],
+        );
+        match revoked {
+            Ok(revoked) => list.extend(revoked.into_iter().map(|(_, info, _)| info)),
+            Err(error) => tracing::warn!(
+                name: "agent_credentials_unreadable",
+                error = &self.logins.read_error(error) as &dyn std::error::Error,
+                "the credential table could not be read again"
+            ),
+        }
+        list.sort_by_key(|i| i.id);
+        list
     }
 
     /// Makes an app password named `name`, by `created_by` (`cli`, or the
@@ -1641,12 +1750,7 @@ impl Credentials {
         let (salt, user_name) = {
             let loaded = lock(&self.logins.loaded);
             let account = loaded.account(user).ok_or(CredentialError::NoUser)?;
-            let mine = || {
-                loaded
-                    .rows
-                    .iter()
-                    .filter(|r| r.user == user && r.info.revoked_at.is_none())
-            };
+            let mine = || loaded.rows_of(user).iter();
             if mine().any(|r| r.info.name == name) {
                 return Err(CredentialError::Exists(name.to_owned()));
             }
@@ -1752,12 +1856,7 @@ impl Credentials {
         let (salt, user_name) = {
             let loaded = lock(&self.logins.loaded);
             let account = loaded.account(user).ok_or(CredentialError::NoUser)?;
-            let mine = || {
-                loaded
-                    .rows
-                    .iter()
-                    .filter(|r| r.user == user && r.info.revoked_at.is_none())
-            };
+            let mine = || loaded.rows_of(user).iter();
             if !mine().any(|r| r.info.name == name) && mine().count() >= MAX_ACTIVE {
                 return Err(CredentialError::TooMany);
             }
@@ -1785,6 +1884,7 @@ impl Credentials {
                 )
                 .map_err(|e| self.logins.database_error()(e))?;
             let id = self.insert_on(&tx, name, &verifier, by)?;
+            purge_revoked(&tx, user).map_err(|e| self.logins.database_error()(e))?;
             tx.commit().map_err(|e| self.logins.database_error()(e))?;
             (revoked, id)
         };
@@ -1823,21 +1923,29 @@ impl Credentials {
         self.logins.refresh()?;
         let user = self.tenant.user_id();
         let row = lock(&self.logins.loaded)
-            .rows
+            .rows_of(user)
             .iter()
-            .find(|r| r.user == user && r.info.revoked_at.is_none() && r.info.name == name)
+            .find(|r| r.info.name == name)
             .map(|r| r.info.clone())
             .ok_or_else(|| CredentialError::NoSuch(name.to_owned()))?;
         let turn = self.logins.gate.turn().await;
-        self.logins
-            .writing()
-            .0
-            .execute(
+        {
+            let (connection, _within) = self.logins.writing();
+            let database = |e| self.logins.database_error()(e);
+            let tx = rusqlite::Transaction::new_unchecked(
+                &connection,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(database)?;
+            tx.execute(
                 "UPDATE credentials SET revoked_at = ?1
                  WHERE user_id = ?2 AND id = ?3 AND revoked_at IS NULL",
                 params![to_i64(now_ms()), user, row.id.0],
             )
-            .map_err(self.logins.database_error())?;
+            .map_err(database)?;
+            purge_revoked(&tx, user).map_err(database)?;
+            tx.commit().map_err(database)?;
+        }
         drop(turn);
         self.logins.reload()?;
         tracing::info!(
@@ -2758,6 +2866,60 @@ mod tests {
         }
     }
 
+    /// Bead mimid-hehk.293: a user's add-and-revoke loop leaves at most
+    /// [`MAX_ACTIVE`] revoked rows of the user's, the newest.
+    #[test]
+    fn add_and_revoke_loops_leave_the_table_bounded() {
+        let (dir, credentials) = open();
+        let cycles = 3 * MAX_ACTIVE;
+        for i in 0..cycles {
+            now(credentials.add(&format!("d{i}"), "cli")).unwrap();
+            now(credentials.revoke(&format!("d{i}"), "cli")).unwrap();
+        }
+        let rows: i64 = Connection::open(dir.path().join("state/mimid.sqlite"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM credentials", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, i64::try_from(MAX_ACTIVE).unwrap());
+        let listed = credentials.list();
+        assert_eq!(listed.len(), MAX_ACTIVE);
+        assert!(listed.iter().all(|i| i.revoked_at.is_some()));
+        assert_eq!(listed[0].name, format!("d{}", cycles - MAX_ACTIVE));
+        assert_eq!(listed[MAX_ACTIVE - 1].name, format!("d{}", cycles - 1));
+        // A replace revokes too, and is bounded the same.
+        for _ in 0..MAX_ACTIVE {
+            now(credentials.replace("phone", "cli")).unwrap();
+        }
+        assert_eq!(credentials.list().len(), MAX_ACTIVE + 1);
+    }
+
+    /// Bead mimid-hehk.293: what a login reads for one user does not grow
+    /// with another user's credentials, live or revoked, and revoked rows
+    /// are not held in memory at all.
+    #[test]
+    fn one_users_credentials_do_not_change_another_users_lookup() {
+        let two = two();
+        let bob = two.bob.tenant().user_id();
+        let before = lock(&two.logins.loaded).rows_read_for(bob);
+        assert_eq!(before, (1, 2));
+        // Alice's phone and these leave her one slot for the loop below.
+        for i in 0..MAX_ACTIVE - 2 {
+            now(two.alice.add(&format!("d{i}"), "cli")).unwrap();
+        }
+        for i in 0..2 * MAX_ACTIVE {
+            now(two.alice.add(&format!("r{i}"), "cli")).unwrap();
+            now(two.alice.revoke(&format!("r{i}"), "cli")).unwrap();
+        }
+        let after = lock(&two.logins.loaded).rows_read_for(bob);
+        assert_eq!(after, (1, MAX_ACTIVE), "bob's rows, and the live ones");
+        assert!(
+            two.logins
+                .check_plain(two.bob_password.shown().as_bytes(), None)
+                .is_some()
+        );
+        assert_eq!(two.alice.list().len(), MAX_ACTIVE - 1 + MAX_REVOKED);
+    }
+
     #[test]
     fn revoked_rows_are_deleted_after_thirty_days() {
         let (dir, credentials) = open();
@@ -2770,5 +2932,55 @@ mod tests {
             .execute("UPDATE credentials SET revoked_at = 1", [])
             .unwrap();
         assert!(open_at(&path).list().is_empty());
+    }
+
+    /// Bead mimid-hehk.293: an expired revoked row goes at the user's next
+    /// revoke too, not only when the user's credentials are opened.
+    #[test]
+    fn an_expired_revoked_row_goes_at_the_next_revoke() {
+        let (dir, credentials) = open();
+        now(credentials.add("old", "cli")).unwrap();
+        now(credentials.revoke("old", "cli")).unwrap();
+        Connection::open(dir.path().join("state/mimid.sqlite"))
+            .unwrap()
+            .execute("UPDATE credentials SET revoked_at = 1", [])
+            .unwrap();
+        now(credentials.add("new", "cli")).unwrap();
+        now(credentials.revoke("new", "cli")).unwrap();
+        let names: Vec<String> = credentials.list().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["new"]);
+    }
+
+    /// Bead mimid-hehk.293: a listing's read of revoked rows, and their
+    /// purge, find the user's rows by the user's index, not by a scan of
+    /// every user's.
+    #[test]
+    fn revoked_rows_are_read_and_purged_by_the_users_index() {
+        let (_dir, credentials) = open();
+        let connection = lock(&credentials.logins.connection);
+        for sql in [
+            "SELECT id FROM credentials WHERE user_id = 1 AND revoked_at IS NOT NULL ORDER BY id",
+            "DELETE FROM credentials WHERE user_id = 1 AND revoked_at IS NOT NULL
+               AND (revoked_at < 0 OR id NOT IN (SELECT id FROM credentials
+                    WHERE user_id = 1 AND revoked_at IS NOT NULL
+                    ORDER BY revoked_at DESC, id DESC LIMIT 64))",
+        ] {
+            let mut plan = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let details: Vec<String> = plan
+                .query_map([], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                details.iter().all(|d| !d.starts_with("SCAN credentials")),
+                "{sql}: {details:?}"
+            );
+            assert!(
+                details.iter().any(|d| d.contains("credentials_user_id")),
+                "{sql}: {details:?}"
+            );
+        }
     }
 }
