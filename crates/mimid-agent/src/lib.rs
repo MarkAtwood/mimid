@@ -278,6 +278,10 @@
 //!   the `413`.
 //! - Open EventSource streams are not counted against
 //!   `maxConcurrentRequests`.
+//! - `maxConcurrentRequests` and `maxConcurrentUpload` are each user's
+//!   (bead mimid-hehk.283), with no agent-wide ceiling: an agent of N
+//!   users runs up to N times each at once, so its operator sizes the
+//!   host for the users they add. Downloads have no concurrency limit.
 //! - The spans the agent opens follow one message, not one user action:
 //!   `store_send`, `store_sync` and `store_received` in the store,
 //!   `agent_send_content` and `agent_receive` in the agent, and under

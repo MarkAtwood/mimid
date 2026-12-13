@@ -853,8 +853,15 @@ and reconnects that overlap, with room to spare), and 0 is refused
   from before the upgrade is answered; a JMAP EventSource stream
   (`/jmap/eventsource`), from before its response is sent.
 - **Not counted:** a JMAP request and its response, uploads and
-  downloads, which end on their own and are bounded by the listener's
-  requests in flight; a connection that has not logged in, which the
+  downloads, which end on their own. API requests and uploads are
+  bounded by the user's own `maxConcurrentRequests` and
+  `maxConcurrentUpload` permits, one pair per user across both HTTP
+  listeners, made when the user starts and dropped when they stop, so
+  one user's slow requests never refuse another's (RFC 8620 §2 states
+  both in the user's Session; bead mimid-hehk.283). The agent-wide
+  total is those limits times the users running, which the operator
+  bounds by the users they add; there is no separate ceiling. Downloads
+  are not limited this way; a connection that has not logged in, which the
   credential limiter caps; the front-end socket's connections, which
   are a front end's, the operator's, not a user's client, and which
   that socket's own connection limit bounds; and the IRC clients of

@@ -51,15 +51,13 @@ use mimid_agent_store::runner::{
 };
 use mimid_agent_store::{SyncError, SyncReport};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::config::{Config, ConfigError};
 use crate::didwebvh::LogWatch;
 #[cfg(test)]
 use crate::http::Endpoint;
-use crate::http::{
-    self, CHANGE_BUFFER, Listener, MAX_CONCURRENT_REQUESTS, MAX_CONCURRENT_UPLOAD, stopped,
-};
+use crate::http::{self, CHANGE_BUFFER, Listener, stopped};
 use crate::token::{LocalToken, TokenError};
 use mimid_agent_store::links::AttachmentLinks;
 
@@ -132,6 +130,9 @@ struct User {
     /// Ticks whenever the user's JMAP states may have moved: one channel
     /// for both HTTP listeners, so the states are recomputed once.
     changes: broadcast::Sender<()>,
+    /// The user's JMAP request and upload permits, one pair for both
+    /// HTTP listeners and no other user's (bead mimid-hehk.283).
+    permits: http::Permits,
     /// The user's own stop: raised when the daemon stops, or when the
     /// operator stops this user (bead mimid-vc8m.7.2). Every task below
     /// ends at it.
@@ -467,10 +468,6 @@ impl Daemon {
         let pushing = config.jmap.webpush || config.irc.as_ref().is_some_and(|irc| irc.webpush);
         let stores: http::Stores = Arc::default();
         let (stop, stop_receiver) = watch::channel(false);
-        // What the endpoints share: the request and upload limits are the
-        // agent's rather than each listener's or each user's.
-        let in_flight = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-        let uploads = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOAD));
         // docs/design/frontend-auth.md §6.6: with `source = "local-ca"`
         // the endpoint serves the CA setup page, built once here.
         let ca_page = match tls.as_ref().and_then(|tls| tls.local_ca()) {
@@ -523,8 +520,6 @@ impl Daemon {
                 users: std::sync::RwLock::default(),
                 base,
                 stores: Arc::clone(&stores),
-                in_flight: Arc::clone(&in_flight),
-                uploads: Arc::clone(&uploads),
                 stop: stop_receiver.clone(),
                 allowed_origins: config.allowed_origins.clone(),
                 port,
@@ -1342,6 +1337,7 @@ impl Roster {
             pushes,
             chat,
             changes: broadcast::channel(CHANGE_BUFFER).0,
+            permits: http::Permits::new(),
             stop: Arc::new(watch::channel(false).0),
             runner: None,
             tasks: Vec::new(),
@@ -1367,6 +1363,7 @@ impl Roster {
                 &user.credentials,
                 user.chat.as_ref(),
                 &user.changes,
+                &user.permits,
             )?;
         }
         if let Some((irc, push)) = &self.irc {
