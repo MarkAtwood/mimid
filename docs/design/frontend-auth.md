@@ -306,10 +306,14 @@ A row in a new table in `mimid.sqlite` (INVENTED names):
 | `scram` | SCRAM-SHA-256 (RFC 7677): salt, iteration count, StoredKey, ServerKey (RFC 5802 §3). No SCRAM-SHA-1 (decision A2). The salt is the user's one SCRAM salt (§3.3). |
 | `created_at`, `created_by` | When, and from where (`cli`, `irc`, `jmap`, and the credential that asked). |
 | `last_used_at`, `last_used_by` | The last successful login: time, front end, peer address. Written at most once a minute per credential (INVENTED) so busy HTTP clients do not churn the database. |
-| `revoked_at` | Null until revoked. A revoked row is kept 30 days (INVENTED) so the listing can say "revoked", then deleted. |
+| `revoked_at` | Null until revoked. A revoked row is kept 30 days (INVENTED) so the listing can say "revoked", then deleted. As built (bead mimid-hehk.293): deleted at the user's next open, revoke or replace, and at most 64 revoked rows per user, the newest, are kept, so an add-and-revoke loop leaves the table bounded. |
 
 At most 64 unrevoked credentials per user (INVENTED). That bounds the
-cost of a SCRAM proof checked against each of the user's (§3.3).
+cost of a SCRAM proof checked against each of the user's (§3.3). As
+built, it also bounds what one user adds to the rows the agent reads
+again on each change to the database, which every login checks first;
+revoked rows are not among them, and a check walks only its own user's
+rows (bead mimid-hehk.293).
 
 As built, the rows are per user (`user_id` first in their keys;
 docs/design/multi-user-agent.md §2.2), and each is checked only for the
