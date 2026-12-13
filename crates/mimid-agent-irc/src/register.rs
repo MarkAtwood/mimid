@@ -431,11 +431,16 @@ impl Unregistered {
         }
     }
 
-    /// Logs a login with `login` by `mechanism` (§7.2: INFO from the
-    /// network, DEBUG on loopback), records its use, and frees the
+    /// Logs a login with `login` by `mechanism` once it is attached to
+    /// its user (§7.2: INFO from the network; on loopback INFO for the
+    /// credential's first login this run and DEBUG after,
+    /// [`Authenticator::first_use`]), records its use, and frees the
     /// connection's place under the caps.
+    ///
+    /// [`Authenticator::first_use`]: mimid_agent_store::api::Authenticator::first_use
     pub(crate) fn log_login(&mut self, login: &Login, mechanism: &str) {
-        if self.peer.ip().is_loopback() {
+        let first = self.lobby.credentials.first_use(login.id);
+        if self.peer.ip().is_loopback() && !first {
             tracing::debug!(peer = %self.peer, mechanism, credential = %login.name, "IRC login");
         } else {
             tracing::info!(
@@ -515,12 +520,14 @@ impl Unregistered {
         {
             return;
         }
-        let login = match (
+        // SASL's login was logged when it succeeded (`sasl_succeeded`);
+        // PASS's is logged below, once attached.
+        let (login, by_pass) = match (
             self.sasl_login.clone(),
             self.sasl_failures,
             self.pass.clone(),
         ) {
-            (Some(login), _, _) => Some(login),
+            (Some(login), _, _) => (Some(login), false),
             // docs/design/multi-user-agent.md §4: the nick that comes
             // with PASS is a username, and with an app password must be
             // its user's name. The agent token names no user.
@@ -533,11 +540,9 @@ impl Unregistered {
                             .is_some_and(|nick| user.nick_is_user(nick))
                 }) =>
             {
-                self.lobby.credentials.limiter().succeeded(self.peer.ip());
-                self.log_login(&login, "PASS");
-                Some(login)
+                (Some(login), true)
             }
-            _ => None,
+            _ => (None, false),
         };
         let Some(login) = login else {
             // docs/design/frontend-auth.md §4.6: a matched tailnet node
@@ -580,10 +585,18 @@ impl Unregistered {
         };
         if !self.attach(&login) {
             // Checked when the login was taken; a user no longer served
-            // since is refused as a wrong password is.
+            // since is refused as a wrong password is, and logged as a
+            // failure: a PASS login is logged only past this point
+            // (§7.2).
+            let mechanism = if by_pass { "PASS" } else { "SASL" };
+            self.login_failed(mechanism, "user-not-served").await;
             self.numeric("464", &["Password incorrect"]);
             self.close("Bad password");
             return;
+        }
+        if by_pass {
+            self.lobby.credentials.limiter().succeeded(self.peer.ip());
+            self.log_login(&login, "PASS");
         }
         self.registered(Some(login), false);
     }

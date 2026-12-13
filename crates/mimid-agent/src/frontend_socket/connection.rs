@@ -338,13 +338,7 @@ pub(crate) async fn admit(
                     user,
                     place,
                 } = session;
-                tracing::debug!(
-                    transport = peer.transport(),
-                    front_end = %front_end,
-                    instance = %instance.name,
-                    credential = %login.name,
-                    "front-end connection admitted"
-                );
+                admitted(&shared, peer, &login, &front_end, &instance.name);
                 serve(
                     input,
                     Ctx::new(
@@ -386,6 +380,38 @@ pub(crate) async fn admit(
     drop(permit);
     if let Some(mut output) = output {
         output.close().await;
+    }
+}
+
+/// Logs an accepted hello (docs/design/frontend-auth.md §7.2): at INFO
+/// over TLS and the WebSocket; over the Unix socket and plain TCP, which
+/// is loopback only, at INFO for the credential's first login this run
+/// and DEBUG after ([`Logins::first_use`]), so that a front end that
+/// reconnects often does not fill the log.
+///
+/// [`Logins::first_use`]: mimid_agent_store::credentials::Logins::first_use
+fn admitted(shared: &Shared, peer: Peer, login: &Login, front_end: &str, instance: &str) {
+    let first = shared.logins.first_use(login.id);
+    let local = matches!(peer, Peer::Unix { .. } | Peer::Tcp(_));
+    if local && !first {
+        tracing::debug!(
+            transport = peer.transport(),
+            front_end = %front_end,
+            instance = %instance,
+            credential = %login.name,
+            "front-end connection admitted"
+        );
+    } else {
+        tracing::info!(
+            name: "agent_login",
+            front_end = peer.transport(),
+            peer = %peer.source(),
+            mechanism = "hello",
+            credential = %login.name,
+            front_end_name = %front_end,
+            instance = %instance,
+            "front-end connection admitted"
+        );
     }
 }
 

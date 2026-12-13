@@ -685,6 +685,9 @@ pub struct Logins {
     cache: Mutex<HashMap<[u8; 32], Login>>,
     /// When `last_used_at` was last written, by credential.
     last_written: Mutex<HashMap<CredentialId, u64>>,
+    /// The credentials that have logged in since the agent started
+    /// ([`Logins::first_use`]).
+    used_this_run: Mutex<BTreeSet<CredentialId>>,
     /// Ticks when the set of active credentials changes.
     changes: watch::Sender<u64>,
     /// Failed logins and unauthenticated connections (§7.1), shared by
@@ -895,6 +898,7 @@ impl Logins {
             loaded: Mutex::new(Loaded::default()),
             cache: Mutex::new(HashMap::new()),
             last_written: Mutex::new(HashMap::new()),
+            used_this_run: Mutex::new(BTreeSet::new()),
             changes: watch::Sender::new(0),
             limiter: Arc::new(limits::Limiter::new()),
             tickets: tickets::Tickets::new(),
@@ -1440,6 +1444,18 @@ impl Logins {
     #[must_use]
     pub fn tickets(&self) -> &tickets::Tickets {
         &self.tickets
+    }
+
+    /// Whether this is credential `id`'s first successful login since
+    /// these checks were opened, that is since the agent started: on
+    /// loopback, that login is logged at INFO and later ones at DEBUG, so
+    /// that a busy local client does not fill the log
+    /// (docs/design/frontend-auth.md §7.2). Each call counts as the use.
+    // ponytail: one id per credential that logged in this run, never
+    // pruned; the ceiling is the credentials made in one run, which a
+    // revoked one's id stays in until the agent restarts.
+    pub fn first_use(&self, id: CredentialId) -> bool {
+        lock(&self.used_this_run).insert(id)
     }
 
     /// Notes a successful login with credential `id` by `by` (the front
@@ -2665,6 +2681,32 @@ mod tests {
             Some("irc 127.0.0.1:5000")
         );
         assert!(listed[0].last_used_at.is_some());
+    }
+
+    /// §7.2 (bead mimid-hehk.186): each credential's first login of the
+    /// run, counted across every front end of one `Logins`, and only
+    /// that one.
+    #[test]
+    fn first_use_is_once_per_credential_and_run() {
+        let two = two();
+        let alice = two
+            .logins
+            .check_plain(two.alice_password.shown().as_bytes(), None)
+            .unwrap();
+        let bob = two
+            .logins
+            .check_plain(two.bob_password.shown().as_bytes(), None)
+            .unwrap();
+        assert!(two.logins.first_use(alice.id));
+        assert!(!two.logins.first_use(alice.id));
+        assert!(
+            two.logins.first_use(bob.id),
+            "another credential's is its own"
+        );
+        assert!(!two.logins.first_use(bob.id));
+        // A new run, a new count.
+        let again = Logins::open(&two.path).unwrap();
+        assert!(again.first_use(alice.id));
     }
 
     #[test]

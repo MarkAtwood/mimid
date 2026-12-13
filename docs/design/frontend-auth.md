@@ -1336,8 +1336,11 @@ Following AGENTS.md's "secrets never reach logs":
 
 | Event | Level | Fields |
 |---|---|---|
-| Login succeeded on a network listener | INFO | front end, mechanism, credential name, peer address |
-| Login succeeded on loopback | DEBUG | same |
+| Login succeeded on a network listener (JMAP or IRC from a peer off loopback; the front-end protocol over TLS or the WebSocket, `mechanism` `hello`) | INFO, `agent_login` | front end, mechanism, credential name, peer address |
+| Login succeeded on loopback (JMAP or IRC from a loopback peer; the front-end protocol over the Unix socket or plain TCP) | INFO, `agent_login`, for the credential's first login since the agent started; DEBUG after (bead mimid-hehk.186) | same |
+| A front end's user logged in at the agent (the front-end protocol's `Login` or `ScramFinish`) | INFO, `agent_login`; from a loopback `source`, as a loopback login | front end, instance, mechanism, credential name, the user's source address |
+| The operator's users endpoint called (`/mimid/users/...`) | INFO, `agent_login`, each call | front end `operator`, method, operation (the path), credential name, peer address |
+| Login refused after its credential checked out, because the front end no longer serves its user (IRC) | as a failed login, reason `user-not-served`; no `agent_login` | front end, mechanism, peer address |
 | Login by tailnet identity | INFO | front end, node name, login name or matching tag, peer address |
 | A tailnet session closed because its node no longer matches | INFO | node name, why (gone, tag removed, denied) |
 | A JMAP request authenticated from the cache | TRACE | credential name |
@@ -1348,6 +1351,15 @@ Following AGENTS.md's "secrets never reach logs":
 | Session closed because its credential was revoked | INFO | front end, credential name, peer |
 | Certificate renewed | INFO | names, not-after |
 | Certificate renewal failed | WARN, ERROR near expiry (§5.4) | source, error |
+
+A loopback login's first use is counted per credential across every
+front end of the agent's (the `Logins` checks they share): a credential
+that logged in once over JMAP logs its later IRC logins at DEBUG. The
+out-of-process IRC program counts its own, since its process starts,
+and the agent logs the `Login` it checks for it as well. The first login
+of each credential in a run is at INFO so that a stolen credential's
+first use shows at the default level even on loopback, while a client
+that polls or reconnects all day does not fill the log.
 
 Never logged: any secret, any SCRAM value, any token, the username
 text (people paste passwords there), the SASL payload, or an

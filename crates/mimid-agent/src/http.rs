@@ -1093,7 +1093,7 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
         // §7.1: the refusal is the protocol's normal one, after the
         // source's delay; never a silent drop.
         if !link && !ca {
-            login_failed(&endpoint.logins, presented.as_ref(), peer).await;
+            login_failed(&endpoint.logins, "jmap", presented.as_ref(), peer).await;
         }
         let mut response = problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY);
         let headers = response.headers_mut();
@@ -1147,21 +1147,33 @@ pub(crate) async fn operator_guard(
         Some(Presented::Bearer(secret)) if !secret.contains(&b'.') => listener
             .logins
             .check_hello(secret)
-            .is_some_and(|login| login.is_operator()),
-        _ => false,
+            .filter(Login::is_operator),
+        _ => None,
     };
-    if !operator {
-        let peer = request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(peer)| *peer);
-        login_failed(&listener.logins, presented.as_ref(), peer).await;
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| *peer);
+    let Some(operator) = operator else {
+        login_failed(&listener.logins, "operator", presented.as_ref(), peer).await;
         let mut response = problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY);
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return response;
-    }
+    };
+    // §7.2: each call, at INFO, with what it does; the change it makes
+    // may log its own line, which does not say who asked.
+    tracing::info!(
+        name: "agent_login",
+        front_end = "operator",
+        peer = peer.map(tracing::field::display),
+        mechanism = "bearer",
+        credential = %operator.name,
+        method = %request.method(),
+        operation = %request.uri().path(),
+        "operator users call"
+    );
     next.run(request).await
 }
 
@@ -1399,7 +1411,9 @@ const MAX_BASIC_LEN: usize = 512;
 
 /// Notes a successful login: the limiter forgets the source's failures,
 /// the credential records the use with its peer, and §7.2's line is
-/// logged (INFO from the network, DEBUG on loopback).
+/// logged: INFO from the network; on loopback INFO for the credential's
+/// first login this run and DEBUG after ([`Logins::first_use`]), so that
+/// a client polling the endpoint does not fill the log.
 fn login_succeeded(
     logins: &Logins,
     login: &Login,
@@ -1407,34 +1421,40 @@ fn login_succeeded(
     peer: Option<SocketAddr>,
 ) {
     let mechanism = presented.map_or("bearer", Presented::mechanism);
-    match peer {
-        Some(peer) => {
-            logins.limiter().succeeded(peer.ip());
-            logins.note_used(login.id, &format!("jmap {peer}"));
-            if peer.ip().is_loopback() {
-                tracing::debug!(peer = %peer, mechanism, credential = %login.name, "JMAP login");
-            } else {
-                tracing::info!(
-                    name: "agent_login",
-                    front_end = "jmap",
-                    peer = %peer,
-                    mechanism,
-                    credential = %login.name,
-                    "JMAP login"
-                );
-            }
-        }
-        None => {
-            logins.note_used(login.id, "jmap");
-            tracing::debug!(mechanism, credential = %login.name, "JMAP login");
-        }
+    let first = logins.first_use(login.id);
+    if let Some(peer) = peer {
+        logins.limiter().succeeded(peer.ip());
+        logins.note_used(login.id, &format!("jmap {peer}"));
+    } else {
+        logins.note_used(login.id, "jmap");
+    }
+    let local = peer.is_none_or(|peer| peer.ip().is_loopback());
+    let peer = peer.map(tracing::field::display);
+    if local && !first {
+        tracing::debug!(peer, mechanism, credential = %login.name, "JMAP login");
+    } else {
+        tracing::info!(
+            name: "agent_login",
+            front_end = "jmap",
+            peer,
+            mechanism,
+            credential = %login.name,
+            "JMAP login"
+        );
     }
 }
 
 /// Counts a failed login and waits the source's delay before the `401`
 /// (§7.1); logs it (§7.2). A request with no `Authorization` header at
 /// all is counted too: it is how a wrong-password client retries.
-async fn login_failed(logins: &Logins, presented: Option<&Presented>, peer: Option<SocketAddr>) {
+/// `front_end` names the endpoint in the log: `jmap`, or `operator` for
+/// [`operator_guard`]'s.
+async fn login_failed(
+    logins: &Logins,
+    front_end: &'static str,
+    presented: Option<&Presented>,
+    peer: Option<SocketAddr>,
+) {
     let mechanism = presented.map_or("none", Presented::mechanism);
     let reason = match presented {
         None => "no-credential",
@@ -1444,7 +1464,7 @@ async fn login_failed(logins: &Logins, presented: Option<&Presented>, peer: Opti
         Some(_) => "no-such-credential",
     };
     let Some(peer) = peer else {
-        tracing::debug!(mechanism, reason, "JMAP login failed");
+        tracing::debug!(front_end, mechanism, reason, "HTTP login failed");
         return;
     };
     let failure = logins
@@ -1453,7 +1473,7 @@ async fn login_failed(logins: &Logins, presented: Option<&Presented>, peer: Opti
     if failure.slowing_starts {
         tracing::warn!(
             name: "agent_login_slowed",
-            front_end = "jmap",
+            front_end,
             peer = %peer,
             "failed logins from this source are now answered slowly"
         );
@@ -1461,14 +1481,14 @@ async fn login_failed(logins: &Logins, presented: Option<&Presented>, peer: Opti
     if failure.first {
         tracing::info!(
             name: "agent_login_failed",
-            front_end = "jmap",
+            front_end,
             peer = %peer,
             mechanism,
             reason,
-            "JMAP login failed"
+            "HTTP login failed"
         );
     } else {
-        tracing::debug!(peer = %peer, mechanism, reason, "JMAP login failed");
+        tracing::debug!(front_end, peer = %peer, mechanism, reason, "HTTP login failed");
     }
     if !failure.delay.is_zero() {
         tokio::time::sleep(failure.delay).await;
