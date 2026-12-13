@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS edits (id INTEGER PRIMARY KEY AUTOINCREMENT,
 /// A name here is matched in a statement's text, so the list is of whole
 /// table names and the match is advisory. OpenMLS's tables are matched
 /// by their prefix instead, since the crate names them.
-pub const INVARIANTS: [(&str, &str); 9] = [
+pub const INVARIANTS: [(&str, &str); 10] = [
     (
         "users",
         "each row is a user of this agent: every per-user row of every other table names \
@@ -104,6 +104,12 @@ pub const INVARIANTS: [(&str, &str); 9] = [
         "each row is the Welcome and ratchet tree of an invite the agent_state row lists as \
          pending; a row dropped here leaves that invite unreadable and the agent refuses to \
          start, and the invite cannot be had again but from the inviter",
+    ),
+    (
+        "awaiting_tree",
+        "each row is the Welcome of an invite waiting for its ratchet tree that the \
+         agent_state row lists; a row dropped here makes the agent refuse to start, and the \
+         invite cannot be had again but from the inviter",
     ),
     (
         "credentials",

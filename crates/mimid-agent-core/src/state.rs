@@ -14,8 +14,19 @@
 //!   pending ([`Invite`]), one row per invite written when it changes, so
 //!   the `agent_state` row that every message rewrites does not carry
 //!   them (bead mimid-hehk.8), the `schema_version` part
-//!   `pending_invite`; the tree is read from its row when it is needed,
-//!   and not kept in memory (bead mimid-hehk.274);
+//!   `pending_invite`; the Welcome and tree are read from the row when
+//!   they are needed, and not kept in memory (beads mimid-hehk.274,
+//!   mimid-hehk.319);
+//! - `awaiting_tree`: the Welcome of each one waiting for its ratchet
+//!   tree ([`Awaiting`]), one row per Welcome written once and deleted
+//!   when it becomes an invite or is dropped, read when its tree is
+//!   fetched (bead mimid-hehk.319), the `schema_version` part
+//!   `awaiting_tree`;
+//! - `consumed_welcome`: the digest of each Welcome already used
+//!   ([`Consumed`]), so a second copy is dropped, one row per Welcome
+//!   written once and deleted when it is the oldest past
+//!   [`MAX_CONSUMED_WELCOMES`] (bead mimid-hehk.319), the
+//!   `schema_version` part `consumed_welcome`;
 //! - `held_message`: each MLSMessage held for a room not joined yet
 //!   ([`Held`]), one row per message written once and deleted when it is
 //!   replayed or dropped, read only for the replay (bead mimid-hehk.274),
@@ -104,6 +115,49 @@ const HELD_SCHEMA_PART: &str = "held_message";
 
 /// The schema of the `held_message` table.
 const HELD_SCHEMA_VERSION: i64 = 1;
+
+/// The `schema_version` part of the `awaiting_tree` table, made when a
+/// database has none, as [`INVITES_SCHEMA_PART`] is (bead
+/// mimid-hehk.319): the Welcomes waiting for their tree that a state
+/// saved before holds in the row, hex, move there at the next open
+/// ([`read`]).
+const AWAITING_SCHEMA_PART: &str = "awaiting_tree";
+
+/// The schema of the `awaiting_tree` table.
+const AWAITING_SCHEMA_VERSION: i64 = 1;
+
+/// One row per Welcome waiting for its ratchet tree ([`Awaiting`]): the
+/// MLSMessage as it came. The number and the room stay in the
+/// `agent_state` row, as an invite's do.
+const AWAITING_SCHEMA: &str = "
+CREATE TABLE awaiting_tree (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    number INTEGER NOT NULL,
+    welcome BLOB NOT NULL,
+    PRIMARY KEY (user_id, number)
+) STRICT;
+";
+
+/// The `schema_version` part of the `consumed_welcome` table, made when a
+/// database has none (bead mimid-hehk.319): the used Welcomes that a
+/// state saved before holds in the row, hex, move there at the next open
+/// ([`read`]).
+const CONSUMED_SCHEMA_PART: &str = "consumed_welcome";
+
+/// The schema of the `consumed_welcome` table.
+const CONSUMED_SCHEMA_VERSION: i64 = 1;
+
+/// One row per Welcome already used ([`Consumed`]), keyed by its
+/// `number`, which orders them oldest first: the SHA-256 digest of the
+/// MLSMessage, which is all a second copy is told by.
+const CONSUMED_SCHEMA: &str = "
+CREATE TABLE consumed_welcome (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    number INTEGER NOT NULL,
+    digest BLOB NOT NULL,
+    PRIMARY KEY (user_id, number)
+) STRICT;
+";
 
 /// One row per held message ([`Held`]), keyed by its `number`, which
 /// orders a user's held messages oldest first across all rooms (the
@@ -208,16 +262,27 @@ pub(crate) struct Room {
 /// row, which every message rewrites: a tree is about 400 octets a
 /// member (bead mimid-hehk.8). The row keeps the number and the room. A
 /// state saved before holds both in the row, read from there once and
-/// moved to the table at the next start ([`read`]). Once saved, the tree
-/// is not kept in memory either ([`Tree::Stored`]): it is read from its
-/// row by [`invite_tree`] when the invite is staged or joined, so the
-/// [`MAX_PENDING_INVITES`] trees of up to a frame each do not stay
-/// resident (bead mimid-hehk.274).
+/// moved to the table at the next start ([`read`]). Once saved, neither
+/// is kept in memory ([`Octets::Stored`]): they are read from the row by
+/// [`invite_octets`] when the invite is staged or joined, so the
+/// [`MAX_PENDING_INVITES`] Welcomes and trees of up to a frame each do
+/// not stay resident (beads mimid-hehk.274, mimid-hehk.319). What tells
+/// a second copy of the Welcome is its [`Invite::digest`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Invite {
-    /// The MLSMessage carrying the Welcome, hex.
-    #[serde(default, skip_serializing)]
-    pub welcome: String,
+    /// The MLSMessage carrying the Welcome. A state saved before the
+    /// table holds it in the row, hex; one with none there and no row
+    /// is refused by [`read`].
+    #[serde(
+        default = "no_welcome",
+        skip_serializing,
+        deserialize_with = "saved_welcome"
+    )]
+    pub welcome: Octets,
+    /// The SHA-256 digest of the Welcome ([`welcome_digest`]), set when
+    /// it is kept and by [`read`].
+    #[serde(skip)]
+    pub digest: Digest,
     /// The full ratchet tree, when it came with the Welcome. A state
     /// saved before the table holds it in the row, hex.
     #[serde(
@@ -226,7 +291,7 @@ pub(crate) struct Invite {
         deserialize_with = "saved_tree",
         rename = "ratchet_tree"
     )]
-    pub ratchet_tree: Option<Tree>,
+    pub ratchet_tree: Option<Octets>,
     /// The number [`crate::Agent::join`] takes; stable while other
     /// invites come and go.
     pub number: u64,
@@ -238,32 +303,122 @@ pub(crate) struct Invite {
     pub room: Option<String>,
 }
 
-/// Where an invite's ratchet tree is ([`Invite::ratchet_tree`]).
+/// A Welcome that came with the RatchetTreeOption `distributionService`,
+/// waiting for the ratchet tree from the room's hub before it becomes an
+/// invite (decision mimid-1wgh.81).
+///
+/// Kept as an [`Invite`] is (bead mimid-hehk.319): the `agent_state` row
+/// keeps the number and the room, the Welcome is in its `awaiting_tree`
+/// row, written once and read by [`awaiting_welcome`] when the tree is
+/// fetched, and not kept in memory once saved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Awaiting {
+    /// The key of its row, which orders the Welcomes waiting, oldest
+    /// first; given by [`State::await_tree`].
+    pub number: u64,
+    /// The `roomId` of the Chat it was stored in, as [`Invite::room`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    /// The MLSMessage carrying the Welcome, where it is.
+    #[serde(skip, default = "no_welcome")]
+    pub welcome: Octets,
+    /// The SHA-256 digest of the Welcome ([`welcome_digest`]).
+    #[serde(skip)]
+    pub digest: Digest,
+}
+
+/// A Welcome already joined, declined, discarded or evicted, so that a
+/// second copy of it is dropped: its digest, in its `consumed_welcome`
+/// row (bead mimid-hehk.319).
+#[derive(Debug, Clone)]
+pub(crate) struct Consumed {
+    /// The key of its row, which orders the used Welcomes, oldest first;
+    /// given by [`State::consume_welcome`].
+    pub number: u64,
+    /// The SHA-256 digest of the Welcome ([`welcome_digest`]).
+    pub digest: Digest,
+    /// Whether the next [`save`] writes its row.
+    pub unsaved: bool,
+}
+
+/// The SHA-256 digest of a Welcome's MLSMessage, which tells a second
+/// copy of it, octet for octet, without keeping the octets.
+pub(crate) type Digest = [u8; 32];
+
+/// [`Digest`] of `welcome`.
+pub(crate) fn welcome_digest(welcome: &[u8]) -> Digest {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(welcome).into()
+}
+
+/// Where octets kept in a row of their own are: an invite's Welcome or
+/// tree ([`Invite`]), or a Welcome waiting for its tree ([`Awaiting`]).
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum Tree {
-    /// In the invite's `pending_invite` row: read with [`invite_tree`].
+pub(crate) enum Octets {
+    /// In the row: read with [`invite_octets`] or [`awaiting_welcome`].
     Stored,
     /// Not written yet: the next [`save`] writes it and keeps
-    /// [`Tree::Stored`] in its place.
+    /// [`Octets::Stored`] in its place. Empty only for a Welcome that
+    /// is missing ([`no_welcome`]).
     Unsaved(Vec<u8>),
 }
 
-impl std::fmt::Debug for Tree {
+impl std::fmt::Debug for Octets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Tree::Stored => f.write_str("Stored"),
-            Tree::Unsaved(tree) => write!(f, "Unsaved({} octets)", tree.len()),
+            Octets::Stored => f.write_str("Stored"),
+            Octets::Unsaved(octets) => write!(f, "Unsaved({} octets)", octets.len()),
         }
     }
 }
 
+/// A Welcome not known yet: the row's, read by [`read`], takes its
+/// place, and one still missing then is refused.
+fn no_welcome() -> Octets {
+    Octets::Unsaved(Vec::new())
+}
+
+/// [`Invite::welcome`] as a state saved before bead mimid-hehk.8 holds it
+/// in the row: hex.
+fn saved_welcome<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Octets, D::Error> {
+    hex::decode(String::deserialize(d)?)
+        .map(Octets::Unsaved)
+        .map_err(|_| serde::de::Error::custom("an invite's Welcome is not hex"))
+}
+
+/// [`State::saved_awaiting`] and [`State::consumed_welcomes`] as a state
+/// saved before bead mimid-hehk.319 holds them in the row: each Welcome
+/// hex.
+fn saved_welcomes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .into_iter()
+        .map(|welcome| {
+            hex::decode(welcome).map_err(|_| serde::de::Error::custom("a Welcome is not hex"))
+        })
+        .collect()
+}
+
+/// [`State::consumed_welcomes`] as a state saved before bead
+/// mimid-hehk.319 holds them: kept unsaved, so the next [`save`] moves
+/// them to their table, and numbered by [`read`].
+fn saved_consumed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Consumed>, D::Error> {
+    Ok(saved_welcomes(d)?
+        .iter()
+        .map(|welcome| Consumed {
+            number: 0,
+            digest: welcome_digest(welcome),
+            unsaved: true,
+        })
+        .collect())
+}
+
 /// [`Invite::ratchet_tree`] as a state saved before bead mimid-hehk.8
 /// holds it in the row: hex, or none.
-fn saved_tree<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Tree>, D::Error> {
+fn saved_tree<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Octets>, D::Error> {
     Option::<String>::deserialize(d)?
         .map(|tree| {
             hex::decode(tree)
-                .map(Tree::Unsaved)
+                .map(Octets::Unsaved)
                 .map_err(|_| serde::de::Error::custom("an invite's ratchet tree is not hex"))
         })
         .transpose()
@@ -391,19 +546,35 @@ pub(crate) struct State {
     /// them there, read once ([`saved_held`]).
     #[serde(default, skip_serializing, deserialize_with = "saved_held")]
     pub held: Vec<Held>,
-    /// Welcomes (hex) already joined, newest last.
-    #[serde(default)]
-    pub consumed_welcomes: Vec<String>,
-    /// Welcomes (hex) that came with the RatchetTreeOption
+    /// Welcomes already used, oldest first, at most
+    /// `MAX_CONSUMED_WELCOMES` (`crate::agent`): their digests, in the
+    /// `consumed_welcome` table. Not in the row; a state saved before the
+    /// table holds them there, hex, read once ([`saved_consumed`]).
+    #[serde(default, skip_serializing, deserialize_with = "saved_consumed")]
+    pub consumed_welcomes: Vec<Consumed>,
+    /// Welcomes that came with the RatchetTreeOption
     /// `distributionService`, oldest first, waiting for the ratchet tree
     /// from the room's hub before they become invites (decision
-    /// mimid-1wgh.81).
-    #[serde(default)]
-    pub awaiting_tree: Vec<String>,
-    /// For Welcomes in `awaiting_tree`, by Welcome (hex), the `roomId` of
-    /// the Chat each was stored in, as [`Invite::room`].
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub awaiting_tree_rooms: BTreeMap<String, String>,
+    /// mimid-1wgh.81): each one's number and room, its Welcome being in
+    /// the `awaiting_tree` table ([`Awaiting`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting: Vec<Awaiting>,
+    /// The Welcomes waiting for their tree as a state saved before bead
+    /// mimid-hehk.319 holds them in the row, hex, under the name
+    /// `awaiting_tree`: read once, and moved to [`State::awaiting`] by
+    /// [`State::adopt_saved_awaiting`].
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "awaiting_tree",
+        deserialize_with = "saved_welcomes"
+    )]
+    pub saved_awaiting: Vec<Vec<u8>>,
+    /// For [`State::saved_awaiting`], by Welcome (hex), the `roomId` of
+    /// the Chat each was stored in, as a state saved before bead
+    /// mimid-hehk.319 holds it.
+    #[serde(default, skip_serializing, rename = "awaiting_tree_rooms")]
+    pub saved_awaiting_rooms: BTreeMap<String, String>,
     /// The KeyPackages this device published that the server still
     /// holds, by id (the unpadded base64url KeyPackageRef), as of
     /// `key_package_state` and the publishing since (findings log F9).
@@ -562,6 +733,16 @@ pub(crate) struct State {
     /// table.
     #[serde(skip)]
     pub stored_held: Option<std::collections::BTreeSet<u64>>,
+    /// The numbers of the rows the `awaiting_tree` table holds for this
+    /// user as of the last [`save`] or [`read`], as
+    /// [`State::stored_held`].
+    #[serde(skip)]
+    pub stored_awaiting: Option<std::collections::BTreeSet<u64>>,
+    /// The numbers of the rows the `consumed_welcome` table holds for
+    /// this user as of the last [`save`] or [`read`], as
+    /// [`State::stored_held`].
+    #[serde(skip)]
+    pub stored_consumed: Option<std::collections::BTreeSet<u64>>,
 }
 
 /// [`State::stored_invites`]: by invite number, whether its row has a
@@ -582,6 +763,10 @@ pub(crate) type StoredInvites = BTreeMap<u64, bool>;
 /// [`mimid_live::MAX_MESSAGE_BYTES`], so this bounds the octets the
 /// invites hold.
 pub const MAX_PENDING_INVITES: usize = 32;
+
+/// Used Welcomes remembered ([`State::consumed_welcomes`]), so a second
+/// copy is dropped. INVENTED, NOT FROM SPEC: the value.
+pub(crate) const MAX_CONSUMED_WELCOMES: usize = 16;
 
 /// The most octets of MLSMessages (and their Franks) [`State::held`]
 /// keeps for one room not joined yet, the oldest dropped first: one
@@ -643,7 +828,7 @@ impl State {
             && self.creating.is_empty()
             && self.invites.is_empty()
             && self.held.is_empty()
-            && self.awaiting_tree.is_empty()
+            && self.awaiting.is_empty()
     }
 
     /// The SCID `user` (a normalized user URI) last presented against its
@@ -716,22 +901,80 @@ impl State {
         self.own_ids.drain(..excess);
     }
 
-    /// Adds an invite under the next number, and returns that number.
+    /// Adds an invite of `welcome` (the MLSMessage) under the next
+    /// number, and returns that number.
     pub fn push_invite(
         &mut self,
-        welcome: String,
+        welcome: Vec<u8>,
         ratchet_tree: Option<Vec<u8>>,
         room: Option<String>,
     ) -> u64 {
         let number = self.next_invite;
         self.next_invite += 1;
         self.invites.push(Invite {
-            welcome,
-            ratchet_tree: ratchet_tree.map(Tree::Unsaved),
+            digest: welcome_digest(&welcome),
+            welcome: Octets::Unsaved(welcome),
+            ratchet_tree: ratchet_tree.map(Octets::Unsaved),
             number,
             room,
         });
         number
+    }
+
+    /// Keeps `welcome` (the MLSMessage), stored in the Chat of `room`,
+    /// waiting for its tree, under the next number.
+    pub fn await_tree(&mut self, welcome: Vec<u8>, room: Option<String>) {
+        let last = self.awaiting.iter().map(|a| a.number).max();
+        let stored = self
+            .stored_awaiting
+            .as_ref()
+            .and_then(|s| s.last().copied());
+        self.awaiting.push(Awaiting {
+            number: last.max(stored).map_or(1, |n| n + 1),
+            room,
+            digest: welcome_digest(&welcome),
+            welcome: Octets::Unsaved(welcome),
+        });
+    }
+
+    /// Notes the Welcome of `digest` as used, so that it is not taken
+    /// again, the list kept at [`MAX_CONSUMED_WELCOMES`], the oldest
+    /// dropped.
+    pub fn consume_welcome(&mut self, digest: Digest) {
+        let last = self.consumed_welcomes.last().map(|c| c.number);
+        let stored = self
+            .stored_consumed
+            .as_ref()
+            .and_then(|s| s.last().copied());
+        self.consumed_welcomes.push(Consumed {
+            number: last.max(stored).map_or(1, |n| n + 1),
+            digest,
+            unsaved: true,
+        });
+        let excess = self
+            .consumed_welcomes
+            .len()
+            .saturating_sub(MAX_CONSUMED_WELCOMES);
+        self.consumed_welcomes.drain(..excess);
+    }
+
+    /// Whether the Welcome of `digest` is kept already, as an invite or
+    /// waiting for its tree, or was used.
+    pub fn knows_welcome(&self, digest: &Digest) -> bool {
+        self.invites.iter().any(|i| i.digest == *digest)
+            || self.awaiting.iter().any(|a| a.digest == *digest)
+            || self.consumed_welcomes.iter().any(|c| c.digest == *digest)
+    }
+
+    /// Moves [`State::saved_awaiting`], read from a row saved before bead
+    /// mimid-hehk.319, to [`State::awaiting`], unsaved, each with its
+    /// room, numbered after those there.
+    fn adopt_saved_awaiting(&mut self) {
+        let mut rooms = std::mem::take(&mut self.saved_awaiting_rooms);
+        for welcome in std::mem::take(&mut self.saved_awaiting) {
+            let room = rooms.remove(&hex::encode(&welcome));
+            self.await_tree(welcome, room);
+        }
     }
 
     /// What the `pending_invite` table should hold for [`State::invites`]
@@ -746,7 +989,7 @@ impl State {
     /// Whether the invites pending and the Welcomes waiting for their
     /// tree are [`MAX_PENDING_INVITES`] already, so no other may be kept.
     pub fn invites_full(&self) -> bool {
-        self.invites.len() + self.awaiting_tree.len() >= MAX_PENDING_INVITES
+        self.invites.len() + self.awaiting.len() >= MAX_PENDING_INVITES
     }
 
     /// The octets [`State::held`] may hold, all rooms together: one
@@ -755,7 +998,7 @@ impl State {
     /// for messages that come before their Welcome (bead
     /// mimid-hehk.284). [`MAX_PENDING_INVITES`] bounds it.
     pub fn held_budget(&self) -> usize {
-        HELD_OCTETS_PER_ROOM * (self.invites.len() + self.awaiting_tree.len() + 1)
+        HELD_OCTETS_PER_ROOM * (self.invites.len() + self.awaiting.len() + 1)
     }
 
     /// Keeps `held` under the next number, then [`State::trim_held`].
@@ -767,18 +1010,32 @@ impl State {
         self.trim_held();
     }
 
-    /// Whether the rows of the `pending_invite` and `held_message` tables
-    /// are what this state holds, as far as [`State::stored_invites`] and
-    /// [`State::stored_held`] know: if not, the next [`save`] writes.
+    /// Whether the rows of the `pending_invite`, `held_message`,
+    /// `awaiting_tree` and `consumed_welcome` tables are what this state
+    /// holds, as far as [`State::stored_invites`], [`State::stored_held`],
+    /// [`State::stored_awaiting`] and [`State::stored_consumed`] know: if
+    /// not, the next [`save`] writes.
     fn rows_saved(&self) -> bool {
+        let same = |stored: &Option<std::collections::BTreeSet<u64>>,
+                    numbers: &mut dyn Iterator<Item = u64>| {
+            stored
+                .as_ref()
+                .is_some_and(|stored| stored.iter().copied().eq(numbers))
+        };
         self.stored_invites.as_ref() == Some(&self.invite_rows())
+            && self.invites.iter().all(|i| i.welcome == Octets::Stored)
             && self.held.iter().all(|held| held.unsaved.is_none())
-            && self.stored_held.as_ref().is_some_and(|stored| {
-                stored
-                    .iter()
-                    .copied()
-                    .eq(self.held.iter().map(|h| h.number))
-            })
+            && same(&self.stored_held, &mut self.held.iter().map(|h| h.number))
+            && self.awaiting.iter().all(|a| a.welcome == Octets::Stored)
+            && same(
+                &self.stored_awaiting,
+                &mut self.awaiting.iter().map(|a| a.number),
+            )
+            && self.consumed_welcomes.iter().all(|c| !c.unsaved)
+            && same(
+                &self.stored_consumed,
+                &mut self.consumed_welcomes.iter().map(|c| c.number),
+            )
     }
 
     /// Drops the held messages of the rooms in `keys` (room URIs or
@@ -1045,6 +1302,16 @@ impl StateDir {
             for (part, version, tables) in [
                 (INVITES_SCHEMA_PART, INVITES_SCHEMA_VERSION, INVITES_SCHEMA),
                 (HELD_SCHEMA_PART, HELD_SCHEMA_VERSION, HELD_SCHEMA),
+                (
+                    AWAITING_SCHEMA_PART,
+                    AWAITING_SCHEMA_VERSION,
+                    AWAITING_SCHEMA,
+                ),
+                (
+                    CONSUMED_SCHEMA_PART,
+                    CONSUMED_SCHEMA_VERSION,
+                    CONSUMED_SCHEMA,
+                ),
             ] {
                 let found: Option<i64> = connection
                     .query_row(
@@ -1142,13 +1409,17 @@ impl StateDir {
         store: mimi_mls::Store,
     ) -> Result<(Identity, State), AgentError> {
         let mut state = read(user.on(store.connection()), user_uri).map_err(|e| self.refused(e))?;
-        // Invites and held messages in the row, as a state saved before
-        // beads mimid-hehk.8 and mimid-hehk.274 holds them, move to their
-        // tables now, in one transaction.
+        // Invites, held messages and Welcomes in the row, as a state
+        // saved before beads mimid-hehk.8, mimid-hehk.274 and
+        // mimid-hehk.319 holds them, move to their tables now, in one
+        // transaction.
         if !state.rows_saved() {
             let _turn = self.gate().enter();
             save(user.on(store.connection()), &mut state, &[]).map_err(|e| {
-                self.database_error("moving the invites and held messages to their tables", e)
+                self.database_error(
+                    "moving the invites, held messages and Welcomes to their tables",
+                    e,
+                )
             })?;
         }
         let public_key = hex::decode(&state.signature_public_key)
@@ -1197,8 +1468,9 @@ impl StateDir {
             invites: Vec::new(),
             held: Vec::new(),
             consumed_welcomes: Vec::new(),
-            awaiting_tree: Vec::new(),
-            awaiting_tree_rooms: BTreeMap::new(),
+            awaiting: Vec::new(),
+            saved_awaiting: Vec::new(),
+            saved_awaiting_rooms: BTreeMap::new(),
             key_packages: Vec::new(),
             key_package_state: None,
             signature_key_bound: false,
@@ -1223,6 +1495,8 @@ impl StateDir {
             provider_hello: None,
             stored_invites: Some(StoredInvites::new()),
             stored_held: Some(std::collections::BTreeSet::new()),
+            stored_awaiting: Some(std::collections::BTreeSet::new()),
+            stored_consumed: Some(std::collections::BTreeSet::new()),
         };
         let connection = identity.store().connection();
         let record = record_of(&state).map_err(|e| self.refused(e))?;
@@ -1405,18 +1679,28 @@ pub(crate) fn read(db: Db<'_>, user_uri: &str) -> Result<State, String> {
         ));
     }
     read_invites(db, &mut state).map_err(|e| format!("cannot read the pending invites: {e}"))?;
-    if let Some(invite) = state.invites.iter().find(|i| i.welcome.is_empty()) {
+    if let Some(invite) = state.invites.iter().find(|i| i.welcome == no_welcome()) {
         return Err(format!("invite {} has no Welcome", invite.number));
     }
     read_held(db, &mut state).map_err(|e| format!("cannot read the held messages: {e}"))?;
+    read_awaiting(db, &mut state)
+        .map_err(|e| format!("cannot read the Welcomes waiting for their tree: {e}"))?;
+    if let Some(awaiting) = state.awaiting.iter().find(|a| a.welcome == no_welcome()) {
+        return Err(format!(
+            "Welcome {} waiting for its tree has no row",
+            awaiting.number
+        ));
+    }
+    read_consumed(db, &mut state).map_err(|e| format!("cannot read the used Welcomes: {e}"))?;
     Ok(state)
 }
 
 /// Fills `state`'s invites from the `pending_invite` table, and sets
 /// [`State::stored_invites`] to what it holds. A row wins over a Welcome
 /// the `agent_state` row still holds; a row of no invite of the state is
-/// counted as stored, so the next [`save`] deletes it. A row's tree is
-/// not read ([`Tree::Stored`]).
+/// counted as stored, so the next [`save`] deletes it. A row's Welcome is
+/// read for its digest and not kept, and its tree is not read
+/// ([`Octets::Stored`]).
 fn read_invites(db: Db<'_>, state: &mut State) -> rusqlite::Result<()> {
     let mut select = db.connection().prepare(
         "SELECT number, welcome, ratchet_tree IS NOT NULL FROM pending_invite WHERE user_id = ?1",
@@ -1433,11 +1717,76 @@ fn read_invites(db: Db<'_>, state: &mut State) -> rusqlite::Result<()> {
         let (number, welcome, tree) = row?;
         stored.insert(number, tree);
         if let Some(invite) = state.invites.iter_mut().find(|i| i.number == number) {
-            invite.welcome = hex::encode(welcome);
-            invite.ratchet_tree = tree.then_some(Tree::Stored);
+            invite.welcome = Octets::Stored;
+            invite.digest = welcome_digest(&welcome);
+            invite.ratchet_tree = tree.then_some(Octets::Stored);
         }
     }
     state.stored_invites = Some(stored);
+    for invite in &mut state.invites {
+        if let Octets::Unsaved(welcome) = &invite.welcome {
+            invite.digest = welcome_digest(welcome);
+        }
+    }
+    Ok(())
+}
+
+/// Sets `state`'s [`State::awaiting`] from the `awaiting_tree` table and
+/// the row, as [`read_invites`] does for invites, after moving those of a
+/// row saved before bead mimid-hehk.319 there
+/// ([`State::adopt_saved_awaiting`]); sets [`State::stored_awaiting`] to
+/// the rows' numbers.
+fn read_awaiting(db: Db<'_>, state: &mut State) -> rusqlite::Result<()> {
+    let mut select = db
+        .connection()
+        .prepare("SELECT number, welcome FROM awaiting_tree WHERE user_id = ?1")?;
+    let rows = select.query_map([db.user()], |row| {
+        Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut stored = std::collections::BTreeSet::new();
+    for row in rows {
+        let (number, welcome) = row?;
+        stored.insert(number);
+        if let Some(awaiting) = state.awaiting.iter_mut().find(|a| a.number == number) {
+            awaiting.welcome = Octets::Stored;
+            awaiting.digest = welcome_digest(&welcome);
+        }
+    }
+    state.stored_awaiting = Some(stored);
+    state.adopt_saved_awaiting();
+    Ok(())
+}
+
+/// Puts `user`'s rows of the `consumed_welcome` table before `state`'s
+/// [`State::consumed_welcomes`], which holds only those of a row saved
+/// before bead mimid-hehk.319, numbered here after the rows, and keeps
+/// the newest [`MAX_CONSUMED_WELCOMES`]; sets [`State::stored_consumed`]
+/// to the rows' numbers.
+fn read_consumed(db: Db<'_>, state: &mut State) -> rusqlite::Result<()> {
+    let rows: Vec<Consumed> = db
+        .connection()
+        .prepare("SELECT number, digest FROM consumed_welcome WHERE user_id = ?1 ORDER BY number")?
+        .query_map([db.user()], |row| {
+            let digest: Vec<u8> = row.get(1)?;
+            Ok(Consumed {
+                number: row.get(0)?,
+                digest: digest.try_into().map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Blob,
+                        "a used Welcome's digest is not 32 octets".into(),
+                    )
+                })?,
+                unsaved: false,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    state.stored_consumed = Some(rows.iter().map(|c| c.number).collect());
+    let saved = std::mem::take(&mut state.consumed_welcomes);
+    state.consumed_welcomes = rows;
+    for consumed in saved {
+        state.consume_welcome(consumed.digest);
+    }
     Ok(())
 }
 
@@ -1450,18 +1799,39 @@ fn stored_invites(db: Db<'_>) -> rusqlite::Result<StoredInvites> {
         .collect()
 }
 
-/// The ratchet tree in the `pending_invite` row of `user`'s invite
-/// `number`, read when it is needed ([`Tree::Stored`]); none if the row
-/// holds none or is not there.
-pub(crate) fn invite_tree(db: Db<'_>, number: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+/// An invite's Welcome and, when it has one, its ratchet tree.
+pub(crate) type InviteOctets = (Vec<u8>, Option<Vec<u8>>);
+
+/// The Welcome and ratchet tree in the `pending_invite` row of `user`'s
+/// invite `number`, read when they are needed ([`Octets::Stored`]); none
+/// if the row is not there.
+pub(crate) fn invite_octets(db: Db<'_>, number: u64) -> rusqlite::Result<Option<InviteOctets>> {
     db.connection()
         .query_row(
-            "SELECT ratchet_tree FROM pending_invite WHERE user_id = ?1 AND number = ?2",
+            "SELECT welcome, ratchet_tree FROM pending_invite WHERE user_id = ?1 AND number = ?2",
             params![db.user(), number],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map(Option::flatten)
+}
+
+/// The Welcome of `awaiting`: from memory if not saved yet, else read
+/// from its `awaiting_tree` row; none if the row is not there.
+pub(crate) fn awaiting_welcome(
+    db: Db<'_>,
+    awaiting: &Awaiting,
+) -> rusqlite::Result<Option<Vec<u8>>> {
+    match &awaiting.welcome {
+        Octets::Unsaved(welcome) => Ok(Some(welcome.clone())),
+        Octets::Stored => db
+            .connection()
+            .query_row(
+                "SELECT welcome FROM awaiting_tree WHERE user_id = ?1 AND number = ?2",
+                params![db.user(), awaiting.number],
+                |row| row.get(0),
+            )
+            .optional(),
+    }
 }
 
 /// Puts what `user`'s rows of the `held_message` table say of each
@@ -1528,7 +1898,8 @@ pub(crate) fn held_octets(
 /// written, a tree that came since is written into its row, the rows of
 /// invites gone are deleted, and with nothing changed nothing is. With
 /// [`State::stored_invites`] not known, the table is read for it. Returns
-/// what the table then holds.
+/// what the table then holds; an invite not in it has no row, and its
+/// Welcome is gone.
 fn write_invites(db: Db<'_>, state: &State) -> rusqlite::Result<StoredInvites> {
     let (connection, user) = (db.connection(), db.user());
     let read;
@@ -1551,16 +1922,16 @@ fn write_invites(db: Db<'_>, state: &State) -> rusqlite::Result<StoredInvites> {
     }
     for invite in &state.invites {
         let unsaved = match &invite.ratchet_tree {
-            Some(Tree::Unsaved(tree)) => Some(tree),
+            Some(Octets::Unsaved(tree)) => Some(tree),
             _ => None,
         };
         match stored.get(&invite.number) {
+            // A Welcome counted as stored whose row is gone cannot be
+            // written again: the invite is dropped ([`save`]).
             None => {
-                let welcome = hex::decode(&invite.welcome).map_err(|_| {
-                    rusqlite::Error::ToSqlConversionFailure(
-                        format!("the Welcome of invite {} is not hex", invite.number).into(),
-                    )
-                })?;
+                let Octets::Unsaved(welcome) = &invite.welcome else {
+                    continue;
+                };
                 connection.execute(
                     "INSERT INTO pending_invite (user_id, number, welcome, ratchet_tree)
                      VALUES (?1, ?2, ?3, ?4)",
@@ -1624,6 +1995,72 @@ fn write_held(db: Db<'_>, state: &State) -> rusqlite::Result<std::collections::B
     Ok(now)
 }
 
+/// Brings `user`'s rows of the `awaiting_tree` table to `state`'s
+/// [`State::awaiting`]: the rows of Welcomes no longer waiting are
+/// deleted, and those not saved yet written, each once. With
+/// [`State::stored_awaiting`] not known, the table is read for it.
+/// Returns the numbers the table then holds.
+fn write_awaiting(db: Db<'_>, state: &State) -> rusqlite::Result<std::collections::BTreeSet<u64>> {
+    let (connection, user) = (db.connection(), db.user());
+    let mut now = match &state.stored_awaiting {
+        Some(stored) => stored.clone(),
+        None => connection
+            .prepare("SELECT number FROM awaiting_tree WHERE user_id = ?1")?
+            .query_map([user], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    let kept: std::collections::BTreeSet<u64> = state.awaiting.iter().map(|a| a.number).collect();
+    for number in now.difference(&kept).copied().collect::<Vec<_>>() {
+        connection.execute(
+            "DELETE FROM awaiting_tree WHERE user_id = ?1 AND number = ?2",
+            params![user, number],
+        )?;
+        now.remove(&number);
+    }
+    for awaiting in &state.awaiting {
+        if let Octets::Unsaved(welcome) = &awaiting.welcome {
+            connection.execute(
+                "INSERT OR REPLACE INTO awaiting_tree (user_id, number, welcome)
+                 VALUES (?1, ?2, ?3)",
+                params![user, awaiting.number, welcome],
+            )?;
+            now.insert(awaiting.number);
+        }
+    }
+    Ok(now)
+}
+
+/// Brings `user`'s rows of the `consumed_welcome` table to `state`'s
+/// [`State::consumed_welcomes`], as [`write_awaiting`] does.
+fn write_consumed(db: Db<'_>, state: &State) -> rusqlite::Result<std::collections::BTreeSet<u64>> {
+    let (connection, user) = (db.connection(), db.user());
+    let mut now = match &state.stored_consumed {
+        Some(stored) => stored.clone(),
+        None => connection
+            .prepare("SELECT number FROM consumed_welcome WHERE user_id = ?1")?
+            .query_map([user], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    let kept: std::collections::BTreeSet<u64> =
+        state.consumed_welcomes.iter().map(|c| c.number).collect();
+    for number in now.difference(&kept).copied().collect::<Vec<_>>() {
+        connection.execute(
+            "DELETE FROM consumed_welcome WHERE user_id = ?1 AND number = ?2",
+            params![user, number],
+        )?;
+        now.remove(&number);
+    }
+    for consumed in state.consumed_welcomes.iter().filter(|c| c.unsaved) {
+        connection.execute(
+            "INSERT OR REPLACE INTO consumed_welcome (user_id, number, digest)
+             VALUES (?1, ?2, ?3)",
+            params![user, consumed.number, consumed.digest],
+        )?;
+        now.insert(consumed.number);
+    }
+    Ok(now)
+}
+
 /// Whether `user`'s `agent_state` row already holds what [`save`] would
 /// write for `state`: the same serialisation, compared as the text the
 /// row holds, so a difference is a difference of state and never of
@@ -1650,17 +2087,19 @@ pub(crate) fn is_saved(db: Db<'_>, state: &State) -> bool {
     stored.as_deref() == Some(record.as_str())
 }
 
-/// Writes `user`'s `state`, the rows of its invites and held messages
-/// that changed ([`State::stored_invites`], [`State::stored_held`]), and
-/// appends `undelivered` to its journal, all or none: inside a
-/// transaction the caller has open, or in one of its own. Once written,
-/// the octets of trees and held messages are dropped from memory, read
-/// from their rows when needed.
+/// Writes `user`'s `state`, the rows of its invites, held messages and
+/// kept Welcomes that changed ([`State::stored_invites`],
+/// [`State::stored_held`], [`State::stored_awaiting`],
+/// [`State::stored_consumed`]), and appends `undelivered` to its journal,
+/// all or none: inside a transaction the caller has open, or in one of
+/// its own. Once written, the octets of Welcomes, trees and held messages
+/// are dropped from memory, read from their rows when needed.
 ///
-/// A tree or held message the state counts as stored whose row is not
-/// there (after a rollback whose state could not be read again) cannot be
-/// written from memory: the invite is then kept without its tree, and the
-/// held message is dropped.
+/// A Welcome, tree or held message the state counts as stored whose row
+/// is not there (after a rollback whose state could not be read again)
+/// cannot be written from memory: the invite is then kept without its
+/// tree, and an invite without its Welcome, a Welcome waiting for its
+/// tree and the held message are dropped.
 pub(crate) fn save(
     db: Db<'_>,
     state: &mut State,
@@ -1681,24 +2120,45 @@ pub(crate) fn save(
                 Err(rusqlite::Error::QueryReturnedNoRows)
             }
         })
-        .and_then(|()| Ok((write_invites(db, state)?, write_held(db, state)?)))
+        .and_then(|()| {
+            Ok((
+                write_invites(db, state)?,
+                write_held(db, state)?,
+                write_awaiting(db, state)?,
+                write_consumed(db, state)?,
+            ))
+        })
         .and_then(|rows| crate::journal::append(db, undelivered).map(|()| rows));
     match written {
-        Ok((invites, held)) => {
+        Ok((invites, held, awaiting, consumed)) => {
             connection.execute_batch("RELEASE agent_save")?;
+            state.invites.retain(|i| invites.contains_key(&i.number));
             for invite in &mut state.invites {
+                invite.welcome = Octets::Stored;
                 invite.ratchet_tree = invites
                     .get(&invite.number)
                     .copied()
                     .unwrap_or(false)
-                    .then_some(Tree::Stored);
+                    .then_some(Octets::Stored);
             }
             state.held.retain(|h| held.contains(&h.number));
             for kept in &mut state.held {
                 kept.unsaved = None;
             }
+            state.awaiting.retain(|a| awaiting.contains(&a.number));
+            for kept in &mut state.awaiting {
+                kept.welcome = Octets::Stored;
+            }
+            state
+                .consumed_welcomes
+                .retain(|c| consumed.contains(&c.number));
+            for kept in &mut state.consumed_welcomes {
+                kept.unsaved = false;
+            }
             state.stored_invites = Some(invites);
             state.stored_held = Some(held);
+            state.stored_awaiting = Some(awaiting);
+            state.stored_consumed = Some(consumed);
             Ok(())
         }
         Err(error) => {
@@ -1772,6 +2232,12 @@ fn check_mode(path: &Path, world_access: WorldAccess) -> Result<(), AgentError> 
 /// room whose group is in OpenMLS's tables but whose row is gone is one
 /// of the states an operator reaches for this to fix.
 ///
+/// Only the room's entry is replaced in the row; every other field stays
+/// as it was, so a row saved before its Welcomes or held messages moved
+/// to their tables keeps them for the agent's next open to move (bead
+/// mimid-hehk.319), rather than losing what the type reads but does not
+/// write.
+///
 /// # Errors
 ///
 /// [`serde_json::Error`] where `record` is not an `agent_state` row.
@@ -1789,7 +2255,9 @@ pub fn mark_out_of_sync(
         left_self_room: false,
     });
     held.out_of_sync = Some((epoch, reason.to_owned()));
-    serde_json::to_string(&state)
+    let mut row: serde_json::Value = serde_json::from_str(record)?;
+    row["rooms"][room] = serde_json::to_value(&*held)?;
+    serde_json::to_string(&row)
 }
 
 /// Makes the database file at `path`, mode 0600, if there is none, so that
@@ -1854,11 +2322,13 @@ pub fn rooms_at(path: &Path, tenant: &Tenant) -> Result<StoredRooms, AgentError>
     let Some(record) = record else {
         return Ok(StoredRooms::default());
     };
-    let state: State = serde_json::from_str(&record).map_err(|e| AgentError::State {
+    let mut state: State = serde_json::from_str(&record).map_err(|e| AgentError::State {
         path: path.to_owned(),
         detail: format!("the agent state does not parse: {e}"),
         source: None,
     })?;
+    // A row the agent has not opened since bead mimid-hehk.319.
+    state.adopt_saved_awaiting();
     Ok(StoredRooms {
         rooms: state
             .rooms
@@ -1872,12 +2342,7 @@ pub fn rooms_at(path: &Path, tenant: &Tenant) -> Result<StoredRooms, AgentError>
             .invites
             .into_iter()
             .map(|invite| invite.room)
-            .chain(
-                state
-                    .awaiting_tree
-                    .iter()
-                    .map(|welcome| state.awaiting_tree_rooms.get(welcome).cloned()),
-            )
+            .chain(state.awaiting.into_iter().map(|awaiting| awaiting.room))
             .collect(),
     })
 }
@@ -1896,9 +2361,11 @@ pub fn rooms_at(path: &Path, tenant: &Tenant) -> Result<StoredRooms, AgentError>
 /// leave out: the row holds none, and the signature key in it is the
 /// public half.
 ///
-/// The held messages and the invites' Welcomes and trees are in tables
-/// of their own (`held_message`, `pending_invite`), not in the row, so
-/// this does not count held messages (bead mimid-hehk.274).
+/// The held messages, the invites' Welcomes and trees, the Welcomes
+/// waiting for their tree and the used Welcomes are in tables of their
+/// own (`held_message`, `pending_invite`, `awaiting_tree`,
+/// `consumed_welcome`), not in the row, so this does not count held
+/// messages or used Welcomes (beads mimid-hehk.274, mimid-hehk.319).
 ///
 /// # Errors
 ///
@@ -1906,7 +2373,8 @@ pub fn rooms_at(path: &Path, tenant: &Tenant) -> Result<StoredRooms, AgentError>
 pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Error> {
     use serde_json::json;
 
-    let state: State = serde_json::from_str(record)?;
+    let mut state: State = serde_json::from_str(record)?;
+    state.adopt_saved_awaiting();
     let rooms: serde_json::Map<String, serde_json::Value> = state
         .rooms
         .iter()
@@ -1940,7 +2408,7 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
             .collect::<Vec<String>>(),
         "gaps": state.gaps.keys().cloned().collect::<Vec<String>>(),
         "invites": state.invites.len(),
-        "awaiting_tree": state.awaiting_tree.len(),
+        "awaiting_tree": state.awaiting.len(),
         "key_packages": state.key_packages.len(),
         "key_package_state": state.key_package_state,
         "group_rooms": state.group_rooms.len(),
@@ -1953,7 +2421,6 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
         "last_handled": state.last_handled,
         "sent": state.sent.len(),
         "own_ids": state.own_ids.len(),
-        "consumed_welcomes": state.consumed_welcomes.len(),
         "pinned_scids": state.pinned_scids,
         "presented_scids": state.presented_scids,
         "withdrawn": state.withdrawn,
@@ -2044,8 +2511,8 @@ mod tests {
 
         // One pending invite and one Welcome waiting for its tree: three
         // frames' worth, a room's worth each.
-        s.push_invite("w1".into(), None, None);
-        s.awaiting_tree.push("w2".into());
+        s.push_invite(b"w1".to_vec(), None, None);
+        s.await_tree(b"w2".to_vec(), None);
         s.held.clear();
         let most = mimid_live::MAX_MESSAGE_BYTES - 1;
         for (at, room) in ["group:aa", "group:bb", "group:cc"].iter().enumerate() {
@@ -2323,11 +2790,11 @@ mod tests {
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
-        assert_eq!(s.push_invite("w1".into(), None, None), 1);
-        assert_eq!(s.push_invite("w2".into(), None, None), 2);
+        assert_eq!(s.push_invite(b"w1".to_vec(), None, None), 1);
+        assert_eq!(s.push_invite(b"w2".to_vec(), None, None), 2);
         s.invites.remove(0);
         assert_eq!(s.invites[0].number, 2);
-        assert_eq!(s.push_invite("w3".into(), None, None), 3);
+        assert_eq!(s.push_invite(b"w3".to_vec(), None, None), 3);
     }
 
     /// What a dump says about this row is what the row holds, and the
@@ -2376,7 +2843,7 @@ mod tests {
         state.key_packages = vec!["k1".to_owned(), "k2".to_owned(), "k3".to_owned()];
         state.mark_handled("c1", "m1");
         state.mark_handled("c1", "m2");
-        state.push_invite("aa".to_owned(), None, None);
+        state.push_invite(vec![0xaa], None, None);
 
         let described =
             describe_state(&serde_json::to_string(&state).unwrap()).expect("the row describes");
@@ -2512,20 +2979,32 @@ mod tests {
             state
                 .invites
                 .iter()
-                .map(|i| (i.number, i.welcome.clone(), i.ratchet_tree.clone()))
+                .map(|i| {
+                    (
+                        i.number,
+                        i.welcome.clone(),
+                        i.digest,
+                        i.ratchet_tree.clone(),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         // The tree moved to its row at the open, and is read from there.
         assert_eq!(
             invites(&state),
             [
-                (1, "0a0b".to_owned(), Some(Tree::Stored)),
-                (2, "0d".to_owned(), None)
+                (
+                    1,
+                    Octets::Stored,
+                    welcome_digest(&[0x0a, 0x0b]),
+                    Some(Octets::Stored)
+                ),
+                (2, Octets::Stored, welcome_digest(&[0x0d]), None)
             ]
         );
         assert_eq!(
-            invite_tree(user.on(connection), 1).unwrap(),
-            Some(vec![0x0c])
+            invite_octets(user.on(connection), 1).unwrap(),
+            Some((vec![0x0a, 0x0b], Some(vec![0x0c])))
         );
         assert_eq!(
             state.invites[1].room.as_deref(),
@@ -2583,15 +3062,15 @@ mod tests {
         assert_eq!(written(), 0, "a save of no invite change");
 
         // A tree that comes later, a new invite and one gone.
-        state.invites[1].ratchet_tree = Some(Tree::Unsaved(vec![0x0e]));
-        state.push_invite("0f".to_owned(), None, None);
+        state.invites[1].ratchet_tree = Some(Octets::Unsaved(vec![0x0e]));
+        state.push_invite(vec![0x0f], None, None);
         state.invites.remove(0);
         save_now(&mut state);
         assert_eq!(
             rows(),
             [(2, vec![0x0d], Some(vec![0x0e])), (3, vec![0x0f], None)]
         );
-        assert_eq!(state.invites[0].ratchet_tree, Some(Tree::Stored));
+        assert_eq!(state.invites[0].ratchet_tree, Some(Octets::Stored));
         // The row of the invite gone deleted, and the new one inserted;
         // the tree that came later is an UPDATE, which no trigger counts.
         assert_eq!(written(), 2);
@@ -3229,5 +3708,224 @@ mod tests {
                 if *p == database && detail.contains("0o644")),
             "{refused:?}"
         );
+    }
+
+    /// Bead mimid-hehk.319: the Welcomes a state keeps (pending invites,
+    /// those waiting for their tree, and those already used) are in rows
+    /// of their own, written once: a save after keeping them does not
+    /// write their octets into the `agent_state` row, nor again into
+    /// their rows, and the state in memory holds no copy of them.
+    #[test]
+    fn a_save_after_keeping_welcomes_does_not_rewrite_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, identity, mut state, user) = open_bob(dir.path());
+        let connection = identity.store().connection();
+        let save_now = |state: &mut State| {
+            let _turn = state_dir.gate().enter();
+            save(user.on(connection), state, &[]).unwrap();
+        };
+        let record_length = || -> usize {
+            connection
+                .query_row("SELECT length(record) FROM agent_state", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        save_now(&mut state);
+        let empty = record_length();
+        let welcome = |n: u8| {
+            let mut w = vec![n; 4096];
+            w[..4].copy_from_slice(&[0, 1, 0, 3]);
+            w
+        };
+        for n in 0..8 {
+            state.await_tree(welcome(n), None);
+        }
+        for n in 8..16 {
+            state.push_invite(welcome(n), None, None);
+        }
+        for n in 16..32 {
+            state.consume_welcome(welcome_digest(&welcome(n)));
+        }
+        save_now(&mut state);
+        assert!(
+            record_length() < empty + 1024,
+            "16 Welcomes of 4096 octets and 16 used ones grew the row from {empty} to {} octets",
+            record_length()
+        );
+        assert!(
+            state.invites.iter().all(|i| i.welcome == Octets::Stored)
+                && state.awaiting.iter().all(|a| a.welcome == Octets::Stored),
+            "not resident"
+        );
+        let resident = format!("{state:?}");
+        for n in 0..16 {
+            let w = welcome(n);
+            let bytes = format!("{:?}", &w[4..64]);
+            assert!(
+                !resident.contains(&hex::encode(&w[4..64])),
+                "Welcome {n} resident as hex"
+            );
+            assert!(
+                !resident.contains(&bytes[1..bytes.len() - 1]),
+                "Welcome {n} resident"
+            );
+        }
+        // A save of another change writes no Welcome row.
+        let turn = state_dir.gate().enter();
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE welcome_write (n INTEGER);
+                 CREATE TEMP TRIGGER invite_inserted AFTER INSERT ON pending_invite
+                 BEGIN INSERT INTO welcome_write VALUES (1); END;
+                 CREATE TEMP TRIGGER invite_updated AFTER UPDATE ON pending_invite
+                 BEGIN INSERT INTO welcome_write VALUES (1); END;
+                 CREATE TEMP TRIGGER invite_deleted AFTER DELETE ON pending_invite
+                 BEGIN INSERT INTO welcome_write VALUES (1); END;
+                 CREATE TEMP TRIGGER awaiting_inserted AFTER INSERT ON awaiting_tree
+                 BEGIN INSERT INTO welcome_write VALUES (1); END;
+                 CREATE TEMP TRIGGER awaiting_deleted AFTER DELETE ON awaiting_tree
+                 BEGIN INSERT INTO welcome_write VALUES (1); END;
+                 CREATE TEMP TRIGGER consumed_inserted AFTER INSERT ON consumed_welcome
+                 BEGIN INSERT INTO welcome_write VALUES (1); END;
+                 CREATE TEMP TRIGGER consumed_deleted AFTER DELETE ON consumed_welcome
+                 BEGIN INSERT INTO welcome_write VALUES (1); END;",
+            )
+            .unwrap();
+        drop(turn);
+        let before = record_length();
+        state.message_state = Some("7".to_owned());
+        save_now(&mut state);
+        assert!(record_length() <= before + 8);
+        let written: i64 = connection
+            .query_row("SELECT count(*) FROM welcome_write", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            written, 0,
+            "a save of no Welcome change writes no Welcome row"
+        );
+    }
+
+    /// Bead mimid-hehk.319: a row saved before the `awaiting_tree` and
+    /// `consumed_welcome` tables (`tests/fixtures/welcomes/v5-welcomes.json`,
+    /// written by the code before them) has its Welcomes waiting for
+    /// their tree and its used Welcomes moved to those tables at the open,
+    /// in order, each with its room, and removed from the row. A second
+    /// copy of each is still known; a Welcome that stops waiting leaves
+    /// its row at the next save, and the used ones keep the newest
+    /// [`MAX_CONSUMED_WELCOMES`] rows.
+    #[test]
+    fn welcomes_of_an_old_row_move_to_their_tables_at_the_open() {
+        let fixture = include_str!("../tests/fixtures/welcomes/v5-welcomes.json");
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (state_dir, identity, _, _) = open_bob(dir.path());
+            let _turn = state_dir.gate().enter();
+            identity
+                .store()
+                .connection()
+                .execute(
+                    "UPDATE agent_state SET record = json_patch(record, ?1)",
+                    [fixture.trim()],
+                )
+                .unwrap();
+        }
+        let (state_dir, identity, mut state, user) = open_bob(dir.path());
+        let connection = identity.store().connection();
+        let record: String = connection
+            .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            !record.contains("awaiting_tree") && !record.contains("consumed_welcomes"),
+            "{record}"
+        );
+        let awaiting_rows = || -> Vec<(u64, Vec<u8>)> {
+            connection
+                .prepare("SELECT number, welcome FROM awaiting_tree ORDER BY number")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let consumed_rows = || -> Vec<(u64, Vec<u8>)> {
+            connection
+                .prepare("SELECT number, digest FROM consumed_welcome ORDER BY number")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let (aa, bb, cc) = (
+            vec![0, 1, 0, 3, 0xaa, 0x01],
+            vec![0, 1, 0, 3, 0xbb, 0x02],
+            vec![0, 1, 0, 3, 0xcc, 0x03],
+        );
+        assert_eq!(
+            awaiting_rows(),
+            [(1, aa.clone()), (2, bb.clone()), (3, cc.clone())]
+        );
+        assert_eq!(
+            state
+                .awaiting
+                .iter()
+                .map(|a| (a.number, a.room.clone(), a.welcome.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (1, None, Octets::Stored),
+                (2, Some("mimi://a.example/r/b".to_owned()), Octets::Stored),
+                (3, None, Octets::Stored),
+            ]
+        );
+        let used = [0xd1u8, 0xd2, 0xd3].map(|n| vec![0, 1, 0, 3, n]);
+        assert_eq!(
+            consumed_rows(),
+            used.iter()
+                .zip(1..)
+                .map(|(w, n)| (n, welcome_digest(w).to_vec()))
+                .collect::<Vec<_>>()
+        );
+        assert!(is_saved(user.on(connection), &state), "moved at the open");
+        for welcome in [&aa, &bb, &cc].into_iter().chain(&used) {
+            assert!(state.knows_welcome(&welcome_digest(welcome)));
+        }
+        assert!(!state.knows_welcome(&welcome_digest(&[0, 1, 0, 3, 0xee])));
+        assert_eq!(
+            awaiting_welcome(user.on(connection), &state.awaiting[1]).unwrap(),
+            Some(bb.clone())
+        );
+        // What users remove reads: the room of the Welcome waiting.
+        assert_eq!(
+            rooms_at(state_dir.path(), &user).unwrap().invites,
+            [None, Some("mimi://a.example/r/b".to_owned()), None]
+        );
+
+        // One stops waiting; more are used than are kept.
+        state.awaiting.remove(1);
+        for n in 0..MAX_CONSUMED_WELCOMES {
+            state.consume_welcome(welcome_digest(&[n as u8]));
+        }
+        {
+            let _turn = state_dir.gate().enter();
+            save(user.on(connection), &mut state, &[]).unwrap();
+        }
+        assert_eq!(awaiting_rows(), [(1, aa), (3, cc)]);
+        let kept = consumed_rows();
+        assert_eq!(kept.len(), MAX_CONSUMED_WELCOMES);
+        assert_eq!(
+            kept[0],
+            (4, welcome_digest(&[0]).to_vec()),
+            "the oldest went"
+        );
+        // And so it reads back.
+        drop((state, identity, state_dir));
+        let (_, _, state, _) = open_bob(dir.path());
+        assert_eq!(
+            state.awaiting.iter().map(|a| a.number).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert!(!state.knows_welcome(&welcome_digest(&used[0])));
+        assert!(state.knows_welcome(&welcome_digest(&[0])));
     }
 }

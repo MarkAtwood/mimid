@@ -142,12 +142,16 @@
 //!   who once shared one with the user, or a contact who no longer
 //!   does, is weighed by the rooms of now. Choosing which invite to
 //!   evict stages every pending Welcome once, kept for
-//!   [`Agent::invite_details`]. An invite's Welcome and tree are written to their own
-//!   table once, not with every save; the tree is read back from there
-//!   when the invite is staged or joined (bead mimid-hehk.274), but every
-//!   pending Welcome is held in memory too, up to a live-stream message's
-//!   size each, and so are the Welcomes waiting for their tree, which the
-//!   state row holds, hex, and writes with every save. The
+//!   [`Agent::invite_details`]. An invite's Welcome and tree, a Welcome
+//!   waiting for its tree and the digest of a used Welcome are each
+//!   written to a row of their own once, not with every save, and the
+//!   octets are not kept in memory once written: they are read back when
+//!   the invite is staged or joined, when the tree is fetched, and, for
+//!   every Welcome kept, when one is dropped, to tell whether another is
+//!   for the same group (beads mimid-hehk.274, mimid-hehk.319). What is
+//!   kept of each in memory is its number, room and SHA-256 digest; the
+//!   digest is what tells a second copy, so opening the agent reads
+//!   every kept Welcome once to compute it. The
 //!   messages held for rooms not joined yet are bounded by octets, one
 //!   live-stream message's size a room and one for each pending invite
 //!   or Welcome waiting for its tree plus one in all, the oldest dropped

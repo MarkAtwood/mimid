@@ -1,0 +1,33 @@
+# PROVENANCE: the `awaiting_tree`, `awaiting_tree_rooms` and
+# `consumed_welcomes` fields of an `agent_state` row as the agent saved
+# them before those Welcomes moved to the `awaiting_tree` and
+# `consumed_welcome` tables (bead mimid-hehk.319)
+#
+# Source: produced on 2026-12-13 by mimid-agent-core at commit
+# fd50a743 (main before the move), with this test in
+# crates/mimid-agent-core/src/state.rs, run with
+# `cargo test -p mimid-agent-core --lib -- --ignored --nocapture
+# print_welcomes_fixture` and the JSON after `FIXTURE ` kept:
+#
+#   let (state_dir, identity, mut state, user) = open_bob(dir.path());
+#   state.awaiting_tree.push("00010003aa01".into());
+#   state.awaiting_tree.push("00010003bb02".into());
+#   state.awaiting_tree.push("00010003cc03".into());
+#   state.awaiting_tree_rooms
+#       .insert("00010003bb02".into(), "mimi://a.example/r/b".into());
+#   for welcome in ["00010003d1", "00010003d2", "00010003d3"] {
+#       state.consumed_welcomes.push(welcome.into());
+#   }
+#   save(user.on(connection), &mut state, &[]).unwrap();
+#   SELECT json_object('awaiting_tree', json_extract(record, '$.awaiting_tree'),
+#                      'awaiting_tree_rooms', json_extract(record, '$.awaiting_tree_rooms'),
+#                      'consumed_welcomes', json_extract(record, '$.consumed_welcomes'))
+#   FROM agent_state
+#
+# The Welcomes are short octet strings with the mls_welcome header, not
+# Welcomes that decode: the move copies them as they are and reads none.
+# It is the code before the change, not the code under test, that wrote
+# them; the test of the migration puts them into a row and opens it.
+#
+# SHA-256:
+#   d0e7d329eccb538a58a28b71f326c3ec1f23f63d9eb68f6b412d81c9beb3a494  v5-welcomes.json
