@@ -847,6 +847,7 @@ impl AgentChat {
         let lines = crate::command::answer(
             Arc::clone(&self.store),
             self.credentials.clone(),
+            self.push.clone(),
             Arc::clone(&self.catalogue_memory),
             message.chat_id.as_ref(),
             &message.body,

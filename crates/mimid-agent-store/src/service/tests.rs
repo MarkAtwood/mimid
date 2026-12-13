@@ -1195,3 +1195,39 @@ fn verbs_is_every_command_word_parse_takes() {
     // query of it is told apart.
     assert_eq!(parse("stats", &IRC), Command::Unknown("stats".to_owned()));
 }
+
+/// `push` and `push drop <n>` (bead mimid-hehk.254), with hostile
+/// numbers: a sign, a word, a number past `usize`, a second number, a
+/// non-ASCII digit. Out of range is the handler's (`push::drop_numbered`).
+#[test]
+fn push_parses() {
+    for dialect in [&IRC, &SOCKET_DIALECT] {
+        assert_eq!(parse("push", dialect), Command::Push);
+        assert_eq!(parse("PUSH list", dialect), Command::Push);
+        assert_eq!(parse("push drop 2", dialect), Command::PushDrop(2));
+        assert_eq!(parse("push DROP 0", dialect), Command::PushDrop(0));
+        assert_eq!(
+            parse(&format!("push drop {}", usize::MAX), dialect),
+            Command::PushDrop(usize::MAX)
+        );
+        for bad in [
+            "push drop",
+            "push drop -1",
+            "push drop +1",
+            "push drop x",
+            "push drop 1x",
+            "push drop 1 2",
+            "push drop 99999999999999999999999999",
+            "push drop \u{0661}",
+            "push drop 1\u{200b}",
+            "push list 1",
+            "push frob",
+        ] {
+            assert_eq!(
+                parse(bad, dialect),
+                Command::Usage(push::PUSH_USAGE.to_owned()),
+                "{bad:?}"
+            );
+        }
+    }
+}

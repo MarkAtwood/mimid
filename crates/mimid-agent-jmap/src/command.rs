@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mimid_agent_store::Store;
 use mimid_agent_store::catalogue::scan;
 use mimid_agent_store::credentials::Credentials;
+use mimid_agent_store::push::PushSubscriptions;
 use mimid_agent_store::record::Key;
 use mimid_agent_store::service::{
     self, Caller, Command, Dialect, IRC_ONLY, RoomName, one_line_data, parse_user_address,
@@ -115,6 +116,9 @@ pub(crate) struct CatalogueMemory {
 struct SystemChat {
     store: Arc<Store>,
     credentials: Option<Arc<Credentials>>,
+    /// The user's push subscriptions, every front end's, for `push` and
+    /// `push drop` (bead mimid-hehk.254).
+    push: Option<Arc<PushSubscriptions>>,
     memory: Arc<Mutex<CatalogueMemory>>,
     lines: Vec<String>,
     /// Whether lines past [`MAX_ANSWER_LINES`] were dropped.
@@ -128,6 +132,10 @@ impl Caller for SystemChat {
 
     fn credentials(&self) -> Option<Arc<Credentials>> {
         self.credentials.clone()
+    }
+
+    fn push_subscriptions(&self) -> Option<Arc<PushSubscriptions>> {
+        self.push.clone()
     }
 
     fn say(&mut self, line: &str) {
@@ -233,10 +241,12 @@ pub(crate) fn address_of(user: &str) -> String {
 
 /// Runs `text`, a request the owner wrote in the system Chat `chat`, and
 /// returns the lines of its answer. `memory` is what that Chat kept from
-/// earlier requests; kept for another Chat, it is cleared first.
+/// earlier requests; kept for another Chat, it is cleared first. `push`
+/// is the user's push subscriptions, if the daemon enabled push.
 pub(crate) async fn answer(
     store: Arc<Store>,
     credentials: Option<Arc<Credentials>>,
+    push: Option<Arc<PushSubscriptions>>,
     memory: Arc<Mutex<CatalogueMemory>>,
     chat: &str,
     text: &str,
@@ -253,6 +263,7 @@ pub(crate) async fn answer(
     let mut chat = SystemChat {
         store,
         credentials,
+        push,
         memory,
         lines: Vec::new(),
         cut: false,

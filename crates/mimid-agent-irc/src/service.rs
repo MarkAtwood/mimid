@@ -63,6 +63,11 @@
 //!   ([`mimid_agent_store::service::sent_line`]) and shown back only with
 //!   `echo-message`. Users in the answer stay URIs (decision
 //!   mimid-1wgh.301).
+//! - Outside the agent's process `push` and `push drop` (bead
+//!   mimid-hehk.254) are answered here, from the subscriptions this
+//!   process keeps in its own file, a credential named by its number,
+//!   since this process holds no credential table; the agent's own
+//!   subscriptions, the JMAP clients', are not listed here.
 
 use std::sync::Arc;
 
@@ -73,6 +78,7 @@ use crate::locks::Locks;
 use mimid_agent_store::Store;
 use mimid_agent_store::api::{BlobAccessError, RemoteError};
 use mimid_agent_store::credentials::Credentials;
+use mimid_agent_store::push::PushSubscriptions;
 use mimid_agent_store::record::{Invite, RoomStatus};
 use mimid_agent_store::service::{self, Caller, Command, Dialect, IRC_ROOM, RoomName, SentLine};
 
@@ -301,6 +307,28 @@ impl Session {
             Command::XdccSend(n) => self.xdcc_send(n).await,
             Command::XdccInfo(n) => self.xdcc_info(n).await,
             Command::PasswordAdd(name) => self.password_add(name).await,
+            // Out of process only: in process `run` answered them. This
+            // process holds no credential table, so a credential is named
+            // by its number.
+            Command::Push | Command::PushDrop(_) => {
+                let Some(push) = self.shared.web_push() else {
+                    self.service_says(service::push::NO_PUSH);
+                    return;
+                };
+                let label = |id| service::push::credential_label(None, id);
+                let lines = match command {
+                    Command::PushDrop(n) => {
+                        vec![service::push::drop_numbered(&push.subscriptions, n, label).await]
+                    }
+                    _ => match push.subscriptions.list_all() {
+                        Ok(all) => service::push::listing(&all, label),
+                        Err(error) => vec![format!("push failed: {error}")],
+                    },
+                };
+                for line in lines {
+                    self.service_says(&line);
+                }
+            }
             // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
             Command::TailnetDeny(node) => self.tailnet_deny(node),
             Command::Tailnet => self.tailnet(),
@@ -334,6 +362,11 @@ impl Session {
         text: &'a str,
     ) -> Option<Command<'a>> {
         let command = service::parse(text, &DIALECT);
+        // This process keeps its own push subscriptions, in its own file
+        // (decision mimid-1wgh.290): answered here (bead mimid-hehk.254).
+        if matches!(command, Command::Push | Command::PushDrop(_)) {
+            return Some(command);
+        }
         // The room catalogue's commands run at the agent, which holds the
         // catalogue; a channel of a room shown here is sent as its URI,
         // and a number is the agent's to refuse, since it keeps no
@@ -1020,6 +1053,16 @@ impl Caller for InProcess<'_> {
 
     fn credentials(&self) -> Option<Arc<Credentials>> {
         Some(Arc::clone(&self.credentials))
+    }
+
+    /// The handle Web Push was switched on with: in process the daemon's,
+    /// which JMAP's chatPush shares (bead mimid-1wgh.99), so `push` lists
+    /// both front ends' subscriptions.
+    fn push_subscriptions(&self) -> Option<Arc<PushSubscriptions>> {
+        self.session
+            .shared
+            .web_push()
+            .map(|push| Arc::clone(&push.subscriptions))
     }
 
     fn say(&mut self, line: &str) {

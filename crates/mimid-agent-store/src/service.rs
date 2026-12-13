@@ -73,6 +73,8 @@
 //! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) | yes |
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) | refused (decision mimid-1wgh.221) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
+//! | `push` | lists the user's Web Push subscriptions, numbered, oldest first: front end, the credential that registered it, when made, and the push service's host only, never the endpoint's path or keys ([`push`]; bead mimid-hehk.254) | yes |
+//! | `push drop <n>` | drops subscription `n` of that listing, naming it (`PushSubscriptions::unregister`) | yes |
 //! | `remove <room> <user>[,<user>...] [<reason>]` | as IRC's `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182; [`rooms`]) | yes |
 //! | `kick <room> <user>[,<user>...] [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) | yes |
 //! | `report <room> <msgid>... [<reason>]` | reports messages to the room's hub as abusive (`Store::report`) | yes |
@@ -132,6 +134,7 @@ pub mod identity;
 pub mod leave;
 pub mod moderation;
 pub mod msgid;
+pub mod push;
 pub mod repair;
 pub mod rooms;
 pub mod status;
@@ -211,6 +214,7 @@ pub const VERBS: &[&str] = &[
     "password",
     "passwords",
     "plug",
+    "push",
     "remove",
     "report",
     "resync",
@@ -255,6 +259,10 @@ pub const HELP: &[&str] = &[
     "  tailnet deny <node>  refuse a node from now on; its sessions close",
     "  password add <name>  make an app password for a device; shown once",
     "  password revoke <name>  revoke one; its connections close",
+    "  push          list your Web Push subscriptions, numbered: the front end,",
+    "                the password that registered it, when, and the push",
+    "                service's host",
+    "  push drop <n>  stop pushing to subscription n; its password still works",
     "  identity <user>  show what is known of a user's identity: their",
     "                did:webvh DID, the comparison code to read with them in",
     "                person or on a call you trust, and their devices",
@@ -393,6 +401,7 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "forget-device",
         "passwords",
         "password revoke",
+        "push",
         "identity",
         "verify",
         "unverify",
@@ -709,6 +718,12 @@ pub enum Command<'a> {
     PasswordAdd(&'a str),
     /// `password revoke <name>`.
     PasswordRevoke(&'a str),
+    /// `push`: the user's push subscriptions, numbered ([`push`]; bead
+    /// mimid-hehk.254).
+    Push,
+    /// `push drop <n>`: the number as parsed, any `usize`; one out of
+    /// range is the handler's to refuse.
+    PushDrop(usize),
     /// `tailnet`.
     Tailnet,
     /// `tailnet deny <node>`.
@@ -972,6 +987,24 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         ("password", _) => Command::Usage(
             "usage: passwords, password add <name>, password revoke <name>".to_owned(),
         ),
+        // Bead mimid-hehk.254. `n` is digits only: a sign, a word or a
+        // number past usize is the usage line.
+        ("push", None) => Command::Push,
+        ("push", Some(sub)) if sub.eq_ignore_ascii_case("list") && words.next().is_none() => {
+            Command::Push
+        }
+        ("push", Some(sub)) if sub.eq_ignore_ascii_case("drop") => {
+            match (words.next(), words.next()) {
+                (Some(n), None) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                    n.parse::<usize>().map_or_else(
+                        |_| Command::Usage(push::PUSH_USAGE.to_owned()),
+                        Command::PushDrop,
+                    )
+                }
+                _ => Command::Usage(push::PUSH_USAGE.to_owned()),
+            }
+        }
+        ("push", _) => Command::Usage(push::PUSH_USAGE.to_owned()),
         // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
         ("tailnet", Some("deny")) => match words.next() {
             Some(node) => Command::TailnetDeny(node),
@@ -1370,6 +1403,12 @@ pub trait Caller {
     fn store(&self) -> Arc<Store>;
     /// The credential table, if this front end was given one.
     fn credentials(&self) -> Option<Arc<Credentials>>;
+    /// The user's push subscriptions, if this front end was given them
+    /// (`push`, `push drop`); `None` by default, which those commands
+    /// answer with [`push::NO_PUSH`].
+    fn push_subscriptions(&self) -> Option<Arc<crate::push::PushSubscriptions>> {
+        None
+    }
     /// Answers one line.
     fn say(&mut self, line: &str);
     /// The user URI that `name` names here; `None` after saying why it
@@ -1523,6 +1562,8 @@ pub async fn run<'a, C: Caller + Send>(
                 Err(error) => caller.say(&format!("password revoke failed: {error}")),
             }
         }
+        Command::Push => push::list(caller),
+        Command::PushDrop(n) => push::drop(caller, n).await,
         // docs/design/room-catalogue.md §6.1 (the `catalogue` module).
         Command::Catalogue(filter) => catalogue::list(caller, filter),
         Command::Lookup { room, again } => catalogue::lookup(caller, room, again).await,

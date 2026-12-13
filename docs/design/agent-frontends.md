@@ -3059,6 +3059,17 @@ Added on 2026-11-20:
       connection (`CredentialActive`; decision mimid-1wgh.382; bead
       mimid-hehk.255). A connection a tailnet node let in with no
       credential cannot register.
+    - **Listing and dropping** (INVENTED, NOT FROM SPEC; bead
+      mimid-hehk.254, Mark 2026-12-12). The service's `push` numbers
+      the user's subscriptions of every front end, oldest first, each
+      with its front end, the name of the credential that registered
+      it, when, and the push service's host only; `push drop <n>` drops
+      one. IRC's `*mimid` and the system Chat take both (mimid-agent-store
+      `service::push`); `mimid-irc` answers them from its own
+      `irc.sqlite`, naming a credential by number, since it holds no
+      credential table. This is the user's way to stop pushes to one
+      device without revoking its password, which `WEBPUSH UNREGISTER`
+      gives only to a client that knows the endpoint.
     - Tests: mimid-agent-store `push_crypto::tests` (RFC 8291 §5, padding,
       key checks, a VAPID token verified), `webpush::tests`;
       mimid-agent-store `push::tests`; mimid-agent `tests/irc_v2.rs`
@@ -3067,7 +3078,11 @@ Added on 2026-11-20:
       VAPID verified under the ISUPPORT key, MARKREAD, UNREGISTER, a 410
       dropping the subscription), `web_push_can_be_switched_off`,
       `web_push_across_two_providers`; `tests/no_token_in_logs.rs`
-      (neither the endpoint's path nor the keys reach the log).
+      (neither the endpoint's path nor the keys reach the log);
+      `push` and `push drop`: mimid-agent-store `service::push::tests`,
+      mimid-agent `tests/system_chat.rs`
+      `push_lists_and_drops_subscriptions_on_irc_and_in_the_system_chat`
+      and `tests/irc_program.rs` `web_push_lives_in_irc_sqlite`.
 
 36. **What else Goguma uses (epic mimid-i0id).** From Goguma's source
     (codeberg.org/emersion/goguma at 5aa7baa5, 2026-11-19), only what it
