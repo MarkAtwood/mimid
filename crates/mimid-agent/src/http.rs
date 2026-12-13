@@ -159,11 +159,14 @@
 //! the API's do (RFC 8620 §3.6.1). The answer is `201` with `accountId`,
 //! `blobId`, `type` (the request's `Content-Type` if it is a valid media
 //! type, else `application/octet-stream`) and `size`. Identical content
-//! gets the same `blobId` (§6.1 allows it). An upload that would take the
-//! unreferenced blobs over their quota deletes the oldest of them older
-//! than an hour first, and is `403` with type
-//! `urn:ietf:params:jmap:error:overQuota` if that is not enough (RFC 8620
-//! §6; decision mimid-1wgh.68; mimid-agent-jmap's `BlobStore`).
+//! gets the same `blobId` (§6.1 allows it). It is stored by
+//! `Store::put_blob`, as every front end's upload is. An upload that would
+//! take the user's own unreferenced uploads over their share is `403`
+//! with type `urn:ietf:params:jmap:error:overQuota`; one that would take
+//! the blob directory's over its total (the share times the users
+//! running) deletes the oldest of them older than an hour first, and is
+//! the same `403` if that is not enough (RFC 8620 §6; decision
+//! mimid-1wgh.68; bead mimid-hehk.292; mimid-agent-store's `blobs`).
 //!
 //! A JMAP WebSocket (`/jmap/ws`) or EventSource stream
 //! (`/jmap/eventsource`) takes a place under its user's connection cap,
@@ -209,6 +212,7 @@ use mimid_agent_jmap::{
     AgentChat, BlobError, MAX_ATTACHMENT_LEN, MAX_ATTACHMENTS_PER_MESSAGE, is_media_type,
 };
 use mimid_agent_store::Store;
+use mimid_agent_store::api::BlobAccessError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -1643,9 +1647,9 @@ async fn upload(
     let Some(jmap) = &endpoint.jmap else {
         return jmap_off();
     };
-    let Some(blobs) = jmap.chat.blobs().cloned() else {
+    if jmap.chat.blobs().is_none() {
         return problem_response(StatusCode::NOT_FOUND, NOT_FOUND_BODY);
-    };
+    }
     if account != jmap.chat.account_id().as_ref() {
         tracing::debug!("agent upload refused: not this agent's account");
         return problem_response(StatusCode::NOT_FOUND, NOT_FOUND_BODY);
@@ -1678,24 +1682,19 @@ async fn upload(
         .unwrap_or(OCTET_STREAM)
         .to_owned();
     // Decision mimid-1wgh.68: room for an unreferenced blob is made from
-    // blobs no stored object names.
-    let referenced = match jmap.chat.referenced_blobs().await {
-        Ok(referenced) => referenced,
-        Err(error) => return blob_store_failed(&error),
-    };
-    let now = std::time::SystemTime::now();
-    let stored =
-        tokio::task::spawn_blocking(move || blobs.put_upload(&content, &referenced, now)).await;
+    // blobs nothing names; the user's own share is theirs (bead
+    // mimid-hehk.292). The one upload path of every front end.
+    let store = Arc::clone(jmap.chat.store());
+    let stored = tokio::task::spawn_blocking(move || store.put_blob(&content)).await;
     let info = match stored {
         Ok(Ok(info)) => info,
-        Ok(Err(BlobError::OverQuota)) => {
-            tracing::debug!("agent upload refused: unreferenced blobs over quota");
+        Ok(Err(BlobAccessError::Blob(BlobError::OverQuota))) => {
+            tracing::debug!("agent upload refused: the user's unreferenced uploads are over quota");
             return problem_response(StatusCode::FORBIDDEN, OVER_QUOTA_BODY);
         }
         Ok(Err(error)) => return blob_store_failed(&error),
         Err(error) => return blob_store_failed(&error),
     };
-    jmap.chat.store().record_upload(info.id.as_ref(), now);
     tracing::debug!(size = info.size, "agent upload stored");
     (
         StatusCode::CREATED,

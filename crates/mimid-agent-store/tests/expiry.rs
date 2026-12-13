@@ -1048,3 +1048,46 @@ async fn the_sweep_deletes_old_files_nothing_names_and_keeps_the_rest() {
     assert!(has_blob(&pair.bob, &fresh), "the fresh upload went");
     assert!(has_blob(&pair.bob, &received), "the named file went");
 }
+
+/// Bead mimid-hehk.292 (regression): the quota of unreferenced uploads
+/// was one for the whole shared blob directory, so one user's uploads
+/// within the hour refused every other user's. Now each running user has
+/// a share of their own, and the directory's total is that share times
+/// the users running: with a share of one blob, alice's upload fills
+/// hers and refuses her next, bob's still goes in, and so does that of
+/// carol, a third user started after them.
+#[tokio::test]
+async fn one_users_uploads_leave_the_others_room() {
+    use mimid_agent_store::api::BlobAccessError;
+    use mimid_agent_store::blobs::{BlobError, BlobQuota};
+    const CAROL: &str = "mimi://a.example/u/carol";
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let shared = dir.path().join("blobs");
+    let share = BlobQuota::new(1 << 20, 1);
+    let open = async |user| {
+        let blobs = BlobStore::open(&shared).unwrap().with_quota(share);
+        Store::new(agent(&server, user, dir.path()).await, InvitePolicy::Any).with_blobs(blobs)
+    };
+    let over_quota = |put: Result<_, BlobAccessError>| {
+        matches!(put, Err(BlobAccessError::Blob(BlobError::OverQuota)))
+    };
+    let alice = open(ALICE).await;
+    let bob = open(BOB).await;
+
+    alice.put_blob(b"alice's upload").unwrap();
+    assert!(
+        over_quota(alice.put_blob(b"alice's second")),
+        "alice's own share is full"
+    );
+    bob.put_blob(b"bob's upload")
+        .expect("alice's uploads refused bob's");
+    assert!(
+        over_quota(bob.put_blob(b"bob's second")),
+        "bob's share is full"
+    );
+    let carol = open(CAROL).await;
+    carol
+        .put_blob(b"carol's upload")
+        .expect("the total did not grow with the users running");
+}

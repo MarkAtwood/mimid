@@ -167,14 +167,13 @@ impl Client {
 
     /// An upload as the daemon's upload route makes it, at `now`.
     async fn upload(&self, content: &[u8], now: SystemTime) -> Result<BlobInfo, BlobError> {
-        let referenced = self.chat.referenced_blobs().await.unwrap();
-        let info = self
-            .chat
-            .blobs()
-            .unwrap()
-            .put_upload(content, &referenced, now)?;
-        self.chat.store().record_upload(info.id.as_ref(), now);
-        Ok(info)
+        self.chat
+            .store()
+            .put_blob_at(content, now)
+            .map_err(|e| match e {
+                mimid_agent_store::api::BlobAccessError::Blob(e) => e,
+                e => panic!("{e}"),
+            })
     }
 
     fn has(&self, blob: &BlobInfo) -> bool {

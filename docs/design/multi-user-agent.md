@@ -152,9 +152,9 @@ upload never sent, a sent retraction's files) the sweep deletes:
 `Store::sweep_blobs`, in each running user's expiry loop when it starts
 and every quarter hour, deletes every file nothing names that is older
 than `MIN_UNREFERENCED_AGE`, and a write's temporary file as old. Every
-upload but JMAP's (`BlobPut`, IRC's DCC, the drive) goes through
-`Store::put_blob`, under the quota of unreferenced blobs as JMAP's
-upload is.
+upload, JMAP's, `BlobPut`, IRC's DCC and the drive's, goes through
+`Store::put_blob`, under the uploader's share of the quota of
+unreferenced blobs (§7).
 
 The directory is shared, but reading a blob is not: a blob's id is the
 SHA-256 of its content, so a read by id that only checked the file
@@ -847,8 +847,9 @@ As built (bead mimid-vc8m.7.3; mimid-agent's `users::remove`):
 
 ## 7. Limits
 
-One limit is enforced per user: the long-lived connections (Mark,
-2026-12-10). Otherwise none in the first version (Mark, 2026-12-09):
+Two limits are enforced per user: the long-lived connections (Mark,
+2026-12-10) and the unreferenced uploads (Mark, 2026-12-12; bead
+mimid-hehk.292). Otherwise none in the first version (Mark, 2026-12-09):
 the users are tens, enrolled by the operator. What is shared is made
 visible instead: `users list` reports each user's usage, and the
 existing retention settings apply to every user. Sends, room creation
@@ -901,10 +902,42 @@ and reconnects that overlap, with room to spare), and 0 is refused
   rate limited as the other refusals (`mimid.refusals` counts every
   one). The test is `crates/mimid-agent/tests/connection_cap.rs`.
 
-The planned next step, if one user crowds the others: a per-user blob
-quota, refusing new attachments past a byte count. Blobs are the only
-thing with no bound by design, and the check has one place, the blob
-store.
+**Unreferenced uploads** (bead mimid-hehk.292; Mark, 2026-12-12, option
+A). The blob directory is shared (§2.3), and its quota of unreferenced
+blobs (RFC 8620 §6; decision mimid-1wgh.68) was one for all: one user's
+256 small or 16 large uploads within the hour refused every other
+user's upload for up to that hour. Now:
+
+- **Each user's share** is `blob_quota_bytes` and `blob_quota_count`,
+  by default twice one Message's worth (`MAX_UNREFERENCED_BLOB_BYTES`,
+  256 MiB, and `MAX_UNREFERENCED_BLOBS`, 256; decision mimid-1wgh.68's
+  reasoning). It counts the user's own uploads that nothing names and
+  whose hour is not up, from the uploads the user's store records
+  (`Store::record_upload`). An upload that would take them past either
+  is refused, and deletes nothing.
+- **The total** is the share times the users running, computed while
+  running: the stores alive in the process that hold the blob directory
+  (`BlobStore::share`, taken by `Store::set_blobs`, given back when the
+  store is dropped). An upload that would take the directory's
+  unreferenced blobs past it deletes the oldest older than the hour, as
+  before, or is refused. It bounds what no running user's share counts:
+  uploads from before a restart, and those of a user since stopped.
+- **One check.** `BlobStore::put_upload`, reached only through
+  `Store::put_blob`, which every front end's upload takes (JMAP's upload
+  too). A user's uploads take their turn there, so two at once cannot
+  both pass a share with room for one.
+- **Refused:** as before, JMAP's upload is `403` with type
+  `urn:ietf:params:jmap:error:overQuota`, and the front-end socket's
+  `BlobPut` `forbidden`. The test is
+  `crates/mimid-agent-store/tests/expiry.rs`
+  (`one_users_uploads_leave_the_others_room`).
+- **Costs:** the uploads a user's store records are in memory, so after
+  a restart those from before it are no one's: they count against the
+  total only, and with fewer users running than before they can fill it
+  until their hour is up. Each user's store has a blob lock of its own,
+  so two users' uploads at once can together pass the total by one
+  upload. Referenced blobs (received attachments, those of kept
+  Messages) still have no bound but what the users keep.
 
 ## 8. Settled and open
 
@@ -918,7 +951,9 @@ Settled with Mark, 2026-12-09:
 - OpenMLS: `with_owner` and a defaulted `owner` column in the fork
   (§2.1); the upstream offer is drafted in a bead, not sent.
 - Limits: none enforced at first but the connection cap (Mark,
-  2026-12-10), usage shown, a blob quota next (§7).
+  2026-12-10), usage shown, a blob quota next (§7); built as each
+  user's share of the unreferenced uploads (Mark, 2026-12-12; bead
+  mimid-hehk.292).
 - Out-of-process front ends: single-user at first; bead mimid-g7qi.
 - Running N users (§5, bead mimid-vc8m.6): one VAPID key per process,
   subscriptions per user, flagged for Mark to confirm; the write gate

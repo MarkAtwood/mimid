@@ -183,6 +183,13 @@ pub struct Store {
     // message names yet is the uploader's no more; the upgrade is a
     // per-user table, which needs a schema version.
     uploads: Mutex<BTreeMap<String, std::time::SystemTime>>,
+    /// Held across one upload ([`Store::put_blob_at`]), so the user's
+    /// uploads are counted against their share one at a time.
+    upload_turn: Mutex<()>,
+    /// This user's share of the blob directory's quota of unreferenced
+    /// blobs while the store holds a blob store ([`BlobStore::share`];
+    /// bead mimid-hehk.292).
+    blob_share: OnceLock<crate::blobs::Share>,
     /// The blobs messages no longer name (deleted at their expiry or
     /// here, retracted), each set with the time a blob must not have been
     /// stored again since, which go after the next save that writes
@@ -318,6 +325,8 @@ impl Store {
             fetched: Mutex::new(Vec::new()),
             unsaved: Mutex::new(Vec::new()),
             uploads: Mutex::new(BTreeMap::new()),
+            upload_turn: Mutex::new(()),
+            blob_share: OnceLock::new(),
             expiry_wake: Arc::new(Notify::new()),
             silent_edits: std::sync::atomic::AtomicBool::new(true),
             stop: Mutex::new(None),
@@ -916,21 +925,36 @@ impl Store {
     /// [`Store::may_read_blob`] honours for
     /// [`crate::blobs::MIN_UNREFERENCED_AGE`] (RFC 8620 §6's hour), and
     /// forgets uploads older than that. Every upload path calls it:
-    /// [`Store::put_blob`], and JMAP's upload after
-    /// [`BlobStore::put_upload`].
+    /// [`Store::put_blob_at`].
     pub fn record_upload(&self, id: &str, now: std::time::SystemTime) {
         let mut uploads = self.uploads.lock().unwrap_or_else(PoisonError::into_inner);
         uploads.retain(|_, at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
         uploads.insert(id.to_owned(), now);
     }
 
-    /// Stores `content` in the blob store as this user's upload
-    /// ([`BlobStore::put_upload`], under the quota of unreferenced blobs,
-    /// with what is in use now, [`Store::blobs_in_use`]; bead
-    /// mimid-hehk.291), records it ([`Store::record_upload`]), and
-    /// returns its id, size and digest. Every upload of a front end but
-    /// JMAP's comes here: the front-end socket's `BlobPut`, IRC's DCC, the
-    /// drive's attach.
+    /// [`Store::put_blob_at`] now. Every upload of every front end comes
+    /// here: JMAP's upload, the front-end socket's `BlobPut`, IRC's DCC,
+    /// the drive's attach.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::put_blob_at`].
+    pub fn put_blob(
+        &self,
+        content: &[u8],
+    ) -> Result<crate::blobs::BlobInfo, crate::api::BlobAccessError> {
+        self.put_blob_at(content, std::time::SystemTime::now())
+    }
+
+    /// Stores `content` in the blob store as this user's upload at `now`
+    /// ([`BlobStore::put_upload`], with what is in use now,
+    /// [`Store::blobs_in_use`]; bead mimid-hehk.291), under this user's
+    /// share of the quota of unreferenced blobs, counted from the uploads
+    /// the store recorded within [`crate::blobs::MIN_UNREFERENCED_AGE`],
+    /// and the directory's total (bead mimid-hehk.292), records it
+    /// ([`Store::record_upload`]), and returns its id, size and digest.
+    /// The user's uploads take their turn here, so two at once cannot
+    /// both pass a share with room for one.
     ///
     /// # Errors
     ///
@@ -940,18 +964,32 @@ impl Store {
     /// among them.
     ///
     /// [`BlobError::OverQuota`]: crate::blobs::BlobError::OverQuota
-    pub fn put_blob(
+    pub fn put_blob_at(
         &self,
         content: &[u8],
+        now: std::time::SystemTime,
     ) -> Result<crate::blobs::BlobInfo, crate::api::BlobAccessError> {
         let blobs = self
             .blobs()
             .ok_or(crate::api::BlobAccessError::NoBlobStore)?;
+        // Only uploads take it, and a panic under it leaves nothing half
+        // changed: the record is made after the write.
+        let _turn = self
+            .upload_turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let in_use = self
             .blobs_in_use()
             .map_err(crate::api::BlobAccessError::InUse)?;
-        let now = std::time::SystemTime::now();
-        let info = blobs.put_upload(content, &in_use, now)?;
+        let own: BTreeSet<String> = self
+            .uploads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, at)| now < **at + crate::blobs::MIN_UNREFERENCED_AGE)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let info = blobs.put_upload(content, &in_use, &own, now)?;
         self.record_upload(info.id.as_ref(), now);
         Ok(info)
     }
@@ -976,13 +1014,21 @@ impl Store {
     }
 
     /// Keeps attachments in `blobs` from now on, if the store has no blob
-    /// store yet; otherwise gives `blobs` back.
+    /// store yet; otherwise gives `blobs` back. From then until the store
+    /// is dropped, its user counts as one of those running over the blob
+    /// directory, whose shares make its total quota of unreferenced blobs
+    /// (bead mimid-hehk.292).
     ///
     /// # Errors
     ///
     /// `blobs`, if the store has a blob store already.
     pub fn set_blobs(&self, blobs: BlobStore) -> Result<(), BlobStore> {
-        self.blobs.set(blobs)
+        self.blobs.set(blobs)?;
+        if let Some(blobs) = self.blobs.get() {
+            // Set once, with the blob store.
+            let _ = self.blob_share.set(blobs.share());
+        }
+        Ok(())
     }
 
     /// Replaces the records with `state`, read from a database. Its
