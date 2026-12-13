@@ -301,6 +301,14 @@ pub(crate) struct Invite {
     /// mimid-6vsz).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
+    /// The MLS group ID (hex) the Welcome names, as
+    /// [`mimi_mls::member::Member::welcome_group`] reads it, unverified,
+    /// once when the Welcome is kept (or at the agent's opening, for a
+    /// state saved before it was kept here): the group whose held
+    /// messages get a share of their own ([`State::trim_held`]; bead
+    /// mimid-hehk.325). `None` if this device cannot open the Welcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// A Welcome that came with the RatchetTreeOption `distributionService`,
@@ -319,6 +327,9 @@ pub(crate) struct Awaiting {
     /// The `roomId` of the Chat it was stored in, as [`Invite::room`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
+    /// The MLS group ID (hex) the Welcome names, as [`Invite::group`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// The MLSMessage carrying the Welcome, where it is.
     #[serde(skip, default = "no_welcome")]
     pub welcome: Octets,
@@ -773,8 +784,11 @@ pub(crate) const MAX_CONSUMED_WELCOMES: usize = 16;
 /// keeps for one room not joined yet, the oldest dropped first: one
 /// live-stream frame's worth, so the largest message the provider can
 /// send is held, and a room's held messages cost no more than one more
-/// pending Welcome's tree (bead mimid-hehk.284). The total is
-/// [`State::held_budget`].
+/// pending Welcome's tree (bead mimid-hehk.284). It is also each pending
+/// Welcome's group's share, and the share all other groups have together
+/// ([`State::trim_held`]; bead mimid-hehk.325), so all rooms together
+/// hold at most one more than the pending Welcomes, which
+/// [`MAX_PENDING_INVITES`] bounds.
 pub(crate) const HELD_OCTETS_PER_ROOM: usize = mimid_live::MAX_MESSAGE_BYTES;
 
 /// The most contacts [`State::presented_scids`] keeps an SCID for; past
@@ -902,13 +916,14 @@ impl State {
         self.own_ids.drain(..excess);
     }
 
-    /// Adds an invite of `welcome` (the MLSMessage) under the next
-    /// number, and returns that number.
+    /// Adds an invite of `welcome` (the MLSMessage) for `group` (its
+    /// [`Invite::group`]) under the next number, and returns that number.
     pub fn push_invite(
         &mut self,
         welcome: Vec<u8>,
         ratchet_tree: Option<Vec<u8>>,
         room: Option<String>,
+        group: Option<String>,
     ) -> u64 {
         let number = self.next_invite;
         self.next_invite += 1;
@@ -918,13 +933,15 @@ impl State {
             ratchet_tree: ratchet_tree.map(Octets::Unsaved),
             number,
             room,
+            group,
         });
         number
     }
 
-    /// Keeps `welcome` (the MLSMessage), stored in the Chat of `room`,
-    /// waiting for its tree, under the next number.
-    pub fn await_tree(&mut self, welcome: Vec<u8>, room: Option<String>) {
+    /// Keeps `welcome` (the MLSMessage) for `group` (its
+    /// [`Awaiting::group`]), stored in the Chat of `room`, waiting for its
+    /// tree, under the next number.
+    pub fn await_tree(&mut self, welcome: Vec<u8>, room: Option<String>, group: Option<String>) {
         let last = self.awaiting.iter().map(|a| a.number).max();
         let stored = self
             .stored_awaiting
@@ -933,6 +950,7 @@ impl State {
         self.awaiting.push(Awaiting {
             number: last.max(stored).map_or(1, |n| n + 1),
             room,
+            group,
             digest: welcome_digest(&welcome),
             welcome: Octets::Unsaved(welcome),
         });
@@ -974,7 +992,7 @@ impl State {
         let mut rooms = std::mem::take(&mut self.saved_awaiting_rooms);
         for welcome in std::mem::take(&mut self.saved_awaiting) {
             let room = rooms.remove(&hex::encode(&welcome));
-            self.await_tree(welcome, room);
+            self.await_tree(welcome, room, None);
         }
     }
 
@@ -991,15 +1009,6 @@ impl State {
     /// tree are [`MAX_PENDING_INVITES`] already, so no other may be kept.
     pub fn invites_full(&self) -> bool {
         self.invites.len() + self.awaiting.len() >= MAX_PENDING_INVITES
-    }
-
-    /// The octets [`State::held`] may hold, all rooms together: one
-    /// [`HELD_OCTETS_PER_ROOM`] for each pending invite and each Welcome
-    /// waiting for its tree, the rooms whose join replays them, and one
-    /// for messages that come before their Welcome (bead
-    /// mimid-hehk.284). [`MAX_PENDING_INVITES`] bounds it.
-    pub fn held_budget(&self) -> usize {
-        HELD_OCTETS_PER_ROOM * (self.invites.len() + self.awaiting.len() + 1)
     }
 
     /// Keeps `held` under the next number, then [`State::trim_held`].
@@ -1048,29 +1057,39 @@ impl State {
         self.trim_held();
     }
 
-    /// Holds [`State::held`] to [`HELD_OCTETS_PER_ROOM`] a room and
-    /// [`State::held_budget`] in all, dropping the oldest first. A room
-    /// keeps a run of its newest messages: once one of its messages is
-    /// dropped, every older one of the room goes too, since a replay
-    /// with a gap would fail at the gap anyway.
-    // ponytail: all rooms share the budget, so a stranger's messages for
-    // groups of their own can push out those of a pending invite's room;
-    // giving each pending invite's group a share of its own needs the
-    // group ID of every pending Welcome, which takes decrypting it.
+    /// Holds [`State::held`] to [`HELD_OCTETS_PER_ROOM`] a room, dropping
+    /// the oldest first. Each group a pending invite or a Welcome waiting
+    /// for its tree names ([`Invite::group`]) has that share to itself;
+    /// the rooms of all other groups share one more (bead
+    /// mimid-hehk.325), so all rooms together hold at most one share
+    /// more than there are pending Welcomes, and a stranger's messages
+    /// for groups of their own push out only each other. A room keeps a run of its
+    /// newest messages: once one of its messages is dropped, every older
+    /// one of the room goes too, since a replay with a gap would fail at
+    /// the gap anyway; and so does the shared share.
     pub fn trim_held(&mut self) {
-        let budget = self.held_budget();
+        let invited: std::collections::BTreeSet<String> = self
+            .invites
+            .iter()
+            .map(|i| &i.group)
+            .chain(self.awaiting.iter().map(|a| &a.group))
+            .flatten()
+            .filter_map(|group| hex::decode(group).ok())
+            .map(|group| self.held_room(&group))
+            .collect();
         let mut per_room: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut total = 0usize;
-        let mut full = false;
+        let mut shared = 0usize;
+        let mut shared_full = false;
         let mut keep = vec![false; self.held.len()];
         for (index, held) in self.held.iter().enumerate().rev() {
             let octets = held.octets;
+            let own_share = invited.contains(&held.room);
             let room = per_room.entry(held.room.as_str()).or_default();
-            if full || *room == usize::MAX {
+            if *room == usize::MAX {
                 continue;
             }
-            if total + octets > budget {
-                full = true;
+            if !own_share && (shared_full || shared + octets > HELD_OCTETS_PER_ROOM) {
+                shared_full = true;
                 continue;
             }
             if *room + octets > HELD_OCTETS_PER_ROOM {
@@ -1078,11 +1097,28 @@ impl State {
                 continue;
             }
             *room += octets;
-            total += octets;
+            if !own_share {
+                shared += octets;
+            }
             keep[index] = true;
         }
         let mut keep = keep.into_iter();
         self.held.retain(|_| keep.next().unwrap_or(false));
+    }
+
+    /// The key the messages of MLS group `group_id` are held under
+    /// ([`Held::room`]): its room URI if this user knows the group, else
+    /// its ID if that is a room URI, else `group:<hex>`, so that a
+    /// message of a Room/create room still to be joined is held and
+    /// replayed at the join.
+    pub fn held_room(&self, group_id: &[u8]) -> String {
+        self.room_of_group(group_id)
+            .or_else(|| {
+                String::from_utf8(group_id.to_vec())
+                    .ok()
+                    .filter(|r| mimi_protocol::IdentifierUri::new(r).is_ok())
+            })
+            .unwrap_or_else(|| format!("group:{}", hex::encode(group_id)))
     }
 
     /// The room URI of MLS group `group_id`, if this user knows the group.
@@ -2511,20 +2547,22 @@ mod tests {
         assert_eq!(kept(&s), [("group:bb".to_owned(), 5)]);
 
         // One pending invite and one Welcome waiting for its tree: three
-        // frames' worth, a room's worth each.
-        s.push_invite(b"w1".to_vec(), None, None);
-        s.await_tree(b"w2".to_vec(), None);
+        // frames' worth, a room's worth for each of their groups and one
+        // for the rest.
+        s.push_invite(b"w1".to_vec(), None, None, Some("aa".to_owned()));
+        s.await_tree(b"w2".to_vec(), None, Some("bb".to_owned()));
         s.held.clear();
         let most = mimid_live::MAX_MESSAGE_BYTES - 1;
         for (at, room) in ["group:aa", "group:bb", "group:cc"].iter().enumerate() {
             s.hold(held_of(room, most, at as u64));
         }
         assert_eq!(s.held.len(), 3);
-        // A fourth room pushes the oldest out.
+        // A fourth room, of no kept Welcome, pushes out only the other
+        // such room.
         s.hold(held_of("group:dd", most, 9));
         assert_eq!(
             kept(&s).into_iter().map(|(r, _)| r).collect::<Vec<_>>(),
-            ["group:bb", "group:cc", "group:dd"]
+            ["group:aa", "group:bb", "group:dd"]
         );
 
         // Many small messages of one room are not cut at a count.
@@ -2533,6 +2571,40 @@ mod tests {
             s.hold(held_of("group:aa", 100, at));
         }
         assert_eq!(s.held.len(), 1000);
+    }
+
+    /// Bead mimid-hehk.325: each pending invite's group and each
+    /// Welcome waiting for its tree has a share of its own, and messages
+    /// for groups no kept Welcome names share one more. One invite's
+    /// room filling its share, and its inviter's messages for groups of
+    /// their own, do not push out what is held for another invite's room
+    /// or a Welcome waiting for its tree.
+    #[test]
+    fn one_rooms_held_messages_do_not_push_out_another_invites() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, mut s, _) = open_bob(dir.path());
+        s.push_invite(b"w1".to_vec(), None, None, Some("aa".to_owned()));
+        s.push_invite(b"w2".to_vec(), None, None, Some("bb".to_owned()));
+        s.await_tree(b"w3".to_vec(), None, Some("cc".to_owned()));
+        let most = mimid_live::MAX_MESSAGE_BYTES - 1;
+        s.hold(held_of("group:bb", most, 1));
+        s.hold(held_of("group:cc", most, 2));
+        let mut at = 3;
+        // Invite aa's room fills its share many times over, and groups no
+        // kept Welcome names flood the shared one.
+        for _ in 0..10 {
+            s.hold(held_of("group:aa", most, at));
+            at += 1;
+        }
+        for stranger in 0..100u8 {
+            s.hold(held_of(&format!("group:{stranger:02x}ff"), most, at));
+            at += 1;
+        }
+        let rooms: Vec<&str> = s.held.iter().map(|h| h.room.as_str()).collect();
+        assert_eq!(rooms, ["group:bb", "group:cc", "group:aa", "group:63ff"]);
+        // All together hold a share for each kept Welcome and one more.
+        let total: usize = s.held.iter().map(|h| h.octets).sum();
+        assert!(total <= HELD_OCTETS_PER_ROOM * (s.invites.len() + s.awaiting.len() + 1));
     }
 
     /// Opens (or makes) bob's state in `dir`, for the tests of what a
@@ -2791,11 +2863,11 @@ mod tests {
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
-        assert_eq!(s.push_invite(b"w1".to_vec(), None, None), 1);
-        assert_eq!(s.push_invite(b"w2".to_vec(), None, None), 2);
+        assert_eq!(s.push_invite(b"w1".to_vec(), None, None, None), 1);
+        assert_eq!(s.push_invite(b"w2".to_vec(), None, None, None), 2);
         s.invites.remove(0);
         assert_eq!(s.invites[0].number, 2);
-        assert_eq!(s.push_invite(b"w3".to_vec(), None, None), 3);
+        assert_eq!(s.push_invite(b"w3".to_vec(), None, None, None), 3);
     }
 
     /// What a dump says about this row is what the row holds, and the
@@ -2844,7 +2916,7 @@ mod tests {
         state.key_packages = vec!["k1".to_owned(), "k2".to_owned(), "k3".to_owned()];
         state.mark_handled("c1", "m1");
         state.mark_handled("c1", "m2");
-        state.push_invite(vec![0xaa], None, None);
+        state.push_invite(vec![0xaa], None, None, None);
 
         let described =
             describe_state(&serde_json::to_string(&state).unwrap()).expect("the row describes");
@@ -3064,7 +3136,7 @@ mod tests {
 
         // A tree that comes later, a new invite and one gone.
         state.invites[1].ratchet_tree = Some(Octets::Unsaved(vec![0x0e]));
-        state.push_invite(vec![0x0f], None, None);
+        state.push_invite(vec![0x0f], None, None, None);
         state.invites.remove(0);
         save_now(&mut state);
         assert_eq!(
@@ -3740,10 +3812,10 @@ mod tests {
             w
         };
         for n in 0..8 {
-            state.await_tree(welcome(n), None);
+            state.await_tree(welcome(n), None, None);
         }
         for n in 8..16 {
-            state.push_invite(welcome(n), None, None);
+            state.push_invite(welcome(n), None, None, None);
         }
         for n in 16..32 {
             state.consume_welcome(welcome_digest(&welcome(n)));

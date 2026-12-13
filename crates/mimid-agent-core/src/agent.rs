@@ -1592,6 +1592,7 @@ impl Agent {
             clock_ahead: std::time::Duration::ZERO,
         };
         agent.load_members();
+        agent.learn_welcome_groups();
         agent.transaction(Self::sweep_unnamed_groups).await?;
         agent.save_hello().await?;
         if let Some(path) = config.did_webvh.log_file.as_deref() {
@@ -9273,7 +9274,8 @@ impl Agent {
         } else {
             None
         };
-        self.state.await_tree(welcome, chat_room);
+        let group = self.welcome_group_hex(&welcome);
+        self.state.await_tree(welcome, chat_room, group);
         if let Some(evicted) = evicted {
             self.drop_held_of_welcome(evicted.as_deref());
         }
@@ -9434,9 +9436,12 @@ impl Agent {
             let mut events = Vec::new();
             match (fetched, &welcome) {
                 (Ok(tree), Some(welcome)) => {
-                    let number =
-                        self.state
-                            .push_invite(welcome.clone(), Some(tree.to_vec()), chat_room);
+                    let number = self.state.push_invite(
+                        welcome.clone(),
+                        Some(tree.to_vec()),
+                        chat_room,
+                        awaiting.group.clone(),
+                    );
                     events.push(Event::InviteArrived { number });
                 }
                 (Ok(_), None) => unreachable!("no tree is fetched without a Welcome"),
@@ -9617,6 +9622,39 @@ impl Agent {
         crate::lookup::details_of(room, &opened).map(|details| RoomLookup::Room(Box::new(details)))
     }
 
+    /// The MLS group ID (hex) `welcome` names, unverified
+    /// ([`Member::welcome_group`]), for [`crate::state::Invite::group`];
+    /// `None` if this device cannot open it.
+    fn welcome_group_hex(&self, welcome: &[u8]) -> Option<String> {
+        Member::welcome_group(&self.identity, welcome)
+            .ok()
+            .map(|group| hex::encode(group.group_id))
+    }
+
+    /// Reads [`crate::state::Invite::group`] for each pending invite and
+    /// Welcome waiting for its tree a state saved before bead
+    /// mimid-hehk.325 keeps without it, or whose Welcome could not be
+    /// opened before, so that [`crate::state::State::trim_held`] gives
+    /// its group a share.
+    fn learn_welcome_groups(&mut self) {
+        for index in 0..self.state.invites.len() {
+            let invite = &self.state.invites[index];
+            if invite.group.is_none()
+                && let Ok((welcome, _)) = self.invite_material(invite.number)
+            {
+                self.state.invites[index].group = self.welcome_group_hex(&welcome);
+            }
+        }
+        for index in 0..self.state.awaiting.len() {
+            let awaiting = &self.state.awaiting[index];
+            if awaiting.group.is_none()
+                && let Ok(Some(welcome)) = crate::state::awaiting_welcome(self.db(), awaiting)
+            {
+                self.state.awaiting[index].group = self.welcome_group_hex(&welcome);
+            }
+        }
+    }
+
     fn add_invite(
         &mut self,
         welcome: Vec<u8>,
@@ -9646,7 +9684,8 @@ impl Agent {
         } else {
             None
         };
-        let number = self.state.push_invite(welcome, tree, chat_room);
+        let group = self.welcome_group_hex(&welcome);
+        let number = self.state.push_invite(welcome, tree, chat_room, group);
         events.push(Event::InviteArrived { number });
         if let Some(evicted) = evicted {
             self.drop_held_of_welcome(evicted.as_deref());
@@ -9663,16 +9702,7 @@ impl Agent {
         // The room of the group; for a group not known yet whose ID is not a
         // room URI (a Room/create room still to be joined), `group:<hex>`,
         // so the message is held and replayed at the join.
-        let Some(room) = message.group_id().map(|g| {
-            self.state
-                .room_of_group(g)
-                .or_else(|| {
-                    String::from_utf8(g.to_vec())
-                        .ok()
-                        .filter(|r| IdentifierUri::new(r).is_ok())
-                })
-                .unwrap_or_else(|| format!("group:{}", hex::encode(g)))
-        }) else {
+        let Some(room) = message.group_id().map(|g| self.state.held_room(g)) else {
             events.push(Event::Problem {
                 room: None,
                 description: "an MLS message that is not for a group".to_owned(),
