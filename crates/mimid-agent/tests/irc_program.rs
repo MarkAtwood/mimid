@@ -505,6 +505,29 @@ async fn web_push_lives_in_irc_sqlite() {
     check_vapid(&pushed, &vapid, &format!("http://{}", service.addr));
     let line = String::from_utf8(keys.decrypt(&pushed.body)).unwrap();
     assert_eq!(Msg::parse(&line).command, "MARKREAD", "{line}");
+    // `push` and `push drop` are answered by the program from its own
+    // file (bead mimid-hehk.254); it holds no credential table, so the
+    // credential is named by number. The endpoint's path is never shown.
+    let service_texts = |seen: Vec<Msg>| -> Vec<String> {
+        seen.iter()
+            .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+            .map(|m| m.text().to_owned())
+            .collect()
+    };
+    desk.send("PRIVMSG *mimid :push").await;
+    let listed = service_texts(desk.sync().await);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].starts_with("1  irc  credential "), "{listed:?}");
+    assert!(
+        listed[0].ends_with(&format!("  push service \"{}\"", service.addr)),
+        "{listed:?}"
+    );
+    assert!(!listed[0].contains("/push/phone"), "{listed:?}");
+    desk.send("PRIVMSG *mimid :push drop 2").await;
+    assert_eq!(
+        service_texts(desk.sync().await),
+        ["there is no push subscription 2: push numbers 1 to 1"]
+    );
     drop(desk);
     program.stop().await;
     let agent_user = alice.store.tenant().clone();

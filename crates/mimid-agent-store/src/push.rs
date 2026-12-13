@@ -46,8 +46,8 @@
 //! - A subscription is kept until its client unregisters it, its push
 //!   service says it is gone, or its credential stops being active. A
 //!   device that is lost goes on getting pushes until its credential is
-//!   revoked; the user has no command that lists or drops one
-//!   subscription.
+//!   revoked, or the user drops it with the service's `push drop <n>`
+//!   ([`crate::service::push`]).
 //! - A revoked credential's subscriptions are dropped when a front end
 //!   next reads its subscriptions through
 //!   [`PushSubscriptions::list_active`] (at its start, on a change of the
@@ -646,11 +646,37 @@ impl PushSubscriptions {
     /// [`PushError::Database`], and [`PushError::Malformed`] for a row
     /// that is not a subscription.
     pub fn list(&self, front_end: &str) -> Result<Vec<Subscription>, PushError> {
+        self.select(Some(front_end))
+    }
+
+    /// Every front end's subscriptions in this file, whatever their
+    /// credential, oldest first (by [`Subscription::created_at`], then
+    /// front end and endpoint): what the service's `push` numbers (bead
+    /// mimid-hehk.254). A registration again of an endpoint is newer, so
+    /// it moves to the end.
+    ///
+    /// # Errors
+    ///
+    /// As [`PushSubscriptions::list`].
+    pub fn list_all(&self) -> Result<Vec<Subscription>, PushError> {
+        let mut all = self.select(None)?;
+        all.sort_by(|a, b| {
+            (a.created_at, &a.front_end, &a.endpoint).cmp(&(
+                b.created_at,
+                &b.front_end,
+                &b.endpoint,
+            ))
+        });
+        Ok(all)
+    }
+
+    /// The rows of `front_end`, or of every front end, by endpoint.
+    fn select(&self, front_end: Option<&str>) -> Result<Vec<Subscription>, PushError> {
         let connection = self.connection();
         let mut statement = connection
             .prepare(
                 "SELECT record FROM push_subscriptions
-                 WHERE user_id = ?1 AND front_end = ?2 ORDER BY endpoint",
+                 WHERE user_id = ?1 AND (?2 IS NULL OR front_end = ?2) ORDER BY endpoint",
             )
             .map_err(|e| self.database(e))?;
         let rows = statement

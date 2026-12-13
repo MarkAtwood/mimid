@@ -709,3 +709,119 @@ async fn edit_works_in_the_system_chat() {
     bob.stop().await;
     alice.stop().await;
 }
+
+/// Bead mimid-hehk.254: `push` lists the user's push subscriptions,
+/// every front end's, numbered oldest first, and `push drop <n>` drops
+/// one, the same over IRC's `*mimid` and in the system Chat (one parser,
+/// one handler: decision mimid-1wgh.220). Shown is the front end, the
+/// credential that registered it, when, and the push service's host;
+/// never the endpoint's path, its userinfo or the keys, and a host's
+/// bidi and zero-width characters are escaped. Numbers out of range or
+/// not numbers are refused and drop nothing.
+///
+/// The rows are registered in the daemon's own handle, as the front ends
+/// register them; their times are fixed, so the order and the dates are
+/// known. The `test` front end's row is one that neither front end
+/// pushes to, so nothing drops it when its credential is revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn push_lists_and_drops_subscriptions_on_irc_and_in_the_system_chat() {
+    use mimid_agent_store::push::Subscription;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(dir.path(), &server)).await;
+    let (phone, _) = alice.credentials.add("phone", "test").await.unwrap();
+    let (laptop, _) = alice.credentials.add("laptop", "test").await.unwrap();
+    let (old, _) = alice.credentials.add("old", "test").await.unwrap();
+    alice.credentials.revoke("old", "test").await.unwrap();
+    let pushes = alice.pushes.as_ref().expect("push is on by default");
+    for (front_end, endpoint, credential, at) in [
+        ("irc", "https://push.example:8443/cap-irc", phone.id, 1_000),
+        (
+            "jmap",
+            "https://u:pw@\u{202e}moc.evil\u{200b}.example/cap-jmap",
+            laptop.id,
+            2_000,
+        ),
+        ("test", "https://old.example/cap-old", old.id, 3_000),
+    ] {
+        let mut row = Subscription::new(
+            front_end,
+            endpoint,
+            [("auth".to_owned(), "secret-auth".to_owned())].into(),
+            serde_json::Value::Null,
+            credential,
+        );
+        row.created_at = at;
+        pushes.register(&row).await.unwrap();
+    }
+    let first = "1  irc  phone  made 1970-01-01T00:00:01Z  push service \"push.example:8443\"";
+    let second = "2  jmap  laptop  made 1970-01-01T00:00:02Z  push service \
+                  \"\\u{202e}moc.evil\\u{200b}.example\"";
+    let third = "3  test  old (revoked)  made 1970-01-01T00:00:03Z  push service \"old.example\"";
+    let no_secret = |text: &str| {
+        for secret in ["cap-", "secret-auth", "u:pw", "\u{202e}", "\u{200b}"] {
+            assert!(!text.contains(secret), "{secret:?} in {text}");
+        }
+    };
+
+    // IRC's *mimid.
+    let token = alice.token();
+    let (mut irc, _) = Irc::register(alice.irc.unwrap(), token.trim(), "irc", &CAPS).await;
+    irc.send("PRIVMSG *mimid :push").await;
+    let listed = service_texts(&irc.sync().await);
+    assert_eq!(listed, [first, second, third]);
+    no_secret(&listed.join("\n"));
+    for bad in ["0", "4", "-1", "x", "99999999999999999999999999", "1 2"] {
+        irc.send(&format!("PRIVMSG *mimid :push drop {bad}")).await;
+        let said = service_texts(&irc.sync().await);
+        assert_eq!(said.len(), 1, "{bad}: {said:?}");
+        assert!(
+            said[0].starts_with("there is no push subscription ")
+                || said[0] == mimid_agent_store::service::push::PUSH_USAGE,
+            "{bad}: {said:?}"
+        );
+    }
+    assert_eq!(pushes.list_all().unwrap().len(), 3, "nothing dropped");
+    irc.send("PRIVMSG *mimid :push drop 1").await;
+    assert_eq!(
+        service_texts(&irc.sync().await),
+        [format!("dropped {first}")]
+    );
+    // Renumbered: what was 2 is 1 now.
+    let renumbered = [
+        second.replacen("2  ", "1  ", 1),
+        third.replacen("3  ", "2  ", 1),
+    ];
+    irc.send("PRIVMSG *mimid :push").await;
+    assert_eq!(service_texts(&irc.sync().await), renumbered);
+
+    // The system Chat: the same listing and a drop. Its notices are
+    // shown on IRC too, so IRC is asked nothing after this.
+    alice.store.tell_reachability(false).await;
+    let client = alice.client().await;
+    let chat = alice.store.system_chat().unwrap().key;
+    command(&client, &chat, "push").await;
+    command(&client, &chat, "push drop 1").await;
+    let bodies: Vec<String> = client
+        .messages(&chat)
+        .await
+        .iter()
+        .filter_map(|m| m["body"].as_str().map(str::to_owned))
+        .collect();
+    assert!(bodies.contains(&renumbered.join("\n")), "{bodies:#?}");
+    assert!(
+        bodies.contains(&format!("dropped {}", renumbered[0])),
+        "{bodies:#?}"
+    );
+    no_secret(&bodies.join("\n"));
+    let left: Vec<String> = pushes
+        .list_all()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.front_end)
+        .collect();
+    assert_eq!(left, ["test"]);
+
+    drop(irc);
+    alice.stop().await;
+}
