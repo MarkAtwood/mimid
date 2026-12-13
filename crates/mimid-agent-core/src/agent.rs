@@ -93,8 +93,6 @@ const WELCOME_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
 /// carry. INVENTED, NOT FROM SPEC: the value, the hour OpenMLS backdates
 /// every KeyPackage's `not_before` by for the same skew.
 pub const KEY_PACKAGE_EXPIRY_MARGIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// Joined Welcomes remembered, so a second copy is dropped.
-const MAX_CONSUMED_WELCOMES: usize = 16;
 /// Rooms kept in the state's `declining` list (decision mimid-1wgh.358).
 /// INVENTED, NOT FROM SPEC: the value.
 const MAX_DECLINING: usize = 64;
@@ -1949,9 +1947,13 @@ impl Agent {
             .iter()
             .position(|i| i.number == number)
             .ok_or(AgentError::NoSuchInvite(number))?;
+        let welcome = self
+            .invite_material(number)
+            .ok()
+            .map(|(welcome, _)| welcome);
         let declined = self.state.invites.remove(index);
-        self.drop_held_of_welcome(&declined.welcome);
-        self.consume_welcome(declined.welcome);
+        self.drop_held_of_welcome(welcome.as_deref());
+        self.state.consume_welcome(declined.digest);
         self.save()?;
         tracing::info!(
             name: "invite_dropped",
@@ -1975,9 +1977,13 @@ impl Agent {
             .iter()
             .position(|i| i.number == number)
             .ok_or(AgentError::NoSuchInvite(number))?;
+        let welcome = self
+            .invite_material(number)
+            .ok()
+            .map(|(welcome, _)| welcome);
         let discarded = self.state.invites.remove(index);
-        self.drop_held_of_welcome(&discarded.welcome);
-        self.consume_welcome(discarded.welcome);
+        self.drop_held_of_welcome(welcome.as_deref());
+        self.state.consume_welcome(discarded.digest);
         // The whole chain: MemberError::Join alone says only "cannot
         // join the group".
         let why = std::iter::successors(Some(why as &dyn std::error::Error), |e| e.source())
@@ -1997,48 +2003,28 @@ impl Agent {
         self.save()
     }
 
-    /// Inside a transaction, for `welcome` (hex), a Welcome no longer kept
-    /// as an invite or waiting for its tree: drops the messages held for
-    /// its group, which no join will replay, unless another Welcome kept
-    /// is for the same group (bead mimid-hehk.284). A Welcome this device
-    /// cannot open names no group; then the held messages are only held
-    /// to the smaller budget ([`crate::state::State::trim_held`]).
-    fn drop_held_of_welcome(&mut self, welcome: &str) {
-        let group_of = |welcome: &str| {
-            hex::decode(welcome)
+    /// Inside a transaction, for `welcome` (the MLSMessage, or `None`
+    /// when it could not be read), a Welcome no longer kept as an invite
+    /// or waiting for its tree: drops the messages held for its group,
+    /// which no join will replay, unless another Welcome kept is for the
+    /// same group (bead mimid-hehk.284). A Welcome this device cannot
+    /// open names no group; then the held messages are only held to the
+    /// smaller budget ([`crate::state::State::trim_held`]). The other
+    /// Welcomes are read from their rows for it (bead mimid-hehk.319).
+    fn drop_held_of_welcome(&mut self, welcome: Option<&[u8]>) {
+        let Some(group_id) = welcome.and_then(|welcome| {
+            Member::welcome_group(&self.identity, welcome)
                 .ok()
-                .and_then(|w| Member::welcome_group(&self.identity, &w).ok())
                 .map(|group| group.group_id)
-        };
-        let Some(group_id) = group_of(welcome) else {
+        }) else {
             self.state.trim_held();
             return;
         };
-        let shared = self
-            .state
-            .invites
-            .iter()
-            .map(|i| i.welcome.as_str())
-            .chain(self.state.awaiting_tree.iter().map(String::as_str))
-            .filter(|w| *w != welcome)
-            .any(|w| group_of(w).as_deref() == Some(&group_id[..]));
-        if shared {
+        if self.invited_groups().contains(&group_id) {
             self.state.trim_held();
         } else {
             self.state.drop_held(&held_keys(&group_id));
         }
-    }
-
-    /// Notes `welcome` (hex) as used, so that it is not taken again, the
-    /// list kept at [`MAX_CONSUMED_WELCOMES`].
-    fn consume_welcome(&mut self, welcome: String) {
-        self.state.consumed_welcomes.push(welcome);
-        let excess = self
-            .state
-            .consumed_welcomes
-            .len()
-            .saturating_sub(MAX_CONSUMED_WELCOMES);
-        self.state.consumed_welcomes.drain(..excess);
     }
 
     /// Whether `room` is one this device joined only to leave it, because
@@ -3224,7 +3210,7 @@ impl Agent {
             .invites
             .iter()
             .filter_map(|invite| {
-                let bytes = hex::decode(&invite.welcome).ok()?;
+                let (bytes, _) = self.invite_material(invite.number).ok()?;
                 let bare = bytes.strip_prefix(&WELCOME_HEADER)?;
                 Welcome::tls_deserialize_exact(bare).ok()
             })
@@ -3926,34 +3912,41 @@ impl Agent {
     }
 
     /// The Welcome and ratchet tree (if any) of pending invite `number`,
-    /// the tree read from its row once saved (bead mimid-hehk.274).
+    /// each read from its row once saved (beads mimid-hehk.274,
+    /// mimid-hehk.319).
     fn invite_material(&self, number: u64) -> Result<(Vec<u8>, Option<Vec<u8>>), AgentError> {
+        use crate::state::Octets;
         let invite = self
             .state
             .invites
             .iter()
             .find(|i| i.number == number)
             .ok_or(AgentError::NoSuchInvite(number))?;
-        let bad_hex = |what: &str| AgentError::State {
+        let not_in_row = |what: &str| AgentError::State {
             path: self.dir.path().to_owned(),
-            detail: format!("{what} of invite {number} is not hex"),
+            detail: format!("{what} of invite {number} is not in its row"),
             source: None,
         };
-        let welcome = hex::decode(&invite.welcome).map_err(|_| bad_hex("the Welcome"))?;
+        let row = if invite.welcome == Octets::Stored || invite.ratchet_tree == Some(Octets::Stored)
+        {
+            crate::state::invite_octets(self.db(), number)
+                .map_err(|e| self.dir.database_error("reading an invite's Welcome", e))?
+        } else {
+            None
+        };
+        let welcome = match &invite.welcome {
+            Octets::Unsaved(welcome) => welcome.clone(),
+            Octets::Stored => row
+                .as_ref()
+                .map(|(welcome, _)| welcome.clone())
+                .ok_or_else(|| not_in_row("the Welcome"))?,
+        };
         let tree = match &invite.ratchet_tree {
             None => None,
-            Some(crate::state::Tree::Unsaved(tree)) => Some(tree.clone()),
-            Some(crate::state::Tree::Stored) => Some(
-                crate::state::invite_tree(self.db(), number)
-                    .map_err(|e| {
-                        self.dir
-                            .database_error("reading an invite's ratchet tree", e)
-                    })?
-                    .ok_or_else(|| AgentError::State {
-                        path: self.dir.path().to_owned(),
-                        detail: format!("the ratchet tree of invite {number} is not in its row"),
-                        source: None,
-                    })?,
+            Some(Octets::Unsaved(tree)) => Some(tree.clone()),
+            Some(Octets::Stored) => Some(
+                row.and_then(|(_, tree)| tree)
+                    .ok_or_else(|| not_in_row("the ratchet tree"))?,
             ),
         };
         Ok((welcome, tree))
@@ -4029,7 +4022,7 @@ impl Agent {
         drop(timed);
         let used = self.state.invites.remove(index);
         let chat_room = used.room;
-        self.consume_welcome(used.welcome);
+        self.state.consume_welcome(used.digest);
         // The room is the room metadata's room_uri when the group has one,
         // else the roomId of the Chat the Welcome came in (a Room/create
         // room, whose group ID is random; bead mimid-6vsz), else the group
@@ -4982,8 +4975,8 @@ impl Agent {
                 let (welcome, tree) = self.invite_material(invite.number).ok()?;
                 Member::welcome_group_id(&self.identity, &welcome, tree.as_deref()).ok()
             })
-            .chain(self.state.awaiting_tree.iter().filter_map(|welcome| {
-                let welcome = hex::decode(welcome).ok()?;
+            .chain(self.state.awaiting.iter().filter_map(|awaiting| {
+                let welcome = crate::state::awaiting_welcome(self.db(), awaiting).ok()??;
                 Member::welcome_group(&self.identity, &welcome)
                     .ok()
                     .map(|group| group.group_id)
@@ -8108,6 +8101,8 @@ impl Agent {
                 // the next save reads them and writes what it can.
                 self.state.stored_invites = None;
                 self.state.stored_held = None;
+                self.state.stored_awaiting = None;
+                self.state.stored_consumed = None;
                 tracing::error!(
                     name: "agent_state_not_reread",
                     reason = why,
@@ -9244,10 +9239,9 @@ impl Agent {
     /// `roomId` of its Chat, for [`Agent::fetch_trees`], unless it is known
     /// already.
     fn await_tree(&mut self, welcome: Vec<u8>, chat_room: Option<String>, events: &mut Vec<Event>) {
-        let welcome_hex = hex::encode(&welcome);
-        if self.state.awaiting_tree.contains(&welcome_hex)
-            || self.state.consumed_welcomes.contains(&welcome_hex)
-            || self.state.invites.iter().any(|i| i.welcome == welcome_hex)
+        if self
+            .state
+            .knows_welcome(&crate::state::welcome_digest(&welcome))
         {
             return;
         }
@@ -9260,14 +9254,9 @@ impl Agent {
         } else {
             None
         };
-        if let Some(room) = chat_room {
-            self.state
-                .awaiting_tree_rooms
-                .insert(welcome_hex.clone(), room);
-        }
-        self.state.awaiting_tree.push(welcome_hex);
+        self.state.await_tree(welcome, chat_room);
         if let Some(evicted) = evicted {
-            self.drop_held_of_welcome(&evicted);
+            self.drop_held_of_welcome(evicted.as_deref());
         }
     }
 
@@ -9276,7 +9265,8 @@ impl Agent {
     /// invite whose inviter is not a contact, is no longer kept, its
     /// Welcome is not taken again, and an [`Event::Problem`] in `events`
     /// says which (Mark 2026-12-12 on bead mimid-hehk.274; bead
-    /// mimid-hehk.318). Returns its Welcome, whose held messages the
+    /// mimid-hehk.318). Returns its Welcome (`Some(None)` when it could
+    /// not be read from its row), whose held messages the
     /// caller drops ([`Agent::drop_held_of_welcome`]) once the new
     /// Welcome is kept, so that one for the same group keeps them; all of
     /// it lands in the caller's save. `None` when every pending invite is
@@ -9295,16 +9285,18 @@ impl Agent {
     // in the same delivery can go that way. Naming its inviter needs the
     // tree. Reading the inviters stages each pending Welcome once, kept
     // for `invite_details`.
-    fn evict_invite(&mut self, events: &mut Vec<Event>) -> Option<String> {
-        if !self.state.awaiting_tree.is_empty() {
-            let welcome = self.state.awaiting_tree.remove(0);
-            let room = self.state.awaiting_tree_rooms.remove(&welcome);
+    fn evict_invite(&mut self, events: &mut Vec<Event>) -> Option<Option<Vec<u8>>> {
+        if let Some(oldest) = self.state.awaiting.first() {
+            let welcome = crate::state::awaiting_welcome(self.db(), oldest)
+                .ok()
+                .flatten();
+            let evicted = self.state.awaiting.remove(0);
             self.report_eviction(
                 "a Welcome waiting for its ratchet tree".to_owned(),
-                room,
+                evicted.room,
                 events,
             );
-            self.consume_welcome(welcome.clone());
+            self.state.consume_welcome(evicted.digest);
             return Some(welcome);
         }
         let contacts: BTreeSet<String> = self
@@ -9326,12 +9318,16 @@ impl Agent {
             (!contact).then_some((number, inviter))
         })?;
         let index = self.state.invites.iter().position(|i| i.number == number)?;
+        let welcome = self
+            .invite_material(number)
+            .ok()
+            .map(|(welcome, _)| welcome);
         let evicted = self.state.invites.remove(index);
         self.staged_invites.remove(&number);
         let from = inviter.map_or_else(String::new, |user| format!(" from {user}"));
         self.report_eviction(format!("invite {number}{from}"), evicted.room, events);
-        self.consume_welcome(evicted.welcome.clone());
-        Some(evicted.welcome)
+        self.state.consume_welcome(evicted.digest);
+        Some(welcome)
     }
 
     /// Logs and puts in `events` the [`Event::Problem`] of `what`, evicted
@@ -9399,25 +9395,30 @@ impl Agent {
     /// [`Agent::receive`]; one that cannot be used becomes an
     /// [`Event::Problem`] and is dropped.
     async fn fetch_trees(&mut self) -> Result<(), AgentError> {
-        let waiting = self.state.awaiting_tree.clone();
-        for welcome_hex in waiting {
-            let chat_room = self.state.awaiting_tree_rooms.get(&welcome_hex).cloned();
-            let fetched = match hex::decode(&welcome_hex) {
-                Ok(welcome) => self.fetch_tree(&welcome, chat_room.as_deref()).await,
-                Err(_) => Err((
-                    AgentError::Invalid("a stored Welcome is not hex".to_owned()),
+        let waiting = self.state.awaiting.clone();
+        for awaiting in waiting {
+            let chat_room = awaiting.room.clone();
+            let welcome = crate::state::awaiting_welcome(self.db(), &awaiting).map_err(|e| {
+                self.dir
+                    .database_error("reading a Welcome waiting for its tree", e)
+            })?;
+            let fetched = match &welcome {
+                Some(welcome) => self.fetch_tree(welcome, chat_room.as_deref()).await,
+                None => Err((
+                    AgentError::Invalid("a stored Welcome is not in its row".to_owned()),
                     false,
                 )),
             };
             let mut events = Vec::new();
-            match fetched {
-                Ok(tree) => {
+            match (fetched, &welcome) {
+                (Ok(tree), Some(welcome)) => {
                     let number =
                         self.state
-                            .push_invite(welcome_hex.clone(), Some(tree.to_vec()), chat_room);
+                            .push_invite(welcome.clone(), Some(tree.to_vec()), chat_room);
                     events.push(Event::InviteArrived { number });
                 }
-                Err((error, true)) => {
+                (Ok(_), None) => unreachable!("no tree is fetched without a Welcome"),
+                (Err((error, true)), _) => {
                     tracing::info!(
                         name: "agent_tree_fetch_deferred",
                         error = &error as &dyn std::error::Error,
@@ -9425,7 +9426,7 @@ impl Agent {
                     );
                     continue;
                 }
-                Err((error, false)) => {
+                (Err((error, false)), _) => {
                     tracing::warn!(
                         name: "agent_tree_fetch_failed",
                         error = &error as &dyn std::error::Error,
@@ -9440,10 +9441,14 @@ impl Agent {
                     });
                 }
             }
-            self.state.awaiting_tree.retain(|w| *w != welcome_hex);
-            self.state.awaiting_tree_rooms.remove(&welcome_hex);
-            if !self.state.invites.iter().any(|i| i.welcome == welcome_hex) {
-                self.drop_held_of_welcome(&welcome_hex);
+            self.state.awaiting.retain(|a| a.number != awaiting.number);
+            if !self
+                .state
+                .invites
+                .iter()
+                .any(|i| i.digest == awaiting.digest)
+            {
+                self.drop_held_of_welcome(welcome.as_deref());
             }
             self.deliver(events);
             self.save_now().await?;
@@ -9597,22 +9602,17 @@ impl Agent {
         chat_room: Option<String>,
         events: &mut Vec<Event>,
     ) {
-        let welcome_hex = hex::encode(&welcome);
-        if let Some(existing) = self
-            .state
-            .invites
-            .iter_mut()
-            .find(|i| i.welcome == welcome_hex)
-        {
+        let digest = crate::state::welcome_digest(&welcome);
+        if let Some(existing) = self.state.invites.iter_mut().find(|i| i.digest == digest) {
             if existing.ratchet_tree.is_none() {
-                existing.ratchet_tree = tree.map(crate::state::Tree::Unsaved);
+                existing.ratchet_tree = tree.map(crate::state::Octets::Unsaved);
             }
             if existing.room.is_none() {
                 existing.room = chat_room;
             }
             return;
         }
-        if self.state.consumed_welcomes.contains(&welcome_hex) {
+        if self.state.knows_welcome(&digest) {
             return;
         }
         let evicted = if self.state.invites_full() {
@@ -9624,10 +9624,10 @@ impl Agent {
         } else {
             None
         };
-        let number = self.state.push_invite(welcome_hex, tree, chat_room);
+        let number = self.state.push_invite(welcome, tree, chat_room);
         events.push(Event::InviteArrived { number });
         if let Some(evicted) = evicted {
-            self.drop_held_of_welcome(&evicted);
+            self.drop_held_of_welcome(evicted.as_deref());
         }
     }
 
