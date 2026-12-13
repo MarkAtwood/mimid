@@ -48,8 +48,9 @@ pub struct Options {
     /// The change-log entries kept per data type ([`CHANGE_LOG_LIMIT`]
     /// by default; at least one is kept).
     pub change_log_limit: usize,
-    /// The quota of unreferenced blobs ([`BlobQuota::default`] by
-    /// default; decision mimid-1wgh.68).
+    /// The user's share of the quota of unreferenced blobs
+    /// ([`BlobQuota::default`] by default; decision mimid-1wgh.68; bead
+    /// mimid-hehk.292).
     pub blob_quota: BlobQuota,
     /// The VTC surface: off by default, with the relays of
     /// [`crate::vtc::demo_ice_servers`] (decision mimid-1wgh.119).
@@ -80,7 +81,8 @@ impl Options {
         self
     }
 
-    /// Options holding unreferenced blobs to `quota`.
+    /// Options holding the user's unreferenced uploads to `quota`, their
+    /// share.
     pub fn with_blob_quota(mut self, quota: BlobQuota) -> Self {
         self.blob_quota = quota;
         self

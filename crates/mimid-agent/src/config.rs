@@ -12,8 +12,8 @@
 //! invites = "from-allowed"                # optional: "any", "never"
 //! allowed_origins = ["http://localhost:5173"]  # optional CORS origins
 //! full_tree_hubs = ["mimi.hub.example"]   # optional; see below
-//! blob_quota_bytes = 268435456            # optional; unreferenced uploads kept
-//! blob_quota_count = 256                  # optional
+//! blob_quota_bytes = 268435456            # optional; unreferenced uploads kept,
+//! blob_quota_count = 256                  # optional; each user's share
 //! connections_per_user = 16               # optional; IRC connections and
 //!                                         # JMAP streams one user may hold
 //!
@@ -124,8 +124,12 @@
 //!
 //! `blob_quota_bytes` and `blob_quota_count` bound the uploads no stored
 //! Message names yet (RFC 8620 §6's quota of unreferenced blobs; decision
-//! mimid-1wgh.68): an upload past either deletes the oldest of them older
-//! than an hour first, or is refused. They default to
+//! mimid-1wgh.68), as each user's share: an upload that would take the
+//! user's own past either is refused, and the blob directory's total is
+//! the share times the users running, computed while running, past which
+//! an upload deletes the oldest unreferenced blobs older than an hour
+//! first, or is refused (bead mimid-hehk.292; docs/design/
+//! multi-user-agent.md §7). They default to
 //! `mimid_agent_jmap::MAX_UNREFERENCED_BLOB_BYTES` and
 //! `MAX_UNREFERENCED_BLOBS`.
 //!
@@ -424,11 +428,12 @@ pub struct Config {
     /// RFC 9420 §5.3 `x509` credentials (bead mimid-7yn7.4.1.4).
     #[serde(default)]
     pub x509: X509Setting,
-    /// The most octets of unreferenced blobs kept (decision
-    /// mimid-1wgh.68).
+    /// The most octets of one user's unreferenced uploads kept, their
+    /// share (decision mimid-1wgh.68; bead mimid-hehk.292).
     #[serde(default = "default_blob_quota_bytes")]
     pub blob_quota_bytes: u64,
-    /// The most unreferenced blobs kept (decision mimid-1wgh.68).
+    /// The most unreferenced uploads one user keeps, their share
+    /// (decision mimid-1wgh.68; bead mimid-hehk.292).
     #[serde(default = "default_blob_quota_count")]
     pub blob_quota_count: u64,
     /// The most long-lived connections (IRC, JMAP WebSocket and

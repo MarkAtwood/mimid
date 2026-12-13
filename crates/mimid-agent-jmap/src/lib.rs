@@ -328,7 +328,8 @@
 //!   store. A received attachment's media type is not
 //!   checked against its content, and an invalid one becomes
 //!   `application/octet-stream`.
-//! - Unreferenced blobs are deleted only when an upload needs room, and
+//! - Unreferenced blobs are deleted when an upload needs room or by the
+//!   store's sweep, each user's uploads are held to their own share, and
 //!   referenced ones have no quota (see [`BlobStore`]; decision
 //!   mimid-1wgh.68). Attachments are fetched one at a time while `sync`
 //!   holds the agent. Updating a

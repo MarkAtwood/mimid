@@ -14,15 +14,25 @@
 //! [`MAX_ATTACHMENT_LEN`] octets.
 //!
 //! Unreferenced blobs have a quota of their own (RFC 8620 §6; decision
-//! mimid-1wgh.68): [`BlobQuota`], by default
-//! [`MAX_UNREFERENCED_BLOB_BYTES`] and [`MAX_UNREFERENCED_BLOBS`]. The
-//! caller says which blobs are referenced (mimid-agent-jmap's
-//! `AgentChat::referenced_blobs`: any blob id a stored object names). When an upload
-//! ([`BlobStore::put_upload`]) would take the unreferenced blobs over the
-//! quota, the oldest are deleted first, by file modification time, until
-//! there is room; none younger than [`MIN_UNREFERENCED_AGE`] is ever
-//! deleted, and if deleting every older one would not make room, nothing
-//! is deleted and the upload is refused ([`BlobError::OverQuota`]). A
+//! mimid-1wgh.68), shared out by user (bead mimid-hehk.292;
+//! docs/design/multi-user-agent.md §7): [`BlobQuota`] is one user's
+//! share, by default [`MAX_UNREFERENCED_BLOB_BYTES`] and
+//! [`MAX_UNREFERENCED_BLOBS`], and the directory's total is that share
+//! times the users running, counted while running as the
+//! [`crate::Store`]s in this process that hold a store of this directory
+//! (`BlobStore::share`). The caller says which blobs are referenced
+//! ([`crate::Store::blobs_in_use`]: any blob id a record or a front end
+//! names) and which are the uploader's own (those it uploaded within
+//! [`MIN_UNREFERENCED_AGE`], [`crate::Store::record_upload`]). An upload
+//! ([`BlobStore::put_upload`]) that would take the uploader's own
+//! unreferenced uploads younger than [`MIN_UNREFERENCED_AGE`] over their
+//! share is refused
+//! ([`BlobError::OverQuota`]). One that would take the directory's
+//! unreferenced blobs over the total deletes the oldest first, by file
+//! modification time, until there is room; none younger than
+//! [`MIN_UNREFERENCED_AGE`] is ever deleted, and if deleting every older
+//! one would not make room, nothing is deleted and the upload is refused
+//! ([`BlobError::OverQuota`]). A
 //! blob's time is reset whenever it is stored again
 //! ([`BlobStore::put`], [`BlobStore::put_upload`]) or read to be sent
 //! ([`BlobStore::touch`]). One lock serializes every write and deletion.
@@ -56,8 +66,17 @@
 //! - An unreferenced blob younger than [`MIN_UNREFERENCED_AGE`] is kept
 //!   (RFC 8620 §6's hour), so within the hour the quota bounds the
 //!   uploads but not a received attachment of a message deleted at once,
-//!   which the save after it deletes. One user's uploads can fill the
-//!   quota for all (bead mimid-hehk.292).
+//!   which the save after it deletes.
+//! - A user's share counts the uploads their store recorded, in memory:
+//!   after a restart, uploads from before it are no one's and count
+//!   against the total only, which they can fill, with fewer users
+//!   running than before, until their hour is up. Each user's store has
+//!   a lock of its own, so two users' uploads at once can each pass the
+//!   total and together go past it by one upload; a user's own uploads
+//!   are taken one at a time ([`crate::Store::put_blob`]).
+//! - The users running are counted as the stores alive in this process
+//!   that hold a store of this directory, by its path as given: a store
+//!   kept alive past its user's stop counts until it is dropped.
 //! - A sweep lists the directory and reads every record, and runs every
 //!   [`crate::runner::SWEEP_INTERVAL`] only, so a leftover lasts up to
 //!   its hour and that much more. Each user's store opens the directory
@@ -93,15 +112,16 @@ use sha2::{Digest, Sha256};
 /// mimid-agent-core fetches (`MAX_ASSET_LEN`). INVENTED, NOT FROM SPEC.
 pub const MAX_ATTACHMENT_LEN: usize = 16 * 1024 * 1024 - 16;
 
-/// The most octets of unreferenced blobs kept: twice the most one Message
-/// references (`MAX_ATTACHMENTS_PER_MESSAGE` × [`MAX_ATTACHMENT_LEN`]),
+/// The most octets of one user's unreferenced uploads kept, their share
+/// (bead mimid-hehk.292): twice the most one Message references (`MAX_ATTACHMENTS_PER_MESSAGE` × [`MAX_ATTACHMENT_LEN`]),
 /// so RFC 8620 §6's "at least the maximum total size that a single object
 /// can reference" holds. INVENTED VALUE, NOT FROM SPEC (decision
 /// mimid-1wgh.68).
 pub const MAX_UNREFERENCED_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The most unreferenced blobs kept. INVENTED VALUE, NOT FROM SPEC
-/// (decision mimid-1wgh.68).
+/// The most unreferenced uploads one user keeps, their share (bead
+/// mimid-hehk.292). INVENTED VALUE, NOT FROM SPEC (decision
+/// mimid-1wgh.68).
 pub const MAX_UNREFERENCED_BLOBS: u64 = 256;
 
 /// How long an unreferenced blob is kept at least, from its upload: RFC
@@ -130,6 +150,42 @@ static HELD: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 fn held_map() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, usize>> {
     HELD.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How many [`Share`]s each blob directory, by path, has now: the users
+/// running over it, whose shares make its total quota (bead
+/// mimid-hehk.292).
+///
+/// ponytail: one global lock, held for a map update or read per
+/// upload; per process, so another process's stores are not counted.
+static SHARES: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+/// Locks [`SHARES`]. A panic cannot leave the map half changed: each
+/// change is one insert or decrement.
+fn shares_map() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, u64>> {
+    SHARES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One running user's share of a blob directory's quota of unreferenced
+/// blobs, counted until dropped ([`BlobStore::share`]): a [`crate::Store`]
+/// holds one while it holds the blob store.
+#[derive(Debug)]
+pub(crate) struct Share {
+    dir: PathBuf,
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut shares = shares_map();
+        if let Some(count) = shares.get_mut(&self.dir) {
+            *count -= 1;
+            if *count == 0 {
+                shares.remove(&self.dir);
+            }
+        }
+    }
 }
 
 /// Keeps one blob counted as in use ([`BlobStore::held`]) until dropped:
@@ -173,9 +229,10 @@ pub enum BlobError {
         #[source]
         source: std::io::Error,
     },
-    /// Unreferenced blobs would exceed the [`BlobQuota`] even after every
-    /// one older than [`MIN_UNREFERENCED_AGE`] was deleted. Nothing was
-    /// deleted or written.
+    /// The uploader's own unreferenced uploads would exceed their share
+    /// (the [`BlobQuota`]), or the directory's unreferenced blobs its
+    /// total even after every one older than [`MIN_UNREFERENCED_AGE`]
+    /// was deleted. Nothing was deleted or written.
     #[error("the unreferenced blobs are over quota")]
     OverQuota,
     /// The directory can be reached by others (and that was not allowed),
@@ -244,14 +301,15 @@ pub struct BlobInfo {
     pub sha256: [u8; 32],
 }
 
-/// The quota of unreferenced blobs (RFC 8620 §6; see the module
-/// documentation).
+/// One user's share of the quota of unreferenced blobs (RFC 8620 §6;
+/// bead mimid-hehk.292; see the module documentation): the directory's
+/// total is this times the users running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BlobQuota {
-    /// The most octets of unreferenced blobs.
+    /// The most octets of one user's unreferenced uploads.
     pub max_bytes: u64,
-    /// The most unreferenced blobs.
+    /// The most unreferenced uploads of one user.
     pub max_count: u64,
 }
 
@@ -350,7 +408,8 @@ impl BlobStore {
         })
     }
 
-    /// This store with unreferenced blobs held to `quota`.
+    /// This store with each user's unreferenced uploads held to `quota`,
+    /// and the directory's to `quota` times the users running.
     #[must_use]
     pub fn with_quota(mut self, quota: BlobQuota) -> Self {
         self.quota = quota;
@@ -408,8 +467,12 @@ impl BlobStore {
 
     /// Stores `content` uploaded at `now` as an unreferenced blob, and
     /// returns its id, size and digest. `referenced` is every blob id a
-    /// stored object names. If the unreferenced blobs would then exceed
-    /// the quota, the oldest not in `referenced` and older than
+    /// stored object names; `own` is every blob id the uploader uploaded
+    /// within [`MIN_UNREFERENCED_AGE`]. If the uploader's own unreferenced
+    /// uploads younger than that would then exceed their share (the
+    /// quota), the upload is refused. If the directory's unreferenced blobs would exceed the
+    /// total (the quota times the users running, `BlobStore::share`),
+    /// the oldest not in `referenced` and older than
     /// [`MIN_UNREFERENCED_AGE`] at `now` are deleted first, until there is
     /// room. Uploading content the store already has deletes nothing and
     /// resets its time to `now` (RFC 8620 §6: "this SHOULD reset the
@@ -418,13 +481,15 @@ impl BlobStore {
     /// # Errors
     ///
     /// [`BlobError::TooLarge`] for content over [`MAX_ATTACHMENT_LEN`],
-    /// [`BlobError::OverQuota`] if deleting every blob it may would not
-    /// make room (nothing is deleted then), and [`BlobError::Io`] if the
-    /// directory cannot be listed or a file written or deleted.
+    /// [`BlobError::OverQuota`] if the uploader's share is full or
+    /// deleting every blob it may would not make room (nothing is deleted
+    /// then), and [`BlobError::Io`] if the directory cannot be listed or a
+    /// file written or deleted.
     pub fn put_upload(
         &self,
         content: &[u8],
         referenced: &BTreeSet<String>,
+        own: &BTreeSet<String>,
         now: SystemTime,
     ) -> Result<BlobInfo, BlobError> {
         if content.len() > MAX_ATTACHMENT_LEN {
@@ -433,9 +498,29 @@ impl BlobStore {
         let _writing = self.lock();
         let id = blob_id(&Sha256::digest(content).into());
         if !self.dir.join(&id).is_file() {
-            self.make_room(content.len() as u64, referenced, now)?;
+            self.make_room(content.len() as u64, referenced, own, now)?;
         }
         self.write(content, now)
+    }
+
+    /// One running user's share of this directory's quota, counted until
+    /// the [`Share`] is dropped: a [`crate::Store`] takes one when it is
+    /// given the blob store (bead mimid-hehk.292).
+    pub(crate) fn share(&self) -> Share {
+        *shares_map().entry(self.dir.clone()).or_default() += 1;
+        Share {
+            dir: self.dir.clone(),
+        }
+    }
+
+    /// The directory's quota of unreferenced blobs: the share times the
+    /// users running ([`BlobStore::share`]), at least one.
+    fn total(&self) -> BlobQuota {
+        let users = shares_map().get(&self.dir).copied().unwrap_or(0).max(1);
+        BlobQuota::new(
+            self.quota.max_bytes.saturating_mul(users),
+            self.quota.max_count.saturating_mul(users),
+        )
     }
 
     /// Resets blob `id`'s time to `now`, so it is not evicted for another
@@ -465,22 +550,48 @@ impl BlobStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Deletes the oldest unreferenced blobs older than
-    /// [`MIN_UNREFERENCED_AGE`] at `now` until one more of `len` octets
-    /// fits the quota, or deletes none and refuses if that is not enough.
-    /// The caller holds the lock.
+    /// Refuses one more upload of `len` octets if the uploader's own
+    /// unreferenced uploads (`own`) younger than [`MIN_UNREFERENCED_AGE`]
+    /// would then exceed their share; else
+    /// deletes the oldest unreferenced blobs older than
+    /// [`MIN_UNREFERENCED_AGE`] at `now` until it fits the directory's
+    /// total, or deletes none and refuses if that is not enough. The
+    /// caller holds the lock.
     fn make_room(
         &self,
         len: u64,
         referenced: &BTreeSet<String>,
+        own: &BTreeSet<String>,
         now: SystemTime,
     ) -> Result<(), BlobError> {
         let mut unreferenced = self.unreferenced(referenced)?;
+        let fits = |quota: BlobQuota, bytes: u64, count: u64| {
+            bytes.saturating_add(len) <= quota.max_bytes && count < quota.max_count
+        };
+        let old_enough = |blob: &Unreferenced| {
+            now.duration_since(blob.modified)
+                .is_ok_and(|age| age >= MIN_UNREFERENCED_AGE)
+        };
+        // The uploader's own that no one names and whose hour is not up:
+        // an older one is the total's to delete.
+        let mine = unreferenced.iter().filter(|blob| {
+            !old_enough(blob)
+                && blob
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| own.contains(name))
+        });
+        let (mine_bytes, mine_count) = mine.fold((0u64, 0u64), |(bytes, count), blob| {
+            (bytes.saturating_add(blob.size), count + 1)
+        });
+        if !fits(self.quota, mine_bytes, mine_count) {
+            return Err(BlobError::OverQuota);
+        }
+        let total = self.total();
+        let fits = |bytes: u64, count: u64| fits(total, bytes, count);
         let mut bytes: u64 = unreferenced.iter().map(|b| b.size).sum();
         let mut count = unreferenced.len() as u64;
-        let fits = |bytes: u64, count: u64| {
-            bytes.saturating_add(len) <= self.quota.max_bytes && count < self.quota.max_count
-        };
         if fits(bytes, count) {
             return Ok(());
         }
@@ -488,10 +599,7 @@ impl BlobStore {
         unreferenced.sort_by(|a, b| a.modified.cmp(&b.modified).then(a.path.cmp(&b.path)));
         let mut evict = 0;
         for blob in &unreferenced {
-            let old_enough = now
-                .duration_since(blob.modified)
-                .is_ok_and(|age| age >= MIN_UNREFERENCED_AGE);
-            if !old_enough {
+            if !old_enough(blob) {
                 // The rest are younger still.
                 break;
             }
@@ -996,14 +1104,53 @@ mod tests {
         store.info(blob.id.as_ref()).unwrap().is_some()
     }
 
+    /// Bead mimid-hehk.292: the quota is each user's share, and the
+    /// directory's total is the share times the shares taken, so one
+    /// user's full share refuses only that user's next upload.
+    #[test]
+    fn each_share_is_its_own_and_the_total_counts_the_shares() {
+        let (_dir, store) = quota_store(BlobQuota::new(1000, 1));
+        let none = BTreeSet::new();
+        assert_eq!(store.total(), BlobQuota::new(1000, 1), "none taken: one");
+        let alice = store.share();
+        let bob = store.share();
+        assert_eq!(store.total(), BlobQuota::new(2000, 2));
+        let a = store.put_upload(b"a", &none, &none, t0()).unwrap();
+        let mine = BTreeSet::from([a.id.to_string()]);
+        assert!(matches!(
+            store.put_upload(b"a2", &none, &mine, t0() + mins(1)),
+            Err(BlobError::OverQuota)
+        ));
+        // Bob's own are none: his upload fits the total of two.
+        let b = store
+            .put_upload(b"b", &none, &none, t0() + mins(1))
+            .unwrap();
+        // A third, with no share for it, finds the total full of young
+        // blobs.
+        assert!(matches!(
+            store.put_upload(b"c", &none, &none, t0() + mins(2)),
+            Err(BlobError::OverQuota)
+        ));
+        drop(bob);
+        assert_eq!(store.total(), BlobQuota::new(1000, 1));
+        drop(alice);
+        assert!(has(&store, &a) && has(&store, &b));
+    }
+
     #[test]
     fn an_upload_over_the_count_quota_evicts_the_oldest_old_enough_blob() {
         let (_dir, store) = quota_store(BlobQuota::new(1000, 2));
         let none = BTreeSet::new();
-        let a = store.put_upload(b"a", &none, t0()).unwrap();
-        let b = store.put_upload(b"b", &none, t0() + mins(1)).unwrap();
+        let a = store
+            .put_upload(b"a", &none, &BTreeSet::new(), t0())
+            .unwrap();
+        let b = store
+            .put_upload(b"b", &none, &BTreeSet::new(), t0() + mins(1))
+            .unwrap();
         // Two hours on, both are old enough; only the oldest goes.
-        let c = store.put_upload(b"c", &none, t0() + mins(120)).unwrap();
+        let c = store
+            .put_upload(b"c", &none, &BTreeSet::new(), t0() + mins(120))
+            .unwrap();
         assert!(!has(&store, &a));
         assert!(has(&store, &b));
         assert!(has(&store, &c));
@@ -1013,12 +1160,16 @@ mod tests {
     fn a_referenced_blob_is_never_evicted() {
         let (_dir, store) = quota_store(BlobQuota::new(1000, 1));
         let none = BTreeSet::new();
-        let a = store.put_upload(b"a", &none, t0()).unwrap();
+        let a = store
+            .put_upload(b"a", &none, &BTreeSet::new(), t0())
+            .unwrap();
         let referenced = BTreeSet::from([a.id.as_ref().to_owned()]);
-        let b = store.put_upload(b"b", &referenced, t0() + mins(1)).unwrap();
+        let b = store
+            .put_upload(b"b", &referenced, &BTreeSet::new(), t0() + mins(1))
+            .unwrap();
         // B is the one unreferenced blob: C evicts it, not the older A.
         let c = store
-            .put_upload(b"c", &referenced, t0() + mins(120))
+            .put_upload(b"c", &referenced, &BTreeSet::new(), t0() + mins(120))
             .unwrap();
         assert!(has(&store, &a));
         assert!(!has(&store, &b));
@@ -1029,11 +1180,13 @@ mod tests {
     fn no_blob_younger_than_an_hour_is_evicted_and_the_upload_is_refused() {
         let (dir, store) = quota_store(BlobQuota::new(1000, 1));
         let none = BTreeSet::new();
-        let a = store.put_upload(b"a", &none, t0()).unwrap();
+        let a = store
+            .put_upload(b"a", &none, &BTreeSet::new(), t0())
+            .unwrap();
         // One second short of an hour: refused, nothing deleted or written.
         let before = t0() + mins(60) - Duration::from_secs(1);
         assert!(matches!(
-            store.put_upload(b"b", &none, before),
+            store.put_upload(b"b", &none, &BTreeSet::new(), before),
             Err(BlobError::OverQuota)
         ));
         assert!(has(&store, &a));
@@ -1042,7 +1195,9 @@ mod tests {
             1
         );
         // At the hour it may go.
-        let b = store.put_upload(b"b", &none, t0() + mins(60)).unwrap();
+        let b = store
+            .put_upload(b"b", &none, &BTreeSet::new(), t0() + mins(60))
+            .unwrap();
         assert!(!has(&store, &a));
         assert!(has(&store, &b));
     }
@@ -1051,10 +1206,16 @@ mod tests {
     fn the_byte_quota_evicts_only_what_makes_room() {
         let (_dir, store) = quota_store(BlobQuota::new(10, 100));
         let none = BTreeSet::new();
-        let a = store.put_upload(&[1; 6], &none, t0()).unwrap();
-        let b = store.put_upload(&[2; 4], &none, t0() + mins(1)).unwrap();
+        let a = store
+            .put_upload(&[1; 6], &none, &BTreeSet::new(), t0())
+            .unwrap();
+        let b = store
+            .put_upload(&[2; 4], &none, &BTreeSet::new(), t0() + mins(1))
+            .unwrap();
         // 5 more: evicting A (6) leaves 4 + 5 = 9, which fits.
-        let c = store.put_upload(&[3; 5], &none, t0() + mins(120)).unwrap();
+        let c = store
+            .put_upload(&[3; 5], &none, &BTreeSet::new(), t0() + mins(120))
+            .unwrap();
         assert!(!has(&store, &a));
         assert!(has(&store, &b));
         assert!(has(&store, &c));
@@ -1064,11 +1225,15 @@ mod tests {
     fn a_refused_upload_deletes_nothing_even_when_some_could_go() {
         let (_dir, store) = quota_store(BlobQuota::new(10, 100));
         let none = BTreeSet::new();
-        let old = store.put_upload(&[1; 6], &none, t0()).unwrap();
-        let young = store.put_upload(&[2; 4], &none, t0() + mins(90)).unwrap();
+        let old = store
+            .put_upload(&[1; 6], &none, &BTreeSet::new(), t0())
+            .unwrap();
+        let young = store
+            .put_upload(&[2; 4], &none, &BTreeSet::new(), t0() + mins(90))
+            .unwrap();
         // 8 more needs both gone, and the younger may not go yet.
         assert!(matches!(
-            store.put_upload(&[3; 8], &none, t0() + mins(120)),
+            store.put_upload(&[3; 8], &none, &BTreeSet::new(), t0() + mins(120)),
             Err(BlobError::OverQuota)
         ));
         assert!(has(&store, &old));
@@ -1083,9 +1248,15 @@ mod tests {
     fn the_sweep_deletes_only_old_unreferenced_files() {
         let (dir, store) = store();
         let none = BTreeSet::new();
-        let orphan = store.put_upload(b"orphan", &none, t0()).unwrap();
-        let named = store.put_upload(b"named", &none, t0()).unwrap();
-        let fresh = store.put_upload(b"fresh", &none, t0() + mins(61)).unwrap();
+        let orphan = store
+            .put_upload(b"orphan", &none, &BTreeSet::new(), t0())
+            .unwrap();
+        let named = store
+            .put_upload(b"named", &none, &BTreeSet::new(), t0())
+            .unwrap();
+        let fresh = store
+            .put_upload(b"fresh", &none, &BTreeSet::new(), t0() + mins(61))
+            .unwrap();
         let blobs = dir.path().join("blobs");
         let leftover = blobs.join(format!(".{}.1.0.tmp", orphan.id));
         let other = blobs.join("not-a-blob");
@@ -1108,18 +1279,31 @@ mod tests {
     fn uploading_again_or_touching_resets_the_time() {
         let (_dir, store) = quota_store(BlobQuota::new(1000, 2));
         let none = BTreeSet::new();
-        let a = store.put_upload(b"a", &none, t0()).unwrap();
-        let b = store.put_upload(b"b", &none, t0() + mins(1)).unwrap();
+        let a = store
+            .put_upload(b"a", &none, &BTreeSet::new(), t0())
+            .unwrap();
+        let b = store
+            .put_upload(b"b", &none, &BTreeSet::new(), t0() + mins(1))
+            .unwrap();
         // A again at 90 minutes: the same id, nothing evicted, and A is
         // now the younger.
-        assert_eq!(store.put_upload(b"a", &none, t0() + mins(90)).unwrap(), a);
+        assert_eq!(
+            store
+                .put_upload(b"a", &none, &BTreeSet::new(), t0() + mins(90))
+                .unwrap(),
+            a
+        );
         assert!(has(&store, &b));
-        let c = store.put_upload(b"c", &none, t0() + mins(121)).unwrap();
+        let c = store
+            .put_upload(b"c", &none, &BTreeSet::new(), t0() + mins(121))
+            .unwrap();
         assert!(has(&store, &a));
         assert!(!has(&store, &b));
         // Touching C keeps it: at 3 hours A goes instead.
         assert!(store.touch(c.id.as_ref(), t0() + mins(170)).unwrap());
-        let d = store.put_upload(b"d", &none, t0() + mins(180)).unwrap();
+        let d = store
+            .put_upload(b"d", &none, &BTreeSet::new(), t0() + mins(180))
+            .unwrap();
         assert!(!has(&store, &a));
         assert!(has(&store, &c));
         assert!(has(&store, &d));
@@ -1142,7 +1326,9 @@ mod tests {
         std::fs::write(&stray, b"half a blob").unwrap();
         let referenced = BTreeSet::new();
         let far = SystemTime::now() + mins(24 * 60);
-        store.put_upload(b"", &referenced, far).unwrap();
+        store
+            .put_upload(b"", &referenced, &BTreeSet::new(), far)
+            .unwrap();
         assert!(stray.exists());
     }
 
@@ -1180,8 +1366,12 @@ mod tests {
     fn a_blob_is_deleted_only_when_unreferenced_and_not_stored_since() {
         let (_dir, store) = store();
         let none = BTreeSet::new();
-        let a = store.put_upload(b"a", &none, t0()).unwrap();
-        let b = store.put_upload(b"b", &none, t0() + mins(2)).unwrap();
+        let a = store
+            .put_upload(b"a", &none, &BTreeSet::new(), t0())
+            .unwrap();
+        let b = store
+            .put_upload(b"b", &none, &BTreeSet::new(), t0() + mins(2))
+            .unwrap();
         let referenced = BTreeSet::from([a.id.as_ref().to_owned()]);
         let cut_off = t0() + mins(1);
         // Named still: kept.

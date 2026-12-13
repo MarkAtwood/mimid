@@ -264,10 +264,14 @@
 //! - `maxSizeUpload` ([`MAX_SIZE_UPLOAD`]) is under RFC 8620 §2's suggested
 //!   minimum of 50,000,000, so that a sealed attachment fits what
 //!   mimid-server stores.
-//! - Uploads no stored object names are held to a quota
-//!   (`blob_quota_bytes`, `blob_quota_count`; decision mimid-1wgh.68) and
-//!   deleted, oldest first and never within an hour of upload, only when
-//!   an upload needs room; blobs Messages name have no quota.
+//! - Uploads no stored object names are held to a quota, each user's
+//!   share (`blob_quota_bytes`, `blob_quota_count`; decision
+//!   mimid-1wgh.68; bead mimid-hehk.292), with a total of the share times
+//!   the users running, and deleted, oldest first and never within an
+//!   hour of upload, when an upload needs room or by the sweep; blobs
+//!   Messages name have no quota. A user's share counts the uploads
+//!   recorded in memory, so after a restart the uploads from before it
+//!   count against the total only.
 //! - Sending a file needs a mimid server that stores attachments; a
 //!   received attachment whose fetch fails is retried on later syncs and
 //!   left out only when it fails for good (see mimid-agent-jmap's
