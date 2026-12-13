@@ -459,6 +459,21 @@ async fn hello(
             return None;
         }
     };
+    // Before anything is decoded: off the socket the sender is not yet
+    // authenticated (bead mimid-hehk.11).
+    if body.len() > flow::MAX_HELLO_LEN {
+        refused(peer, "too-large");
+        send(
+            tx,
+            error(
+                None,
+                ErrorCode::TooLarge,
+                "the hello is longer than a hello may be",
+            ),
+        )
+        .await;
+        return None;
+    }
     let hello = match FrontEndMessage::decode(&body) {
         Ok(FrontEndMessage::Hello(hello)) => hello,
         Ok(FrontEndMessage::Request(Request { id, .. })) => {

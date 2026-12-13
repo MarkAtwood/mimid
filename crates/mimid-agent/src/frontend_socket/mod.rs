@@ -68,8 +68,9 @@
 //!    over all transports together; one past it is answered
 //!    `rateLimited` and closed;
 //! 3. the first frame must be `FrontEndHello` and arrive within
-//!    [`flow::HELLO_TIMEOUT`]; a later version is answered
-//!    `unsupportedVersion`;
+//!    [`flow::HELLO_TIMEOUT`]; one longer than [`flow::MAX_HELLO_LEN`]
+//!    is answered `tooLarge` before it is decoded (bead mimid-hehk.11);
+//!    a later version is answered `unsupportedVersion`;
 //! 4. an agent that runs more than one user answers every hello
 //!    `refused`, saying so, before any credential is looked at: the
 //!    protocol carries no user, and serves an agent of one user until it

@@ -35,9 +35,15 @@
 //! - Floats, tags, `undefined`, other simple values and map keys that
 //!   are not text are refused even inside unknown members, so a later
 //!   version cannot add one without a new version number.
-//! - Frame size limits ([`MAX_MESSAGE_BYTES`], [`MAX_REQUEST_BYTES`]) are
-//!   checked by the caller, before decoding: the codec sees only whole
-//!   frames.
+//! - Frame size limits ([`MAX_MESSAGE_BYTES`], [`MAX_REQUEST_BYTES`],
+//!   [`MAX_HELLO_BYTES`]) are checked by the caller, before decoding: the
+//!   codec sees only whole frames.
+//! - Decoding builds a tree of [`cbor::Value`]s, each 24 octets or more,
+//!   so a frame of one-octet items takes tens of times its size in
+//!   memory while it is decoded. Nothing is reserved for a count before
+//!   its items are read (bead mimid-hehk.11), so that cost is bounded by
+//!   the items the frame holds; no limit on the number of items is
+//!   applied beyond the frame size.
 //! - Decoding an `Ack` needs the kind of the request it answers, which
 //!   only the caller knows.
 
@@ -75,6 +81,21 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024 + 64 * 1024;
 /// updated for findings log F10: the per-object limit, which both
 /// bindings enforce, is the one a client meets). INVENTED, NOT FROM SPEC.
 pub const MAX_REQUEST_BYTES: usize = 2 * 4 * 1024 * 1024 + 64 * 1024;
+
+/// The largest `ClientHello`: 64 KiB. The provider refuses a larger one
+/// `tooLarge` before decoding it (docs/design/binary-live-stream.md
+/// §3.5; bead mimid-hehk.11), so what anyone who can reach the endpoint
+/// makes it decode before authentication is bounded by this, not by
+/// [`MAX_REQUEST_BYTES`]. A client learns no limit before its hello, so
+/// this one is the protocol's, not the provider's to state.
+///
+/// Sized from the largest legitimate hello: mimid's is about 120 octets
+/// (`v`, `t`, `versions` `[2]`, the keepalive pair, and a token of 43
+/// characters, 32 octets in base64url). 64 KiB leaves room for a
+/// provider's longer bearer token (a signed JWT of a few KiB) and for
+/// unknown members a later version adds, and caps the decoded tree at a
+/// few MiB. INVENTED, NOT FROM SPEC.
+pub const MAX_HELLO_BYTES: usize = 64 * 1024;
 
 /// The most requests a client may have outstanding on one connection
 /// (decision mimid-1wgh.78). INVENTED, NOT FROM SPEC.

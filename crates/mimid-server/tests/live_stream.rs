@@ -518,6 +518,45 @@ async fn only_a_frame_that_passes_section_3_3_is_answered_with_its_id() {
     ));
 }
 
+/// Bead mimid-hehk.11: a `ClientHello` is held to `MAX_HELLO_BYTES`, far
+/// under `maxRequestBytes`, and one past it is refused `tooLarge` before
+/// it is decoded or its token checked; one at it is accepted.
+#[tokio::test]
+async fn a_hello_past_its_limit_is_too_large_and_at_it_accepted() {
+    use mimid_live::cbor::Value;
+    let server = server().await;
+    let token = server.token.expose_secret();
+    // mimid's own hello is a small fraction of the limit.
+    assert!(hello(&token).encode().len() < 256);
+    let hello_of = |len: usize| {
+        let padded = |n: usize| {
+            ClientMessage::Hello(ClientHello {
+                versions: vec![VERSION],
+                token: token.to_string(),
+                keepalive: None,
+                extra: vec![(Value::Text("pad".into()), Value::Bytes(vec![0; n]))],
+            })
+        };
+        // The bstr head grows from 1 to 3 octets for these lengths.
+        let empty = padded(0).encode().len();
+        padded(len - empty - 2)
+    };
+    let at = hello_of(mimid_live::MAX_HELLO_BYTES);
+    assert_eq!(at.encode().len(), mimid_live::MAX_HELLO_BYTES);
+    let mut socket = server.connect().await;
+    send(&mut socket, &at).await;
+    assert!(matches!(
+        receive(&mut socket, None).await,
+        Some(ProviderMessage::Hello(_))
+    ));
+
+    let past = hello_of(mimid_live::MAX_HELLO_BYTES + 1);
+    assert_eq!(past.encode().len(), mimid_live::MAX_HELLO_BYTES + 1);
+    let mut socket = server.connect().await;
+    send(&mut socket, &past).await;
+    expect_error(&mut socket, None, code::TOO_LARGE, true).await;
+}
+
 /// Bead mimid-1wgh.177.1.25 (clean-room finding S13), §4.3 rule 3: a
 /// `ClientHello` with an empty `versions` is not well formed, so it is
 /// `badMessage`, not `unsupportedVersion`, and not `badKeepalive` even

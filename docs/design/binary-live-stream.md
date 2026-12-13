@@ -263,8 +263,13 @@ decision mimid-1wgh.78):
 
 The provider MUST answer a frame larger than `maxMessageBytes`, and a
 request other than `Upload` larger than `maxRequestBytes`, with a
-connection-level `Error` `tooLarge`, and close the connection. It MAY
-refuse a `ClientHello` larger than `maxRequestBytes` the same way. A
+connection-level `Error` `tooLarge`, and close the connection. A
+`ClientHello` MUST NOT be larger than 64 KiB (65 536 octets), and the
+provider MUST refuse a larger one the same way before decoding it. The
+client learns no limit before its hello, so this one is fixed here
+rather than stated, and it keeps what anyone who can reach the endpoint
+makes the provider decode before authentication far under
+`maxRequestBytes` (bead mimid-hehk.11). A
 structure over `maxMlsObjectSize` inside a request of acceptable size is
 refused by that request alone: `invalidArguments` for a room operation,
 and `tooLarge` naming `keyPackage` in `properties` for a KeyPackage
@@ -2648,6 +2653,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Version | 2; hellos 1 | bead mimid-mm42 |
 | `maxMessageBytes` | 16 MiB + 64 KiB (16 842 752): mimid's largest blob, 16 MiB, plus room for the frame | decision mimid-1wgh.78 |
 | `maxRequestBytes` | 2 × 4 MiB + 64 KiB (8 454 144): two MLS objects of 4 MiB, more than two of `maxMlsObjectSize`, the most one request carries (`CreateRoom`'s GroupInfo and ratchet tree) | decision mimid-1wgh.78, updated for findings log F10 |
+| Largest `ClientHello` (Section 3.5; `MAX_HELLO_BYTES`) | 64 KiB (65 536): mimid's own hello is about 120 octets with its 43-character token; the rest is room for a provider's longer bearer token and for members a later version adds | bead mimid-hehk.11 |
 | `maxMlsObjectSize` | 4 MiB − 64 KiB (4 128 768): the 4 MiB body cap of mimid's MIMI routes less room for the envelope an object travels in to and from the hub | findings log F10; bead mimid-e64f.18 |
 | CBOR nesting depth | 16 | decision mimid-1wgh.76 |
 | Outstanding requests | 16 per connection | decision mimid-1wgh.78 |
