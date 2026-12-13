@@ -5794,7 +5794,11 @@ impl Agent {
     /// [`AgentError::NoSuchRoom`], encoding or MLS errors, and the hub's
     /// refusal. An error reaching the server leaves the message in the
     /// outbox: the next [`Agent::receive`] sends the same bytes again, and
-    /// the message then arrives through the journal.
+    /// the message then arrives through the journal. While an earlier
+    /// outbox entry of `room` waits, the message is not sent but kept
+    /// behind it, [`AgentError::Queued`] with
+    /// [`AgentError::HeldBehind`], and goes when it does (decision
+    /// mimid-1wgh.349; bead mimid-hehk.314).
     pub async fn send_content(
         &mut self,
         room: &str,
@@ -5892,6 +5896,18 @@ impl Agent {
         drop(timed);
         drop(staged);
         drop(turn);
+        // The user's order holds within a room: behind a held entry of
+        // its room the message waits in the outbox, and the sync that
+        // sends that entry sends it next (decision mimid-1wgh.349; bead
+        // mimid-hehk.314).
+        if self.held_behind(room, entry)? {
+            return Err(AgentError::Queued {
+                message_id,
+                cause: Box::new(AgentError::HeldBehind {
+                    room: room.to_owned(),
+                }),
+            });
+        }
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::BeforeSend)?;
         let submit = tracing::debug_span!("provider_submit");
@@ -8039,6 +8055,19 @@ impl Agent {
         self.send_update(&entry, what, false).await
     }
 
+    /// Whether an outbox entry of `room` older than entry `id` waits: a
+    /// send made now then stays in the outbox behind it, and the sync
+    /// that sends the older one sends it after, so peers see a room's
+    /// messages and changes in the order the user made them (decision
+    /// mimid-1wgh.349 as amended for bead mimid-hehk.314). Every entry
+    /// older than a fresh one is held: the agent sends one at a time.
+    fn held_behind(&self, room: &str, id: i64) -> Result<bool, AgentError> {
+        Ok(outbox::summary(self.db())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .iter()
+            .any(|(earlier, r, _)| r == room && *earlier < id))
+    }
+
     /// Refuses with [`AgentError::Invalid`] while an entry of `room` waits
     /// in the outbox, for a new Commit, which would go ahead of it while a
     /// Commit of this device's may still be pending in the group (bead
@@ -8149,6 +8178,16 @@ impl Agent {
                 })
                 .await;
         };
+        // A fresh request waits behind a held entry of its room, as a
+        // message does (decision mimid-1wgh.349; bead mimid-hehk.314).
+        if !again && self.held_behind(&entry.room, entry.id)? {
+            return Err(AgentError::UpdateQueued {
+                what: format!("{what} in {}", entry.room),
+                cause: Box::new(AgentError::HeldBehind {
+                    room: entry.room.clone(),
+                }),
+            });
+        }
         #[cfg(feature = "fail-points")]
         if !again {
             self.fail_at(FailPoint::BeforeSend)?;
