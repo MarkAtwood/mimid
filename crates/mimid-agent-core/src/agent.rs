@@ -113,19 +113,20 @@ fn held_keys(group_id: &[u8]) -> Vec<String> {
 }
 
 /// The [`Event::Problem`] of a Welcome refused because
-/// [`crate::state::MAX_PENDING_INVITES`] are pending, in `chat_room`, the
-/// Chat the server stored it in, if it named one.
+/// [`crate::state::MAX_PENDING_INVITES`] are pending, every one from a
+/// contact, so none is evicted for it ([`Agent::evict_invite`]), in
+/// `chat_room`, the Chat the server stored it in, if it named one.
 fn invites_full_problem(chat_room: Option<String>) -> Event {
     tracing::warn!(
         name: "agent_invite_refused_full",
         limit = crate::state::MAX_PENDING_INVITES,
-        "an invite was refused: the most pending invites are kept already"
+        "an invite was refused: the most pending invites are kept already, all from contacts"
     );
     Event::Problem {
         room: chat_room,
         description: format!(
-            "an invite was refused: {} pending invites are kept already; join or decline \
-             one, and ask for the invite again",
+            "an invite was refused: {} pending invites are kept already, all from people \
+             you share a room with; join or decline one, and ask for the invite again",
             crate::state::MAX_PENDING_INVITES
         ),
     }
@@ -2938,7 +2939,9 @@ impl Agent {
 
     /// The Welcomes waiting for [`Agent::join`], at most
     /// [`crate::MAX_PENDING_INVITES`] with the Welcomes waiting for their
-    /// tree: past it an invite is refused with an [`Event::Problem`].
+    /// tree: past it a new one evicts the oldest from a non-contact, or is
+    /// refused when every one is a contact's, either with an
+    /// [`Event::Problem`] (bead mimid-hehk.318).
     pub fn invites(&self) -> Vec<PendingInvite> {
         self.state
             .invites
@@ -9188,16 +9191,140 @@ impl Agent {
         {
             return;
         }
-        if self.state.invites_full() {
-            events.push(invites_full_problem(chat_room));
-            return;
-        }
+        let evicted = if self.state.invites_full() {
+            let Some(evicted) = self.evict_invite(events) else {
+                events.push(invites_full_problem(chat_room));
+                return;
+            };
+            Some(evicted)
+        } else {
+            None
+        };
         if let Some(room) = chat_room {
             self.state
                 .awaiting_tree_rooms
                 .insert(welcome_hex.clone(), room);
         }
         self.state.awaiting_tree.push(welcome_hex);
+        if let Some(evicted) = evicted {
+            self.drop_held_of_welcome(&evicted);
+        }
+    }
+
+    /// With [`MAX_PENDING_INVITES`] kept, makes room for a new Welcome:
+    /// the oldest Welcome waiting for its tree, else the oldest pending
+    /// invite whose inviter is not a contact, is no longer kept, its
+    /// Welcome is not taken again, and an [`Event::Problem`] in `events`
+    /// says which (Mark 2026-12-12 on bead mimid-hehk.274; bead
+    /// mimid-hehk.318). Returns its Welcome, whose held messages the
+    /// caller drops ([`Agent::drop_held_of_welcome`]) once the new
+    /// Welcome is kept, so that one for the same group keeps them; all of
+    /// it lands in the caller's save. `None` when every pending invite is
+    /// a contact's: a contact's invite is never evicted, and the new one
+    /// is refused instead.
+    ///
+    /// A contact is a user in the participant list of a room this device
+    /// is in, the user included, as the Welcome's verified signer names
+    /// them ([`Member::welcome_details`]). An inviter that cannot be read
+    /// (a Welcome that does not stage) is no contact.
+    ///
+    /// [`MAX_PENDING_INVITES`]: crate::state::MAX_PENDING_INVITES
+    // ponytail: a Welcome waiting for its tree goes first, since its
+    // inviter cannot be read until the tree comes, and one still waiting
+    // is one whose hub has not answered; a contact's tree-less Welcome
+    // in the same delivery can go that way. Naming its inviter needs the
+    // tree. Reading the inviters stages each pending Welcome once, kept
+    // for `invite_details`.
+    fn evict_invite(&mut self, events: &mut Vec<Event>) -> Option<String> {
+        if !self.state.awaiting_tree.is_empty() {
+            let welcome = self.state.awaiting_tree.remove(0);
+            let room = self.state.awaiting_tree_rooms.remove(&welcome);
+            self.report_eviction(
+                "a Welcome waiting for its ratchet tree".to_owned(),
+                room,
+                events,
+            );
+            self.consume_welcome(welcome.clone());
+            return Some(welcome);
+        }
+        let contacts: BTreeSet<String> = self
+            .state
+            .rooms
+            .keys()
+            .filter(|room| !self.is_declining(room))
+            .filter_map(|room| self.participants(room).ok())
+            .flatten()
+            .map(|user| normalized_uri(&user).into_owned())
+            .collect();
+        let mut numbers: Vec<u64> = self.state.invites.iter().map(|i| i.number).collect();
+        numbers.sort_unstable();
+        let (number, inviter) = numbers.into_iter().find_map(|number| {
+            let inviter = self.staged_inviter(number);
+            let contact = inviter
+                .as_deref()
+                .is_some_and(|user| contacts.contains(normalized_uri(user).as_ref()));
+            (!contact).then_some((number, inviter))
+        })?;
+        let index = self.state.invites.iter().position(|i| i.number == number)?;
+        let evicted = self.state.invites.remove(index);
+        self.staged_invites.remove(&number);
+        let from = inviter.map_or_else(String::new, |user| format!(" from {user}"));
+        self.report_eviction(format!("invite {number}{from}"), evicted.room, events);
+        self.consume_welcome(evicted.welcome.clone());
+        Some(evicted.welcome)
+    }
+
+    /// Logs and puts in `events` the [`Event::Problem`] of `what`, evicted
+    /// by [`Agent::evict_invite`], in `room`, its Chat.
+    fn report_eviction(&self, what: String, room: Option<String>, events: &mut Vec<Event>) {
+        tracing::warn!(
+            name: "agent_invite_evicted",
+            limit = crate::state::MAX_PENDING_INVITES,
+            evicted = %what,
+            "a pending invite from a non-contact was dropped to keep a new one"
+        );
+        events.push(Event::Problem {
+            room,
+            description: format!(
+                "{what} was dropped to make room for a new invite: {} pending invites are \
+                 kept at most, and it was the oldest from someone you share no room with",
+                crate::state::MAX_PENDING_INVITES
+            ),
+        });
+    }
+
+    /// The inviter of pending invite `number`, as [`Agent::invite_details`]
+    /// reads it, from its kept staging or from one done here and kept;
+    /// `None` if the Welcome does not stage.
+    fn staged_inviter(&mut self, number: u64) -> Option<String> {
+        let has_ratchet_tree = self
+            .state
+            .invites
+            .iter()
+            .find(|i| i.number == number)?
+            .ratchet_tree
+            .is_some();
+        let cached = self
+            .staged_invites
+            .get(&number)
+            .filter(|staged| staged.has_ratchet_tree == has_ratchet_tree);
+        let details = match cached {
+            Some(staged) => staged.details.clone(),
+            None => {
+                let (welcome, tree) = self.invite_material(number).ok()?;
+                let details =
+                    Member::welcome_details(&self.identity, &welcome, tree.as_deref()).ok()?;
+                self.staged_invites.insert(
+                    number,
+                    StagedInvite {
+                        has_ratchet_tree,
+                        details: details.clone(),
+                    },
+                );
+                details
+            }
+        };
+        Some(String::from_utf8_lossy(&details.sender).into_owned())
     }
 
     /// For each Welcome that came with the RatchetTreeOption
@@ -9428,12 +9555,20 @@ impl Agent {
         if self.state.consumed_welcomes.contains(&welcome_hex) {
             return;
         }
-        if self.state.invites_full() {
-            events.push(invites_full_problem(chat_room));
-            return;
-        }
+        let evicted = if self.state.invites_full() {
+            let Some(evicted) = self.evict_invite(events) else {
+                events.push(invites_full_problem(chat_room));
+                return;
+            };
+            Some(evicted)
+        } else {
+            None
+        };
         let number = self.state.push_invite(welcome_hex, tree, chat_room);
         events.push(Event::InviteArrived { number });
+        if let Some(evicted) = evicted {
+            self.drop_held_of_welcome(&evicted);
+        }
     }
 
     fn incoming_mls(

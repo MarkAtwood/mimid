@@ -32,7 +32,12 @@ the agent's whole plaintext layer, written in JMAP terms.
 - **Invites and consent.** The invite policy (backend.rs:51-64) decides
   which Welcomes to join, reading consent records from the agent
   (sync.rs:204-253). Refused invites stay pending in the agent, with no
-  JMAP object (crates/mimid-agent-jmap/src/lib.rs:177-178). Consent
+  JMAP object (crates/mimid-agent-jmap/src/lib.rs:177-178). The agent
+  keeps at most `MAX_PENDING_INVITES` (32); past it a new invite evicts
+  the oldest pending one from a non-contact (an inviter in no room the
+  user is in), with an `Event::Problem` naming it, and is refused only
+  when every pending invite is a contact's (beads mimid-hehk.8,
+  mimid-hehk.318). Consent
   decisions have no JMAP method at all
   (crates/mimid-agent/src/lib.rs:97-100).
 - **New devices.** `Agent::join_own_rooms` runs at each sync

@@ -22,6 +22,10 @@
 //!   and a message each way decrypted under its sender's URI;
 //! - the honest path still joins: a user removed from a room joins it
 //!   again from a new invite to the same group.
+//!
+//! The same forged Welcomes stand for a stranger's invites where a full
+//! list of pending invites evicts the oldest from a non-contact (bead
+//! mimid-hehk.318).
 
 #![forbid(unsafe_code)]
 
@@ -34,7 +38,9 @@ use mimi_mls::wire::{MLSMessage, RatchetTreeOption};
 use mimi_mls::{ErrorSource, Identity, Store as MlsStore};
 use mimi_protocol::component_id::ROOM_METADATA;
 use mimi_protocol::{FanoutEvent, FanoutMessage, IdentifierUri, RoomMetaData, Utf8String};
-use mimid_agent_core::{Agent, AgentError, Declined, Event, HostOptions, NotSent, RoomStatus};
+use mimid_agent_core::{
+    Agent, AgentError, Declined, Event, HostOptions, MAX_PENDING_INVITES, NotSent, RoomStatus,
+};
 use mimid_server::config::Domain;
 use mimid_server::store::{ClaimCandidate, FanoutKind, KeyPackageClaim, NewFanout};
 use sha2::{Digest, Sha256};
@@ -559,4 +565,229 @@ async fn a_discarded_invite_s_held_messages_are_deleted_with_it() {
         "{discarded:?}"
     );
     assert_eq!(held(&bob), before, "the discarded invite's message is gone");
+}
+
+/// Adds pending invites to `bob`'s database while his agent is closed,
+/// each numbered after the last, until he has `MAX_PENDING_INVITES`:
+/// copies of invite `copy_of`'s row (its Welcome and tree, so each stages
+/// as that invite does), or, with `None`, Welcomes no group has, whose
+/// inviter cannot be read. Returns bob's agent opened again.
+async fn fill_invites_by_hand(
+    server: &Server,
+    dir: &std::path::Path,
+    bob: Agent,
+    copy_of: Option<u64>,
+) -> Agent {
+    let path = bob.database_path().to_owned();
+    let have = bob.invites().len();
+    drop(bob);
+    let database = rusqlite::Connection::open(&path).unwrap();
+    let next: u64 = database
+        .query_row(
+            "SELECT json_extract(record, '$.next_invite') FROM agent_state",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let room: Option<String> = copy_of.map(|number| {
+        database
+            .query_row(
+                "SELECT json_extract(value, '$.room') FROM agent_state,
+                   json_each(json_extract(record, '$.invites'))
+                 WHERE json_extract(value, '$.number') = ?1",
+                [number],
+                |row| row.get(0),
+            )
+            .unwrap()
+    });
+    let added = MAX_PENDING_INVITES - have;
+    for number in next..next + u64::try_from(added).unwrap() {
+        let entry = match copy_of {
+            Some(source) => {
+                database
+                    .execute(
+                        "INSERT INTO pending_invite (user_id, number, welcome, ratchet_tree)
+                         SELECT user_id, ?1, welcome, ratchet_tree FROM pending_invite
+                         WHERE number = ?2",
+                        [number, source],
+                    )
+                    .unwrap();
+                serde_json::json!({"number": number, "room": room})
+            }
+            None => serde_json::json!({
+                "welcome": format!("{number:04x}"), "ratchet_tree": null, "number": number
+            }),
+        };
+        database
+            .execute(
+                "UPDATE agent_state SET record = json_insert(record, '$.invites[#]', json(?1))",
+                [entry.to_string()],
+            )
+            .unwrap();
+    }
+    database
+        .execute(
+            "UPDATE agent_state SET record = json_set(record, '$.next_invite', ?1)",
+            [next + u64::try_from(added).unwrap()],
+        )
+        .unwrap();
+    drop(database);
+    let bob = device(server, BOB, dir, "bob").await;
+    assert_eq!(
+        bob.invites().len(),
+        MAX_PENDING_INVITES,
+        "the invites given by hand"
+    );
+    bob
+}
+
+/// alice invites bob to a new room `name`; bob polls until the invite is
+/// either kept or refused, and returns the events of that poll.
+async fn one_more_invite(
+    server: &Server,
+    alice: &mut Agent,
+    bob: &mut Agent,
+    name: &str,
+) -> Vec<Event> {
+    let room = alice.host_room(&HostOptions::named(name)).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let mut changed = server.changed();
+    loop {
+        let events = bob.poll().await.unwrap();
+        if events
+            .iter()
+            .any(|event| matches!(event, Event::Problem { .. } | Event::InviteArrived { .. }))
+        {
+            return events;
+        }
+        if events.is_empty() {
+            let stream = bob.stream_wake();
+            look_again("the invite past the limit", &mut changed, Some(&stream)).await;
+        }
+    }
+}
+
+/// Bead mimid-hehk.318 (Mark 2026-12-12 on mimid-hehk.274): with
+/// `MAX_PENDING_INVITES` pending, a new invite evicts the oldest one from
+/// an inviter who is not a contact (no room bob is in has them), with a
+/// Problem naming it, and is kept. The evicted invite ends whole: its
+/// row and its group's held messages go with it. Before, the new invite
+/// was refused and the strangers' invites stayed.
+///
+/// mallory's invite is the oldest, with a message held for her group;
+/// the rest are Welcomes no group has, given by hand, whose inviter
+/// cannot be read and so is no contact either. Oracle: bob's events, his
+/// invites, and his `held_message` rows.
+#[tokio::test]
+async fn a_full_list_evicts_the_oldest_invite_from_a_non_contact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    let room = shared_room(&server, &mut alice, &mut bob).await;
+    let before = held(&bob);
+    let stranger = forged_invite_with(
+        &server,
+        &mut bob,
+        b"stranger-held",
+        None,
+        &room,
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(held(&bob), before + 1, "mallory's message is held");
+    let mut bob = fill_invites_by_hand(&server, dir.path(), bob, None).await;
+    bob.publish_key_packages(1).await.unwrap();
+
+    let events = one_more_invite(&server, &mut alice, &mut bob, "past-limit").await;
+    let problems: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Problem {
+                room: at,
+                description,
+            } => {
+                assert_eq!(
+                    at.as_deref(),
+                    Some(room.as_str()),
+                    "in the evicted invite's Chat"
+                );
+                Some(description.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(problems.len(), 1, "{events:?}");
+    assert!(
+        problems[0].contains(&format!("invite {stranger}")) && problems[0].contains(MALLORY),
+        "{problems:?}"
+    );
+    let arrived: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::InviteArrived { number } => Some(*number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(arrived.len(), 1, "the new invite is kept: {events:?}");
+    let numbers: Vec<u64> = bob.invites().iter().map(|invite| invite.number).collect();
+    assert_eq!(numbers.len(), MAX_PENDING_INVITES);
+    assert!(!numbers.contains(&stranger), "{numbers:?}");
+    assert!(numbers.contains(&arrived[0]), "{numbers:?}");
+    assert_eq!(held(&bob), before, "the evicted invite's message is gone");
+    let database = rusqlite::Connection::open(bob.database_path()).unwrap();
+    let row: i64 = database
+        .query_row(
+            "SELECT count(*) FROM pending_invite WHERE number = ?1",
+            [stranger],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(row, 0, "the evicted invite's row is gone");
+}
+
+/// Bead mimid-hehk.318: when every pending invite is from a contact (a
+/// user bob shares a room with), a new invite is refused with a Problem
+/// and not kept, as before the bead: a contact's invite is never evicted.
+///
+/// The full list is alice's one invite copied by hand, each copy staging
+/// to alice. Oracle: bob's events and his invites.
+#[tokio::test]
+async fn a_full_list_of_contacts_invites_refuses_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    shared_room(&server, &mut alice, &mut bob).await;
+    bob.publish_key_packages(2).await.unwrap();
+    let room = alice
+        .host_room(&HostOptions::named("contact"))
+        .await
+        .unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let contact = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    let mut bob = fill_invites_by_hand(&server, dir.path(), bob, Some(contact)).await;
+    let listed: Vec<u64> = bob.invites().iter().map(|invite| invite.number).collect();
+
+    let events = one_more_invite(&server, &mut alice, &mut bob, "past-limit").await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::InviteArrived { .. })),
+        "the invite past the limit was kept: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Problem { description, .. } if description.contains("refused")
+        )),
+        "{events:?}"
+    );
+    let numbers: Vec<u64> = bob.invites().iter().map(|invite| invite.number).collect();
+    assert_eq!(numbers, listed, "no contact's invite was evicted");
 }

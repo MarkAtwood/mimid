@@ -572,11 +572,13 @@ pub(crate) type StoredInvites = BTreeMap<u64, bool>;
 
 /// The most Welcomes a device keeps for [`crate::Agent::join`]: the
 /// invites pending ([`crate::Agent::invites`]) and the Welcomes waiting
-/// for their ratchet tree, together. Past it a new one is refused with
-/// an [`crate::Event::Problem`] and not kept, so the invites already
-/// pending stay; joining or declining one makes room, and the inviter
-/// has to invite again (bead mimid-hehk.8). INVENTED, NOT FROM SPEC: the
-/// value. A tree's size is bounded by the live stream's message, at most
+/// for their ratchet tree, together. Past it a new one takes the place
+/// of the oldest from a non-contact (`Agent::evict_invite`; bead
+/// mimid-hehk.318); when every one is a contact's, the new one is
+/// refused with an [`crate::Event::Problem`] and not kept, so the
+/// invites already pending stay; joining or declining one makes room,
+/// and the inviter has to invite again (bead mimid-hehk.8). INVENTED,
+/// NOT FROM SPEC: the value. A tree's size is bounded by the live stream's message, at most
 /// [`mimid_live::MAX_MESSAGE_BYTES`], so this bounds the octets the
 /// invites hold.
 pub const MAX_PENDING_INVITES: usize = 32;
