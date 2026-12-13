@@ -205,14 +205,11 @@ async fn after_a_barrier_one_poll_has_every_message_stored_before_it() {
 }
 
 /// The number of MLSMessages `agent` holds for rooms it has not joined,
-/// from its state row.
+/// from its `held_message` rows.
 fn held(agent: &Agent) -> u64 {
     let database = rusqlite::Connection::open(agent.database_path()).unwrap();
-    let record: String = database
-        .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
-        .unwrap();
-    mimid_agent_core::describe_state(&record).unwrap()["held"]
-        .as_u64()
+    database
+        .query_row("SELECT count(*) FROM held_message", [], |row| row.get(0))
         .unwrap()
 }
 
