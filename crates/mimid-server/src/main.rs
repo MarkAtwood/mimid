@@ -381,6 +381,12 @@ async fn main() -> anyhow::Result<()> {
         mimid_server::admission::Accounts::new(config.admission.limits())
             .with_places_by_user(config.admission.accounts.clone()),
     );
+    // Unanswered consent requests and destroyed Consent records end with
+    // the same window (bead mimid-hehk.301).
+    let _consent_sweep = config
+        .message_retention_secs
+        .seconds()
+        .map(|seconds| follower.spawn_consent_sweep(Duration::from_secs(seconds)));
     let _message_sweep = config.message_retention_secs.seconds().map(|seconds| {
         mimid_server::retention::MessageSweeper::new(
             store.clone(),

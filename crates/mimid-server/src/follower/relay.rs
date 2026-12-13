@@ -124,6 +124,11 @@ impl Relay {
         Self { hub, peers }
     }
 
+    /// This provider's hub.
+    pub(super) fn hub(&self) -> &Arc<Hub> {
+        &self.hub
+    }
+
     /// protocol-07 §5.3: relays `request`, a TLS-encoded `UpdateRequest`,
     /// to the hub of `room_id` and returns its `UpdateRoomResponse` as
     /// received. No identity is checked (see the module documentation).

@@ -479,6 +479,7 @@ async fn held_consent_is_listed() {
                 room_id: None,
             },
             &received(10),
+            1,
         )
         .await
         .unwrap();

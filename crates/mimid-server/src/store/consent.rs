@@ -1,7 +1,10 @@
 //! Consent entries received on the protocol-07 §5.7 endpoints: the
 //! `consent_request` and `consent_update` tables (migration 0007). They are
 //! stored for a later JMAP surface to show users, not enforced (decision
-//! mimid-1wgh.7.35).
+//! mimid-1wgh.7.35). A request ends with a `cancel`, the message
+//! retention window ([`Store::delete_expired_consent_requests`]) or
+//! eviction past its peer's bound ([`Store::put_consent_request`]; bead
+//! mimid-hehk.301).
 //!
 //! The key columns hold the URIs in RFC 3986 §6.2.2 normal form (scheme and
 //! host in lowercase, percent-encoding normalized; see
@@ -60,19 +63,80 @@ pub struct ReceivedConsent {
     pub received_at: u64,
 }
 
+/// A request [`Store::put_consent_request`] evicted to stay within its
+/// bound: the scope's requester and room (`None` for any room); its target
+/// is the new request's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedRequest {
+    /// `requesterUri`, in RFC 3986 normal form.
+    pub requester_uri: String,
+    /// `roomId` in RFC 3986 normal form, or `None` for any room.
+    pub room_id: Option<String>,
+}
+
 impl Store {
     /// Records a received requestConsent `request` for `key`, replacing any
-    /// earlier one for the same scope.
+    /// earlier one for the same scope. A new scope that would leave the
+    /// sending provider (`received.from_domain`) holding more than `bound`
+    /// requests for the target first evicts that provider's oldest ones
+    /// (bead mimid-hehk.301; decision mimid-1wgh.7.35), which are
+    /// returned, oldest first. Another provider's requests are never
+    /// evicted.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::OutOfRange`] if `received_at` exceeds
-    /// `i64::MAX`, and [`StoreError::Sqlx`] if the query fails.
+    /// Returns [`StoreError::OutOfRange`] if `received_at` or `bound`
+    /// exceeds `i64::MAX`, and [`StoreError::Sqlx`] if a query fails;
+    /// then nothing was evicted.
     pub async fn put_consent_request(
         &self,
         key: &ConsentKey<'_>,
         received: &ReceivedConsent,
-    ) -> Result<(), StoreError> {
+        bound: usize,
+    ) -> Result<Vec<EvictedRequest>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM consent_request \
+             WHERE requester_uri = ? AND target_uri = ? AND room_id = ?)",
+        )
+        .bind(key.requester_uri)
+        .bind(key.target_uri)
+        .bind(key.room_column())
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut evicted = Vec::new();
+        if !held {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM consent_request WHERE target_uri = ? AND from_domain = ?",
+            )
+            .bind(key.target_uri)
+            .bind(&received.from_domain)
+            .fetch_one(&mut *tx)
+            .await?;
+            // Room for the new one: at most bound - 1 may stay.
+            let bound = i64::try_from(bound).map_err(|_| StoreError::OutOfRange)?;
+            let excess = count.saturating_sub(bound.saturating_sub(1)).max(0);
+            if excess > 0 {
+                let rows: Vec<(String, String)> = sqlx::query_as(
+                    "DELETE FROM consent_request WHERE rowid IN \
+                     (SELECT rowid FROM consent_request WHERE target_uri = ? AND from_domain = ? \
+                      ORDER BY received_at, rowid LIMIT ?) \
+                     RETURNING requester_uri, room_id",
+                )
+                .bind(key.target_uri)
+                .bind(&received.from_domain)
+                .bind(excess)
+                .fetch_all(&mut *tx)
+                .await?;
+                evicted = rows
+                    .into_iter()
+                    .map(|(requester_uri, room)| EvictedRequest {
+                        requester_uri,
+                        room_id: (!room.is_empty()).then_some(room),
+                    })
+                    .collect();
+            }
+        }
         sqlx::query(
             "INSERT INTO consent_request \
              (requester_uri, target_uri, room_id, entry, from_domain, received_at) \
@@ -87,9 +151,28 @@ impl Store {
         .bind(&received.entry)
         .bind(&received.from_domain)
         .bind(to_sql_int(received.received_at)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(evicted)
+    }
+
+    /// Deletes every request received before `cutoff_ms` (milliseconds
+    /// since the UNIX epoch), unanswered for the message retention window
+    /// (bead mimid-hehk.301), and says how many.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `cutoff_ms` exceeds
+    /// `i64::MAX`, and [`StoreError::Sqlx`] if the query fails.
+    pub async fn delete_expired_consent_requests(&self, cutoff_ms: u64) -> Result<u64, StoreError> {
+        Ok(
+            sqlx::query("DELETE FROM consent_request WHERE received_at < ?")
+                .bind(to_sql_int(cutoff_ms)?)
+                .execute(&self.pool)
+                .await?
+                .rows_affected(),
+        )
     }
 
     /// Deletes the pending request for `key`, as a `cancel` does (protocol-07

@@ -397,7 +397,7 @@ impl Cx<'_> {
         }
         if self
             .store
-            .destroy_consent_record(&self.owner, id)
+            .destroy_consent_record(&self.owner, id, now_ms())
             .await
             .map_err(|e| server_fail(&e))?
         {
