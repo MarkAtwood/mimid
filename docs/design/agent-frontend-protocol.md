@@ -700,8 +700,11 @@ removed when the daemon stops, if the path still names it.
 (`crate::https`); `websocket` binds the WebSocket's own TLS listener,
 its handshakes the same way, and adds `/mimid/frontend` to the `[jmap]
 listen_tls` endpoint when there is one, and to no other
-(`frontend_socket::websocket`). Every transport shares one connection
-limit and one set of instance names (decision mimid-1wgh.334 item 4).
+(`frontend_socket::websocket`). Every transport shares one set of
+instance names (decision mimid-1wgh.334 item 4); TCP, TLS and the
+WebSocket share one pool of connection places, and the Unix socket has
+a pool of its own (decision mimid-1wgh.275 as amended by bead
+mimid-hehk.295).
 
 **Accept**, in this order, all in one place
 (`frontend_socket::connection::admit`):
@@ -711,8 +714,12 @@ limit and one set of instance names (decision mimid-1wgh.334 item 4).
    otherwise the connection is closed unanswered. TCP, TLS and the
    WebSocket have no uid (a WebSocket has passed the Host and Origin
    checks before its upgrade);
-2. at most `MAX_CONNECTIONS` (8) are open; one more is answered
-   `rateLimited` and closed;
+2. over TCP, TLS and the WebSocket, the connection is counted by the
+   credential limiter's unauthenticated caps (docs/design/frontend-auth.md
+   §7.1), which the IRC listeners share, until its credential passes;
+   one past them is answered `rateLimited` and closed. The Unix
+   socket's connections are not counted there: their peer is the
+   agent's own uid, and `HELLO_TIMEOUT` ends each;
 3. the first frame is `FrontEndHello`, within `HELLO_TIMEOUT` (10 s),
    and no longer than `MAX_HELLO_LEN` (8 KiB); a longer one is
    answered `tooLarge` and closed before it is decoded, since off the
@@ -724,7 +731,16 @@ limit and one set of instance names (decision mimid-1wgh.334 item 4).
    per-source limiter gives, the Unix socket counting as the loopback
    source 127.0.0.1 (decision mimid-1wgh.274) and any other transport
    as its peer's address (decision mimid-1wgh.334 item 3);
-5. its `instance` has no connection open, or it is `busy`.
+5. the connection takes a place in its pool, `MAX_CONNECTIONS` (8)
+   past their hello in each: the Unix socket's, or the one the network
+   transports share. With its pool full it is answered `rateLimited`
+   and closed. Taken only after the credential, a place cannot be held
+   by a stranger, who before had all 8 for the hello's 10 s and the
+   limiter's delay after a wrong one; and with a pool of its own, the
+   uid-checked socket, where `mimid-irc` connects, cannot be locked out
+   from the network (decision mimid-1wgh.275 as Mark amended it on
+   2026-12-12, bead mimid-hehk.295);
+6. its `instance` has no connection open, or it is `busy`.
 
 **Serve.** A request past `MAX_OUTSTANDING` is answered `rateLimited`
 and the connection stays; an id that is outstanding already closes it

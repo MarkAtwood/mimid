@@ -16,8 +16,9 @@
 //! The messages and their codec are mimid-frontend's; this module binds
 //! the listeners, admits connections and answers them from the daemon's
 //! [`Store`] and [`Credentials`]. Every transport shares one [`Shared`]:
-//! the connection limit and the instance names are the agent's, not a
-//! listener's (decision mimid-1wgh.334 item 4).
+//! the connection limits and the instance names are the agent's, not a
+//! listener's (decision mimid-1wgh.334 item 4); the network transports
+//! share one pool of places and the Unix socket has its own.
 //!
 //! # Starting and stopping the Unix socket
 //!
@@ -64,9 +65,13 @@
 //!    credential is their only gate (decision mimid-1wgh.273, as Mark
 //!    reviewed it), and a WebSocket has passed the Host and Origin
 //!    checks of the `websocket` module before its upgrade;
-//! 2. at most [`flow::MAX_CONNECTIONS`] connections are open at once,
-//!    over all transports together; one past it is answered
-//!    `rateLimited` and closed;
+//! 2. over TCP, TLS and the WebSocket, the connection is counted by the
+//!    credential limiter's unauthenticated caps
+//!    ([`Limiter::admit`](mimid_agent_store::credentials::limits::Limiter::admit),
+//!    shared with the IRC listeners) until its credential passes; one
+//!    past them is answered `rateLimited` and closed. The Unix socket,
+//!    whose peer is the agent's own uid, is not counted there (decision
+//!    mimid-1wgh.275 as amended by bead mimid-hehk.295);
 //! 3. the first frame must be `FrontEndHello` and arrive within
 //!    [`flow::HELLO_TIMEOUT`]; one longer than [`flow::MAX_HELLO_LEN`]
 //!    is answered `tooLarge` before it is decoded (bead mimid-hehk.11);
@@ -83,7 +88,13 @@
 //!    per-source limiter gives: the Unix socket counts as one loopback
 //!    source ([`SOCKET_SOURCE`]; decision mimid-1wgh.274), any other
 //!    transport as its peer's address (decision mimid-1wgh.334 item 3);
-//! 6. an `instance` with a connection open already, over any transport,
+//! 6. the connection takes one of [`flow::MAX_CONNECTIONS`] places: the
+//!    Unix socket's pool, or the one TCP, TLS and the WebSocket share.
+//!    With its pool full it is answered `rateLimited` and closed. Taken
+//!    only now, a place cannot be held by anyone without a credential,
+//!    and a flood over the network cannot lock out the Unix socket
+//!    (decision mimid-1wgh.275 as amended by bead mimid-hehk.295);
+//! 7. an `instance` with a connection open already, over any transport,
 //!    is answered `busy` (decision mimid-1wgh.266).
 //!
 //! The Unix socket's mode and its directory's are not the whole of the
@@ -128,6 +139,13 @@
 //!   loopback only, where it is no worse than the HTTP listener.
 //! - A TLS handshake that fails is counted nowhere, as on the HTTPS
 //!   listener (`crate::https`); the limiter counts failed hellos.
+//! - A network connection waiting for its hello takes one of the
+//!   limiter's unauthenticated places, which the IRC listeners share, so
+//!   strangers over the front-end protocol can fill the strangers' pool
+//!   for IRC logins as IRC strangers can (loopback and sources that
+//!   logged in before have pools of their own).
+//! - The Unix socket's connections waiting for their hello are bounded
+//!   by `HELLO_TIMEOUT` alone: only the agent's own uid can make them.
 
 mod connection;
 mod net;
@@ -297,9 +315,14 @@ pub struct Shared {
     /// The `instance` of every connection past its hello (decision
     /// mimid-1wgh.266).
     pub(crate) instances: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// The places of [`flow::MAX_CONNECTIONS`] connections, over every
-    /// transport (decision mimid-1wgh.334 item 4).
-    pub(crate) permits: Arc<Semaphore>,
+    /// The places of [`flow::MAX_CONNECTIONS`] connections past their
+    /// hello over TCP, TLS and the WebSocket together (decision
+    /// mimid-1wgh.334 item 4; decision mimid-1wgh.275 as amended by bead
+    /// mimid-hehk.295).
+    network_slots: Arc<Semaphore>,
+    /// The Unix socket's own [`flow::MAX_CONNECTIONS`] places, so that
+    /// no one on the network can lock its peer, the agent's own uid, out.
+    socket_slots: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for Shared {
@@ -319,7 +342,16 @@ impl Shared {
             logins,
             tailnet,
             instances: std::sync::Mutex::default(),
-            permits: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),
+            network_slots: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),
+            socket_slots: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),
+        })
+    }
+
+    /// The pool a connection that came as `peer` takes its place from.
+    pub(crate) fn slots(&self, peer: Peer) -> Arc<Semaphore> {
+        Arc::clone(match peer {
+            Peer::Unix { .. } => &self.socket_slots,
+            Peer::Tcp(_) | Peer::Tls(_) | Peer::WebSocket(_) => &self.network_slots,
         })
     }
 

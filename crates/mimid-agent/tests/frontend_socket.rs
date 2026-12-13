@@ -473,8 +473,11 @@ async fn a_second_connection_of_the_same_instance_is_busy() {
     alice.stop().await;
 }
 
-/// `MAX_CONNECTIONS` at once; the next is answered `rateLimited` and
-/// closed, and a place freed is taken again.
+/// `MAX_CONNECTIONS` past their hello at once; the next is answered
+/// `rateLimited` after its hello, which passed, and closed, and a place
+/// freed is taken again. A connection is given its place only once its
+/// hello's credential has passed (decision mimid-1wgh.275 as amended by
+/// bead mimid-hehk.295).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_connections_is_enforced() {
     let dir = tempfile::tempdir().unwrap();
@@ -488,8 +491,8 @@ async fn max_connections_is_enforced() {
     for n in 0..flow::MAX_CONNECTIONS {
         open.push(Fe::hello(&path, &token, &format!("fe-{n}")).await.0);
     }
-    let mut over = Fe::connect(&path).await;
-    match over.recv().await.unwrap() {
+    let (mut over, answer) = Fe::hello_with(&path, token.as_bytes(), "fe-over").await;
+    match answer {
         AgentMessage::Error(e) => {
             assert_eq!(e.code, ErrorCode::RateLimited);
             assert_eq!(e.id, None);

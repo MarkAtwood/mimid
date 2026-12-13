@@ -202,7 +202,11 @@ pub mod flow {
     /// version adds.
     pub const MAX_HELLO_LEN: usize = 8 * 1024;
 
-    /// The most front-end connections one agent holds at once.
+    /// The most front-end connections past their hello that one agent
+    /// holds at once in each of its pools: one for its Unix socket, one
+    /// for its network transports together (decision mimid-1wgh.275 as
+    /// amended by bead mimid-hehk.295). Connections still waiting for
+    /// their hello are not counted here.
     pub const MAX_CONNECTIONS: usize = 8;
 
     /// How long a connection may wait before its `FrontEndHello`.
