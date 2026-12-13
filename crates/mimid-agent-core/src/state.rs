@@ -14,7 +14,12 @@
 //!   pending ([`Invite`]), one row per invite written when it changes, so
 //!   the `agent_state` row that every message rewrites does not carry
 //!   them (bead mimid-hehk.8), the `schema_version` part
-//!   `pending_invite`;
+//!   `pending_invite`; the tree is read from its row when it is needed,
+//!   and not kept in memory (bead mimid-hehk.274);
+//! - `held_message`: each MLSMessage held for a room not joined yet
+//!   ([`Held`]), one row per message written once and deleted when it is
+//!   replayed or dropped, read only for the replay (bead mimid-hehk.274),
+//!   the `schema_version` part `held_message`;
 //! - `journal`: the delivery journal ([`crate::journal`]);
 //! - `outbox`: what this agent is sending, until the provider's answer is
 //!   handled ([`crate::outbox`]);
@@ -90,6 +95,33 @@ const INVITES_SCHEMA_PART: &str = "pending_invite";
 
 /// The schema of the `pending_invite` table.
 const INVITES_SCHEMA_VERSION: i64 = 1;
+
+/// The `schema_version` part of the `held_message` table, made when a
+/// database has none, as [`INVITES_SCHEMA_PART`] is (bead
+/// mimid-hehk.274): the held messages of a state saved before it move
+/// there from the `agent_state` row at the next open ([`read`]).
+const HELD_SCHEMA_PART: &str = "held_message";
+
+/// The schema of the `held_message` table.
+const HELD_SCHEMA_VERSION: i64 = 1;
+
+/// One row per held message ([`Held`]), keyed by its `number`, which
+/// orders a user's held messages oldest first across all rooms (the
+/// order [`State::trim_held`] drops them in); `room` is the key the
+/// message is held under. The message and its Frank are the octets as
+/// they came. `accepted_at` is the hub's `u64` as SQLite's `i64`, bit
+/// for bit.
+const HELD_SCHEMA: &str = "
+CREATE TABLE held_message (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    number INTEGER NOT NULL,
+    room TEXT NOT NULL,
+    accepted_at INTEGER NOT NULL,
+    message BLOB NOT NULL,
+    frank BLOB,
+    PRIMARY KEY (user_id, number)
+) STRICT;
+";
 
 /// One row per invite pending ([`Invite`]): its Welcome and, when it has
 /// one, its ratchet tree. The number and the room stay in the
@@ -176,15 +208,25 @@ pub(crate) struct Room {
 /// row, which every message rewrites: a tree is about 400 octets a
 /// member (bead mimid-hehk.8). The row keeps the number and the room. A
 /// state saved before holds both in the row, read from there once and
-/// moved to the table at the next start ([`read`]).
+/// moved to the table at the next start ([`read`]). Once saved, the tree
+/// is not kept in memory either ([`Tree::Stored`]): it is read from its
+/// row by [`invite_tree`] when the invite is staged or joined, so the
+/// [`MAX_PENDING_INVITES`] trees of up to a frame each do not stay
+/// resident (bead mimid-hehk.274).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Invite {
     /// The MLSMessage carrying the Welcome, hex.
     #[serde(default, skip_serializing)]
     pub welcome: String,
-    /// The full ratchet tree, hex, when it came with the Welcome.
-    #[serde(default, skip_serializing)]
-    pub ratchet_tree: Option<String>,
+    /// The full ratchet tree, when it came with the Welcome. A state
+    /// saved before the table holds it in the row, hex.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "saved_tree",
+        rename = "ratchet_tree"
+    )]
+    pub ratchet_tree: Option<Tree>,
     /// The number [`crate::Agent::join`] takes; stable while other
     /// invites come and go.
     pub number: u64,
@@ -196,27 +238,113 @@ pub(crate) struct Invite {
     pub room: Option<String>,
 }
 
+/// Where an invite's ratchet tree is ([`Invite::ratchet_tree`]).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Tree {
+    /// In the invite's `pending_invite` row: read with [`invite_tree`].
+    Stored,
+    /// Not written yet: the next [`save`] writes it and keeps
+    /// [`Tree::Stored`] in its place.
+    Unsaved(Vec<u8>),
+}
+
+impl std::fmt::Debug for Tree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Tree::Stored => f.write_str("Stored"),
+            Tree::Unsaved(tree) => write!(f, "Unsaved({} octets)", tree.len()),
+        }
+    }
+}
+
+/// [`Invite::ratchet_tree`] as a state saved before bead mimid-hehk.8
+/// holds it in the row: hex, or none.
+fn saved_tree<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Tree>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|tree| {
+            hex::decode(tree)
+                .map(Tree::Unsaved)
+                .map_err(|_| serde::de::Error::custom("an invite's ratchet tree is not hex"))
+        })
+        .transpose()
+}
+
 /// An MLSMessage held for a room not joined yet, replayed at the join.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Its octets are in its `held_message` row, written by the [`save`]
+/// after it came and not again (bead mimid-hehk.274): the state keeps
+/// what [`State::trim_held`] decides by, and the octets only until that
+/// save. [`held_octets`] reads them back for the replay.
+#[derive(Debug, Clone)]
 pub(crate) struct Held {
+    /// The key of its row, which orders a user's held messages, oldest
+    /// first; given by [`State::hold`].
+    pub number: u64,
     /// The room URI, or `group:<hex>` for a group whose ID is not one.
     pub room: String,
-    /// The MLSMessage, hex.
-    pub message: String,
     /// The hub's acceptance time in milliseconds.
     pub accepted_at: u64,
-    /// The hub's Frank for an application message, hex (protocol-07
-    /// §5.4).
-    #[serde(default)]
-    pub frank: Option<String>,
+    /// The octets the message and its Frank came in, as counted against
+    /// [`HELD_OCTETS_PER_ROOM`].
+    pub octets: usize,
+    /// The message and its Frank until the next [`save`] writes them to
+    /// their row; `None` once it has.
+    pub unsaved: Option<HeldOctets>,
+}
+
+/// What a held message came as.
+#[derive(Clone)]
+pub(crate) struct HeldOctets {
+    /// The MLSMessage.
+    pub message: Vec<u8>,
+    /// The hub's Frank for an application message (protocol-07 §5.4).
+    pub frank: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for HeldOctets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldOctets")
+            .field("message", &self.message.len())
+            .field("frank", &self.frank.as_ref().map(Vec::len))
+            .finish()
+    }
 }
 
 impl Held {
-    /// The octets the message and its Frank came in, as counted against
-    /// [`HELD_OCTETS_PER_ROOM`].
-    pub fn octets(&self) -> usize {
-        (self.message.len() + self.frank.as_ref().map_or(0, String::len)) / 2
+    /// A message held for `room`, not saved yet; [`State::hold`] numbers
+    /// it.
+    pub fn new(room: String, accepted_at: u64, message: Vec<u8>, frank: Option<Vec<u8>>) -> Self {
+        Held {
+            number: 0,
+            room,
+            accepted_at,
+            octets: message.len() + frank.as_ref().map_or(0, Vec::len),
+            unsaved: Some(HeldOctets { message, frank }),
+        }
     }
+}
+
+/// [`State::held`] as a state saved before bead mimid-hehk.274 holds it
+/// in the row, each message and Frank hex: kept unsaved, so the next
+/// [`save`] moves them to their table, and numbered by [`read`].
+fn saved_held<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Held>, D::Error> {
+    #[derive(Deserialize)]
+    struct Saved {
+        room: String,
+        message: String,
+        accepted_at: u64,
+        #[serde(default)]
+        frank: Option<String>,
+    }
+    let not_hex = |_| serde::de::Error::custom("a held message is not hex");
+    Vec::<Saved>::deserialize(d)?
+        .into_iter()
+        .map(|saved| {
+            let message = hex::decode(saved.message).map_err(not_hex)?;
+            let frank = saved.frank.map(hex::decode).transpose().map_err(not_hex)?;
+            Ok(Held::new(saved.room, saved.accepted_at, message, frank))
+        })
+        .collect()
 }
 
 /// One Message in [`State::handled`].
@@ -257,8 +385,11 @@ pub(crate) struct State {
     pub rooms: BTreeMap<String, Room>,
     #[serde(default)]
     pub invites: Vec<Invite>,
-    /// MLSMessages for rooms not joined yet, oldest first.
-    #[serde(default)]
+    /// MLSMessages for rooms not joined yet, oldest first: what is kept
+    /// of each in memory, its octets being in the `held_message` table
+    /// ([`Held`]). Not in the row; a state saved before the table holds
+    /// them there, read once ([`saved_held`]).
+    #[serde(default, skip_serializing, deserialize_with = "saved_held")]
     pub held: Vec<Held>,
     /// Welcomes (hex) already joined, newest last.
     #[serde(default)]
@@ -423,6 +554,14 @@ pub(crate) struct State {
     /// could not be read again), and then [`save`] writes every row.
     #[serde(skip)]
     pub stored_invites: Option<StoredInvites>,
+    /// The numbers of the rows the `held_message` table holds for this
+    /// user as of the last [`save`] or [`read`]: [`save`] deletes the
+    /// rows of those no longer in [`State::held`] and writes those not
+    /// saved yet. `None` when it is not known, as
+    /// [`State::stored_invites`]; then [`save`] reads them from the
+    /// table.
+    #[serde(skip)]
+    pub stored_held: Option<std::collections::BTreeSet<u64>>,
 }
 
 /// [`State::stored_invites`]: by invite number, whether its row has a
@@ -579,14 +718,14 @@ impl State {
     pub fn push_invite(
         &mut self,
         welcome: String,
-        ratchet_tree: Option<String>,
+        ratchet_tree: Option<Vec<u8>>,
         room: Option<String>,
     ) -> u64 {
         let number = self.next_invite;
         self.next_invite += 1;
         self.invites.push(Invite {
             welcome,
-            ratchet_tree,
+            ratchet_tree: ratchet_tree.map(Tree::Unsaved),
             number,
             room,
         });
@@ -617,10 +756,27 @@ impl State {
         HELD_OCTETS_PER_ROOM * (self.invites.len() + self.awaiting_tree.len() + 1)
     }
 
-    /// Keeps `held`, then [`State::trim_held`].
-    pub fn hold(&mut self, held: Held) {
+    /// Keeps `held` under the next number, then [`State::trim_held`].
+    pub fn hold(&mut self, mut held: Held) {
+        let last = self.held.last().map(|h| h.number);
+        let stored = self.stored_held.as_ref().and_then(|s| s.last().copied());
+        held.number = last.max(stored).map_or(1, |n| n + 1);
         self.held.push(held);
         self.trim_held();
+    }
+
+    /// Whether the rows of the `pending_invite` and `held_message` tables
+    /// are what this state holds, as far as [`State::stored_invites`] and
+    /// [`State::stored_held`] know: if not, the next [`save`] writes.
+    fn rows_saved(&self) -> bool {
+        self.stored_invites.as_ref() == Some(&self.invite_rows())
+            && self.held.iter().all(|held| held.unsaved.is_none())
+            && self.stored_held.as_ref().is_some_and(|stored| {
+                stored
+                    .iter()
+                    .copied()
+                    .eq(self.held.iter().map(|h| h.number))
+            })
     }
 
     /// Drops the held messages of the rooms in `keys` (room URIs or
@@ -648,7 +804,7 @@ impl State {
         let mut full = false;
         let mut keep = vec![false; self.held.len()];
         for (index, held) in self.held.iter().enumerate().rev() {
-            let octets = held.octets();
+            let octets = held.octets;
             let room = per_room.entry(held.room.as_str()).or_default();
             if full || *room == usize::MAX {
                 continue;
@@ -884,30 +1040,35 @@ impl StateDir {
                     )
                     .map_err(schema)?;
             }
-            let invites: Option<i64> = connection
-                .query_row(
-                    "SELECT version FROM schema_version WHERE part = ?1",
-                    [INVITES_SCHEMA_PART],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(schema)?;
-            match invites {
-                Some(INVITES_SCHEMA_VERSION) => {}
-                None => {
-                    connection.execute_batch(INVITES_SCHEMA).map_err(schema)?;
-                    connection
-                        .execute(
-                            "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
-                            params![INVITES_SCHEMA_PART, INVITES_SCHEMA_VERSION],
-                        )
-                        .map_err(schema)?;
-                }
-                Some(other) => {
-                    return Err(self.refused(format!(
-                        "has the pending_invite table at schema version {other}; this agent \
-                         reads only version {INVITES_SCHEMA_VERSION} and converts none"
-                    )));
+            for (part, version, tables) in [
+                (INVITES_SCHEMA_PART, INVITES_SCHEMA_VERSION, INVITES_SCHEMA),
+                (HELD_SCHEMA_PART, HELD_SCHEMA_VERSION, HELD_SCHEMA),
+            ] {
+                let found: Option<i64> = connection
+                    .query_row(
+                        "SELECT version FROM schema_version WHERE part = ?1",
+                        [part],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(schema)?;
+                match found {
+                    Some(found) if found == version => {}
+                    None => {
+                        connection.execute_batch(tables).map_err(schema)?;
+                        connection
+                            .execute(
+                                "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
+                                params![part, version],
+                            )
+                            .map_err(schema)?;
+                    }
+                    Some(other) => {
+                        return Err(self.refused(format!(
+                            "has the {part} table at schema version {other}; this agent \
+                             reads only version {version} and converts none"
+                        )));
+                    }
                 }
             }
             match whose {
@@ -979,12 +1140,14 @@ impl StateDir {
         store: mimi_mls::Store,
     ) -> Result<(Identity, State), AgentError> {
         let mut state = read(user.on(store.connection()), user_uri).map_err(|e| self.refused(e))?;
-        // Invites in the row, as a state saved before bead mimid-hehk.8
-        // holds them, move to their table now, in one transaction.
-        if state.stored_invites.as_ref() != Some(&state.invite_rows()) {
+        // Invites and held messages in the row, as a state saved before
+        // beads mimid-hehk.8 and mimid-hehk.274 holds them, move to their
+        // tables now, in one transaction.
+        if !state.rows_saved() {
             let _turn = self.gate().enter();
-            save(user.on(store.connection()), &mut state, &[])
-                .map_err(|e| self.database_error("moving the invites to their table", e))?;
+            save(user.on(store.connection()), &mut state, &[]).map_err(|e| {
+                self.database_error("moving the invites and held messages to their tables", e)
+            })?;
         }
         let public_key = hex::decode(&state.signature_public_key)
             .map_err(|_| self.refused("signature_public_key is not hex"))?;
@@ -1057,6 +1220,7 @@ impl StateDir {
             gaps: BTreeMap::new(),
             provider_hello: None,
             stored_invites: Some(StoredInvites::new()),
+            stored_held: Some(std::collections::BTreeSet::new()),
         };
         let connection = identity.store().connection();
         let record = record_of(&state).map_err(|e| self.refused(e))?;
@@ -1242,93 +1406,231 @@ pub(crate) fn read(db: Db<'_>, user_uri: &str) -> Result<State, String> {
     if let Some(invite) = state.invites.iter().find(|i| i.welcome.is_empty()) {
         return Err(format!("invite {} has no Welcome", invite.number));
     }
+    read_held(db, &mut state).map_err(|e| format!("cannot read the held messages: {e}"))?;
     Ok(state)
 }
 
 /// Fills `state`'s invites from the `pending_invite` table, and sets
 /// [`State::stored_invites`] to what it holds. A row wins over a Welcome
 /// the `agent_state` row still holds; a row of no invite of the state is
-/// counted as stored, so the next [`save`] deletes it.
+/// counted as stored, so the next [`save`] deletes it. A row's tree is
+/// not read ([`Tree::Stored`]).
 fn read_invites(db: Db<'_>, state: &mut State) -> rusqlite::Result<()> {
-    let mut select = db
-        .connection()
-        .prepare("SELECT number, welcome, ratchet_tree FROM pending_invite WHERE user_id = ?1")?;
+    let mut select = db.connection().prepare(
+        "SELECT number, welcome, ratchet_tree IS NOT NULL FROM pending_invite WHERE user_id = ?1",
+    )?;
     let rows = select.query_map([db.user()], |row| {
         Ok((
             row.get::<_, u64>(0)?,
             row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, Option<Vec<u8>>>(2)?,
+            row.get::<_, bool>(2)?,
         ))
     })?;
     let mut stored = StoredInvites::new();
     for row in rows {
         let (number, welcome, tree) = row?;
-        stored.insert(number, tree.is_some());
+        stored.insert(number, tree);
         if let Some(invite) = state.invites.iter_mut().find(|i| i.number == number) {
             invite.welcome = hex::encode(welcome);
-            invite.ratchet_tree = tree.map(hex::encode);
+            invite.ratchet_tree = tree.then_some(Tree::Stored);
         }
     }
     state.stored_invites = Some(stored);
     Ok(())
 }
 
+/// What `user`'s rows of the `pending_invite` table hold: by number,
+/// whether the row has a tree.
+fn stored_invites(db: Db<'_>) -> rusqlite::Result<StoredInvites> {
+    db.connection()
+        .prepare("SELECT number, ratchet_tree IS NOT NULL FROM pending_invite WHERE user_id = ?1")?
+        .query_map([db.user()], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+/// The ratchet tree in the `pending_invite` row of `user`'s invite
+/// `number`, read when it is needed ([`Tree::Stored`]); none if the row
+/// holds none or is not there.
+pub(crate) fn invite_tree(db: Db<'_>, number: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+    db.connection()
+        .query_row(
+            "SELECT ratchet_tree FROM pending_invite WHERE user_id = ?1 AND number = ?2",
+            params![db.user(), number],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
+}
+
+/// Puts what `user`'s rows of the `held_message` table say of each
+/// message before `state`'s [`State::held`], which holds only those of a
+/// row saved before bead mimid-hehk.274, numbered here after the rows;
+/// sets [`State::stored_held`] to the rows' numbers.
+fn read_held(db: Db<'_>, state: &mut State) -> rusqlite::Result<()> {
+    let mut held: Vec<Held> = db
+        .connection()
+        .prepare(
+            "SELECT number, room, accepted_at, length(message) + coalesce(length(frank), 0)
+             FROM held_message WHERE user_id = ?1 ORDER BY number",
+        )?
+        .query_map([db.user()], |row| {
+            Ok(Held {
+                number: row.get(0)?,
+                room: row.get(1)?,
+                accepted_at: row.get::<_, i64>(2)?.cast_unsigned(),
+                octets: row.get(3)?,
+                unsaved: None,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    state.stored_held = Some(held.iter().map(|h| h.number).collect());
+    let next = held.last().map_or(1, |h| h.number + 1);
+    for (number, mut saved) in (next..).zip(std::mem::take(&mut state.held)) {
+        saved.number = number;
+        held.push(saved);
+    }
+    state.held = held;
+    Ok(())
+}
+
+/// The message and Frank of each of `held`, in order, for the replay at
+/// a join: from memory if not saved yet, else read from its row; `None`
+/// for one whose row is not there.
+pub(crate) fn held_octets(
+    db: Db<'_>,
+    held: Vec<Held>,
+) -> rusqlite::Result<Vec<(Held, Option<HeldOctets>)>> {
+    let mut select = db
+        .connection()
+        .prepare("SELECT message, frank FROM held_message WHERE user_id = ?1 AND number = ?2")?;
+    held.into_iter()
+        .map(|mut held| {
+            let octets = match held.unsaved.take() {
+                Some(octets) => Some(octets),
+                None => select
+                    .query_row(params![db.user(), held.number], |row| {
+                        Ok(HeldOctets {
+                            message: row.get(0)?,
+                            frank: row.get(1)?,
+                        })
+                    })
+                    .optional()?,
+            };
+            Ok((held, octets))
+        })
+        .collect()
+}
+
 /// Brings `user`'s rows of the `pending_invite` table to `state`'s
-/// invites: the rows of invites new or changed since
-/// [`State::stored_invites`] are written, those of invites gone are
-/// deleted, and with nothing changed nothing is. Returns what the table
-/// then holds.
+/// invites: the rows of invites new since [`State::stored_invites`] are
+/// written, a tree that came since is written into its row, the rows of
+/// invites gone are deleted, and with nothing changed nothing is. With
+/// [`State::stored_invites`] not known, the table is read for it. Returns
+/// what the table then holds.
 fn write_invites(db: Db<'_>, state: &State) -> rusqlite::Result<StoredInvites> {
     let (connection, user) = (db.connection(), db.user());
-    let wanted = state.invite_rows();
-    let empty = StoredInvites::new();
+    let read;
     let stored = match &state.stored_invites {
         Some(stored) => stored,
         None => {
-            connection.execute("DELETE FROM pending_invite WHERE user_id = ?1", [user])?;
-            &empty
+            read = stored_invites(db)?;
+            &read
         }
     };
-    for number in stored.keys().filter(|n| !wanted.contains_key(n)) {
+    let mut now = stored.clone();
+    for number in stored.keys() {
+        if !state.invites.iter().any(|i| i.number == *number) {
+            connection.execute(
+                "DELETE FROM pending_invite WHERE user_id = ?1 AND number = ?2",
+                params![user, number],
+            )?;
+            now.remove(number);
+        }
+    }
+    for invite in &state.invites {
+        let unsaved = match &invite.ratchet_tree {
+            Some(Tree::Unsaved(tree)) => Some(tree),
+            _ => None,
+        };
+        match stored.get(&invite.number) {
+            None => {
+                let welcome = hex::decode(&invite.welcome).map_err(|_| {
+                    rusqlite::Error::ToSqlConversionFailure(
+                        format!("the Welcome of invite {} is not hex", invite.number).into(),
+                    )
+                })?;
+                connection.execute(
+                    "INSERT INTO pending_invite (user_id, number, welcome, ratchet_tree)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![user, invite.number, welcome, unsaved],
+                )?;
+                now.insert(invite.number, unsaved.is_some());
+            }
+            Some(false) if unsaved.is_some() => {
+                connection.execute(
+                    "UPDATE pending_invite SET ratchet_tree = ?3 WHERE user_id = ?1 AND number = ?2",
+                    params![user, invite.number, unsaved],
+                )?;
+                now.insert(invite.number, true);
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(now)
+}
+
+/// Brings `user`'s rows of the `held_message` table to `state`'s
+/// [`State::held`]: the rows of messages no longer held are deleted, and
+/// those not saved yet written, each once. With [`State::stored_held`]
+/// not known, the table is read for it. Returns the numbers the table
+/// then holds.
+fn write_held(db: Db<'_>, state: &State) -> rusqlite::Result<std::collections::BTreeSet<u64>> {
+    let (connection, user) = (db.connection(), db.user());
+    let mut now = match &state.stored_held {
+        Some(stored) => stored.clone(),
+        None => connection
+            .prepare("SELECT number FROM held_message WHERE user_id = ?1")?
+            .query_map([user], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    let kept: std::collections::BTreeSet<u64> = state.held.iter().map(|h| h.number).collect();
+    for number in now.difference(&kept).copied().collect::<Vec<_>>() {
         connection.execute(
-            "DELETE FROM pending_invite WHERE user_id = ?1 AND number = ?2",
+            "DELETE FROM held_message WHERE user_id = ?1 AND number = ?2",
             params![user, number],
         )?;
+        now.remove(&number);
     }
-    let not_hex = |what: &str, number: u64| {
-        rusqlite::Error::ToSqlConversionFailure(
-            format!("the {what} of invite {number} is not hex").into(),
-        )
-    };
-    for invite in &state.invites {
-        if stored.get(&invite.number) == wanted.get(&invite.number) {
-            continue;
+    for held in &state.held {
+        if let Some(octets) = &held.unsaved {
+            connection.execute(
+                "INSERT OR REPLACE INTO held_message
+                   (user_id, number, room, accepted_at, message, frank)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    user,
+                    held.number,
+                    held.room,
+                    held.accepted_at.cast_signed(),
+                    octets.message,
+                    octets.frank
+                ],
+            )?;
+            now.insert(held.number);
         }
-        let welcome =
-            hex::decode(&invite.welcome).map_err(|_| not_hex("Welcome", invite.number))?;
-        let tree = invite
-            .ratchet_tree
-            .as_deref()
-            .map(hex::decode)
-            .transpose()
-            .map_err(|_| not_hex("ratchet tree", invite.number))?;
-        connection.execute(
-            "INSERT OR REPLACE INTO pending_invite (user_id, number, welcome, ratchet_tree)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![user, invite.number, welcome, tree],
-        )?;
     }
-    Ok(wanted)
+    Ok(now)
 }
 
 /// Whether `user`'s `agent_state` row already holds what [`save`] would
 /// write for `state`: the same serialisation, compared as the text the
 /// row holds, so a difference is a difference of state and never of
-/// formatting; and its invites are the ones [`State::stored_invites`]
-/// says the `pending_invite` table holds. A row that cannot be read, or
-/// is not there, answers `false` and the caller writes.
+/// formatting; and its invites and held messages are the ones
+/// [`State::stored_invites`] and [`State::stored_held`] say their tables
+/// hold. A row that cannot be read, or is not there, answers `false` and
+/// the caller writes.
 pub(crate) fn is_saved(db: Db<'_>, state: &State) -> bool {
-    if state.stored_invites.as_ref() != Some(&state.invite_rows()) {
+    if !state.rows_saved() {
         return false;
     }
     let (connection, user) = (db.connection(), db.user());
@@ -1346,10 +1648,17 @@ pub(crate) fn is_saved(db: Db<'_>, state: &State) -> bool {
     stored.as_deref() == Some(record.as_str())
 }
 
-/// Writes `user`'s `state`, the rows of its invites that changed
-/// ([`State::stored_invites`]), and appends `undelivered` to its journal,
-/// all or none: inside a transaction the caller has open, or in one of
-/// its own.
+/// Writes `user`'s `state`, the rows of its invites and held messages
+/// that changed ([`State::stored_invites`], [`State::stored_held`]), and
+/// appends `undelivered` to its journal, all or none: inside a
+/// transaction the caller has open, or in one of its own. Once written,
+/// the octets of trees and held messages are dropped from memory, read
+/// from their rows when needed.
+///
+/// A tree or held message the state counts as stored whose row is not
+/// there (after a rollback whose state could not be read again) cannot be
+/// written from memory: the invite is then kept without its tree, and the
+/// held message is dropped.
 pub(crate) fn save(
     db: Db<'_>,
     state: &mut State,
@@ -1370,12 +1679,24 @@ pub(crate) fn save(
                 Err(rusqlite::Error::QueryReturnedNoRows)
             }
         })
-        .and_then(|()| write_invites(db, state))
-        .and_then(|invites| crate::journal::append(db, undelivered).map(|()| invites));
+        .and_then(|()| Ok((write_invites(db, state)?, write_held(db, state)?)))
+        .and_then(|rows| crate::journal::append(db, undelivered).map(|()| rows));
     match written {
-        Ok(invites) => {
+        Ok((invites, held)) => {
             connection.execute_batch("RELEASE agent_save")?;
+            for invite in &mut state.invites {
+                invite.ratchet_tree = invites
+                    .get(&invite.number)
+                    .copied()
+                    .unwrap_or(false)
+                    .then_some(Tree::Stored);
+            }
+            state.held.retain(|h| held.contains(&h.number));
+            for kept in &mut state.held {
+                kept.unsaved = None;
+            }
             state.stored_invites = Some(invites);
+            state.stored_held = Some(held);
             Ok(())
         }
         Err(error) => {
@@ -1573,6 +1894,10 @@ pub fn rooms_at(path: &Path, tenant: &Tenant) -> Result<StoredRooms, AgentError>
 /// leave out: the row holds none, and the signature key in it is the
 /// public half.
 ///
+/// The held messages and the invites' Welcomes and trees are in tables
+/// of their own (`held_message`, `pending_invite`), not in the row, so
+/// this does not count held messages (bead mimid-hehk.274).
+///
 /// # Errors
 ///
 /// [`serde_json::Error`] where `record` is not an `agent_state` row.
@@ -1613,7 +1938,6 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
             .collect::<Vec<String>>(),
         "gaps": state.gaps.keys().cloned().collect::<Vec<String>>(),
         "invites": state.invites.len(),
-        "held": state.held.len(),
         "awaiting_tree": state.awaiting_tree.len(),
         "key_packages": state.key_packages.len(),
         "key_package_state": state.key_package_state,
@@ -1669,15 +1993,9 @@ mod tests {
         );
     }
 
-    /// A held MLSMessage for `room` of `octets` octets, hex as the state
-    /// keeps it.
+    /// A held MLSMessage for `room` of `octets` octets.
     fn held_of(room: &str, octets: usize, accepted_at: u64) -> Held {
-        Held {
-            room: room.to_owned(),
-            message: "00".repeat(octets),
-            accepted_at,
-            frank: None,
-        }
+        Held::new(room.to_owned(), accepted_at, vec![0; octets], None)
     }
 
     /// Bead mimid-hehk.284: held messages are bounded by their octets,
@@ -1747,6 +2065,249 @@ mod tests {
         assert_eq!(s.held.len(), 1000);
     }
 
+    /// Opens (or makes) bob's state in `dir`, for the tests of what a
+    /// save writes.
+    fn open_bob(dir: &Path) -> (StateDir, Identity, State, Tenant) {
+        let state_dir = StateDir::open(&dir.join("s")).unwrap();
+        let (identity, state, user) = state_dir
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                Whose::Single {
+                    live_token: "token",
+                },
+                &crate::DidWebvhConfig::default(),
+            )
+            .unwrap();
+        (state_dir, identity, state, user)
+    }
+
+    /// Bead mimid-hehk.274: held messages are kept in rows of their own,
+    /// written once, so a save after holding them does not write their
+    /// octets again: the `agent_state` row stays small, and a save of
+    /// another change writes no held row.
+    #[test]
+    fn a_save_after_holding_messages_does_not_rewrite_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_dir, identity, mut state, user) = open_bob(dir.path());
+        let connection = identity.store().connection();
+        let save_now = |state: &mut State| {
+            let _turn = state_dir.gate().enter();
+            save(user.on(connection), state, &[]).unwrap();
+        };
+        let record_length = || -> usize {
+            connection
+                .query_row("SELECT length(record) FROM agent_state", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        save_now(&mut state);
+        let empty = record_length();
+        for at in 0..8 {
+            state.hold(held_of("group:aa", 4096, at));
+        }
+        save_now(&mut state);
+        assert!(
+            record_length() < empty + 1024,
+            "8 held messages of 4096 octets grew the row from {empty} to {} octets",
+            record_length()
+        );
+        let held_rows = || -> i64 {
+            connection
+                .query_row("SELECT count(*) FROM held_message", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(held_rows(), 8);
+        assert!(
+            state.held.iter().all(|h| h.unsaved.is_none()),
+            "not resident"
+        );
+        let turn = state_dir.gate().enter();
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE held_write (n INTEGER);
+                 CREATE TEMP TRIGGER held_inserted AFTER INSERT ON held_message
+                 BEGIN INSERT INTO held_write VALUES (1); END;
+                 CREATE TEMP TRIGGER held_deleted AFTER DELETE ON held_message
+                 BEGIN INSERT INTO held_write VALUES (1); END;",
+            )
+            .unwrap();
+        drop(turn);
+        state.message_state = Some("7".to_owned());
+        save_now(&mut state);
+        assert!(record_length() < empty + 1024);
+        let written: i64 = connection
+            .query_row("SELECT count(*) FROM held_write", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(written, 0, "a save of no held change writes no held row");
+        // Dropping a room's messages deletes their rows, and only those.
+        state.hold(held_of("group:bb", 10, 9));
+        state.drop_held(&["group:aa".to_owned()]);
+        save_now(&mut state);
+        assert_eq!(held_rows(), 1);
+    }
+
+    /// Bead mimid-hehk.274: a pending invite's ratchet tree is not
+    /// resident: once saved, the state in memory holds no copy of it, and
+    /// it is read from its row when it is needed.
+    #[test]
+    fn a_pending_invites_tree_is_not_held_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = "c0ffee".repeat(64);
+        {
+            let (state_dir, identity, _, _) = open_bob(dir.path());
+            let _turn = state_dir.gate().enter();
+            identity
+                .store()
+                .connection()
+                .execute(
+                    "UPDATE agent_state SET record =
+                       json_set(record, '$.invites', json(?1), '$.next_invite', 2)",
+                    [format!(
+                        r#"[{{"welcome":"0a0b","ratchet_tree":"{tree}","number":1}}]"#
+                    )],
+                )
+                .unwrap();
+        }
+        // Moved to the table at this open, and not kept.
+        let (_, _, state, _) = open_bob(dir.path());
+        let resident = format!("{state:?}");
+        assert!(!resident.contains(&tree), "{resident}");
+        let bytes = format!("{:?}", hex::decode(&tree).unwrap());
+        assert!(!resident.contains(&bytes[1..bytes.len() - 1]), "{resident}");
+        drop(state);
+        // And at an ordinary open.
+        let (_, _, state, _) = open_bob(dir.path());
+        let resident = format!("{state:?}");
+        assert!(!resident.contains(&tree), "{resident}");
+        assert!(!resident.contains(&bytes[1..bytes.len() - 1]), "{resident}");
+    }
+
+    /// Bead mimid-hehk.274: a row saved before the `held_message` table
+    /// (`tests/fixtures/held/v5-held.json`, written by the code before
+    /// it) has its held messages moved to the table at the open, in
+    /// order, and removed from the row; the replay reads the same octets
+    /// back, and a message replayed or dropped leaves its row at the next
+    /// save, which writes no other held row.
+    #[test]
+    fn held_messages_of_an_old_row_move_to_their_table_at_the_open() {
+        let fixture = include_str!("../tests/fixtures/held/v5-held.json");
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (state_dir, identity, _, _) = open_bob(dir.path());
+            let _turn = state_dir.gate().enter();
+            identity
+                .store()
+                .connection()
+                .execute(
+                    "UPDATE agent_state SET record = json_set(record, '$.held', json(?1))",
+                    [fixture.trim()],
+                )
+                .unwrap();
+        }
+        let (state_dir, identity, mut state, user) = open_bob(dir.path());
+        let connection = identity.store().connection();
+        let record: String = connection
+            .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
+            .unwrap();
+        assert!(!record.contains("\"held\""), "{record}");
+        type Row = (u64, String, i64, Vec<u8>, Option<Vec<u8>>);
+        let rows = || -> Vec<Row> {
+            connection
+                .prepare(
+                    "SELECT number, room, accepted_at, message, frank FROM held_message
+                     ORDER BY number",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let x = "mimi://a.example/r/x".to_owned();
+        assert_eq!(
+            rows(),
+            [
+                (
+                    1,
+                    "group:aa".to_owned(),
+                    1_700_000_000_000,
+                    vec![0, 1, 2, 3, 4],
+                    Some(vec![0xf1, 0xf2])
+                ),
+                (2, x.clone(), 1_700_000_000_001, vec![0x0a, 0x0b], None),
+                (
+                    3,
+                    "group:aa".to_owned(),
+                    1_700_000_000_002,
+                    vec![5, 6, 7, 8],
+                    None
+                ),
+            ]
+        );
+        assert!(is_saved(user.on(connection), &state), "moved at the open");
+        assert!(state.held.iter().all(|h| h.unsaved.is_none()));
+        assert_eq!(
+            state
+                .held
+                .iter()
+                .map(|h| (h.number, h.octets))
+                .collect::<Vec<_>>(),
+            [(1, 7), (2, 2), (3, 4)]
+        );
+
+        // A join of group:aa reads its two back, in order.
+        let (replay, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut state.held)
+            .into_iter()
+            .partition(|h| h.room == "group:aa");
+        state.held = keep;
+        let replay = held_octets(user.on(connection), replay).unwrap();
+        let octets: Vec<_> = replay
+            .iter()
+            .map(|(h, o)| {
+                let o = o.as_ref().unwrap();
+                (h.accepted_at, o.message.clone(), o.frank.clone())
+            })
+            .collect();
+        assert_eq!(
+            octets,
+            [
+                (
+                    1_700_000_000_000,
+                    vec![0, 1, 2, 3, 4],
+                    Some(vec![0xf1, 0xf2])
+                ),
+                (1_700_000_000_002, vec![5, 6, 7, 8], None),
+            ]
+        );
+        let turn = state_dir.gate().enter();
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE held_write (n INTEGER);
+                 CREATE TEMP TRIGGER held_inserted AFTER INSERT ON held_message
+                 BEGIN INSERT INTO held_write VALUES (1); END;",
+            )
+            .unwrap();
+        save(user.on(connection), &mut state, &[]).unwrap();
+        drop(turn);
+        assert_eq!(rows(), [(2, x, 1_700_000_000_001, vec![0x0a, 0x0b], None)]);
+        let inserted: i64 = connection
+            .query_row("SELECT count(*) FROM held_write", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(inserted, 0, "the message still held is not written again");
+        // The next message is numbered after every row kept.
+        state.hold(held_of("group:bb", 3, 9));
+        assert_eq!(state.held.last().unwrap().number, 3);
+    }
+
     #[test]
     fn invite_numbers_stay_put_when_an_earlier_invite_is_joined() {
         let dir = tempfile::tempdir().unwrap();
@@ -1813,12 +2374,7 @@ mod tests {
         state.key_packages = vec!["k1".to_owned(), "k2".to_owned(), "k3".to_owned()];
         state.mark_handled("c1", "m1");
         state.mark_handled("c1", "m2");
-        state.invites.push(Invite {
-            welcome: "aa".to_owned(),
-            ratchet_tree: None,
-            number: 1,
-            room: None,
-        });
+        state.push_invite("aa".to_owned(), None, None);
 
         let described =
             describe_state(&serde_json::to_string(&state).unwrap()).expect("the row describes");
@@ -1957,12 +2513,17 @@ mod tests {
                 .map(|i| (i.number, i.welcome.clone(), i.ratchet_tree.clone()))
                 .collect::<Vec<_>>()
         };
+        // The tree moved to its row at the open, and is read from there.
         assert_eq!(
             invites(&state),
             [
-                (1, "0a0b".to_owned(), Some("0c".to_owned())),
+                (1, "0a0b".to_owned(), Some(Tree::Stored)),
                 (2, "0d".to_owned(), None)
             ]
+        );
+        assert_eq!(
+            invite_tree(user.on(connection), 1).unwrap(),
+            Some(vec![0x0c])
         );
         assert_eq!(
             state.invites[1].room.as_deref(),
@@ -2020,7 +2581,7 @@ mod tests {
         assert_eq!(written(), 0, "a save of no invite change");
 
         // A tree that comes later, a new invite and one gone.
-        state.invites[1].ratchet_tree = Some("0e".to_owned());
+        state.invites[1].ratchet_tree = Some(Tree::Unsaved(vec![0x0e]));
         state.push_invite("0f".to_owned(), None, None);
         state.invites.remove(0);
         save_now(&mut state);
@@ -2028,12 +2589,12 @@ mod tests {
             rows(),
             [(2, vec![0x0d], Some(vec![0x0e])), (3, vec![0x0f], None)]
         );
-        // The row of the invite gone deleted, and two rows inserted: the
-        // one replaced (its delete fires no trigger without
-        // recursive_triggers) and the new one.
-        assert_eq!(written(), 3);
+        assert_eq!(state.invites[0].ratchet_tree, Some(Tree::Stored));
+        // The row of the invite gone deleted, and the new one inserted;
+        // the tree that came later is an UPDATE, which no trigger counts.
+        assert_eq!(written(), 2);
 
-        // Not known: every row written again, a stale one deleted.
+        // Not known: the table read, a stale row deleted.
         let turn = state_dir.gate().enter();
         connection
             .execute(

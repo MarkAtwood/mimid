@@ -34,9 +34,7 @@ use mimi_mls::wire::{MLSMessage, RatchetTreeOption};
 use mimi_mls::{ErrorSource, Identity, Store as MlsStore};
 use mimi_protocol::component_id::ROOM_METADATA;
 use mimi_protocol::{FanoutEvent, FanoutMessage, IdentifierUri, RoomMetaData, Utf8String};
-use mimid_agent_core::{
-    Agent, AgentError, Declined, Event, HostOptions, NotSent, RoomStatus, describe_state,
-};
+use mimid_agent_core::{Agent, AgentError, Declined, Event, HostOptions, NotSent, RoomStatus};
 use mimid_server::config::Domain;
 use mimid_server::store::{ClaimCandidate, FanoutKind, KeyPackageClaim, NewFanout};
 use sha2::{Digest, Sha256};
@@ -65,13 +63,12 @@ fn now_ms() -> u64 {
 }
 
 /// How many MLSMessages `agent` holds for groups it has not joined, from
-/// its state row as its database has it.
+/// its `held_message` rows as its database has them.
 fn held(agent: &Agent) -> u64 {
     let database = rusqlite::Connection::open(agent.database_path()).unwrap();
-    let record: String = database
-        .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
-        .unwrap();
-    describe_state(&record).unwrap()["held"].as_u64().unwrap()
+    database
+        .query_row("SELECT count(*) FROM held_message", [], |row| row.get(0))
+        .unwrap()
 }
 
 /// A room alice hosts with bob in it, joined, and caught up.

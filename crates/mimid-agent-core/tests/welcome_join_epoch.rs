@@ -21,7 +21,7 @@
 //! Oracles:
 //!
 //! - the epoch of each message, read from its MLSMessage header;
-//! - the agent's state row, through `describe_state`, for the number of
+//! - the agent's `held_message` table, for the number of
 //!   events bob holds before he joins;
 //! - no problem notice at any poll, and the text alice sent in the join
 //!   epoch decrypted under her URI.
@@ -34,19 +34,18 @@ use common::{ALICE, BOB, device, look_again, poll_until, server};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::MLSMessage;
 use mimi_protocol::{FanoutEvent, FanoutMessage};
-use mimid_agent_core::{Agent, Event, HostOptions, describe_state};
+use mimid_agent_core::{Agent, Event, HostOptions};
 use mimid_server::config::Domain;
 use mimid_server::store::{FanoutKind, NewFanout};
 use sha2::{Digest, Sha256};
 
 /// How many events `agent` holds for groups it has not joined, from its
-/// state row as its database has it.
+/// `held_message` rows as its database has them.
 fn held(agent: &Agent) -> u64 {
     let database = rusqlite::Connection::open(agent.database_path()).unwrap();
-    let record: String = database
-        .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
-        .unwrap();
-    describe_state(&record).unwrap()["held"].as_u64().unwrap()
+    database
+        .query_row("SELECT count(*) FROM held_message", [], |row| row.get(0))
+        .unwrap()
 }
 
 /// `stored`, an application FanoutMessage, with the last octet of its

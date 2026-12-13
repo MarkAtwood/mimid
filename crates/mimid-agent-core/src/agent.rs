@@ -54,7 +54,7 @@ use crate::outbox;
 use crate::provider::{
     Accepted, ChatList, ConsentRecord, Fetched, KeyPackageList, Provider, ProviderHandle,
 };
-use crate::state::{Held, Room, RoomStatus, State, StateDir};
+use crate::state::{Held, HeldOctets, Room, RoomStatus, State, StateDir};
 use crate::uri::{normalized_uri, user_uri_domain};
 use crate::write_gate;
 use mimi_protocol::components::apply_commit_op;
@@ -3862,7 +3862,8 @@ impl Agent {
         })
     }
 
-    /// The Welcome and ratchet tree (if any) of pending invite `number`.
+    /// The Welcome and ratchet tree (if any) of pending invite `number`,
+    /// the tree read from its row once saved (bead mimid-hehk.274).
     fn invite_material(&self, number: u64) -> Result<(Vec<u8>, Option<Vec<u8>>), AgentError> {
         let invite = self
             .state
@@ -3876,12 +3877,22 @@ impl Agent {
             source: None,
         };
         let welcome = hex::decode(&invite.welcome).map_err(|_| bad_hex("the Welcome"))?;
-        let tree = invite
-            .ratchet_tree
-            .as_deref()
-            .map(hex::decode)
-            .transpose()
-            .map_err(|_| bad_hex("the ratchet tree"))?;
+        let tree = match &invite.ratchet_tree {
+            None => None,
+            Some(crate::state::Tree::Unsaved(tree)) => Some(tree.clone()),
+            Some(crate::state::Tree::Stored) => Some(
+                crate::state::invite_tree(self.db(), number)
+                    .map_err(|e| {
+                        self.dir
+                            .database_error("reading an invite's ratchet tree", e)
+                    })?
+                    .ok_or_else(|| AgentError::State {
+                        path: self.dir.path().to_owned(),
+                        detail: format!("the ratchet tree of invite {number} is not in its row"),
+                        source: None,
+                    })?,
+            ),
+        };
         Ok((welcome, tree))
     }
 
@@ -4032,6 +4043,9 @@ impl Agent {
             .into_iter()
             .partition(|held| held.room == room || held.room == held_key);
         self.state.held = keep;
+        // Read before a save deletes their rows.
+        let replay = crate::state::held_octets(self.db(), replay)
+            .map_err(|e| self.dir.database_error("reading the held messages", e))?;
         self.state.declining.retain(|r| *r != room);
         let mut events = Vec::new();
         if declining {
@@ -4068,14 +4082,27 @@ impl Agent {
     }
 
     /// Processes `held`, messages stored for `room` before this device
-    /// joined it, in order.
-    fn replay(&mut self, room: &str, held: Vec<Held>, events: &mut Vec<Event>) {
-        for held in held {
-            let frank = match held.frank.as_deref().map(|f| {
-                hex::decode(f)
-                    .ok()
-                    .and_then(|b| Frank::tls_deserialize_exact(&b[..]).ok())
-            }) {
+    /// joined it, in order, each with its octets
+    /// ([`crate::state::held_octets`]).
+    fn replay(
+        &mut self,
+        room: &str,
+        held: Vec<(Held, Option<HeldOctets>)>,
+        events: &mut Vec<Event>,
+    ) {
+        for (held, octets) in held {
+            let Some(octets) = octets else {
+                events.push(Event::Problem {
+                    room: Some(room.to_owned()),
+                    description: "a held message is no longer stored".to_owned(),
+                });
+                continue;
+            };
+            let frank = match octets
+                .frank
+                .as_deref()
+                .map(|f| Frank::tls_deserialize_exact(f).ok())
+            {
                 None => None,
                 Some(Some(frank)) => Some(frank),
                 Some(None) => {
@@ -4086,11 +4113,11 @@ impl Agent {
                     continue;
                 }
             };
-            match hex::decode(&held.message).map(|b| MLSMessage::tls_deserialize_exact(&b[..])) {
-                Ok(Ok(message)) => {
+            match MLSMessage::tls_deserialize_exact(&octets.message[..]) {
+                Ok(message) => {
                     self.incoming_mls(&message, held.accepted_at, frank.as_ref(), events)
                 }
-                _ => events.push(Event::Problem {
+                Err(_) => events.push(Event::Problem {
                     room: Some(room.to_owned()),
                     description: "a held message no longer decodes".to_owned(),
                 }),
@@ -5252,6 +5279,9 @@ impl Agent {
             .into_iter()
             .partition(|held| held.room == room || held.room == held_key);
         self.state.held = keep;
+        // Read before a save deletes their rows.
+        let replay = crate::state::held_octets(self.db(), replay)
+            .map_err(|e| self.dir.database_error("reading the held messages", e))?;
         let mut events = self.check_contacts(room);
         events.push(Event::MembersChanged {
             room: room.to_owned(),
@@ -8011,9 +8041,10 @@ impl Agent {
         match crate::state::read(self.db(), &self.me) {
             Ok(state) => self.state = state,
             Err(why) => {
-                // What the invite table holds is no longer known: the next
-                // save writes every row of it again.
+                // What the invite and held tables hold is no longer known:
+                // the next save reads them and writes what it can.
                 self.state.stored_invites = None;
+                self.state.stored_held = None;
                 tracing::error!(
                     name: "agent_state_not_reread",
                     reason = why,
@@ -9194,11 +9225,9 @@ impl Agent {
             let mut events = Vec::new();
             match fetched {
                 Ok(tree) => {
-                    let number = self.state.push_invite(
-                        welcome_hex.clone(),
-                        Some(hex::encode(tree)),
-                        chat_room,
-                    );
+                    let number =
+                        self.state
+                            .push_invite(welcome_hex.clone(), Some(tree.to_vec()), chat_room);
                     events.push(Event::InviteArrived { number });
                 }
                 Err((error, true)) => {
@@ -9389,7 +9418,7 @@ impl Agent {
             .find(|i| i.welcome == welcome_hex)
         {
             if existing.ratchet_tree.is_none() {
-                existing.ratchet_tree = tree.as_deref().map(hex::encode);
+                existing.ratchet_tree = tree.map(crate::state::Tree::Unsaved);
             }
             if existing.room.is_none() {
                 existing.room = chat_room;
@@ -9403,9 +9432,7 @@ impl Agent {
             events.push(invites_full_problem(chat_room));
             return;
         }
-        let number =
-            self.state
-                .push_invite(welcome_hex, tree.as_deref().map(hex::encode), chat_room);
+        let number = self.state.push_invite(welcome_hex, tree, chat_room);
         events.push(Event::InviteArrived { number });
     }
 
@@ -9448,7 +9475,7 @@ impl Agent {
         match self.state.rooms.get(&room).map(|r| r.status) {
             None => {
                 let frank = match frank.map(encode).transpose() {
-                    Ok(frank) => frank.map(hex::encode),
+                    Ok(frank) => frank,
                     Err(e) => {
                         events.push(Event::Problem {
                             room: Some(room),
@@ -9457,12 +9484,7 @@ impl Agent {
                         return;
                     }
                 };
-                self.state.hold(Held {
-                    room,
-                    message: hex::encode(&bytes),
-                    accepted_at,
-                    frank,
-                });
+                self.state.hold(Held::new(room, accepted_at, bytes, frank));
                 return;
             }
             Some(RoomStatus::Left) => return,

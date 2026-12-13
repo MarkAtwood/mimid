@@ -1,0 +1,25 @@
+# PROVENANCE: the `held` list of an `agent_state` row as the agent saved
+# it before held messages moved to the `held_message` table (bead
+# mimid-hehk.274)
+#
+# Source: produced on 2026-12-13 by mimid-agent-core at commit
+# 50722908 (main before the move), with this test in
+# crates/mimid-agent-core/src/state.rs, run with
+# `cargo test -p mimid-agent-core --lib -- --ignored --nocapture
+# print_held_fixture` and the JSON after `FIXTURE ` kept:
+#
+#   let (state_dir, identity, mut state, user) = open_bob(dir.path());
+#   state.hold(Held { room: "group:aa".into(), message: "0001020304".into(),
+#       accepted_at: 1_700_000_000_000, frank: Some("f1f2".into()) });
+#   state.hold(Held { room: "mimi://a.example/r/x".into(),
+#       message: "0a0b".into(), accepted_at: 1_700_000_000_001, frank: None });
+#   state.hold(Held { room: "group:aa".into(), message: "05060708".into(),
+#       accepted_at: 1_700_000_000_002, frank: None });
+#   save(user.on(connection), &mut state, &[]).unwrap();
+#   SELECT json_extract(record, '$.held') FROM agent_state
+#
+# It is the code before the change, not the code under test, that wrote
+# it; the test of the migration reads it into a row and opens it.
+#
+# SHA-256:
+#   fe7933a3621dfc0cbe9e30d096d5bd18a7c1f3f51f075593bc25d46a6891b868  v5-held.json
