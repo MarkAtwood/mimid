@@ -8,6 +8,7 @@
 //! clear: each message's wire format, content type and group ID, and a
 //! Welcome's KeyPackageRefs (decision mimid-1wgh.7.2).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -865,7 +866,7 @@ struct Filling<'a> {
 impl<'a> Filling<'a> {
     /// Claims `room_id` for a fill, or `None` if one is already running.
     fn claim(follower: &'a Follower, room_id: &str) -> Option<Self> {
-        let mut filling = follower.filling.lock().ok()?;
+        let mut filling = lock_filling(follower);
         if !filling.insert(room_id.to_owned()) {
             return None;
         }
@@ -879,15 +880,53 @@ impl<'a> Filling<'a> {
 
 impl Drop for Filling<'_> {
     fn drop(&mut self) {
-        if let Ok(mut filling) = self.follower.filling.lock() {
-            filling.remove(&self.room_id);
-        }
+        lock_filling(self.follower).remove(&self.room_id);
     }
+}
+
+/// The busy-room set, poisoned or not: it is only ever held for one
+/// `insert` or `remove` of a room id, which a panic cannot leave half
+/// done, so a poisoned lock must not stop every later catch-up fill.
+fn lock_filling(follower: &Follower) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+    follower
+        .filling
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic while the busy-room set was held must not stop every
+    /// catch-up fill: a claim still takes the poisoned lock, and its drop
+    /// still frees the room (bead mimid-hehk.164).
+    #[tokio::test]
+    async fn a_poisoned_busy_set_still_claims_and_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = Domain::try_from("a.example".to_owned()).unwrap();
+        let store = crate::store::Store::open_without_fsync(&dir.path().join("m.sqlite"), &domain)
+            .await
+            .unwrap();
+        let follower = Follower::new(domain, store, Arc::new(crate::hub::SystemClock));
+        std::thread::scope(|scope| {
+            let poisoner = scope.spawn(|| {
+                let _held = follower.filling.lock().unwrap();
+                panic!("poison the busy-room set");
+            });
+            assert!(poisoner.join().is_err());
+        });
+        assert!(follower.filling.is_poisoned());
+
+        let busy = Filling::claim(&follower, "mimi://b.example/r/x");
+        assert!(busy.is_some(), "a poisoned lock refused the claim");
+        assert!(Filling::claim(&follower, "mimi://b.example/r/x").is_none());
+        drop(busy);
+        assert!(
+            Filling::claim(&follower, "mimi://b.example/r/x").is_some(),
+            "the drop did not free the room"
+        );
+    }
 
     /// protocol-07 §2.1; decision mimid-1wgh.6.76: only a room URI
     /// `mimi://<domain>/r/<name>` names a room and its hub.

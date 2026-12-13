@@ -158,7 +158,13 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
   `name = expr`. A bare identifier names an argument that `skip_all`
   skipped, so the field is declared and never recorded.
 - Library crates use `thiserror` with `#[non_exhaustive]` public enums; only binaries use `anyhow`.
+  A library's open-ended error (a callback's, an extension point's) is
+  `Box<dyn std::error::Error + Send + Sync>`, never `anyhow::Error`, so
+  no public library type names anyhow (bead mimid-hehk.164).
 - No `unwrap` or `expect` on any path a network or socket input can reach.
+- A poisoned std lock is taken with `.unwrap_or_else(PoisonError::into_inner)`,
+  and only where the state it guards is never left half changed by a
+  panic; a comment at the site says why (bead mimid-hehk.164).
 - A type that only a checked constructor may build (verified or authenticated messages) lives in a submodule with private fields, never at the crate root.
 - Every crate's rustdoc has a `# Limitations` section.
 
