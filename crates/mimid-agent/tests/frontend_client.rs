@@ -791,9 +791,10 @@ fn step<T>(
     }
 }
 
-/// The scenario of the parity test, through `api`; `settle` waits until
-/// `api`'s reads have caught up with its writes.
-async fn scenario(api: &dyn StoreApi, settle: impl AsyncFnOnce()) -> Vec<serde_json::Value> {
+/// The scenario of the parity test, through `api`; `settle`, given the
+/// key of the room the scenario made, waits until `api`'s reads have
+/// caught up with its writes.
+async fn scenario(api: &dyn StoreApi, settle: impl AsyncFnOnce(&str)) -> Vec<serde_json::Value> {
     let mut n = Normal::default();
     let mut out = Vec::new();
     let room = api.create_room(api.new_key(), "parity", &[]).await.unwrap();
@@ -858,7 +859,7 @@ async fn scenario(api: &dyn StoreApi, settle: impl AsyncFnOnce()) -> Vec<serde_j
         .blob_get("s0000000000000000000000000000000000000000000000000000000000000000")
         .await;
     out.push(step(&mut n, r, |_, c| serde_json::json!(c.is_some())));
-    settle().await;
+    settle(&room.key).await;
     let page = api
         .history(&room.key, &Point::Edge, Direction::Before, 10)
         .unwrap();
@@ -883,11 +884,16 @@ async fn the_store_api_through_the_client_is_the_stores() {
     let seen = Arc::new(Seen::default());
     let client = connect(&socket_path(&config), &alice.token(), &seen).await;
 
-    let direct = scenario(store, async || {
+    let direct = scenario(store, async |room: &str| {
         store.save().await.unwrap();
+        subject_read_back(store, room).await;
     })
     .await;
-    let remote = scenario(&client, async || settled(&client, store, &seen).await).await;
+    let remote = scenario(&client, async |room: &str| {
+        subject_read_back(store, room).await;
+        settled(&client, store, &seen).await;
+    })
+    .await;
     assert_eq!(direct.len(), remote.len());
     for (n, (a, b)) in direct.iter().zip(&remote).enumerate() {
         assert_eq!(a, b, "step {n} differs: Store {a} against the client {b}");
@@ -907,6 +913,25 @@ async fn the_store_api_through_the_client_is_the_stores() {
     assert!(unique.len() > 5, "the scenario did something");
     drop(client);
     alice.stop().await;
+}
+
+/// Waits, on the store's change feed, until the sync has read the
+/// scenario's subject back into room `key`'s record.
+///
+/// `Store::set_subject` returns once the hub took the Commit, and the
+/// record changes only at the sync that reads it back
+/// (`Store::set_subject`'s rustdoc), so neither a save nor the mirror
+/// matching the store means the subject is there yet: a mirror can match
+/// a store that has not read it back either (bead mimid-hehk.332).
+async fn subject_read_back(store: &Store, key: &str) {
+    common::until_store("the subject read back", store, |store| {
+        store
+            .state()
+            .rooms
+            .get(key)
+            .is_some_and(|r| r.subject.as_deref() == Some("parity subject"))
+    })
+    .await;
 }
 
 /// Waits, on the client's change ticks, until `pick` holds of the
