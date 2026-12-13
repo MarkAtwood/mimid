@@ -952,7 +952,9 @@ impl AgentChat {
     /// record of the same key that the store just made. A save may have
     /// come between and shown the record already ([`crate::project`]):
     /// the object the hook made then replaces it, property by property,
-    /// so the `/set` response and the stored object agree.
+    /// so the `/set` response and the stored object agree. One that
+    /// looked before this and stores its own after keeps this one
+    /// (bead mimid-hehk.307).
     pub(crate) async fn insert_shown<O: SetObject + Send + Sync>(
         &self,
         id: &Id,
