@@ -104,6 +104,8 @@ pub struct Multi {
     pub alice: Arc<Store>,
     pub bob: Option<Arc<Store>>,
     pub users: usize,
+    /// The daemon's credential checks, and with them its limiter.
+    pub logins: Arc<mimid_agent_store::credentials::Logins>,
     /// The users of the table the daemon could not start.
     pub not_started: Vec<String>,
     stop: oneshot::Sender<()>,
@@ -117,6 +119,7 @@ impl Multi {
         let alice = Arc::clone(daemon.store_of(ALICE).expect("alice runs"));
         let bob = daemon.store_of(BOB).map(Arc::clone);
         let users = daemon.stores().count();
+        let logins = Arc::clone(daemon.logins());
         let not_started = daemon.not_started().to_vec();
         let addr = daemon.local_addr().unwrap();
         let https = daemon.https_addr();
@@ -133,6 +136,7 @@ impl Multi {
             alice,
             bob,
             users,
+            logins,
             not_started,
             stop,
             task,
