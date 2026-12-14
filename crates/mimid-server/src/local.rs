@@ -753,11 +753,12 @@ async fn set_profile(
 }
 
 /// `DELETE /local/v1/users/{user}`: delete the account, its tokens, its
-/// clients, their KeyPackages and the blobs it uploaded.
+/// clients, their KeyPackages, the claims made against those (bead
+/// mimid-hehk.304) and the blobs it uploaded.
 ///
 /// The answer says what was left as well as what went, because what it
-/// leaves is the part an operator has to act on separately: the claims
-/// against this user's KeyPackages, and the rooms this provider hosts.
+/// leaves is the part an operator has to act on separately: the rooms
+/// this provider hosts.
 async fn delete_user(State(store): State<Store>, Path(user): Path<String>) -> Response {
     match store.delete_account(&user).await {
         Ok(Some(gone)) => {
@@ -767,6 +768,7 @@ async fn delete_user(State(store): State<Store>, Path(user): Path<String>) -> Re
                 tokens = gone.tokens,
                 clients = gone.clients,
                 key_packages = gone.key_packages,
+                claims = gone.claims,
                 blobs = gone.blobs,
                 blob_octets = gone.blob_octets,
                 "a local user was deleted through the local listener"
@@ -779,9 +781,9 @@ async fn delete_user(State(store): State<Store>, Path(user): Path<String>) -> Re
                     "keyPackages": gone.key_packages,
                     "blobs": gone.blobs,
                     "blobOctets": gone.blob_octets,
+                    "keyPackageClaims": gone.claims,
                 },
                 "left": {
-                    "keyPackageClaims": gone.claims_left,
                     "hostedRooms": gone.rooms_left,
                 },
             }))

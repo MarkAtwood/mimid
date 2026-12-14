@@ -339,7 +339,9 @@ impl Store {
     /// `claim.claimed_at` is claimed. A single-use KeyPackage is deleted; a
     /// last-resort one stays, and is claimed again only with
     /// `claim.reuse_last_resort`. Every claim is recorded in
-    /// `key_package_claim`.
+    /// `key_package_claim`, until the message sweep or the deletion of
+    /// the KeyPackage owner's account removes it (bead mimid-hehk.304;
+    /// [`crate::retention`]).
     ///
     /// Returns, for each client, the index of the claimed candidate, or
     /// `None` if none could be claimed.
