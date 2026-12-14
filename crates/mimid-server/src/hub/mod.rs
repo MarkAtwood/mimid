@@ -73,6 +73,7 @@
 mod abuse;
 pub mod assets;
 mod catchup;
+pub(crate) use catchup::MAX_CATCH_UP_RESPONSE_LEN;
 mod close;
 use mimi_protocol::components;
 pub mod fanout;

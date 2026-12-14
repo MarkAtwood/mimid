@@ -680,6 +680,11 @@ impl Follower {
     /// current while its users silently miss messages. A probe asks the
     /// question instead of inferring it.
     ///
+    /// An answer that is not the end of what the hub holds
+    /// ([`CatchUpResponse::caught_up`]) is followed by a request from its
+    /// last entry, until one is, or one does not move on (bead
+    /// mimid-hehk.49: a hub pages its answers by size).
+    ///
     /// Does nothing for a room whose highest is 0: a hub that does not
     /// number its fanout leaves it there, and asking from 0 would ask
     /// for the room's whole retained history
@@ -701,33 +706,44 @@ impl Follower {
         let Some(_busy) = Filling::claim(self, room_id) else {
             return Ok(0);
         };
-        let request = CatchUpRequest {
-            from: highest,
-            limit: CATCH_UP_LIMIT,
-        }
-        .to_body()
-        .map_err(FollowerError::Encode)?;
-        let Some(body) = route.ask(&hub, room_id, request).await? else {
-            return Ok(0);
-        };
-        let answer = CatchUpResponse::decode(&body).map_err(FollowerError::InvalidRequest)?;
-        // A refusal records nothing. A probe asks from what this
-        // provider HOLDS, so out-of-window means the hub has pruned past
-        // our own position, which the next live fanout reveals as a gap
-        // in the ordinary way; and the other refusals say nothing about
-        // what we are missing.
-        if answer.result.response_code() != CatchUpResponseCode::Success {
-            return Ok(0);
-        }
         let mut recovered = 0usize;
-        for entry in answer.entries() {
-            let bytes = entry
-                .message
-                .tls_serialize_detached()
-                .map_err(FollowerError::Encode)?;
-            self.store_fanout(room_id, &hub, &bytes, Sequences::one(entry.sequence))
-                .await?;
-            recovered += 1;
+        let mut from = highest;
+        // Page after page until the hub says there is no more, or an
+        // answer does not move past what was asked: a hub pages a long
+        // tail by size (bead mimid-hehk.49), and a probe that took one
+        // page would leave the rest for the next probe, minutes later.
+        loop {
+            let request = CatchUpRequest {
+                from,
+                limit: CATCH_UP_LIMIT,
+            }
+            .to_body()
+            .map_err(FollowerError::Encode)?;
+            let Some(body) = route.ask(&hub, room_id, request).await? else {
+                break;
+            };
+            let answer = CatchUpResponse::decode(&body).map_err(FollowerError::InvalidRequest)?;
+            // A refusal records nothing. A probe asks from what this
+            // provider HOLDS, so out-of-window means the hub has pruned
+            // past our own position, which the next live fanout reveals
+            // as a gap in the ordinary way; and the other refusals say
+            // nothing about what we are missing.
+            if answer.result.response_code() != CatchUpResponseCode::Success {
+                break;
+            }
+            for entry in answer.entries() {
+                let bytes = entry
+                    .message
+                    .tls_serialize_detached()
+                    .map_err(FollowerError::Encode)?;
+                self.store_fanout(room_id, &hub, &bytes, Sequences::one(entry.sequence))
+                    .await?;
+                recovered += 1;
+            }
+            match answer.entries().last() {
+                Some(last) if !answer.caught_up() && last.sequence > from => from = last.sequence,
+                _ => break,
+            }
         }
         if recovered > 0 {
             tracing::info!(

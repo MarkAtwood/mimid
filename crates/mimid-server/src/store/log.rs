@@ -133,8 +133,15 @@ impl Store {
     }
 
     /// The fanouts of `room_id` that went to `domain` after
-    /// `from`, in hub order, at most `limit` of them: the entries of a
-    /// catch-up answer (docs/design/mimi-catchup.md §5).
+    /// `from`, in hub order, at most `limit` of them and no more than
+    /// `max_bytes` counting each as its length plus `per_row`: the
+    /// entries of a catch-up answer (docs/design/mimi-catchup.md §5).
+    ///
+    /// The first row is returned even when it alone is over
+    /// `max_bytes`, so a caller paging through always moves on. The
+    /// byte bound is applied in the query, on lengths SQLite reads
+    /// without loading the blobs, so only the rows returned are read
+    /// into memory (bead mimid-hehk.49).
     ///
     /// A row exists for a (sequence, domain) exactly when that provider
     /// was a destination of that fanout, so this cannot return a
@@ -158,16 +165,32 @@ impl Store {
         domain: &str,
         from: u64,
         limit: usize,
+        max_bytes: usize,
+        per_row: usize,
     ) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
         let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT fanout_seq, bytes FROM room_fanout \
-             WHERE room_id = ? AND domain = ? AND fanout_seq > ? \
-             ORDER BY fanout_seq LIMIT ?",
+            "WITH head AS ( \
+                 SELECT fanout_seq, length(bytes) + ?5 AS cost FROM room_fanout \
+                 WHERE room_id = ?1 AND domain = ?2 AND fanout_seq > ?3 \
+                 ORDER BY fanout_seq LIMIT ?4 \
+             ), page AS ( \
+                 SELECT fanout_seq, \
+                        SUM(cost) OVER (ORDER BY fanout_seq) AS running, \
+                        ROW_NUMBER() OVER (ORDER BY fanout_seq) AS n \
+                 FROM head \
+             ) \
+             SELECT f.fanout_seq, f.bytes FROM page \
+             JOIN room_fanout f \
+               ON f.room_id = ?1 AND f.fanout_seq = page.fanout_seq AND f.domain = ?2 \
+             WHERE page.running <= ?6 OR page.n = 1 \
+             ORDER BY f.fanout_seq",
         )
         .bind(room_id)
         .bind(domain)
         .bind(to_sql_int(from)?)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(per_row).unwrap_or(i64::MAX))
+        .bind(i64::try_from(max_bytes).unwrap_or(i64::MAX))
         .fetch_all(&self.reader)
         .await?;
         rows.into_iter()
@@ -965,7 +988,7 @@ mod tests {
 
         // The gap is excluded by the rows, not by the span.
         let served: Vec<u64> = store
-            .fanout_since(ROOM, "c.example", 0, 10)
+            .fanout_since(ROOM, "c.example", 0, 10, usize::MAX, 0)
             .await
             .unwrap()
             .into_iter()
@@ -1072,16 +1095,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.fanout_since(one, "b.example", 0, 10).await.unwrap(),
+            store
+                .fanout_since(one, "b.example", 0, 10, usize::MAX, 0)
+                .await
+                .unwrap(),
             vec![(1, b"the commit".to_vec())]
         );
         assert_eq!(
-            store.fanout_since(one, "c.example", 0, 10).await.unwrap(),
+            store
+                .fanout_since(one, "c.example", 0, 10, usize::MAX, 0)
+                .await
+                .unwrap(),
             vec![(1, b"the welcome".to_vec())],
             "the same event, different bytes per destination"
         );
         assert_eq!(
-            store.fanout_since(one, "d.example", 0, 10).await.unwrap(),
+            store
+                .fanout_since(one, "d.example", 0, 10, usize::MAX, 0)
+                .await
+                .unwrap(),
             Vec::<(u64, Vec<u8>)>::new(),
             "a provider that was not a destination is sent nothing, which \
              is §8's bound without re-deriving it"
@@ -1113,7 +1145,10 @@ mod tests {
         }
 
         assert_eq!(
-            store.fanout_since(one, "b.example", 0, 10).await.unwrap(),
+            store
+                .fanout_since(one, "b.example", 0, 10, usize::MAX, 0)
+                .await
+                .unwrap(),
             vec![
                 (1, b"one".to_vec()),
                 (2, b"two".to_vec()),
@@ -1121,17 +1156,26 @@ mod tests {
             ]
         );
         assert_eq!(
-            store.fanout_since(one, "b.example", 1, 10).await.unwrap(),
+            store
+                .fanout_since(one, "b.example", 1, 10, usize::MAX, 0)
+                .await
+                .unwrap(),
             vec![(2, b"two".to_vec()), (3, b"three".to_vec())],
             "after the sequence the follower holds, not including it"
         );
         assert_eq!(
-            store.fanout_since(one, "b.example", 0, 2).await.unwrap(),
+            store
+                .fanout_since(one, "b.example", 0, 2, usize::MAX, 0)
+                .await
+                .unwrap(),
             vec![(1, b"one".to_vec()), (2, b"two".to_vec())],
             "no more than asked for"
         );
         assert_eq!(
-            store.fanout_since(one, "b.example", 3, 10).await.unwrap(),
+            store
+                .fanout_since(one, "b.example", 3, 10, usize::MAX, 0)
+                .await
+                .unwrap(),
             Vec::<(u64, Vec<u8>)>::new(),
             "a follower that is current gets nothing"
         );
@@ -1162,7 +1206,7 @@ mod tests {
         }
         assert_eq!(
             store
-                .fanout_since(one, "b.example", 0, 10)
+                .fanout_since(one, "b.example", 0, 10, usize::MAX, 0)
                 .await
                 .unwrap()
                 .len(),
@@ -1174,7 +1218,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.fanout_since(one, "b.example", 0, 10).await.unwrap(),
+            store
+                .fanout_since(one, "b.example", 0, 10, usize::MAX, 0)
+                .await
+                .unwrap(),
             vec![(2, b"body".to_vec())],
             "the pruned event's fanout went with it"
         );

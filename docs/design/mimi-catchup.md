@@ -175,6 +175,18 @@ The answer is fanouts in hub order, each with its sequence, plus the
 hub's current highest sequence so the follower knows whether it is
 caught up or should ask again.
 
+mimid's hub also pages by size: an answer stops before the entry that
+would take it past the body a mimid peer reads (4 MiB, `MAX_BODY_LEN`),
+and always carries at least one entry, since one fanout may be that
+large itself; a requester reads a catchUp answer up to that limit plus
+one entry's framing. A backlog larger than one answer is then fetched
+in several, each from the last sequence the previous one carried,
+which is what returning fewer than `limit` already asks of a follower.
+Without it a backlog over 4 MiB could never be read, and building the
+answer cost the hub up to 256 whole fanouts in memory (bead
+mimid-hehk.49). No wire change: the bound is the hub's choice of how
+many to return.
+
 ### 5.1 When the gap cannot be filled
 
 A hub keeps fanout for a bounded window (§6). If `from` is older than
@@ -365,7 +377,8 @@ Hub side:
   `room_fanout`), and read §8's bound off those rows rather than off a
   separate record of who was in the room when (§8.3);
 - serve `catchUp`, bounded by the retention window of §6 and the
-  participation window of §8, and answer out-of-window distinctly;
+  participation window of §8, and answer out-of-window distinctly; page
+  the answer within the body a peer reads (§5; bead mimid-hehk.49);
 - publish the `catchUp` template in the directory.
 
 Follower side:
@@ -373,7 +386,8 @@ Follower side:
 - persist the highest sequence held per room;
 - notice a gap, both from a sequence jump in live fanout and at startup
   after downtime;
-- ask, apply in order, and stop when caught up, clearing the gap only
+- ask, apply in order, and ask again from each answer's last entry
+  until caught up, a fill and a probe alike, clearing the gap only
   when what was recovered reaches the highest sequence held at that
   moment; a fill that fails or stops short keeps the gap, and the probe
   of decision mimid-1wgh.37.104.11 fills a recorded gap before it asks

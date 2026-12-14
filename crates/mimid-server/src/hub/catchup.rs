@@ -27,6 +27,15 @@
 //!    that went to this requester, so §8's bound holds without being
 //!    re-derived.
 //!
+//! The answer is a page: it stops before the entry that would take it
+//! past [`MAX_BODY_LEN`], the body a mimid peer reads, and the follower
+//! asks again from the last sequence it got, which §5 already provides
+//! for (a hub may return fewer than asked, and `highestSequence` says
+//! there is more). A fanout is at most what `/notify` takes, so one
+//! alone may be [`MAX_BODY_LEN`] itself: a page always carries at least
+//! one entry, and the reader takes [`MAX_CATCH_UP_RESPONSE_LEN`] so that
+//! page fits (bead mimid-hehk.49).
+//!
 //! Step 2 comes before step 3 so that a requester whose own fanouts have
 //! all been pruned is told its request is too old, which is true and
 //! actionable, rather than that it was never entitled, which is not.
@@ -40,6 +49,14 @@
 //! refused even if the requester was never a destination of the pruned
 //! part. That errs towards refusing, which is the safe direction, since
 //! the failure §5.1 exists to prevent is a short answer that looks whole.
+//!
+//! # Limitations
+//!
+//! - A stored fanout longer than [`MAX_BODY_LEN`] is served alone in an
+//!   answer longer than [`MAX_CATCH_UP_RESPONSE_LEN`], which a mimid
+//!   peer refuses, so a follower's gap at that sequence is not filled.
+//!   Such a fanout could not have been delivered by `/notify` either:
+//!   the hub's request limits keep any it builds within that size.
 
 use mimi_protocol::tls_codec::Deserialize;
 use mimi_protocol::{
@@ -47,7 +64,23 @@ use mimi_protocol::{
 };
 
 use crate::config::Domain;
+use crate::http::MAX_BODY_LEN;
 use crate::hub::{Hub, HubError};
+
+/// The most octets a served answer spends around its entries:
+/// `responseCode` (1), the empty `errorDescription` this hub sends (1),
+/// `highestSequence` (8), and the length of `entries`, a variable-length
+/// integer of at most 4 octets below 2^30 (RFC 9420 §2.1.2).
+const SERVED_FRAMING: usize = 1 + 1 + 8 + 4;
+
+/// The octets a [`CatchUpEntry`] adds to its fanout: `sequence`.
+const ENTRY_FRAMING: usize = 8;
+
+/// The longest catch-up answer a mimid peer reads: one entry alone whose
+/// fanout is [`MAX_BODY_LEN`], what `/notify` takes, with its framing.
+/// A page of several entries stays within [`MAX_BODY_LEN`] (bead
+/// mimid-hehk.49).
+pub(crate) const MAX_CATCH_UP_RESPONSE_LEN: usize = MAX_BODY_LEN + SERVED_FRAMING + ENTRY_FRAMING;
 
 /// Serves one catch-up request. See the module documentation.
 pub(super) async fn catch_up(
@@ -97,6 +130,8 @@ pub(super) async fn catch_up(
         return refuse(CatchUpResult::NotAuthorized);
     };
 
+    // A page, not the whole backlog: what a peer will read, and all
+    // this hub holds in memory for the answer (module documentation).
     let served = hub
         .store
         .fanout_since(
@@ -104,6 +139,8 @@ pub(super) async fn catch_up(
             from.as_str(),
             request.from,
             request.bounded_limit(),
+            MAX_BODY_LEN - SERVED_FRAMING,
+            ENTRY_FRAMING,
         )
         .await?;
     let mut entries = Vec::with_capacity(served.len());
