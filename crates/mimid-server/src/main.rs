@@ -53,7 +53,10 @@
 //!   only. On the signal it stops accepting connections and ends every
 //!   live stream at once; requests in flight get
 //!   [`SHUTDOWN_GRACE`] to finish, and whatever is still running then is
-//!   abandoned and the process exits (bead mimid-9q1u).
+//!   abandoned and the process exits (bead mimid-9q1u). The background
+//!   sweeps and the catch-up probe are stopped before the database
+//!   closes, mid-pass if need be; the next start sweeps what is left
+//!   (bead mimid-hehk.340).
 //! - SIGUSR1 logs the server's state as one `state_dump` event, and
 //!   SIGUSR2 switches the log to `debug` and back (`log_level_changed`;
 //!   bead mimid-1wgh.196). Both are handled from the start of `main`;
@@ -362,16 +365,16 @@ async fn main() -> anyhow::Result<()> {
         let _ = stop_streams.send(true);
     };
     stream_options.clock = Arc::clone(&clock);
-    // Uploads expire (decision mimid-1wgh.67); the sweep runs until exit,
+    // Uploads expire (decision mimid-1wgh.67); the sweep runs until shutdown,
     // and the live stream says when (assetLifetime).
     stream_options.asset_lifetime = Some(config.blob_lifetime_secs);
-    let _blob_sweep = BlobSweeper::new(
+    let blob_sweep = BlobSweeper::new(
         store.clone(),
         Arc::clone(&clock),
         Duration::from_secs(config.blob_lifetime_secs),
     )
     .spawn();
-    // Messages expire (decision mimid-1wgh.82): the sweep runs until exit,
+    // Messages expire (decision mimid-1wgh.82): the sweep runs until shutdown,
     // and the live stream says when (messageRetention).
     stream_options.message_retention = config.message_retention_secs.seconds();
     // Bead mimid-e64f.21.
@@ -383,11 +386,11 @@ async fn main() -> anyhow::Result<()> {
     );
     // Unanswered consent requests and destroyed Consent records end with
     // the same window (bead mimid-hehk.301).
-    let _consent_sweep = config
+    let consent_sweep = config
         .message_retention_secs
         .seconds()
         .map(|seconds| follower.spawn_consent_sweep(Duration::from_secs(seconds)));
-    let _message_sweep = config.message_retention_secs.seconds().map(|seconds| {
+    let message_sweep = config.message_retention_secs.seconds().map(|seconds| {
         mimid_server::retention::MessageSweeper::new(
             store.clone(),
             Arc::clone(&clock),
@@ -402,12 +405,12 @@ async fn main() -> anyhow::Result<()> {
     // later arrives to reveal the jump. The probe asks. It runs once at
     // once, for a provider that was down, and then on its interval, for
     // one that never restarts.
-    let _catch_up_probe = (config.catch_up_probe_secs > 0)
+    let catch_up_probe = (config.catch_up_probe_secs > 0)
         .then(|| follower.spawn_probe(Duration::from_secs(config.catch_up_probe_secs)));
     // Clean-room finding C6: idle signature keys are unbound; expired
     // KeyPackages are deleted with or without that (bead
-    // mimid-hehk.312). The sweep runs until exit.
-    let _idle_client_sweep = mimid_server::client_idle::IdleClientSweeper::new(
+    // mimid-hehk.312). The sweep runs until shutdown.
+    let idle_client_sweep = mimid_server::client_idle::IdleClientSweeper::new(
         Arc::clone(&key_packages),
         config
             .client_idle_unbind_secs
@@ -415,6 +418,12 @@ async fn main() -> anyhow::Result<()> {
             .map(Duration::from_secs),
     )
     .spawn();
+    // Ended before the store closes (bead mimid-hehk.340).
+    let background: Vec<_> = [Some(blob_sweep), Some(idle_client_sweep)]
+        .into_iter()
+        .chain([consent_sweep, message_sweep, catch_up_probe])
+        .flatten()
+        .collect();
     let stream = stream::router(
         &config.base_url,
         store.clone(),
@@ -600,7 +609,7 @@ async fn main() -> anyhow::Result<()> {
                 .context("joining the local control listener")?
                 .context("serving the local control listener")?;
         }
-        store.close().await;
+        close_store(background, &store).await;
         anyhow::Ok(())
     };
     // Resolves SHUTDOWN_GRACE after shutdown starts. Without it a request
@@ -848,4 +857,49 @@ fn read_mem_available() -> Option<u64> {
         "available memory read for the did:webvh log cache"
     );
     available
+}
+
+/// Stops `background`, the sweeps that use the store, and waits until
+/// each has ended, then closes the store. A sweep left running would
+/// find the pool closed and log its `*_sweep_failed` WARN (bead
+/// mimid-hehk.340). A sweep cut off mid-pass loses nothing: it only
+/// deletes or ends what has expired, each statement commits on its own,
+/// and what is left is swept at the next start.
+async fn close_store(background: Vec<tokio::task::JoinHandle<()>>, store: &Store) {
+    for task in &background {
+        task.abort();
+    }
+    for task in background {
+        // Cancelled, or ended on its own: either way it is done.
+        let _ = task.await;
+    }
+    store.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No sweep outlives the pool: by the time the store is closed, every
+    /// background task has ended, so none can run on the closed pool and
+    /// log a failure (bead mimid-hehk.340).
+    #[tokio::test]
+    async fn close_store_ends_the_sweeps_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_without_fsync(
+            &dir.path().join("mimid.sqlite"),
+            &Domain::try_from("b.example".to_owned()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let sweep = mimid_server::retention::MessageSweeper::new(
+            store.clone(),
+            Arc::new(SystemClock),
+            Duration::from_secs(60),
+        )
+        .spawn();
+        let watched = sweep.abort_handle();
+        close_store(vec![sweep], &store).await;
+        assert!(watched.is_finished(), "a sweep outlived the pool");
+    }
 }
