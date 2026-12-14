@@ -739,6 +739,10 @@ pub struct Logins {
     limiter: Arc<limits::Limiter>,
     /// Outstanding WebSocket tickets ([`tickets`]).
     tickets: tickets::Tickets,
+    /// Run once by the next [`Logins::reload`] between reading the rows
+    /// and storing them, so a test can put another reload there.
+    #[cfg(test)]
+    after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Logins {
@@ -1069,6 +1073,8 @@ impl Logins {
             changes: watch::Sender::new(0),
             limiter: Arc::new(limits::Limiter::new()),
             tickets: tickets::Tickets::new(),
+            #[cfg(test)]
+            after_read: Mutex::new(None),
         };
         logins.reload()?;
         Ok(logins)
@@ -1119,6 +1125,13 @@ impl Logins {
     /// Reads the tables again; ticks [`Logins::changes`] and drops cache
     /// entries if the set of active credentials changed. Returns whether
     /// it did.
+    ///
+    /// The connection's lock is held from the read until the rows are
+    /// stored, so two reloads store in the order they read, and one that
+    /// read before a write on this connection (a revocation) cannot store
+    /// its rows over those read after it (bead mimid-hehk.68). Locks are
+    /// taken in the order connection, `loaded`, `cache`; nothing takes
+    /// `connection` while holding `loaded`.
     fn reload(&self) -> Result<bool, CredentialError> {
         let connection = lock(&self.connection);
         let data_version: i64 = connection
@@ -1135,7 +1148,13 @@ impl Logins {
             .optional()
             .map_err(self.database_error())?;
         let read = read_rows(&connection, "revoked_at IS NULL", []);
-        drop(connection);
+        #[cfg(test)]
+        {
+            let hook = lock(&self.after_read).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let read = read.map_err(|e| self.read_error(e))?;
         let mut rows: BTreeMap<UserId, Vec<Row>> = BTreeMap::new();
         let mut owners = HashMap::new();
@@ -1173,6 +1192,7 @@ impl Logins {
         let changed = loaded.active_ids() != before;
         lock(&self.cache).retain(|_, login| loaded.still_valid(login));
         drop(loaded);
+        drop(connection);
         if changed {
             self.changes.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -2344,6 +2364,41 @@ mod tests {
         let listed = credentials.list();
         assert_eq!(listed.len(), 2);
         assert!(listed[0].revoked_at.is_some() && listed[1].revoked_at.is_none());
+    }
+
+    /// A reload that read the rows before a revocation does not store
+    /// them over the revocation's own reload (bead mimid-hehk.68): the
+    /// revoked password stays refused. Reload A stops after its read;
+    /// if the connection is free then, the revocation and its reload run
+    /// to the end before A stores what it read, which is the race. If A
+    /// holds the connection, the revocation cannot start until A has
+    /// stored, the only order left.
+    #[test]
+    fn a_reload_that_read_before_a_revocation_does_not_undo_it() {
+        let (_dir, credentials) = open();
+        let logins = credentials.logins();
+        let (info, password) = now(credentials.add("phone", "cli")).unwrap();
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *logins.after_read.lock().unwrap() = Some(Box::new(move || {
+            read_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        }));
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| logins.reload().unwrap());
+            read_rx.recv().unwrap();
+            if logins.connection.try_lock().is_ok() {
+                now(credentials.revoke("phone", "cli")).unwrap();
+                go_tx.send(()).unwrap();
+                a.join().unwrap();
+            } else {
+                go_tx.send(()).unwrap();
+                a.join().unwrap();
+                now(credentials.revoke("phone", "cli")).unwrap();
+            }
+        });
+        assert!(!logins.is_active(info.id), "the revocation stands");
+        assert_eq!(logins.check_plain(password.shown().as_bytes(), None), None);
     }
 
     /// `replace` swaps an app password in one step: the old one stops
