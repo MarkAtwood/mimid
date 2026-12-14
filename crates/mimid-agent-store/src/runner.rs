@@ -140,8 +140,9 @@ pub struct RunnerOptions {
     pub sync_interval: Duration,
     /// How many KeyPackages to keep outstanding.
     pub key_packages: u32,
-    /// The live stream's wake-up ([`Agent::stream_wake`]), or `None` on
-    /// JMAP.
+    /// The live stream's wake-up ([`Agent::stream_wake`]), or `None`,
+    /// with which no stream follower runs and the sync loop waits up to
+    /// `sync_interval` between passes.
     pub stream_wake: Option<Arc<Notify>>,
 }
 
@@ -189,11 +190,11 @@ pub trait BeforeSync: Send {
 /// act on one failure or on a run of them is the hook's.
 pub trait AfterSync: Send {
     /// Runs after a sync, with its outcome. Failures are the hook's to
-    /// log. Like [`crate::Frontend::before_save`] it must not call
-    /// [`Store::sync`] or [`Store::save`], or take the agent
-    /// ([`Store::agent`]): the sync loop is between passes, not holding
-    /// the agent, and a hook that takes it deadlocks against the next
-    /// pass.
+    /// log. The sync loop awaits it between passes, holding no lock of
+    /// the store's and not the agent, so unlike
+    /// [`crate::Frontend::before_save`] it may take the agent
+    /// ([`Store::agent`]) or save, letting go before it returns; the
+    /// next pass waits for it, so a slow hook delays the next sync.
     fn after_sync<'a>(
         &'a mut self,
         store: &'a Store,

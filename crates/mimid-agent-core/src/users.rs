@@ -407,8 +407,8 @@ pub enum SingleUserError {
     NoSuchUser(String),
 }
 
-/// The user of a database that serves one (bead mimid-vc8m.3, plan step 8:
-/// the daemon is N = 1 until bead mimid-vc8m.6): on a database with no
+/// The user of a database that serves one, for a daemon whose
+/// configuration names its user (bead mimid-vc8m.3): on a database with no
 /// user, the row of `user_uri` is made, its `name` the URI's `/u/<name>`,
 /// its `live_token` `live_token` and a new random salt; on one whose only
 /// user is `user_uri`, that user, its `live_token` set to `live_token`
@@ -466,6 +466,14 @@ pub fn single_user(
 /// [`crate::AgentError::OldSchema`] for a database of the single-user
 /// layout, left as it was; [`crate::AgentError::State`] if the file cannot
 /// be made or [`single_user`] refuses; [`crate::AgentError::Database`].
+///
+/// # Panics
+///
+/// As [`crate::write_gate::WriteGate::enter`], which it
+/// reaches: with debug assertions it aborts the process when called
+/// without a turn on a thread that drives async tasks. Call it outside
+/// async code, or inside
+/// [`crate::write_gate::WriteGate::with_turn`].
 pub fn single_user_at(
     path: &std::path::Path,
     user_uri: &str,
@@ -489,6 +497,14 @@ pub fn single_user_at(
 ///
 /// As [`single_user_at`], with [`add`]'s refusals as
 /// [`crate::AgentError::State`]: a name or URI already there among them.
+///
+/// # Panics
+///
+/// As [`crate::write_gate::WriteGate::enter`], which it
+/// reaches: with debug assertions it aborts the process when called
+/// without a turn on a thread that drives async tasks. Call it outside
+/// async code, or inside
+/// [`crate::write_gate::WriteGate::with_turn`].
 pub fn add_at(
     path: &std::path::Path,
     user_uri: &str,
@@ -504,6 +520,14 @@ pub fn add_at(
 ///
 /// As [`add_at`], with [`SingleUserError::NoSuchUser`] as
 /// [`crate::AgentError::State`].
+///
+/// # Panics
+///
+/// As [`crate::write_gate::WriteGate::enter`], which it
+/// reaches: with debug assertions it aborts the process when called
+/// without a turn on a thread that drives async tasks. Call it outside
+/// async code, or inside
+/// [`crate::write_gate::WriteGate::with_turn`].
 pub fn set_disabled_at(
     path: &std::path::Path,
     name: &str,
@@ -558,6 +582,14 @@ pub fn set_disabled(
 ///
 /// As [`add_at`]; [`crate::AgentError::State`] if the user is enabled or
 /// has no row.
+///
+/// # Panics
+///
+/// As [`crate::write_gate::WriteGate::enter`], which it
+/// reaches: with debug assertions it aborts the process when called
+/// without a turn on a thread that drives async tasks. Call it outside
+/// async code, or inside
+/// [`crate::write_gate::WriteGate::with_turn`].
 pub fn remove_at(path: &std::path::Path, tenant: &Tenant) -> Result<(), crate::AgentError> {
     write_at(path, |connection| {
         // Checked at the commit, whatever order the tables come in.

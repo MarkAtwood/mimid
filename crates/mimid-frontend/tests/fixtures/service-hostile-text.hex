@@ -1,4 +1,4 @@
-; Service = {"t": "Service", "id": 15, "text": "a\u0000‮​"}
+; Service = {"t": "Service", "id": 15, "text": "a\u0000\u202e\u200b"}
 ; Text is data: NUL, U+202E RIGHT-TO-LEFT OVERRIDE and U+200B ZERO
 ; WIDTH SPACE are carried as they are.
 ; Keys: t, id, text.

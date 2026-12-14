@@ -11,5 +11,5 @@ is written in generate.mjs from the draft's text, with its section.
 Output is deterministic (keys from fixed names, fixed times).
 
 SHA-256:
-ce588e5f0d1146b51fa51bc3513581eafaab74e441b4e2365875ad6b38e9a5b9  generate.mjs
+f0d88ff6d47196119e168d1a60a0b4127134634883f83d3b4eef11b5894ac405  generate.mjs
 caa841d812deddcc5ba3a5246dec63760a296c99ee53970cc8df0963caded863  vectors.json

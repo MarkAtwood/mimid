@@ -19,8 +19,6 @@
 //!
 //! - Verifications are local to this device (§5.5): verifying on one
 //!   device does not verify on another.
-//! - The notices go to the rooms named in each action, not yet to the
-//!   local mimid chat of decision mimid-1wgh.202 (bead mimid-7n7n.28).
 //! - A comparison code costs two runs of
 //!   [`mimid_agent_core::fingerprint::ITERATIONS`] SHA-512 rounds the
 //!   first time; mimid-agent-core caches each half by its inputs

@@ -493,6 +493,19 @@ impl Store {
     /// (`Agent::acknowledge_in`), or, without a database, after the save.
     /// Only [`Store::sync`] passes a delivery.
     ///
+    /// Do not split this into a save and a later acknowledgement. The
+    /// records, the self-state registers and the acknowledgement commit
+    /// together, the registers marked written only after, so a crash or a
+    /// failed save delivers the round again rather than losing it or
+    /// applying half of it; the MessageId index and the tombstones make
+    /// that redelivery harmless. A message deleted here between a round's
+    /// two phases keeps its tombstone past the round's clean-up because
+    /// [`crate::State::clear_message_tombstones`] compares generations
+    /// ([`crate::State::tombstone_generation`]), which is what lets the
+    /// attachment fetch run without the agent; clearing tombstones any
+    /// other way would let the journal's later copy of that message back
+    /// in.
+    ///
     /// # Errors
     ///
     /// Those of [`Store::save`], and [`FileError::Acknowledge`]; nothing is

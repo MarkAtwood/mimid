@@ -247,7 +247,7 @@ def main():
     # GeneralNames ::= SEQUENCE { uniformResourceIdentifier [6] IA5String }
     # built by hand, since IA5String cannot hold U+202E and cryptography
     # refuses to encode it.
-    value = "mimi://a.example/u/ali‮ce".encode("utf-8")
+    value = "mimi://a.example/u/ali\u202ece".encode("utf-8")
     assert len(value) < 128
     general_name = bytes([0x86, len(value)]) + value
     raw_san = bytes([0x30, len(general_name)]) + general_name

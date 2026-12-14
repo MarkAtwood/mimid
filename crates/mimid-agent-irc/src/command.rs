@@ -693,17 +693,17 @@ impl Session {
             "CHATHISTORY" => self.chathistory(line),
             "MARKREAD" => self.markread(line).await,
             "WEBPUSH" => self.webpush(line).await,
+            // IRCv3 METADATA, in the shapes meshIRCd uses, for the one
+            // reserved key it and mimid share (bead mimid-i0id.11).
+            // Reading only: in mimid a DID comes from the MLS leaf
+            // credential, so there is nothing for a client to assert.
+            "METADATA" => self.metadata(line),
             // Mark 2026-11-22: the service's commands as a raw verb too,
             // for `/quote MIMID <command>` and for scripts, dispatching
             // to the same handler as `/msg *mimid <command>`. The service
             // nick stays the documented path, since its NOTICE replies
             // land in a query window a client renders and logs, which
             // `password add` depends on (it shows a secret once).
-            // IRCv3 METADATA, in the shapes meshIRCd uses, for the one
-            // reserved key it and mimid share (bead mimid-i0id.11).
-            // Reading only: in mimid a DID comes from the MLS leaf
-            // credential, so there is nothing for a client to assert.
-            "METADATA" => self.metadata(line),
             "MIMID" => {
                 // Both forms a client may send: `MIMID allow bob` as
                 // separate parameters, and `MIMID :allow bob` as one
@@ -737,71 +737,9 @@ impl Session {
                     _ => self.numeric("408", &[target, "No such service"]),
                 }
             }
-            // RFC 2812 §3.5.1, with the reply formats of §5.2:
-            // RPL_SERVLIST is "<name> <server> <mask> <type> <hopcount>
-            // <info>" and RPL_SERVLISTEND is "<mask> <type> :End of
-            // service listing", so both echo the mask and type back.
-            // Hopcount is 0: the service is this agent, not something
-            // reached through it.
-            //
-            // A mask matches as `*` or the name itself and not as a
-            // glob. With one service a partial wildcard could only hide
-            // or show that one, so there is nothing for a glob to
-            // filter and none is written.
-            "SERVLIST" => {
-                let mask = line.param(0).unwrap_or("*");
-                let kind = line.param(1).unwrap_or("0");
-                if (mask == "*" || is_service_nick(mask)) && kind == "0" {
-                    let server = self.shared.server.clone();
-                    self.numeric(
-                        "234",
-                        &[SERVICE_NICK, &server, mask, kind, "0", "the mimid service"],
-                    );
-                }
-                self.numeric("235", &[mask, kind, "End of service listing"]);
-            }
-            // RFC 2812 §3.4.8, with the reply formats of §5.2. A leaf
-            // server's TRACE lists what is attached to it, and here that
-            // is this connection (205 "User <class> <nick>") and the
-            // service nick (207 "Service <class> <name> <type> <active
-            // type>"), ended by 262 "<server name> <version & debug
-            // level> :End of TRACE". 262 is in that RFC and not in
-            // Modern's numerics, which is why it is cited there.
-            //
-            // The class is 0 throughout: mimid defines no connection
-            // classes, and 0 is a value rather than an invention of a
-            // name the formats have no room for.
-            //
-            // NO RPL_TRACESERVER FOR THE PROVIDER, though it is what is
-            // upstream. 206's format is "Serv <class> <int>S <int>C
-            // <server> <nick!user|*!*>@<host|server> V<protocol
-            // version>", and a MIMI provider has no server or client
-            // counts and no IRC protocol version, so filling it would
-            // describe a server link that does not exist. Where the
-            // carrier points belongs in STATS, whose letters are
-            // server-defined (bead mimid-1wgh.138.1).
-            //
-            // The other registered connections are not listed either.
-            // 205 carries a class and a nick, every connection here is
-            // this one user, so the lines would be identical; LUSERS
-            // counts them and the service's `tailnet` command lists
-            // them with what distinguishes them.
-            "TRACE" => {
-                let server = self.shared.server.clone();
-                match line.param(0) {
-                    // ERR_NOSUCHSERVER, §5.2 "<server name> :No such
-                    // server": there is one, this agent.
-                    Some(target) if !target.eq_ignore_ascii_case(&server) => {
-                        self.numeric("402", &[target, "No such server"]);
-                    }
-                    _ => {
-                        let nick = self.me().nick;
-                        self.numeric("205", &["User", "0", &nick]);
-                        self.numeric("207", &["Service", "0", SERVICE_NICK, "0", "0"]);
-                        self.numeric("262", &[&server, VERSION, "End of TRACE"]);
-                    }
-                }
-            }
+            "SERVLIST" => self.servlist(line),
+            "TRACE" => self.trace(line),
+            "SUMMON" => self.summon(line).await,
             // Modern's "Obsolete Commands" drops USERS, which listed who
             // was logged in to the host running the IRC daemon. Here
             // that host is the user's own and the only user on it is
@@ -812,91 +750,8 @@ impl Session {
             // no numeric, having dropped the command. 421 was the answer
             // before, which is for a command the server does not know
             // (bead mimid-1wgh.140.13).
-            "SUMMON" => self.summon(line).await,
             "USERS" => self.numeric("446", &["USERS has been disabled"]),
-            // Modern §"STATS message": "STATS <query> [<server>]",
-            // where the query "may be given by any single letter which
-            // is only checked by the destination server". Every reply
-            // ends in 219 RPL_ENDOFSTATS, "<stats letter> :End of
-            // STATS report" (RFC 2812 §5.2), and a letter this agent
-            // has nothing for is that line alone: an empty report is a
-            // valid reply, and 421 is for a command the server does not
-            // know.
-            //
-            // `m` AND `u`, and the formats decide which others. Modern's
-            // conventional letters are c, h, i, k, l, m, o, u and y.
-            // `l` wants RPL_STATSLINKINFO's "<sendq> <sent messages>
-            // <sent Kbytes> <received messages> <received Kbytes>", and
-            // sendq is not measurable here: a connection writes into a
-            // channel with no readable depth, so the field could only
-            // be filled with a number nothing measured. The rest
-            // describe a server link, a connection class or an operator
-            // block, none of which exist here.
-            //
-            // The agent's own state goes under the letter `a`, whose
-            // lines are 249 RPL_STATSDEBUG (Mark 2026-11-29, bead
-            // mimid-ea57). The letter is INVENTED, NOT FROM SPEC, which
-            // Modern permits: a query "may be given by any single letter
-            // which is only checked by the destination server". 249 is
-            // what ircd-hybrid, charybdis and solanum emit for free
-            // stats text, and ircdocs-numerics.yaml attests the name and
-            // its Hybrid origin, so it is not written from memory --
-            // what that file does not give it is a format, and for a
-            // free-text numeric there is none to give. It marks 249
-            // `conflict: true` against RPL_STATSULINE, an entry it
-            // comments "Extension to RFC1459?" and which nothing
-            // emits.
-            "STATS" => {
-                let Some(query) = line.param(0).map(str::to_owned) else {
-                    self.numeric("461", &["STATS", "Not enough parameters"]);
-                    return;
-                };
-                let server = self.shared.server.clone();
-                if let Some(target) = line.param(1)
-                    && !target.eq_ignore_ascii_case(&server)
-                {
-                    self.numeric("402", &[target, "No such server"]);
-                    return;
-                }
-                if query == "m" {
-                    // RPL_STATSCOMMANDS, RFC 2812 §5.2: "<command>
-                    // <count> <byte count> <remote count>". The remote
-                    // count is 0 and that is a measurement, not a
-                    // filler: no command here arrived from another
-                    // server, there being none.
-                    for (verb, count, bytes) in self.shared.command_counts() {
-                        let (count, bytes) = (count.to_string(), bytes.to_string());
-                        self.numeric("212", &[&verb, &count, &bytes, "0"]);
-                    }
-                }
-                if query == "u" {
-                    // RPL_STATSUPTIME, RFC 2812 §5.2: ":Server Up %d
-                    // days %d:%02d:%02d", one trailing parameter.
-                    let secs =
-                        crate::render::now_ms().saturating_sub(self.shared.started_ms) / 1000;
-                    let text = format!(
-                        "Server Up {} days {}:{:02}:{:02}",
-                        secs / 86_400,
-                        (secs % 86_400) / 3_600,
-                        (secs % 3_600) / 60,
-                        secs % 60
-                    );
-                    self.numeric("242", &[&text]);
-                }
-                if query == "a" {
-                    let mut lines = self.agent_state();
-                    // The outbox and the groups out of sync, which are
-                    // the agent's and not in the records (bead
-                    // mimid-1wgh.138.6): the `status` service command's
-                    // lines, read without the agent's lock.
-                    lines.extend(self.shared.store.status().await);
-                    for line in lines {
-                        // A reason or a room URI is not bounded.
-                        self.numeric_cut("249", &[&line]);
-                    }
-                }
-                self.numeric("219", &[&query, "End of STATS report"]);
-            }
+            "STATS" => self.stats(line).await,
             // Modern §"TIME message": "TIME [<server>]", and RFC 2812
             // §5.2's 391 "<server> :<string showing server's local
             // time>". Not a formality here: a message's expiry
@@ -917,99 +772,8 @@ impl Session {
                     self.numeric("391", &[&server, &now]);
                 }
             }
-            // Modern §"INFO message" and RFC 2812 §5.2's 371 ":<string>"
-            // then 374 ":End of INFO list". The discovery path for
-            // someone who pointed a stock client at this and found a
-            // server that is not one: what it is, what the nicks and
-            // channels are, that only this user connects, and where the
-            // commands IRC has no verb for live.
-            "INFO" => {
-                let server = self.shared.server.clone();
-                if let Some(target) = line.param(0)
-                    && !target.eq_ignore_ascii_case(&server)
-                {
-                    self.numeric("402", &[target, "No such server"]);
-                    return;
-                }
-                let lines = [
-                    format!("mimid {VERSION}: an agent for IETF MIMI over MLS, not an IRC network."),
-                    "Channels are MIMI rooms and nicks are the identities in them.".to_owned(),
-                    "Only this user connects here, from as many clients as they like. Every other nick is a contact this agent renders, and cannot connect."
-                        .to_owned(),
-                    format!(
-                        "What IRC has no verb for is at the {SERVICE_NICK} nick: /msg {SERVICE_NICK} help"
-                    ),
-                ];
-                for text in &lines {
-                    self.numeric("371", &[text]);
-                }
-                self.numeric("374", &["End of INFO list"]);
-            }
-            // Modern §"HELP message": "HELP [<subject>]", and a server
-            // MUST reply either with a single 524 or with one 704, then
-            // any number of 705, then one 706, where 704 "SHOULD be
-            // some sort of title". All three numerics are Modern's and
-            // appear in no RFC, so a reader checking them against RFC
-            // 2812 will not find them.
-            //
-            // The subject is a service command. Those are what this
-            // agent has to document: IRC's own verbs a client already
-            // explains, and nothing else would lead someone who typed
-            // /help to a service surface of twenty-odd commands they
-            // had no way to discover. The text is `crate::service`'s
-            // HELP, so `/help` and `/msg *mimid help` cannot drift.
-            "HELP" => {
-                let subject = line.param(0).unwrap_or("").to_owned();
-                let whole = subject.is_empty() || subject.eq_ignore_ascii_case(SERVICE_NICK);
-                let mut taking = false;
-                let shown: Vec<&str> = if whole {
-                    crate::service::HELP.to_vec()
-                } else {
-                    crate::service::HELP
-                        .iter()
-                        .filter(|text| {
-                            match text.len() - text.trim_start().len() {
-                                // A command's own line, named by its
-                                // first word.
-                                2 => {
-                                    taking = text
-                                        .split_whitespace()
-                                        .next()
-                                        .is_some_and(|word| word.eq_ignore_ascii_case(&subject));
-                                    taking
-                                }
-                                // Its continuation, indented deeper.
-                                deeper if deeper > 2 => taking,
-                                // A heading or prose, which ends a run.
-                                _ => {
-                                    taking = false;
-                                    false
-                                }
-                            }
-                        })
-                        .copied()
-                        .collect()
-                };
-                let name = if subject.is_empty() {
-                    SERVICE_NICK.to_owned()
-                } else {
-                    subject
-                };
-                if shown.is_empty() {
-                    self.numeric("524", &[&name, "No help available on this topic"]);
-                } else {
-                    let title = if whole {
-                        "mimid service commands".to_owned()
-                    } else {
-                        format!("the {name} service command")
-                    };
-                    self.numeric("704", &[&name, &title]);
-                    for text in &shown {
-                        self.numeric("705", &[&name, text]);
-                    }
-                    self.numeric("706", &[&name, "End of /HELP"]);
-                }
-            }
+            "INFO" => self.info(line),
+            "HELP" => self.help(line),
             "REDACT" => self.redact(line).await,
             // The five verbs mimid knows and cannot apply: one user, and
             // no server link behind the agent. Each answers the numeric
@@ -1090,6 +854,260 @@ impl Session {
                 self.numeric("481", &["mimid-agent does not restart itself"]);
             }
             other => self.numeric("421", &[echoed(other), "Unknown command"]),
+        }
+    }
+
+    /// SERVLIST: the one service, `*mimid`, if the mask and type name it.
+    ///
+    /// RFC 2812 §3.5.1, with the reply formats of §5.2: RPL_SERVLIST is
+    /// `<name> <server> <mask> <type> <hopcount> <info>` and
+    /// RPL_SERVLISTEND is `<mask> <type> :End of service listing`, so both
+    /// echo the mask and type back. Hopcount is 0: the service is this
+    /// agent, not something reached through it.
+    ///
+    /// A mask matches as `*` or the name itself and not as a
+    /// glob. With one service a partial wildcard could only hide
+    /// or show that one, so there is nothing for a glob to
+    /// filter and none is written.
+    fn servlist(&mut self, line: &Line) {
+        let mask = line.param(0).unwrap_or("*");
+        let kind = line.param(1).unwrap_or("0");
+        if (mask == "*" || is_service_nick(mask)) && kind == "0" {
+            let server = self.shared.server.clone();
+            self.numeric(
+                "234",
+                &[SERVICE_NICK, &server, mask, kind, "0", "the mimid service"],
+            );
+        }
+        self.numeric("235", &[mask, kind, "End of service listing"]);
+    }
+
+    /// TRACE: this connection and the service nick.
+    ///
+    /// RFC 2812 §3.4.8, with the reply formats of §5.2. A leaf server's
+    /// TRACE lists what is attached to it, and here that is this
+    /// connection (205 `User <class> <nick>`) and the service nick (207
+    /// `Service <class> <name> <type> <active type>`), ended by 262
+    /// `<server name> <version & debug level> :End of TRACE`. 262 is in
+    /// that RFC and not in Modern's numerics, which is why it is cited
+    /// there.
+    ///
+    /// The class is 0 throughout: mimid defines no connection
+    /// classes, and 0 is a value rather than an invention of a
+    /// name the formats have no room for.
+    ///
+    /// NO RPL_TRACESERVER FOR THE PROVIDER, though it is what is
+    /// upstream. 206's format is `Serv <class> <int>S <int>C <server>
+    /// <nick!user|*!*>@<host|server> V<protocol version>`, and a MIMI
+    /// provider has no server or client
+    /// counts and no IRC protocol version, so filling it would
+    /// describe a server link that does not exist. Where the
+    /// carrier points belongs in STATS, whose letters are
+    /// server-defined (bead mimid-1wgh.138.1).
+    ///
+    /// The other registered connections are not listed either.
+    /// 205 carries a class and a nick, every connection here is
+    /// this one user, so the lines would be identical; LUSERS
+    /// counts them and the service's `tailnet` command lists
+    /// them with what distinguishes them.
+    fn trace(&mut self, line: &Line) {
+        let server = self.shared.server.clone();
+        match line.param(0) {
+            // ERR_NOSUCHSERVER, §5.2 "<server name> :No such
+            // server": there is one, this agent.
+            Some(target) if !target.eq_ignore_ascii_case(&server) => {
+                self.numeric("402", &[target, "No such server"]);
+            }
+            _ => {
+                let nick = self.me().nick;
+                self.numeric("205", &["User", "0", &nick]);
+                self.numeric("207", &["Service", "0", SERVICE_NICK, "0", "0"]);
+                self.numeric("262", &[&server, VERSION, "End of TRACE"]);
+            }
+        }
+    }
+
+    /// STATS: `m` (commands), `u` (uptime) and `a` (the agent's state).
+    ///
+    /// Modern §"STATS message": `STATS <query> [<server>]`, where the
+    /// query "may be given by any single letter which is only checked by
+    /// the destination server". Every reply ends in 219 RPL_ENDOFSTATS,
+    /// `<stats letter> :End of STATS report` (RFC 2812 §5.2), and a letter this agent
+    /// has nothing for is that line alone: an empty report is a
+    /// valid reply, and 421 is for a command the server does not
+    /// know.
+    ///
+    /// `m` AND `u`, and the formats decide which others. Modern's
+    /// conventional letters are c, h, i, k, l, m, o, u and y.
+    /// `l` wants RPL_STATSLINKINFO's `<sendq> <sent messages> <sent
+    /// Kbytes> <received messages> <received Kbytes>`, and
+    /// sendq is not measurable here: a connection writes into a
+    /// channel with no readable depth, so the field could only
+    /// be filled with a number nothing measured. The rest
+    /// describe a server link, a connection class or an operator
+    /// block, none of which exist here.
+    ///
+    /// The agent's own state goes under the letter `a`, whose
+    /// lines are 249 RPL_STATSDEBUG (Mark 2026-11-29, bead
+    /// mimid-ea57). The letter is INVENTED, NOT FROM SPEC, which
+    /// Modern permits: a query "may be given by any single letter
+    /// which is only checked by the destination server". 249 is
+    /// what ircd-hybrid, charybdis and solanum emit for free
+    /// stats text, and ircdocs-numerics.yaml attests the name and
+    /// its Hybrid origin, so it is not written from memory --
+    /// what that file does not give it is a format, and for a
+    /// free-text numeric there is none to give. It marks 249
+    /// `conflict: true` against RPL_STATSULINE, an entry it
+    /// comments "Extension to RFC1459?" and which nothing
+    /// emits.
+    async fn stats(&mut self, line: &Line) {
+        let Some(query) = line.param(0).map(str::to_owned) else {
+            self.numeric("461", &["STATS", "Not enough parameters"]);
+            return;
+        };
+        let server = self.shared.server.clone();
+        if let Some(target) = line.param(1)
+            && !target.eq_ignore_ascii_case(&server)
+        {
+            self.numeric("402", &[target, "No such server"]);
+            return;
+        }
+        if query == "m" {
+            // RPL_STATSCOMMANDS, RFC 2812 §5.2: "<command>
+            // <count> <byte count> <remote count>". The remote
+            // count is 0 and that is a measurement, not a
+            // filler: no command here arrived from another
+            // server, there being none.
+            for (verb, count, bytes) in self.shared.command_counts() {
+                let (count, bytes) = (count.to_string(), bytes.to_string());
+                self.numeric("212", &[&verb, &count, &bytes, "0"]);
+            }
+        }
+        if query == "u" {
+            // RPL_STATSUPTIME, RFC 2812 §5.2: ":Server Up %d
+            // days %d:%02d:%02d", one trailing parameter.
+            let secs = crate::render::now_ms().saturating_sub(self.shared.started_ms) / 1000;
+            let text = format!(
+                "Server Up {} days {}:{:02}:{:02}",
+                secs / 86_400,
+                (secs % 86_400) / 3_600,
+                (secs % 3_600) / 60,
+                secs % 60
+            );
+            self.numeric("242", &[&text]);
+        }
+        if query == "a" {
+            let mut lines = self.agent_state();
+            // The outbox and the groups out of sync, which are
+            // the agent's and not in the records (bead
+            // mimid-1wgh.138.6): the `status` service command's
+            // lines, read without the agent's lock.
+            lines.extend(self.shared.store.status().await);
+            for line in lines {
+                // A reason or a room URI is not bounded.
+                self.numeric_cut("249", &[&line]);
+            }
+        }
+        self.numeric("219", &[&query, "End of STATS report"]);
+    }
+
+    /// INFO: what this agent is, for someone who found it with a stock
+    /// client.
+    ///
+    /// Modern §"INFO message" and RFC 2812 §5.2's 371 `:<string>` then 374
+    /// `:End of INFO list`. The discovery path for
+    /// someone who pointed a stock client at this and found a
+    /// server that is not one: what it is, what the nicks and
+    /// channels are, that only this user connects, and where the
+    /// commands IRC has no verb for live.
+    fn info(&mut self, line: &Line) {
+        let server = self.shared.server.clone();
+        if let Some(target) = line.param(0)
+            && !target.eq_ignore_ascii_case(&server)
+        {
+            self.numeric("402", &[target, "No such server"]);
+            return;
+        }
+        let lines = [
+            format!("mimid {VERSION}: an agent for IETF MIMI over MLS, not an IRC network."),
+            "Channels are MIMI rooms and nicks are the identities in them.".to_owned(),
+            "Only this user connects here, from as many clients as they like. Every other nick is a contact this agent renders, and cannot connect."
+                .to_owned(),
+            format!(
+                "What IRC has no verb for is at the {SERVICE_NICK} nick: /msg {SERVICE_NICK} help"
+            ),
+        ];
+        for text in &lines {
+            self.numeric("371", &[text]);
+        }
+        self.numeric("374", &["End of INFO list"]);
+    }
+
+    /// HELP: the service commands' help, whole or for one command.
+    ///
+    /// Modern §"HELP message": `HELP [<subject>]`, and a server
+    /// MUST reply either with a single 524 or with one 704, then
+    /// any number of 705, then one 706, where 704 "SHOULD be
+    /// some sort of title". All three numerics are Modern's and
+    /// appear in no RFC, so a reader checking them against RFC
+    /// 2812 will not find them.
+    ///
+    /// The subject is a service command. Those are what this
+    /// agent has to document: IRC's own verbs a client already
+    /// explains, and nothing else would lead someone who typed
+    /// /help to a service surface of twenty-odd commands they
+    /// had no way to discover. The text is `crate::service`'s
+    /// HELP, so `/help` and `/msg *mimid help` cannot drift.
+    fn help(&mut self, line: &Line) {
+        let subject = line.param(0).unwrap_or("").to_owned();
+        let whole = subject.is_empty() || subject.eq_ignore_ascii_case(SERVICE_NICK);
+        let mut taking = false;
+        let shown: Vec<&str> = if whole {
+            crate::service::HELP.to_vec()
+        } else {
+            crate::service::HELP
+                .iter()
+                .filter(|text| {
+                    match text.len() - text.trim_start().len() {
+                        // A command's own line, named by its
+                        // first word.
+                        2 => {
+                            taking = text
+                                .split_whitespace()
+                                .next()
+                                .is_some_and(|word| word.eq_ignore_ascii_case(&subject));
+                            taking
+                        }
+                        // Its continuation, indented deeper.
+                        deeper if deeper > 2 => taking,
+                        // A heading or prose, which ends a run.
+                        _ => {
+                            taking = false;
+                            false
+                        }
+                    }
+                })
+                .copied()
+                .collect()
+        };
+        let name = if subject.is_empty() {
+            SERVICE_NICK.to_owned()
+        } else {
+            subject
+        };
+        if shown.is_empty() {
+            self.numeric("524", &[&name, "No help available on this topic"]);
+        } else {
+            let title = if whole {
+                "mimid service commands".to_owned()
+            } else {
+                format!("the {name} service command")
+            };
+            self.numeric("704", &[&name, &title]);
+            for text in &shown {
+                self.numeric("705", &[&name, text]);
+            }
+            self.numeric("706", &[&name, "End of /HELP"]);
         }
     }
 

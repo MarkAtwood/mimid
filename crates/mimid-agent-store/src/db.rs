@@ -526,6 +526,13 @@ impl Database {
     /// [`FileError::OldSchema`] for a database of the single-user layout,
     /// which is left as it was, and [`FileError::Malformed`] for a later
     /// schema.
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`], which it reaches: with debug
+    /// assertions it aborts the process when called without a turn on a
+    /// thread that drives async tasks. Call it outside async code, or
+    /// inside [`WriteGate::with_turn`].
     pub fn open(path: &Path, tenant: &Tenant) -> Result<Self, FileError> {
         let user = tenant.user_id();
         mimid_agent_core::create_database_file(path).map_err(|source| FileError::Io {
@@ -1047,6 +1054,13 @@ impl Database {
     ///
     /// Those of `write_self_state`; nothing is then written, and
     /// `table` still holds its changes.
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`], which it reaches: with debug
+    /// assertions it aborts the process when called without a turn on a
+    /// thread that drives async tasks. Call it outside async code, or
+    /// inside [`WriteGate::with_turn`].
     pub fn save_self_state(&mut self, table: &mut SelfStateTable) -> Result<usize, FileError> {
         let path = self.path.clone();
         let database = |source| FileError::Database {

@@ -451,7 +451,7 @@ reject(
   const dup = Log.create({ path: 'dup', time: T(50), params: { updateKeys: [key('dup-u1').mk] }, devices: ['dup-d1'], docExtra: { x: 1 }, signer: key('dup-u1') });
   reject('duplicate-member', dup, 'profile', { text: dup.text().replace('"x":1', '"x":1,"x":1'), note: '§did:webvh Profile, Encoding: duplicate member names are rejected' });
 }
-reject('noncharacter', Log.create({ path: 'nonchar', time: T(51), params: { updateKeys: [key('nc-u1').mk] }, devices: ['nc-d1'], docExtra: { name: 'a￿b' }, signer: key('nc-u1') }), 'profile', {
+reject('noncharacter', Log.create({ path: 'nonchar', time: T(51), params: { updateKeys: [key('nc-u1').mk] }, devices: ['nc-d1'], docExtra: { name: 'a\uffffb' }, signer: key('nc-u1') }), 'profile', {
   note: 'RFC 7493 §2.1: no noncharacters',
 });
 reject('percent-encoded-idn', Log.create({ path: 'idn', domain: 'b%C3%BCcher.example', time: T(52), params: { updateKeys: [key('idn-u1').mk] }, devices: ['idn-d1'], signer: key('idn-u1') }), 'profile', {

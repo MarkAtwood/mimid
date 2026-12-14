@@ -22,8 +22,9 @@
 //!
 //! # Limitations
 //!
-//! - Retries happen only when the client syncs: an idle agent does not
-//!   retry.
+//! - Retries happen only when the store syncs: the daemon's sync loop
+//!   does so at least every `sync_interval`, with or without a client,
+//!   but an embedder that runs no sync loop retries only when it syncs.
 //! - At most [`MAX_PENDING`] are kept; past that a failed fetch is given
 //!   up at once.
 //! - A retried attachment is appended to its Message's `attachments`, so

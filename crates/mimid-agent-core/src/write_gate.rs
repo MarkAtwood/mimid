@@ -367,11 +367,12 @@ impl WriteGate {
     ///
     /// # Panics
     ///
-    /// Not as such: in a build with debug assertions, when the turn is
-    /// not already held and the thread drives async tasks (a tokio
-    /// worker, or `block_on`'s thread), where waiting would stall every
-    /// task on it, it aborts the process, so a write path that missed its
-    /// [`WriteGate::turn`] fails its tests rather than hanging them.
+    /// Does not panic, but aborts the process, in a build with debug
+    /// assertions, when the turn is not already held and the thread
+    /// drives async tasks (a tokio worker, or `block_on`'s thread), where
+    /// waiting would stall every task on it, so a write path that missed
+    /// its [`WriteGate::turn`] fails its tests rather than hanging them.
+    /// In a release build it blocks that thread instead.
     #[must_use = "the turn is let go when it is dropped"]
     #[track_caller]
     pub fn enter(self: &Arc<Self>) -> Turn {

@@ -18,5 +18,5 @@
 #   draft-ietf-mls-extensions-10.txt  sha256 10ce29fb8d85a6cb80dc806bf58f26280a012c334c55be83b8d80018c8887b91
 #
 # Files:
-bbda5389d64b8a4a8de8ce5df8140553a9cb8ddd8d7d64031c1938ae2784dd3a  media_type_check.py
+689581d31611b3bee1e3f31597ec4003adc01cb43b89772f7729d66c31b0217c  media_type_check.py
 62511d27e3b449d5eb64e0db25934f7f13010727e302a411606a977240cfe0d2  media_type_check.out
