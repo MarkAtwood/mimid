@@ -17,6 +17,9 @@
 #   JMAP_CHAT_JS  the jmap-chat-js checkout   (/data/PROJECT/jmap-chat-js)
 #   REV           its revision to test        (7789c2b)
 #   WORK          scratch directory           (a new mktemp -d, removed)
+#       A WORK you name is kept: only what run.sh puts in it (app/, stdin,
+#       fixture.json) is removed at exit.
+#   KEEP=1        remove nothing at exit, to keep the app copy
 #   APP_PORT      the Vite dev server's port  (5173)
 #   PLAYWRIGHT_BROWSERS_PATH  where Playwright's Chromium is; to install
 #       one there: (cd $WORK/app && npx playwright install chromium)
@@ -30,7 +33,11 @@ APP_PORT=${APP_PORT:-5173}
 export APP_PORT
 if [ -z "${WORK:-}" ]; then
   WORK=$(mktemp -d)
+  CLEAN=("$WORK")
   trap 'rm -rf "$WORK"' EXIT
+else
+  # A caller's WORK may hold anything: remove only what this script made.
+  CLEAN=("$WORK/app" "$WORK/stdin" "$WORK/fixture.json")
 fi
 APP=$WORK/app
 
@@ -52,7 +59,7 @@ mkfifo "$WORK/stdin"
 FIXTURE_PID=$!
 exec 3>"$WORK/stdin"
 stop_fixture() { exec 3>&-; wait "$FIXTURE_PID" || true; }
-trap 'stop_fixture; [ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT
+trap 'stop_fixture; [ -n "${KEEP:-}" ] || rm -rf "${CLEAN[@]}"' EXIT
 for _ in $(seq 300); do
   [ -s "$WORK/fixture.json" ] && break
   kill -0 "$FIXTURE_PID" 2>/dev/null || { echo "fixture died" >&2; exit 1; }

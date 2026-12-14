@@ -3,6 +3,10 @@ Not run in CI: it needs node, npm and a jmap-chat-js checkout.
 
   tools/acceptance/jmap-chat-js/run.sh
 
+A WORK you name survives the run; run.sh removes only what it put there
+(app/, stdin, fixture.json), and KEEP=1 keeps those too. run_test.sh
+checks that offline, with stubs for git, npm, cargo and the fixture.
+
 run.sh copies the committed jmap-chat-js tree (git archive) to a scratch
 directory, runs npm ci there, starts mimid-agent's acceptance_fixture
 example (one in-process mimid server, alice's and bob's daemons, with
