@@ -119,7 +119,8 @@ mod verified {
     use crate::memory::{self, Built};
 
     /// A `did_webvh` credential whose log and witness file verified under
-    /// §Log Verification. Only [`crate::verify_credential`] builds one.
+    /// §Log Verification. Only [`crate::verify_credential`] and
+    /// [`crate::verify_credential_from`] build one.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct VerifiedLog {
         pub(super) scid: String,

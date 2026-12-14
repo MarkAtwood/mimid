@@ -31,9 +31,11 @@
 //!
 //! # Limitations
 //!
-//! - [`MAX_CATCH_UP_ENTRIES`] caps what one answer decodes, so a
-//!   follower behind by more than that asks again from the last sequence
-//!   it got. `CatchUpResponse::Served`'s `highest_sequence` is how it knows to.
+//! - [`MAX_CATCH_UP_ENTRIES`] caps what one answer decodes, and mimid's
+//!   hub also pages an answer by size (`docs/design/mimi-catchup.md` §5),
+//!   so a follower behind by more than one answer carries asks again from
+//!   the last sequence it got. [`CatchUpResult::Success`]'s
+//!   `highest_sequence` is how it knows to.
 //! - An answer says nothing about which sequences are MISSING from it. A
 //!   hub bounds what it serves by retention (§6) and by the requester's
 //!   own participation (§8), so a gap in the returned sequences is
@@ -54,8 +56,10 @@ use crate::notify::FanoutMessage;
 pub const CATCH_UP_LIMIT: u32 = 256;
 
 /// The most entries a [`CatchUpResponse`] decodes, which is
-/// [`CATCH_UP_LIMIT`]: an answer longer than mimid would ever ask for is
-/// refused rather than buffered.
+/// [`CATCH_UP_LIMIT`]: [`CatchUpResponse::decode`] refuses an answer
+/// longer than mimid would ever ask for. It does so after parsing, so such
+/// an answer is buffered up to the caller's body limit first; calling
+/// `tls_deserialize` directly checks no count at all.
 ///
 /// INVENTED, NOT FROM SPEC.
 pub const MAX_CATCH_UP_ENTRIES: usize = CATCH_UP_LIMIT as usize;
@@ -391,8 +395,14 @@ impl CatchUpResponse {
         self.tls_serialize_detached()
     }
 
-    /// Whether the follower is caught up: the hub has nothing after what
-    /// this answer's last entry carries.
+    /// Whether asking again, from this answer's last entry, can give no
+    /// more: a successful answer whose last entry reaches its
+    /// `highest_sequence`, or that has no entries, whatever its
+    /// `highest_sequence`; and every refusal ([`CatchUpResult::OutOfWindow`],
+    /// [`CatchUpResult::NotAuthorized`], [`CatchUpResult::NoSuchRoom`]).
+    ///
+    /// It does not say the follower holds everything: check the response
+    /// code first, since an out-of-window refusal means fanout was lost.
     #[must_use]
     pub fn caught_up(&self) -> bool {
         match &self.result {

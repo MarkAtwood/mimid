@@ -131,7 +131,8 @@ impl Deserialize for GroupInfoOption {
 /// `proposalOrCommit.content.content_type`.
 ///
 /// `proposalOrCommit` and every entry of `more_proposals` must be a
-/// PublicMessage; `proposalOrCommit` must carry a commit for
+/// PublicMessage or a SemiPrivateMessage (protocol-07 §5.3; bead
+/// mimid-1wgh.4.79.13); `proposalOrCommit` must carry a commit for
 /// [`HandshakeBundle::Commit`] and a proposal for
 /// [`HandshakeBundle::Proposal`], and `more_proposals` only proposals
 /// (decision mimid-1wgh.5.51). Decoding rejects anything else, and so does
@@ -140,8 +141,8 @@ impl Deserialize for GroupInfoOption {
 pub enum HandshakeBundle {
     /// `case commit`.
     Commit {
-        /// `MLSMessage proposalOrCommit`: a PublicMessage carrying a
-        /// commit.
+        /// `MLSMessage proposalOrCommit`: a PublicMessage or a
+        /// SemiPrivateMessage carrying a commit.
         proposal_or_commit: MLSMessage,
         /// `optional<Welcome> welcome`, without the ratchet_tree extension.
         welcome: Option<Welcome>,
@@ -152,10 +153,11 @@ pub enum HandshakeBundle {
     },
     /// `case proposal`.
     Proposal {
-        /// `MLSMessage proposalOrCommit`: a PublicMessage carrying a
-        /// proposal.
+        /// `MLSMessage proposalOrCommit`: a PublicMessage or a
+        /// SemiPrivateMessage carrying a proposal.
         proposal_or_commit: MLSMessage,
-        /// `MLSMessage moreProposals<V>`: further PublicMessage proposals.
+        /// `MLSMessage moreProposals<V>`: further proposals, each a
+        /// PublicMessage or a SemiPrivateMessage.
         /// May be empty (decision mimid-1wgh.5.49).
         more_proposals: Vec<MLSMessage>,
     },

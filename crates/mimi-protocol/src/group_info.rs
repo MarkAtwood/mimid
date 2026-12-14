@@ -236,8 +236,8 @@ pub enum GroupInfoCode {
 /// `PendingProposal` (protocol-07 §5.6): a proposal the hub accepted
 /// during the current epoch.
 ///
-/// `proposal` must be a PublicMessage carrying a proposal, as for
-/// `moreProposals` (decision mimid-1wgh.5.54). Decoding
+/// `proposal` must be a PublicMessage or a SemiPrivateMessage carrying a
+/// proposal, as for `moreProposals` (decision mimid-1wgh.5.54). Decoding
 /// rejects anything else, and so does encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, TlsSize)]
 pub struct PendingProposal {

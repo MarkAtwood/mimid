@@ -855,4 +855,42 @@ fn a_semiprivate_message_built_as_a_sender_reads_back() {
         )
         .expect_err("a wrong GroupContext must be refused");
     assert!(matches!(err, UnsealError::ContentHashMismatch), "{err:?}");
+
+    // Oracle (semiprivatemessage-08 §3.1): the sealed keys must hash to
+    // the frame's partial_context_hash. Keys with another nonce, sealed
+    // under this frame's context so that they still open, are refused.
+    let other_keys = PerMessageKeyAndNonces {
+        nonce: vec![0x33; 12].into(),
+        ..keys
+    };
+    let resealed = label::encrypt_with_label(
+        &receiver_public,
+        RECEIVER_LABEL,
+        &context.tls_serialize_detached().unwrap(),
+        &other_keys.tls_serialize_detached().unwrap(),
+    )
+    .expect("seals");
+    let mut other_entry_wire = VLBytes::new(reference.clone())
+        .tls_serialize_detached()
+        .unwrap();
+    other_entry_wire.extend(
+        VLBytes::new(resealed.kem_output)
+            .tls_serialize_detached()
+            .unwrap(),
+    );
+    other_entry_wire.extend(
+        VLBytes::new(resealed.ciphertext)
+            .tls_serialize_detached()
+            .unwrap(),
+    );
+    let other_entry =
+        KeyForExternalReceiver::tls_deserialize_exact(&other_entry_wire).expect("an entry");
+    let mismatched = SemiPrivateMessage {
+        keys_for_external_receivers: vec![other_entry],
+        ..message
+    };
+    let err = mismatched
+        .unseal_keys(&reference, &receiver_private)
+        .expect_err("keys that do not match the context hash must be refused");
+    assert!(matches!(err, UnsealError::ContextHashMismatch), "{err:?}");
 }

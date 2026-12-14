@@ -92,7 +92,8 @@ pub enum PolicyError {
     /// Two roles have the same `role_index` (§3).
     #[error("role_index {0} is defined more than once")]
     DuplicateRoleIndex(u32),
-    /// A role refers to a non-zero `role_index` that no role defines.
+    /// A role refers to a `role_index` other than 0 (no role) and 1 (the
+    /// banned role) that no role defines.
     #[error("role {role_index} refers to undefined role_index {referenced}")]
     UndefinedRoleIndex {
         /// The role holding the reference.

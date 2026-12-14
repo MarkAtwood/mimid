@@ -35,9 +35,11 @@
 //!   `canSendMLSReinitProposal` (decisions mimid-1wgh.3.10,
 //!   mimid-1wgh.6.2). [`RoleData::authorize_capability`] only checks that
 //!   a role holds a capability; mapping a commit to the capabilities it
-//!   needs is the hub's job. The §8.2 metadata capabilities are not
-//!   enforced in v1. Every other capability is decoded and carried but
-//!   never evaluated here; most can only be enforced by clients (§8.3).
+//!   needs is the hub's job. The hub also enforces the §8.2 metadata
+//!   capabilities, one for each `room_metadata` field a Commit changes
+//!   (decision mimid-1wgh.64). Every other capability is decoded and
+//!   carried but never evaluated here; most can only be enforced by
+//!   clients (§8.3).
 //! - [`RoleData::authorize`] judges one [`MembershipAction`] at a time from
 //!   role indexes the caller supplies. The caller (the hub) maps MLS
 //!   proposals to actions, decides self versus other, looks up current
@@ -47,8 +49,9 @@
 //!   removed or banned user must all be removed, and adding clients is
 //!   only authorized together with the participant addition (§8.1.1,
 //!   §8.1.3). The §5 rules on `max_clients`, `max_users` and
-//!   `multi_device` are not checked here or anywhere else in mimid
-//!   (room-policy-04 §5; decision mimid-1wgh.3.50). The §5 rule that
+//!   `multi_device` are not checked here (decision mimid-1wgh.3.50) but
+//!   by mimid-server's hub, on the room a Commit leaves (decision
+//!   mimid-1wgh.6.41). The §5 rule that
 //!   "ordinary users cannot leave or be removed" from a fixed-membership
 //!   room is not checked here either, but it is enforced: by
 //!   mimid-server's hub, which refuses a Commit that takes a participant
