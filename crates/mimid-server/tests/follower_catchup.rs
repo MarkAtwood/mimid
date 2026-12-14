@@ -504,6 +504,41 @@ async fn a_probe_finds_a_tail_no_jump_would_reveal() {
     );
 }
 
+/// A probe told there is more asks again from the last entry it got,
+/// until the hub says it is caught up (bead mimid-hehk.49: a hub pages
+/// a long tail by size). Before the fix it took one page and left the
+/// rest for the next probe.
+///
+/// Oracle: the scripted pages, served(3) carrying 2 and then 3, and the
+/// requests the hub saw.
+#[tokio::test]
+async fn a_probe_follows_the_pages_to_the_end() {
+    // Popped from the end: the first page is last.
+    let hub = MockHub::start(
+        true,
+        vec![
+            CatchUpResponse::served(3, vec![entry(3, &commit_fanout(T3, COMMIT_CAROL))]),
+            CatchUpResponse::served(3, vec![entry(2, &application_fanout(T2, APPLICATION_2))]),
+        ],
+    )
+    .await;
+    let p = follower_of(&hub).await;
+    p.follower
+        .accept_fanout_at(
+            ROOM,
+            &domain_of("a.example"),
+            &application_fanout(T1, APPLICATION_1),
+            1,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(p.follower.probe(ROOM, 1).await.unwrap(), 2, "both pages");
+    assert_eq!(hub.asked(), vec![1, 2], "the second from the first's last");
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (3, None));
+}
+
 /// A probe asks nothing for a room whose highest is 0.
 ///
 /// This is the trap in the design: 0 is what a hub that does not number

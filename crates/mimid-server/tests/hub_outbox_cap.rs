@@ -137,7 +137,7 @@ fn depth<'a>(depths: &'a [OutboxDepth], domain: &str) -> &'a OutboxDepth {
 /// The fanout sequences kept for catch-up for `domain`.
 async fn kept(store: &Store, domain: &str) -> Vec<u64> {
     store
-        .fanout_since(ROOM_ID, domain, 0, 100)
+        .fanout_since(ROOM_ID, domain, 0, 100, usize::MAX, 0)
         .await
         .unwrap()
         .into_iter()

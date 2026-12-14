@@ -186,10 +186,14 @@ impl Endpoint {
     }
 
     /// The longest response body read: [`MAX_ASSET_LEN`] for an asset,
-    /// [`MAX_BODY_LEN`] for every other (decision mimid-1wgh.6.67).
+    /// [`MAX_BODY_LEN`] with one catch-up entry's framing for catchUp,
+    /// whose hub may serve one fanout as large as `/notify` takes alone
+    /// (bead mimid-hehk.49), and [`MAX_BODY_LEN`] for every other
+    /// (decision mimid-1wgh.6.67).
     fn response_limit(self) -> usize {
         match self {
             Self::ProxyDownload => MAX_ASSET_LEN,
+            Self::CatchUp => crate::hub::MAX_CATCH_UP_RESPONSE_LEN,
             _ => MAX_BODY_LEN,
         }
     }

@@ -24,7 +24,7 @@ mod submit;
 
 use common::*;
 use mimi_protocol::tls_codec::Serialize;
-use mimi_protocol::{CatchUpRequest, CatchUpResponse, CatchUpResult};
+use mimi_protocol::{CatchUpRequest, CatchUpResponse, CatchUpResult, FanoutEvent};
 
 /// The `highestSequence` of a successful answer.
 fn highest(response: &CatchUpResponse) -> u64 {
@@ -36,6 +36,7 @@ fn highest(response: &CatchUpResponse) -> u64 {
     }
 }
 use mimid_server::config::Domain;
+use mimid_server::http::MAX_BODY_LEN;
 use mimid_server::hub::{Hub, HubError};
 use mimid_server::store::Store;
 use submit::*;
@@ -58,18 +59,33 @@ fn ask(sequence: u64, limit: u32) -> Vec<u8> {
 /// A hub hosting ROOM_ID with `count` accepted messages, each fanned out
 /// to a.example (alice's own, the origin) and b.example (bob's).
 async fn hub_with_messages(dir: &tempfile::TempDir, count: usize) -> (Store, Hub) {
+    let (store, hub, _) = hub_with_messages_of(dir, count, 0).await;
+    (store, hub)
+}
+
+/// As [`hub_with_messages`], each message's plaintext padded to `size`
+/// octets, and the MLS messages alice sent, in order.
+async fn hub_with_messages_of(
+    dir: &tempfile::TempDir,
+    count: usize,
+    size: usize,
+) -> (Store, Hub, Vec<Vec<u8>>) {
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_stepping_hub(&path, START_MS).await;
     let mut alice = create_room(&hub, ROOM_ID, b"group-catchup").await;
+    let mut sent = Vec::with_capacity(count);
     for i in 0..count {
         let salt = [u8::try_from(i).unwrap(); 16];
-        let (message, _) = alice.franked(format!("m{i}").as_bytes(), &salt);
+        let mut data = format!("m{i}").into_bytes();
+        data.resize(size.max(data.len()), b'.');
+        let (message, _) = alice.franked(&data, &salt);
         let request = submit_request(&message, ALICE);
         hub.submit_message(ROOM_ID, &from("a.example"), &request)
             .await
             .unwrap();
+        sent.push(message);
     }
-    (store, hub)
+    (store, hub, sent)
 }
 
 fn answer(body: &[u8]) -> CatchUpResponse {
@@ -140,6 +156,92 @@ async fn the_limit_is_honoured_and_the_answer_says_there_is_more() {
         one.entries()[0].sequence,
         highest(&one)
     );
+}
+
+/// A backlog far larger than one answer may be is served in pages, each
+/// within the body limit a mimid peer reads (`MAX_BODY_LEN`), and the
+/// follower asking on from each page's last sequence gets all of it
+/// (bead mimid-hehk.49). Before the fix the hub answered the whole
+/// backlog at once, an answer the requester refuses to read, so every
+/// retry failed the same way and the backlog was never recovered.
+///
+/// Oracle: the MLS messages alice sent, each found exactly once and in
+/// order in the pages, compared byte for byte.
+#[tokio::test]
+async fn a_backlog_over_the_body_limit_is_served_in_pages_that_fit() {
+    const MESSAGE: usize = 1 << 20;
+    const COUNT: usize = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, hub, sent) = hub_with_messages_of(&dir, COUNT, MESSAGE).await;
+    // The backlog is well over one answer.
+    const { assert!(COUNT * MESSAGE > 2 * MAX_BODY_LEN) };
+
+    let mut from_seq = 0;
+    let mut pages = 0;
+    let mut served = Vec::new();
+    loop {
+        let body = hub
+            .catch_up(ROOM_ID, &from("b.example"), &ask(from_seq, 256))
+            .await
+            .unwrap();
+        assert!(
+            body.len() <= MAX_BODY_LEN,
+            "page {pages} is {} octets, past the {MAX_BODY_LEN} a peer reads",
+            body.len()
+        );
+        let page = answer(&body);
+        pages += 1;
+        let last = page.entries().last().expect("a page serves something");
+        assert!(last.sequence > from_seq, "each page moves on");
+        from_seq = last.sequence;
+        served.extend(page.entries().iter().map(|entry| entry.message.clone()));
+        if page.caught_up() {
+            break;
+        }
+    }
+    assert!(pages > 2, "it took several pages: {pages}");
+    let applications: Vec<Vec<u8>> = served
+        .iter()
+        .filter_map(|message| match &message.event {
+            FanoutEvent::Application { message, .. } => Some(message.as_bytes().to_vec()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        applications, sent,
+        "every message alice sent, once each, in order"
+    );
+}
+
+/// A fanout larger than the byte bound is still served, alone, so a
+/// follower paging through always moves on rather than being answered
+/// nothing forever (bead mimid-hehk.49).
+#[tokio::test]
+async fn a_fanout_over_the_byte_bound_is_served_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _hub) = hub_with_messages(&dir, 3).await;
+    let all = store
+        .fanout_since(ROOM_ID, "b.example", 0, 256, usize::MAX, 0)
+        .await
+        .unwrap();
+    assert!(all.len() > 1);
+    let one = store
+        .fanout_since(ROOM_ID, "b.example", 0, 256, 1, 8)
+        .await
+        .unwrap();
+    assert_eq!(one, all[..1], "the first, alone");
+    // Room for exactly the first two, each counted with its framing.
+    let two = all[0].1.len() + all[1].1.len() + 16;
+    let page = store
+        .fanout_since(ROOM_ID, "b.example", 0, 256, two, 8)
+        .await
+        .unwrap();
+    assert_eq!(page, all[..2], "as many as fit, at the boundary");
+    let short = store
+        .fanout_since(ROOM_ID, "b.example", 0, 256, two - 1, 8)
+        .await
+        .unwrap();
+    assert_eq!(short, all[..1], "one octet short of two is one");
 }
 
 /// Oracle: §5.1, the MUST. A request reaching before what the hub holds
@@ -290,7 +392,7 @@ async fn a_served_fanout_is_byte_identical_to_what_was_delivered() {
     assert!(!served.entries().is_empty());
     for entry in served.entries() {
         let delivered = store
-            .fanout_since(ROOM_ID, "b.example", entry.sequence - 1, 1)
+            .fanout_since(ROOM_ID, "b.example", entry.sequence - 1, 1, usize::MAX, 0)
             .await
             .unwrap();
         let (sequence, bytes) = delivered.first().expect("the stored fanout");

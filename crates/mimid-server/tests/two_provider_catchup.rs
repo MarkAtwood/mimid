@@ -36,6 +36,7 @@ use common::{ALICE, GroupSpec, ROOM_ID, build_group, capture_logs};
 use mimi_mls::tls_codec::Deserialize;
 use mimi_protocol::FanoutMessage;
 use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::http::MAX_BODY_LEN;
 use mimid_server::hub::SystemClock;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::peer::PeerClient;
@@ -352,6 +353,118 @@ async fn a_fanout_shed_at_the_cap_is_recovered_by_catch_up() {
         .collect();
     held.sort_by_key(timestamp_of);
     assert_eq!(held, bodies, "the shed fanout arrived, once, by catch-up");
+}
+
+/// A FanoutMessage `case application` stamped `n` whose MLSMessage
+/// carries `len` octets of ciphertext, assembled by hand: catch-up moves
+/// these bytes and never decrypts them.
+///
+/// - `uint64 timestamp` = n (protocol-07 §5.5)
+/// - MLSMessage (RFC 9420 §6): `version` mls10 0x0001, `wire_format`
+///   mls_private_message 0x0002, then PrivateMessage (§6.3):
+///   `group_id<V>` 0x01 n, `epoch` 1, `content_type` application 0x01,
+///   `authenticated_data<V>` empty 0x00, `encrypted_sender_data<V>`
+///   0x01 n, `ciphertext<V>` with a four-octet varint length (§2.1.2:
+///   0b10 then 30 bits) and `len` octets of n
+/// - `optional<Frank>` absent, 0x00 (decision mimid-1wgh.5.21)
+fn large_body(n: u8, len: usize) -> Vec<u8> {
+    let mut body = u64::from(n).to_be_bytes().to_vec();
+    body.extend([0x00, 0x01, 0x00, 0x02, 0x01, n]);
+    body.extend(1u64.to_be_bytes());
+    body.extend([0x01, 0x00, 0x01, n]);
+    body.extend((0x8000_0000 | u32::try_from(len).unwrap()).to_be_bytes());
+    body.resize(body.len() + len, n);
+    body.push(0x00);
+    FanoutMessage::tls_deserialize_exact(body.as_slice()).expect("a fanout");
+    body
+}
+
+/// A backlog several times what one HTTP answer may carry is recovered
+/// whole over a real `catchUp` (bead mimid-hehk.49). Before the fix the
+/// hub answered it all at once, the follower refused the answer as too
+/// large, and the gap stayed for good: every retry asked the same
+/// question and got the same answer.
+///
+/// Oracle: the bodies the test handed the hub, against what the
+/// follower's log holds after the one fill the revealing delivery
+/// starts.
+#[tokio::test]
+async fn a_backlog_over_the_body_limit_is_recovered_whole() {
+    const MISSED: u8 = 12;
+    capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub_side = Provider::bind("a.example", dir.path()).await;
+    let mut follower_side = Provider::bind("b.example", dir.path()).await;
+    hub_side.boot(&peers(&follower_side)).await;
+    follower_side.boot(&peers(&hub_side)).await;
+    let group = build_group(&GroupSpec::valid_for(&hub_side.stack().hub), b"big-room");
+    hub_side
+        .stack()
+        .hub
+        .create_room(ROOM_ID, ALICE, &group.group_info, &group.ratchet_tree)
+        .await
+        .unwrap();
+    let store = hub_side.stack().store.clone();
+    let to = follower_side.domain.clone();
+
+    let mut bodies = vec![body(1)];
+    accept(&store, &to, &bodies[0], 1).await;
+    worker(&hub_side, &store, &follower_side)
+        .deliver_due()
+        .await
+        .unwrap();
+    wait_until_whole(&follower_side, 1).await;
+
+    // Missed while b.example is down, then given up on by the hub.
+    follower_side.stop().await;
+    for n in 2..2 + MISSED {
+        let large = large_body(n, 1 << 20);
+        accept(&store, &to, &large, n).await;
+        bodies.push(large);
+    }
+    let missed: usize = bodies[1..].iter().map(Vec::len).sum();
+    assert!(missed > 2 * MAX_BODY_LEN, "{missed} octets missed");
+    let db = update::connect(&hub_side.path).await;
+    sqlx::query("DELETE FROM outbox WHERE domain = ?")
+        .bind(to.as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    follower_side.boot(&peers(&hub_side)).await;
+
+    // The next fanout reveals the gap; the follower announces the gap
+    // when it records it and again when the fill it starts has ended.
+    let last = 2 + MISSED;
+    bodies.push(body(last));
+    let mut positions = follower_side.follower().subscribe_positions();
+    accept(&store, &to, &bodies[usize::from(last) - 1], last).await;
+    worker(&hub_side, &store, &follower_side)
+        .deliver_due()
+        .await
+        .unwrap();
+    positions.recv().await.unwrap();
+    positions.recv().await.unwrap();
+    let at = follower_side
+        .stack()
+        .store
+        .follower_position(ROOM_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (at.highest, at.gap_from),
+        (u64::from(last), None),
+        "the one fill recovered the whole backlog"
+    );
+    let mut held: Vec<Vec<u8>> = follower_side
+        .raw_log(ROOM_ID)
+        .await
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .collect();
+    held.sort_by_key(timestamp_of);
+    assert!(held == bodies, "every fanout held, once each");
 }
 
 /// The hub timestamp of a stored fanout, which is the order the hub
