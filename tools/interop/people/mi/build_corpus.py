@@ -545,6 +545,50 @@ def slug(s, n=60):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:n] or "no-subject"
 
 
+def build_list(m, name, folder, out, st, report):
+    """Fetch one list's new messages; reaching its cap ends this list only."""
+    typ, data = m.select(f'"{folder}"', readonly=True)
+    if typ != "OK":
+        report.say(f"lists: {folder}: {data}")
+        return
+    validity = m.response("UIDVALIDITY")[1][0].decode()
+    dest = os.path.join(out, "corpus", "lists", name)
+    if st.get("uidvalidity") != validity:
+        st.clear()
+        st["uidvalidity"] = validity
+        shutil.rmtree(dest, ignore_errors=True)
+    last = int(st.get("last_uid", 0))
+    typ, data = m.uid("SEARCH", None, "SINCE", LIST_SINCE)
+    uids = [int(u) for u in data[0].split() if int(u) > last]
+    size = dir_stats(dest)[1] if os.path.isdir(dest) else 0
+    cap = SOURCE_CAPS["lists"] // len(LISTS)
+    got = 0
+    for i in range(0, len(uids), 50):
+        batch = uids[i:i + 50]
+        typ, data = m.uid("FETCH", ",".join(map(str, batch)), "(UID BODY.PEEK[])")
+        for item in data:
+            if not isinstance(item, tuple):
+                continue
+            uid = int(re.search(rb"UID (\d+)", item[0]).group(1))
+            msg = email.message_from_bytes(item[1], policy=email.policy.default)
+            who = email.utils.parseaddr(decode_header(msg.get("From", "")))[0] or "(no name)"
+            subject = decode_header(msg.get("Subject", "")).replace("\n", " ")
+            try:
+                day = email.utils.parsedate_to_datetime(str(msg.get("Date"))).strftime("%Y-%m-%d")
+            except Exception:
+                day = "0000-00-00"
+            text = scrub(f"{name}@ietf.org list message\nFrom: {who}\nDate: {msg.get('Date', '')}\n"
+                         f"Subject: {subject}\n\n{trim_mail(body_text(msg))}\n")
+            if size + len(text) > cap:
+                report.say(f"lists: {name} reached its cap at UID {uid}")
+                return
+            write(os.path.join(dest, day[:4], f"{day}-{uid}-{slug(subject)}.txt"), text)
+            size += len(text)
+            got += 1
+            st["last_uid"] = max(int(st.get("last_uid", 0)), uid)
+    report.say(f"lists: {name}: {got} new messages (to UID {st.get('last_uid')})")
+
+
 def build_lists(out, state, report):
     password = os.environ.get("IETF_IMAP_PASSWORD")
     if not password:
@@ -555,47 +599,7 @@ def build_lists(out, state, report):
     m.login(IMAP_USER, password)
     try:
         for name, folder in LISTS.items():
-            st = lstate.setdefault(name, {})
-            typ, data = m.select(f'"{folder}"', readonly=True)
-            if typ != "OK":
-                report.say(f"lists: {folder}: {data}")
-                continue
-            validity = m.response("UIDVALIDITY")[1][0].decode()
-            dest = os.path.join(out, "corpus", "lists", name)
-            if st.get("uidvalidity") != validity:
-                st.clear()
-                st["uidvalidity"] = validity
-                shutil.rmtree(dest, ignore_errors=True)
-            last = int(st.get("last_uid", 0))
-            typ, data = m.uid("SEARCH", None, "SINCE", LIST_SINCE)
-            uids = [int(u) for u in data[0].split() if int(u) > last]
-            size = dir_stats(dest)[1] if os.path.isdir(dest) else 0
-            cap = SOURCE_CAPS["lists"] // len(LISTS)
-            got = 0
-            for i in range(0, len(uids), 50):
-                batch = uids[i:i + 50]
-                typ, data = m.uid("FETCH", ",".join(map(str, batch)), "(UID BODY.PEEK[])")
-                for item in data:
-                    if not isinstance(item, tuple):
-                        continue
-                    uid = int(re.search(rb"UID (\d+)", item[0]).group(1))
-                    msg = email.message_from_bytes(item[1], policy=email.policy.default)
-                    who = email.utils.parseaddr(decode_header(msg.get("From", "")))[0] or "(no name)"
-                    subject = decode_header(msg.get("Subject", "")).replace("\n", " ")
-                    try:
-                        day = email.utils.parsedate_to_datetime(str(msg.get("Date"))).strftime("%Y-%m-%d")
-                    except Exception:
-                        day = "0000-00-00"
-                    text = scrub(f"{name}@ietf.org list message\nFrom: {who}\nDate: {msg.get('Date', '')}\n"
-                                 f"Subject: {subject}\n\n{trim_mail(body_text(msg))}\n")
-                    if size + len(text) > cap:
-                        report.say(f"lists: {name} reached its cap at UID {uid}")
-                        return
-                    write(os.path.join(dest, day[:4], f"{day}-{uid}-{slug(subject)}.txt"), text)
-                    size += len(text)
-                    got += 1
-                    st["last_uid"] = max(int(st.get("last_uid", 0)), uid)
-            report.say(f"lists: {name}: {got} new messages (to UID {st.get('last_uid')})")
+            build_list(m, name, folder, out, lstate.setdefault(name, {}), report)
     finally:
         m.logout()
 

@@ -30,6 +30,9 @@
 # reads. So the wait for a federated invite is the fanout crossing the
 # two providers, not this interval, and lowering it further buys little.
 set -euo pipefail
+# server.toml carries the provider's local_token, which makes users and
+# mints their tokens: nothing under $DIR is for other local users.
+umask 077
 
 DIR=${DIR:-/var/tmp/mimid-people}
 A_DOMAIN=${A_DOMAIN:-a.example}
@@ -135,8 +138,16 @@ wait_for_port() {
 
 start_provider() {
   local side=$1 peer=${2:-}
-  # A later `up` beside a running provider leaves it be.
-  if [ -f "$DIR/$side/pid" ] && kill -0 "$(cat "$DIR/$side/pid")" 2>/dev/null; then return 0; fi
+  # A later `up` beside a running provider leaves it be. It reads its
+  # configuration only at start, so a peer it was started without is
+  # not added now: say so rather than leave the room half federated.
+  if [ -f "$DIR/$side/pid" ] && kill -0 "$(cat "$DIR/$side/pid")" 2>/dev/null; then
+    if [ -n "$peer" ] && ! grep -qF '[peers]' "$(config_of "$side")"; then
+      say "provider $(domain_of "$side") is running without $(domain_of "$peer") as a peer;"
+      say "  ./people.sh down, then up again, to list each in the other's [peers]"
+    fi
+    return 0
+  fi
   write_server_config "$side" "$peer"
   say "starting provider $(domain_of "$side") on 127.0.0.1:$(port_of "$side")"
   "$BIN/mimid" "$(config_of "$side")" > "$DIR/$side/log" 2>&1 &

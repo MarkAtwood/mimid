@@ -49,7 +49,6 @@ sha2.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-base64 = "=0.22.1"
 mimi-content = { path = "../mimi-content" }
 mimi-mls = { path = "../mimi-mls" }
 mimi-protocol = { path = "../mimi-protocol" }
