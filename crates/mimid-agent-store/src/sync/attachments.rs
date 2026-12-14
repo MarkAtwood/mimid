@@ -21,8 +21,8 @@
 //!   (one deleted, or a room deleted, between the phases) leaves its blob
 //!   unreferenced in the blob store until the sweep, an hour after the
 //!   fetch at the earliest ([`crate::Store::sweep_blobs`]); a retry that
-//!   arrives after its message was deleted has its blob deleted after the
-//!   save (bead mimid-hehk.291). A blob fetched is named by
+//!   arrives after its message was deleted or retracted has its blob
+//!   deleted after the save (beads mimid-hehk.291, mimid-hehk.23). A blob fetched is named by
 //!   no saved record until the round's save, and is held as in use
 //!   (`Store::blobs_in_use`) until a save that writes its records has
 //!   succeeded, so neither a chat's deletion, an expiry nor an upload's
@@ -250,8 +250,10 @@ impl Store {
     /// Runs without the agent's lock (bead mimid-1wgh.177.1.40, plan C1):
     /// each fetch goes through the provider handle, and what it brings is
     /// recorded under the state lock against the records as they are
-    /// then, so a message deleted while the fetch was on its way stays
-    /// deleted, and an entry gone from the list meanwhile stays gone.
+    /// then: what a fetch brings is used only if its entry is still on
+    /// the list, so a message deleted or retracted while the fetch was on
+    /// its way stays without the file (bead mimid-hehk.23), and the file
+    /// goes after the save (`Store::drop_blobs`).
     pub(crate) async fn retry_attachments(
         &self,
         report: &mut SyncReport,
@@ -276,12 +278,24 @@ impl Store {
                 Some(part) => self.fetch_one(&room, &part).await,
             };
             let mut state = self.state();
+            // Gone from the list meanwhile (the message retracted or
+            // deleted, bead mimid-hehk.23): the outcome is dropped, a
+            // fetched file after the save (bead mimid-hehk.291).
+            let Some(index) = state.pending_attachments.iter().position(|p| *p == entry) else {
+                if let Ok(attachment) = outcome {
+                    self.drop_blobs(
+                        crate::store::blobs_of(std::slice::from_ref(&attachment)),
+                        std::time::SystemTime::now(),
+                    );
+                }
+                continue;
+            };
             // The entry leaves the list unless it is kept for another try.
             let mut keep = None;
             match outcome {
                 Ok(attachment) => {
-                    // None: the message was deleted meanwhile, and the
-                    // file goes after the save (bead mimid-hehk.291).
+                    // None: the message went without taking its entry,
+                    // and the file goes after the save.
                     if let Some(message) = state.messages.get_mut(&entry.message) {
                         message.attachments.push(attachment);
                         changes.push(Change::MessageChanged(entry.message.clone()));
@@ -308,13 +322,10 @@ impl Store {
                     .problems
                     .push(format!("{room}: attachment {number} given up: {e}")),
             }
-            let pending = &mut state.pending_attachments;
-            if let Some(index) = pending.iter().position(|p| *p == entry) {
-                match keep {
-                    Some(updated) => pending[index] = updated,
-                    None => {
-                        pending.remove(index);
-                    }
+            match keep {
+                Some(updated) => state.pending_attachments[index] = updated,
+                None => {
+                    state.pending_attachments.remove(index);
                 }
             }
         }

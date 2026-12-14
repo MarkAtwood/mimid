@@ -774,3 +774,46 @@ async fn a_sync_dropped_in_a_retry_still_publishes_what_it_fetched() {
         bob.changes_since(before)
     );
 }
+
+/// Bead mimid-hehk.23 (regression): a message retracted while a retry's
+/// fetch of its attachment is on its way stays retracted, without the
+/// file, and the fetched blob goes at the sync's save. Before, the
+/// retry found the retracted record still there and put the file on it
+/// for good: the blob counted as referenced and the IRC attachment list
+/// offered it.
+///
+/// Oracles: the record after the sync, and bob's blob store on disk.
+#[tokio::test]
+async fn a_message_retracted_while_a_retry_fetch_is_held_stays_without_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (_alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
+    let mine = bob.send(bob.new_key(), &room, "mine", &[]).await.unwrap();
+    pending_for(&bob, &uri, &mine.key, b"a file").await;
+
+    let mut held = bob.provider().hold_next(OpKind::FetchAsset);
+    let syncing = tokio::spawn({
+        let bob = Arc::clone(&bob);
+        async move { bob.sync().await }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        .await
+        .expect("the sync to fetch the attachment again");
+    tokio::time::timeout(ANSWERS_WITHIN, bob.retract(&mine.key))
+        .await
+        .expect("the retraction waited for the held retry")
+        .unwrap();
+    held.release();
+    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+        .await
+        .expect("the sync")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.attachments_retried, 0, "{:?}", report.problems);
+    let message = bob.state().messages[&mine.key].clone();
+    assert!(message.deleted.is_some_and(|d| d.for_all), "{message:?}");
+    assert!(message.attachments.is_empty(), "{:?}", message.attachments);
+    assert_eq!(bob.pending_attachments(), 0);
+    assert_eq!(blobs_on_disk(dir.path()), 0, "the fetched blob was kept");
+}
