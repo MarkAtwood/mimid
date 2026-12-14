@@ -17,7 +17,10 @@
 //!    mimid-1wgh.137). The provider probes a quiet connection on the pair
 //!    that connection stated, or on the pair the provider stated itself
 //!    for a client that stated neither, and closes it once two probes
-//!    have gone unanswered for its idle tolerance. A pair that leaves a
+//!    have gone unanswered for its idle tolerance. A write the client
+//!    has not taken within that idle tolerance closes it too: a client
+//!    that stops reading parks the provider's writes, not its probes
+//!    (docs/design/binary-live-stream.md §13.3; bead mimid-hehk.27). A pair that leaves a
 //!    prober no base period it may legally pace itself by is `Error`
 //!    `badKeepalive`.
 //! 3. Each request runs in its own task, so a slow hub holds up nothing
@@ -69,6 +72,15 @@
 //!   arrives ([`super::upgrade`]; bead mimid-hehk.300).
 //! - A request's task is not cancelled when the connection closes; its
 //!   answer is dropped.
+//! - A write's deadline, the idle tolerance, covers one whole frame, not
+//!   the progress made on it: a client whose link carries less than a
+//!   frame of up to [`MAX_MESSAGE_BYTES`] in that time is closed although
+//!   it is reading (about 140 kB/s at the deployed 120 seconds). A
+//!   deadline on bytes taken by the socket, through an I/O wrapper like
+//!   `HelloGuard`, would lift that.
+//! - A client that stops reading is not closed until a write has waited
+//!   out its idle tolerance; until then, its queued frames (up to
+//!   `OUT_BUFFER`) and the rows of a replay being sent stay in memory.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -87,11 +99,12 @@ use mimid_live::{
     ErrorMessage, Keepalive, KeyPackageEntry, MAX_MESSAGE_BYTES, MAX_OUTSTANDING,
     MAX_REQUEST_BYTES, Op, Position, ProviderHello, ProviderMessage, VERSION, code,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast::{
     self,
     error::{RecvError, TryRecvError},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -122,7 +135,7 @@ const READ_SLACK: usize = 1024;
 const OUT_BUFFER: usize = 64;
 
 /// The connection after the upgrade, its reads through the hello limit.
-type WebSocket = WebSocketStream<HelloGuard<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>>;
+type WebSocket<S> = WebSocketStream<HelloGuard<S>>;
 
 /// `GET /mimid/live`.
 pub(super) async fn get_live(State(state): State<StreamState>, mut request: Request) -> Response {
@@ -141,14 +154,23 @@ pub(super) async fn get_live(State(state): State<StreamState>, mut request: Requ
                 return;
             }
         };
-        let mut config = WebSocketConfig::default();
-        config.max_message_size = Some(MAX_MESSAGE_BYTES + READ_SLACK);
-        config.max_frame_size = Some(MAX_MESSAGE_BYTES + READ_SLACK);
-        let io = HelloGuard::new(hyper_util::rt::TokioIo::new(upgraded));
-        let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
-        connection(state, socket).await;
+        serve(state, hyper_util::rt::TokioIo::new(upgraded)).await;
     });
     upgrade::switching(accept)
+}
+
+/// Serves one live stream over `io`, an upgraded connection, until it
+/// ends.
+async fn serve<S>(state: StreamState, io: S)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MAX_MESSAGE_BYTES + READ_SLACK);
+    config.max_frame_size = Some(MAX_MESSAGE_BYTES + READ_SLACK);
+    let socket =
+        WebSocketStream::from_raw_socket(HelloGuard::new(io), Role::Server, Some(config)).await;
+    connection(state, socket).await;
 }
 
 /// What the writer task sends.
@@ -188,6 +210,15 @@ impl Sender {
         )
     }
 
+    /// Queues `out` without waiting; `false` only if the queue is full,
+    /// so that a client not reading what it has is not waited for.
+    fn queue(&self, out: Out) -> bool {
+        !matches!(
+            self.0.try_send(out),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
+    }
+
     /// Sends a connection-level `Error` with `code`, then closes.
     async fn fail(&self, code: &str) {
         self.error(ErrorMessage::new(None, code)).await;
@@ -195,55 +226,99 @@ impl Sender {
     }
 }
 
-async fn connection(state: StreamState, socket: WebSocket) {
+async fn connection<S>(state: StreamState, socket: WebSocket<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sink, mut source) = socket.split();
     let (out, mut queue) = mpsc::channel::<Out>(OUT_BUFFER);
-    let writer = tokio::spawn(async move {
+    // How long one write may wait for the client to read: the idle
+    // tolerance of the pair the connection is probed on, the provider's
+    // own until the hello names the client's. A client that reads
+    // nothing for as long as it undertook to stay unheard is treated as
+    // the keepalive treats one that answers nothing
+    // (draft-atwood-mimi-keepalive-00 §4.4; bead mimid-hehk.27). The
+    // writer then ends, the queue closes, and every send waiting on it,
+    // the connection's loop's among them, returns `false`.
+    let (write_within, writes) = watch::channel(state.0.live_keepalive.max_idle());
+    let mut writer = tokio::spawn(async move {
         while let Some(out) = queue.recv().await {
-            match out {
-                Out::Frame(bytes) => {
-                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                        break;
-                    }
-                }
-                Out::Ping => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
-                    }
-                }
-                Out::Close => {
-                    let _ = sink.send(Message::Close(None)).await;
-                    break;
+            let (message, last) = match out {
+                Out::Frame(bytes) => (Message::Binary(bytes.into()), false),
+                Out::Ping => (Message::Ping(Vec::new().into()), false),
+                Out::Close => (Message::Close(None), true),
+            };
+            let within = *writes.borrow();
+            match tokio::time::timeout(within, sink.send(message)).await {
+                Ok(Ok(())) if !last => {}
+                Ok(_) => break,
+                Err(_) => {
+                    tracing::debug!(
+                        "live stream closed: the client read nothing for its idle tolerance"
+                    );
+                    return;
                 }
             }
         }
-        let _ = sink.close().await;
+        let within = *writes.borrow();
+        let _ = tokio::time::timeout(within, sink.close()).await;
     });
     let sender = Sender(out);
+    let mut flush = true;
     if let Some(Opened {
         account,
         token,
         keepalive,
-        live,
+        mut live,
     }) = hello(&state, &sender, &mut source).await
     {
-        Connection {
+        write_within.send_replace(keepalive.max_idle());
+        let connection = Connection {
             state,
             sender: sender.clone(),
             account,
             token,
             outstanding: Arc::new(AtomicUsize::new(0)),
             keepalive,
-        }
-        .run(&mut source, live)
-        .await;
+        };
+        // The ends that must not wait behind a send to a client that is
+        // not reading are raced against the whole loop, not polled in
+        // it: the loop may be parked in a send (bead mimid-hehk.27).
+        let end = tokio::select! {
+            end = connection.run(&mut source) => end,
+            end = connection.ended(&mut live) => end,
+        };
+        flush = match end {
+            End::Done => true,
+            End::Dead => false,
+            End::Error(error) => sender.queue(Out::Frame(ProviderMessage::Error(*error).encode())),
+        };
     }
-    let _ = sender.0.send(Out::Close).await;
+    // The last frames go out only to a client that is keeping up: one
+    // whose queue is full, or that the keepalive found dead, which §4.4
+    // says to stop sending to, loses its writer at once, and the rest
+    // get one idle tolerance to take what is queued.
+    flush = flush && sender.queue(Out::Close);
     drop(sender);
-    let _ = writer.await;
+    let within = *write_within.borrow();
+    if !flush || tokio::time::timeout(within, &mut writer).await.is_err() {
+        writer.abort();
+    }
 }
 
-type Source = futures_util::stream::SplitStream<WebSocket>;
+/// How a connection's loop ended.
+enum End {
+    /// Done with: the client closed or failed, or the loop already queued
+    /// its last words, or the provider is stopping.
+    Done,
+    /// The keepalive declared the carrier dead
+    /// (draft-atwood-mimi-keepalive-00 §4.4): nothing more is sent.
+    Dead,
+    /// To close after this connection-level `Error`.
+    Error(Box<ErrorMessage>),
+}
+
+type Source<S> = futures_util::stream::SplitStream<WebSocket<S>>;
 
 /// What one read gave.
 enum Frame {
@@ -253,30 +328,34 @@ enum Frame {
     /// already answered a Ping, and a Pong answers ours; either way the
     /// client's read loop is turning, which is what the keepalive asks.
     Alive,
+    /// The client closed, or the socket ended.
+    Closed,
+    /// The connection is to end after a connection-level `Error` with
+    /// this code. Returned rather than sent here, so that a read whose
+    /// future loses a `select!` cannot drop the refusal half sent (bead
+    /// mimid-hehk.27).
+    Fail(&'static str),
 }
 
-/// The next frame, or `None` when the connection should end (the client
-/// closed, sent a text frame, or the socket failed).
-async fn next_frame(source: &mut Source, sender: &Sender) -> Option<Frame> {
-    match source.next().await? {
-        Ok(Message::Binary(bytes)) => Some(Frame::Binary(bytes.to_vec())),
+/// The next frame. Cancel-safe: nothing is sent.
+async fn next_frame<S: AsyncRead + AsyncWrite + Unpin>(source: &mut Source<S>) -> Frame {
+    match source.next().await {
+        None | Some(Ok(Message::Close(_))) => Frame::Closed,
+        Some(Ok(Message::Binary(bytes))) => Frame::Binary(bytes.to_vec()),
         // A raw frame is only ever written, never read.
-        Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => Some(Frame::Alive),
-        Ok(Message::Text(_)) => {
+        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => Frame::Alive,
+        Some(Ok(Message::Text(_))) => {
             tracing::debug!("live stream: text frame, closing");
-            sender.fail(code::BAD_MESSAGE).await;
-            None
+            Frame::Fail(code::BAD_MESSAGE)
         }
-        Ok(Message::Close(_)) => None,
-        Err(error) => {
+        Some(Err(error)) => {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
                 "live stream: read failed"
             );
             // Most likely a frame past the WebSocket layer's limit, or,
             // before the hello, past `MAX_HELLO_BYTES` (`HelloGuard`).
-            sender.fail(code::TOO_LARGE).await;
-            None
+            Frame::Fail(code::TOO_LARGE)
         }
     }
 }
@@ -296,20 +375,29 @@ struct Opened {
 
 /// The hello exchange: what it settled, or `None` after the refusal was
 /// sent.
-async fn hello(state: &StreamState, sender: &Sender, source: &mut Source) -> Option<Opened> {
+async fn hello<S: AsyncRead + AsyncWrite + Unpin>(
+    state: &StreamState,
+    sender: &Sender,
+    source: &mut Source<S>,
+) -> Option<Opened> {
     // One deadline for the whole exchange, not one per read: a client
     // that sent nothing but Pings would otherwise hold the connection
     // open for as long as it liked.
     let by = tokio::time::Instant::now() + HELLO_TIMEOUT;
     let frame = loop {
-        let Ok(frame) = tokio::time::timeout_at(by, next_frame(source, sender)).await else {
+        let Ok(frame) = tokio::time::timeout_at(by, next_frame(source)).await else {
             tracing::debug!("live stream: no ClientHello in time");
             sender.fail(code::BAD_MESSAGE).await;
             return None;
         };
-        match frame? {
+        match frame {
             Frame::Binary(frame) => break frame,
             Frame::Alive => {}
+            Frame::Closed => return None,
+            Frame::Fail(code) => {
+                sender.fail(code).await;
+                return None;
+            }
         }
     };
     // `HelloGuard` has held the frame to `MAX_HELLO_BYTES` before it was
@@ -473,12 +561,58 @@ struct Subscription {
 }
 
 impl Connection {
-    async fn run(self, source: &mut Source, mut live: crate::admission::LiveConnection) {
+    /// What ends a connection from outside its loop: the provider
+    /// stopping, a newer connection of the account past its cap (bead
+    /// mimid-hehk.299), or the token's revocation (bead mimid-v9co).
+    /// Awaited beside [`Connection::run`] rather than in it, so a loop
+    /// parked in a send to a client that is not reading does not keep
+    /// them waiting (docs/design/binary-live-stream.md §4.4; bead
+    /// mimid-hehk.27).
+    async fn ended(&self, live: &mut crate::admission::LiveConnection) -> End {
+        let stopping = async {
+            match self.state.0.stop.clone() {
+                Some(mut stop) => {
+                    if stop.wait_for(|stopping| *stopping).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = stopping => End::Done,
+            () = live.superseded() => {
+                tracing::debug!(
+                    account_id = self.account.account_id(),
+                    "live stream closed: superseded past the account's connection cap"
+                );
+                let retry_after =
+                    crate::admission::retry_after(self.state.0.admission.limits().retry_after_s);
+                End::Error(Box::new(ErrorMessage {
+                    detail: Some(
+                        "the account's connection cap: closed for a newer connection".to_owned(),
+                    ),
+                    retry_after: Some(retry_after),
+                    ..ErrorMessage::new(None, code::RATE_LIMITED)
+                }))
+            }
+            () = self.account.revoked(&self.state.0.store) => {
+                tracing::debug!(
+                    account_id = self.account.account_id(),
+                    "live stream closed: token revoked"
+                );
+                End::Error(Box::new(ErrorMessage::new(None, code::UNAUTHORIZED)))
+            }
+        }
+    }
+
+    /// The connection's loop: the client's frames, the keepalive and the
+    /// subscription's change-bus events, until one of them ends it.
+    async fn run<S: AsyncRead + AsyncWrite + Unpin>(&self, source: &mut Source<S>) -> End {
         // Subscribed before any Subscribe, so no change falls between a
         // replay and the first wake-up.
         let mut changes = self.state.0.bus.subscribe();
         let mut subscription: Option<Subscription> = None;
-        let mut stop = self.state.0.stop.clone();
         // The probe pacing of the pair this client stated: the intervals
         // of draft-atwood-mimi-keepalive-00 §4.3, jittered from a seed of
         // this connection's own, and its §4.4 failure rule. A seed the
@@ -496,46 +630,7 @@ impl Connection {
         // heard; bead mimid-1wgh.177.1.35).
         let mut due = quiet_until(&prober);
         loop {
-            let stopping = async {
-                match stop.as_mut() {
-                    Some(stop) => {
-                        if stop.wait_for(|stopping| *stopping).await.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                    None => std::future::pending().await,
-                }
-            };
             tokio::select! {
-                () = stopping => return,
-                () = live.superseded() => {
-                    tracing::debug!(
-                        account_id = self.account.account_id(),
-                        "live stream closed: superseded past the account's connection cap"
-                    );
-                    let retry_after =
-                        crate::admission::retry_after(self.state.0.admission.limits().retry_after_s);
-                    self.sender
-                        .error(ErrorMessage {
-                            detail: Some(
-                                "the account's connection cap: closed for a newer connection"
-                                    .to_owned(),
-                            ),
-                            retry_after: Some(retry_after),
-                            ..ErrorMessage::new(None, code::RATE_LIMITED)
-                        })
-                        .await;
-                    let _ = self.sender.0.send(Out::Close).await;
-                    return;
-                }
-                () = self.account.revoked(&self.state.0.store) => {
-                    tracing::debug!(
-                        account_id = self.account.account_id(),
-                        "live stream closed: token revoked"
-                    );
-                    self.sender.fail(code::UNAUTHORIZED).await;
-                    return;
-                }
                 // A quiet connection is probed, and one that has answered
                 // neither of two probes within the idle tolerance it
                 // stated is dead: a reaped carrier and a crashed agent
@@ -544,7 +639,10 @@ impl Connection {
                 // draft-atwood-mimi-keepalive-00 §4.4). Only a frame
                 // from the client starts the period again, so a client
                 // that is sent Messages and answers nothing is closed on
-                // the same schedule as one that is sent nothing.
+                // the same schedule as one that is sent nothing. A
+                // client that stops reading parks this loop in a send
+                // instead, and the writer's deadline ends it on the same
+                // tolerance (bead mimid-hehk.27).
                 () = quiet(due) => {
                     let outcome = prober.quiet();
                     due = quiet_until(&prober);
@@ -553,28 +651,33 @@ impl Connection {
                             account_id = self.account.account_id(),
                             "live stream closed: no answer to the Pings"
                         );
-                        return;
+                        return End::Dead;
                     }
                     // Anything but a probe is a prober with no pair,
                     // which this one has: its wait would be None, and
                     // this arm would wait forever.
                     if outcome == Outcome::Probe && !self.sender.ping() {
-                        return;
+                        return End::Done;
                     }
                 }
-                frame = next_frame(source, &self.sender) => {
-                    let Some(frame) = frame else { return };
+                frame = next_frame(source) => {
+                    let frame = match frame {
+                        Frame::Binary(frame) => Some(frame),
+                        Frame::Alive => None,
+                        Frame::Closed => return End::Done,
+                        Frame::Fail(code) => return End::Error(Box::new(ErrorMessage::new(None, code))),
+                    };
                     prober.heard();
                     due = quiet_until(&prober);
-                    if let Frame::Binary(frame) = frame
+                    if let Some(frame) = frame
                         && !self.frame(&frame, &mut subscription).await
                     {
-                        return;
+                        return End::Done;
                     }
                 }
                 received = changes.recv(), if subscription.is_some() => {
                     let Some(concerned) = self.drain(received, &mut changes).await else {
-                        return;
+                        return End::Done;
                     };
                     #[cfg(test)]
                     self.state.0.woken.send_modify(|woken| woken.push(concerned));
@@ -582,7 +685,7 @@ impl Connection {
                         && let Some(subscription) = subscription.as_mut()
                         && !self.follow(subscription).await
                     {
-                        return;
+                        return End::Done;
                     }
                 }
             }
@@ -1482,7 +1585,7 @@ mod tests {
     use super::*;
 
     use futures_util::{SinkExt, StreamExt};
-    use mimid_live::{ClientHello, OpKind, Request};
+    use mimid_live::{ClientHello, Keepalive, OpKind, Request};
     use sha2::{Digest, Sha256};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -1512,6 +1615,7 @@ mod tests {
         store: Store,
         state: StreamState,
         token: String,
+        bearer: crate::store::BearerToken,
     }
 
     impl Stack {
@@ -1562,6 +1666,7 @@ mod tests {
                 store,
                 state,
                 token: token.expose_secret().to_string(),
+                bearer: token,
             }
         }
 
@@ -1650,7 +1755,10 @@ mod tests {
         })
     }
 
-    async fn send(socket: &mut Socket, message: &ClientMessage) {
+    async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+        socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        message: &ClientMessage,
+    ) {
         socket
             .send(WsMessage::Binary(message.encode().into()))
             .await
@@ -1658,7 +1766,10 @@ mod tests {
     }
 
     /// The next message; the socket is the event.
-    async fn receive(socket: &mut Socket, kind: Option<OpKind>) -> Option<ProviderMessage> {
+    async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
+        socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        kind: Option<OpKind>,
+    ) -> Option<ProviderMessage> {
         loop {
             match socket.next().await {
                 None | Some(Ok(WsMessage::Close(_)) | Err(_)) => return None,
@@ -1799,6 +1910,116 @@ mod tests {
             Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, 2),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The bytes of the pipe between a [`stalled`] client and the
+    /// provider: small, so that a client that stops reading fills it with
+    /// the first frame or two.
+    const PIPE_BYTES: usize = 1024;
+
+    /// Alice's connection over an in-memory pipe, run by [`serve`]
+    /// itself, so that its end is an event the test can wait on: the
+    /// client states `pair`, subscribes to a replay of more than the
+    /// pipe, the queue and the WebSocket layer's write buffer hold, reads
+    /// the first `Deliver`, which shows the replay is under way, and then
+    /// reads nothing. Returns the connection's task and the client end,
+    /// which the caller keeps open and never reads again.
+    async fn stalled(
+        t: &Stack,
+        pair: Keepalive,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        let c = Domain::try_from("c.example".to_owned()).unwrap();
+        assert!(
+            t.store
+                .add_follower_member(DEN, &c, ALICE, 1, 1)
+                .await
+                .unwrap()
+        );
+        // 16 KiB a row, so that 160 of them are 2.5 MiB: past the 128
+        // KiB WebSocket write buffer, the OUT_BUFFER queue and the pipe
+        // many times over.
+        for n in 0..160_u64 {
+            let mut bytes = vec![0; 16 * 1024];
+            bytes[..8].copy_from_slice(&n.to_be_bytes());
+            t.store_quietly(DEN, &bytes).await;
+        }
+        let (client, provider) = tokio::io::duplex(PIPE_BYTES);
+        let served = tokio::spawn(serve(t.state.clone(), provider));
+        let mut socket =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let hello = ClientMessage::Hello(ClientHello {
+            versions: vec![VERSION],
+            token: t.token.clone(),
+            keepalive: Some(pair),
+            extra: Vec::new(),
+        });
+        send(&mut socket, &hello).await;
+        assert!(matches!(
+            receive(&mut socket, None).await,
+            Some(ProviderMessage::Hello(_))
+        ));
+        send(
+            &mut socket,
+            &request(
+                1,
+                Op::Subscribe {
+                    since: None,
+                    after: None,
+                    from_now: None,
+                },
+            ),
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut socket, None).await,
+            Some(ProviderMessage::Deliver(_))
+        ));
+        (served, socket)
+    }
+
+    /// Bead mimid-hehk.27: a client that stops reading in the middle of
+    /// its replay is closed within the keepalive window of the pair it
+    /// stated, rather than holding the connection, its place and the rows
+    /// being sent for as long as it likes. Oracle:
+    /// draft-atwood-mimi-keepalive-00 §4.4 and
+    /// docs/design/binary-live-stream.md §13.3, which close a far end
+    /// unheard for its idle tolerance, and §13.4's bound on when: before
+    /// `maxIdleSeconds` plus the longest interval, 1.2 P, here with three
+    /// seconds' slack for a loaded machine. The connection's own end is
+    /// the event; the deadline is the assertion, and only a provider that
+    /// gives up on the client within the window meets it.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_closed_within_the_keepalive_window() {
+        let t = Stack::start().await;
+        let pair = Keepalive::new(1, 4).expect("15 x 1 < 4 x 4");
+        let (served, _socket) = stalled(&t, pair).await;
+        let window = pair.max_idle() + pair.period() * 6 / 5 + Duration::from_secs(3);
+        tokio::time::timeout(window, served)
+            .await
+            .expect("the connection outlived the keepalive window")
+            .unwrap();
+    }
+
+    /// Bead mimid-hehk.27: revoking the token closes a connection whose
+    /// client stopped reading at once (docs/design/binary-live-stream.md
+    /// §4.4), not after whatever the client keeps it waiting for. The
+    /// client states the deployed pair, so neither the keepalive nor a
+    /// write that waits out its idle tolerance, two minutes, can end the
+    /// connection inside the deadline, a quarter of that: only the
+    /// revocation can.
+    #[tokio::test]
+    async fn a_revocation_closes_a_connection_whose_client_stopped_reading() {
+        let t = Stack::start().await;
+        let pair = Keepalive::default();
+        let (served, _socket) = stalled(&t, pair).await;
+        assert!(t.store.revoke_token(&t.bearer, 3).await.unwrap());
+        tokio::time::timeout(pair.max_idle() / 4, served)
+            .await
+            .expect("the revocation left the connection open")
+            .unwrap();
     }
 
     /// Bead mimid-1wgh.177.1.27 (clean-room finding S15): the upload

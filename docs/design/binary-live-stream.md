@@ -2156,6 +2156,20 @@ always heard from the other inside its idle tolerance before it sends,
 or has closed the connection, so it needs no revalidation before
 sending.
 
+A far end that stops reading, while still holding the connection open,
+leaves the provider's writes waiting rather than its probes unanswered.
+mimid's provider therefore bounds each write by the same idle tolerance:
+a write the client has not taken by then ends the connection, without
+the frames still queued. Nothing a client leaves unread holds the
+connection, and the rows it was being sent, longer than that. A
+revocation (Section 4.4), a newer connection past the account's cap
+(Section 4.6) and a shutdown do not wait behind such a write; a client
+that is not keeping up then loses its queued frames and the last
+`Error` (bead mimid-hehk.27). The bound is on one whole frame, so a
+client whose link takes longer than the idle tolerance to carry one
+frame of up to `maxMessageBytes` is closed too: at mimid's 120 seconds,
+one below about 140 kB/s for the largest frame.
+
 ### 13.4. Who Probes on What
 
 - The provider probes a client on the pair the client stated, or, if
