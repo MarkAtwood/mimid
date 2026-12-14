@@ -89,6 +89,10 @@ pub enum ControllerError {
     Invalid(#[source] LogError),
 }
 
+/// The largest integer magnitude a double holds exactly: 2^53 - 1. Past
+/// it the JCS here would need ECMAScript number printing.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
 /// RFC 8785 JSON Canonicalization of `value`, for the values a did:webvh
 /// log holds: no non-integer numbers.
 fn jcs(value: &Value) -> Result<String, ControllerError> {
@@ -104,9 +108,8 @@ fn write_jcs(value: &Value, out: &mut String) -> Result<(), ControllerError> {
         Value::Number(n) => {
             let ok = n
                 .as_i64()
-                .is_some_and(|i| i.unsigned_abs() <= crate::json::MAX_SAFE_INTEGER)
-                || n.as_u64()
-                    .is_some_and(|u| u <= crate::json::MAX_SAFE_INTEGER);
+                .is_some_and(|i| i.unsigned_abs() <= MAX_SAFE_INTEGER)
+                || n.as_u64().is_some_and(|u| u <= MAX_SAFE_INTEGER);
             if !ok {
                 return Err(ControllerError::Canonicalize);
             }

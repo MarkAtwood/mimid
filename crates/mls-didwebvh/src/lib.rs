@@ -38,14 +38,13 @@
 //!   rule makes a no-op except for `xn--` labels: a malformed `xn--` label
 //!   is refused, which an implementation doing no IDNA processing at all
 //!   would accept.
-//! - Integers above 2^53 - 1 in a log entry are refused (decision
-//!   mimid-1wgh.4.81.9, taken under -00), which -01 §did:webvh Profile
-//!   does not allow: it reads every number as a double, "and no other
-//!   limit applies to numbers". Non-integer numbers with more precision
-//!   than a double holds are not detected. JSON nesting deeper than 128
-//!   levels is refused (serde_json's limit; the draft sets none).
-//! - An `updateKeys` element that is not a multikey-encoded public key is
-//!   not refused, which -01 §did:webvh Profile, Parameters, requires.
+//! - Non-integer numbers with more precision than a double holds are read
+//!   as the nearest double, as RFC 8785 reads them, not refused. JSON
+//!   nesting deeper than 128 levels is refused (serde_json's limit; the
+//!   draft sets none).
+//! - An `updateKeys` element is checked to be a multikey of a public-key
+//!   multicodec, of the type's length where the type fixes one, not to be
+//!   a valid key of that type (decision mimid-1wgh.383).
 //! - The ASCII domain rule leaves no way to write a port (`%3A`) in the
 //!   DID (decision mimid-1wgh.4.81.12).
 //! - An Ed25519 key's 32 bytes are not checked to be a valid curve point
@@ -86,7 +85,7 @@ pub use credential::{
     CredentialError, DidWebvhCredential, MAX_DID_LOG_LENGTH, MAX_WITNESS_FILE_LENGTH,
 };
 pub use heads::{DidWebvhHead, DidWebvhHeads};
-pub use json::{IJsonError, MAX_SAFE_INTEGER, check_i_json};
+pub use json::{IJsonError, check_i_json};
 pub use keys::{PublicKey, authorized_keys, decode_ed25519_multikey, ed25519_multikey};
 pub use tls::{DecodeError, EncodeError};
 pub use verify::{

@@ -7,22 +7,16 @@
 //! surrogate escapes, and refuses numbers outside the IEEE 754 double range
 //! such as `1E400`. This module adds the rest:
 //!
-//! - duplicate member names (§2.3), compared after unescaping;
+//! - duplicate member names (§2.3), compared after unescaping; and
 //! - noncharacters, in strings and in member names (§2.1: "MUST NOT include
-//!   code points that identify Surrogates or Noncharacters");
-//! - numbers with an integral value whose magnitude is above 2^53 - 1,
-//!   however written (`9007199254740993`, `1e20`), since past that a double
-//!   no longer holds every integer exactly (§2.2, a SHOULD NOT that the profile's "MUST be I-JSON"
-//!   makes a MUST; decision mimid-1wgh.4.81.9).
+//!   code points that identify Surrogates or Noncharacters").
 //!
-//! Non-integer numbers are accepted as `serde_json` parses them: excess
-//! precision such as `3.141592653589793238462643383279` is not detected
-//! (decision mimid-1wgh.4.81.9).
-//!
-//! The integer limit was taken under -00. -01 §did:webvh Profile, Encoding,
-//! reads a number "as [RFC8785] reads it, as an IEEE 754 double-precision
-//! value", rejects only one that does not convert to a finite value, and
-//! says "no other limit applies to numbers", so it is not -01's rule.
+//! Numbers are read as RFC 8785 reads them, as IEEE 754 doubles, and the
+//! only number refused is one that does not convert to a finite value
+//! (-01 §did:webvh Profile, Encoding: "no other limit applies to numbers").
+//! `9007199254740993` is accepted and hashed as the double
+//! `9007199254740992` (bead mimid-hehk.346; decision mimid-1wgh.4.81.9,
+//! taken under -00, refused integers above 2^53 - 1 and is superseded).
 //!
 //! Nesting is bounded by `serde_json`'s recursion limit of 128 levels;
 //! deeper input is refused.
@@ -31,10 +25,6 @@ use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-
-/// The largest integer magnitude a double holds exactly: 2^53 - 1
-/// (RFC 7493 §2.2).
-pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// Whether `c` is a Unicode noncharacter: U+FDD0..U+FDEF, or the last two
 /// code points of any plane.
@@ -73,32 +63,21 @@ impl<'de> Visitor<'de> for Strict {
         Ok(())
     }
 
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<(), E> {
-        if v.unsigned_abs() > MAX_SAFE_INTEGER {
-            Err(E::custom("integer magnitude above 2^53 - 1"))
-        } else {
-            Ok(())
-        }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<(), E> {
-        if v > MAX_SAFE_INTEGER {
-            Err(E::custom("integer magnitude above 2^53 - 1"))
-        } else {
-            Ok(())
-        }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
     }
 
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<(), E> {
-        // MAX_SAFE_INTEGER is below 2^53, so the conversion is exact.
-        #[allow(clippy::cast_precision_loss)]
-        let max = MAX_SAFE_INTEGER as f64;
-        if !v.is_finite() {
-            Err(E::custom("number is not finite"))
-        } else if v.fract() == 0.0 && v.abs() > max {
-            Err(E::custom("integer magnitude above 2^53 - 1"))
-        } else {
+        // serde_json already refuses a number past the double range; this
+        // keeps the MUST if that changes.
+        if v.is_finite() {
             Ok(())
+        } else {
+            Err(E::custom("number is not finite"))
         }
     }
 
@@ -183,16 +162,20 @@ mod tests {
         assert!(check_i_json(b"\xef\xbb\xbf{}").is_err());
     }
 
+    /// -01 §did:webvh Profile, Encoding: numbers are doubles, only a
+    /// non-finite one is refused (bead mimid-hehk.346).
     #[test]
-    fn integers_past_2_pow_53_are_refused() {
+    fn numbers_have_no_limit_but_finiteness() {
         check_i_json(b"9007199254740991").unwrap();
-        check_i_json(b"-9007199254740991").unwrap();
-        assert!(check_i_json(b"9007199254740992").is_err());
-        assert!(check_i_json(b"-9007199254740992").is_err());
-        assert!(check_i_json(b"1E400").is_err());
-        assert!(check_i_json(b"18446744073709551617").is_err(), "past u64");
-        assert!(check_i_json(b"1e20").is_err(), "integral, past 2^53");
+        check_i_json(b"9007199254740993").unwrap();
+        check_i_json(b"-9007199254740993").unwrap();
+        check_i_json(b"18446744073709551617").unwrap();
+        check_i_json(b"1e20").unwrap();
+        check_i_json(b"1.7976931348623157e308").unwrap();
+        check_i_json(b"3.141592653589793238462643383279").unwrap();
         check_i_json(b"1.5e3").unwrap();
+        assert!(check_i_json(b"1E400").is_err());
+        assert!(check_i_json(b"-1E400").is_err());
     }
 
     #[test]

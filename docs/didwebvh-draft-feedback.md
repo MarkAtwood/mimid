@@ -104,6 +104,12 @@ Decision mimid-1wgh.4.81.9.
 is integers within ±(2^53 - 1) only: did:webvh's own parameters need nothing
 else, and DID documents rarely carry numbers.
 
+**Status:** -01 reads every number as RFC 8785 does, as a double, refuses
+only one that is not finite, and sets no other limit. mimid follows it
+(bead mimid-hehk.346): `9007199254740993` is accepted and hashed as
+`9007199254740992`; decision mimid-1wgh.4.81.9's integer limit is
+superseded.
+
 ### 5. No JSON nesting limit
 
 The draft fixes byte limits "so that every member applies the same limit",
