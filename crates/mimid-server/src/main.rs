@@ -453,25 +453,40 @@ async fn main() -> anyhow::Result<()> {
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("binding local_listen {addr}"))?;
+            let port = listener.local_addr()?.port();
             tracing::info!(
                 name: "local_listening",
                 local_listen = %addr,
                 "local control listener on"
             );
+            if config.local_token.is_none() {
+                tracing::warn!(
+                    name: "local_listen_without_token",
+                    local_listen = %addr,
+                    "local_listen is set without local_token: any process on this host, \
+                     and a web page in a browser here that may send to loopback, \
+                     can call the local control routes; set local_token"
+                );
+            }
             let mut stopped = local_stopped;
             Some(tokio::spawn(
                 axum::serve(
                     mimid_server::net::plain(listener),
-                    mimid_server::local::router_with_signer(
-                        Arc::clone(&hub),
-                        store.clone(),
-                        config.local_token.clone(),
-                        Some(Arc::clone(&signer)),
-                    )
-                    .merge(mimid_server::local::peers_router(
-                        Arc::clone(&admission),
-                        config.local_token.clone(),
-                    )),
+                    // The Host check outermost, before the token (bead
+                    // mimid-hehk.55).
+                    mimid_server::local::loopback_host_only(
+                        mimid_server::local::router_with_signer(
+                            Arc::clone(&hub),
+                            store.clone(),
+                            config.local_token.clone(),
+                            Some(Arc::clone(&signer)),
+                        )
+                        .merge(mimid_server::local::peers_router(
+                            Arc::clone(&admission),
+                            config.local_token.clone(),
+                        )),
+                        port,
+                    ),
                 )
                 .with_graceful_shutdown(async move {
                     let _ = stopped.changed().await;

@@ -1335,3 +1335,81 @@ async fn peers_are_listed_and_forgotten() {
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["peers"], serde_json::json!([]));
 }
+
+/// `loopback_host_only` lets through only a loopback name at the port, in
+/// the one `Host` header or else the URI's authority, and refuses before
+/// the token is checked, so a rebinding page learns nothing from a 401
+/// (bead mimid-hehk.55). Oracle: the rule of mimid-agent's
+/// `host_allowed`, without TLS names.
+#[tokio::test]
+async fn only_a_loopback_host_for_the_port_reaches_the_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
+    let token: mimid_server::local::LocalToken =
+        serde_json::from_str("\"0123456789abcdef0123456789abcdef\"").unwrap();
+    let app =
+        mimid_server::local::loopback_host_only(router(Arc::new(hub), store, Some(token)), 8099);
+    let send = |hosts: &[&str], uri: &str, port_app: &Router| {
+        let mut request = Request::get(uri);
+        for host in hosts {
+            request = request.header(header::HOST, *host);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let app = port_app.clone();
+        async move { call(&app, request).await.0 }
+    };
+    let users = "/local/v1/users";
+    for good in [
+        "127.0.0.1:8099",
+        "[::1]:8099",
+        "localhost:8099",
+        "LocalHost:8099",
+    ] {
+        // Past the Host check, the missing token is what refuses it.
+        assert_eq!(
+            send(&[good], users, &app).await,
+            StatusCode::UNAUTHORIZED,
+            "{good}"
+        );
+    }
+    for bad in [
+        "evil.example",
+        "evil.example:8099",
+        "localhost.evil.example:8099",
+        "127.0.0.1",
+        "localhost",
+        "127.0.0.1:8098",
+        "127.0.0.2:8099",
+        "[::ffff:127.0.0.1]:8099",
+        "0.0.0.0:8099",
+    ] {
+        assert_eq!(
+            send(&[bad], users, &app).await,
+            StatusCode::MISDIRECTED_REQUEST,
+            "{bad}"
+        );
+    }
+    let two = ["localhost:8099", "localhost:8099"];
+    assert_eq!(
+        send(&two, users, &app).await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    assert_eq!(
+        send(&[], users, &app).await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    // HTTP/2: the URI's authority.
+    let uri = "http://localhost:8099/local/v1/users";
+    assert_eq!(send(&[], uri, &app).await, StatusCode::UNAUTHORIZED);
+    let uri = "http://evil.example:8099/local/v1/users";
+    assert_eq!(send(&[], uri, &app).await, StatusCode::MISDIRECTED_REQUEST);
+    // At port 80 the bare names pass too.
+    let (store, hub) = open_hub(&dir.path().join("other.sqlite")).await;
+    let at_80 = mimid_server::local::loopback_host_only(router(Arc::new(hub), store, None), 80);
+    assert_eq!(send(&["localhost"], users, &at_80).await, StatusCode::OK);
+    assert_eq!(send(&["localhost:80"], users, &at_80).await, StatusCode::OK);
+    assert_eq!(
+        send(&["evil.example"], users, &at_80).await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+}
