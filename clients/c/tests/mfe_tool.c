@@ -12,6 +12,7 @@
  *   build <case>           a request built with the library, framed
  *   ulid <ms> <hex20>      a key
  *   conn                   a scripted conversation (see cmd_conn below)
+ *   send-bad-t             mfe_conn_send of a request whose "t" is no text
  *   batch                  many bodies, each decoded as decode does
  *   history                many Answer bodies as batch takes them, each
  *                          result read with mfe_history_page
@@ -738,6 +739,27 @@ static int cmd_conn(void)
     return 0;
 }
 
+/* mfe_conn_send of a request whose "t" is an unsigned integer, not
+ * text: refused with MFE_EINVAL, nothing queued (bead mimid-hehk.205). */
+static int cmd_send_bad_t(void)
+{
+    mfe_conn *c = mfe_conn_new();
+    mfe_value *r = mfe_map_new();
+    mfe_decode_error e;
+    uint64_t id = 0;
+    int rc;
+
+    if (!c || !r)
+        exit(2);
+    CHECK(mfe_conn_hello(c, "test", "one", (const uint8_t *)"tok", 3, &e));
+    CHECK(mfe_put_uint(r, "t", 5));
+    rc = mfe_conn_send(c, r, NULL, &id, &e);
+    printf("send %d outstanding %llu\n", rc,
+           (unsigned long long)mfe_conn_outstanding(c));
+    mfe_conn_free(c);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "limits") == 0)
@@ -752,10 +774,12 @@ int main(int argc, char **argv)
         return cmd_ulid(argv[2], argv[3]);
     if (argc >= 2 && strcmp(argv[1], "conn") == 0)
         return cmd_conn();
+    if (argc >= 2 && strcmp(argv[1], "send-bad-t") == 0)
+        return cmd_send_bad_t();
     if (argc >= 2 && strcmp(argv[1], "batch") == 0)
         return cmd_batch();
     if (argc >= 2 && strcmp(argv[1], "history") == 0)
         return cmd_history();
-    fprintf(stderr, "usage: mfe-tool limits|decode|frames|build|ulid|conn|batch|history\n");
+    fprintf(stderr, "usage: mfe-tool limits|decode|frames|build|ulid|conn|send-bad-t|batch|history\n");
     return 2;
 }

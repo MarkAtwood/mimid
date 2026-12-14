@@ -3,7 +3,12 @@
 //! frames, fed one octet at a time, to those requests (§4.1): by id, a
 //! Records keeping its Load open and Loaded ending it, a Subscribe
 //! answered staying the subscription a later TooOld may name, pushes
-//! matched to nothing, and anything out of place refused.
+//! matched to nothing, and anything out of place refused. A request
+//! the decoder refuses is not queued (`mfe-tool send-bad-t`), and an
+//! allocation that fails ends the connection (`mfe-allocfail`).
+
+use std::io::Write as _;
+use std::process::Stdio;
 
 use mimid_frontend::cbor::Value;
 use mimid_frontend::frame;
@@ -12,7 +17,7 @@ use mimid_frontend::{
     FrontEndHello, FrontEndMessage, Loaded, Op, Record, RecordEntry, RecordImage, RecordType,
     Records, Request, Secret, TooOld,
 };
-use mimid_frontend_ctest::{hex, tool};
+use mimid_frontend_ctest::{ALLOCFAIL, command, hex, tool};
 
 fn framed(messages: &[AgentMessage]) -> Vec<u8> {
     messages
@@ -172,4 +177,55 @@ fn a_frame_the_decoder_refuses_ends_the_connection() {
            error NotCanonical\n\
            id none\n";
     assert_eq!(tool(&["conn"], &input), expected);
+}
+
+/// A request whose "t" is not text is refused before its name is read:
+/// for an integer the value had no bytes, and copying them read address
+/// 0 (bead mimid-hehk.205).
+#[test]
+fn a_request_whose_t_is_no_text_is_refused() {
+    assert_eq!(tool(&["send-bad-t"], b""), "send -2 outstanding 0\n");
+}
+
+/// Every allocation the connection makes in `mfe_conn_next` fails in its
+/// turn, and each failure leaves the connection failed: the frame it was
+/// reading is gone, so going on would miss a message without a sign
+/// (bead mimid-hehk.209).
+#[test]
+fn a_failed_allocation_ends_the_connection() {
+    let input = framed(&[hello(), answer(1)]);
+    let mut failures = 0;
+    for n in 0.. {
+        let mut child = command(ALLOCFAIL)
+            .arg(n.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("mfe-allocfail starts");
+        child
+            .stdin
+            .take()
+            .expect("a stdin pipe")
+            .write_all(&input)
+            .expect("stdin written");
+        let output = child.wait_with_output().expect("mfe-allocfail runs");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.is_empty(),
+            "allocation {n}: {}\nstderr:\n{stderr}\nstdout:\n{stdout}",
+            output.status
+        );
+        if stdout.ends_with("fired 0\n") {
+            assert!(stdout.ends_with("rc 0\nfired 0\n"), "{stdout}");
+            break;
+        }
+        failures += 1;
+        assert!(
+            stdout.ends_with("then -3\nfired 1\n"),
+            "allocation {n} failed, and the connection went on:\n{stdout}"
+        );
+    }
+    assert!(failures > 0, "mfe_conn_next allocated nothing");
 }

@@ -296,9 +296,15 @@ int mfe_conn_send(mfe_conn *c, mfe_value *request, void *data, uint64_t *id,
     while (chosen == 0 || find(c, chosen) || (c->subscribed && chosen == c->subscription))
         chosen++;
     rc = mfe_request_frame(request, chosen, &frame, &len, err);
+    if (rc != MFE_OK) {
+        mfe_value_free(request);
+        return rc;
+    }
+    /* The decoder took "t" as text naming a request (bead
+     * mimid-hehk.205: for an integer n is the value and bytes NULL). */
     t = mfe_get(request, "t");
     free_slot->op = MFE_OP_NONE;
-    if (t) {
+    if (t && t->type == MFE_TEXT) {
         char name[32];
         if (t->n < sizeof name) {
             memcpy(name, t->bytes, (size_t)t->n);
@@ -307,8 +313,6 @@ int mfe_conn_send(mfe_conn *c, mfe_value *request, void *data, uint64_t *id,
         }
     }
     mfe_value_free(request);
-    if (rc != MFE_OK)
-        return rc;
     if ((rc = queue(c, frame, len)) != MFE_OK)
         return rc;
     free_slot->used = true;
@@ -522,7 +526,7 @@ int mfe_conn_next(mfe_conn *c, mfe_message **out, mfe_decode_error *err)
 {
     uint8_t *body;
     size_t len;
-    mfe_message *m;
+    mfe_message *m = NULL;
     int rc;
 
     if (err)
@@ -533,20 +537,19 @@ int mfe_conn_next(mfe_conn *c, mfe_message **out, mfe_decode_error *err)
     if (c->st == ST_FAILED)
         return MFE_EPROTO;
     rc = mfe_frames_next(&c->in, &body, &len, err);
-    if (rc <= 0) {
-        if (rc == MFE_EPROTO)
-            c->st = ST_FAILED;
-        return rc;
+    if (rc == 0)
+        return 0;
+    if (rc > 0) {
+        rc = mfe_decode_agent(body, len, &m, err);
+        free(body);
+        if (rc == MFE_OK && (rc = match(c, m, err)) != MFE_OK)
+            mfe_message_free(m);
     }
-    rc = mfe_decode_agent(body, len, &m, err);
-    free(body);
+    /* Every error, MFE_ENOMEM too, ends the connection, as mimidfe.h
+     * says: a frame taken and not given back is a message missed
+     * without a sign (bead mimid-hehk.209). */
     if (rc != MFE_OK) {
-        if (rc == MFE_EPROTO)
-            c->st = ST_FAILED;
-        return rc;
-    }
-    if ((rc = match(c, m, err)) != MFE_OK) {
-        mfe_message_free(m);
+        c->st = ST_FAILED;
         return rc;
     }
     *out = m;

@@ -1843,7 +1843,7 @@ pub enum HubError {
     NotImplemented(&'static str),
     /// A proxyDownload request refused before any fetch (protocol-07
     /// §5.10.2).
-    #[error("proxyDownload refused: {0}")]
+    #[error("proxyDownload refused")]
     AssetRefused(#[source] assets::AssetRefusal),
     /// The asset provider failed or answered other than `2xx`.
     #[error("the asset provider failed")]

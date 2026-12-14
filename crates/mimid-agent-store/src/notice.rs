@@ -445,7 +445,10 @@ pub fn verification_notice(name: &str, device: Option<&str>, verified: bool) -> 
         None => format!("the identity of {name}"),
     };
     if verified {
-        format!("Notice from your mimid agent: you verified {what}.")
+        // A device's group ends in an ellipsis, which ends the sentence
+        // (bead mimid-hehk.330).
+        let stop = if device.is_some() { "" } else { "." };
+        format!("Notice from your mimid agent: you verified {what}{stop}")
     } else {
         format!("Notice from your mimid agent: you marked {what} as not verified.")
     }
@@ -907,6 +910,26 @@ mod tests {
         assert_eq!(hex::encode(key), VERIFIED_KEY);
         assert_ne!(key, verification_notice_ref(alice, Some("c1"), false, at));
         assert_ne!(key, verification_notice_ref(alice, None, true, at));
+    }
+
+    /// A device's fingerprint group ends in an ellipsis, which ends the
+    /// sentence without a full stop after it (bead mimid-hehk.330).
+    #[test]
+    fn a_verification_notice_ends_once() {
+        assert_eq!(
+            verification_notice("Alice", Some("61930"), true),
+            "Notice from your mimid agent: you verified the device of Alice with \
+             fingerprint 61930 ..."
+        );
+        assert_eq!(
+            verification_notice("Alice", Some("61930"), false),
+            "Notice from your mimid agent: you marked the device of Alice with \
+             fingerprint 61930 ... as not verified."
+        );
+        assert_eq!(
+            verification_notice("Alice", None, true),
+            "Notice from your mimid agent: you verified the identity of Alice."
+        );
     }
 
     #[test]

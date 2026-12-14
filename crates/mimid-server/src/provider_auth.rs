@@ -384,12 +384,12 @@ pub enum Refusal {
     #[error("content-digest does not match the body")]
     Digest,
     /// The signature is malformed, unsupported, expired or wrong.
-    #[error("signature refused: {0}")]
+    #[error("signature refused")]
     Signature(#[source] httpsig::Error),
     /// The signature verifies but its `nonce` was already used by the same
     /// key, or is too long ([`nonce`]; provider-auth -01 §13.2).
-    #[error("{0}")]
-    Nonce(#[source] NonceRefusal),
+    #[error(transparent)]
+    Nonce(NonceRefusal),
     /// The client certificate's path does not validate against the
     /// anchors for the provider (RFC 5280).
     #[error("certificate path refused: {0}")]
@@ -1012,46 +1012,51 @@ pub async fn check(
             );
             parts.extensions.insert(provider);
         }
-        Err(refusal) => match auth.mode(&from) {
-            AuthMode::Enforce => {
-                span.record("outcome", "refused");
-                span.record("reason", tracing::field::display(&refusal));
-                crate::metrics::instruments()
-                    .provider_auth
-                    .add(1, &[opentelemetry::KeyValue::new("outcome", "refused")]);
-                tracing::debug!(
-                    peer = from.as_str(),
-                    endpoint,
-                    reason = %refusal,
-                    status = StatusCode::FORBIDDEN.as_u16(),
-                    "request refused: provider not authenticated"
-                );
-                return refuse(Some(&refusal));
-            }
-            AuthMode::Observe => {
-                span.record("outcome", "observed");
-                span.record("reason", tracing::field::display(&refusal));
-                crate::metrics::instruments()
-                    .provider_auth
-                    .add(1, &[opentelemetry::KeyValue::new("outcome", "observed")]);
-                if auth.first_observed(&from) {
-                    tracing::info!(
-                        name: "provider_auth_observed",
-                        peer = from.as_str(),
-                        endpoint,
-                        reason = %refusal,
-                        "provider not authenticated; accepted in observe mode"
-                    );
-                } else {
+        Err(refusal) => {
+            // The refusal with its causes: `Signature` leaves its reason to
+            // its source (bead mimid-hehk.128).
+            let reason = crate::stream::error_chain(&refusal);
+            match auth.mode(&from) {
+                AuthMode::Enforce => {
+                    span.record("outcome", "refused");
+                    span.record("reason", reason.as_str());
+                    crate::metrics::instruments()
+                        .provider_auth
+                        .add(1, &[opentelemetry::KeyValue::new("outcome", "refused")]);
                     tracing::debug!(
                         peer = from.as_str(),
                         endpoint,
-                        reason = %refusal,
-                        "provider not authenticated; accepted in observe mode"
+                        reason,
+                        status = StatusCode::FORBIDDEN.as_u16(),
+                        "request refused: provider not authenticated"
                     );
+                    return refuse(Some(&refusal));
+                }
+                AuthMode::Observe => {
+                    span.record("outcome", "observed");
+                    span.record("reason", reason.as_str());
+                    crate::metrics::instruments()
+                        .provider_auth
+                        .add(1, &[opentelemetry::KeyValue::new("outcome", "observed")]);
+                    if auth.first_observed(&from) {
+                        tracing::info!(
+                            name: "provider_auth_observed",
+                            peer = from.as_str(),
+                            endpoint,
+                            reason,
+                            "provider not authenticated; accepted in observe mode"
+                        );
+                    } else {
+                        tracing::debug!(
+                            peer = from.as_str(),
+                            endpoint,
+                            reason,
+                            "provider not authenticated; accepted in observe mode"
+                        );
+                    }
                 }
             }
-        },
+        }
     }
     drop(entered);
     next.run(Request::from_parts(parts, Body::from(body))).await

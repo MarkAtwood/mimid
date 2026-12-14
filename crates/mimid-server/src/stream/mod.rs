@@ -78,6 +78,21 @@ pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
+/// Whether `error` or one of its causes writes its own source's text in
+/// its message, which a reader of [`error_chain`] or of the log's
+/// `error.sources` would see twice (bead mimid-hehk.128).
+#[cfg(test)]
+pub(crate) fn repeats_source(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = error;
+    while let Some(cause) = current.source() {
+        if current.to_string().contains(&cause.to_string()) {
+            return true;
+        }
+        current = cause;
+    }
+    false
+}
+
 /// The part of a protocol body ([`crate::http::MAX_BODY_LEN`]) kept for
 /// the envelope around an MLS object on its way to and from the hub, so
 /// that an object of [`MAX_MLS_OBJECT_SIZE`] still fits once wrapped

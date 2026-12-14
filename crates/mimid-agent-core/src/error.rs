@@ -230,9 +230,12 @@ pub enum AgentError {
         #[source]
         source: Source,
     },
-    /// A fetched attachment could not be opened.
+    /// A fetched attachment could not be opened. The reason is in the
+    /// message and is not a source: the places that show this error to
+    /// the user show its message alone (bead mimid-hehk.124), and the
+    /// reason has no cause of its own (bead mimid-hehk.160).
     #[error("the attachment: {0}")]
-    Asset(#[from] crate::asset::AssetError),
+    Asset(crate::asset::AssetError),
     /// An MLS operation failed.
     #[error("{what}")]
     Mls {
@@ -284,6 +287,12 @@ pub enum AgentError {
         #[source]
         old: crate::OldSchema,
     },
+}
+
+impl From<crate::asset::AssetError> for AgentError {
+    fn from(error: crate::asset::AssetError) -> Self {
+        Self::Asset(error)
+    }
 }
 
 /// What a failed request says about whether the server applied it
@@ -444,5 +453,18 @@ mod tests {
         assert_eq!(lost.request_outcome(), RequestOutcome::Unknown);
         let malformed = AgentError::malformed("Room/update", "an Ack of another kind");
         assert_eq!(malformed.request_outcome(), RequestOutcome::Unknown);
+    }
+
+    /// The attachment's reason is in the message, which is what a user is
+    /// shown, and not also a source that a chain would print again (bead
+    /// mimid-hehk.160).
+    #[test]
+    fn an_attachment_error_says_its_reason_once() {
+        let error = AgentError::from(crate::asset::AssetError::HashMismatch);
+        assert_eq!(
+            error.to_string(),
+            "the attachment: the content does not match its contentHash"
+        );
+        assert!(std::error::Error::source(&error).is_none(), "{error}");
     }
 }

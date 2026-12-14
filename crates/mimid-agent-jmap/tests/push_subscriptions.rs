@@ -328,3 +328,46 @@ async fn the_two_front_ends_do_not_see_each_others_subscriptions() {
     assert_eq!(irc[0].endpoint, "https://push.example/irc-one");
     assert_eq!(alice.subscriptions.list("jmap").unwrap().len(), 1);
 }
+
+/// A stored row whose extension properties name a standard property with
+/// another type, which this version never writes (a damaged or
+/// hand-edited database, or a later version's), is left out of /get
+/// rather than panicking it (bead mimid-hehk.170).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_that_is_no_push_subscription_is_left_out_of_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, token) = server(dir.path()).await;
+    let alice = Client::new(&base, &token, dir.path()).await;
+
+    let created = alice
+        .call(
+            "PushSubscription/set",
+            json!({"create": {"s1": {
+                "deviceClientId": "phone-1",
+                "url": "https://push.example/good",
+            }}}),
+        )
+        .await;
+    assert!(Client::none(&created["notCreated"]), "{created}");
+    alice
+        .subscriptions
+        .register(&Subscription::new(
+            "jmap",
+            "https://push.example/damaged",
+            BTreeMap::new(),
+            json!({
+                "id": "damaged",
+                "deviceClientId": "phone-2",
+                "expectedCode": "c",
+                "extra": {"deviceClientId": 5},
+            }),
+            CredentialId(1),
+        ))
+        .await
+        .unwrap();
+
+    let listed = alice.call("PushSubscription/get", json!({})).await;
+    let list = listed["list"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{listed}");
+    assert_eq!(list[0]["deviceClientId"], json!("phone-1"), "{listed}");
+}

@@ -72,13 +72,15 @@ pub(crate) enum ImageError {
     NotJson,
     /// The store's type refuses it: a member it does not know, one
     /// missing, or one of the wrong type.
-    #[error("not this build's {what}: {source}")]
+    ///
+    /// serde's reason is in the message and is not a source: the one
+    /// reader, api.rs, shows the message alone (bead mimid-hehk.160).
+    #[error("not this build's {what}: {reason}")]
     Type {
         /// Which record.
         what: &'static str,
         /// serde's reason.
-        #[source]
-        source: serde_json::Error,
+        reason: serde_json::Error,
     },
 }
 
@@ -88,7 +90,7 @@ pub(crate) fn typed<T: DeserializeOwned>(
     what: &'static str,
 ) -> Result<T, ImageError> {
     let json = json_of(image.value()).ok_or(ImageError::NotJson)?;
-    serde_json::from_value(json).map_err(|source| ImageError::Type { what, source })
+    serde_json::from_value(json).map_err(|reason| ImageError::Type { what, reason })
 }
 
 /// One record typed back.
@@ -891,9 +893,11 @@ mod tests {
             (text("surprise"), Value::Uint(1)),
         ]))
         .unwrap();
-        assert!(matches!(
-            typed::<ReadPosition>(&image, "ReadPosition"),
-            Err(ImageError::Type { .. })
-        ));
+        let error = typed::<ReadPosition>(&image, "ReadPosition").unwrap_err();
+        assert!(matches!(error, ImageError::Type { .. }), "{error}");
+        // serde's reason is in the message, which api.rs shows, and not
+        // also a source (bead mimid-hehk.160).
+        assert!(error.to_string().contains("unknown field"), "{error}");
+        assert!(std::error::Error::source(&error).is_none(), "{error}");
     }
 }

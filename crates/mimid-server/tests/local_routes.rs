@@ -1493,3 +1493,60 @@ async fn a_request_with_an_origin_is_refused_before_it_runs() {
         );
     }
 }
+
+/// Stored attributes that are not a JSON object are a store failure, as
+/// setting one of them already says, not an empty set of attributes
+/// (bead mimid-hehk.154).
+#[tokio::test]
+async fn damaged_attributes_are_a_failure_not_an_empty_profile() {
+    let (_dir, _hub, app) = fixture().await;
+    let alice = std::str::from_utf8(ALICE).unwrap();
+    let encoded: String = alice
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let (status, _) = call(
+        &app,
+        Request::post("/local/v1/users")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "user": alice }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    for damaged in ["not json", "[1, 2]"] {
+        let (status, body) = call(
+            &app,
+            Request::post("/local/v1/danger/sql")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "statement": format!("UPDATE account SET attributes = '{damaged}'")
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let (status, body) = call(
+            &app,
+            Request::get(format!("/local/v1/users/{encoded}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{damaged}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}

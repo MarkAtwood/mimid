@@ -774,4 +774,24 @@ mod tests {
             "/run/fe.sock"
         );
     }
+
+    /// The connection's failure is its source, said once: in the chain,
+    /// not also in the message (bead mimid-hehk.160).
+    #[test]
+    fn a_connect_error_says_its_cause_once() {
+        for error in [
+            ConnectError::Socket {
+                path: "/run/agent/frontend.sock".into(),
+                source: std::io::Error::other("no agent here"),
+            },
+            ConnectError::Connect {
+                endpoint: "tcp 127.0.0.1:1".to_owned(),
+                source: std::io::Error::other("no agent here"),
+            },
+        ] {
+            assert!(!error.to_string().contains("no agent here"), "{error}");
+            let cause = std::error::Error::source(&error).map(ToString::to_string);
+            assert_eq!(cause.as_deref(), Some("no agent here"), "{error}");
+        }
+    }
 }
