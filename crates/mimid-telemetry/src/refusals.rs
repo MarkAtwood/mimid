@@ -119,11 +119,16 @@ pub enum Refusal {
     /// (`connections`; bead mimid-vc8m.10). The user's clients decide how
     /// many, by reconnecting.
     AgentConnectionCapReached,
+    /// mimid-server: the protocol listener's accept failing for a reason
+    /// not one connection's, out of file descriptors most often, once per
+    /// attempt (`net`; bead mimid-hehk.29). Anyone who can open
+    /// connections decides when, by holding enough of them open.
+    AcceptFailed,
 }
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::AgentMessageDiscarded,
         Self::AgentJmapPushTooLarge,
         Self::LiveStreamFrameRefused,
@@ -138,6 +143,7 @@ impl Refusal {
         Self::FanoutOutboxFull,
         Self::FanoutOutboxNearFull,
         Self::AgentConnectionCapReached,
+        Self::AcceptFailed,
     ];
 
     /// The stable event name of the line this refusal logs, and the
@@ -159,6 +165,7 @@ impl Refusal {
             Self::FanoutOutboxFull => "fanout_outbox_full",
             Self::FanoutOutboxNearFull => "fanout_outbox_near_full",
             Self::AgentConnectionCapReached => "agent_connection_cap_reached",
+            Self::AcceptFailed => "accept_failed",
         }
     }
 
