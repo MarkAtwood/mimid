@@ -9,10 +9,12 @@
 //! The binary wraps the routes in [`loopback_host_only`]: a request whose
 //! `Host` is not a loopback name for the listener's port is `421`, so a web
 //! page that rebinds its own name to 127.0.0.1 cannot reach them (bead
-//! mimid-hehk.55). Without `local_token`, nothing authenticates the
-//! caller: any process on the host, and any web page in a browser there
-//! that a browser lets send a request to loopback without reading the
-//! answer, can use it, and the binary warns at startup. With it, every call
+//! mimid-hehk.55), and one that carries an `Origin` header is `403`, so
+//! a page that sends a blind cross-site `POST` to loopback cannot run one
+//! either (bead mimid-hehk.343): a browser always sends `Origin` on such a
+//! request, and `mimid admin` and `curl` never do. Without `local_token`,
+//! nothing authenticates the caller: any process on the host can use it,
+//! and the binary warns at startup. With it, every call
 //! must carry `Authorization: Bearer <local_token>`, and any other is a
 //! `401` (decision 2 of bead mimid-1wgh.47, for hosts where others have
 //! shells).
@@ -408,6 +410,15 @@ async fn peers_view(State(peers): State<Arc<crate::admission::Peers>>) -> Respon
 /// points at 127.0.0.1 sends that name as `Host`. It is the rule of
 /// mimid-agent's `http::host_allowed` without its TLS names, restated here
 /// because the server may not depend on the agent.
+///
+/// A request with the right `Host` that carries an `Origin` header, of any
+/// value, is then `403` with problem type `cross-origin` (bead
+/// mimid-hehk.343). A browser sends `Origin` on every cross-site `POST`,
+/// and a page may send one to loopback as a simple request, with no
+/// preflight, without reading the answer; without `local_token` that blind
+/// call would otherwise run. `mimid admin`, `curl` and the agent's
+/// `users` commands send no `Origin`. Both checks run before the token is
+/// looked at, so a page learns nothing from a `401`.
 pub fn loopback_host_only(routes: Router, port: u16) -> Router {
     routes.layer(middleware::from_fn_with_state(port, require_loopback_host))
 }
@@ -427,16 +438,23 @@ async fn require_loopback_host(State(port): State<u16>, request: Request, next: 
             .iter()
             .any(|name| host == format!("{name}:{port}") || (port == 80 && host == *name))
     });
-    if allowed {
-        next.run(request).await
-    } else {
+    if !allowed {
         // A correct refusal: DEBUG only (the server works as designed).
         tracing::debug!(
             path = request.uri().path(),
             "local control call refused: Host is not a loopback name for the port"
         );
-        problem(StatusCode::MISDIRECTED_REQUEST, "misdirected")
+        return problem(StatusCode::MISDIRECTED_REQUEST, "misdirected");
     }
+    if request.headers().contains_key(header::ORIGIN) {
+        // A correct refusal: DEBUG only (the server works as designed).
+        tracing::debug!(
+            path = request.uri().path(),
+            "local control call refused: it carries Origin, so a browser sent it"
+        );
+        return problem(StatusCode::FORBIDDEN, "cross-origin");
+    }
+    next.run(request).await
 }
 
 /// Refuses a call without `Authorization: Bearer <token>`.

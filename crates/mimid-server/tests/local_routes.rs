@@ -1413,3 +1413,83 @@ async fn only_a_loopback_host_for_the_port_reaches_the_routes() {
         StatusCode::MISDIRECTED_REQUEST
     );
 }
+
+/// A request carrying `Origin` is refused `403` (`cross-origin`) before the
+/// token is checked and before the route runs, with or without
+/// `local_token`: a browser sends `Origin` on every cross-site `POST`, and
+/// such a page can send one to loopback blind, without a preflight, even
+/// though it cannot read the answer (bead mimid-hehk.343). `mimid admin`
+/// and `curl` send no `Origin`, and pass. Oracle: no token is minted and no
+/// account made, read back without `Origin`.
+#[tokio::test]
+async fn a_request_with_an_origin_is_refused_before_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "0123456789abcdef0123456789abcdef";
+    for (index, local_token) in [None, Some(secret)].into_iter().enumerate() {
+        let (store, hub) = open_hub(&dir.path().join(format!("{index}.sqlite"))).await;
+        let token = local_token.map(|token| serde_json::from_value(token.into()).unwrap());
+        let app =
+            mimid_server::local::loopback_host_only(router(Arc::new(hub), store, token), 8099);
+        let send =
+            |method: &str, uri: &str, body: Option<serde_json::Value>, origin: Option<&str>| {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:8099")
+                    .header(header::CONTENT_TYPE, "application/json");
+                if let Some(token) = local_token {
+                    request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+                }
+                if let Some(origin) = origin {
+                    request = request.header(header::ORIGIN, origin);
+                }
+                let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+                let request = request.body(body).unwrap();
+                let app = app.clone();
+                async move { call(&app, request).await }
+            };
+        let evil = Some("https://evil.example");
+        let alice = "mimi://a.example/u/alice";
+        let users = "/local/v1/users";
+        let tokens = "/local/v1/users/mimi%3A%2F%2Fa.example%2Fu%2Falice/tokens";
+
+        // No Origin: the account is made, as `mimid admin` makes it.
+        let (status, _) = send(
+            "POST",
+            users,
+            Some(serde_json::json!({"user": alice})),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{local_token:?}");
+
+        // With an Origin, even `null` and even holding the right token:
+        // refused, and nothing runs.
+        for origin in [evil, Some("null"), Some("http://127.0.0.1:8099")] {
+            let (status, body) = send("POST", tokens, None, origin).await;
+            assert_eq!(
+                (status, problem_kind(&body)),
+                (StatusCode::FORBIDDEN, "cross-origin".to_owned()),
+                "{local_token:?} {origin:?}"
+            );
+        }
+        let bob = serde_json::json!({"user": "mimi://a.example/u/bob"});
+        let (status, _) = send("POST", users, Some(bob), evil).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{local_token:?}");
+        let (status, _) = send("GET", users, None, evil).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{local_token:?}");
+
+        let (status, body) = send("GET", tokens, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{local_token:?}");
+        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list["tokens"], serde_json::json!([]), "{local_token:?}");
+        let (status, body) = send("GET", users, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{local_token:?}");
+        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            list["users"].as_array().unwrap().len(),
+            1,
+            "{local_token:?}"
+        );
+    }
+}

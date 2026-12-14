@@ -463,8 +463,7 @@ async fn main() -> anyhow::Result<()> {
                 tracing::warn!(
                     name: "local_listen_without_token",
                     local_listen = %addr,
-                    "local_listen is set without local_token: any process on this host, \
-                     and a web page in a browser here that may send to loopback, \
+                    "local_listen is set without local_token: any process on this host \
                      can call the local control routes; set local_token"
                 );
             }
@@ -472,8 +471,8 @@ async fn main() -> anyhow::Result<()> {
             Some(tokio::spawn(
                 axum::serve(
                     mimid_server::net::plain(listener),
-                    // The Host check outermost, before the token (bead
-                    // mimid-hehk.55).
+                    // The Host and Origin checks outermost, before the
+                    // token (beads mimid-hehk.55, mimid-hehk.343).
                     mimid_server::local::loopback_host_only(
                         mimid_server::local::router_with_signer(
                             Arc::clone(&hub),
