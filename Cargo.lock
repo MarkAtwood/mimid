@@ -2958,6 +2958,7 @@ dependencies = [
  "pkix-identity",
  "pkix-path",
  "reqwest 0.13.5",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

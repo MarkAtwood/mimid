@@ -200,17 +200,19 @@
 //! - A destination's rooms share its worker, so one room's head waiting
 //!   on a slow answer delays that destination's other rooms, though not
 //!   other destinations.
-//! - Rows are kept until delivered, with no expiry (decision
-//!   mimid-1wgh.6.19), but each destination other than the hub's own
-//!   holds at most `[fanout_outbox]`'s rows and octets
+//! - Rows are kept until delivered, refused, or a message retention old,
+//!   when the message sweep drops them ([`crate::retention`]; decision
+//!   mimid-1wgh.6.19 as amended 2026-12-12), and each destination other
+//!   than the hub's own holds at most its share of the free disk space,
+//!   under any `[fanout_outbox]` ceilings
 //!   ([`crate::store::OutboxLimits`]). Past that, fanout for it is shed:
 //!   accepted, kept for catch-up, not queued, logged as
 //!   `fanout_outbox_full` (decision mimid-1wgh.360). A peer without
 //!   mimid's `catchUp` loses what was shed for it, and so does a
 //!   provider shed a Welcome for a room it does not follow yet, which
-//!   has no gap to notice. The ceiling is then disk for
-//!   `max_bytes` times the number of destinations, and
-//!   `mimid admin views outbox` shows where each stands.
+//!   has no gap to notice. The queues together stop at about half of
+//!   the free space, and `mimid admin views outbox` shows where each
+//!   stands. With unlimited retention a row is never dropped for age.
 //! - Which destinations were warned of as near full is kept in memory: a
 //!   restart warns again of each that is still near full. The
 //!   dispatcher sees depths only when it looks, which is after an
@@ -878,7 +880,7 @@ impl<L: LocalDelivery> Fanout<L> {
     /// last look (see the module's Near full section).
     async fn watch_near_full(&mut self) -> Result<(), FanoutError> {
         let depths = self.shared.store.outbox_depths().await?;
-        let limits = self.shared.store.outbox_limits();
+        let limits = self.shared.store.outbox_limits().await?;
         let now = self.shared.clock.now_ms();
         for depth in self.near_full.look(&depths, limits) {
             report_near_full(depth, limits, now);

@@ -1,13 +1,25 @@
 //! The `outbox` table: fanout request bodies not yet delivered, FIFO per
-//! (room, destination domain) and retried indefinitely (decision
-//! mimid-1wgh.6.19), up to a cap per destination (decision
-//! mimid-1wgh.360).
+//! (room, destination domain) and retried until delivered, refused, or
+//! a message retention old (decision mimid-1wgh.6.19 as amended
+//! 2026-12-12; the message sweep drops them, [`crate::retention`]), up
+//! to a cap per destination (decision mimid-1wgh.360).
 //!
 //! # The cap
 //!
-//! Each destination other than the hub's own may hold at most
-//! [`OutboxLimits::max_rows`] rows and [`OutboxLimits::max_bytes`] body
-//! octets. A fanout that would take a destination past either is *shed*
+//! Each destination other than the hub's own may hold at most its share
+//! of the free space of the filesystem the database is on: that free
+//! space divided by the number of destinations other than the hub's own
+//! with rows queued, worked out at each enqueue to a destination with
+//! rows queued and at each look at the depths (bead mimid-hehk.303).
+//! The share is a cap on body octets, and, divided by
+//! [`OUTBOX_ROW_OVERHEAD`], on rows. Free space shrinks as the queues
+//! grow, so the queues together settle at no more than about half of
+//! what was free, the rest left to the logs and to everything else on
+//! the filesystem. An operator may set lower fixed ceilings
+//! ([`OutboxLimits`], `[fanout_outbox]`); the cap is whichever is lower.
+//! INVENTED, NOT FROM SPEC.
+//!
+//! A fanout that would take a destination past either cap is *shed*
 //! for it: accepted, kept in `room_fanout` like every fanout, so the
 //! destination can fetch it by catch-up (docs/design/mimi-catchup.md
 //! §5), but not queued for delivery. The room's other destinations are
@@ -34,16 +46,30 @@
 //! reports it ([`OutboxDepth::near_full`]); `hub::fanout` warns of it.
 //! INVENTED, NOT FROM SPEC.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 use crate::config::Domain;
 
-/// The most rows a destination's queue holds before fanout for it is
-/// shed (decision mimid-1wgh.360). INVENTED, NOT FROM SPEC.
-pub const DEFAULT_OUTBOX_MAX_ROWS: u64 = 1_000_000;
+/// The operator's fixed ceiling on the rows of one destination's queue
+/// when none is set: none, so the share of free space alone caps it
+/// (bead mimid-hehk.303).
+pub const DEFAULT_OUTBOX_MAX_ROWS: u64 = u64::MAX;
 
-/// The most body octets a destination's queue holds before fanout for it
-/// is shed: 1 GiB (decision mimid-1wgh.360). INVENTED, NOT FROM SPEC.
-pub const DEFAULT_OUTBOX_MAX_BYTES: u64 = 1 << 30;
+/// The operator's fixed ceiling on the body octets of one destination's
+/// queue when none is set: none, so the share of free space alone caps
+/// it (bead mimid-hehk.303).
+pub const DEFAULT_OUTBOX_MAX_BYTES: u64 = u64::MAX;
+
+/// The octets of free space one queued row is counted as taking besides
+/// its body, which turns a destination's share into a cap on its rows.
+/// INVENTED, NOT FROM SPEC: an outbox row's other columns (a room URI,
+/// a domain, four integers) and its entries in the table's indexes,
+/// which repeat the domain and the room URI, come to a few hundred
+/// octets for a room URI of a hundred or so; 512 errs high, so a queue
+/// of empty bodies cannot outgrow its share.
+pub const OUTBOX_ROW_OVERHEAD: u64 = 512;
 
 /// The share of a destination's cap, in percent of `max_rows` or of
 /// `max_bytes`, at which it is near full and warned of (bead
@@ -63,7 +89,11 @@ pub const OUTBOX_WARN_HYSTERESIS_PERCENT: u8 = 10;
 /// one message. An empty queue takes a row of any size regardless.
 pub const MIN_OUTBOX_MAX_BYTES: u64 = crate::http::MAX_BODY_LEN as u64;
 
-/// The cap on each destination's queue (see the module documentation).
+/// The cap on each destination's queue (see the module documentation):
+/// the operator's fixed ceilings as the store is given them
+/// ([`Store::with_outbox_limits`]), and the cap in force at a moment, the
+/// ceilings lowered to the share of free space
+/// ([`Store::outbox_limits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboxLimits {
     /// The most rows queued for one destination.
@@ -86,6 +116,18 @@ impl Default for OutboxLimits {
 }
 
 impl OutboxLimits {
+    /// These limits lowered to a share of `share` octets of free space:
+    /// at most `share` body octets, and at most `share` divided by
+    /// [`OUTBOX_ROW_OVERHEAD`] rows.
+    #[must_use]
+    pub fn within_share(self, share: u64) -> Self {
+        Self {
+            max_rows: self.max_rows.min(share / OUTBOX_ROW_OVERHEAD),
+            max_bytes: self.max_bytes.min(share),
+            warn_percent: self.warn_percent,
+        }
+    }
+
     /// Whether a queue of `rows` rows and `bytes` octets takes one more
     /// of `len` octets. An empty queue takes any row, so a message is
     /// never shed for its size alone.
@@ -128,6 +170,50 @@ impl OutboxLimits {
 /// overflow.
 fn reaches(value: u64, cap: u64, percent: u8) -> bool {
     u128::from(value) * 100 >= u128::from(cap) * u128::from(percent)
+}
+
+/// Where the store learns how many octets are free for the outbox to
+/// grow into ([`Store::with_free_space`]): by default the space the
+/// filesystem holding the database has free for an unprivileged user,
+/// `statvfs`'s `f_bavail` blocks of `f_frsize` octets.
+#[derive(Clone)]
+pub struct FreeSpace(Arc<dyn Fn() -> std::io::Result<u64> + Send + Sync>);
+
+impl FreeSpace {
+    /// Free space as `read` reports it, in octets.
+    pub fn new(read: impl Fn() -> std::io::Result<u64> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    /// The free space of the filesystem holding `dir`.
+    pub(super) fn of_dir(dir: &Path) -> Self {
+        let dir = dir.to_owned();
+        Self::new(move || {
+            let stat = rustix::fs::statvfs(&dir)?;
+            Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+        })
+    }
+
+    /// The free octets now, or 0 if they cannot be read, so that a
+    /// destination with rows queued is shed rather than allowed past a
+    /// cap that cannot be worked out (fail closed); its fanout is still
+    /// kept for catch-up.
+    fn now(&self) -> u64 {
+        (self.0)().unwrap_or_else(|error| {
+            tracing::warn!(
+                name: "outbox_free_space_unknown",
+                error = &error as &dyn std::error::Error,
+                "free space not read; fanout to destinations with rows queued is shed"
+            );
+            0
+        })
+    }
+}
+
+impl std::fmt::Debug for FreeSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreeSpace").finish_non_exhaustive()
+    }
 }
 
 /// A fanout not queued for a destination at its cap.
@@ -235,6 +321,10 @@ const HEADS_TO: &str = "WITH RECURSIVE room(room_id) AS ( \
 /// not zero, rather than a walk of every queued row (bead mimid-hehk.5).
 const DOMAINS: &str = "SELECT domain FROM outbox_depth WHERE rows > 0 ORDER BY domain";
 
+/// The count of destinations other than the hub's own, bound as `?1`,
+/// with rows queued: the number the free space is divided among.
+const QUEUES: &str = "SELECT COUNT(*) FROM outbox_depth WHERE rows > 0 AND domain <> ?";
+
 impl Store {
     /// Appends a fanout request for `domain` in the room `room_id`, due at
     /// `now_ms`, at the room's next fanout sequence, and returns its row
@@ -315,7 +405,19 @@ impl Store {
             None => (0, 0),
         };
         let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        if self.outbox_limits.admits(rows, bytes, len) {
+        // An empty queue takes any row, so the share is not worked out
+        // for one.
+        if rows == 0 {
+            return Ok(None);
+        }
+        let queues: i64 = sqlx::query_scalar(QUEUES)
+            .bind(self.own_domain.as_str())
+            .fetch_one(&mut **tx)
+            .await?;
+        if self
+            .limits_among(from_sql_int(queues)?)
+            .admits(rows, bytes, len)
+        {
             return Ok(None);
         }
         sqlx::query("INSERT OR IGNORE INTO outbox_depth (domain) VALUES (?)")
@@ -353,13 +455,18 @@ impl Store {
         )
         .fetch_all(&self.reader)
         .await?;
+        let queues = rows
+            .iter()
+            .filter(|(domain, rows, ..)| *rows > 0 && domain != self.own_domain.as_str())
+            .count();
+        let limits = self.limits_among(u64::try_from(queues).unwrap_or(u64::MAX));
         rows.into_iter()
             .map(|(domain, rows, bytes, shed, last_shed, oldest)| {
                 let queued_rows = from_sql_int(rows)?;
                 let queued_bytes = from_sql_int(bytes)?;
                 let capped = domain != self.own_domain.as_str();
-                let at_cap = capped && self.outbox_limits.at_cap(queued_rows, queued_bytes);
-                let near_full = capped && self.outbox_limits.near_full(queued_rows, queued_bytes);
+                let at_cap = capped && limits.at_cap(queued_rows, queued_bytes);
+                let near_full = capped && limits.near_full(queued_rows, queued_bytes);
                 Ok(OutboxDepth {
                     domain,
                     queued_rows,
@@ -374,19 +481,53 @@ impl Store {
             .collect()
     }
 
-    /// The cap this handle enforces on each destination's queue.
-    #[must_use]
-    pub fn outbox_limits(&self) -> OutboxLimits {
-        self.outbox_limits
+    /// The cap in force on each destination's queue now: the ceilings
+    /// of [`Store::with_outbox_limits`] lowered to each destination's
+    /// share of the free space, among the destinations other than the
+    /// hub's own with rows queued (see the module documentation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the count of destinations cannot
+    /// be read.
+    pub async fn outbox_limits(&self) -> Result<OutboxLimits, StoreError> {
+        let queues: i64 = sqlx::query_scalar(QUEUES)
+            .bind(self.own_domain.as_str())
+            .fetch_one(&self.reader)
+            .await?;
+        Ok(self.limits_among(from_sql_int(queues)?))
     }
 
-    /// This handle, enforcing `limits` on each destination's queue from
-    /// now on; [`OutboxLimits::default`] until it is called. The limits
-    /// belong to the handle and its later clones, so the server sets
-    /// them once, as it opens the store.
+    /// The cap in force with `queues` destinations holding rows: the
+    /// free space now, divided among them, as the ceilings allow.
+    ///
+    /// ponytail: one `statvfs` per enqueue to a destination with rows
+    /// queued, inside the write transaction; the ceiling is a system call
+    /// per such destination per accepted message. Upgrade path: keep the
+    /// figure for a second.
+    fn limits_among(&self, queues: u64) -> OutboxLimits {
+        self.outbox_limits
+            .within_share(self.free_space.now() / queues.max(1))
+    }
+
+    /// This handle, with `limits` as the fixed ceilings on each
+    /// destination's queue from now on, under which the share of free
+    /// space caps it; [`OutboxLimits::default`], no ceiling, until it is
+    /// called. The limits belong to the handle and its later clones, so
+    /// the server sets them once, as it opens the store.
     #[must_use]
     pub fn with_outbox_limits(mut self, limits: OutboxLimits) -> Self {
         self.outbox_limits = limits;
+        self
+    }
+
+    /// This handle, learning the free space the outbox's cap is a share
+    /// of from `free_space` rather than from the filesystem holding the
+    /// database: for tests, which cannot set what a disk has free. Like
+    /// the limits, it belongs to the handle and its later clones.
+    #[must_use]
+    pub fn with_free_space(mut self, free_space: FreeSpace) -> Self {
+        self.free_space = free_space;
         self
     }
 

@@ -19,6 +19,14 @@
 //! module; rows deleted by an operator are handled the same way (decision
 //! mimid-1wgh.83).
 //!
+//! Each sweep also deletes the fanout outbox's rows enqueued the same
+//! retention or longer ago, so a peer that never comes back does not
+//! keep its queue for good (bead mimid-hehk.303; decision
+//! mimid-1wgh.6.19 as amended 2026-12-12): a row retried that long
+//! carries events the room's log no longer has, which catch-up could
+//! not restore either. With unlimited retention rows are retried until
+//! delivered or refused, as before.
+//!
 //! With [`MessageSweeper::with_hub`], each sweep also closes the hub's
 //! rooms that have had no event for the same retention and that are
 //! abandoned or left to their creator alone
@@ -33,6 +41,9 @@
 //!   days, still answers a user's own repeat).
 //! - Deleting a FanoutMessage also ends its deduplication: the same
 //!   FanoutMessage delivered again after it expired is stored again.
+//! - An outbox row dropped this way is not reported to its destination;
+//!   a peer that returns finds the gap and asks catch-up, which answers
+//!   with what the room's kept fanout still holds.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -146,8 +157,9 @@ impl MessageSweeper {
         self
     }
 
-    /// Deletes every event accepted `retention` or longer ago, batch by
-    /// batch, and logs how many: one event per sweep, never one per row.
+    /// Deletes every event accepted `retention` or longer ago, and every
+    /// outbox row enqueued that long ago, batch by batch, and logs how
+    /// many: one event per sweep, never one per row.
     ///
     /// # Errors
     ///
@@ -176,6 +188,7 @@ impl MessageSweeper {
                         error = &error as &dyn std::error::Error,
                         follower = total.follower,
                         hub = total.hub,
+                        outbox = total.outbox,
                         "expired messages not all deleted; the next sweep goes on"
                     );
                     return Err(error);
@@ -183,7 +196,11 @@ impl MessageSweeper {
             };
             total.follower += deleted.follower;
             total.hub += deleted.hub;
-            if deleted.follower < MESSAGE_SWEEP_BATCH && deleted.hub < MESSAGE_SWEEP_BATCH {
+            total.outbox += deleted.outbox;
+            if deleted.follower < MESSAGE_SWEEP_BATCH
+                && deleted.hub < MESSAGE_SWEEP_BATCH
+                && deleted.outbox < MESSAGE_SWEEP_BATCH
+            {
                 break;
             }
             // Requests run between batches.
@@ -205,11 +222,12 @@ impl MessageSweeper {
                 ),
             }
         }
-        if total.follower > 0 || total.hub > 0 {
+        if total.follower > 0 || total.hub > 0 || total.outbox > 0 {
             tracing::info!(
                 name: "message_sweep",
                 follower = total.follower,
                 hub = total.hub,
+                outbox = total.outbox,
                 "expired messages deleted"
             );
         } else {
