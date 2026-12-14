@@ -894,7 +894,14 @@ impl Store {
                 continue;
             };
             if room.status == RoomStatus::Active {
-                self.rejoined(agent, &key, &room.uri, changes);
+                let inactive = self
+                    .state()
+                    .rooms
+                    .get(&key)
+                    .is_some_and(|record| record.status != Status::Active);
+                if inactive {
+                    self.rejoined(agent, &key, &room.uri, changes);
+                }
             } else if room.status == RoomStatus::Leaving {
                 // A leave the agent finished from its outbox (after a crash,
                 // or a lost answer) while Store::leave returned an error
@@ -911,19 +918,18 @@ impl Store {
     }
 
     /// Makes record `key` of room `uri`, which the agent is active in,
-    /// active again if it is not, with its participants and roles, a person made for each participant who
-    /// is not the user and not banned, and a [`Change::RoomChanged`].
+    /// active, with its participants, roles, name and subject as the agent
+    /// has them now, a person made for each participant who is not the
+    /// user and not banned, and a [`Change::RoomChanged`]. For a room
+    /// joined again after the record was left (bead mimid-bmtk), or after
+    /// a removal whose events came in the same delivery as the new
+    /// invite (bead mimid-hehk.22): the agent's join from a Welcome
+    /// journals no event of the room as it is now.
     fn rejoined(&self, agent: &Agent, key: &str, uri: &str, changes: &mut Vec<Change>) {
-        let inactive = self
-            .state()
-            .rooms
-            .get(key)
-            .is_some_and(|room| room.status != Status::Active);
-        if !inactive {
-            return;
-        }
         let participants = agent.participants(uri).unwrap_or_default();
         let roles = RoomRoles::of(agent, uri);
+        let name = agent.room_name(uri).ok().flatten();
+        let subject = agent.room_subject(uri).ok().flatten();
         let mut state = self.state();
         for user in &participants {
             if *user != self.user && !roles.is_banned(user) {
@@ -933,6 +939,12 @@ impl Store {
         if let Some(room) = state.rooms.get_mut(key) {
             room.status = Status::Active;
             roles.apply(room, &participants);
+            room.name = name;
+            if room.subject != subject {
+                // Who set it while the user was out is not known.
+                room.subject_set = None;
+                room.subject = subject;
+            }
             changes.push(Change::RoomChanged(key.to_owned()));
         }
     }
@@ -1188,12 +1200,18 @@ impl Store {
             } => self.set_participants(agent, &room, &participants, changes),
             Event::Left { room } => {
                 // A room the agent is active in again was joined again
-                // after this event (bead mimid-bmtk).
+                // after this event (bead mimid-bmtk): the events before
+                // it carried the room as it was before the removal, so
+                // the record takes it as it is now (bead mimid-hehk.22).
                 let active = agent
                     .rooms()
                     .iter()
                     .any(|r| r.uri == room && r.status == RoomStatus::Active);
                 if active {
+                    let key = self.state().room_of_uri(&room).cloned();
+                    if let Some(key) = key {
+                        self.rejoined(agent, &key, &room, changes);
+                    }
                     return;
                 }
                 let mut state = self.state();
