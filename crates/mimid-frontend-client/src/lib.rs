@@ -298,7 +298,7 @@ pub enum Status {
 #[non_exhaustive]
 pub enum ConnectError {
     /// The socket could not be connected to: no agent, or no socket.
-    #[error("cannot connect to the agent's socket {}: {source}", path.display())]
+    #[error("cannot connect to the agent's socket {}", path.display())]
     Socket {
         /// The socket's path.
         path: PathBuf,
@@ -308,7 +308,7 @@ pub enum ConnectError {
     },
     /// A TCP or TLS connection could not be made: no agent, no listener,
     /// or a TLS handshake that failed (a certificate not trusted).
-    #[error("cannot connect to the agent at {endpoint}: {source}")]
+    #[error("cannot connect to the agent at {endpoint}")]
     Connect {
         /// The transport, as [`Transport`]'s `Display` writes it.
         endpoint: String,

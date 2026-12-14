@@ -564,7 +564,7 @@ int mfe_conn_read_fd(mfe_conn *c, int fd);
 /* The next message received: 1 and *out (free with mfe_message_free),
  * 0 if no whole frame is in, or an error, after which the connection is
  * unusable (MFE_EPROTO with err filled: a frame the decoder refuses, or a
- * message out of place). Answers are matched to their requests by id: an
+ * message out of place; MFE_ENOMEM, the frame being read lost with it). Answers are matched to their requests by id: an
  * Answer, an Error with an id, Loaded or TooOld ends its request; a
  * Subscribe answered stays this connection's subscription, whose id a
  * later TooOld may carry. */

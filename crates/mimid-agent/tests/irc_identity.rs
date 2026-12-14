@@ -288,7 +288,7 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
             format!("verified the device of alice-a-cr3p with fingerprint {basic_print}"),
             format!(
                 "Notice from your mimid agent: you verified the device of {ALICE} with \
-                 fingerprint {} ....",
+                 fingerprint {} ...",
                 basic_print.first_group()
             ),
         ],

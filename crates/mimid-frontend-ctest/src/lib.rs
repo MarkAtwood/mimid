@@ -2,7 +2,7 @@
 //! (`clients/c`, libmimidfe; bead mimid-wmdj.1.8; decision
 //! mimid-1wgh.271) against the Rust codec, mimid-frontend.
 //!
-//! The build script compiles the library and two programs with the cc
+//! The build script compiles the library and three programs with the cc
 //! crate, warnings as errors and under AddressSanitizer and
 //! UndefinedBehaviorSanitizer where the compiler has them. The tests run
 //! the programs as child processes: no C is linked into Rust, and there is
@@ -15,6 +15,8 @@
 //!   `mfe_history_page`, [`rust_history_says`]), so each test compares
 //!   two strings.
 //! - `mfe-live` is a front end against a running agent (tests/live.rs).
+//! - `mfe-allocfail` fails one allocation of a connection's at a time
+//!   (tests/conn.rs).
 //!
 //! tests/portability.rs compiles the library again as for a target
 //! without POSIX (`MFE_HAVE_FD` 0), with the build's compiler and with a
@@ -46,6 +48,10 @@ pub const TOOL: &str = env!("MFE_TOOL");
 
 /// The live front end built from clients/c/tests/mfe_live.c.
 pub const LIVE: &str = env!("MFE_LIVE");
+
+/// The program built from clients/c/tests/mfe_allocfail.c, linked with a
+/// build of the library whose allocations it fails one at a time.
+pub const ALLOCFAIL: &str = env!("MFE_ALLOCFAIL");
 
 /// The sanitizers the programs were built with, as the build found them.
 pub const SANITIZERS: &str = env!("MFE_SANITIZERS");

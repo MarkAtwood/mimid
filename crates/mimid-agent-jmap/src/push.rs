@@ -274,8 +274,13 @@ impl AgentChat {
         Ok(found)
     }
 
-    /// The `PushSubscription` a row stands for.
-    fn as_jmap(subscription: &Subscription, stored: &Stored) -> PushSubscription {
+    /// The `PushSubscription` a row stands for, or serde's reason it is
+    /// none: a row whose `extra` names a standard property with another
+    /// type, which this version does not write (bead mimid-hehk.170).
+    fn as_jmap(
+        subscription: &Subscription,
+        stored: &Stored,
+    ) -> Result<PushSubscription, serde_json::Error> {
         // Through serde, as for every crate-jmap type (AGENTS.md).
         let mut object = serde_json::json!({
             "id": stored.id,
@@ -297,7 +302,7 @@ impl AgentChat {
         for (name, value) in &stored.extra {
             map.insert(name.clone(), value.clone());
         }
-        serde_json::from_value(object).expect("the stored fields are a PushSubscription")
+        serde_json::from_value(object)
     }
 
     /// The row for `id` that `credential` created, or `None`.
@@ -369,12 +374,26 @@ impl PushSubscriptionBackend for PushBackend {
                 );
                 Vec::new()
             });
+        // A row that is no PushSubscription is left out, as push_rows
+        // leaves out one whose ext is not ours, and logged.
         Ok(rows
             .iter()
-            .map(|(subscription, stored)| StoredPushSubscription {
-                subscription: AgentChat::as_jmap(subscription, stored),
-                expected_code: stored.expected_code.clone(),
-            })
+            .filter_map(
+                |(subscription, stored)| match AgentChat::as_jmap(subscription, stored) {
+                    Ok(jmap) => Some(StoredPushSubscription {
+                        subscription: jmap,
+                        expected_code: stored.expected_code.clone(),
+                    }),
+                    Err(error) => {
+                        tracing::warn!(
+                            name: "agent_push_subscription_unreadable",
+                            error = &error as &dyn std::error::Error,
+                            "a stored push subscription is not a PushSubscription; left out"
+                        );
+                        None
+                    }
+                },
+            )
             .collect())
     }
 
@@ -412,7 +431,8 @@ impl PushSubscriptionBackend for PushBackend {
                 self.credential,
             ),
             &stored,
-        );
+        )
+        .map_err(|e| set_error(PushError::Malformed(e.to_string())))?;
         Ok(StoredPushSubscription {
             subscription,
             expected_code,

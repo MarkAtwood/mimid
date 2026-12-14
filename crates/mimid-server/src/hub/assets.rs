@@ -281,4 +281,16 @@ mod tests {
             assert_eq!(local_asset_id(&base, &other), None, "{other}");
         }
     }
+
+    /// `HubError::AssetRefused` says what was refused and leaves the
+    /// reason to its source (bead mimid-hehk.128).
+    #[test]
+    fn a_refused_download_says_its_reason_once() {
+        let error = crate::hub::HubError::AssetRefused(AssetRefusal::NotHttps);
+        assert!(!crate::stream::repeats_source(&error), "{error}");
+        assert_eq!(
+            crate::stream::error_chain(&error),
+            "proxyDownload refused: the download URL is not an https URL"
+        );
+    }
 }

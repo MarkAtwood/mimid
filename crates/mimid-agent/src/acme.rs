@@ -146,7 +146,8 @@ pub const RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 // its own authority for its own names, so there is no herd to spread.
 pub const RETRY: Backoff = Backoff::new(RETRY_AFTER, RETRY_MAX);
 
-/// How long a DNS hook may take before it is given up on. INVENTED.
+/// How long a DNS hook may take before it is given up on and killed.
+/// INVENTED.
 pub const HOOK_WITHIN: Duration = Duration::from_secs(120);
 
 /// How long an acme-dns update may take. INVENTED; it is one small POST,
@@ -623,6 +624,11 @@ async fn run_hook(hook: &Path, record: &str, value: &str) -> Result<(), TlsError
     let mut command = tokio::process::Command::new(hook);
     command.arg(OsString::from(record));
     command.arg(OsString::from(value));
+    // A hook given up on (HOOK_WITHIN) is killed, not left to write the
+    // record beside the next try's (bead mimid-hehk.169).
+    // ponytail: SIGKILL to the hook's own process only; a process the
+    // hook started lives on. A process group killed whole is the upgrade.
+    command.kill_on_drop(true);
     // Nothing is read from the hook's output; it goes wherever the
     // agent's does, so an operator can see what it said.
     let run = command.status();
@@ -823,5 +829,56 @@ mod tests {
             past_renewal(&dir.path().join("absent")),
             "a certificate that cannot be read is asked for"
         );
+    }
+
+    /// A hook given up on is killed, not left running beside the next
+    /// try (bead mimid-hehk.169). The timeout gives up by dropping the
+    /// run, as this test does. The hook holds a FIFO's write end open
+    /// for as long as it lives, so the reader's end of file is its
+    /// death.
+    #[tokio::test]
+    async fn a_hook_given_up_on_is_killed() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("alive");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo: {made}");
+        let hook = dir.path().join("hook");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\nexec 3>'{}'\nexec sleep 600\n", fifo.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (opened, started) = tokio::sync::oneshot::channel();
+        let (closed, ended) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut alive = std::fs::File::open(&fifo).unwrap();
+            let _ = opened.send(());
+            let mut rest = Vec::new();
+            let _ = closed.send(alive.read_to_end(&mut rest));
+        });
+        {
+            let run = run_hook(&hook, "_acme-challenge.mimid.example", "token");
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => panic!("the hook ended by itself: {result:?}"),
+                _ = started => {}
+            }
+        }
+        // Not a wait for the kill to happen by now: the end of file is
+        // the event, and the bound only turns a hook that lives on
+        // (`sleep 600`) into a failure rather than a hang.
+        let read = tokio::time::timeout(Duration::from_secs(60), ended)
+            .await
+            .expect("the hook was still running a minute after it was given up on")
+            .unwrap();
+        read.unwrap();
     }
 }

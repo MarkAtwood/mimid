@@ -49,7 +49,7 @@ pub fn describe_groups(path: &Path, user: Option<&str>) -> Result<Value, AgentEr
     let Some((user, user_uri, signature_public_key, group_rooms)) = state else {
         return Ok(json!([]));
     };
-    let key = decode_hex(&signature_public_key).ok_or_else(|| AgentError::State {
+    let key = hex::decode(&signature_public_key).map_err(|_| AgentError::State {
         path: path.to_owned(),
         detail: "the agent_state row's signature_public_key is not hex".to_owned(),
         source: None,
@@ -77,7 +77,7 @@ pub fn describe_groups(path: &Path, user: Option<&str>) -> Result<Value, AgentEr
         })?;
     let mut groups = Vec::new();
     for (group_id_hex, room) in group_rooms {
-        let Some(group_id) = decode_hex(&group_id_hex) else {
+        let Ok(group_id) = hex::decode(&group_id_hex) else {
             continue;
         };
         // A group the row names but OpenMLS no longer holds is reported
@@ -182,12 +182,34 @@ fn read_state(path: &Path, named: Option<&str>) -> Result<Option<Named>, AgentEr
     Ok(Some((user, user_uri, key, groups)))
 }
 
-/// `text` as bytes, or `None` if it is not hex.
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row whose key or group ID is text but not hex is an error or a
+    /// skipped group, never a panic: a hex digit pair cut through the
+    /// middle of a two-octet character panicked (bead mimid-hehk.170).
+    #[test]
+    fn a_row_that_is_not_hex_is_refused_without_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("CREATE TABLE agent_state (user_id INTEGER, record TEXT)")
+            .unwrap();
+        let record = json!({
+            "user_uri": "mimi://a.example/u/alice",
+            "signature_public_key": "a\u{e9}b",
+            "group_rooms": {},
+        });
+        connection
+            .execute(
+                "INSERT INTO agent_state VALUES (1, ?1)",
+                [record.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+        let error = describe_groups(&path, None).unwrap_err();
+        assert!(error.to_string().contains("not hex"), "{error}");
     }
-    (0..text.len() / 2)
-        .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok())
-        .collect()
 }

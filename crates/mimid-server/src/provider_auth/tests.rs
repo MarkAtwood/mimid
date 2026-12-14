@@ -862,3 +862,27 @@ fn the_fanout_sequence_is_covered_when_it_is_there() {
          could sign at all: {components:?}"
     );
 }
+
+/// A refusal's message does not repeat its source, and the reason is
+/// still in the chain the log writes (bead mimid-hehk.128).
+#[test]
+fn a_refusal_says_its_reason_once() {
+    for (refusal, reason) in [
+        (
+            Refusal::Signature(httpsig::Error::Malformed("Signature")),
+            "malformed Signature",
+        ),
+        (
+            Refusal::Nonce(NonceRefusal::Replayed),
+            "the signature's nonce was already used",
+        ),
+    ] {
+        assert!(
+            !crate::stream::repeats_source(&refusal),
+            "{refusal}: {:?}",
+            std::error::Error::source(&refusal).map(ToString::to_string)
+        );
+        let chain = crate::stream::error_chain(&refusal);
+        assert_eq!(chain.matches(reason).count(), 1, "{chain}");
+    }
+}

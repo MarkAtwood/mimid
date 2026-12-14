@@ -52,7 +52,8 @@ pub(crate) fn is_accepted(private: &Map<String, Value>) -> bool {
 ///
 /// # Errors
 ///
-/// `serverFail` if the store fails.
+/// `serverFail` if the store fails, or if the stored `privateMetadata`
+/// is not a JSON object.
 pub(crate) async fn set_accepted(
     store: &Store,
     bus: &ChangeBus,
@@ -74,19 +75,31 @@ pub(crate) async fn set_accepted(
             Ok(())
         }
         MetadataUpdate::Unchanged => Ok(()),
-        MetadataUpdate::Refused(refusal) => Err(refusal),
+        MetadataUpdate::Refused(Unchangeable::Refused(refusal)) => Err(refusal),
+        MetadataUpdate::Refused(Unchangeable::Corrupt(error)) => return Err(server_fail(&error)),
         // A variant added later.
         _ => Err(Refusal::new("notFound")),
     })
 }
 
+/// Why [`change`] wrote nothing.
+#[derive(Debug)]
+enum Unchangeable {
+    /// The request's refusal, for the client.
+    Refused(Refusal),
+    /// The stored `privateMetadata`, or the new one, is not a JSON
+    /// object: the server's failure, logged, not the client's (bead
+    /// mimid-hehk.154).
+    Corrupt(serde_json::Error),
+}
+
 /// The new stored `privateMetadata` with the record set or cleared over
-/// `stored`, `None` if it is unchanged, or the refusal.
-fn change(stored: Option<&str>, accepted: bool) -> Result<Option<String>, Refusal> {
+/// `stored`, `None` if it is unchanged, or why not.
+fn change(stored: Option<&str>, accepted: bool) -> Result<Option<String>, Unchangeable> {
     let current: Map<String, Value> = match stored {
         None => Map::new(),
         // The schema stores only JSON objects.
-        Some(text) => serde_json::from_str(text).map_err(|_| Refusal::new("serverFail"))?,
+        Some(text) => serde_json::from_str(text).map_err(Unchangeable::Corrupt)?,
     };
     let mut next = current.clone();
     if accepted {
@@ -97,11 +110,13 @@ fn change(stored: Option<&str>, accepted: bool) -> Result<Option<String>, Refusa
     if next == current {
         return Ok(None);
     }
-    let text = serde_json::to_string(&next).map_err(|_| Refusal::new("serverFail"))?;
+    let text = serde_json::to_string(&next).map_err(Unchangeable::Corrupt)?;
     if text.len() > MAX_CHAT_PRIVATE_METADATA_LEN {
-        return Err(Refusal::new("overQuota").with_description(format!(
-            "a Chat's privateMetadata may take at most {MAX_CHAT_PRIVATE_METADATA_LEN} octets"
-        )));
+        return Err(Unchangeable::Refused(
+            Refusal::new("overQuota").with_description(format!(
+                "a Chat's privateMetadata may take at most {MAX_CHAT_PRIVATE_METADATA_LEN} octets"
+            )),
+        ));
     }
     Ok(Some(text))
 }
@@ -133,7 +148,24 @@ mod tests {
     fn a_full_private_metadata_is_over_quota() {
         let filler = "x".repeat(MAX_CHAT_PRIVATE_METADATA_LEN);
         let stored = json!({"example.com": filler}).to_string();
-        let refusal = change(Some(&stored), true).unwrap_err();
+        let Err(Unchangeable::Refused(refusal)) = change(Some(&stored), true) else {
+            panic!("not refused");
+        };
         assert_eq!(refusal.code, "overQuota");
+    }
+
+    /// A stored `privateMetadata` that does not parse is the server's
+    /// failure, with serde's reason, not a refusal that drops it (bead
+    /// mimid-hehk.154).
+    #[test]
+    fn a_damaged_private_metadata_is_a_failure_with_its_reason() {
+        for stored in ["{not json", "[1, 2]"] {
+            match change(Some(stored), true) {
+                Err(Unchangeable::Corrupt(error)) => {
+                    assert!(!error.to_string().is_empty(), "{stored}");
+                }
+                other => panic!("{stored}: {other:?}"),
+            }
+        }
     }
 }

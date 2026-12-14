@@ -774,8 +774,18 @@ struct SetProfile {
 async fn get_user(State(store): State<Store>, Path(user): Path<String>) -> Response {
     match store.profile(&user).await {
         Ok(Some((name, attributes))) => {
-            let attributes: serde_json::Value =
-                serde_json::from_str(&attributes).unwrap_or_else(|_| serde_json::json!({}));
+            // Damaged attributes are the store's failure, as
+            // `set_attribute` says, not an empty set (bead mimid-hehk.154).
+            let Ok(attributes) =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&attributes)
+            else {
+                return store_failure(
+                    "read a user",
+                    &crate::store::StoreError::Corrupt(
+                        "an account's attributes are not a JSON object",
+                    ),
+                );
+            };
             Json(serde_json::json!({
                 "user": user,
                 "displayName": name,

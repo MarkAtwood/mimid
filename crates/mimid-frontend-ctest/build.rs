@@ -1,11 +1,12 @@
-//! Compiles the C client library (clients/c) and the two programs the
+//! Compiles the C client library (clients/c) and the three programs the
 //! tests run (clients/c/tests) with the cc crate: warnings are errors,
 //! and AddressSanitizer and UndefinedBehaviorSanitizer are on where the
 //! compiler has them and a program built with them runs. Nothing is
 //! linked into a Rust crate: the programs are written to OUT_DIR and
-//! named to the tests through `MFE_TOOL` and `MFE_LIVE`, what the
-//! sanitizer probe found through `MFE_SANITIZERS`, and the compiler
-//! through `MFE_CC`.
+//! named to the tests through `MFE_TOOL`, `MFE_LIVE` and
+//! `MFE_ALLOCFAIL` (linked with a second build of the library whose
+//! allocations it can fail), what the sanitizer probe found through
+//! `MFE_SANITIZERS`, and the compiler through `MFE_CC`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,24 +135,43 @@ fn main() {
     library.push(vendor.join("cborencoder.c"));
     library.push(vendor.join("cborerrorstrings.c"));
 
-    let compile = |files: &[PathBuf]| -> Vec<PathBuf> {
+    // `failing`: the library again, in a directory of its own, with its
+    // allocations through mfe_allocfail.c's functions.
+    let compile = |files: &[PathBuf], failing: bool| -> Vec<PathBuf> {
         let mut build = base(&c);
         for flag in &flags {
             build.flag(flag);
         }
+        if failing {
+            build.out_dir(out.join("allocfail"));
+            for (name, to) in [
+                ("malloc", "mfe_test_malloc"),
+                ("calloc", "mfe_test_calloc"),
+                ("realloc", "mfe_test_realloc"),
+            ] {
+                build.define(name, to);
+            }
+        }
         build.files(files).compile_intermediates()
     };
-    let objects = compile(&library);
-    for (program, source, var) in [
-        ("mfe-tool", "mfe_tool.c", "MFE_TOOL"),
-        ("mfe-live", "mfe_live.c", "MFE_LIVE"),
+    let objects = compile(&library, false);
+    let failing = compile(&library, true);
+    for (program, source, var, objects) in [
+        ("mfe-tool", "mfe_tool.c", "MFE_TOOL", &objects),
+        ("mfe-live", "mfe_live.c", "MFE_LIVE", &objects),
+        (
+            "mfe-allocfail",
+            "mfe_allocfail.c",
+            "MFE_ALLOCFAIL",
+            &failing,
+        ),
     ] {
-        let main = compile(&[c.join("tests").join(source)]);
+        let main = compile(&[c.join("tests").join(source)], false);
         let path = out.join(program);
         let status = compiler
             .to_command()
             .args(&flags)
-            .args(&objects)
+            .args(objects)
             .args(&main)
             .arg("-o")
             .arg(&path)
