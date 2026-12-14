@@ -96,6 +96,11 @@
 //! - `last_used_at` is written at most once a [`LAST_USED_EVERY_MS`] per
 //!   credential, so it can be that much behind. The agent token keeps no
 //!   last use.
+//! - When the table cannot be read again after a write of this process's
+//!   (an add, replace or revoke, which then still succeeds; bead
+//!   mimid-hehk.182), or before a check, checks go by the rows read
+//!   before, until a read succeeds: a revoked password still logs in
+//!   and a new one does not.
 //! - The Bearer cache holds at most [`MAX_CACHED`] entries and is emptied
 //!   when full.
 //! - Every user's unrevoked rows are read again on each change to the
@@ -607,8 +612,11 @@ struct Loaded {
     /// Whose each row of `rows` is.
     owners: HashMap<CredentialId, UserId>,
     operator: Option<Operator>,
-    /// `PRAGMA data_version` when read.
-    data_version: i64,
+    /// `PRAGMA data_version` when read; `None` before the first read and
+    /// after a failed reload after this connection's own write
+    /// ([`Logins::reload_after_write`]), which does not move it, so the
+    /// next [`Logins::refresh`] reads again.
+    data_version: Option<i64>,
 }
 
 impl Loaded {
@@ -740,10 +748,15 @@ pub struct Logins {
     /// Outstanding WebSocket tickets ([`tickets`]).
     tickets: tickets::Tickets,
     /// Run once by the next [`Logins::reload`] between reading the rows
-    /// and storing them, so a test can put another reload there.
+    /// and storing them, so a test can put another reload there, or make
+    /// the reload fail by returning an error.
     #[cfg(test)]
-    after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_read: Mutex<Option<AfterRead>>,
 }
+
+/// [`Logins::after_read`]'s hook.
+#[cfg(test)]
+type AfterRead = Box<dyn FnOnce() -> Result<(), CredentialError> + Send>;
 
 impl std::fmt::Debug for Logins {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1152,7 +1165,7 @@ impl Logins {
         {
             let hook = lock(&self.after_read).take();
             if let Some(hook) = hook {
-                hook();
+                hook()?;
             }
         }
         let read = read.map_err(|e| self.read_error(e))?;
@@ -1187,7 +1200,7 @@ impl Logins {
             rows,
             owners,
             operator,
-            data_version,
+            data_version: Some(data_version),
         };
         let changed = loaded.active_ids() != before;
         lock(&self.cache).retain(|_, login| loaded.still_valid(login));
@@ -1211,10 +1224,26 @@ impl Logins {
         let version: i64 = lock(&self.connection)
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .map_err(self.database_error())?;
-        if version == lock(&self.loaded).data_version {
+        if Some(version) == lock(&self.loaded).data_version {
             return Ok(false);
         }
         self.reload()
+    }
+
+    /// [`Logins::reload`] after this connection committed a write, which
+    /// cannot be undone by then (bead mimid-hehk.182): a failure is logged
+    /// and the rows read before are marked stale, so the next
+    /// [`Logins::refresh`] (every check runs one) reads them again. Until
+    /// one succeeds, checks go by the rows read before the write.
+    fn reload_after_write(&self) {
+        if let Err(error) = self.reload() {
+            lock(&self.loaded).data_version = None;
+            tracing::warn!(
+                name: "agent_credentials_unreadable",
+                error = &error as &dyn std::error::Error,
+                "the credential table could not be read again"
+            );
+        }
     }
 
     /// [`Logins::refresh`] before a check: a failure is logged, and the
@@ -1784,7 +1813,10 @@ impl Credentials {
     ///
     /// [`CredentialError::Name`], [`CredentialError::Exists`],
     /// [`CredentialError::TooMany`], [`CredentialError::NoUser`],
-    /// [`CredentialError::Random`], and the database's.
+    /// [`CredentialError::Random`], and the database's; on any of them
+    /// nothing was changed. Once the row is written nothing fails: a
+    /// failure to read the table again is logged, and the next check
+    /// reads it.
     pub async fn add(
         &self,
         name: &str,
@@ -1810,20 +1842,15 @@ impl Credentials {
         let password = AppPassword::generate(&user_name)?;
         let verifier = Verifier::derive(password.shown().as_bytes(), &salt, ITERATIONS);
         let turn = self.logins.gate.turn().await;
-        let id = self.insert(name, &verifier, created_by)?;
+        let info = self.insert(name, &verifier, created_by)?;
         drop(turn);
-        self.logins.reload()?;
+        self.logins.reload_after_write();
         tracing::info!(
             name: "agent_credential_added",
             credential = name,
             by = created_by,
             "app password made"
         );
-        let info = self
-            .list()
-            .into_iter()
-            .find(|i| i.id == id)
-            .ok_or_else(|| CredentialError::NoSuch(name.to_owned()))?;
         Ok((info, password))
     }
 
@@ -1832,7 +1859,7 @@ impl Credentials {
         name: &str,
         verifier: &Verifier,
         created_by: &str,
-    ) -> Result<CredentialId, CredentialError> {
+    ) -> Result<CredentialInfo, CredentialError> {
         let (connection, _turn) = self.logins.writing();
         self.insert_on(&connection, name, verifier, created_by)
     }
@@ -1840,14 +1867,15 @@ impl Credentials {
     /// The INSERT of [`Credentials::insert`] on `connection`, which the
     /// caller holds with a turn of the write gate: for
     /// [`Credentials::replace`], which inserts inside its own transaction
-    /// on the connection it already holds.
+    /// on the connection it already holds. Returns the row as inserted.
     fn insert_on(
         &self,
         connection: &Connection,
         name: &str,
         verifier: &Verifier,
         created_by: &str,
-    ) -> Result<CredentialId, CredentialError> {
+    ) -> Result<CredentialInfo, CredentialError> {
+        let created_at = now_ms();
         let result = connection.execute(
             "INSERT INTO credentials (user_id, name, kind, salt, iterations, stored_key,
                                       server_key, created_at, created_by)
@@ -1860,12 +1888,21 @@ impl Credentials {
                 verifier.iterations(),
                 &verifier.stored_key()[..],
                 &verifier.server_key()[..],
-                to_i64(now_ms()),
+                to_i64(created_at),
                 created_by,
             ],
         );
         match result {
-            Ok(_) => Ok(CredentialId(connection.last_insert_rowid())),
+            Ok(_) => Ok(CredentialInfo {
+                id: CredentialId(connection.last_insert_rowid()),
+                name: name.to_owned(),
+                kind: Kind::AppPassword,
+                created_at,
+                created_by: created_by.to_owned(),
+                last_used_at: None,
+                last_used_by: None,
+                revoked_at: None,
+            }),
             Err(rusqlite::Error::SqliteFailure(e, _))
                 if e.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -1890,7 +1927,9 @@ impl Credentials {
     /// [`CredentialError::Name`], [`CredentialError::TooMany`] when none
     /// is replaced and the user has [`MAX_ACTIVE`] already,
     /// [`CredentialError::NoUser`], [`CredentialError::Random`], and the
-    /// database's; on any of them nothing was changed.
+    /// database's; on any of them nothing was changed. Once the
+    /// transaction commits nothing fails: a failure to read the table
+    /// again is logged, and the next check reads it.
     pub async fn replace(
         &self,
         name: &str,
@@ -1914,7 +1953,7 @@ impl Credentials {
         let password = AppPassword::generate(&user_name)?;
         let verifier = Verifier::derive(password.shown().as_bytes(), &salt, ITERATIONS);
         let turn = self.logins.gate.turn().await;
-        let (revoked, id) = {
+        let (revoked, info) = {
             // One connection lock, one turn within the awaited one; the
             // INSERT goes through `insert_on`, not `insert`, which would
             // lock the connection again.
@@ -1931,13 +1970,13 @@ impl Credentials {
                     params![to_i64(now_ms()), user, name],
                 )
                 .map_err(|e| self.logins.database_error()(e))?;
-            let id = self.insert_on(&tx, name, &verifier, by)?;
+            let info = self.insert_on(&tx, name, &verifier, by)?;
             purge_revoked(&tx, user).map_err(|e| self.logins.database_error()(e))?;
             tx.commit().map_err(|e| self.logins.database_error()(e))?;
-            (revoked, id)
+            (revoked, info)
         };
         drop(turn);
-        self.logins.reload()?;
+        self.logins.reload_after_write();
         if revoked > 0 {
             tracing::info!(
                 name: "agent_credential_revoked",
@@ -1952,11 +1991,6 @@ impl Credentials {
             by,
             "app password made"
         );
-        let info = self
-            .list()
-            .into_iter()
-            .find(|i| i.id == id)
-            .ok_or_else(|| CredentialError::NoSuch(name.to_owned()))?;
         Ok((info, password))
     }
 
@@ -1966,7 +2000,10 @@ impl Credentials {
     ///
     /// # Errors
     ///
-    /// [`CredentialError::NoSuch`], and the database's.
+    /// [`CredentialError::NoSuch`], and the database's; on any of them
+    /// nothing was changed. Once the revocation commits nothing fails: a
+    /// failure to read the table again is logged, and the next check
+    /// reads it.
     pub async fn revoke(&self, name: &str, by: &str) -> Result<CredentialInfo, CredentialError> {
         self.logins.refresh()?;
         let user = self.tenant.user_id();
@@ -1977,6 +2014,7 @@ impl Credentials {
             .map(|r| r.info.clone())
             .ok_or_else(|| CredentialError::NoSuch(name.to_owned()))?;
         let turn = self.logins.gate.turn().await;
+        let revoked_at = now_ms();
         {
             let (connection, _within) = self.logins.writing();
             let database = |e| self.logins.database_error()(e);
@@ -1988,24 +2026,24 @@ impl Credentials {
             tx.execute(
                 "UPDATE credentials SET revoked_at = ?1
                  WHERE user_id = ?2 AND id = ?3 AND revoked_at IS NULL",
-                params![to_i64(now_ms()), user, row.id.0],
+                params![to_i64(revoked_at), user, row.id.0],
             )
             .map_err(database)?;
             purge_revoked(&tx, user).map_err(database)?;
             tx.commit().map_err(database)?;
         }
         drop(turn);
-        self.logins.reload()?;
+        self.logins.reload_after_write();
         tracing::info!(
             name: "agent_credential_revoked",
             credential = name,
             by,
             "credential revoked"
         );
-        self.list()
-            .into_iter()
-            .find(|i| i.id == row.id)
-            .ok_or_else(|| CredentialError::NoSuch(name.to_owned()))
+        Ok(CredentialInfo {
+            revoked_at: Some(revoked_at),
+            ..row
+        })
     }
 }
 
@@ -2383,6 +2421,7 @@ mod tests {
         *logins.after_read.lock().unwrap() = Some(Box::new(move || {
             read_tx.send(()).unwrap();
             go_rx.recv().unwrap();
+            Ok(())
         }));
         std::thread::scope(|scope| {
             let a = scope.spawn(|| logins.reload().unwrap());
@@ -2399,6 +2438,89 @@ mod tests {
         });
         assert!(!logins.is_active(info.id), "the revocation stands");
         assert_eq!(logins.check_plain(password.shown().as_bytes(), None), None);
+    }
+
+    /// Makes the next [`Logins::reload`] fail after its read, as a busy
+    /// or unreadable database would.
+    fn fail_next_reload(logins: &Logins) {
+        *logins.after_read.lock().unwrap() = Some(Box::new(|| {
+            Err(CredentialError::Malformed(
+                "injected by the test".to_owned(),
+            ))
+        }));
+    }
+
+    /// Asserts that the hook [`fail_next_reload`] set has run.
+    fn reload_failed(logins: &Logins) {
+        assert!(
+            logins.after_read.lock().unwrap().is_none(),
+            "the reload after the write ran and failed"
+        );
+    }
+
+    /// A reload that fails after `replace` has committed does not make it
+    /// report an error (bead mimid-hehk.182): the old password is revoked
+    /// in the database, so the new one is returned, and the next check
+    /// reads the table again, which the connection's own write would not
+    /// make it do: the old password is refused and the new one logs in.
+    #[test]
+    fn a_failed_reload_after_replace_still_returns_the_new_password() {
+        let (_dir, credentials) = open();
+        let logins = credentials.logins();
+        let (first, old) = now(credentials.replace("enrolment", "cli")).unwrap();
+        fail_next_reload(logins);
+        let (info, new) = now(credentials.replace("enrolment", "cli")).unwrap();
+        reload_failed(logins);
+        assert!(info.id > first.id);
+        assert_eq!(info.name, "enrolment");
+        assert_eq!(info.created_by, "cli");
+        assert_eq!(info.revoked_at, None);
+        assert_eq!(logins.check_plain(old.shown().as_bytes(), None), None);
+        let login = logins.check_plain(new.shown().as_bytes(), None).unwrap();
+        assert_eq!(login.id, info.id);
+        let listed = credentials.list();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].revoked_at.is_some() && listed[1].id == info.id);
+    }
+
+    /// The same for `add`: the password it made is returned, not an
+    /// error that leaves an active credential nobody was shown.
+    #[test]
+    fn a_failed_reload_after_add_still_returns_the_new_password() {
+        let (_dir, credentials) = open();
+        let logins = credentials.logins();
+        fail_next_reload(logins);
+        let (info, password) = now(credentials.add("phone", "cli")).unwrap();
+        reload_failed(logins);
+        assert_eq!(info.name, "phone");
+        let login = logins
+            .check_plain(password.shown().as_bytes(), None)
+            .unwrap();
+        assert_eq!(login.id, info.id);
+        let listed = credentials.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (listed[0].id, listed[0].created_at),
+            (info.id, info.created_at)
+        );
+    }
+
+    /// The same for `revoke`: the revocation is reported, and the next
+    /// check refuses the revoked password, rather than the check going
+    /// by the rows read before it.
+    #[test]
+    fn a_failed_reload_after_revoke_still_reports_the_revocation() {
+        let (_dir, credentials) = open();
+        let logins = credentials.logins();
+        let (info, password) = now(credentials.add("phone", "cli")).unwrap();
+        fail_next_reload(logins);
+        let revoked = now(credentials.revoke("phone", "cli")).unwrap();
+        reload_failed(logins);
+        assert_eq!(revoked.id, info.id);
+        assert!(revoked.revoked_at.is_some());
+        assert_eq!(logins.check_plain(password.shown().as_bytes(), None), None);
+        assert!(!logins.is_active(info.id));
+        assert_eq!(credentials.list(), vec![revoked]);
     }
 
     /// `replace` swaps an app password in one step: the old one stops
