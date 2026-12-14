@@ -116,4 +116,7 @@ openmls.workspace = true
 openmls_basic_credential = "=0.6.0"
 openmls_rust_crypto.workspace = true
 tempfile = "=3.23.0"
+# test-util: the paused clock of the connection deadline tests in
+# src/net.rs (bead mimid-hehk.31).
+tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "=0.5.2", features = ["util"] }

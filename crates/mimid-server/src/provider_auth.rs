@@ -71,8 +71,10 @@
 //! The span covers this layer, so its duration is the cost of reading the
 //! body and of the mechanisms (a DNS or TLSA lookup, when one happens) and
 //! not the handler's. A body past
-//! [`MAX_BODY_LEN`](crate::http::MAX_BODY_LEN) is `refused` in it too, so
-//! every refusal this layer makes after it starts reading is in a span.
+//! [`MAX_BODY_LEN`](crate::http::MAX_BODY_LEN) is `refused` in it too
+//! (`413`), as is one not received within
+//! [`REQUEST_DEADLINE`](crate::net::REQUEST_DEADLINE) (`408`, problem type
+//! `request-timeout`; bead mimid-hehk.31), so every refusal this layer makes after it starts reading is in a span.
 //! The refusals it makes before that, cheaply and with a DEBUG event, are
 //! not:
 //!
@@ -819,6 +821,15 @@ fn from_domain(headers: &HeaderMap) -> Option<Domain> {
     Domain::try_from(domain.to_owned()).ok()
 }
 
+/// Whether `error`, or an error it wraps, is [`std::io::ErrorKind::TimedOut`].
+fn timed_out(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+    })
+}
+
 /// The protocol endpoint of a `/v1/` path, for logs: the segment after
 /// `/v1/` (`keyMaterial`, `notify`, ...). The rest of the path names
 /// rooms and users, which these events leave out.
@@ -929,16 +940,31 @@ pub async fn check(
     let read = to_bytes(body, crate::http::MAX_BODY_LEN)
         .instrument(span.clone())
         .await;
-    let Ok(body) = read else {
-        let _entered = span.enter();
-        span.record("outcome", "refused");
-        span.record("reason", "request body too large");
-        tracing::debug!(
-            reason = "request body too large",
-            status = StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-            "request refused"
-        );
-        return crate::http::problem(StatusCode::PAYLOAD_TOO_LARGE, "too-large");
+    let body = match read {
+        Ok(body) => body,
+        Err(error) => {
+            // The deadline of `crate::net` ends a body with `TimedOut`
+            // (bead mimid-hehk.31); any other failure is the length limit
+            // or a body cut short, answered as before.
+            let (status, kind, reason) = if timed_out(&error) {
+                (
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request-timeout",
+                    "request body not received in time",
+                )
+            } else {
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too-large",
+                    "request body too large",
+                )
+            };
+            let _entered = span.enter();
+            span.record("outcome", "refused");
+            span.record("reason", reason);
+            tracing::debug!(reason, status = status.as_u16(), "request refused");
+            return crate::http::problem(status, kind);
+        }
     };
     let Ok(uri) = format!("{}{path}", auth.base_url).parse::<Uri>() else {
         let _entered = span.enter();
