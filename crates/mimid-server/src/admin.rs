@@ -351,7 +351,12 @@ pub async fn run(
     let command = Command::parse(args)?;
     let addr = listen.ok_or(AdminError::NoListener)?;
     let base = format!("http://{addr}/local/v1");
-    let client = reqwest::Client::new();
+    // No proxy: the address is loopback, and the token must not leave
+    // the host (bead mimid-hehk.56).
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|source| AdminError::Http { addr, source })?;
     let request = match &command {
         Command::HubSender => client.get(format!("{base}/hub-sender")),
         Command::Rooms => client.get(format!("{base}/rooms")),

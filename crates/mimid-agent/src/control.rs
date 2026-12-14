@@ -279,7 +279,15 @@ async fn with(
         format!("127.0.0.1:{}", at.port())
     };
     let url = format!("http://{host}{path}");
-    let client = reqwest::Client::new();
+    // No proxy: the address is loopback, and the token must not leave
+    // the host (bead mimid-hehk.56).
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|source| ControlError::Unreachable {
+            at: host.clone(),
+            source,
+        })?;
     let request = if post {
         client.post(&url)
     } else {
