@@ -38,6 +38,7 @@ A Rust reference implementation of IETF MIMI over MLS (RFC 9420), plus enough pr
 | draft-ietf-mimi-arch | -03 |
 | draft-ietf-mls-extensions | -11 |
 | draft-ietf-mls-ratchet-tree-options | -02 |
+| draft-atwood-mls-didwebvh-credential | -01 |
 
 ## Settled decisions: do not relitigate
 

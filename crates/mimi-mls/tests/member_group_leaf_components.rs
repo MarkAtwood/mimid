@@ -383,7 +383,7 @@ fn a_commit_carrying_a_newer_did_webvh_credential_keeps_the_group_leaf_list() {
         .expect("d1 takes v2");
 
     // Member::commit puts the newer credential in the UpdatePath's leaf
-    // (draft-atwood-mls-didwebvh-credential-00 §Revoking a Device, step 2).
+    // (draft-atwood-mls-didwebvh-credential-01 §Revoking a Device, step 2).
     m1.commit(&d1, &[], &[], &[], no_components)
         .expect("Commit with the new credential");
     m1.merge_pending_commit(&d1).expect("merge");

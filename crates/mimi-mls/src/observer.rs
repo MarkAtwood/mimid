@@ -399,7 +399,7 @@ pub enum ObserverError {
     /// ([`Observer::check_stored_proposals`]).
     #[error("the pending proposals cannot all be committed: {0}")]
     ProposalListInvalid(&'static str),
-    /// The draft-atwood-mls-didwebvh-credential-00 rules refused the input
+    /// The draft-atwood-mls-didwebvh-credential-01 rules refused the input
     /// (see [`Observer::enforce_did_webvh`]). The group state is unchanged.
     #[error("refused by the did_webvh rules")]
     DidWebvh(#[source] crate::didwebvh::DidWebvhError),
@@ -461,7 +461,7 @@ pub struct Observer {
     pending_commit: Option<(StagedCommit, Sender, LeafNodeIndex)>,
     /// The leaf index of the committer of the last merged Commit.
     committer: Option<LeafNodeIndex>,
-    /// The code points under which the draft-atwood-mls-didwebvh-credential-00
+    /// The code points under which the draft-atwood-mls-didwebvh-credential-01
     /// rules are enforced, once [`Observer::enforce_did_webvh`] is called.
     did_webvh: Option<mls_didwebvh::CodePoints>,
     /// The `did_webvh` credentials of the tree, counted toward the shared
@@ -557,7 +557,7 @@ impl Observer {
         })
     }
 
-    /// From now on, applies the rules of draft-atwood-mls-didwebvh-credential-00
+    /// From now on, applies the rules of draft-atwood-mls-didwebvh-credential-01
     /// to this group under `code_points`, as a [`Member`] whose identity
     /// uses `did_webvh` does: every `did_webvh` leaf in Proposals and
     /// Commits is verified and bound, and every Commit is checked against
@@ -1163,7 +1163,7 @@ impl Observer {
         self.group.group_id().as_slice()
     }
 
-    /// draft-atwood-mls-didwebvh-credential-00 §When the Rules Apply: a
+    /// draft-atwood-mls-didwebvh-credential-01 §When the Rules Apply: a
     /// proposal's leaf is checked on its own, when the rules are enforced.
     fn check_did_webvh_proposal(
         &mut self,

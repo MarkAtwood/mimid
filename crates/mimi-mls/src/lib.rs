@@ -7,7 +7,7 @@
 //! signature key, fixed to ciphersuite
 //! `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (RFC 9420 suite 1). An
 //! identity can instead carry a `did_webvh` credential
-//! (draft-atwood-mls-didwebvh-credential-00, [`Identity::set_did_webvh_credential`]):
+//! (draft-atwood-mls-didwebvh-credential-01, [`Identity::set_did_webvh_credential`]):
 //! the user's own did:webvh log authorizes each device, and the groups it
 //! joins enforce the draft's rules ([`didwebvh`]). An
 //! [`Identity`] publishes KeyPackages through [`Identity::key_package`]. The
@@ -26,7 +26,7 @@
 //! # Limitations
 //!
 //! - BasicCredential (decision mimid-1wgh.16), the `did_webvh`
-//!   credential of draft-atwood-mls-didwebvh-credential-00 and the `x509`
+//!   credential of draft-atwood-mls-didwebvh-credential-01 and the `x509`
 //!   credential of RFC 9420 §5.3 ([`x509`]) are supported.
 //!   With BasicCredential nothing binds the identity to the signature key,
 //!   so a malicious or impersonated provider can substitute keys
@@ -59,13 +59,13 @@
 //!   the MIMI user URI its log lists in `alsoKnownAs`
 //!   ([`didwebvh::mimi_user_uri`]; decision mimid-1wgh.4.81.21, INVENTED,
 //!   NOT FROM SPEC), and is reported with an empty identity when it lists
-//!   none or several. The credential is carried inside an `opaque<V>` (decision
-//!   mimid-1wgh.4.81.8). The `did_webvh_heads` record is an
-//!   `app_data_dictionary` component changed by AppDataUpdate proposals,
-//!   not the draft's GroupContext extension (decision mimid-1wgh.4.81.33;
-//!   INVENTED, NOT FROM SPEC), so a peer implementing the draft as written
-//!   does not interoperate, and its default component ID is a private-use
-//!   value (decision mimid-1wgh.4.81.35). [`member::Member::commit`] adds
+//!   none or several. The credential is carried inside an `opaque<V>`, and
+//!   the `did_webvh_heads` record is an `app_data_dictionary` component
+//!   changed by AppDataUpdate proposals, as -01 specifies (-00 had neither,
+//!   and a peer implementing -00 does not interoperate); its default
+//!   component ID is -01's interim private-use 0xF013. The default
+//!   credential type is still -00's suggested 0x0008, which -01 says
+//!   never to use ([`CodePoints::DEFAULT`](mls_didwebvh::CodePoints::DEFAULT)). [`member::Member::commit`] adds
 //!   the record change and the Removes the rules require by itself
 //!   (decision mimid-1wgh.4.81.17), and a Commit that changes the record
 //!   also removes every member whose leaf does not list the AppDataUpdate
@@ -220,7 +220,7 @@ pub enum Error {
     InvalidExtraComponent(u16),
     /// A `did_webvh` credential failed verification, does not authorize
     /// the identity's key, or is not a valid successor
-    /// (draft-atwood-mls-didwebvh-credential-00).
+    /// (draft-atwood-mls-didwebvh-credential-01).
     #[error("the did_webvh credential is unusable")]
     DidWebvh(#[source] didwebvh::DidWebvhError),
     /// An `x509` credential does not bind the identity's key (RFC 9420

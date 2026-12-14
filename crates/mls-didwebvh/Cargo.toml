@@ -3,7 +3,7 @@ name = "mls-didwebvh"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "draft-atwood-mls-didwebvh-credential-00: the did_webvh MLS credential, its log verification and group rules, for mimid"
+description = "draft-atwood-mls-didwebvh-credential-01: the did_webvh MLS credential, its log verification and group rules, for mimid"
 
 [dependencies]
 # The controller side signs log entries (eddsa-jcs-2022); the version

@@ -13,7 +13,8 @@ private-use 0xF013 and stays a setting (decision mimid-1wgh.4.81.35); a
 keyMaterial request from a `did_webvh` room requires the credential type and
 takes it to imply the component (decision mimid-1wgh.4.81.36). The
 extension form below is the draft's, and was mimid's until the switch; the
-line counts are the spike's estimates.
+line counts are the spike's estimates. draft-atwood-mls-didwebvh-credential-01
+adopted the component form (§5.4) and 0xF013 as its interim component type.
 
 **Question.** draft-atwood-mls-didwebvh-credential keeps the
 `did_webvh_heads` record as a GroupContext extension, changed by a

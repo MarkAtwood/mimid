@@ -1,4 +1,4 @@
-//! draft-atwood-mls-didwebvh-credential-00 enforced by the receivers.
+//! draft-atwood-mls-didwebvh-credential-01 enforced by the receivers.
 //!
 //! Oracle: a plain OpenMLS client (the rogue), which knows nothing of the
 //! draft's rules, holds one of Alice's devices with a valid `did_webvh`
@@ -418,9 +418,8 @@ fn a_newer_log_without_the_record_change_is_refused() {
     });
 }
 
-/// §The Heads Extension: a group that carries the record MUST NOT remove
-/// it. As a component, a `remove` of it is an invalid AppDataUpdate
-/// (decision mimid-1wgh.4.81.33).
+/// §The Heads Component: a group that carries the record MUST NOT remove
+/// it: a `remove` of the component is an invalid AppDataUpdate.
 #[test]
 fn removing_the_record_is_refused() {
     let mut room = room();

@@ -2,9 +2,10 @@
 //! to each other to check who they are talking to
 //! (docs/design/identity-trust.md §3).
 //!
-//! Everything here is INVENTED, NOT FROM SPEC (decision mimid-1wgh.206)
-//! except the arithmetic, which is Signal's, byte for byte (libsignal
-//! commit b248c7c0, `rust/protocol/src/fingerprint.rs`,
+//! draft-atwood-mls-didwebvh-credential-01 §Comparing Identities defines
+//! both, as decision mimid-1wgh.206 chose them first; its §7.4 test vectors
+//! are this module's fixtures. The arithmetic is Signal's, byte for byte
+//! (libsignal commit b248c7c0, `rust/protocol/src/fingerprint.rs`,
 //! `Fingerprint::get_fingerprint` and `get_encoded_string`):
 //!
 //! ```text
@@ -42,10 +43,9 @@
 //!
 //! - No scannable (QR) form: libsignal's `ScannableFingerprint` protobuf
 //!   has no counterpart in IRC or JMAP (identity-trust.md §3.3).
-//! - The construction is mimid's own. Another implementation computes
-//!   the same digits only if it follows decision mimid-1wgh.206; until
-//!   it is written into draft-atwood-mls-didwebvh-credential (bead
-//!   mimid-7n7n.10.10) nothing else defines it.
+//! - The limits on the user URI ([`FingerprintError::EmptyUri`],
+//!   [`MAX_USER_URI_LEN`]) and on the key ([`MAX_SIGNATURE_KEY_LEN`]) are
+//!   mimid's; the draft sets none.
 //! - A half not in the cache costs [`ITERATIONS`] SHA-512 computations;
 //!   one in it costs a lock and a map lookup. [`cache`] has the cache's
 //!   own limitations.
@@ -97,12 +97,12 @@ pub const MAX_USER_URI_LEN: usize = 8000;
 pub const MAX_SIGNATURE_KEY_LEN: usize = 4096;
 
 /// Version for the per-user half: 0x6D ("m"), 1. Not Signal's 0x0000, so a
-/// mimid code and a Signal code over the same octets never coincide.
-/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.206).
+/// mimid code and a Signal code over the same octets never coincide
+/// (draft-atwood-mls-didwebvh-credential-01 §The Comparison Code).
 const USER_VERSION: [u8; 2] = [0x6D, 0x01];
 
-/// Version for the device fingerprint. INVENTED, NOT FROM SPEC (decision
-/// mimid-1wgh.206).
+/// Version for the device fingerprint
+/// (draft-atwood-mls-didwebvh-credential-01 §Device Fingerprints).
 const DEVICE_VERSION: [u8; 2] = [0x6D, 0x02];
 
 /// The prefix hashed before a key's octets for [`client_id`], NUL
@@ -115,9 +115,12 @@ const CLIENT_ID_OCTETS: usize = 16;
 /// The base58btc alphabet (Bitcoin's), the only characters an SCID has.
 const BASE58BTC: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-/// Why no half was computed. The refusals are mimid's own: INVENTED,
-/// NOT FROM SPEC (decision mimid-1wgh.206), each so that a half is never
-/// computed over an input no real identity has.
+/// Why no half was computed, so that a half is never computed over an
+/// input no real identity has. The SCID refusals are
+/// draft-atwood-mls-didwebvh-credential-01 §The Comparison Code's ("An
+/// SCID that is not 46 characters of the base58btc alphabet ... MUST NOT
+/// be used"); the rest are mimid's own: INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.206).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FingerprintError {

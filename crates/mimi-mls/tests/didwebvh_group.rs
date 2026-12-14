@@ -1,4 +1,4 @@
-//! draft-atwood-mls-didwebvh-credential-00 end to end over OpenMLS: two
+//! draft-atwood-mls-didwebvh-credential-01 end to end over OpenMLS: two
 //! users whose devices carry `did_webvh` credentials share a group, and
 //! revoking one of Alice's devices in her log removes it from the group.
 //!

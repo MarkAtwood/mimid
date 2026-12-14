@@ -94,7 +94,7 @@
 //! endpoint to hand it a log). The log must list the device's
 //! signature key and the user's URI in `alsoKnownAs`. `support` (default
 //! true) lets a BasicCredential agent share rooms with `did_webvh` users.
-//! The credential type defaults to the draft's suggested value, and the
+//! The credential type defaults to -00's suggested 0x0008, and the
 //! `app_data_dictionary` component that carries the record to the
 //! private-use 0xf013 (decisions mimid-1wgh.4.81.33, mimid-1wgh.4.81.35),
 //! until IANA assigns them. The extension form's `heads_extension_type` is

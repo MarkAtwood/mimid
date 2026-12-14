@@ -49,7 +49,7 @@ pub struct DidWebvhConfig {
     /// The `did_webvh` credential type and the record's
     /// `app_data_dictionary` component ID, which IANA has not assigned.
     /// Every member of a room must use the same values. Defaults to the
-    /// draft's suggested credential type 0x0008 and the private-use
+    /// credential type 0x0008 (-00's suggested value) and the private-use
     /// component 0xF013 (decision mimid-1wgh.4.81.35).
     pub code_points: CodePoints,
     /// Whether a BasicCredential identity lists `did_webvh` in its leaves

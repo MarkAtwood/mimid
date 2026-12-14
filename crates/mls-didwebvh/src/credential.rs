@@ -1,4 +1,4 @@
-//! The `DIDWebVHCredential` structure (draft-atwood-mls-didwebvh-credential-00
+//! The `DIDWebVHCredential` structure (draft-atwood-mls-didwebvh-credential-01
 //! §The did:webvh Credential).
 
 use crate::tls::{DecodeError, EncodeError, Reader, write_vector};
@@ -25,12 +25,12 @@ pub const MAX_WITNESS_FILE_LENGTH: usize = 1_048_576;
 ///
 /// # Carrying it in an MLS `Credential`
 ///
-/// The draft puts this structure directly in the `select` arm of RFC 9420's
-/// `Credential`. OpenMLS 0.9 and mls-rs both carry every credential type
-/// they do not know as `opaque<V>`, so neither can carry that encoding.
-/// mimid therefore carries `DIDWebVHCredential` inside an `opaque<V>`
-/// (INVENTED, NOT FROM SPEC; decision mimid-1wgh.4.81.8). This type's
-/// encoding is the inner value; the MLS library adds the outer length.
+/// The `select` arm of RFC 9420's `Credential` is `opaque did_webvh<V>`,
+/// which holds the TLS encoding of a `DIDWebVHCredential` (§The did:webvh
+/// Credential), the form OpenMLS 0.9 and mls-rs carry every credential
+/// type they do not know in (-01 adopted it from decision
+/// mimid-1wgh.4.81.8). This type's encoding is the inner value; the MLS
+/// library adds the outer length.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DidWebvhCredential {
     did_log: Vec<u8>,

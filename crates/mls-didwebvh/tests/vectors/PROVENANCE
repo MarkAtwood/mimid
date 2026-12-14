@@ -1,4 +1,10 @@
 vectors.json: interop vectors for draft-atwood-mls-didwebvh-credential-00.
+They hold under -01 unchanged: -01 keeps the DIDWebVHCredential and
+DIDWebVHHeads structures (credential_tls is the structure's own encoding,
+which -01 carries inside opaque<V>), the group rules and every rule these
+vectors exercise. No vector covers what -01 changed (a reference to a
+method embedded outside verificationMethod, numbers past 2^53 - 1, leap
+seconds, long base58btc text, malformed updateKeys).
 
 Generator: generate.mjs (this directory), run as `node generate.mjs` with
 Node v26.13.1, built-in crypto only, no npm packages. It

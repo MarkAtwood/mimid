@@ -19,6 +19,11 @@
 //! precision such as `3.141592653589793238462643383279` is not detected
 //! (decision mimid-1wgh.4.81.9).
 //!
+//! The integer limit was taken under -00. -01 §did:webvh Profile, Encoding,
+//! reads a number "as [RFC8785] reads it, as an IEEE 754 double-precision
+//! value", rejects only one that does not convert to a finite value, and
+//! says "no other limit applies to numbers", so it is not -01's rule.
+//!
 //! Nesting is bounded by `serde_json`'s recursion limit of 128 levels;
 //! deeper input is refused.
 
