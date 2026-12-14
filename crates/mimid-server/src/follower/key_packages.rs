@@ -67,11 +67,18 @@
 //!   responses, as mls-extensions-11 §6.4 allows and
 //!   docs/design/binary-live-stream.md §9.4 rule 4 permits, but
 //!   against §5.2 (bead mimid-fl1i; wg item mimid-1dzo).
-//! - The target side takes the requester on its provider's word: the
-//!   requester's credential is a BasicCredential that nothing binds to its
-//!   key. `From` is authenticated in the `mimid` binary
-//!   ([`crate::provider_auth`]), so only a user's own provider can claim
-//!   to be that user (decision mimid-1wgh.6.9, as revised 2026-12-06).
+//! - The target side takes the requester on the room's hub's word. `From`
+//!   is authenticated in the `mimid` binary ([`crate::provider_auth`]),
+//!   but here `From` is the hub (decision mimid-1wgh.7.10), not the
+//!   requester's provider, and the requester's credential is a
+//!   BasicCredential that nothing binds to its key or its domain. So any
+//!   provider hosting a room can name any user of any provider as
+//!   `requestingUser`: it can get past a consent refusal aimed at one
+//!   requester (step 5) by naming another, and the claim it leaves names a
+//!   user who asked for nothing. protocol-07 §5.2 gives the target no way to check; at the
+//!   hub, where `From` is the requester's own provider, only that provider
+//!   can claim its users (decision mimid-1wgh.6.9, as revised
+//!   2026-12-06).
 //! - Consent is implicit ([`consent`]).
 //! - `nothingCompatible` never carries the client's capabilities.
 //! - Since KeyPackages must use suite 1 and requests must accept suite 1

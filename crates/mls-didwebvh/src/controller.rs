@@ -257,8 +257,12 @@ impl DidLog {
     ///
     /// # Errors
     ///
-    /// Returns [`ControllerError`] if the domain or path is unusable, or the
-    /// entry does not verify.
+    /// Returns [`ControllerError::InvalidDid`] if the domain or path is
+    /// unusable, [`ControllerError::TooLong`] if the entry is over the
+    /// credential's size limit (enough `devices` reach it),
+    /// [`ControllerError::Canonicalize`] if the entry cannot be
+    /// canonicalized, and [`ControllerError::Invalid`] if it does not
+    /// verify.
     pub fn create(
         domain: &str,
         path: &str,
@@ -399,6 +403,9 @@ impl DidLog {
 
     /// The log as it was at version `version_number` (1 is the first
     /// entry): what a device that has not updated its credential carries.
+    ///
+    /// `None` for version 0, a version past the last entry, or a prefix
+    /// that does not verify on its own.
     pub fn prefix(&self, version_number: usize) -> Option<Self> {
         if version_number == 0 || version_number > self.lines.len() {
             return None;

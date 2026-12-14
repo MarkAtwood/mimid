@@ -98,8 +98,9 @@
 //!   room's hub and that `room_id` is the room asked for, and authorizing
 //!   the request are left to the caller. The `groupInfo` inside a
 //!   [`GroupInfoRatchetTreeTbe`] is not checked to lack a ratchet_tree
-//!   extension, and [`PendingProposal`] entries must be PublicMessage
-//!   proposals, as for `moreProposals` (decision mimid-1wgh.5.54).
+//!   extension, and [`PendingProposal`] entries must be PublicMessage or
+//!   SemiPrivateMessage proposals, as for `moreProposals` (decision
+//!   mimid-1wgh.5.54).
 //! - keyMaterial signing and verification use suite 1's signature scheme
 //!   (Ed25519) and require suite 1 in `acceptableCiphersuites`, because
 //!   protocol-07 §5.2 names no suite for the signature (decision

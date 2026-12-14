@@ -454,7 +454,9 @@ pub fn apply_updates(
 ///   a `room_metadata` change and refuses any `franking_agent` change
 ///   (decision mimid-1wgh.6.42);
 /// - a `remove` of any of these components passes through; room policy
-///   refuses it for the policy components;
+///   refuses it for the policy components, for `franking_agent` (decision
+///   mimid-1wgh.6.42) and for `room_metadata`, whose removal would clear
+///   its `room_uri` (decision mimid-1wgh.351);
 /// - `mimid_self_room` (docs/design/self-room.md §3.4) is set once by the
 ///   creator, and an update or a remove of it is invalid (decision
 ///   mimid-1wgh.243): either would make a self room of an ordinary room
@@ -464,8 +466,10 @@ pub fn apply_updates(
 /// # Errors
 ///
 /// [`ComponentError::Immutable`] for `mimid_self_room`,
-/// [`ComponentError::UnknownComponent`] for any other component, and the
-/// errors of [`apply_updates`] or of decoding an update.
+/// [`ComponentError::UnknownComponent`] for any other component,
+/// [`ComponentError::RepeatedUpdate`] for a second `room_metadata` update
+/// in one Commit, and the errors of [`apply_updates`] or of decoding an
+/// update.
 pub fn apply_commit_op(
     component_id: ComponentID,
     current: Option<&[u8]>,

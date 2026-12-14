@@ -34,9 +34,11 @@ pub enum CodePointError {
 }
 
 /// RFC 9420 §13.5: the GREASE values are 0x0A0A, 0x1A1A, ..., 0xEAEA.
+/// "The value 0xFAFA falls within the private use range", so it is not
+/// one.
 fn is_grease(value: u16) -> bool {
     let [high, low] = value.to_be_bytes();
-    high == low && low & 0x0f == 0x0a
+    high == low && low & 0x0f == 0x0a && high != 0xfa
 }
 
 impl CodePoints {
@@ -132,5 +134,15 @@ mod tests {
             assert!(CodePoints::new(0x0008, component_id).is_ok());
         }
         assert!(CodePoints::new(0xf008, 0xf014).is_ok());
+    }
+
+    /// RFC 9420 §13.5: "The value 0xFAFA falls within the private use
+    /// range", so it is not GREASE and is taken as a credential type.
+    #[test]
+    fn the_private_use_credential_type_0xfafa_is_taken() {
+        for credential_type in [0x8a8a, 0xdada] {
+            assert!(CodePoints::new(credential_type, 0xf013).is_err());
+        }
+        assert!(CodePoints::new(0xfafa, 0xf013).is_ok());
     }
 }

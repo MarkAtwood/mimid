@@ -675,11 +675,6 @@ impl<L: LocalDelivery> Fanout<L> {
     /// Sends batches as `batching` says (see the module's Batches
     /// section); without it, only the hub's own domain gets them, with
     /// [`BatchLimits::default`].
-    ///
-    /// # Panics
-    ///
-    /// If called after [`Fanout::spawn`] or with a clone of the state
-    /// shared, which cannot happen: `spawn` consumes the value.
     #[must_use]
     pub fn with_batching(mut self, batching: Batching) -> Self {
         Arc::get_mut(&mut self.shared)
@@ -690,10 +685,6 @@ impl<L: LocalDelivery> Fanout<L> {
 
     /// Holds back from failing peers as `retry` says (see the module's
     /// Recovery section); without it, [`RetryPolicy::default`].
-    ///
-    /// # Panics
-    ///
-    /// As [`Fanout::with_batching`], which cannot happen.
     #[must_use]
     pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
         Arc::get_mut(&mut self.shared)
@@ -705,10 +696,6 @@ impl<L: LocalDelivery> Fanout<L> {
     /// Records in `posture` a peer that refuses a room's Commit with
     /// `404` and then takes its Welcome (docs/design/peer-posture.md §6,
     /// `commit_refused_before_welcome`; decision mimid-1wgh.371).
-    ///
-    /// # Panics
-    ///
-    /// As [`Fanout::with_batching`].
     #[must_use]
     pub fn with_posture(mut self, posture: Arc<crate::peer_posture::PeerPosture>) -> Self {
         Arc::get_mut(&mut self.shared)

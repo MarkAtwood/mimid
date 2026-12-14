@@ -114,15 +114,13 @@ opaque_wire_type! {
 
 impl HPKECiphertext {
     /// This value as OpenMLS's type, rebuilt from the bytes it keeps.
-    ///
-    /// # Panics
-    ///
-    /// Never: the stored bytes decoded as an `HpkeCiphertext` to get
-    /// here, so they decode again.
     pub(crate) fn as_openmls(&self) -> openmls_traits::types::HpkeCiphertext {
         let mut reader = self.as_bytes();
+        // Cannot fail: an `opaque_wire_type!` value is built only by
+        // `decode_canonical`, so the stored bytes decoded as an
+        // `HpkeCiphertext` once already and decode again.
         openmls_traits::types::HpkeCiphertext::tls_deserialize(&mut reader)
-            .unwrap_or_else(|_| unreachable!("the stored bytes decoded once already"))
+            .expect("the stored bytes decoded once already")
     }
 
     /// The `kem_output` and `ciphertext` of RFC 9420 §7.6, split out of
