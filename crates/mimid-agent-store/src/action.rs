@@ -1157,11 +1157,6 @@ impl Store {
     /// memory: after a restart, until the sync sends the add, a second
     /// call hosts a second room.
     ///
-    /// # Errors
-    ///
-    /// [`ActionError::NotDirect`] for the user themselves; those of
-    /// [`Store::create_room`].
-    ///
     /// A one-to-one room with `user` that the agent is in and the
     /// records do not have is that room: it comes back as a new record,
     /// empty, and is not new. One hidden here ([`Store::hide_room`]) is
@@ -1184,6 +1179,11 @@ impl Store {
     /// already there. The span opens before the agent is taken, as
     /// [`Store::sync`]'s does, so a room that waited for a sync shows the
     /// wait here.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NotDirect`] for the user themselves; those of
+    /// [`Store::create_room`].
     #[tracing::instrument(
         level = "debug",
         name = "store_open_direct",

@@ -263,6 +263,7 @@ impl Endpoint {
 
     /// The endpoint's URL template in `directory`, or `None` if the peer
     /// does not offer it (decision mimid-1wgh.5.75).
+    ///
     /// Owned rather than borrowed because [`Endpoint::CatchUp`]'s
     /// template is not a field: it is parsed out of the directory's
     /// unknown members, which protocol-07 §5.1 keeps for exactly this.
@@ -335,7 +336,6 @@ pub struct PeerClient {
     posture: Option<Arc<crate::peer_posture::PeerPosture>>,
 }
 
-/// The contents of a `[peer_tls]` file.
 /// The certificates of every `[peer_tls] roots` file, for the peer
 /// client and the hub's asset client
 /// ([`crate::hub::assets::client_builder`]).
@@ -352,6 +352,7 @@ pub fn read_roots(tls: &crate::tls::PeerTlsConfig) -> Result<Vec<reqwest::Certif
     Ok(roots)
 }
 
+/// The contents of a `[peer_tls]` file.
 fn read(path: &Path) -> Result<Vec<u8>, PeerError> {
     std::fs::read(path).map_err(|source| PeerError::TlsFile {
         path: path.to_owned(),

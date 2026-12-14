@@ -852,7 +852,6 @@ impl Session {
         self.command(&line).await;
     }
 
-    /// Takes what the change feed published since the last look.
     /// Applies what the store has published past this connection's
     /// mark, before a line is answered: `select!` picks at random among
     /// ready branches, so without this a line read in the same turn as a
@@ -874,6 +873,7 @@ impl Session {
         self.on_feed().await;
     }
 
+    /// Takes what the change feed published since the last look.
     async fn on_feed(&mut self) {
         let store = Arc::clone(&self.shared.store);
         match store.changes_since(self.mark) {

@@ -423,7 +423,6 @@ pub fn setup(
     }
 }
 
-/// `setup tls`.
 /// `setup ca` (docs/design/frontend-auth.md §6.6): the local
 /// authority's fingerprint, and where a device fetches it. The
 /// fingerprint is the only thing that tells a user the page they open is
@@ -494,6 +493,10 @@ fn setup_ca(config: &Config, out: &mut dyn Write) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `setup tls`: with `[tls] source = "tailscale"`, asks the user's
+/// consent to `tailscale cert` for the `[tls] names` (decision A6), unless
+/// they agreed for these names already; with any other source there is
+/// nothing to ask.
 fn setup_tls(
     config: &Config,
     input: &mut dyn BufRead,

@@ -678,9 +678,6 @@ impl JmapExt {
         }
     }
 
-    /// Destroys object `key` of type `O`, whose record is gone, if the
-    /// backend holds it; a failure is logged, since the record is gone
-    /// already.
     /// Pending invites as invited Chats (draft-atwood-jmap-chat-00
     /// §Invitations; bead mimid-1wgh.298, decision mimid-1wgh.333): each
     /// invite in `pending` that is still pending gets its Chat if it has
@@ -720,6 +717,9 @@ impl JmapExt {
         Ok(())
     }
 
+    /// Destroys object `key` of type `O`, whose record is gone, if the
+    /// backend holds it; a failure is logged, since the record is gone
+    /// already.
     async fn destroy_unheld<O: SetObject + Send + Sync>(&self, key: &str) {
         match self
             .inner

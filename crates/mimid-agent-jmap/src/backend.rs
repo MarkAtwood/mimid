@@ -206,17 +206,6 @@ impl AgentChat {
         }
     }
 
-    /// Keeps attachments in a [`BlobStore`] in `dir` (created 0700 if
-    /// missing): uploads, the attachments of Messages sent, and those
-    /// fetched for Messages received, with unreferenced blobs held to
-    /// [`Options::blob_quota`]. Without it Messages carry no attachments:
-    /// the account's limits allow none and received ones are left out. A
-    /// store that has a blob store already ([`AgentChat::over`]) keeps it,
-    /// and this logs a warning.
-    ///
-    /// # Errors
-    ///
-    /// The [`BlobError`] of [`BlobStore::open`].
     /// Offers RFC 8620 push subscriptions, with the `chatPush` extension
     /// of draft-atwood-jmap-chat-push-00, over `subscriptions` (bead
     /// mimid-1wgh.99; [`crate::push`]).
@@ -248,6 +237,17 @@ impl AgentChat {
         self
     }
 
+    /// Keeps attachments in a [`BlobStore`] in `dir` (created 0700 if
+    /// missing): uploads, the attachments of Messages sent, and those
+    /// fetched for Messages received, with unreferenced blobs held to
+    /// [`Options::blob_quota`]. Without it Messages carry no attachments:
+    /// the account's limits allow none and received ones are left out. A
+    /// store that has a blob store already ([`AgentChat::over`]) keeps it,
+    /// and this logs a warning.
+    ///
+    /// # Errors
+    ///
+    /// The [`BlobError`] of [`BlobStore::open`].
     pub fn with_blobs(self, dir: impl Into<std::path::PathBuf>) -> Result<Self, BlobError> {
         let blobs = BlobStore::open(dir)?.with_quota(self.options.blob_quota);
         if self.store.set_blobs(blobs).is_err() {
@@ -268,6 +268,7 @@ impl AgentChat {
     /// and every blob another user of the agent's database names. A
     /// destroyed Message is no longer stored and a retracted one has no
     /// attachments, so theirs do not count.
+    ///
     /// Attachments waiting for another fetch ([`crate::retry`]) name a
     /// URL, not a blob here, so they add nothing; a blob a retry stores is
     /// named by its Message in the same sync and is younger than

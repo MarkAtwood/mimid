@@ -2072,7 +2072,6 @@ impl Params {
     }
 }
 
-/// `GET /jmap/eventsource`.
 /// `GET /jmap/ws`: the JMAP WebSocket subprotocol (RFC 8887).
 ///
 /// What it is for, and why the EventSource is not enough: an ephemeral
@@ -2252,6 +2251,7 @@ async fn websocket(
     }
 }
 
+/// `GET /jmap/eventsource`: EventSource push (RFC 8620 §7.3).
 async fn get_eventsource(
     State(endpoint): State<Arc<Endpoint>>,
     login: Option<axum::Extension<Login>>,

@@ -275,6 +275,7 @@ impl Follower {
     /// Returns the gap this delivery revealed, if it revealed one, so
     /// the caller can start a fill off the request path (decision
     /// mimid-1wgh.37.104.9).
+    ///
     /// Its own span: this is where a message arrives at the receiving
     /// provider, from `/notify` or from this provider's own hub, and the
     /// last hop before the agent is woken (bead mimid-604m).
@@ -669,6 +670,7 @@ impl Follower {
 
     /// Asks `room_id`'s hub whether anything followed the highest
     /// sequence this provider holds, and applies whatever comes back.
+    ///
     /// Returns how many fanouts were recovered.
     ///
     /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.37.104.11).

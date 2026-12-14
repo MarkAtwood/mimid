@@ -41,8 +41,9 @@
 //!
 //! # Limitations
 //!
-//! - The Chat state reads every hosted room's name from the hub, under the
-//!   hub's room lock.
+//! - The Chat state reads the name of each of the user's rooms this hub
+//!   hosts from the hub, taking each room's lock in turn
+//!   ([`Hub::room_texts`]), so it waits behind a write to any of them.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -134,9 +135,9 @@ impl Projection {
         let (cursor, rows) = self.store.projection_chats(account.user().as_str()).await?;
         let own = self.hub.domain().as_str();
         // ponytail: every Chat state reads the names of the user's hosted
-        // rooms under the hub's single room lock, so it waits behind hub
-        // writes. Upgrade path: keep the current room_name in the store
-        // when a Commit is accepted and read it here instead.
+        // rooms from the hub, each under its room's lock, so it waits for
+        // the busiest of them. Upgrade path: keep the current room_name in
+        // the store when a Commit is accepted and read it here instead.
         let texts = self
             .hub
             .room_texts(

@@ -46,7 +46,6 @@ fn now<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-/// Which store.
 /// The row of the user of the agent database at `path`, made if missing,
 /// as the agent makes it before the store opens.
 fn user_at(path: &Path) -> mimid_agent_core::Tenant {
@@ -54,6 +53,7 @@ fn user_at(path: &Path) -> mimid_agent_core::Tenant {
     mimid_agent_core::users::ensure(&connection, "mimi://a.example/u/bob", "token").unwrap()
 }
 
+/// Which store.
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     Ext,
