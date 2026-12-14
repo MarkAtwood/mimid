@@ -44,6 +44,9 @@ struct Server {
     tokens: BTreeMap<&'static str, String>,
     /// What a wait is woken by.
     changes: common::Changes,
+    /// The hub and the server's store, for [`common::drained`].
+    hub: Arc<Hub>,
+    store: mimid_server::store::Store,
 }
 
 /// a.example's stack as mimid-server's `main.rs` wires it, on
@@ -96,19 +99,21 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     }
     let stream_routes = stream::router(
         &base,
-        store,
+        store.clone(),
         Arc::clone(&hub),
         Arc::clone(&follower),
         StreamOptions::default(),
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(stream_routes);
+    let app = router(directory(&base), Arc::clone(&hub), follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
         tokens,
         changes,
+        hub,
+        store,
     }
 }
 
@@ -2601,4 +2606,78 @@ async fn a_received_text_past_the_limit_is_a_stub_and_one_notice() {
             .expect("the notice names the stub and the size");
         assert!(notice.body.contains(said), "{}", notice.body);
     }
+}
+
+/// Oracle: protocol-07 §7.5 (a removed user is off the participant
+/// list; an invite adds it back) and the room as alice's agent has it.
+/// bob, offline, is removed from a room, carol is added, the subject is
+/// set, and bob is invited back: his one sync reads the removal and the
+/// new Welcome together. His record ends active with the room as it is
+/// now (carol in, the new subject), a person record for carol, and a
+/// `RoomChanged` in the feed (bead mimid-hehk.22: the removal's events,
+/// applied after the join, left the participants of before it).
+#[tokio::test]
+async fn a_removal_and_new_invite_read_in_one_sync_leave_the_room_as_it_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB, CAROL]).await;
+    let mut alice = agent(&server, ALICE, dir).await;
+    let mut carol = agent(&server, CAROL, dir).await;
+    carol.publish_key_packages(2).await.unwrap();
+    let bob = Store::new(agent(&server, BOB, dir).await, InvitePolicy::Any);
+    bob.open_database().await.unwrap();
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(4)
+        .await
+        .unwrap();
+    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let changes = server.changes.clone();
+    until_store(&bob, &changes, |s| s.state().room_of_uri(&room).is_some()).await;
+    let key = bob.state().room_of_uri(&room).cloned().unwrap();
+
+    // While bob's store does not sync.
+    alice.remove(&room, BOB).await.unwrap();
+    alice.invite(&room, CAROL).await.unwrap();
+    alice.set_room_subject(&room, "after").await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    // Every one of them at bob's follower, so his one sync reads them all.
+    common::drained(&server.hub, &server.store).await;
+
+    let seq = bob.last_seq();
+    let report = bob.sync().await.unwrap();
+    assert!(report.joined.contains(&room), "{report:?}");
+    let mut wanted = alice.participants(&room).unwrap();
+    wanted.sort();
+    assert_eq!(wanted, [ALICE, BOB, CAROL]);
+    let state = bob.state();
+    let record = &state.rooms[&key];
+    assert_eq!(record.status, mimid_agent_store::record::RoomStatus::Active);
+    let mut participants: Vec<&str> = record
+        .participants
+        .iter()
+        .map(|p| p.user.as_str())
+        .collect();
+    participants.sort();
+    assert_eq!(participants, wanted, "{record:#?}");
+    assert!(
+        record.participants.iter().all(|p| p.role.is_some()),
+        "{record:#?}"
+    );
+    assert_eq!(record.subject.as_deref(), Some("after"));
+    assert!(
+        state.person_of_user(CAROL).is_some(),
+        "carol's person record"
+    );
+    drop(state);
+    let feed = bob.changes_since(seq).unwrap();
+    let changed = feed
+        .iter()
+        .rposition(|(_, c)| matches!(c, mimid_agent_store::Change::RoomChanged(k) if *k == key));
+    let left = feed
+        .iter()
+        .rposition(|(_, c)| matches!(c, mimid_agent_store::Change::RoomLeft(k) if *k == key));
+    assert!(changed.is_some() && changed > left, "{feed:?}");
 }
