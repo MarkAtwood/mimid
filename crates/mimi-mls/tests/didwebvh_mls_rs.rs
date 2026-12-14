@@ -4,7 +4,7 @@
 //!
 //! First, the wire: mls-rs decodes a mimi-mls KeyPackage carrying the
 //! credential, re-encodes it byte for byte, and sees a custom credential of
-//! type 0x0008 whose data is the draft's DIDWebVHCredential. This is the
+//! type 0xF013 whose data is the draft's DIDWebVHCredential. This is the
 //! encoding of decision mimid-1wgh.4.81.8: the structure inside one
 //! `opaque<V>`, the only shape mls-rs (and OpenMLS) can carry.
 //!
@@ -13,7 +13,7 @@
 //! two leaves with the same identity (`DuplicateLeafData`), so the mls-rs
 //! side runs an `IdentityProvider` written here, the one an mls-rs
 //! application would write for this draft: it accepts credential type
-//! 0x0008, verifies the log and the binding of the leaf's `signature_key`
+//! 0xF013, verifies the log and the binding of the leaf's `signature_key`
 //! with `mls_didwebvh` (which has no OpenMLS dependency), and gives each
 //! device its own identity, the SCID plus the signature key.
 //!
@@ -64,9 +64,10 @@ const SUITE_1: CipherSuite = CipherSuite::CURVE25519_AES128;
 /// mls-extensions-11 §7.1.1: app_data_dictionary extension type.
 const APP_DATA_DICTIONARY: ExtensionType = ExtensionType::new(0x0006);
 
-/// draft-atwood-mls-didwebvh-credential: the `did_webvh` credential type,
-/// mimid's default code point (decision mimid-1wgh.4.81.35).
-const DID_WEBVH: u16 = 0x0008;
+/// draft-atwood-mls-didwebvh-credential-01 §IANA Considerations: the
+/// `did_webvh` credential type's interim private-use value, mimid's
+/// default code point.
+const DID_WEBVH: u16 = 0xf013;
 
 /// mimid's default `did_webvh_heads` component id, private use
 /// (mls-extensions-11 §7.5; decision mimid-1wgh.4.81.35).
@@ -150,7 +151,7 @@ impl IntoAnyError for Refused {
 
 /// What an mls-rs application would plausibly write to admit
 /// `did_webvh` leaves: BasicCredential as `BasicIdentityProvider` does it,
-/// and credential type 0x0008 with the log verified and the leaf's
+/// and credential type 0xF013 with the log verified and the leaf's
 /// `signature_key` authorized by the head (§Log Verification, §Binding to
 /// the LeafNode).
 ///
@@ -490,7 +491,7 @@ fn an_mls_rs_member_shares_a_group_with_a_two_device_did_webvh_user() {
     assert_same_secrets(&a1, &alice.d1, &bob);
     assert_same_secrets(&a2, &alice.d2, &bob);
 
-    // mls-rs sees both devices as custom 0x0008 credentials of one SCID,
+    // mls-rs sees both devices as custom 0xF013 credentials of one SCID,
     // with distinct identities.
     let scid = alice.log.verified().scid().to_owned();
     let mut identities = Vec::new();

@@ -62,10 +62,11 @@
 //!   none or several. The credential is carried inside an `opaque<V>`, and
 //!   the `did_webvh_heads` record is an `app_data_dictionary` component
 //!   changed by AppDataUpdate proposals, as -01 specifies (-00 had neither,
-//!   and a peer implementing -00 does not interoperate); its default
-//!   component ID is -01's interim private-use 0xF013. The default
-//!   credential type is still -00's suggested 0x0008, which -01 says
-//!   never to use ([`CodePoints::DEFAULT`](mls_didwebvh::CodePoints::DEFAULT)). [`member::Member::commit`] adds
+//!   and a peer implementing -00 does not interoperate); the default
+//!   credential type and component ID are both -01's interim private-use
+//!   0xF013 ([`CodePoints::DEFAULT`](mls_didwebvh::CodePoints::DEFAULT)),
+//!   and a peer still sending -00's 0x0008 needs matching configuration
+//!   on one side. [`member::Member::commit`] adds
 //!   the record change and the Removes the rules require by itself
 //!   (decision mimid-1wgh.4.81.17), and a Commit that changes the record
 //!   also removes every member whose leaf does not list the AppDataUpdate

@@ -38,11 +38,11 @@ The spike added the component form behind a switch on the code points, so
 the extension form stayed the default and every existing test ran
 unchanged. There is no switch now: the component is the only form, and its
 ID is a setting whose default is the private-use `0xf013`
-(mls-extensions-11 §7.5), with the draft's suggested credential type
-(`crates/mls-didwebvh/src/config.rs`):
+(mls-extensions-11 §7.5), and the credential type's is the same value,
+as -01 §IANA Considerations says (`crates/mls-didwebvh/src/config.rs`):
 
 ```rust
-let cp = CodePoints::new(0x0008, 0xf013)?; // == CodePoints::DEFAULT
+let cp = CodePoints::new(0xf013, 0xf013)?; // == CodePoints::DEFAULT
 ```
 
 Every member of a group must use the same code points, as with the existing

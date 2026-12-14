@@ -899,7 +899,7 @@ async fn a_revocation_that_removes_a_client_without_app_data_update_posts_one_no
 /// erin's second client as stock mls-rs at the pinned rev (decision
 /// mimid-1wgh.4.13), with what an mls-rs application needs to share a
 /// `did_webvh` room (docs/didwebvh-mls-rs.md): an `IdentityProvider` for
-/// credential type 0x0008 and `app_data_dictionary` (0x0006) accepted as
+/// credential type 0xF013 and `app_data_dictionary` (0x0006) accepted as
 /// an extension type. mls-rs has no AppDataUpdate, so its leaf lists no
 /// proposal type beyond the RFC 9420 defaults.
 mod erin_mls_rs {

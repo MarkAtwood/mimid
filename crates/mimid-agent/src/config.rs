@@ -63,7 +63,7 @@
 //!
 //! [did_webvh]                             # optional; see below
 //! support = true                          # the default
-//! credential_type = 0x0008                # the default
+//! credential_type = 0xf013                # the default
 //! heads_component = 0xf013                # the default
 //! log_file = "/home/alice/.config/mimid-agent/did.jsonl"
 //! witness_file = "/home/alice/.config/mimid-agent/did-witness.json"
@@ -94,10 +94,12 @@
 //! endpoint to hand it a log). The log must list the device's
 //! signature key and the user's URI in `alsoKnownAs`. `support` (default
 //! true) lets a BasicCredential agent share rooms with `did_webvh` users.
-//! The credential type defaults to -00's suggested 0x0008, and the
-//! `app_data_dictionary` component that carries the record to the
-//! private-use 0xf013 (decisions mimid-1wgh.4.81.33, mimid-1wgh.4.81.35),
-//! until IANA assigns them. The extension form's `heads_extension_type` is
+//! The credential type and the `app_data_dictionary` component that
+//! carries the record both default to -01's interim private-use 0xf013
+//! (decisions mimid-1wgh.4.81.33, mimid-1wgh.4.81.35), until IANA assigns
+//! them. An agent built before that default sends credential type 0x0008;
+//! it and this one interoperate only if one is configured with the
+//! other's value. The extension form's `heads_extension_type` is
 //! gone and is refused as an unknown field.
 //!
 //! `[telemetry]` names an OpenTelemetry collector for this agent's spans,
@@ -1727,7 +1729,7 @@ mod tests {
         let agent = config.did_webvh.to_agent().unwrap();
         assert!(agent.support);
         assert!(agent.log_file.is_none());
-        assert_eq!(agent.code_points.credential_type(), 0x0008);
+        assert_eq!(agent.code_points.credential_type(), 0xf013);
         assert_eq!(agent.code_points.heads_component(), 0xf013);
         let config = Config::parse(&format!(
             "{}\n[did_webvh]\nsupport = false\ncredential_type = 0xf008\n\

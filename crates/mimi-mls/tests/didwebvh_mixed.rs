@@ -348,7 +348,7 @@ fn a_did_webvh_key_material_request_implies_the_record_component() {
     let with_did_webvh = RequiredCapabilities::tls_deserialize_exact([
         0x02, 0x00, 0x06, // extension_types: app_data_dictionary
         0x02, 0x00, 0x08, // proposal_types: AppDataUpdate
-        0x02, 0x00, 0x08, // credential_types: did_webvh
+        0x02, 0xf0, 0x13, // credential_types: did_webvh
     ])
     .expect("requirements");
     let without =
