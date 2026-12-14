@@ -56,6 +56,13 @@
 # them. cbor2 6.3.0, in a venv outside the repository, decoded it and
 # encoded it again to the same bytes (../oracle/cbor2_check.out, the
 # other files' lines unchanged).
+# On 2026-12-14 its credential type 8 (0x0008, -00's suggested value)
+# was changed by hand to 61459 (0xF013, -01 §IANA Considerations'
+# interim private-use value; bead mimid-hehk.345): the array's lines
+# rewritten byte by byte as 82 (array, 2), 01, 19 f0 13 (uint16 61459),
+# nothing else moved. cbor2 6.3.0, in a venv outside the repository,
+# again decoded it and encoded it to the same bytes
+# (../oracle/cbor2_check.out, only that file's value line changed).
 #
 # list-chats-integer-key.hex was added on 2026-12-02 by hand, byte by
 # byte, as a frame a receiver must refuse: a ListChats with one more
@@ -102,7 +109,7 @@
 #   dfadeaffe0834c89484125fb92cc0f07b8a693dc42cacd95bff71c8ccd6d5360  position-unknown-member.hex
 #   12eae7287aa0b802731320434c6020f4516ec51e4374fc70486bc587bbbab3af  provider-hello.hex
 #   0a44c142eb9b22e5c5276c3c94729e56e4ccdd4af5020f47d71981f648f12b13  provider-hello-keepalive.hex
-#   168db1a4e4722009bdc01de75ec5e39636859cd6b211991d4c894b01f7e97650  provider-hello-credential-types.hex
+#   a61c7448d29b5fb46aa441bc579151c0cc9dd534f22a96a5cf3be4a3f7468257  provider-hello-credential-types.hex
 #   3f3c94242a2e661ae330697597f51ab2e6cda83ba489d30ea074460ad8b0cb88  provider-hello-max-clients.hex
 #   056e96f3eb7a5be808904c4ccd7028ba28f933f77cabe8982f320feb92091430  provider-hello-max-kp-lifetime.hex
 #   2e5abf3f2269532a4e62b76da4d558b64c9bd9fb6fbe8ab953b550d8859c8fbd  provider-hello-retention.hex
@@ -113,4 +120,4 @@
 #   8cc571bfc53ce5644cc746c4faffd9c184fab6bb8d279edf39add8866e63009e  subscribe-from-now.hex
 #   9483dcb72fe15542553632cbd38f097e690e6e7d8583513acc36d078dab819b3  update-consent.hex
 #   03c559c084749c2f31a9c584e740fc646fd0e94e450a683b58c91edade53b125  oracle/cbor2_check.py
-#   4e17e556d992ba68c3d262949b8d8be984139f052ff416f1b257bd1f4f53b541  oracle/cbor2_check.out
+#   9c6eb543b8b5d1c85569483bf803c262e3d7abcdaf55abafb29371dbe9911f62  oracle/cbor2_check.out

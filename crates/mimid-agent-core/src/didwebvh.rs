@@ -48,9 +48,9 @@ use crate::binding::SenderBinding;
 pub struct DidWebvhConfig {
     /// The `did_webvh` credential type and the record's
     /// `app_data_dictionary` component ID, which IANA has not assigned.
-    /// Every member of a room must use the same values. Defaults to the
-    /// credential type 0x0008 (-00's suggested value) and the private-use
-    /// component 0xF013 (decision mimid-1wgh.4.81.35).
+    /// Every member of a room must use the same values. Both default to
+    /// -01's interim private-use 0xF013 (decision mimid-1wgh.4.81.35 for
+    /// the component).
     pub code_points: CodePoints,
     /// Whether a BasicCredential identity lists `did_webvh` in its leaves
     /// and enforces the draft's group rules, which a room with `did_webvh`
@@ -256,7 +256,7 @@ mod tests {
             [
                 0x02, 0x00, 0x06, // extension_types: app_data_dictionary
                 0x02, 0x00, 0x08, // proposal_types: AppDataUpdate
-                0x02, 0x00, 0x08, // credential_types: did_webvh
+                0x02, 0xf0, 0x13, // credential_types: did_webvh
             ]
         );
     }

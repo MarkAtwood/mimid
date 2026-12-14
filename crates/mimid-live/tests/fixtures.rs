@@ -240,7 +240,7 @@ fn provider_hello_with_credential_types() {
             room_id_prefix: "mimi://a.example/r/".to_owned(),
             hub_sender: vec![1],
             cipher_suites: vec![1],
-            credential_types: Some(vec![0x0001, 0x0008]),
+            credential_types: Some(vec![0x0001, 0xf013]),
             max_key_packages: 100,
             max_key_package_lifetime: None,
             max_clients: None,

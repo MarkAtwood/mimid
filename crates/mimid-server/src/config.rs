@@ -132,9 +132,9 @@
 //! # which IANA has not assigned (bead mimid-1wgh.4.81.18). Without the
 //! # table both take the values below; with it, both keys are required.
 //! [did_webvh]
-//! credential_type = 0x0008        # -00's suggested value
+//! credential_type = 0xf013        # -01's interim private-use value
 //! heads_component = 0xf013        # the record's app_data_dictionary
-//!                                 # component; private use
+//!                                 # component; private use too
 //!
 //! # Optional: TLS toward peers.
 //! [peer_tls]
@@ -286,8 +286,8 @@ pub struct Config {
     /// §IANA Considerations) and the `app_data_dictionary` component that
     /// carries the `did_webvh_heads` record (decision mimid-1wgh.4.81.33),
     /// used by the hub to enforce the draft's rules, on KeyPackage upload
-    /// and in keyMaterial. Defaults to -00's suggested 0x0008 and the
-    /// private-use component 0xF013 (decision mimid-1wgh.4.81.35); a value
+    /// and in keyMaterial. Defaults to -01's interim private-use 0xF013
+    /// for both (decision mimid-1wgh.4.81.35 for the component); a value
     /// RFC 9420 or mls-extensions-11 already uses is refused.
     #[serde(default, deserialize_with = "did_webvh_code_points")]
     pub did_webvh: mimi_mls::mls_didwebvh::CodePoints,
@@ -1167,12 +1167,12 @@ mod tests {
         for table in [
             // basic, and the app_components component.
             "credential_type = 0x0001\nheads_component = 0xf013",
-            "credential_type = 0x0008\nheads_component = 0x0001",
+            "credential_type = 0xf013\nheads_component = 0x0001",
             // 65536 is not a u16.
             "credential_type = 65536\nheads_component = 0xf013",
-            "credential_type = 0x0008",
+            "credential_type = 0xf013",
             // The extension form's setting is gone (bead mimid-1wgh.4.81.34).
-            "credential_type = 0x0008\nheads_extension_type = 0x0013",
+            "credential_type = 0xf013\nheads_extension_type = 0x0013",
         ] {
             let err = Config::parse(&format!("{VALID}\n[did_webvh]\n{table}\n")).unwrap_err();
             assert!(matches!(err, ConfigError::Parse(_)), "{table}: {err:?}");

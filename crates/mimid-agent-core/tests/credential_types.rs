@@ -132,7 +132,7 @@ async fn alice(base: String, dir: &std::path::Path) -> Agent {
 #[tokio::test]
 async fn a_type_the_provider_does_not_list_is_not_published() {
     let dir = tempfile::tempdir().unwrap();
-    let (base, seen) = provider(Some(vec![0x0008])).await;
+    let (base, seen) = provider(Some(vec![0xf013])).await;
     let mut agent = alice(base, dir.path()).await;
     assert_eq!(agent.credential_type(), 0x0001);
     let error = agent.publish_key_packages(2).await.unwrap_err();
@@ -142,13 +142,13 @@ async fn a_type_the_provider_does_not_list_is_not_published() {
             accepted,
         } => {
             assert_eq!(*credential_type, 0x0001);
-            assert_eq!(accepted, &vec![0x0008]);
+            assert_eq!(accepted, &vec![0xf013]);
         }
         other => panic!("{other:?}"),
     }
     assert_eq!(
         error.to_string(),
-        "the provider does not accept credential type 0x0001 in a KeyPackage; it accepts 0x0008"
+        "the provider does not accept credential type 0x0001 in a KeyPackage; it accepts 0xf013"
     );
     assert!(matches!(
         agent.host_room(&HostOptions::named("r")).await,
@@ -165,7 +165,7 @@ async fn a_type_the_provider_does_not_list_is_not_published() {
 /// the KeyPackages as before.
 #[tokio::test]
 async fn a_listed_type_or_no_list_is_published() {
-    for types in [Some(vec![0x0001, 0x0008]), None] {
+    for types in [Some(vec![0x0001, 0xf013]), None] {
         let dir = tempfile::tempdir().unwrap();
         let (base, seen) = provider(types.clone()).await;
         let mut agent = alice(base, dir.path()).await;

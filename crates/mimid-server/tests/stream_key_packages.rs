@@ -417,16 +417,16 @@ async fn the_hello_states_max_clients() {
 
 /// Bead mimid-1wgh.177.1.6: `ProviderHello` states as `credentialTypes`
 /// the types the upload check accepts, basic and did_webvh under the
-/// server's code points: -00's suggested 0x0008 by default, and
+/// server's code points: -01's interim private-use 0xF013 by default, and
 /// the configured one otherwise.
 #[tokio::test]
 async fn the_hello_states_the_accepted_credential_types() {
     let f = fixture(10).await;
     assert_eq!(
         f.live().await.hello.credential_types,
-        Some(vec![0x0001, 0x0008])
+        Some(vec![0x0001, 0xf013])
     );
-    assert_eq!(f.key_packages.credential_types(), vec![0x0001, 0x0008]);
+    assert_eq!(f.key_packages.credential_types(), vec![0x0001, 0xf013]);
     let code_points = mimi_mls::mls_didwebvh::CodePoints::new(0xf008, 0xf014).unwrap();
     let f = fixture_from(10, |k| k.with_did_webvh(code_points)).await;
     assert_eq!(

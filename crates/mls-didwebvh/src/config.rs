@@ -42,18 +42,17 @@ fn is_grease(value: u16) -> bool {
 }
 
 impl CodePoints {
-    /// The default values: credential type 0x0008, the value -00
-    /// suggested, and the record as component 0xF013, -01's interim
-    /// private-use value (§IANA Considerations; mimid's choice first,
-    /// decision mimid-1wgh.4.81.35).
+    /// The default values: 0xF013 for both, -01's interim private-use
+    /// value (§IANA Considerations; for the component, mimid's choice
+    /// first, decision mimid-1wgh.4.81.35). The two registries are
+    /// separate, so the equal numbers are not ambiguous.
     ///
-    /// -01 says to use 0xF013 for the credential type as well, and never
-    /// 0x0008, which is in the Specification Required range. mimid keeps
-    /// 0x0008 until that change is decided (bead mimid-hehk.245): every
-    /// fixture, interop test and deployed peer uses it, and a group whose
-    /// members use different values cannot hold both.
+    /// A mimid built before this default changed sends credential type
+    /// 0x0008, -00's suggested value, which -01 says never to use. It and
+    /// this one do not recognise each other's `did_webvh` credentials
+    /// unless one is configured with the other's value.
     pub const DEFAULT: Self = Self {
-        credential_type: 0x0008,
+        credential_type: 0xf013,
         heads_component: 0xf013,
     };
 
@@ -105,10 +104,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_values_are_the_drafts_credential_type_and_a_private_use_component() {
-        assert_eq!(CodePoints::DEFAULT.credential_type(), 0x0008);
+    fn default_values_are_the_drafts_interim_private_use_0xf013_for_both() {
+        assert_eq!(CodePoints::DEFAULT.credential_type(), 0xf013);
         assert_eq!(CodePoints::DEFAULT.heads_component(), 0xf013);
-        assert_eq!(CodePoints::new(0x0008, 0xf013), Ok(CodePoints::DEFAULT));
+        assert_eq!(CodePoints::new(0xf013, 0xf013), Ok(CodePoints::DEFAULT));
         assert_eq!(CodePoints::default(), CodePoints::DEFAULT);
     }
 

@@ -8,7 +8,7 @@ decision mimid-1wgh.4.13). The tests are in
 
 **Short answer.** Yes, until a Commit has to change the `did_webvh_heads`
 record. The mls-rs application must implement an `IdentityProvider` for
-credential type 0x0008 that gives each device its own identity, and list
+credential type 0xF013 (mimid's default) that gives each device its own identity, and list
 the record component in its leaf. mls-rs has no AppDataUpdate, which is
 the only way mimid changes the record, so a Commit that changes it also
 removes the mls-rs member (bead mimid-4lp4.3, decision
@@ -37,8 +37,8 @@ BasicCredentials with one name.
 
 | Test | What it shows |
 |---|---|
-| `mls_rs_reads_the_did_webvh_credential` | mls-rs decodes a mimid KeyPackage with the credential as a custom credential 0x0008, re-encodes it byte for byte, and its data is the DIDWebVHCredential (decision mimid-1wgh.4.81.8). |
-| `an_mls_rs_member_shares_a_group_with_a_two_device_did_webvh_user` | mimid device 1 creates the group and adds the mls-rs member Bob and device 2 in one Commit (no record change, since device 2 carries the recorded log). Bob joins from the Welcome. mls-rs sees two 0x0008 leaves with one SCID and distinct identities. The `app_data_dictionary` Bob holds matches hand-encoded `app_components` = [0xF013], and the record authorizes exactly the two device keys. Application messages go from each device to Bob and from Bob to each device. mls-rs processes a Commit from device 2, and mimid processes an mls-rs Commit. Epoch authenticator and exporter secret agree after every epoch. |
+| `mls_rs_reads_the_did_webvh_credential` | mls-rs decodes a mimid KeyPackage with the credential as a custom credential 0xF013, re-encodes it byte for byte, and its data is the DIDWebVHCredential (decision mimid-1wgh.4.81.8). |
+| `an_mls_rs_member_shares_a_group_with_a_two_device_did_webvh_user` | mimid device 1 creates the group and adds the mls-rs member Bob and device 2 in one Commit (no record change, since device 2 carries the recorded log). Bob joins from the Welcome. mls-rs sees two 0xF013 leaves with one SCID and distinct identities. The `app_data_dictionary` Bob holds matches hand-encoded `app_components` = [0xF013], and the record authorizes exactly the two device keys. Application messages go from each device to Bob and from Bob to each device. mls-rs processes a Commit from device 2, and mimid processes an mls-rs Commit. Epoch authenticator and exporter secret agree after every epoch. |
 | `mls_rs_adds_the_second_device` | mls-rs itself adds device 2 (log already recorded). mimid accepts the Commit (the rules hold), device 2 joins from the mls-rs Welcome, and the secrets agree. |
 
 ## A Commit that changes the record removes the mls-rs member (tests)
@@ -124,9 +124,9 @@ log is already recorded, and Removes.
 ## What an mls-rs application must implement
 
 1. **An `IdentityProvider`** (the test's `DidWebvhIdentityProvider`):
-   - `supported_types()` includes `CredentialType::new(0x0008)`. mls-rs also
+   - `supported_types()` includes `CredentialType::new(0xf013)`. mls-rs also
      puts this list in the client's leaf `capabilities.credentials`, which
-     RFC 9420 §7.2 needs once a 0x0008 leaf is in the group (mls-rs checks it,
+     RFC 9420 §7.2 needs once a 0xF013 leaf is in the group (mls-rs checks it,
      `InUseCredentialTypeUnsupportedByNewLeaf`).
    - `validate_member()` decodes the custom credential's data as a
      DIDWebVHCredential, verifies the log (§Log Verification), and checks

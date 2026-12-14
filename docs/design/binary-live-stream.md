@@ -2552,13 +2552,13 @@ b061746d50726f766964657248656c6c6f617601677573657255726978186d69
 ```
 
 A version 1 hello that lists the credential types the provider
-accepts, basic (1) and 8:
+accepts, basic (1) and 61459 (0xF013):
 
 ```
 {"v": 1, "t": "ProviderHello", "version": 1,
  "userUri": "mimi://a.example/u/alice",
  "roomIdPrefix": "mimi://a.example/r/",
- "hubSender": h'01', "cipherSuites": [1], "credentialTypes": [1, 8],
+ "hubSender": h'01', "cipherSuites": [1], "credentialTypes": [1, 61459],
  "maxKeyPackages": 100, "maxMessageBytes": 16842752,
  "maxRequestBytes": 4259840, "storesAssets": true,
  "assetLifetime": 3600, "fetchesAssets": true, "acceptedRooms": true}
@@ -2571,9 +2571,9 @@ af61746d50726f766964657248656c6c6f617601677573657255726978186d69
 64507265666978736d696d693a2f2f612e6578616d706c652f722f6c73746f72
 6573417373657473f56d6163636570746564526f6f6d73f56d61737365744c69
 666574696d65190e106d66657463686573417373657473f56e6d61784b657950
-61636b6167657318646f63726564656e7469616c54797065738201086f6d6178
-4d65737361676542797465731a010100006f6d61785265717565737442797465
-731a00410000
+61636b6167657318646f63726564656e7469616c5479706573820119f0136f6d
+61784d65737361676542797465731a010100006f6d6178526571756573744279
+7465731a00410000
 ```
 
 ### A.2. Subscribing
@@ -2750,7 +2750,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Retrying a received attachment whose `FetchAsset` failed for a reason that may pass | at a later sync, after a delay drawn from `[c / 2, c]`, `c` doubling from 30 s to 1 hour, or `retryAfter` if longer; given up after 12 attempts; at most 256 kept and 8 tried per sync (mimid's agent) | beads mimid-1wgh.14.5, mimid-1wgh.177.1.40.8 |
 | When the agent lists each kind (Section 7) | `ListChats`, `ListKeyPackages` and `ListConsent` only after a `Changed` naming the kind or a `Subscribe` `Ack`, which marks every kind changed, and again after a list of the kind that failed; `ListConsent` also when none has answered yet; `ListKeyPackages` also after a top-up that ended short of its target; `ListClients` whenever a front end asks for the user's devices. No timer lists again. The lists go through the agent's connection without its MLS state locked (mimid's agent) | bead mimid-1wgh.177.1.40 (Mark, 2026-12-02: no relist timer) |
 | `cipherSuites` | `[1]` | |
-| `credentialTypes` | `[1, 8]`: basic and the did:webvh credential type at the code point draft-atwood-mls-didwebvh-credential-00 suggested; the configured one in place of 8 when `[did_webvh] credential_type` is set. Absent only from a server without KeyPackages. Not invented: the types are what the upload check accepts, the code points RFC 9420 §17.5's and the draft's | bead mimid-1wgh.177.1.6 |
+| `credentialTypes` | `[1, 61459]`: basic and the did:webvh credential type at draft-atwood-mls-didwebvh-credential-01's interim private-use code point 0xF013; the configured one in place of 61459 when `[did_webvh] credential_type` is set. Absent only from a server without KeyPackages. Not invented: the types are what the upload check accepts, the code points RFC 9420 §17.5's and the draft's | bead mimid-1wgh.177.1.6 |
 | `maxKeyPackages` | 97 by default, configurable | |
 | Destroying expired KeyPackages (Section 9.2) | by the sweep every hour (`client_idle::IDLE_SWEEP_INTERVAL`), 100 per transaction, each account that lost one told by `Changed`; also the account's own at each publish. Left out of the list and the count at once. No renewal before expiry | bead mimid-hehk.312 |
 | Renewing KeyPackages before they expire (Section 9.3) | mimid's agent destroys, before each top-up, its own whose `not_after` is within its sync interval plus `KEY_PACKAGE_EXPIRY_MARGIN` (1 hour) of now, the lead capped at half the KeyPackage's lifetime, and the top-up replaces them | bead mimid-hehk.320 |

@@ -52,9 +52,10 @@
 //!   signature verification anyway (decision mimid-1wgh.4.81.10).
 //! - [`DidWebvhHeads`] decoding is capped at [`heads::MAX_HEADS`] entries,
 //!   a limit the draft does not set (decision mimid-1wgh.4.81.13).
-//! - [`CodePoints::DEFAULT`]'s credential type is 0x0008, which -00
-//!   suggested and -01 §IANA Considerations says never to use (-01's
-//!   interim value is 0xF013); see there.
+//! - A deployment uses one credential type: [`CodePoints::DEFAULT`] is
+//!   -01's interim 0xF013, and 0x0008, which a mimid built before that
+//!   default sends, is not also accepted. Such a peer interoperates only
+//!   if one side is configured with the other's value.
 //! - [`VerifiedLog::memory_size`] and [`LogPrefix::memory_size`] count
 //!   from the layout of std's collections and serde_json's `Value`
 //!   without `preserve_order`, measured on x86-64: exact for strings and

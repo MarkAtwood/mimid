@@ -475,7 +475,7 @@ draft-atwood-mls-didwebvh-credential-01. The table is optional, and so is each k
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `support` | boolean | `true` | Whether a BasicCredential agent shares rooms with `did_webvh` users. |
-| `credential_type` | integer, 16 bits | `0x0008` | The `did_webvh` credential type, -00's suggested value (-01 says 0xF013, and never 0x0008; mimid's default has not followed yet). 0x0000 to 0x0002 and GREASE values are refused. |
+| `credential_type` | integer, 16 bits | `0xf013` | The `did_webvh` credential type, -01's interim private-use value. An agent or server built before this default changed uses -00's 0x0008, which -01 says never to use; the two do not recognise each other's `did_webvh` credentials unless one side sets `credential_type` to the other's value. 0x0000 to 0x0002 and GREASE values are refused. |
 | `heads_component` | integer, 16 bits | `0xf013` | The `app_data_dictionary` component that carries the `did_webvh_heads` record; 0xF013 is a private-use value, -01's interim one. 0x0000 to 0x0005 and GREASE values below 0x8000 are refused. |
 | `log_file` | path | none | The `did.jsonl` log from the user's controller for this device. Without it the agent uses a BasicCredential. With it, at every start the agent takes the log as its credential if it is newer than the one it holds and offers it to its rooms, and while it runs it takes the file again whenever it changes. The log must list this device's signature key and the user's URI in `alsoKnownAs`. |
 | `witness_file` | path | none | The `did-witness.json` that goes with `log_file`. |

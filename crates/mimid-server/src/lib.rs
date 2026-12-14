@@ -63,9 +63,9 @@
 //!   a group with mls-rs-based members.
 //! - draft-atwood-mls-didwebvh-credential-01 (bead mimid-1wgh.4.81.18): the
 //!   hub enforces the draft's group rules in every hosted room under the
-//!   code points of `[did_webvh]` (default -00's suggested credential type
-//!   0x0008, which -01 says never to use, and -01's private-use component
-//!   0xf013), and KeyPackage upload accepts a `did_webvh` KeyPackage whose
+//!   code points of `[did_webvh]` (default -01's interim private-use
+//!   0xF013 for both the credential type and the component), and
+//!   KeyPackage upload accepts a `did_webvh` KeyPackage whose
 //!   log names the uploading user. The record is an `app_data_dictionary`
 //!   component changed by AppDataUpdate (-01 §The Heads Component), so the
 //!   hub refuses every
