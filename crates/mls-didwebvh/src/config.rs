@@ -3,16 +3,14 @@
 /// The credential type and `app_data_dictionary` component ID a deployment
 /// uses for `did_webvh` and the `did_webvh_heads` record.
 ///
-/// draft-atwood-mls-didwebvh-credential-00 §IANA Considerations asks for
-/// "TBD1 (suggested value 0x0008)" in the MLS Credential Types registry.
-/// It defines the record as a GroupContext extension ("TBD2 (suggested
-/// value 0x0013)" in the MLS Extension Types registry); mimid carries it
-/// instead as a component of the GroupContext `app_data_dictionary`
-/// extension, changed by AppDataUpdate proposals (mls-extensions-11 §4.6,
-/// §4.7), which the draft names no value for (decisions mimid-1wgh.4.81.33
-/// and mimid-1wgh.4.81.35). Until IANA assigns them, both are settings
-/// (bead mimid-1wgh.4.81). Every member of a group must use the same
-/// values.
+/// draft-atwood-mls-didwebvh-credential-01 §IANA Considerations asks for
+/// TBD1 in the MLS Credential Types registry and TBD2, the record as a
+/// component of the GroupContext `app_data_dictionary` extension, in the
+/// MLS Component Types registry, and says: "Until IANA assigns these
+/// values, implementations use 0xF013 for both", and "MUST NOT use an
+/// unassigned value from either registry's Specification Required range".
+/// Until IANA assigns them, both are settings (bead mimid-1wgh.4.81).
+/// Every member of a group must use the same values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CodePoints {
     credential_type: u16,
@@ -42,14 +40,16 @@ fn is_grease(value: u16) -> bool {
 }
 
 impl CodePoints {
-    /// The default values: the draft's suggested credential type 0x0008,
-    /// and the record as component 0xF013.
+    /// The default values: credential type 0x0008, the value -00
+    /// suggested, and the record as component 0xF013, -01's interim
+    /// private-use value (§IANA Considerations; mimid's choice first,
+    /// decision mimid-1wgh.4.81.35).
     ///
-    /// INVENTED, NOT FROM SPEC: 0xF013 is in the private-use range of the
-    /// MLS Component Types registry (mls-extensions-11 §7.5: 0x8000 to
-    /// 0xFFFF), chosen because the draft names no component value
-    /// (decision mimid-1wgh.4.81.35). It is mimid's, not an interoperable
-    /// assignment.
+    /// -01 says to use 0xF013 for the credential type as well, and never
+    /// 0x0008, which is in the Specification Required range. mimid keeps
+    /// 0x0008 until that change is decided (bead mimid-hehk.245): every
+    /// fixture, interop test and deployed peer uses it, and a group whose
+    /// members use different values cannot hold both.
     pub const DEFAULT: Self = Self {
         credential_type: 0x0008,
         heads_component: 0xf013,

@@ -661,7 +661,7 @@ pub enum MemberError {
     #[error("cannot encode an MLS structure")]
     Encode(#[source] ErrorSource),
     /// A `did_webvh` credential, or the group rules of
-    /// draft-atwood-mls-didwebvh-credential-00, refused the input. The group
+    /// draft-atwood-mls-didwebvh-credential-01, refused the input. The group
     /// state is unchanged.
     #[error("refused by the did_webvh rules")]
     DidWebvh(#[source] DidWebvhError),
@@ -862,10 +862,9 @@ impl Member {
         }
         let mut extensions =
             Extensions::from_vec(extensions).map_err(|e| MemberError::Create(e.into()))?;
-        // draft-atwood-mls-didwebvh-credential-00 §The Heads Extension: a
+        // draft-atwood-mls-didwebvh-credential-01 §The Heads Component: a
         // group whose tree holds a did_webvh credential carries the record,
-        // here as an app_data_dictionary entry that app_components lists
-        // (decision mimid-1wgh.4.81.33).
+        // an app_data_dictionary entry that app_components lists.
         if let (Some(code_points), Some(log)) =
             (identity.did_webvh_code_points(), identity.did_webvh_log())
         {
@@ -1023,7 +1022,7 @@ impl Member {
             check_credential(leaf)?;
             check_leaf(leaf.extensions(), &required)?;
         }
-        // draft-atwood-mls-didwebvh-credential-00 §Group Consistency Rules:
+        // draft-atwood-mls-didwebvh-credential-01 §Group Consistency Rules:
         // a joiner by Welcome checks the tree and GroupContext it receives.
         if let Some(code_points) = identity.did_webvh_code_points() {
             didwebvh::check_join(
@@ -1729,7 +1728,7 @@ impl Member {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // draft-atwood-mls-didwebvh-credential-00: an identity whose
+        // draft-atwood-mls-didwebvh-credential-01: an identity whose
         // credential is newer than its leaf's carries it in the UpdatePath
         // (§Revoking a Device, step 2).
         let leaf_parameters = self
@@ -2011,7 +2010,7 @@ impl Member {
     /// This is how a device hands a newer `did_webvh` log to the group when
     /// it cannot commit the change itself, for example a log that revokes
     /// the device that would otherwise commit, or one sent while another
-    /// member is the one to commit (draft-atwood-mls-didwebvh-credential-00
+    /// member is the one to commit (draft-atwood-mls-didwebvh-credential-01
     /// §Rules: "committing an Update proposal, sent by one of the user's
     /// other devices, that carries the new log"). The committer's
     /// [`Member::commit`] then adds the record change and the Removes.
@@ -2472,7 +2471,7 @@ impl Member {
             ProcessedMessageContent::ProposalMessage(proposal)
             | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
                 check_proposal_leaf(&proposal, self.group.public_group())?;
-                // draft-atwood-mls-didwebvh-credential-00 §When the Rules
+                // draft-atwood-mls-didwebvh-credential-01 §When the Rules
                 // Apply: a proposal's leaf is checked on its own.
                 if let Some(code_points) = code_points {
                     didwebvh::check_proposal(code_points, didwebvh::shared(), proposal.proposal())
@@ -2496,7 +2495,7 @@ impl Member {
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 check_staged_leaves(&staged, self.group.public_group(), member_leaf(&sender))?;
-                // draft-atwood-mls-didwebvh-credential-00 §Group Consistency
+                // draft-atwood-mls-didwebvh-credential-01 §Group Consistency
                 // Rules, once per Commit, against the epoch it leads to.
                 if let Some(code_points) = code_points {
                     didwebvh::check_staged(
@@ -2808,7 +2807,7 @@ impl Member {
 
     /// The current members whose credential is `did_webvh`, as (leaf index,
     /// SCID), for an identity that uses `did_webvh`
-    /// (draft-atwood-mls-didwebvh-credential-00 §Reference Identifiers: the
+    /// (draft-atwood-mls-didwebvh-credential-01 §Reference Identifiers: the
     /// SCID is the presented identifier). Empty for a BasicCredential
     /// identity.
     pub fn did_webvh_members(&self, identity: &Identity) -> Vec<(u32, String)> {
@@ -3111,7 +3110,7 @@ fn inspect_tree(
     // The resync's old leaf leaves the group in the Commit, so only the
     // leaves that stay are judged.
     check_tree(&group, required, resync)?;
-    // draft-atwood-mls-didwebvh-credential-00 §Rules: the GroupInfo's tree
+    // draft-atwood-mls-didwebvh-credential-01 §Rules: the GroupInfo's tree
     // and GroupContext are checked as a Welcome's are; then the tree after
     // the external Commit, which cannot change the record, must satisfy the
     // rules with the record unchanged.

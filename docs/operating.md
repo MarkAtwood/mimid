@@ -325,14 +325,14 @@ A request refused by provider authentication never reaches a handler, so its onl
 
 ### `[did_webvh]`
 
-The code points of draft-atwood-mls-didwebvh-credential, which IANA has not assigned. The hub uses them to apply the draft's rules to KeyPackage uploads and keyMaterial answers. Every member of a room must use the same values, so the agents' `[did_webvh]` settings must match the server's.
+The code points of draft-atwood-mls-didwebvh-credential-01, which IANA has not assigned. The hub uses them to apply the draft's rules to KeyPackage uploads and keyMaterial answers. Every member of a room must use the same values, so the agents' `[did_webvh]` settings must match the server's.
 
 The table is optional. If it is present, both keys are required.
 
 | Key | Type | Default (without the table) | Meaning |
 |---|---|---|---|
-| `credential_type` | integer, 16 bits | `0x0008` | The `did_webvh` credential type: the draft's suggested value. 0x0000 to 0x0002 and the GREASE values (0x0A0A, 0x1A1A, ... 0xEAEA) are refused. |
-| `heads_component` | integer, 16 bits | `0xf013` | The `app_data_dictionary` component that carries the `did_webvh_heads` record. 0xF013 is in the private-use range and is mimid's own choice. 0x0000 to 0x0005 and the GREASE values below 0x8000 are refused. |
+| `credential_type` | integer, 16 bits | `0x0008` | The `did_webvh` credential type: -00's suggested value. -01 says to use 0xF013 until IANA assigns one, and never 0x0008; mimid's default has not followed yet. 0x0000 to 0x0002 and the GREASE values (0x0A0A, 0x1A1A, ... 0xEAEA) are refused. |
+| `heads_component` | integer, 16 bits | `0xf013` | The `app_data_dictionary` component that carries the `did_webvh_heads` record. 0xF013 is in the private-use range: -01's interim value. 0x0000 to 0x0005 and the GREASE values below 0x8000 are refused. |
 
 The key `heads_extension_type` of earlier versions is gone and is refused as unknown.
 

@@ -14,7 +14,7 @@
 //! whose facts move is a [`Change::PersonChanged`]; all of them when the
 //! user's own SCID moves, since it is half of every code.
 //!
-//! The display form is the one draft-atwood-mls-didwebvh-credential
+//! The display form is the one draft-atwood-mls-didwebvh-credential-01
 //! §Comparing Identities defines for its codes and fingerprints: decimal
 //! digits in groups of five separated by single spaces ([`grouped`]).
 //!
@@ -147,7 +147,7 @@ pub struct OwnView {
 }
 
 /// `digits` in groups of [`GROUP_DIGITS`] separated by single spaces
-/// (draft-atwood-mls-didwebvh-credential §Comparing Identities).
+/// (draft-atwood-mls-didwebvh-credential-01 §Comparing Identities).
 #[must_use]
 pub fn grouped(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / GROUP_DIGITS);

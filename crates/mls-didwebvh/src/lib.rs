@@ -1,4 +1,4 @@
-//! The `did_webvh` MLS credential of draft-atwood-mls-didwebvh-credential-00
+//! The `did_webvh` MLS credential of draft-atwood-mls-didwebvh-credential-01
 //! ("User-Controlled Device Authorization for MLS using did:webvh
 //! Credentials"), without an MLS library.
 //!
@@ -12,9 +12,8 @@
 //! - [`verify_credential_from`]: the same for a log that has grown,
 //!   verifying only the entries after the [`LogPrefix`] of a shorter copy
 //!   (INVENTED, NOT FROM SPEC; decision mimid-1wgh.228);
-//! - [`DidWebvhHeads`]: the `did_webvh_heads` record, which mimid carries
-//!   as an `app_data_dictionary` component rather than as the draft's
-//!   GroupContext extension (decision mimid-1wgh.4.81.33);
+//! - [`DidWebvhHeads`]: the `did_webvh_heads` record, an
+//!   `app_data_dictionary` component (§The Heads Component);
 //! - [`rules`]: §Binding to the LeafNode, §Expected Heads, §Rules, the
 //!   Welcome checks and §Successor Credentials, over abstract leaves;
 //! - [`CodePoints`]: the credential type and the record's component ID,
@@ -39,10 +38,14 @@
 //!   rule makes a no-op except for `xn--` labels: a malformed `xn--` label
 //!   is refused, which an implementation doing no IDNA processing at all
 //!   would accept.
-//! - Integers above 2^53 - 1 in a log entry are refused; non-integer
-//!   numbers with more precision than a double holds are not detected
-//!   (decision mimid-1wgh.4.81.9). JSON nesting deeper than 128 levels is
-//!   refused (serde_json's limit; the draft sets none).
+//! - Integers above 2^53 - 1 in a log entry are refused (decision
+//!   mimid-1wgh.4.81.9, taken under -00), which -01 §did:webvh Profile
+//!   does not allow: it reads every number as a double, "and no other
+//!   limit applies to numbers". Non-integer numbers with more precision
+//!   than a double holds are not detected. JSON nesting deeper than 128
+//!   levels is refused (serde_json's limit; the draft sets none).
+//! - An `updateKeys` element that is not a multikey-encoded public key is
+//!   not refused, which -01 §did:webvh Profile, Parameters, requires.
 //! - The ASCII domain rule leaves no way to write a port (`%3A`) in the
 //!   DID (decision mimid-1wgh.4.81.12).
 //! - An Ed25519 key's 32 bytes are not checked to be a valid curve point
@@ -50,16 +53,9 @@
 //!   signature verification anyway (decision mimid-1wgh.4.81.10).
 //! - [`DidWebvhHeads`] decoding is capped at [`heads::MAX_HEADS`] entries,
 //!   a limit the draft does not set (decision mimid-1wgh.4.81.13).
-//! - The record is not the draft's GroupContext extension: it is the
-//!   `app_data_dictionary` component [`CodePoints::heads_component`],
-//!   changed by AppDataUpdate proposals whose `update` entries replace or
-//!   add the entries of the same SCIDs, and never removed. The draft does
-//!   not define this form (its Open Issues 1 and 5 ask about it), and the
-//!   default component ID is a private-use value (INVENTED, NOT FROM SPEC;
-//!   decisions mimid-1wgh.4.81.33, mimid-1wgh.4.81.35). The struct and its
-//!   codec are the draft's.
-//! - In an MLS `Credential`, the structure is carried inside an
-//!   `opaque<V>`, which the draft does not say (decision mimid-1wgh.4.81.8).
+//! - [`CodePoints::DEFAULT`]'s credential type is 0x0008, which -00
+//!   suggested and -01 §IANA Considerations says never to use (-01's
+//!   interim value is 0xF013); see there.
 //! - [`VerifiedLog::memory_size`] and [`LogPrefix::memory_size`] count
 //!   from the layout of std's collections and serde_json's `Value`
 //!   without `preserve_order`, measured on x86-64: exact for strings and

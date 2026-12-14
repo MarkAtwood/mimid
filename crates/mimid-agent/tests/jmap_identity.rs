@@ -24,7 +24,7 @@
 //! own SCIDs and keys with `mimid_agent_core::fingerprint` (checked
 //! against a Python reproduction of libsignal's arithmetic, its
 //! tests/fixtures/fingerprint), not read from the daemon, and grouped
-//! here by hand into the display form draft-atwood-mls-didwebvh-credential
+//! here by hand into the display form draft-atwood-mls-didwebvh-credential-01
 //! §Comparing Identities gives (five digits, one space). The Trust words
 //! and the property names are written out from
 //! draft-atwood-jmap-chat-00 §Trust, §ChatContact, §ChatContactDevice,

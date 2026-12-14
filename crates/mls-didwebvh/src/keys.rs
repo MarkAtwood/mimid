@@ -1,7 +1,7 @@
-//! Authorized keys (draft-atwood-mls-didwebvh-credential-00 §Conventions
+//! Authorized keys (draft-atwood-mls-didwebvh-credential-01 §Conventions
 //! and Definitions, "Authorized key").
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
 
@@ -87,38 +87,69 @@ pub fn decode_ed25519_multikey(multibase: &str) -> Option<PublicKey> {
     key.try_into().ok()
 }
 
+/// Every map in `document`, the document itself included, by its `id`
+/// made [`absolute`]: the candidates a reference can name. One walk, so
+/// resolving every reference costs the document's size once, not once per
+/// reference.
+fn index_by_id<'a>(
+    document: &'a Map<String, Value>,
+    id: &str,
+) -> HashMap<String, Vec<&'a Map<String, Value>>> {
+    let mut index: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
+    let mut maps = vec![document];
+    let mut arrays: Vec<&Vec<Value>> = Vec::new();
+    loop {
+        let values: Box<dyn Iterator<Item = &Value>> = if let Some(map) = maps.pop() {
+            if let Some(key) = map
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|k| absolute(k, id))
+            {
+                index.entry(key).or_default().push(map);
+            }
+            Box::new(map.values())
+        } else if let Some(array) = arrays.pop() {
+            Box::new(array.iter())
+        } else {
+            return index;
+        };
+        for value in values {
+            match value {
+                Value::Object(map) => maps.push(map),
+                Value::Array(array) => arrays.push(array),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// The verification method a relationship entry gives: an embedded object,
-/// or a reference resolved within `document`.
+/// or a reference resolved within the document whose maps `index` holds.
 ///
 /// References: an absolute DID URL is compared as is; a relative
 /// reference that is a bare fragment (`#key-1`) is resolved by appending
 /// it to the document's `id`, as RFC 3986 §5.2 does for a fragment-only
 /// reference. Other relative forms resolve to nothing (decision
-/// mimid-1wgh.4.81.10). The reference must match the (equally resolved)
-/// `id` of exactly one object in the document's `verificationMethod`
-/// array; an `id` shared by two methods resolves to nothing.
+/// mimid-1wgh.4.81.10). The reference is resolved against the whole
+/// document (-01 §Conventions and Definitions, "Authorized key": "as
+/// Section 3.3 of [W3C-CID] specifies", whose dereferencing for this media
+/// type is the recursive search of W3C CID v1.0 §3.4): it names the map,
+/// anywhere in the document, whose (equally resolved) `id` matches, such
+/// as a method in `verificationMethod` or one embedded in another
+/// verification relationship. Maps equal in value are one; two different
+/// maps with one `id`, whose result §3.4 leaves undefined, resolve to
+/// nothing.
 fn resolve<'a>(
     entry: &'a Value,
-    document: &'a Map<String, Value>,
+    index: &HashMap<String, Vec<&'a Map<String, Value>>>,
     id: &str,
 ) -> Option<&'a Map<String, Value>> {
     match entry {
         Value::Object(method) => Some(method),
         Value::String(reference) => {
-            let wanted = absolute(reference, id)?;
-            let mut found = document
-                .get("verificationMethod")?
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_object)
-                .filter(|m| {
-                    m.get("id")
-                        .and_then(Value::as_str)
-                        .and_then(|vm_id| absolute(vm_id, id))
-                        .is_some_and(|vm_id| vm_id == wanted)
-                });
-            let method = found.next()?;
-            found.next().is_none().then_some(method)
+            let found = index.get(&absolute(reference, id)?)?;
+            let method = *found.first()?;
+            found.iter().all(|other| *other == method).then_some(method)
         }
         _ => None,
     }
@@ -162,9 +193,10 @@ pub fn authorized_keys(document: &Value) -> BTreeSet<PublicKey> {
     let Some(authentication) = document.get("authentication").and_then(Value::as_array) else {
         return BTreeSet::new();
     };
+    let index = index_by_id(document, id);
     authentication
         .iter()
-        .filter_map(|entry| resolve(entry, document, id))
+        .filter_map(|entry| resolve(entry, &index, id))
         .filter_map(|method| method_key(method, id))
         .collect()
 }
@@ -270,6 +302,50 @@ mod tests {
                 {"id": format!("{id}#k"), "type": "Multikey", "controller": id,
                  "publicKeyMultibase": ed25519_multikey(&[2; 32])},
             ],
+            "authentication": ["#k"]
+        });
+        assert!(authorized_keys(&document).is_empty());
+    }
+
+    /// -01 §Conventions and Definitions, "Authorized key": "A reference is
+    /// resolved as Section 3.3 of [W3C-CID] specifies, against the whole
+    /// document: it can name a verification method in verificationMethod or
+    /// one embedded in another verification relationship."
+    #[test]
+    fn reference_resolves_to_a_method_embedded_in_another_relationship() {
+        let id = "did:webvh:QmSCID:example.com";
+        let embedded = |k: &str, key: &PublicKey| {
+            json!({"id": k, "type": "Multikey", "controller": id,
+                   "publicKeyMultibase": ed25519_multikey(key)})
+        };
+        let document = json!({
+            "id": id,
+            "assertionMethod": [embedded("#a", &[1; 32])],
+            "capabilityInvocation": [embedded(&format!("{id}#b"), &[2; 32])],
+            // The same method embedded twice is one method, not two.
+            "keyAgreement": [embedded("#c", &[3; 32])],
+            "capabilityDelegation": [embedded("#c", &[3; 32])],
+            "authentication": ["#a", format!("{id}#b"), "#c"]
+        });
+        assert_eq!(
+            authorized_keys(&document).into_iter().collect::<Vec<_>>(),
+            vec![[1; 32], [2; 32], [3; 32]]
+        );
+        // W3C CID v1.0 §3.4 searches every map, not only the relationships.
+        let document = json!({
+            "id": id,
+            "extension": {"nested": [embedded("#d", &[4; 32])]},
+            "authentication": ["#d"]
+        });
+        assert_eq!(
+            authorized_keys(&document).into_iter().collect::<Vec<_>>(),
+            vec![[4; 32]]
+        );
+        // Two different methods with one id stay ambiguous wherever they sit.
+        let document = json!({
+            "id": id,
+            "verificationMethod": [embedded("#k", &[1; 32])],
+            "assertionMethod": [embedded("#k", &[2; 32])],
             "authentication": ["#k"]
         });
         assert!(authorized_keys(&document).is_empty());

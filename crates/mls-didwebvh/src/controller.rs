@@ -1,4 +1,4 @@
-//! The controller side (draft-atwood-mls-didwebvh-credential-00 §Adding a
+//! The controller side (draft-atwood-mls-didwebvh-credential-01 §Adding a
 //! Device, §Revoking a Device, §Custody of Update Keys): building a
 //! did:webvh v1.0 log whose DID documents list the user's MLS device keys.
 //!

@@ -107,7 +107,7 @@ pub struct Identity {
     /// listed in every leaf this identity creates (decision mimid-krmn.12).
     extra_components: Vec<ComponentId>,
     /// The `did_webvh` credential, when this identity uses one instead of
-    /// its BasicCredential (draft-atwood-mls-didwebvh-credential-00).
+    /// its BasicCredential (draft-atwood-mls-didwebvh-credential-01).
     did_webvh: Option<DidWebvhState>,
     /// The code points under which a BasicCredential identity supports
     /// `did_webvh` without holding it (decision mimid-1wgh.4.81.23).
@@ -350,7 +350,7 @@ impl Identity {
     }
 
     /// Switches this identity to the `did_webvh` credential `credential`,
-    /// carried under `code_points` (draft-atwood-mls-didwebvh-credential-00).
+    /// carried under `code_points` (draft-atwood-mls-didwebvh-credential-01).
     /// From then on every leaf it builds carries it, lists `did_webvh` in
     /// its capabilities and the record component in its `app_components`,
     /// and the groups it is a member of enforce the draft's group rules.
@@ -428,7 +428,7 @@ impl Identity {
     /// component in its `app_components`, and the groups it is a member of enforce the group rules of
     /// draft-atwood-mls-didwebvh-credential-01, as for a `did_webvh`
     /// identity. That is what lets it share a group with `did_webvh`
-    /// leaves (RFC 9420 §7.2; §The Heads Extension; decision
+    /// leaves (RFC 9420 §7.2; §The Heads Component; decision
     /// mimid-1wgh.4.81.23).
     ///
     /// The setting is not stored: the caller sets it again after
@@ -674,10 +674,9 @@ fn read_signature_key_pair<S: StorageProvider>(
 /// random GREASE values (RFC 9420 §13.5).
 ///
 /// A `did_webvh` identity (`did_webvh` is `Some`) also lists the
-/// `did_webvh` credential type. What §The Heads Extension asks of a client
-/// listing it, support for the record, is the record component in the
-/// leaf's `app_components` instead of an extension type here (decision
-/// mimid-1wgh.4.81.33).
+/// `did_webvh` credential type. What §The Heads Component asks of a client
+/// listing it, the record component in the leaf's `app_components`, is
+/// added there, not here.
 ///
 /// An identity with a [`TrustStore`] (`x509`) also lists `x509` (RFC 9420
 /// §5.3). One without lists it not: it has no anchors to validate a

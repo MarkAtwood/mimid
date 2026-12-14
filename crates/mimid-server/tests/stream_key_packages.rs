@@ -417,7 +417,7 @@ async fn the_hello_states_max_clients() {
 
 /// Bead mimid-1wgh.177.1.6: `ProviderHello` states as `credentialTypes`
 /// the types the upload check accepts, basic and did_webvh under the
-/// server's code points: the draft's suggested 0x0008 by default, and
+/// server's code points: -00's suggested 0x0008 by default, and
 /// the configured one otherwise.
 #[tokio::test]
 async fn the_hello_states_the_accepted_credential_types() {

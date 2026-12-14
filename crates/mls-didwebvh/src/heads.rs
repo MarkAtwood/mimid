@@ -1,7 +1,8 @@
-//! The `did_webvh_heads` record (draft-atwood-mls-didwebvh-credential-00
-//! §The Heads Extension). The draft carries it as a GroupContext
-//! extension; mimid carries the same bytes as an `app_data_dictionary`
-//! component (decision mimid-1wgh.4.81.33).
+//! The `did_webvh_heads` record (draft-atwood-mls-didwebvh-credential-01
+//! §The Heads Component): the `did_webvh_heads` component of the
+//! GroupContext `app_data_dictionary` extension, which -01 adopted from
+//! mimid's decision mimid-1wgh.4.81.33 (-00 had it as a GroupContext
+//! extension of its own).
 
 use std::collections::BTreeSet;
 
@@ -144,7 +145,7 @@ impl DidWebvhHeads {
     /// Decodes exactly one `DIDWebVHHeads`.
     ///
     /// Besides the TLS rules (minimal lengths, no trailing bytes), decoding
-    /// enforces what §The Heads Extension says of the values: entries in
+    /// enforces what §The Heads Component says of the values: entries in
     /// strictly ascending `scid` byte order (so at most one per SCID), each
     /// `authorized_keys` list of 32-byte keys in strictly ascending byte
     /// order, `scid` and `version_id` ASCII, and a `version_id` that starts

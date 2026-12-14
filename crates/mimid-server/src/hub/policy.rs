@@ -1502,13 +1502,17 @@ pub fn authorize_commit(state: &RoomState, commit: &Commit) -> Result<PolicyOutc
         if gone.contains(removal.target.as_slice()) {
             continue;
         }
-        // Decision mimid-1wgh.4.81.26 (Mark 2026-11-17, "always allow"):
-        // draft-atwood-mls-didwebvh-credential-01 §Rules make the Commit
-        // that sets a record remove every leaf of the committer's SCID the
-        // record no longer authorizes, so room policy cannot be allowed to
-        // refuse that Remove: the revoked device would stay. Only those
-        // Removes skip the capability check; the rest of the Commit,
-        // including every other Remove, goes through room policy below.
+        // draft-atwood-mls-didwebvh-credential-01 §Revoking a Device:
+        // application policy "needs to permit [the Removes that §Group
+        // Consistency Rules require] whatever the committer's role";
+        // decisions mimid-1wgh.4.81.26 (Mark 2026-11-17, "always allow")
+        // and mimid-1wgh.4.81.31. §Rules make the Commit that sets a record
+        // remove every leaf of the committer's SCID, or of an Update
+        // proposal's SCID, that the record no longer authorizes, so room
+        // policy cannot be allowed to refuse that Remove: the revoked
+        // device would stay. Only those Removes skip the capability check;
+        // the rest of the Commit, including every other Remove, goes
+        // through room policy below.
         // Decision mimid-1wgh.4.81.37 (Mark 2026-11-19, bead mimid-4lp4.3)
         // adds the Removes of members lacking AppDataUpdate in a Commit
         // that changes the record (mls-extensions-11 §4.7). The user stays

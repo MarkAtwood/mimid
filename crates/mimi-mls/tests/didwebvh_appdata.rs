@@ -613,8 +613,8 @@ fn a_device_newer_than_the_record_joins_by_external_commit() {
 }
 
 /// The record cannot be removed: an AppDataUpdate `remove` of the
-/// component is invalid (§The Heads Extension: a group that carries it
-/// MUST NOT remove it).
+/// component is invalid (§The Heads Component: "an AppDataUpdate proposal
+/// for did_webvh_heads whose op is remove is invalid").
 #[test]
 fn removing_the_record_component_is_refused() {
     let mut room = room();

@@ -2,7 +2,7 @@
 //! mimid-1wgh.4.81.41), and the prefixes it resumes from when a log grows
 //! (bead mimid-1wgh.4.81.40).
 //!
-//! draft-atwood-mls-didwebvh-credential-00 §Resource Use:
+//! draft-atwood-mls-didwebvh-credential-01 §Resource Use:
 //! "Implementations SHOULD verify a log shared by several leaves once."
 //! One cache serves every [`Member`](crate::member::Member) and
 //! [`Observer`](crate::observer::Observer) in the process, so a contact's

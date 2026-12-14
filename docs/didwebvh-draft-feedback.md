@@ -1,7 +1,10 @@
 # Feedback on draft-atwood-mls-didwebvh-credential-00 from implementing it in mimid
 
-mimid implements draft-atwood-mls-didwebvh-credential-00.
-This file lists what implementing it showed to be ambiguous, underspecified or
+This file was written while mimid implemented
+draft-atwood-mls-didwebvh-credential-00; mimid now implements -01, which
+took up several items below (the record as a component, the credential
+inside `opaque<V>`, references resolved against the whole document, the
+interim code points). It lists what implementing it showed to be ambiguous, underspecified or
 wrong, for -01 (IETF-xgzc). Each item gives the draft section, what is unclear,
 the reading mimid chose and why, and the decision bead that records it.
 

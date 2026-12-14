@@ -1,4 +1,4 @@
-//! The group rules (draft-atwood-mls-didwebvh-credential-00 §Binding to the
+//! The group rules (draft-atwood-mls-didwebvh-credential-01 §Binding to the
 //! LeafNode and §Group Consistency Rules), over abstract leaves so that
 //! they can be checked without an MLS library.
 
@@ -34,10 +34,9 @@ pub enum RuleError {
         /// The reference entry's `versionId`.
         version_id: String,
     },
-    /// §Rules, Extension matches: `did_webvh_heads` is not exactly the
-    /// expected entries. Named for the draft's rule; in mimid the record is
-    /// an `app_data_dictionary` component, not an extension (decision
-    /// mimid-1wgh.4.81.33).
+    /// §Rules, Record matches: `did_webvh_heads` is not exactly the
+    /// expected entries. Named for the rule's name in -00, "Extension
+    /// matches", when the record was a GroupContext extension.
     #[error("did_webvh_heads does not hold exactly the expected entries")]
     ExtensionMismatch {
         /// The expected record.
@@ -236,8 +235,9 @@ fn check_authorization(
 /// For an external Commit, `resulting` may differ from `previous` when the
 /// joiner sets the record: with the record as an `app_data_dictionary`
 /// component, an external Commit can carry the AppDataUpdate proposal that
-/// sets it (mls-extensions-11 §4.7; decision mimid-1wgh.4.81.33). The
-/// draft's §Rules, written for the GroupContext extension, say it cannot.
+/// sets it (mls-extensions-11 §4.7; §Rules: "a device whose log is newer
+/// than the recorded head, or a new user, can join by external Commit and
+/// set its own entry").
 ///
 /// # Errors
 ///

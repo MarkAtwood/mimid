@@ -1,4 +1,4 @@
-//! The `did_webvh` credential (draft-atwood-mls-didwebvh-credential-00) in
+//! The `did_webvh` credential (draft-atwood-mls-didwebvh-credential-01) in
 //! OpenMLS groups.
 //!
 //! [`mls_didwebvh`] holds the credential, its log verification and the
@@ -20,25 +20,24 @@
 //!
 //! # The record as a component
 //!
-//! The draft carries the record as a GroupContext extension set by a
-//! GroupContextExtensions proposal. mimid carries the same `DIDWebVHHeads`
-//! bytes as the entry [`CodePoints::heads_component`] of the GroupContext
-//! `app_data_dictionary` extension, changed by AppDataUpdate proposals
-//! (mls-extensions-11 §4.6, §4.7; decision mimid-1wgh.4.81.33, Mark
-//! 2026-11-18, bead mimid-1wgh.4.81.34). INVENTED, NOT FROM SPEC:
+//! The record is the `DIDWebVHHeads` entry [`CodePoints::heads_component`]
+//! of the GroupContext `app_data_dictionary` extension, changed by
+//! AppDataUpdate proposals (§The Heads Component; mls-extensions-11 §4.6,
+//! §4.7). -01 adopted this form from mimid's decision mimid-1wgh.4.81.33
+//! (Mark 2026-11-18, bead mimid-1wgh.4.81.34); -00 had a GroupContext
+//! extension set by GroupContextExtensions. As -01 says:
 //!
-//! - this module is the component's application logic, as mimi-mls is for
-//!   the mls-extensions-11 §5.1 built-ins, so the callers' `apply` functions
-//!   never see it;
 //! - each `update` is a `DIDWebVHHeads` whose entries replace or add the
 //!   entries for the same SCIDs, applied in Commit order
 //!   (`apply_heads_updates`); a `remove` is invalid;
 //! - the GroupContext's `app_components` list names the component, which
-//!   makes every member list it in its leaf (mls-extensions-11 §5), the job
-//!   the draft gives `required_capabilities`; no `required_capabilities`
-//!   is written;
-//! - an external Commit may set the record, which the draft's §Rules
-//!   forbid (its Open Issue 1).
+//!   makes every member list it in its leaf (mls-extensions-11 §5); no
+//!   `required_capabilities` is written;
+//! - an external Commit may set the record (§Rules).
+//!
+//! This module is the component's application logic, as mimi-mls is for
+//! the mls-extensions-11 §5.1 built-ins, so the callers' `apply` functions
+//! never see it.
 //!
 //! [`Member::commit`](crate::member::Member::commit) computes the record a
 //! Commit must set (§Expected Heads) and the leaves it must remove, and adds
@@ -51,10 +50,8 @@
 //!
 //! # Limitations
 //!
-//! - The credential is carried inside an `opaque<V>`, not as the draft
-//!   writes it (decision mimid-1wgh.4.81.8).
-//! - The record is a component, not the draft's extension (above): a peer
-//!   that implements the draft as written does not interoperate.
+//! - A peer that implements -00 (the credential not inside an `opaque<V>`,
+//!   the record a GroupContext extension) does not interoperate.
 //! - The cipher suite is not checked here: mimi-mls supports only suite 1,
 //!   whose signature scheme is Ed25519, as the draft requires.
 //! - The record is not carried across ReInit or branches (Open Issue 2), and
@@ -109,7 +106,7 @@ pub use cache::{LOG_CACHE_FALLBACK_SHARE, mem_available, set_log_cache_memory_so
 #[non_exhaustive]
 pub enum DidWebvhError {
     /// A `did_webvh` credential's content is not a `DIDWebVHCredential`
-    /// (carried inside `opaque<V>`, decision mimid-1wgh.4.81.8).
+    /// (carried inside `opaque<V>`, §The did:webvh Credential).
     #[error("the did_webvh credential does not decode")]
     Credential(#[source] DecodeError),
     /// A `did_webvh` credential's log does not verify (§Log Verification).
@@ -132,8 +129,8 @@ pub enum DidWebvhError {
     /// LeafNode).
     #[error("a did_webvh credential is in external_senders")]
     ExternalSender,
-    /// The Commit or proposal removes the record (§The Heads Extension: "a
-    /// group that carries it MUST NOT remove it").
+    /// The Commit or proposal removes the record (§The Heads Component: "A
+    /// group that carries the component MUST NOT remove it").
     #[error("the record did_webvh_heads is removed")]
     HeadsRemoved,
     /// An Update or UpdatePath LeafNode replaces a `did_webvh` credential
@@ -207,9 +204,10 @@ fn listed_components(extensions: &Extensions<GroupContext>) -> Result<Vec<u16>, 
 /// expected record, so a committer may send the whole record or only the
 /// entries it changes, and updates from several proposers compose.
 ///
-/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.4.81.33). A `remove` of
-/// the component is invalid: the record is never removed (§The Heads
-/// Extension); the caller refuses it.
+/// §The Heads Component: "The updates in a Commit are applied in the order
+/// they appear: each entry replaces the entry with the same scid, or is
+/// inserted at its place in the sort order." A `remove` of the component
+/// is invalid; the caller refuses it.
 pub(crate) fn apply_heads_updates(
     current: Option<&[u8]>,
     updates: &[&[u8]],
@@ -739,10 +737,9 @@ pub(crate) fn check_join<'a>(
 /// own), checked against the record the Commit must set. An external
 /// Commit can carry an AppDataUpdate (mls-extensions-11 §4.7), so the
 /// record may change: the expected record is returned when it differs from
-/// the current one, for the joiner to set. INVENTED, NOT FROM SPEC
-/// (decision mimid-1wgh.4.81.33): the draft's §Rules, written for the
-/// GroupContext extension, forbid a newer log or a new SCID from joining
-/// externally (its Open Issue 1).
+/// the current one, for the joiner to set (§Rules: "a device whose log is
+/// newer than the recorded head, or a new user, can join by external
+/// Commit and set its own entry, subject to the same rules").
 pub(crate) fn check_external_join<'a>(
     code_points: CodePoints,
     cache: &LogCache,

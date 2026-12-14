@@ -36,7 +36,7 @@ sub-issues. Built, as of 2026-12-03:
 | 6 | mimid-7n7n.10.7 | §6.1: IRC |
 | 7 | mimid-7n7n.10.8 | §6.2, the part without spec changes: JMAP notices; the docs |
 | 8 | mimid-7n7n.10.9 | §6.2: the JMAP properties of draft-atwood-jmap-chat-00 (jmap-chat-spec 026bcc0, crate-jmap 81464b8e); decisions mimid-1wgh.282, .283 |
-| 9 | mimid-7n7n.10.10 | the "Comparing identities" section of draft-atwood-mls-didwebvh-credential, committed locally |
+| 9 | mimid-7n7n.10.10 | the "Comparing identities" section of draft-atwood-mls-didwebvh-credential, now its -01 §7 |
 
 Every step is built (2026-12-04).
 Values marked INVENTED, NOT FROM SPEC are mimid's own and open to change.
@@ -264,7 +264,7 @@ script is the oracle in §8.
 
 ### 3.2 Inputs
 
-**Contact comparison code** (did:webvh), INVENTED, NOT FROM SPEC:
+**Contact comparison code** (did:webvh), chosen here first and now draft-atwood-mls-didwebvh-credential-01 §7.2:
 
 - `version` = 0x6D01 ("m", 1). Not Signal's 0x0000, so a mimid code and a
   Signal code over the same octets can never coincide, and a later
@@ -779,12 +779,11 @@ where there is an encoding, a PROVENANCE file.
 
 ## Uncertainties
 
-1. **Version values and the SCID's encoding.** 0x6D01 and 0x6D02, and
-   the SCID as base58btc ASCII rather than its decoded multihash, are
-   choices. They only need to agree between mimid agents; another
-   implementation would need them written down. Whether this belongs in
-   draft-atwood-mls-didwebvh-credential (a "Comparing identities"
-   section, no mention of JMAP if it goes to the WG) is Mark's call.
+1. **Version values and the SCID's encoding.** Settled:
+   draft-atwood-mls-didwebvh-credential-01 §7 (Comparing Identities)
+   writes them down as built here, 0x6D01 and 0x6D02 and the SCID as
+   its 46 base58btc ASCII octets, with test vectors (§7.4) equal to
+   `tests/fixtures/fingerprint/fingerprint_gen.out`.
 2. **One-sided codes.** Showing the contact's 30-digit half when the
    user has no did:webvh is weaker than a two-sided code: it verifies
    their SCID, not that they see yours. Settled (decision

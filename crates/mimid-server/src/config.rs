@@ -132,7 +132,7 @@
 //! # which IANA has not assigned (bead mimid-1wgh.4.81.18). Without the
 //! # table both take the values below; with it, both keys are required.
 //! [did_webvh]
-//! credential_type = 0x0008        # the draft's suggested value
+//! credential_type = 0x0008        # -00's suggested value
 //! heads_component = 0xf013        # the record's app_data_dictionary
 //!                                 # component; private use
 //!
@@ -286,7 +286,7 @@ pub struct Config {
     /// §IANA Considerations) and the `app_data_dictionary` component that
     /// carries the `did_webvh_heads` record (decision mimid-1wgh.4.81.33),
     /// used by the hub to enforce the draft's rules, on KeyPackage upload
-    /// and in keyMaterial. Defaults to the draft's suggested 0x0008 and the
+    /// and in keyMaterial. Defaults to -00's suggested 0x0008 and the
     /// private-use component 0xF013 (decision mimid-1wgh.4.81.35); a value
     /// RFC 9420 or mls-extensions-11 already uses is refused.
     #[serde(default, deserialize_with = "did_webvh_code_points")]

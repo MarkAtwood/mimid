@@ -1,4 +1,4 @@
-//! Log verification (draft-atwood-mls-didwebvh-credential-00 §Log
+//! Log verification (draft-atwood-mls-didwebvh-credential-01 §Log
 //! Verification and §did:webvh Profile).
 //!
 //! The did:webvh v1.0 Read (Resolve) steps are run by

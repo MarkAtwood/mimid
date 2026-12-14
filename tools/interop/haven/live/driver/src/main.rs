@@ -958,7 +958,7 @@ async fn main() {
     // 4h: the did:webvh revocation flow's first half (mimid bead
     // mimid-1wgh.46.20.13; mimi-room-policy#56): a device hands the group
     // its new log in an Update proposal whose leaf carries a did_webvh
-    // credential (draft-atwood-mls-didwebvh-credential-00 §Rules). Haven's
+    // credential (draft-atwood-mls-didwebvh-credential-01 §Rules). Haven's
     // hub was said to require a renewed leaf to carry a Basic credential
     // with the identity of the leaf it replaces. mimi-hubd reads a
     // standalone proposal only as a leave (lib.rs NOT_A_LEAVE), so the
