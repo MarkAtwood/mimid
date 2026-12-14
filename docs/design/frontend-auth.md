@@ -1347,6 +1347,17 @@ no rate the agent allows makes online guessing work. So:
   address they have logged in from, still connect. A client from an
   address not seen since the start shares the strangers' pool, which a
   flood can fill; it gets in once the flood's connections time out.
+  A front-end protocol connection over TCP, TLS or the WebSocket
+  counts here too, in the same three pools as IRC's, until its
+  `FrontEndHello`'s credential passes, and is closed if that has not
+  come within 10 seconds (`flow::HELLO_TIMEOUT`); only then does it
+  take one of the front ends' own places, from two pools of 8
+  (`flow::MAX_CONNECTIONS`), one for the Unix socket and one the
+  network transports share (bead mimid-hehk.295; decision
+  mimid-1wgh.275 as amended). A connection on the front-end Unix socket
+  is not counted here: only the agent's own uid can make one, and it is
+  bounded by that hello timeout alone
+  (docs/design/agent-frontend-protocol.md §4.5).
 - **A slowed source still gets a clear answer**, the protocol's normal
   failure (IRC 904 or 464, HTTP 401, Matrix `M_FORBIDDEN`, XMPP
   `not-authorized`), never a silent drop, so a user with a wrong
