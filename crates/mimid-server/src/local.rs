@@ -6,8 +6,13 @@
 //!
 //! The listener is off unless the configuration names `local_listen`, and
 //! the server refuses to start if that address is not a loopback address.
-//! Without `local_token`, nothing authenticates the caller: anyone who can
-//! reach the loopback interface of the host can use it. With it, every call
+//! The binary wraps the routes in [`loopback_host_only`]: a request whose
+//! `Host` is not a loopback name for the listener's port is `421`, so a web
+//! page that rebinds its own name to 127.0.0.1 cannot reach them (bead
+//! mimid-hehk.55). Without `local_token`, nothing authenticates the
+//! caller: any process on the host, and any web page in a browser there
+//! that a browser lets send a request to loopback without reading the
+//! answer, can use it, and the binary warns at startup. With it, every call
 //! must carry `Authorization: Bearer <local_token>`, and any other is a
 //! `401` (decision 2 of bead mimid-1wgh.47, for hosts where others have
 //! shells).
@@ -393,6 +398,45 @@ async fn peers_view(State(peers): State<Arc<crate::admission::Peers>>) -> Respon
             .collect::<Vec<_>>(),
     }))
     .into_response()
+}
+
+/// `routes`, refusing with `421 Misdirected Request` a request whose
+/// authority (its one `Host` header, else the URI's, as in HTTP/2) is not
+/// `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>` (`localhost`
+/// in any case; the bare names too when `port` is 80). This is the
+/// DNS-rebinding check (bead mimid-hehk.55): a page whose name an attacker
+/// points at 127.0.0.1 sends that name as `Host`. It is the rule of
+/// mimid-agent's `http::host_allowed` without its TLS names, restated here
+/// because the server may not depend on the agent.
+pub fn loopback_host_only(routes: Router, port: u16) -> Router {
+    routes.layer(middleware::from_fn_with_state(port, require_loopback_host))
+}
+
+async fn require_loopback_host(State(port): State<u16>, request: Request, next: Next) -> Response {
+    let mut values = request.headers().get_all(header::HOST).iter();
+    let host = match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok().map(str::to_ascii_lowercase),
+        (None, _) => request
+            .uri()
+            .authority()
+            .map(|authority| authority.as_str().to_ascii_lowercase()),
+        (Some(_), Some(_)) => None,
+    };
+    let allowed = host.is_some_and(|host| {
+        ["127.0.0.1", "[::1]", "localhost"]
+            .iter()
+            .any(|name| host == format!("{name}:{port}") || (port == 80 && host == *name))
+    });
+    if allowed {
+        next.run(request).await
+    } else {
+        // A correct refusal: DEBUG only (the server works as designed).
+        tracing::debug!(
+            path = request.uri().path(),
+            "local control call refused: Host is not a loopback name for the port"
+        );
+        problem(StatusCode::MISDIRECTED_REQUEST, "misdirected")
+    }
 }
 
 /// Refuses a call without `Authorization: Bearer <token>`.

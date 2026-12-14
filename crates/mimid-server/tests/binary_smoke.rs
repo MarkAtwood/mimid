@@ -1114,3 +1114,56 @@ async fn a_picked_port_is_held_until_the_server_binds_it() {
     );
     drop(port);
 }
+
+/// The local control listener answers only a request whose Host is a
+/// loopback name for its port, against DNS rebinding: a web page in the
+/// operator's browser whose own name now resolves to 127.0.0.1 sends its
+/// own name as Host, and is refused before any route runs. Without
+/// `local_token` the binary warns at startup that nothing else guards the
+/// listener (bead mimid-hehk.55).
+///
+/// Oracle: RFC 9110 §15.5.20 (421 for a request the server is not
+/// configured to answer at that authority) and the binary's own log.
+#[tokio::test]
+async fn the_local_listener_refuses_a_foreign_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, addrs) = Server::start(
+        dir.path(),
+        &[("RUST_LOG", "warn,mimid=info")],
+        one_provider(dir.path()),
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let users = format!("http://{}/local/v1/users", addrs.local);
+    let port = addrs.local.rsplit(':').next().unwrap();
+    let status = |host: String| {
+        let request = http.get(&users).header(reqwest::header::HOST, host).send();
+        async move { request.await.unwrap().status() }
+    };
+    for bad in [
+        "evil.example".to_owned(),
+        format!("evil.example:{port}"),
+        "127.0.0.1".to_owned(),
+        "127.0.0.1:1".to_owned(),
+    ] {
+        assert_eq!(
+            status(bad.clone()).await,
+            StatusCode::MISDIRECTED_REQUEST,
+            "{bad}"
+        );
+    }
+    for good in [
+        addrs.local.clone(),
+        format!("localhost:{port}"),
+        format!("LOCALHOST:{port}"),
+    ] {
+        assert_eq!(status(good.clone()).await, StatusCode::OK, "{good}");
+    }
+    assert!(
+        server
+            .logs()
+            .contains("local_listen is set without local_token"),
+        "no startup warning:\n{}",
+        server.logs()
+    );
+}
