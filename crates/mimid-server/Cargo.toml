@@ -26,9 +26,10 @@ axum.workspace = true
 # by stream::upgrade so the hello has its own limit (bead mimid-hehk.300);
 # the version axum's ws feature brings, already in the lockfile.
 tokio-tungstenite = "=0.29.0"
-# Splits the live stream's WebSocket into reader and writer; already in
-# the lockfile.
-futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+# Splits the live stream's WebSocket into reader and writer, and runs the
+# catch-up probe's per-hub sweeps together (`alloc`, for join_all; bead
+# mimid-hehk.50); already in the lockfile.
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "sink"] }
 # Unpadded base64url bearer tokens (mimid-1wgh.11.1); already in the lockfile.
 base64 = "=0.22.1"
 # RFC 9421 Ed25519 request signatures (bead mimid-75nk.2); already in

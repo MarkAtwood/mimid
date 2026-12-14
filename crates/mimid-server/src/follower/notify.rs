@@ -8,7 +8,7 @@
 //! clear: each message's wire format, content type and group ID, and a
 //! Welcome's KeyPackageRefs (decision mimid-1wgh.7.2).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use crate::fanout_sequence::Sequences;
 use crate::http::MAX_BODY_LEN;
 use crate::hub::fanout::LocalDelivery;
 use crate::hub::room_uri_domain;
-use crate::peer::PeerClient;
+use crate::peer::{PeerClient, PeerError};
 use crate::store::{FanoutKind, NewFanout};
 
 /// RFC 9420 §6: the MLSMessage header of a Welcome, `version` mls10
@@ -760,8 +760,8 @@ impl Follower {
     }
 
     /// Probes every room [`Store::probeable_rooms`](crate::store::Store::probeable_rooms)
-    /// offers, in turn, first filling the room's recorded gap if it has
-    /// one. Returns how many fanouts were recovered across all of them.
+    /// offers, first filling the room's recorded gap if it has one.
+    /// Returns how many fanouts were recovered across all of them.
     ///
     /// The fill is here because nothing else retries one. A fill starts
     /// when a delivery records a gap, and a delivery records none while
@@ -771,43 +771,97 @@ impl Follower {
     /// the probe alone asks from the highest held, past it (bead
     /// mimid-hehk.47; decision mimid-1wgh.37.104.9).
     ///
-    /// One room at a time rather than together: a probe almost always
-    /// returns nothing, so there is nothing to win by hurrying, and a
-    /// provider with many rooms should not open a request per room at
-    /// once.
+    /// Each hub is swept on its own, all of them together, and one room
+    /// at a time within a hub (bead mimid-hehk.50). Together, so that a
+    /// hub that does not answer holds up only its own rooms: asked one
+    /// after another, every room sorting after a dead hub's waited out
+    /// its timeout once per dead room. One room at a time within a hub,
+    /// because a probe almost always returns nothing, so there is
+    /// nothing to win by hurrying, and a hub should not get a request per
+    /// room at once. So the requests in flight are at most one per hub,
+    /// and the hubs are this provider's own and its configured peers:
+    /// fanout is taken only from a room's hub, and only from a peer
+    /// (decisions mimid-1wgh.7.4, mimid-1wgh.7.5), and a room of any
+    /// other domain fails at once without a request.
     ///
-    /// A room that fails is logged and the rest are still probed.
+    /// A room that fails is logged and the hub's other rooms are still
+    /// probed, unless the request got no answer at all (the connection
+    /// refused or dropped, or the timeout passed): then the hub's
+    /// remaining rooms wait for the next round, so a dead hub costs one
+    /// timeout per round rather than one per room.
     ///
     /// # Errors
     ///
     /// [`FollowerError::Store`] if the rooms cannot be listed.
     pub async fn probe_all(&self) -> Result<usize, FollowerError> {
-        let rooms = self.store.probeable_rooms().await?;
+        let mut by_hub: BTreeMap<String, Vec<(String, u64, bool)>> = BTreeMap::new();
+        for room in self.store.probeable_rooms().await? {
+            // A room ID that names no hub is grouped under "" and fails
+            // in `probe`, which logs it.
+            let hub =
+                room_uri_domain(&room.0).map_or_else(String::new, |hub| hub.as_str().to_owned());
+            by_hub.entry(hub).or_default().push(room);
+        }
+        let sweeps = by_hub
+            .into_iter()
+            .map(|(hub, rooms)| self.probe_hub(hub, rooms));
+        Ok(futures_util::future::join_all(sweeps)
+            .await
+            .into_iter()
+            .sum())
+    }
+
+    /// [`Follower::probe_all`]'s sweep of the rooms of `hub`, in order,
+    /// stopping at the first request that got no answer.
+    async fn probe_hub(&self, hub: String, rooms: Vec<(String, u64, bool)>) -> usize {
+        let total = rooms.len();
         let mut recovered = 0usize;
-        for (room_id, highest, gap) in rooms {
+        for (done, (room_id, highest, gap)) in rooms.into_iter().enumerate() {
+            let mut unanswered = false;
             if gap {
                 match self.fill_gap(&room_id).await {
                     Ok(found) => recovered += found,
-                    Err(error) => tracing::warn!(
-                        name: "catch_up_failed",
-                        room_id,
-                        %error,
-                        "could not fill the gap in this room's fanout; it stays \
-                         recorded and the next probe tries again"
-                    ),
+                    Err(error) => {
+                        unanswered = no_answer(&error);
+                        tracing::warn!(
+                            name: "catch_up_failed",
+                            room_id,
+                            %error,
+                            "could not fill the gap in this room's fanout; it stays \
+                             recorded and the next probe tries again"
+                        );
+                    }
                 }
             }
-            match self.probe(&room_id, highest).await {
-                Ok(found) => recovered += found,
-                Err(error) => tracing::warn!(
-                    name: "catch_up_probe_failed",
-                    room_id,
-                    %error,
-                    "could not probe this room's hub; the next probe tries again"
-                ),
+            if !unanswered {
+                match self.probe(&room_id, highest).await {
+                    Ok(found) => recovered += found,
+                    Err(error) => {
+                        unanswered = no_answer(&error);
+                        tracing::warn!(
+                            name: "catch_up_probe_failed",
+                            room_id,
+                            %error,
+                            "could not probe this room's hub; the next probe tries again"
+                        );
+                    }
+                }
+            }
+            if unanswered {
+                let skipped = total - done - 1;
+                if skipped > 0 {
+                    tracing::warn!(
+                        name: "catch_up_probe_hub_skipped",
+                        hub,
+                        skipped,
+                        "the hub did not answer; its other rooms wait for the \
+                         next probe"
+                    );
+                }
+                break;
             }
         }
-        Ok(recovered)
+        recovered
     }
 
     /// Starts a catch-up fill for `room_id` in the background, if one is
@@ -867,6 +921,14 @@ impl LocalDelivery for Arc<Follower> {
         }
         Ok(())
     }
+}
+
+/// Whether `error` is a request to a room's hub that got no answer at
+/// all: refused, dropped, or past its timeout. An answer, even a
+/// refusal, says the hub is there; this says asking its next room now
+/// would most likely wait as long again (bead mimid-hehk.50).
+fn no_answer(error: &FollowerError) -> bool {
+    matches!(error, FollowerError::Peer(peer) if matches!(**peer, PeerError::Http(_)))
 }
 
 /// One room's catch-up fill, held while it runs so another trigger for
