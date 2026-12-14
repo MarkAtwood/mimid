@@ -659,7 +659,10 @@ async fn outbox_view(State(state): State<LocalState>) -> Response {
     };
     let now = state.hub.now_ms();
     let own = state.hub.domain().as_str();
-    let limits = state.store.outbox_limits();
+    let limits = match state.store.outbox_limits().await {
+        Ok(limits) => limits,
+        Err(error) => return store_failure("read the outbox view", &error),
+    };
     Json(serde_json::json!({
         "now": now,
         "limits": {

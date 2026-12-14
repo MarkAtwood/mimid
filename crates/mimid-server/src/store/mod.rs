@@ -80,9 +80,9 @@ pub use key_packages::{
 pub use keys::{StoredHpkeKey, StoredHubSecret};
 pub use log::{AppendedEvent, EpochSnapshot, EventKind, NewEvent, OutboxEntry};
 pub use outbox::{
-    DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ROWS, DEFAULT_OUTBOX_WARN_PERCENT,
-    MIN_OUTBOX_MAX_BYTES, OUTBOX_WARN_HYSTERESIS_PERCENT, OutboxDepth, OutboxLimits, OutboxRow,
-    ShedFanout,
+    DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ROWS, DEFAULT_OUTBOX_WARN_PERCENT, FreeSpace,
+    MIN_OUTBOX_MAX_BYTES, OUTBOX_ROW_OVERHEAD, OUTBOX_WARN_HYSTERESIS_PERCENT, OutboxDepth,
+    OutboxLimits, OutboxRow, ShedFanout,
 };
 pub use peer_observation::{MAX_OBSERVED_PEERS, PeerObservation, RecordedObservation};
 pub use projection::{ChatRow, MessageChanges, MessageRow, MetadataUpdate, ProjectionCursor};
@@ -161,9 +161,12 @@ pub struct Store {
     /// The domain the database is bound to: the destination the outbox
     /// cap never sheds (decision mimid-1wgh.360).
     own_domain: Domain,
-    /// The cap on each destination's outbox queue
+    /// The fixed ceilings on each destination's outbox queue
     /// ([`Store::with_outbox_limits`]).
     outbox_limits: OutboxLimits,
+    /// The free space each destination's outbox queue has a share of
+    /// ([`Store::with_free_space`]; bead mimid-hehk.303).
+    free_space: FreeSpace,
     /// The writes of accepted messages and their delivery, grouped into
     /// shared transactions (`group`; bead mimid-1wgh.6.85).
     committer: group::Committer,
@@ -333,6 +336,11 @@ impl Store {
             blob_dir: blob_dir.into(),
             own_domain: domain.clone(),
             outbox_limits: OutboxLimits::default(),
+            free_space: FreeSpace::of_dir(
+                path.parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            ),
         })
     }
 
@@ -530,7 +538,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
 

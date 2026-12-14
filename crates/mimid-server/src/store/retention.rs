@@ -11,6 +11,13 @@
 //! `accepted_request` and `room` (the hub's snapshot, from which it
 //! rebuilds a room) stand alone, and the hub's `outbox` and
 //! `pending_proposal` hold their own bytes.
+//!
+//! The outbox's rows expire on the same window, counted from their
+//! enqueue (bead mimid-hehk.303; decision mimid-1wgh.6.19 as amended
+//! 2026-12-12): a row a destination has not taken in a retention is one
+//! its catch-up could not restore either, since the events behind it are
+//! gone. Its `outbox_depth` counts fall with it, by the triggers of
+//! migration 0030.
 
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 
@@ -22,12 +29,16 @@ pub struct ExpiredEvents {
     pub follower: u64,
     /// Rows deleted from the hub log (`room_event`).
     pub hub: u64,
+    /// Rows deleted from the fanout outbox (`outbox`): deliveries no
+    /// destination took within the retention.
+    pub outbox: u64,
 }
 
 impl Store {
     /// Deletes at most `batch` events of the follower log and at most
     /// `batch` of the hub log whose hub acceptance time is before
-    /// `cutoff_ms` (milliseconds since the UNIX epoch), each log in a
+    /// `cutoff_ms` (milliseconds since the UNIX epoch), and at most
+    /// `batch` outbox rows enqueued before it, each table in a
     /// transaction of its own, and says how many. A caller deletes
     /// everything expired by calling again until a batch comes back
     /// short.
@@ -62,23 +73,39 @@ impl Store {
         .execute(&self.pool)
         .await?
         .rows_affected();
-        Ok(ExpiredEvents { follower, hub })
+        let outbox = sqlx::query(
+            "DELETE FROM outbox WHERE id IN \
+             (SELECT id FROM outbox WHERE enqueued_at < ? ORDER BY enqueued_at LIMIT ?)",
+        )
+        .bind(cutoff_ms)
+        .bind(batch)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(ExpiredEvents {
+            follower,
+            hub,
+            outbox,
+        })
     }
 
-    /// How many events of the follower log and of the hub log are stored.
+    /// How many events of the follower log and of the hub log are
+    /// stored, and how many rows the outbox queues.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] if a query fails.
     pub async fn event_counts(&self) -> Result<ExpiredEvents, StoreError> {
-        let (follower, hub): (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM follower_event), (SELECT COUNT(*) FROM room_event)",
+        let (follower, hub, outbox): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM follower_event), (SELECT COUNT(*) FROM room_event), \
+             (SELECT COALESCE(SUM(rows), 0) FROM outbox_depth)",
         )
         .fetch_one(&self.reader)
         .await?;
         Ok(ExpiredEvents {
             follower: from_sql_int(follower)?,
             hub: from_sql_int(hub)?,
+            outbox: from_sql_int(outbox)?,
         })
     }
 }

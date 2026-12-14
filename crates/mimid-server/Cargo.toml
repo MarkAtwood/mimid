@@ -76,6 +76,10 @@ sfv = "=0.14.0"
 # Request hashes for submitMessage retry deduplication.
 sha2.workspace = true
 sqlx.workspace = true
+# statvfs, for the free space each destination's outbox queue has a
+# share of (bead mimid-hehk.303); already in the lockfile, as
+# mimid-agent uses it.
+rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
 thiserror.workspace = true
 tokio.workspace = true
 # Streams a blob's file as the asset server's response body (bead

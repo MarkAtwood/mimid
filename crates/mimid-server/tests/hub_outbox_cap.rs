@@ -6,7 +6,9 @@
 //! the counts survive deletes of every kind and a restart, concurrent
 //! enqueues cannot pass the cap, and `views outbox` reports it; a
 //! destination nearing its cap is warned of once per crossing (bead
-//! mimid-1wgh.6.93).
+//! mimid-1wgh.6.93). The cap is a share of free space among the
+//! destinations with rows queued, and the message sweep drops rows a
+//! retention old (bead mimid-hehk.303).
 //!
 //! Oracle: the `outbox` and `room_fanout` tables read with SQL of the
 //! test's own, which does not go through the triggers or the counts the
@@ -22,6 +24,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -34,7 +37,7 @@ use mimid_server::hub::fanout::{Fanout, FanoutHandle, LocalDelivery};
 use mimid_server::hub::{Clock, Hub};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::{
-    AppendedEvent, EventKind, NewEvent, OutboxDepth, OutboxEntry, OutboxLimits, Store,
+    AppendedEvent, EventKind, FreeSpace, NewEvent, OutboxDepth, OutboxEntry, OutboxLimits, Store,
 };
 use mimid_telemetry::refusals::Refusal;
 use submit::*;
@@ -673,4 +676,120 @@ async fn a_destination_nearing_its_cap_is_warned_of_once_per_crossing() {
         assert!(line.contains(field), "{field}: {line}");
     }
     handle.stop().await;
+}
+
+/// Bead mimid-hehk.303, decision mimid-1wgh.6.19 as amended 2026-12-12:
+/// the message sweep drops outbox rows enqueued a retention or longer
+/// ago, so a peer that never returns does not pin its queue for good;
+/// a destination's rows within the window stay, whatever its other
+/// rows' age. Its events, and the fanout catch-up would serve, expire
+/// in the same sweep.
+///
+/// Oracle: the `outbox` table counted with the test's own SQL, and the
+/// enqueue times of [`accept`] (`T + n`) against a cutoff worked by hand.
+#[tokio::test]
+async fn the_message_sweep_drops_rows_older_than_the_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (store, _hub) = store_with_room(&path, OutboxLimits::default()).await;
+    accept(&store, 1, &["dead.example", "live.example"], b"one").await;
+    accept(&store, 2, &["dead.example"], b"two").await;
+    accept(&store, 1_000, &["live.example"], b"new").await;
+
+    // At T + 500 + the window, rows enqueued at T + 500 or before are a
+    // window old: T + 1 and T + 2 go, T + 1000 stays.
+    let window = std::time::Duration::from_secs(3600);
+    let now = T + 500 + 3_600_000;
+    let swept = mimid_server::retention::MessageSweeper::new(
+        store.clone(),
+        Arc::new(FixedClock(now)),
+        window,
+    )
+    .sweep()
+    .await
+    .unwrap();
+    assert_eq!(swept.outbox, 3, "{swept:?}");
+    assert_eq!(
+        queued(&path).await,
+        BTreeMap::from([("live.example".to_owned(), (1, 3))]),
+        "live.example's newer row stays"
+    );
+    assert_eq!(
+        depths(&store.outbox_depths().await.unwrap()),
+        BTreeMap::from([("live.example".to_owned(), (1, 3))]),
+        "the counts follow the deletes"
+    );
+    assert!(kept(&store, "dead.example").await.is_empty());
+}
+
+/// Bead mimid-hehk.303: with no fixed ceiling, a destination's cap is
+/// the free space divided among the destinations other than the hub's
+/// own with rows queued: that many body octets, and that many over
+/// `OUTBOX_ROW_OVERHEAD` (512) rows. It rises when another destination's
+/// queue drains, falls as the disk fills, is 0 when the free space
+/// cannot be read, and a lower fixed ceiling wins.
+///
+/// Oracle: free-space figures the test injects, and the shares worked
+/// out by hand from them.
+#[tokio::test]
+async fn the_cap_is_a_share_of_free_space_among_queued_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (store, _hub) = store_with_room(&path, OutboxLimits::default()).await;
+    let free = Arc::new(AtomicU64::new(20_480));
+    let store = store.with_free_space(FreeSpace::new({
+        let free = Arc::clone(&free);
+        move || Ok(free.load(Ordering::Relaxed))
+    }));
+    let body = [0u8; 2_000];
+    let limits = |rows, bytes| OutboxLimits {
+        max_rows: rows,
+        max_bytes: bytes,
+        ..OutboxLimits::default()
+    };
+
+    // 20 480 free between b and c: 10 240 octets each, and 20 rows.
+    assert!(shed(&accept(&store, 1, &["b.example", "c.example"], &body).await).is_empty());
+    assert_eq!(store.outbox_limits().await.unwrap(), limits(20, 10_240));
+    for n in 2..=5 {
+        assert!(shed(&accept(&store, n, &["b.example"], &body).await).is_empty());
+    }
+    // b holds 10 000; 2 000 more would pass 10 240.
+    assert_eq!(
+        shed(&accept(&store, 6, &["b.example"], &body).await),
+        ["b.example"]
+    );
+    assert!(depth(&store.outbox_depths().await.unwrap(), "b.example").near_full);
+
+    // c drained, b has the whole 20 480.
+    let c = store
+        .outbox_heads_to(&Domain::try_from("c.example".to_owned()).unwrap())
+        .await
+        .unwrap()[0]
+        .id;
+    store.mark_delivered(c).await.unwrap();
+    assert_eq!(store.outbox_limits().await.unwrap(), limits(40, 20_480));
+    assert!(shed(&accept(&store, 7, &["b.example"], &body).await).is_empty());
+
+    // The disk fills to 4 096 free: 8 rows, and b's 12 000 is past it.
+    free.store(4_096, Ordering::Relaxed);
+    assert_eq!(store.outbox_limits().await.unwrap(), limits(8, 4_096));
+    assert_eq!(
+        shed(&accept(&store, 8, &["b.example"], &[8; 1]).await),
+        ["b.example"]
+    );
+    assert!(depth(&store.outbox_depths().await.unwrap(), "b.example").at_cap);
+
+    // A fixed ceiling under the share wins.
+    free.store(1 << 40, Ordering::Relaxed);
+    let ceiling = store.clone().with_outbox_limits(limits(3, 1 << 20));
+    assert_eq!(ceiling.outbox_limits().await.unwrap(), limits(3, 1 << 20));
+
+    // Free space that cannot be read sheds: fail closed.
+    let unknown = store.with_free_space(FreeSpace::new(|| Err(std::io::Error::other("statvfs"))));
+    assert_eq!(
+        shed(&accept(&unknown, 9, &["b.example"], &[9; 1]).await),
+        ["b.example"]
+    );
+    assert_eq!(queued(&path).await["b.example"], (6, 12_000));
 }

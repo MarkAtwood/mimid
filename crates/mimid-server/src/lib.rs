@@ -34,7 +34,12 @@
 //! - [`peer`] sends `/notify` requests to configured peers, and
 //!   [`hub::fanout`] delivers the outbox through it, at least once, so
 //!   followers must deduplicate ([`follower`] does, decision
-//!   mimid-1wgh.7.3).
+//!   mimid-1wgh.7.3). A peer that stays away longer than the message
+//!   retention loses what was queued for it, which the message sweep
+//!   drops ([`retention`]); each peer's queue is capped by its share of
+//!   the free disk space, which the server reads with `statvfs` on the
+//!   database's directory, and past it fanout is kept only for catch-up
+//!   (bead mimid-hehk.303).
 //! - Attachments (bead mimid-1wgh.14): the server stores encrypted blobs
 //!   and serves them at an unauthenticated asset URL, and fetches a
 //!   room's attachments for its members through the room's hub

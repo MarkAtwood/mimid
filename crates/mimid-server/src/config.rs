@@ -25,9 +25,10 @@
 //! burst = 30
 //! refill_ms = 1000
 //!
-//! # Optional: how much the hub queues for one destination before it
-//! # sheds fanout for it (crate::store, decision mimid-1wgh.360). These
-//! # are the defaults: a million rows or 1 GiB.
+//! # Optional: fixed ceilings on how much the hub queues for one
+//! # destination before it sheds fanout for it (crate::store, decision
+//! # mimid-1wgh.360). Without them, each destination's share of the free
+//! # disk space alone caps its queue (bead mimid-hehk.303).
 //! [fanout_outbox]
 //! max_rows = 1000000
 //! max_bytes = 1073741824
@@ -335,9 +336,10 @@ pub struct Config {
     /// sets no limit.
     #[serde(default = "default_key_material_rate")]
     pub key_material_rate: KeyMaterialRate,
-    /// The cap on each fanout destination's outbox queue (bead
-    /// mimid-1wgh.6.89; decision mimid-1wgh.360). Defaults to
-    /// [`crate::store::OutboxLimits::default`].
+    /// Fixed ceilings on each fanout destination's outbox queue, under
+    /// its share of free space (bead mimid-1wgh.6.89, bead
+    /// mimid-hehk.303; decision mimid-1wgh.360). Defaults to
+    /// [`crate::store::OutboxLimits::default`], no ceiling.
     #[serde(default)]
     pub fanout_outbox: FanoutOutbox,
     /// When the hub refuses work `429` (bead mimid-1wgh.6.85; decision
@@ -554,23 +556,26 @@ impl Admission {
     }
 }
 
-/// The `[fanout_outbox]` table: how much the hub queues for one
-/// destination before it sheds fanout for it (`crate::store`'s outbox;
-/// decision mimid-1wgh.360). Either key may be left out for its default.
+/// The `[fanout_outbox]` table: fixed ceilings on how much the hub
+/// queues for one destination before it sheds fanout for it, under the
+/// destination's share of free space, which caps it whatever they are
+/// (`crate::store`'s outbox; decision mimid-1wgh.360, bead
+/// mimid-hehk.303). Any key may be left out for its default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FanoutOutbox {
-    /// The most rows queued for one destination, at least 1
-    /// ([`crate::store::DEFAULT_OUTBOX_MAX_ROWS`] by default).
+    /// The most rows queued for one destination, at least 1; no
+    /// ceiling of its own by default
+    /// ([`crate::store::DEFAULT_OUTBOX_MAX_ROWS`]).
     #[serde(default = "default_outbox_max_rows")]
     pub max_rows: u64,
     /// The most body octets queued for one destination, at least
-    /// [`crate::store::MIN_OUTBOX_MAX_BYTES`]
-    /// ([`crate::store::DEFAULT_OUTBOX_MAX_BYTES`] by default).
+    /// [`crate::store::MIN_OUTBOX_MAX_BYTES`]; no ceiling of its own by
+    /// default ([`crate::store::DEFAULT_OUTBOX_MAX_BYTES`]).
     #[serde(default = "default_outbox_max_bytes")]
     pub max_bytes: u64,
-    /// The share of either cap, in percent from 1 to 100, at which a
-    /// destination is warned of as near full
+    /// The share of either cap in force, in percent from 1 to 100, at
+    /// which a destination is warned of as near full
     /// ([`crate::store::DEFAULT_OUTBOX_WARN_PERCENT`] by default; bead
     /// mimid-1wgh.6.93).
     #[serde(default = "default_outbox_warn_percent")]
@@ -1506,16 +1511,17 @@ mod tests {
         assert_eq!(
             Config::parse(VALID).unwrap().fanout_outbox.limits(),
             OutboxLimits {
-                max_rows: 1_000_000,
-                max_bytes: 1 << 30,
+                max_rows: u64::MAX,
+                max_bytes: u64::MAX,
                 warn_percent: 80,
-            }
+            },
+            "no ceiling: the share of free space alone caps a queue"
         );
         assert_eq!(
             with("max_rows = 5").unwrap().fanout_outbox.limits(),
             OutboxLimits {
                 max_rows: 5,
-                max_bytes: 1 << 30,
+                max_bytes: u64::MAX,
                 warn_percent: 80,
             }
         );
@@ -1523,7 +1529,7 @@ mod tests {
         assert_eq!(
             with(&floor).unwrap().fanout_outbox.limits(),
             OutboxLimits {
-                max_rows: 1_000_000,
+                max_rows: u64::MAX,
                 max_bytes: MIN_OUTBOX_MAX_BYTES,
                 warn_percent: 80,
             }
