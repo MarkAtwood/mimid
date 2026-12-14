@@ -576,8 +576,6 @@ mod tests {
         );
     }
 
-    /// An event without `name:` has no `event` key, and an event outside
-    /// any span has no `spans` key.
     /// A TRACE frame of the WebSocket layer, which carries the bearer
     /// token of a `ClientHello`, is not written even under `RUST_LOG=trace`
     /// once the directives are capped; mimid's own TRACE events are, and
@@ -617,6 +615,8 @@ mod tests {
         }
     }
 
+    /// An event without `name:` has no `event` key, and an event outside
+    /// any span has no `spans` key.
     #[test]
     fn json_line_of_unnamed_event_has_no_event_key() {
         let got = lines(|| tracing::debug!(count = 3_u64, "counted"));

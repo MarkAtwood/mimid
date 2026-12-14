@@ -533,16 +533,16 @@ fn envelope(f: &mut Fields) -> Result<(u64, String), DecodeError> {
     Ok((v, t))
 }
 
-/// Reads a hello's keepalive pair: both members, or neither
-/// (draft-atwood-mimi-keepalive-00 §4.1; bead mimid-mm42). One alone and
-/// a pair under the pacing floor are both refused here, at parse time,
-/// so no caller holds an unusable pair.
 /// One of `credentialTypes`: an RFC 9420 §5.3 `CredentialType`, a
 /// `uint16`.
 fn as_credential_type(n: u64) -> Result<u16, DecodeError> {
     u16::try_from(n).map_err(|_| DecodeError::Invalid("a credentialTypes value is over 65535"))
 }
 
+/// Reads a hello's keepalive pair: both members, or neither
+/// (draft-atwood-mimi-keepalive-00 §4.1; bead mimid-mm42). One alone and
+/// a pair under the pacing floor are both refused here, at parse time,
+/// so no caller holds an unusable pair.
 fn read_keepalive(f: &mut Fields) -> Result<Option<Keepalive>, DecodeError> {
     let min = f.opt_uint("minIntervalSeconds")?;
     let max = f.opt_uint("maxIdleSeconds")?;

@@ -1,9 +1,10 @@
 //! The plaintext store (bead mimid-1wgh.13.12): the account's Chats,
-//! ChatBans, Messages, ChatContacts, ReadPositions and live calls kept
-//! in the store's file, so they survive a restart, with what received
-//! Messages keep for reports ([`crate::report`]) and each Message's MIMI message IDs
+//! ChatBans, Messages, ChatContacts and ReadPositions kept in the store's
+//! file, so they survive a restart, with what received Messages keep for
+//! reports ([`crate::report`]) and each Message's MIMI message IDs
 //! ([`crate::edits`]). They must: the agent cannot decrypt a message
-//! again, since MLS consumes the keys (RFC 9420 §9.2).
+//! again, since MLS consumes the keys (RFC 9420 §9.2). A live call is not
+//! stored: its `VTCCall` is derived from its room (`Render::new_call`).
 //!
 //! The store owns its database ([`mimid_agent_store::Store::open_database`]:
 //! its tables in the agent's SQLite database, opened by
@@ -36,18 +37,9 @@
 //!   `cannotCalculateChanges`, and an `ifInState` of one is
 //!   `stateMismatch`. Every state string carries the run it came from
 //!   (`AgentChat::issued` in the backend; bead mimid-hehk.119).
-//! - A `VTCCall` is kept whole, not as what the record does not render
-//!   (`call_object`), so a call room's `ext["jmap"]` is larger than
-//!   another record's by about the size of one call object.
-//! - A call the records keep that is not a `VTCCall` (a store from
-//!   before bead mimid-1wgh.121, whose call rooms kept Chats) is
-//!   skipped at open, not repaired: nothing is shown for it, and the
-//!   next save with the surface on drops what the record kept, since
-//!   there is no call object to keep.
-//! - A run with `[jmap] vtc` off leaves a stored `VTCCall` alone rather
-//!   than keeping it current: a call that ended during such a run comes
-//!   back as active at the next run with the surface on, until the
-//!   client ends it or leaves the room.
+//! - A call room of a store from before bead mimid-1wgh.121, whose call
+//!   rooms kept Chats, is skipped at open, not repaired: no Chat is shown
+//!   for it, and the next save drops the Chat its record kept.
 //! - [`AgentChat::sync`] acknowledges what the agent delivered in the
 //!   transaction that writes the records (bead mimid-1vul.10), so a crash
 //!   before it commits delivers it again (bead mimid-s4b1); a Message
@@ -196,8 +188,8 @@ fn seeds(render: &Render<'_>, now: &UTCDate) -> Vec<(&'static str, String, Seed)
     }
     for r in state.rooms.values() {
         // A call's own room is not a conversation
-        // (Render::is_call_room): its JMAP object is a VTCCall, which
-        // `AgentChat::restore_calls` puts back, not a Chat.
+        // (Render::is_call_room): its JMAP object is a VTCCall, derived
+        // from the room (Render::new_call), not a Chat.
         if Render::is_call_room(r) {
             continue;
         }

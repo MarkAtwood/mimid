@@ -73,8 +73,9 @@
 //!   mimid-1wgh.7).
 //! - Events are delivered in arrival order, not reordered by hub timestamp
 //!   (decision mimid-1wgh.7.17).
-//! - ponytail: the follower log keeps every event forever; the ceiling is
-//!   unbounded storage growth. Upgrade path: a retention limit.
+//! - The follower log keeps each event for the message retention, counted
+//!   from its hub timestamp ([`crate::retention`]); with `"unlimited"` it
+//!   keeps every event, and grows without bound.
 //! - A Welcome stays visible only while its KeyPackage claim is kept, so
 //!   claim cleanup must keep claims a stored Welcome names.
 //! - Deduplication is per room, not per JMAP Chat as the draft words it
@@ -145,7 +146,6 @@ pub const MAX_EVENTS_PER_PAGE: u32 = 1_000;
 /// receiver before it lags. INVENTED, NOT FROM SPEC.
 pub const SUBSCRIBE_CAPACITY: usize = 1_024;
 
-/// The follower role of the provider for `domain`.
 /// How often a follower probes each room's hub by default: 15 minutes
 /// (decision mimid-1wgh.37.104.11).
 ///
@@ -158,6 +158,9 @@ pub const SUBSCRIBE_CAPACITY: usize = 1_024;
 /// ([`MIN_MESSAGE_RETENTION_SECS`](crate::retention::MIN_MESSAGE_RETENTION_SECS)).
 pub const DEFAULT_CATCH_UP_PROBE_SECS: u64 = 15 * 60;
 
+/// The follower role of the provider for `domain`: the log of fanout for
+/// the rooms its users follow, stored as the module documentation
+/// describes, and the relay of their requests to each room's hub.
 pub struct Follower {
     domain: Domain,
     store: Store,

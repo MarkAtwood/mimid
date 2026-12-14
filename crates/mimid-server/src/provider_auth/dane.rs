@@ -28,9 +28,10 @@
 //!   what the draft exists to avoid. So are unknown usages, selectors and
 //!   matching types (RFC 6698 §4.1).
 //!
-//! The TLSA parsing and matching here are mimid's own until crate-pkix's
-//! `pkix-dane` (PKIX-j32w.1) is written; then mimid uses it (see the TODO
-//! on [`matches()`]).
+//! The TLSA parsing and matching here are mimid's own: at the crate-pkix
+//! revision mimid pins (1a02f504), `pkix-dane` is a stub. When the pin
+//! moves to a revision where it is written, mimid uses it (see the TODO on
+//! [`matches()`]).
 //!
 //! # Limitations
 //!
@@ -121,8 +122,9 @@ pub trait TlsaResolver: Send + Sync {
 /// and data (RFC 6698 §2.1.2, §2.1.3). `None` if the certificate does not
 /// decode.
 ///
-/// TODO(PKIX-j32w.1): replace with crate-pkix's `pkix-dane` matching when
-/// it exists; `TlsaRecord` and this function are a stopgap for it.
+/// TODO: replace with crate-pkix's `pkix-dane` matching when the
+/// crate-pkix pin moves past 1a02f504, where `pkix-dane` is a stub;
+/// `TlsaRecord` and this function are a stopgap for it.
 pub fn matches(record: &TlsaRecord, certificate: &[u8]) -> Option<bool> {
     let selected = match record.selector {
         FULL_CERTIFICATE => certificate.to_vec(),

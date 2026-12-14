@@ -2213,13 +2213,13 @@ fn state_io(path: &Path, what: &str, source: std::io::Error) -> AgentError {
     }
 }
 
-/// Creates `dir` (and missing parents) with mode 0700, and holds an
-/// existing one to [`crate::file_mode::check`].
 /// [`private_dir`], for [`crate::StateLock::take_dir`].
 pub(crate) fn make_private_dir(dir: &Path, world_access: WorldAccess) -> Result<(), AgentError> {
     private_dir(dir, world_access)
 }
 
+/// Creates `dir` (and missing parents) with mode 0700, and holds an
+/// existing one to [`crate::file_mode::check`].
 fn private_dir(dir: &Path, world_access: WorldAccess) -> Result<(), AgentError> {
     DirBuilder::new()
         .recursive(true)

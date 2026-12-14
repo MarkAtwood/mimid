@@ -62,8 +62,9 @@
 //!   bead mimid-1wgh.196). Both are handled from the start of `main`;
 //!   one that arrives before that, while the process is still being
 //!   loaded, takes the default action and ends it. The dump leaves out
-//!   the number of open live-stream connections and the depth of the
-//!   fanout queue, which have no accessor.
+//!   the number of open live-stream connections, which has no accessor,
+//!   and the depth of the fanout queue, which `mimid admin <config> views
+//!   outbox` shows (`Store::outbox_depths`).
 //! - On shutdown the fanout workers are abandoned mid-request; the row is
 //!   sent again on the next start.
 //! - The hub's signing and franking keys are stored unencrypted in the

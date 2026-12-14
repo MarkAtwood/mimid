@@ -205,6 +205,7 @@ async fn send(socket: &mut Socket, message: &ClientMessage) {
 
 /// The next message, decoding an `Ack` as `kind`; `None` once the
 /// provider closed.
+///
 /// The socket is the event: `next` is an await on the connection, so
 /// the reactor wakes this when a frame arrives. No deadline, so a
 /// provider that never answers hangs the test rather than failing it on

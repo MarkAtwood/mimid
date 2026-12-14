@@ -39,7 +39,6 @@ const CAROL: &str = "mimi://b.example/u/carol";
 const CAROL_ENCODED: &str = "mimi%3A%2F%2Fb.example%2Fu%2Fcarol";
 const ALICE: &str = "mimi://a.example/u/alice";
 
-/// Lines a stream of the server wrote.
 /// The lines a stream has produced, and a signal for each arrival.
 ///
 /// The signal is what makes waiting for a line an await rather than a
@@ -802,10 +801,10 @@ async fn a_stuck_request_delays_sigterm_only_by_the_grace_period() {
 
 /// The `ProviderHello`'s `assetLifetime` is the config file's
 /// `blob_lifetime_secs` (docs/design/binary-live-stream.md §4.2, §12.1;
-/// bead mimid-1wgh.14.6). The
-/// stream answers on the `listen` address, beside the MIMI directory and
-/// protocol routes, and needs no client certificate (decision
-/// mimid-1wgh.177: no listener of its own).
+/// bead mimid-1wgh.14.6). The stream answers on the `listen` address,
+/// beside the MIMI directory and protocol routes, and needs no client
+/// certificate (decision mimid-1wgh.177: no listener of its own).
+///
 /// Oracle: the value written into the config file.
 #[tokio::test]
 async fn the_hello_states_the_configured_blob_lifetime_on_the_protocol_listener() {

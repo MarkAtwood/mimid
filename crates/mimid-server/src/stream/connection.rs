@@ -1115,7 +1115,6 @@ fn deliver(row: crate::store::MessageRow) -> ProviderMessage {
     })
 }
 
-/// An operation error as an `Error` (decision mimid-1wgh.79).
 /// Counts and logs a refusal by the account's queue, at DEBUG: the
 /// server working as designed (bead mimid-1wgh.6.95).
 fn account_refused(refused: crate::admission::Refused) {
@@ -1128,6 +1127,7 @@ fn account_refused(refused: crate::admission::Refused) {
     );
 }
 
+/// An operation error as an `Error` (decision mimid-1wgh.79).
 fn op_error(error: OpError) -> ErrorMessage {
     ErrorMessage {
         detail: error.description,
