@@ -288,6 +288,72 @@ async fn a_spoofed_from_is_limited_by_its_source_not_by_the_peer_it_names() {
     assert_eq!(holding.answer().await.unwrap().status, 403);
 }
 
+/// A request whose authentication has answered gives back its source's
+/// body slot before its handler runs: with `source_bodies = 1`, a request
+/// held in its handler does not refuse the next from the same source
+/// (bead mimid-hehk.53). Observe mode lets the unsigned requests through
+/// the real check once it has answered, as an authenticated one would be.
+#[tokio::test]
+async fn a_request_in_its_handler_does_not_hold_its_sources_body_slot() {
+    let connections = Arc::new(Connections::new(ConnectionLimits {
+        source_bodies: 1,
+        ..ConnectionLimits::default()
+    }));
+    let peers =
+        Arc::new(Peers::new(AdmissionLimits::default()).with_connections(Arc::clone(&connections)));
+    let config: ProviderAuthConfig =
+        toml::from_str("mode = \"observe\"\ndns_keys = false\ndane = false").unwrap();
+    let base = BaseUrl::try_from("https://a.example".to_owned()).unwrap();
+    let auth =
+        ProviderAuth::new(&config, &base, Arc::new(SystemClock)).with_admission(Arc::clone(&peers));
+    // `hold` tells the test it has reached its handler, then waits there
+    // until the test releases it; any other room is answered at once.
+    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handler_release = Arc::clone(&release);
+    let app = Router::new()
+        .route(
+            "/v1/notify/{room}",
+            post(
+                move |axum::extract::Path(room): axum::extract::Path<String>| {
+                    let entered = entered_tx.clone();
+                    let release = Arc::clone(&handler_release);
+                    async move {
+                        if room == "hold" {
+                            let released = release.notified();
+                            entered.send(()).unwrap();
+                            released.await;
+                        }
+                        "ok"
+                    }
+                },
+            ),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(auth),
+            provider_auth::check,
+        ));
+    let addr = serve(app, connections).await;
+
+    let mut held = Conn::open(VICTIM, addr).await;
+    held.send(&post_request("/v1/notify/hold", PEER, false, "{}"))
+        .await;
+    entered.recv().await.unwrap();
+
+    // The same source's next request is served, not refused 429.
+    let mut next = Conn::open(VICTIM, addr).await;
+    let answer = next
+        .exchange(&post_request("/v1/notify/x", PEER, false, "{}"))
+        .await
+        .unwrap();
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let view = view(&peers).await;
+    assert_eq!(source_of(&view, VICTIM).unwrap()["refusals"], 0, "{view}");
+
+    release.notify_one();
+    assert_eq!(held.answer().await.unwrap().status, 200);
+}
+
 /// What `provider_auth::check` does for a request that authenticated.
 async fn stand_in_authentication(mut request: Request, next: Next) -> Response {
     let from = request

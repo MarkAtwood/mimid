@@ -866,8 +866,11 @@ pub async fn check(
     // Until it authenticates, a request is limited by its source address
     // only, never by its claim: at most so many bodies of one source
     // read at once, held until authentication has answered (decision
-    // mimid-1wgh.365).
-    let _body = match (&auth.admission, request_source(request.extensions())) {
+    // mimid-1wgh.365) and given back before the handler runs, so a
+    // request waiting in admission or its handler does not count (bead
+    // mimid-hehk.53). A request with no `From` keeps it until answered:
+    // its handler reads the body to refuse it.
+    let body_slot = match (&auth.admission, request_source(request.extensions())) {
         (Some(peers), Some(source)) => match peers.connections().read_body(source) {
             Ok(slot) => Some(slot),
             Err(refused) => {
@@ -1059,6 +1062,7 @@ pub async fn check(
         }
     }
     drop(entered);
+    drop(body_slot);
     next.run(Request::from_parts(parts, Body::from(body))).await
 }
 

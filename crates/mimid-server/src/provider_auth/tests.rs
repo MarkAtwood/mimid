@@ -45,6 +45,48 @@ fn signed(signer: &RequestSigner, body: &[u8], created: i64) -> HeaderMap {
     headers
 }
 
+/// A request from `from` with `body`, signed under `params` by the key of
+/// seed `seed` for `method` and `uri`, with a `content-digest` of `body`
+/// when it is not empty. For signatures [`RequestSigner`] would not make.
+fn sign_raw(
+    method: &Method,
+    uri: &str,
+    from: &str,
+    body: &[u8],
+    params: &SignatureParams,
+    seed: u8,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::FROM,
+        HeaderValue::from_str(&format!("mimi@{from}")).unwrap(),
+    );
+    if !body.is_empty() {
+        headers.insert(httpsig::CONTENT_DIGEST, httpsig::content_digest(body));
+    }
+    httpsig::sign_headers(
+        method,
+        &uri.parse().unwrap(),
+        &mut headers,
+        SIGNATURE_LABEL,
+        params,
+        &SigningKey::from_seed(&[seed; 32]),
+    )
+    .unwrap();
+    headers
+}
+
+/// [`SignatureParams`] covering `components`, at [`NOW`], under `keyid`.
+fn params_for(components: &[&str], keyid: Option<&str>) -> SignatureParams {
+    SignatureParams {
+        components: components.iter().map(|c| (*c).to_owned()).collect(),
+        created: Some(NOW),
+        keyid: keyid.map(str::to_owned),
+        tag: Some(SIGNATURE_TAG.to_owned()),
+        ..SignatureParams::default()
+    }
+}
+
 fn check_with(
     auth: &ProviderAuth,
     headers: &HeaderMap,
@@ -465,6 +507,32 @@ mod draft_example {
         );
     }
 
+    /// A `keyid` that is not a DNS selector is refused before any lookup
+    /// (bead mimid-hehk.234).
+    #[test]
+    fn a_keyid_that_is_not_a_selector_is_refused() {
+        let auth = dns_auth(answer(&[(RECORD, DnssecStatus::Insecure)]), "");
+        let params = SignatureParams {
+            components: SIGNED_COMPONENTS.map(str::to_owned).to_vec(),
+            created: Some(CREATED),
+            keyid: Some("s1.evil".to_owned()),
+            ..SignatureParams::default()
+        };
+        let headers = sign_raw(&Method::POST, URI, "a.example", BODY, &params, 7);
+        let from = domain("a.example");
+        let uri: Uri = URI.parse().unwrap();
+        let outcome = block_on(auth.authenticate(&InboundRequest {
+            from: &from,
+            method: &Method::POST,
+            uri: &uri,
+            headers: &headers,
+            body: BODY,
+            now: CREATED,
+            certificate: None,
+        }));
+        assert_eq!(outcome, Err(Refusal::BadSelector));
+    }
+
     #[test]
     fn local_policy_can_require_dnssec_or_turn_dns_off() {
         let strict = "require_dnssec = true\n";
@@ -618,15 +686,92 @@ fn a_signature_without_a_nonce_is_accepted() {
 }
 
 /// A nonce is checked only after the signature verifies, so a forged
-/// request reusing a real nonce does not use it up.
+/// request reusing a real nonce does not use it up (bead mimid-hehk.232).
+/// The forgery is everything the real request is, digest and nonce
+/// included, but signed by another key under the same `keyid`, so only
+/// the signature check can refuse it.
 #[test]
 fn a_bad_signature_does_not_record_its_nonce() {
     let b = signer(7, "b1");
     let auth = auth(&config_trusting(&b));
     let headers = signed(&b, b"entry", NOW);
-    // Same headers, other body: the digest fails before any nonce check.
-    assert!(check_with(&auth, &headers, b"other", "b.example").is_err());
+    let (_, real) = httpsig::signatures(&headers).unwrap().remove(0);
+    assert!(real.nonce.is_some(), "mimid signs with a nonce");
+    let forged = sign_raw(&Method::POST, URI, "b.example", b"entry", &real, 9);
+    assert_eq!(
+        httpsig::signatures(&forged).unwrap()[0].1.nonce,
+        real.nonce,
+        "the forgery reuses the real nonce"
+    );
+    assert_eq!(
+        check_with(&auth, &forged, b"entry", "b.example"),
+        Err(Refusal::Signature(httpsig::Error::BadSignature))
+    );
     assert!(check_with(&auth, &headers, b"entry", "b.example").is_ok());
+}
+
+/// draft-atwood-mimi-provider-auth-00 §5.2: a signature that leaves out
+/// any required component is refused naming it, and one made for another
+/// method, another provider's URI, or with no `keyid`, is refused (bead
+/// mimid-hehk.234). `@target-uri` is what ties a request to its
+/// recipient: without it, c.example could relay a.example's request to
+/// b.example as a.example's.
+#[test]
+fn each_required_component_must_be_covered_and_match() {
+    let b = signer(7, "b1");
+    let auth = auth(&config_trusting(&b));
+    let body = b"entry";
+    // Written out by hand, not taken from `REQUIRED_COMPONENTS`, so that
+    // dropping one from the constant fails here.
+    let required = ["@method", "@target-uri", "from"];
+    for missing in required {
+        let mut components: Vec<&str> = required.into_iter().filter(|c| *c != missing).collect();
+        components.push("content-digest");
+        let headers = sign_raw(
+            &Method::POST,
+            URI,
+            "b.example",
+            body,
+            &params_for(&components, Some("b1")),
+            7,
+        );
+        assert_eq!(
+            check_with(&auth, &headers, body, "b.example"),
+            Err(Refusal::NotCovered(missing)),
+            "{missing}"
+        );
+    }
+    let all = ["@method", "@target-uri", "content-digest", "from"];
+    let full = params_for(&all, Some("b1"));
+    // The control: the same signature for this request authenticates.
+    let headers = sign_raw(&Method::POST, URI, "b.example", body, &full, 7);
+    assert!(check_with(&auth, &headers, body, "b.example").is_ok());
+    // Signed for another provider, presented here.
+    let elsewhere = "https://mimi.c.example/v1/requestConsent/a.example";
+    let headers = sign_raw(&Method::POST, elsewhere, "b.example", body, &full, 7);
+    assert_eq!(
+        check_with(&auth, &headers, body, "b.example"),
+        Err(Refusal::Signature(httpsig::Error::BadSignature))
+    );
+    // Signed for another method of the same URI.
+    let headers = sign_raw(&Method::PUT, URI, "b.example", body, &full, 7);
+    assert_eq!(
+        check_with(&auth, &headers, body, "b.example"),
+        Err(Refusal::Signature(httpsig::Error::BadSignature))
+    );
+    // No keyid.
+    let headers = sign_raw(
+        &Method::POST,
+        URI,
+        "b.example",
+        body,
+        &params_for(&all, None),
+        7,
+    );
+    assert_eq!(
+        check_with(&auth, &headers, body, "b.example"),
+        Err(Refusal::NoKeyId)
+    );
 }
 
 /// The logged endpoint is the protocol-07 §5 endpoint name, never the room
