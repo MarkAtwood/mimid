@@ -898,3 +898,159 @@ async fn a_jump_during_a_fill_is_kept() {
         "up to 3 is held; 4 and 5 are still missing"
     );
 }
+
+/// A room of a hub that sorts before [`ROOM`]'s, so a probe that asks
+/// one room after another asks it first.
+const DEAD_ROOM: &str = "mimi://a-dead.example/r/one";
+/// A second room of the same hub.
+const DEAD_ROOM_2: &str = "mimi://a-dead.example/r/two";
+
+/// A follower whose peers are `hub` for a.example and `dead` for
+/// a-dead.example, holding sequence 1 of each of `dead_rooms`.
+async fn follower_with_a_dead_peer(
+    hub: &MockHub,
+    dead: std::net::SocketAddr,
+    dead_rooms: &[&str],
+) -> Provider {
+    let p = Provider::start_with_peers(
+        FOLLOWER_DOMAIN,
+        BTreeMap::from([
+            (domain_of("a.example"), hub.base.clone()),
+            (
+                domain_of("a-dead.example"),
+                BaseUrl::try_from(format!("http://{dead}")).unwrap(),
+            ),
+        ]),
+    )
+    .await;
+    for room in dead_rooms {
+        p.follower
+            .accept_fanout_at(
+                room,
+                &domain_of("a-dead.example"),
+                &application_fanout(T1, APPLICATION_1),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    p
+}
+
+/// A peer that never answers does not hold up the probe of another
+/// (bead mimid-hehk.50). Before the fix the probe asked one room after
+/// another across every hub, so the healthy hub's gap waited for the
+/// dead hub's request to time out.
+///
+/// Oracle: the dead peer accepts the connection and never answers, and
+/// tells the test when the follower gives up on it and closes it. The
+/// healthy hub's gap must be filled while that connection is still
+/// open; the close coming first is the failure.
+#[tokio::test]
+async fn a_dead_peer_does_not_hold_up_the_probe_of_another() {
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut connection, _) = dead.accept().await.unwrap();
+            let closed = closed_tx.clone();
+            tokio::spawn(async move {
+                // Reads and discards until the follower closes it.
+                let mut sink = tokio::io::sink();
+                let _ = tokio::io::copy(&mut connection, &mut sink).await;
+                let _ = closed.send(());
+            });
+        }
+    });
+    let hub = MockHub::start(
+        true,
+        vec![CatchUpResponse::served(
+            3,
+            vec![entry(2, &application_fanout(T2, APPLICATION_2))],
+        )],
+    )
+    .await;
+    let p = follower_with_a_dead_peer(&hub, dead_addr, &[DEAD_ROOM]).await;
+    with_a_gap(&p).await;
+    let mut positions = p.follower.subscribe_positions();
+
+    let follower = Arc::clone(&p.follower);
+    tokio::spawn(async move { follower.probe_all().await });
+    let filled = async {
+        loop {
+            if positions.recv().await.unwrap() == ROOM
+                && p.store
+                    .follower_position(ROOM)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .gap_from
+                    .is_none()
+            {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = filled => {}
+        _ = closed_rx.recv() => panic!(
+            "the follower gave up on the dead peer before it filled the \
+             healthy hub's gap: the probe waited for the dead peer"
+        ),
+    }
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (3, None));
+}
+
+/// Once a request to a peer fails at the transport, the probe asks it
+/// nothing more until the next round (bead mimid-hehk.50): a dead peer
+/// costs one failure per round, not one per room. Before the fix each
+/// of its rooms paid the whole timeout in turn.
+///
+/// Oracle: the connections the dead peer accepted, each closed at once
+/// so the request fails without a timeout. Two of its rooms, one
+/// connection.
+#[tokio::test]
+async fn a_peer_that_fails_is_not_asked_again_this_round() {
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        loop {
+            let (connection, _) = dead.accept().await.unwrap();
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(connection);
+        }
+    });
+    let hub = MockHub::start(
+        true,
+        vec![CatchUpResponse::served(
+            2,
+            vec![entry(2, &application_fanout(T2, APPLICATION_2))],
+        )],
+    )
+    .await;
+    let p = follower_with_a_dead_peer(&hub, dead_addr, &[DEAD_ROOM, DEAD_ROOM_2]).await;
+    p.follower
+        .accept_fanout_at(
+            ROOM,
+            &domain_of("a.example"),
+            &application_fanout(T1, APPLICATION_1),
+            1,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        p.follower.probe_all().await.unwrap(),
+        1,
+        "the healthy hub's tail is still found"
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "the dead peer's second room was asked after its first failed"
+    );
+}

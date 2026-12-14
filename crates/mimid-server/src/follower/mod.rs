@@ -99,6 +99,13 @@
 //!   overtook leaves a gap recorded after what it reached even if
 //!   nothing is missing there; the next attempt finds that out (bead
 //!   mimid-hehk.47).
+//! - The probe sweeps each hub's rooms in turn, all hubs at once, and
+//!   leaves a hub's remaining rooms for the next round once a request to
+//!   it gets no answer (bead mimid-hehk.50). So a hub that is down costs
+//!   one timeout per round, but its rooms after the first are probed a
+//!   round later than they might have been had it come back meanwhile,
+//!   and a hub that answers slowly without failing still holds up its
+//!   own rooms (not another's) for its whole sweep.
 //! - A range the hub no longer holds is counted, logged
 //!   (`catch_up_gap_unfillable`, with its first and last sequence) and
 //!   given up; the store keeps only that the room has lost some

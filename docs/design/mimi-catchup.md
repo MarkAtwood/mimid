@@ -391,11 +391,15 @@ Follower side:
   when what was recovered reaches the highest sequence held at that
   moment; a fill that fails or stops short keeps the gap, and the probe
   of decision mimid-1wgh.37.104.11 fills a recorded gap before it asks
-  past the highest (bead mimid-hehk.47); for a room this
-  provider's own hub hosts, ask that hub in process rather than over
-  HTTP, since its own domain is a fanout destination like any other and
-  its outbox can shed or lose that fanout too (decision
-  mimid-1wgh.373);
+  past the highest (bead mimid-hehk.47); the probe sweeps each hub on
+  its own, all hubs together and one room at a time within a hub, and
+  leaves a hub's other rooms for the next round once a request to it
+  gets no answer, so a hub that is down holds up neither another hub's
+  rooms nor its own for more than one timeout (bead mimid-hehk.50);
+  for a room this provider's own hub hosts, ask that hub in process
+  rather than over HTTP, since its own domain is a fanout destination
+  like any other and its outbox can shed or lose that fanout too
+  (decision mimid-1wgh.373);
 - when the hub says the gap cannot be filled, record it against the room
   and surface it, so the agent and its front ends can tell the user
   rather than showing a conversation with a silent hole; give up the
