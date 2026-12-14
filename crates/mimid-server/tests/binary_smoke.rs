@@ -18,6 +18,8 @@ mod common_notify;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/key_packages.rs"]
 mod key_packages;
+#[path = "common/port.rs"]
+mod port;
 
 use std::path::Path;
 use std::process::Stdio;
@@ -30,6 +32,7 @@ use tokio::process::{Child, Command};
 use common::problem_kind;
 use common_notify::{COMMIT_CAROL, ROOM, ROOM_ENCODED, T1, commit_fanout};
 use key_packages::{Ask, NO_REQUIREMENTS, opaque, request};
+use port::{Port, free_port};
 use reqwest::StatusCode;
 
 const CAROL: &str = "mimi://b.example/u/carol";
@@ -66,6 +69,9 @@ struct Server {
     stdout: Lines,
     stderr: Lines,
     readers: Vec<tokio::task::JoinHandle<()>>,
+    /// The ports of its [`Addrs`], held while it runs (bead
+    /// mimid-hehk.337).
+    _ports: [Port; 2],
 }
 
 // No Drop: the command sets kill_on_drop, so the runtime signals the
@@ -80,11 +86,15 @@ struct Addrs {
 }
 
 impl Addrs {
-    fn new() -> Self {
-        Self {
-            listen: format!("127.0.0.1:{}", free_port()),
-            local: format!("127.0.0.1:{}", free_port()),
-        }
+    /// Fresh addresses, and the ports in them, which no other socket gets
+    /// while they are held.
+    fn new() -> (Self, [Port; 2]) {
+        let ports = [free_port(), free_port()];
+        let addrs = Self {
+            listen: format!("127.0.0.1:{}", ports[0]),
+            local: format!("127.0.0.1:{}", ports[1]),
+        };
+        (addrs, ports)
     }
 
     fn base(&self) -> String {
@@ -119,10 +129,10 @@ fn read_lines(
 impl Server {
     /// Writes `config` of fresh [`Addrs`] to `mimid.toml` in `dir`, starts
     /// the binary on it with `env`, and waits until it serves (see
-    /// [`Server::wait_for`]). If another process took one of the
-    /// ports first ([`free_port`]), starts again on new ones, up to five
-    /// times. `env` must let the binary log `mimid listening` (INFO, target
-    /// `mimid`).
+    /// [`Server::wait_for`]). The ports are held from before the
+    /// configuration is written until the server is dropped
+    /// ([`free_port`]), so no other process can take one first. `env`
+    /// must let the binary log `mimid listening` (INFO, target `mimid`).
     async fn start(
         dir: &Path,
         env: &[(&str, &str)],
@@ -141,43 +151,39 @@ impl Server {
         line: &str,
         serve_check: bool,
     ) -> (Self, Addrs) {
-        for _ in 0..5 {
-            let addrs = Addrs::new();
-            let path = dir.join("mimid.toml");
-            std::fs::write(&path, config(&addrs)).unwrap();
-            let mut child = Command::new(env!("CARGO_BIN_EXE_mimid"))
-                .kill_on_drop(true)
-                .arg(&path)
-                .envs(env.iter().copied())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let stdout = Lines::default();
-            let stderr = Lines::default();
-            let readers = vec![
-                read_lines(child.stdout.take().unwrap(), &stdout),
-                read_lines(child.stderr.take().unwrap(), &stderr),
-            ];
-            let mut server = Self {
-                child,
-                stdout,
-                stderr,
-                readers,
-            };
-            match server.wait_for(line).await {
-                Ok(()) if !serve_check => return (server, addrs),
-                // Served, so the binary is in its serving loop.
-                Ok(()) => {
-                    let directory = format!("{}/.well-known/mimi-protocol-directory", addrs.base());
-                    reqwest::get(&directory).await.unwrap();
-                    return (server, addrs);
-                }
-                Err(logs) if logs.contains("Address already in use") => {}
-                Err(logs) => panic!("the server exited at startup:\n{logs}"),
-            }
+        let (addrs, ports) = Addrs::new();
+        let path = dir.join("mimid.toml");
+        std::fs::write(&path, config(&addrs)).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mimid"))
+            .kill_on_drop(true)
+            .arg(&path)
+            .envs(env.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = Lines::default();
+        let stderr = Lines::default();
+        let readers = vec![
+            read_lines(child.stdout.take().unwrap(), &stdout),
+            read_lines(child.stderr.take().unwrap(), &stderr),
+        ];
+        let mut server = Self {
+            child,
+            stdout,
+            stderr,
+            readers,
+            _ports: ports,
+        };
+        if let Err(logs) = server.wait_for(line).await {
+            panic!("the server exited at startup:\n{logs}");
         }
-        panic!("five starts found a port taken");
+        if serve_check {
+            // Served, so the binary is in its serving loop.
+            let directory = format!("{}/.well-known/mimi-protocol-directory", addrs.base());
+            reqwest::get(&directory).await.unwrap();
+        }
+        (server, addrs)
     }
 
     /// Waits for a line containing `line` from the binary. For
@@ -206,17 +212,20 @@ impl Server {
     /// [`Server::start`] sends, may have logged already.
     async fn wait_for_line(&mut self, wanted: impl Fn(&str) -> bool) -> Result<(), String> {
         loop {
-            if self.logs().lines().any(&wanted) {
-                return Ok(());
-            }
             // Registered before the check below, so a line that arrives
             // between the two still wakes this.
             let arrived = self.stdout.arrived.notified();
             let also = self.stderr.arrived.notified();
+            if self.logs().lines().any(&wanted) {
+                return Ok(());
+            }
             tokio::select! {
                 status = self.child.wait() => {
                     status.unwrap();
-                    return Err(self.logs());
+                    // Drained first: the error the binary wrote as it
+                    // exited may still be in the pipe when the exit is
+                    // seen, and was missing from the panic without this.
+                    return Err(self.exited_logs().await);
                 }
                 () = arrived => {}
                 () = also => {}
@@ -275,16 +284,6 @@ impl Server {
             reader.await.unwrap();
         }
     }
-}
-
-/// A free loopback port. Another process could take it before the server
-/// binds it; [`Server::start`] then starts again.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// The hand-encoded `noConsent` response for `user` (protocol-07 §5.2):
@@ -848,54 +847,55 @@ async fn the_hello_states_the_configured_blob_lifetime_on_the_protocol_listener(
 /// cleanly: exit status 0 and the `mimid stopped` line (bead mimid-8jsy).
 /// Before the fix the handler was installed only when the serving loop
 /// first polled it, after `mimid listening`, so a SIGINT during startup
-/// took the default action and killed the process. Each run sends it the
-/// moment the binary writes one of two lines: `local control listener
-/// on`, the middle of startup, and `mimid listening`, the last line before
-/// the serving loop, with no request in between.
+/// took the default action and killed the process. One start for each
+/// of three lines, the signal sent the moment the binary writes it: the
+/// did:webvh cache line, before the database is opened, so the signal
+/// lands while most of startup is still to come however fast the test
+/// reacts; `local control listener on`, the middle; and `mimid
+/// listening`, the last line before the serving loop, with no request in
+/// between.
+///
+/// Each start is one ordering, forced by the line, not a sample: this ran
+/// each line 25 times, fifty starts of the binary in a row, and on a
+/// loaded machine took past nextest's ten minutes (bead mimid-hehk.337).
 ///
 /// Oracle: the exit status and the binary's own shutdown line.
 #[tokio::test]
 async fn sigint_during_startup_stops_cleanly() {
-    const RUNS: usize = 25;
-    for line in ["local control listener on", "mimid listening"] {
-        for run in 0..RUNS {
-            let dir = tempfile::tempdir().unwrap();
-            let config = |addrs: &Addrs| {
-                format!(
-                    "domain = \"a.example\"\n\
-                 listen = \"{listen}\"\n\
-                 base_url = \"{base}\"\n\
-                 database = \"{database}\"\n\
-                 local_listen = \"{local}\"\n",
-                    listen = addrs.listen,
-                    base = addrs.base(),
-                    local = addrs.local,
-                    database = dir.path().join("mimid.sqlite").display(),
-                )
-            };
-            let (mut server, _addrs) = Server::start_until(
-                dir.path(),
-                &[("RUST_LOG", "warn,mimid=info")],
-                config,
-                line,
-                false,
+    for line in [
+        "did:webvh log cache",
+        "local control listener on",
+        "mimid listening",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |addrs: &Addrs| {
+            format!(
+                "domain = \"a.example\"\n\
+             listen = \"{listen}\"\n\
+             base_url = \"{base}\"\n\
+             database = \"{database}\"\n\
+             local_listen = \"{local}\"\n",
+                listen = addrs.listen,
+                base = addrs.base(),
+                local = addrs.local,
+                database = dir.path().join("mimid.sqlite").display(),
             )
-            .await;
-            let exit = server.interrupt().await;
-            let stdout = server.exited_stdout().await.join("\n");
-            // Another process took the second port after the first line.
-            if server.logs().contains("Address already in use") {
-                continue;
-            }
-            assert!(
-                exit.success(),
-                "SIGINT at {line:?}, run {run}: {exit:?}\n{stdout}"
-            );
-            assert!(
-                stdout.contains("mimid stopped"),
-                "SIGINT at {line:?}, run {run}: no shutdown line\n{stdout}"
-            );
-        }
+        };
+        let (mut server, _addrs) = Server::start_until(
+            dir.path(),
+            &[("RUST_LOG", "warn,mimid=info")],
+            config,
+            line,
+            false,
+        )
+        .await;
+        let exit = server.interrupt().await;
+        let stdout = server.exited_stdout().await.join("\n");
+        assert!(exit.success(), "SIGINT at {line:?}: {exit:?}\n{stdout}");
+        assert!(
+            stdout.contains("mimid stopped"),
+            "SIGINT at {line:?}: no shutdown line\n{stdout}"
+        );
     }
 }
 
@@ -1093,4 +1093,24 @@ async fn sigusr1_during_startup_does_not_end_the_server() {
     server.assert_running();
     let status = server.interrupt().await;
     assert!(status.success(), "{status:?}\n{}", server.logs());
+}
+
+/// A port from [`free_port`] is still taken when the server it is for
+/// binds it later, so a test running beside this one cannot take it in
+/// between (bead mimid-hehk.337: `mimid` exited with "Address already in
+/// use" when the port was picked and let go). A socket without
+/// `SO_REUSEADDR`, as an outgoing connection's or another program's,
+/// cannot bind it while it is held.
+///
+/// Oracle: the kernel's refusal of the bind.
+#[tokio::test]
+async fn a_picked_port_is_held_until_the_server_binds_it() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    assert!(
+        other.bind(addr).is_err(),
+        "another socket bound the picked port {port}"
+    );
+    drop(port);
 }

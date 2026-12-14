@@ -49,6 +49,8 @@ mod group_info;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/key_packages.rs"]
 mod key_packages;
+#[path = "common/port.rs"]
+mod port;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
@@ -96,6 +98,7 @@ use mimid_server::provider_auth::{
 };
 use mimid_server::store::{NewKeyPackage, Store};
 use mimid_server::tls::{self, ClientCertificate, TlsConfig};
+use port::{Port, free_port};
 use serde_json::{Value, json};
 
 const TLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
@@ -168,40 +171,6 @@ fn der(path: &str) -> Vec<u8> {
         .take_while(|l| !l.starts_with("-----END"))
         .collect();
     STANDARD.decode(body).unwrap()
-}
-
-/// A loopback port picked for a `mimid` to bind, held until that `mimid`
-/// is gone (bead mimid-5g13).
-///
-/// The socket holding it is bound with `SO_REUSEADDR` and never listens,
-/// so `mimid`, whose listeners are bound with `SO_REUSEADDR` too, can
-/// bind and listen on the same address. Linux gives no other socket the
-/// port while it is held: a bind to port 0 counts the held address as a
-/// conflict, and the automatic bind of an outgoing connection skips
-/// every port with a bound socket. A port picked and then released, as
-/// this did before, could go to either in the seconds before `mimid`
-/// bound it.
-struct Port {
-    number: u16,
-    _held: tokio::net::TcpSocket,
-}
-
-impl std::fmt::Display for Port {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.number.fmt(f)
-    }
-}
-
-/// A free loopback port, held until the [`Mimid`] it is given to is
-/// dropped.
-fn free_port() -> Port {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.set_reuseaddr(true).unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    Port {
-        number: socket.local_addr().unwrap().port(),
-        _held: socket,
-    }
 }
 
 /// An HTTP client trusting the test CA, presenting `identity` (a
