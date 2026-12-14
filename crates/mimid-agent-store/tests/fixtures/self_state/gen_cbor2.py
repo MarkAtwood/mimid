@@ -56,7 +56,7 @@ FIXTURES = {
                 [
                     1764806301000,
                     message_id(0x22),
-                    [1, BOB, True, "Al​ice‮"],
+                    [1, BOB, True, "Al\u200bice\u202e"],
                 ],
                 [
                     1764806405000,

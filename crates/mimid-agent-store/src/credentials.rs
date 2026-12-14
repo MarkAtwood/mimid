@@ -940,6 +940,13 @@ impl Logins {
     /// [`CredentialError::OldSchema`] for a database of an earlier layout,
     /// which is left as it was, [`CredentialError::Malformed`] for a later
     /// schema version or a bad row, and [`CredentialError::Random`].
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`], which it reaches: with debug
+    /// assertions it aborts the process when called without a turn on a
+    /// thread that drives async tasks. Call it outside async code, or
+    /// inside [`WriteGate::with_turn`].
     pub fn open(path: &Path) -> Result<Self, CredentialError> {
         let io = |source| CredentialError::Io {
             path: path.to_owned(),
@@ -1076,6 +1083,13 @@ impl Logins {
     ///
     /// [`CredentialError::NoUser`] if `tenant` has no row in `users`, and
     /// the database's.
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`], which it reaches: with debug
+    /// assertions it aborts the process when called without a turn on a
+    /// thread that drives async tasks. Call it outside async code, or
+    /// inside [`WriteGate::with_turn`].
     pub fn credentials(self: &Arc<Self>, tenant: &Tenant) -> Result<Credentials, CredentialError> {
         self.refresh()?;
         if lock(&self.loaded).account(tenant.user_id()).is_none() {
@@ -1247,6 +1261,13 @@ impl Logins {
     /// # Errors
     ///
     /// The database's.
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`], which it reaches: with debug
+    /// assertions it aborts the process when called without a turn on a
+    /// thread that drives async tasks. Call it outside async code, or
+    /// inside [`WriteGate::with_turn`].
     pub fn set_operator_token(&self, token: &[u8]) -> Result<CredentialId, CredentialError> {
         self.refresh()?;
         let current = {
@@ -1627,6 +1648,13 @@ impl Credentials {
     /// # Errors
     ///
     /// Those of [`Logins::open`], and [`CredentialError::NoUser`].
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`], which it reaches: with debug
+    /// assertions it aborts the process when called without a turn on a
+    /// thread that drives async tasks. Call it outside async code, or
+    /// inside [`WriteGate::with_turn`].
     pub fn open(path: &Path, tenant: &Tenant) -> Result<Self, CredentialError> {
         Arc::new(Logins::open(path)?).credentials(tenant)
     }

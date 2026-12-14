@@ -61,6 +61,14 @@ pub enum RemoveError {
 /// # Errors
 ///
 /// [`RemoveError`], an enabled user among them.
+///
+/// # Panics
+///
+/// As [`mimid_agent_core::write_gate::WriteGate::enter`], which it
+/// reaches: with debug assertions it aborts the process when called
+/// without a turn on a thread that drives async tasks. Call it outside
+/// async code, or inside
+/// [`mimid_agent_core::write_gate::WriteGate::with_turn`].
 pub fn delete_user(
     database: &Path,
     tenant: &Tenant,

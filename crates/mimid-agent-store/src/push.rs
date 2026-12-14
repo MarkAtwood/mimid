@@ -277,6 +277,13 @@ impl PushSubscriptions {
     /// [`PushError::OldSchema`] for a database of the single-user layout,
     /// which is left as it was, and [`PushError::Malformed`] for a later
     /// schema version.
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`], which it reaches: with debug
+    /// assertions it aborts the process when called without a turn on a
+    /// thread that drives async tasks. Call it outside async code, or
+    /// inside [`WriteGate::with_turn`].
     pub fn open(path: &Path, tenant: &mimid_agent_core::Tenant) -> Result<Self, PushError> {
         Self::open_as(path, tenant.user_id())
     }
@@ -289,6 +296,13 @@ impl PushSubscriptions {
     /// # Errors
     ///
     /// As [`PushSubscriptions::open`].
+    ///
+    /// # Panics
+    ///
+    /// As [`WriteGate::enter`], which it reaches: with debug
+    /// assertions it aborts the process when called without a turn on a
+    /// thread that drives async tasks. Call it outside async code, or
+    /// inside [`WriteGate::with_turn`].
     pub fn open_front_end_file(path: &Path) -> Result<Self, PushError> {
         Self::open_as(path, FRONT_END_FILE_USER)
     }

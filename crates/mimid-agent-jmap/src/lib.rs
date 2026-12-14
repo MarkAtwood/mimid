@@ -123,7 +123,7 @@
 //!   a room's epoch moves. When the agent reports that a contact's SCID
 //!   changed (`Event::IdentityChanged`: another SCID, or a
 //!   BasicCredential device for a contact pinned to an SCID), `sync`
-//!   stores one plain-text notice Message in that room's Chat naming the
+//!   stores one plain-text notice Message in the system Chat naming the
 //!   contact (its `displayName`, else its user URI), saying the identity
 //!   changed and should be verified; `did` changes to the new DID at the
 //!   same time, and `didChangedAt` is set (draft-atwood-jmap-chat-did-00
@@ -131,7 +131,8 @@
 //!   after it was cleared does; decision mimid-1wgh.289). The notice's `senderId` is the accountId (JMAP Chat has no
 //!   system sender; the store keeps it as a notice of the agent's,
 //!   `mimid_agent_store::record::Sender::Agent`), and it is stored
-//!   once per room and change, however often the agent reports it.
+//!   once per change, however often and for however many rooms the
+//!   agent reports it.
 //!   INVENTED, NOT FROM SPEC: the notice and its text.
 //! - **Identity trust** ([`trust`]; draft-atwood-jmap-chat-00 §Trust,
 //!   §ChatContactDevice, §OwnIdentity, §Verifying a Contact; bead
@@ -217,16 +218,13 @@
 //!   one of the user's own), of an X.509 certificate that does not
 //!   validate (with the certificate's hash and the device's
 //!   fingerprint), and of the user accepting an identity or verifying a
-//!   person or a device are notice Messages of the system Chat. Since JMAP
-//!   Chat has no property yet to compare a code, verify or accept, an
+//!   person or a device are notice Messages of the system Chat. An
 //!   identity notice's `body` ends in a paragraph naming the line to
 //!   write in the system Chat, whose commands do it (bead mimid-7n7n.33):
 //!   `identity <user>`, and the `accept` or `devices` line where one
 //!   applies, the user as `name@domain` where that stands for the URI.
-//!   IRC names its `/msg *mimid` lines instead. A Message does not say
-//!   how far its sender's device is trusted, and devices are not shown:
-//!   that needs jmap-chat-spec text (bead mimid-7n7n.10.9). INVENTED,
-//!   NOT FROM SPEC: the paragraph.
+//!   IRC names its `/msg *mimid` lines instead. INVENTED, NOT FROM SPEC:
+//!   the paragraph.
 //! - **Invites**: [`Options::invites`] decides which Welcomes `sync`
 //!   joins; by default only those sent by a user this user allowed
 //!   (`Agent::allow`). One it leaves pending is a group Chat in which
@@ -331,8 +329,8 @@
 //! - Unreferenced blobs are deleted when an upload needs room or by the
 //!   store's sweep, each user's uploads are held to their own share, and
 //!   referenced ones have no quota (see [`BlobStore`]; decision
-//!   mimid-1wgh.68). Attachments are fetched one at a time while `sync`
-//!   holds the agent. Updating a
+//!   mimid-1wgh.68). Attachments are fetched one at a time, by `sync`
+//!   between the two phases of a round, without the agent. Updating a
 //!   Message's `mentions` or `broadcastMentions` is `forbidden`. See [`edits`] for the limits of edits
 //!   and retractions.
 //! - Received messages from rooms without franking are reported

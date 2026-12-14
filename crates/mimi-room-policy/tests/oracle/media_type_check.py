@@ -71,8 +71,8 @@ CASES = [
     ("TYPE", "a/b*", False, "* is not a restricted-name-char"),
     ("TYPE", "a/b\x00", False, "null byte"),
     ("TYPE", "téxt/plain", False, "raw non-ASCII"),
-    ("TYPE", "text/plain‮", False, "U+202E"),
-    ("TYPE", "text/plain​", False, "U+200B"),
+    ("TYPE", "text/plain\u202e", False, "U+202E"),
+    ("TYPE", "text/plain\u200b", False, "U+200B"),
     ("PNAME", "charset", True, "ext-10 §6.2.2 example"),
     ("PNAME", "title*", True, "RFC 2231 extended name is a token"),
     ("PNAME", "x-foo", True, "token"),
@@ -87,7 +87,7 @@ CASES = [
     ("PNAME", "a\x00", False, "null byte"),
     ("PNAME", "\x7f", False, "DEL is a CTL"),
     ("PNAME", "é", False, "raw non-ASCII"),
-    ("PNAME", "a​", False, "U+200B"),
+    ("PNAME", "a\u200b", False, "U+200B"),
     ("PVALUE", "UTF-8", True, "ext-10 §6.2.2 example, quotes removed"),
     ("PVALUE", "", True, 'quoted-string "" decodes to empty'),
     ("PVALUE", "a b", True, "space, from a quoted-string"),
@@ -100,8 +100,8 @@ CASES = [
     ("PVALUE", "\n", False, "LF"),
     ("PVALUE", "\x7f", False, "DEL"),
     ("PVALUE", "é", False, "raw non-ASCII"),
-    ("PVALUE", "‮", False, "U+202E"),
-    ("PVALUE", "​", False, "U+200B"),
+    ("PVALUE", "\u202e", False, "U+202E"),
+    ("PVALUE", "\u200b", False, "U+200B"),
 ]
 
 

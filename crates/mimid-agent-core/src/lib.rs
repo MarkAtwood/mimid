@@ -40,8 +40,8 @@
 //!   own `abuse_extensions` component (decision mimid-1wgh.60);
 //! - [`Agent::poll`]: everything the server stored since the last poll
 //!   (the stream's `Subscribe` and `Deliver`s), with each received message's frank checked
-//!   ([`frank`], protocol-07 §5.4.1.3), as [`Event`]s for the caller (the future inward
-//!   JMAP layer, bead mimid-1wgh.13.9) to turn into its own objects;
+//!   ([`frank`], protocol-07 §5.4.1.3), as [`Event`]s for the caller to
+//!   turn into its own objects;
 //! - [`Agent::stream_wake`]: notified when the stream has received
 //!   something, which tells the caller when to poll, and, while its
 //!   connection is down, after each reconnection delay ([`RETRY_MIN`]
@@ -261,20 +261,28 @@
 //! - Every proposal from another member is taken as that member's
 //!   protocol-07 §3.5 leave, and the remaining member of another user
 //!   with the lowest leaf index commits it. This crate sends no proposals
-//!   but a leave's and a credential Update.
-//! - No policy edits (role definitions, preauthorization, membership
-//!   style) and no room metadata edits but the subject
-//!   ([`Agent::set_room_subject`]); no external joins other than
-//!   [`Agent::join_own_rooms`] (no open rooms, join links or codes).
+//!   but the Removes of the user's own clients (a leave,
+//!   [`Agent::remove_own_clients`], a declined invite's) and a credential
+//!   Update.
+//! - Policy edits are those of [`Agent::set_room_access`] (membership
+//!   style, and role 0's open join) and the role changes of
+//!   moderation; no other role definition edits, no preauthorization
+//!   edits, and no room metadata edits but the subject
+//!   ([`Agent::set_room_subject`]). External joins are those of
+//!   [`Agent::join_own_rooms`], [`Agent::join_known_own_rooms`],
+//!   [`Agent::join_open`], [`Agent::rejoin_unplugged`] and
+//!   [`Agent::resync`]; no join links or codes.
 //! - Moderation: [`Agent::ban`] takes only a current participant;
-//!   [`Agent::unban`] gives role 2 back and adds no client, and the
-//!   user's devices do not rejoin by themselves (an admin removes and
-//!   invites the user again); a kicked user stays a participant whose
-//!   devices do not come back by themselves either, only each on the
-//!   user's request ([`Agent::join_open`]; room-policy-04 §2.1, decision
-//!   mimid-1wgh.364). Every operation is
-//!   one Commit by this device; there are no moderation proposals.
-//! - A room keeps the `roles_list` it was created with. Rooms hosted by an
+//!   [`Agent::unban`] gives back the room's role named "member" and adds
+//!   no client, and the user's devices do not rejoin by themselves (an
+//!   admin removes and invites the user again); a kicked user stays a
+//!   participant whose devices do not come back by themselves either,
+//!   only each on the user's request ([`Agent::join_open`]; room-policy-04
+//!   §2.1, decision mimid-1wgh.364). Every operation is one Commit by
+//!   this device; there are no moderation proposals.
+//! - A room keeps the `roles_list` it was created with, but for the
+//!   `canOpenJoin` capability and the entries of role 0 that
+//!   [`Agent::set_room_access`] gives and takes away. Rooms hosted by an
 //!   earlier version have no admin role, and in them every member holds
 //!   `canChangeRoleDefinitions`, so any member can give itself any
 //!   capability (bug mimid-y2hi), until someone changes the role list.

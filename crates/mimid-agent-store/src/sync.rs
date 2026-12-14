@@ -1629,9 +1629,6 @@ impl Store {
     ///
     /// - One record per key: a key presented for two users at once is
     ///   recorded for the first in room order.
-    /// - The notices go to the rooms where the key is a leaf, not yet to
-    ///   the local mimid chat of decision mimid-1wgh.202 (bead
-    ///   mimid-7n7n.28 moves every notice there).
     fn record_clients(
         &self,
         agent: &Agent,
