@@ -2,12 +2,16 @@ vectors.json: interop vectors for draft-atwood-mls-didwebvh-credential-00.
 They hold under -01 unchanged: -01 keeps the DIDWebVHCredential and
 DIDWebVHHeads structures (credential_tls is the structure's own encoding,
 which -01 carries inside opaque<V>), the group rules and every rule these
-vectors exercise. No vector covers what -01 changed (a reference to a
-method embedded outside verificationMethod, numbers past 2^53 - 1, leap
-seconds, long base58btc text, malformed updateKeys).
+vectors exercise. Five vectors test what -01 changed: an integer past
+2^53 - 1, read and hashed as a double (integer-past-2-pow-53, bead
+mimid-hehk.346), and updateKeys elements that are or are not
+multikey-encoded public keys (update-key-*, decision mimid-1wgh.383). No
+vector covers the rest of -01's changes (a reference to a method embedded
+outside verificationMethod, leap seconds, long base58btc text).
 
 Generator: generate.mjs (this directory), run as `node generate.mjs` with
-Node v26.13.1, built-in crypto only, no npm packages. It
+Node v26.13.1 (regenerated with v22.23.1 for the five -01 vectors, every
+earlier vector byte-identical), built-in crypto only, no npm packages. It
 implements JCS (RFC 8785), base58btc, multihash, did:webvh v1.0 entry
 construction (spec-v1.0 at decentralized-identity/didwebvh 91f3cba) and
 eddsa-jcs-2022 proofs itself, independently of mimid's Rust code, and
@@ -17,5 +21,5 @@ is written in generate.mjs from the draft's text, with its section.
 Output is deterministic (keys from fixed names, fixed times).
 
 SHA-256:
-f0d88ff6d47196119e168d1a60a0b4127134634883f83d3b4eef11b5894ac405  generate.mjs
-caa841d812deddcc5ba3a5246dec63760a296c99ee53970cc8df0963caded863  vectors.json
+63f10bdbf6e5982725ac9ab389fc84ced8033b095947882544df77a9b55b03fa  generate.mjs
+d92c4975b448d1e31d1d96dfb2eb5be5e41e7dd8b20288a3413f8b129d5a6f15  vectors.json

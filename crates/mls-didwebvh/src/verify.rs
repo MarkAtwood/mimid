@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::credential::DidWebvhCredential;
 use crate::json::{IJsonError, check_i_json};
-use crate::keys::{PublicKey, authorized_keys};
+use crate::keys::{PublicKey, authorized_keys, is_public_key_multikey};
 
 pub use verified::{LogPrefix, VerifiedLog};
 
@@ -75,6 +75,15 @@ pub enum LogError {
         line: usize,
         /// The parameter.
         name: String,
+    },
+    /// An `updateKeys` element is not a multikey-encoded public key
+    /// (§did:webvh Profile, Parameters; any key type, decision mimid-1wgh.383).
+    #[error("did_log line {line}: updateKeys element {index} is not a multikey-encoded public key")]
+    UpdateKey {
+        /// The 1-based line number.
+        line: usize,
+        /// The element's 0-based index in `updateKeys`.
+        index: usize,
     },
     /// The `proof` member is not an array of exactly one proof
     /// (§did:webvh Profile, Proofs).
@@ -344,6 +353,14 @@ fn check_entry(line: usize, entry: &Value) -> Result<(), LogError> {
             line,
             name: name.clone(),
         });
+    }
+    // A non-array `updateKeys` is left for the did:webvh verifier to refuse.
+    if let Some(Value::Array(keys)) = parameters.get("updateKeys")
+        && let Some(index) = keys
+            .iter()
+            .position(|k| !k.as_str().is_some_and(is_public_key_multikey))
+    {
+        return Err(LogError::UpdateKey { line, index });
     }
     match entry.get("proof") {
         Some(Value::Array(proofs)) if proofs.len() == 1 => {}

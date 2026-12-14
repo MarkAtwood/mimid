@@ -15,13 +15,113 @@ const ED25519_PUB_PREFIX: [u8; 2] = [0xed, 0x01];
 /// The base58btc alphabet (Bitcoin's).
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-/// The longest base58btc text worth decoding: 34 bytes need at most 47
-/// digits. Anything longer cannot be an authorized key.
-const MAX_MULTIBASE_DIGITS: usize = 48;
+/// The longest base58btc text worth decoding as an authorized key: 34
+/// bytes need at most 47 digits. Anything longer cannot be one.
+const MAX_ED25519_MULTIKEY_DIGITS: usize = 48;
 
-/// Decodes base58btc `digits` (without the multibase `z`).
-fn decode_base58(digits: &str) -> Option<Vec<u8>> {
-    if digits.is_empty() || digits.len() > MAX_MULTIBASE_DIGITS {
+/// The longest base58btc text decoded at all: -01 §did:webvh Profile,
+/// Lengths: "Base58btc text ... that is longer than 4,096 characters after
+/// its z multibase prefix MUST be rejected as not base58btc".
+const MAX_BASE58_DIGITS: usize = 4096;
+
+/// The public-key multicodecs an `updateKeys` element may carry, with the
+/// key length where the type fixes it (-01 §did:webvh Profile, Parameters:
+/// "a multikey-encoded public key"; any key type, Mark 2026-12-14 in bead
+/// mimid-hehk.347).
+///
+/// Every row of the multicodec table (multiformats/multicodec `table.csv`
+/// at f1592100) tagged `key` whose name ends in `-pub`. Not taken: the
+/// `-pub-share` rows (a share of a threshold key, not a key), symmetric and
+/// private keys, and `libp2p-key` and `cose-key-set`, which are not tagged
+/// as public keys. Lengths: compressed points for the Weierstrass curves
+/// (SEC 1 §2.3.3), RFC 8032 and RFC 7748 for Ed448 and X448, the
+/// compressed BLS12-381 points of draft-irtf-cfrg-pairing-friendly-curves,
+/// x-only for BIP 340, and the public key sizes of FIPS 203, 204 and 205.
+/// `None`: the length depends on the key (RSA, SPKI, JWK, Lamport).
+const PUBLIC_KEY_CODECS: &[(u64, Option<usize>)] = &[
+    (0x40, None),         // pkix-pub
+    (0xe7, Some(33)),     // secp256k1-pub
+    (0xea, Some(48)),     // bls12_381-g1-pub
+    (0xeb, Some(96)),     // bls12_381-g2-pub
+    (0xec, Some(32)),     // x25519-pub
+    (0xed, Some(32)),     // ed25519-pub
+    (0xee, Some(144)),    // bls12_381-g1g2-pub
+    (0xef, Some(32)),     // sr25519-pub
+    (0x1200, Some(33)),   // p256-pub
+    (0x1201, Some(49)),   // p384-pub
+    (0x1202, Some(67)),   // p521-pub
+    (0x1203, Some(57)),   // ed448-pub
+    (0x1204, Some(56)),   // x448-pub
+    (0x1205, None),       // rsa-pub
+    (0x1206, Some(33)),   // sm2-pub
+    (0x120b, Some(800)),  // mlkem-512-pub
+    (0x120c, Some(1184)), // mlkem-768-pub
+    (0x120d, Some(1568)), // mlkem-1024-pub
+    (0x1210, Some(1312)), // mldsa-44-pub
+    (0x1211, Some(1952)), // mldsa-65-pub
+    (0x1212, Some(2592)), // mldsa-87-pub
+    (0x1220, Some(32)),   // slhdsa-sha2-128s-pub
+    (0x1221, Some(32)),   // slhdsa-shake-128s-pub
+    (0x1222, Some(32)),   // slhdsa-sha2-128f-pub
+    (0x1223, Some(32)),   // slhdsa-shake-128f-pub
+    (0x1224, Some(48)),   // slhdsa-sha2-192s-pub
+    (0x1225, Some(48)),   // slhdsa-shake-192s-pub
+    (0x1226, Some(48)),   // slhdsa-sha2-192f-pub
+    (0x1227, Some(48)),   // slhdsa-shake-192f-pub
+    (0x1228, Some(64)),   // slhdsa-sha2-256s-pub
+    (0x1229, Some(64)),   // slhdsa-shake-256s-pub
+    (0x122a, Some(64)),   // slhdsa-sha2-256f-pub
+    (0x122b, Some(64)),   // slhdsa-shake-256f-pub
+    (0x1340, Some(32)),   // bip340-pub
+    (0x1a14, None),       // lamport-sha3-512-pub
+    (0x1a15, None),       // lamport-sha3-384-pub
+    (0x1a16, None),       // lamport-sha3-256-pub
+    (0xeb51, None),       // jwk_jcs-pub
+];
+
+/// The unsigned-varint (multiformats `unsigned-varint`, LEB128) encoding of
+/// `code`: the only one, since the encoding must be minimal.
+fn varint(mut code: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let low = (code & 0x7f).to_le_bytes()[0];
+        code >>= 7;
+        if code == 0 {
+            out.push(low);
+            return out;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+/// Whether `multibase` is a multikey-encoded public key (-01 §did:webvh
+/// Profile, Parameters): `z`, then at most 4,096 base58btc digits whose
+/// bytes are a public-key multicodec of [`PUBLIC_KEY_CODECS`] as a minimal
+/// varint, then a key of that type's length, or of any nonzero length
+/// where the type does not fix one. The key bytes are not checked to be a
+/// valid key of the type (decision mimid-1wgh.383).
+pub(crate) fn is_public_key_multikey(multibase: &str) -> bool {
+    let Some(bytes) = multibase
+        .strip_prefix('z')
+        .and_then(|digits| decode_base58(digits, MAX_BASE58_DIGITS))
+    else {
+        return false;
+    };
+    PUBLIC_KEY_CODECS.iter().any(|&(code, len)| {
+        bytes
+            .strip_prefix(varint(code).as_slice())
+            .is_some_and(|key| len.map_or(!key.is_empty(), |len| key.len() == len))
+    })
+}
+
+/// Decodes base58btc `digits` (without the multibase `z`), refusing more
+/// than `max` of them.
+// ponytail: schoolbook base conversion, quadratic in the length: about
+// 4,096 x 3,000 byte steps for the longest text -01 lets through, the
+// bound its Lengths rule sets for exactly this cost. Upgrade: wider limbs
+// (58^5 per step into u32 limbs) if a profile shows it.
+fn decode_base58(digits: &str, max: usize) -> Option<Vec<u8>> {
+    if digits.is_empty() || digits.len() > max {
         return None;
     }
     let mut little_endian: Vec<u8> = Vec::new();
@@ -82,7 +182,7 @@ pub fn ed25519_multikey(key: &PublicKey) -> String {
 /// a 32-byte public key". The 32 bytes are not checked to be a valid
 /// curve point (decision mimid-1wgh.4.81.10).
 pub fn decode_ed25519_multikey(multibase: &str) -> Option<PublicKey> {
-    let bytes = decode_base58(multibase.strip_prefix('z')?)?;
+    let bytes = decode_base58(multibase.strip_prefix('z')?, MAX_ED25519_MULTIKEY_DIGITS)?;
     let key = bytes.strip_prefix(&ED25519_PUB_PREFIX)?;
     key.try_into().ok()
 }
@@ -250,6 +350,79 @@ mod tests {
         );
         // Not base58 ('0' is not in the alphabet).
         assert_eq!(decode_ed25519_multikey("z0"), None);
+    }
+
+    /// The multicodec table's own examples: ed25519-pub 0xed is `ed 01`
+    /// (did:key's `z6Mk`), p256-pub 0x1200 is `80 24` (did:key's `zDn`).
+    #[test]
+    fn varints_are_minimal_leb128() {
+        assert_eq!(varint(0x40), [0x40]);
+        assert_eq!(varint(0xed), [0xed, 0x01]);
+        assert_eq!(varint(0x1200), [0x80, 0x24]);
+        assert_eq!(varint(0xeb51), [0xd1, 0xd6, 0x03]);
+    }
+
+    fn multikey(prefix: &[u8], key: &[u8]) -> String {
+        format!("z{}", encode_base58(&[prefix, key].concat()))
+    }
+
+    #[test]
+    fn update_keys_must_be_public_key_multikeys() {
+        let ed25519 = ed25519_multikey(&hex(TEST1));
+        assert!(is_public_key_multikey(&ed25519));
+        // A P-256 compressed point: 0x02 or 0x03, then 32 bytes.
+        let p256 = multikey(&[0x80, 0x24], &[[0x02].as_slice(), &[7; 32]].concat());
+        assert!(p256.starts_with("zDn"), "{p256}");
+        assert!(is_public_key_multikey(&p256));
+        // ML-DSA-87, the longest fixed-length key: within 4,096 digits.
+        assert!(is_public_key_multikey(&multikey(
+            &varint(0x1212),
+            &[9; 2592]
+        )));
+        // RSA has no fixed length, but must hold something.
+        assert!(is_public_key_multikey(&multikey(
+            &varint(0x1205),
+            &[1; 270]
+        )));
+        assert!(!is_public_key_multikey(&multikey(&varint(0x1205), &[])));
+
+        // Not multibase base58btc.
+        assert!(!is_public_key_multikey("not-a-multikey"));
+        assert!(!is_public_key_multikey(&ed25519[1..]));
+        assert!(!is_public_key_multikey(&format!("u{}", &ed25519[1..])));
+        assert!(!is_public_key_multikey("z"));
+        assert!(!is_public_key_multikey("z0OIl"));
+        assert!(!is_public_key_multikey(""));
+        // A multicodec that is not a public key: sha2-256 multihash, an
+        // Ed25519 private key (ed25519-priv 0x1300), a key share.
+        assert!(!is_public_key_multikey(&multikey(&[0x12, 0x20], &[5; 32])));
+        assert!(!is_public_key_multikey(&multikey(
+            &varint(0x1300),
+            &[5; 32]
+        )));
+        assert!(!is_public_key_multikey(&multikey(
+            &varint(0x130c),
+            &[5; 48]
+        )));
+        // ed25519-pub with a wrong length.
+        assert!(!is_public_key_multikey(&multikey(&[0xed, 0x01], &[5; 31])));
+        assert!(!is_public_key_multikey(&multikey(&[0xed, 0x01], &[5; 33])));
+        // A non-minimal varint for 0xed (ed 81 00).
+        assert!(!is_public_key_multikey(&multikey(
+            &[0xed, 0x81, 0x00],
+            &[5; 32]
+        )));
+    }
+
+    #[test]
+    fn base58btc_past_4096_digits_is_refused() {
+        assert!(decode_base58(&"2".repeat(4096), MAX_BASE58_DIGITS).is_some());
+        assert!(decode_base58(&"2".repeat(4097), MAX_BASE58_DIGITS).is_none());
+        // A key of a type with no fixed length, past the limit: an RSA key
+        // of 3,100 bytes is about 4,230 digits.
+        let long = multikey(&varint(0x1205), &[0xff; 3100]);
+        assert!(long.len() - 1 > MAX_BASE58_DIGITS);
+        assert!(!is_public_key_multikey(&long));
     }
 
     #[test]

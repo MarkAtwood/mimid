@@ -369,6 +369,33 @@ addLog('carol-v1-extra-version-ignored', carolV1, {
   });
 }
 
+{
+  // -01 §did:webvh Profile, Encoding: "A number is read as [RFC8785] reads
+  // it, as an IEEE 754 double-precision value ... no other limit applies
+  // to numbers". The line holds 9007199254740993, which reads as the
+  // double 9007199254740992: the entry hash and proof are over the JCS of
+  // that double, so a verifier that hashes the integer as written fails.
+  const big = Log.create({ path: 'big', time: T(31), params: { updateKeys: [key('big-u1').mk] }, devices: ['big-d1'], docExtra: { n: 9007199254740992 }, signer: key('big-u1') });
+  const text = big.text().replace('"n":9007199254740992', '"n":9007199254740993');
+  if (text === big.text()) throw new Error('big-integer: placeholder not found');
+  addLog('integer-past-2-pow-53', big, { valid: true, keys: ['big-d1'], text, note: '-01 §did:webvh Profile, Encoding: numbers are doubles with no other limit; hashed as RFC 8785 prints the double' });
+}
+{
+  // -01 §did:webvh Profile, Parameters: an updateKeys element must be a
+  // multikey-encoded public key, of any key type (decision recorded under
+  // mimid-1wgh for mimid-hehk.347). A P-256 key (multicodec p256-pub
+  // 0x1200, varint 0x80 0x24, then the 33-byte SEC1 compressed point) is
+  // one, though eddsa-jcs-2022 cannot verify with it.
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.setPrivateKey(sha256(Buffer.from('mimid-didwebvh-vector:p256-u2', 'utf8')));
+  const p256 = 'z' + b58(Buffer.concat([Buffer.from([0x80, 0x24]), ecdh.getPublicKey(null, 'compressed')]));
+  addLog(
+    'update-key-p256',
+    Log.create({ path: 'p256', time: T(32), params: { updateKeys: [key('p256-u1').mk, p256] }, devices: ['p256-d1'], signer: key('p256-u1') }),
+    { valid: true, keys: ['p256-d1'], note: '-01 §did:webvh Profile, Parameters: a P-256 multikey is a multikey-encoded public key' },
+  );
+}
+
 // Invalid logs: the did:webvh v1.0 rules.
 const reject = (name, log, reason, opts = {}) => addLog(name, log, { valid: false, reason, ...opts });
 {
@@ -454,6 +481,22 @@ reject(
 reject('noncharacter', Log.create({ path: 'nonchar', time: T(51), params: { updateKeys: [key('nc-u1').mk] }, devices: ['nc-d1'], docExtra: { name: 'a\uffffb' }, signer: key('nc-u1') }), 'profile', {
   note: 'RFC 7493 §2.1: no noncharacters',
 });
+{
+  // -01 §did:webvh Profile, Parameters: "An entry whose updateKeys
+  // contains an element that is not a multikey-encoded public key MUST be
+  // rejected". The signer's own key is listed too, so the entry is
+  // otherwise valid.
+  const bad = [
+    ['update-key-not-multibase', 'not-a-multikey', 'not multibase base58btc'],
+    ['update-key-not-a-key', 'z' + b58(Buffer.concat([Buffer.from([0x12, 0x20]), sha256(Buffer.from('not a key', 'utf8'))])), 'a sha2-256 multihash (multicodec 0x12), not a public-key multicodec'],
+    ['update-key-truncated-ed25519', 'z' + b58(Buffer.concat([Buffer.from([0xed, 0x01]), key('trunc-x1').pub.subarray(0, 31)])), 'ed25519-pub with 31 bytes, not 32'],
+  ];
+  bad.forEach(([name, element, why], i) => {
+    reject(name, Log.create({ path: name, time: T(54 + i), params: { updateKeys: [key(`${name}-u1`).mk, element] }, devices: [`${name}-d1`], signer: key(`${name}-u1`) }), 'profile', {
+      note: `-01 §did:webvh Profile, Parameters: an updateKeys element that is ${why}`,
+    });
+  });
+}
 reject('percent-encoded-idn', Log.create({ path: 'idn', domain: 'b%C3%BCcher.example', time: T(52), params: { updateKeys: [key('idn-u1').mk] }, devices: ['idn-d1'], signer: key('idn-u1') }), 'profile', {
   note: '§did:webvh Profile, Domain: only ASCII letters, digits, hyphens and dots',
 });
