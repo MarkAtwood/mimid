@@ -31,7 +31,8 @@ pub enum TlsError {
         /// What is wrong, without the file's content.
         detail: String,
     },
-    /// The key is not one the TLS library can sign with.
+    /// The key is not one the TLS library can sign with, or is not the
+    /// key of the certificate chain's leaf.
     #[error("the key in {} cannot be used: {detail}", path.display())]
     Key {
         /// The key file.
@@ -48,7 +49,8 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-/// Reads the chain and key `files` name.
+/// Reads the chain and key `files` name, and checks that the key is the
+/// leaf's.
 fn load(files: &TlsTable) -> Result<CertifiedKey, TlsError> {
     let bad = |what, path: &Path, detail: String| TlsError::File {
         what,
@@ -75,14 +77,13 @@ fn load(files: &TlsTable) -> Result<CertifiedKey, TlsError> {
             "no PEM private key could be read".to_owned(),
         )
     })?;
-    let signer = provider()
-        .key_provider
-        .load_private_key(key)
-        .map_err(|e| TlsError::Key {
-            path: files.key.clone(),
-            detail: e.to_string(),
-        })?;
-    Ok(CertifiedKey::new(chain, signer))
+    // `from_der` and not `new`: it also refuses a key that is not the
+    // leaf's (bead mimid-hehk.33), as a renewal caught between writing
+    // the two files gives, rather than serving a pair no handshake can use.
+    CertifiedKey::from_der(chain, key, &provider()).map_err(|e| TlsError::Key {
+        path: files.key.clone(),
+        detail: e.to_string(),
+    })
 }
 
 /// The certificate in use, which a reload swaps.
@@ -139,5 +140,73 @@ impl Certificate {
             .with_no_client_auth()
             .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>);
         Ok(Arc::new(config))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A self-signed certificate and its key, as PEM.
+    fn pair() -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["irc.example".to_owned()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn files(dir: &Path, cert: &str, key: &str) -> TlsTable {
+        let files = TlsTable {
+            cert: dir.join("cert.pem"),
+            key: dir.join("key.pem"),
+        };
+        std::fs::write(&files.cert, cert).unwrap();
+        std::fs::write(&files.key, key).unwrap();
+        files
+    }
+
+    fn served(certificate: &Certificate) -> Vec<u8> {
+        certificate
+            .key
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .end_entity_cert()
+            .unwrap()
+            .to_vec()
+    }
+
+    /// Bead mimid-hehk.33: a certificate whose key is another's is
+    /// refused at start, not served to handshakes that all fail.
+    #[test]
+    fn a_key_that_is_not_the_certificates_is_refused_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, _) = pair();
+        let (_, other_key) = pair();
+        let err = Certificate::load(&files(dir.path(), &cert, &other_key)).unwrap_err();
+        assert!(matches!(err, TlsError::Key { .. }), "{err}");
+    }
+
+    /// Bead mimid-hehk.33: a reload that finds the certificate replaced
+    /// and the key not yet is refused, and the old certificate stays.
+    #[test]
+    fn a_reload_of_a_mismatched_pair_keeps_the_old_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = pair();
+        let files = files(dir.path(), &cert, &key);
+        let certificate = Certificate::load(&files).unwrap();
+        let before = served(&certificate);
+
+        let (renewed, _) = pair();
+        std::fs::write(&files.cert, &renewed).unwrap();
+        let err = certificate.reload().unwrap_err();
+        assert!(matches!(err, TlsError::Key { .. }), "{err}");
+        assert_eq!(served(&certificate), before);
+
+        // A matching pair is still taken.
+        let (cert, key) = pair();
+        std::fs::write(&files.cert, &cert).unwrap();
+        std::fs::write(&files.key, &key).unwrap();
+        certificate.reload().unwrap();
+        assert_ne!(served(&certificate), before);
     }
 }

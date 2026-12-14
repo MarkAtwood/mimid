@@ -2909,6 +2909,7 @@ dependencies = [
  "mimid-frontend",
  "mimid-frontend-client",
  "mimid-telemetry",
+ "rcgen",
  "rustls",
  "serde",
  "tempfile",
