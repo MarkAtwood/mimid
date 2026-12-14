@@ -20,12 +20,33 @@
 //! connection to close once its requests in flight are answered, and
 //! returns when they have.
 //!
+//! It also gives every connection deadlines, so that one which stalls
+//! is closed rather than holding its place in its source's count and a
+//! file descriptor until the client gives up (bead mimid-hehk.31):
+//!
+//! - its TLS handshake, [`HANDSHAKE_DEADLINE`] from the accept;
+//! - each HTTP/1 request head, [`REQUEST_DEADLINE`] from when the server
+//!   starts waiting for it, which also ends an idle keep-alive connection;
+//! - each request body, [`REQUEST_DEADLINE`] from its head: a body not
+//!   received by then ends with an [`io::ErrorKind::TimedOut`] error,
+//!   which `crate::provider_auth::check` answers `408`;
+//! - the connection, closed gracefully once no request has been in
+//!   flight on it for [`REQUEST_DEADLINE`]: one that never sends a
+//!   request, HTTP/1 or HTTP/2, and an idle HTTP/2 connection;
+//! - a graceful close, for whatever reason, [`REQUEST_DEADLINE`] to
+//!   finish (an HTTP/2 close waits for the client's answer to a PING),
+//!   after which the connection is dropped.
+//!
 //! # Limitations
 //!
 //! - A socket on which the option cannot be set is served anyway, with
 //!   Nagle's algorithm on, and a DEBUG line says so.
-//! - A TLS handshake has no deadline of its own; the source's connection
-//!   limit bounds how many one source can hold open.
+//! - The deadlines are mimid's own peer client's (`crate::peer`), not
+//!   configurable: a peer whose client waits longer than mimid's is cut
+//!   off at mimid's. A request may take [`REQUEST_DEADLINE`] for its head
+//!   and again for its body; the handler's own time is not bounded here.
+//! - A source can still hold [`ConnectionLimits::source_connections`](crate::connections::ConnectionLimits::source_connections)
+//!   connections by sending one request in each deadline on each.
 //! - A connection upgraded to a WebSocket (the live stream) is not closed
 //!   by shutdown or by [`ConnectionHandle::close`](crate::connections::ConnectionHandle::close); it keeps its place in
 //!   its source's count until it ends.
@@ -45,8 +66,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::ConnectInfo;
 use axum::serve::{ListenerExt, TapIo};
+use hyper::body::{Body, Frame, SizeHint};
 use mimid_telemetry::refusals::Refusal;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -77,6 +100,19 @@ pub fn plain(listener: TcpListener) -> NoDelayListener {
 /// fails again at once (bead mimid-hehk.29). In [`serve`] the wait also
 /// ends when one of its connections ends, which frees a descriptor.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_secs(1);
+
+/// How long a client has to finish its TLS handshake, from the accept:
+/// [`crate::peer::CONNECT_TIMEOUT`], how long mimid's own peer client
+/// gives connecting, its TLS handshake included, so a peer that takes
+/// longer has given up on the connection already.
+pub const HANDSHAKE_DEADLINE: Duration = crate::peer::CONNECT_TIMEOUT;
+
+/// How long a client has to send an HTTP/1 request head, the body after
+/// a head, or a first request after its last ended:
+/// [`crate::peer::REQUEST_TIMEOUT`], how long mimid's own peer client
+/// gives a whole request, so a request slower than that has been given
+/// up on by its sender. It is also hyper's default header timeout.
+pub const REQUEST_DEADLINE: Duration = crate::peer::REQUEST_TIMEOUT;
 
 /// The next connection on `listener`, with Nagle's algorithm off.
 ///
@@ -209,7 +245,8 @@ impl AsyncWrite for Counted {
 
 /// Serves `app` on `listener`, over TLS with `tls` or plain HTTP
 /// without, until `shutdown` resolves; then lets every connection finish
-/// the requests it has in flight and returns once they have.
+/// the requests it has in flight, for up to [`REQUEST_DEADLINE`], and
+/// returns once they have.
 ///
 /// Each connection is counted against its source address in
 /// `connections` and closed at once if over its limits
@@ -271,9 +308,13 @@ async fn connection(
         None => (Stream::Plain(stream), None),
         Some(acceptor) => {
             let stream = tokio::select! {
-                accepted = acceptor.accept(stream) => match accepted {
-                    Ok(stream) => stream,
-                    Err(error) => {
+                accepted = tokio::time::timeout(HANDSHAKE_DEADLINE, acceptor.accept(stream)) => match accepted {
+                    Ok(Ok(stream)) => stream,
+                    Err(_elapsed) => {
+                        tracing::debug!(peer = %peer, "TLS handshake not finished in time");
+                        return;
+                    }
+                    Ok(Err(error)) => {
                         // A peer's failed handshake is not this server's
                         // failure.
                         tracing::debug!(
@@ -303,6 +344,8 @@ async fn connection(
         _admitted: admitted,
     };
     let request_handle = handle.clone();
+    let (in_flight, mut idle) = tokio::sync::watch::channel(0_usize);
+    let in_flight = Arc::new(in_flight);
     let service =
         hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
             let extensions = request.extensions_mut();
@@ -311,10 +354,26 @@ async fn connection(
             if let Some(certificate) = &certificate {
                 extensions.insert(certificate.clone());
             }
-            app.clone().oneshot(request.map(axum::body::Body::new))
+            let busy = InFlight::new(&in_flight);
+            let request = request.map(|body| {
+                axum::body::Body::new(Deadline {
+                    body,
+                    deadline: Box::pin(tokio::time::sleep(REQUEST_DEADLINE)),
+                })
+            });
+            let response = app.clone().oneshot(request);
+            async move {
+                let _busy = busy;
+                response.await
+            }
         });
-    let builder =
+    let mut builder =
         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    // hyper's header timeout runs only with a timer.
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(REQUEST_DEADLINE);
     // With upgrades: the live stream at /mimid/live is a WebSocket, and
     // plain serve_connection closes it after the 101 (mtls_binaries.rs).
     let conn = builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(io), service);
@@ -323,16 +382,92 @@ async fn connection(
         result = conn.as_mut() => Some(result),
         () = handle.closed() => None,
         () = stopped(&mut stopping) => None,
+        () = idle_for(&mut idle, REQUEST_DEADLINE) => None,
     };
     let result = match ended {
         Some(result) => result,
         None => {
             conn.as_mut().graceful_shutdown();
-            conn.await
+            // An HTTP/2 close waits for the client to answer a PING, which
+            // a stalled client never does.
+            match tokio::time::timeout(REQUEST_DEADLINE, conn).await {
+                Ok(result) => result,
+                Err(_elapsed) => {
+                    tracing::debug!(peer = %peer, "connection not closed in time; dropped");
+                    return;
+                }
+            }
         }
     };
     if let Err(error) = result {
         tracing::debug!(peer = %peer, error = %error, "connection ended with an error");
+    }
+}
+
+/// One request in flight on a connection, counted until it is dropped
+/// with its response future: answered or cancelled.
+struct InFlight(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl InFlight {
+    fn new(count: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Resolves once no request has been in flight for `period`.
+async fn idle_for(in_flight: &mut tokio::sync::watch::Receiver<usize>, period: Duration) {
+    loop {
+        if in_flight.wait_for(|n| *n == 0).await.is_err() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(period) => return,
+            changed = in_flight.changed() => if changed.is_err() { return },
+        }
+    }
+}
+
+/// A request body that fails with [`io::ErrorKind::TimedOut`] once its
+/// deadline has passed before it ended.
+struct Deadline {
+    body: hyper::body::Incoming,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Body for Deadline {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.body).poll_frame(cx) {
+            Poll::Pending if this.deadline.as_mut().poll(cx).is_ready() => {
+                Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the request body was not received in time",
+                )
+                .into())))
+            }
+            polled => polled.map_err(Into::into),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -363,6 +498,119 @@ mod tests {
         let (stream, peer) = listener.accept().await;
         assert_eq!(peer, client.local_addr().unwrap());
         assert!(stream.nodelay().unwrap(), "plain: TCP_NODELAY is not set");
+    }
+
+    /// A server on a free loopback port, plain or over TLS with the test
+    /// certificate, serving `/` and, at `/body`, the length of a body or
+    /// `408` when reading it fails.
+    async fn deadline_server(tls: bool) -> SocketAddr {
+        const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls = tls.then(|| {
+            crate::tls::server_config(&crate::tls::TlsConfig {
+                cert: format!("{FIXTURES}/server.pem").into(),
+                key: format!("{FIXTURES}/server.key").into(),
+            })
+            .unwrap()
+        });
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/body",
+                axum::routing::post(|body: axum::body::Body| async move {
+                    match axum::body::to_bytes(body, 1024).await {
+                        Ok(bytes) => (axum::http::StatusCode::OK, bytes.len().to_string()),
+                        Err(_) => (axum::http::StatusCode::REQUEST_TIMEOUT, String::new()),
+                    }
+                }),
+            );
+        let connections = Arc::new(Connections::new(
+            crate::connections::ConnectionLimits::default(),
+        ));
+        tokio::spawn(serve(
+            listener,
+            tls,
+            app,
+            connections,
+            std::future::pending(),
+        ));
+        addr
+    }
+
+    /// Writes `sent` to a new connection to `addr`, then reads until the
+    /// server closes it; what it answered. Panics if the connection is
+    /// still open a second past `within`: on the test's paused clock,
+    /// which jumps to each timer as it falls due, the server missed the
+    /// deadline that should have closed it.
+    async fn closed_after(addr: SocketAddr, sent: &[u8], within: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(sent).await.unwrap();
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(within + Duration::from_secs(1), async {
+            let mut buf = [0_u8; 4096];
+            loop {
+                match client.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => answer.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await;
+        assert!(
+            read.is_ok(),
+            "the server kept the connection open past {within:?} after {sent:?}"
+        );
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    /// A connection that sends nothing, part of a request head, part of
+    /// a body, or an HTTP/2 preface and no request is closed by the
+    /// server, as is an idle keep-alive connection, rather than held
+    /// until the client gives up (bead mimid-hehk.31). Time is paused,
+    /// so the deadlines pass as soon as the server is waiting on them.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_connections_are_closed() {
+        let addr = deadline_server(false).await;
+        // Nothing, or less than tells HTTP/1 from HTTP/2: no request in
+        // flight for the deadline.
+        assert_eq!(closed_after(addr, b"", REQUEST_DEADLINE).await, "");
+        assert_eq!(closed_after(addr, b"P", REQUEST_DEADLINE).await, "");
+        // hyper's header timeout, for a first head and after a response.
+        assert_eq!(
+            closed_after(addr, b"GET / HTTP/1.1\r\nHost:", REQUEST_DEADLINE).await,
+            ""
+        );
+        let answer =
+            closed_after(addr, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", REQUEST_DEADLINE).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        // The body's deadline, answered by the handler.
+        let answer = closed_after(
+            addr,
+            b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc",
+            REQUEST_DEADLINE,
+        )
+        .await;
+        assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+        // The HTTP/2 preface and an empty SETTINGS frame (RFC 9113 §3.4,
+        // §6.5), and no request: the server's SETTINGS, its GOAWAY and
+        // PING once idle, and the drop when the PING goes unanswered.
+        let answer = closed_after(
+            addr,
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+            2 * REQUEST_DEADLINE,
+        )
+        .await;
+        assert!(!answer.is_empty(), "no HTTP/2 SETTINGS from the server");
+    }
+
+    /// A TLS connection whose client never starts the handshake is
+    /// closed by the server (bead mimid-hehk.31).
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_tls_handshake_is_closed() {
+        let addr = deadline_server(true).await;
+        assert_eq!(closed_after(addr, b"", HANDSHAKE_DEADLINE).await, "");
     }
 
     /// Out of file descriptors, `serve` neither spins nor floods the log,

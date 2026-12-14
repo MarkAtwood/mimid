@@ -18,7 +18,7 @@
 //!   [`ConnectionLimits::source_bodies`] at once: one over is answered
 //!   `429` with a jittered `Retry-After` before its body is read
 //!   ([`Connections::read_body`]). [`crate::http::MAX_BODY_LEN`] already
-//!   bounds each.
+//!   bounds each in size, and [`crate::net::REQUEST_DEADLINE`] in time.
 //!
 //! An IPv6 source is its /64 ([`IPV6_SOURCE_PREFIX`]), which is what one
 //! subscriber or one host is normally given; an IPv4-mapped IPv6 address

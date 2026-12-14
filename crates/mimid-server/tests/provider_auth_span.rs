@@ -180,6 +180,42 @@ async fn an_oversized_body_is_refused_inside_the_span() {
     );
 }
 
+/// A body that stops arriving before the server's deadline
+/// (`mimid_server::net`, which ends the body with a `TimedOut` error;
+/// bead mimid-hehk.31) is refused `408`, not `413`: the peer sent too
+/// slowly, not too much.
+#[tokio::test]
+async fn a_body_past_its_deadline_is_refused_as_a_timeout() {
+    let spans = SpanCapture::start("info");
+    let base = BaseUrl::try_from(BASE.to_owned()).unwrap();
+    let config: ProviderAuthConfig = toml::from_str(&trusting_a()).unwrap();
+    let check = Arc::new(ProviderAuth::new(&config, &base, Arc::new(SystemClock)));
+    let app = axum::Router::new()
+        .route(PATH, post(|| async { StatusCode::OK }))
+        .layer(axum::middleware::from_fn_with_state(
+            check,
+            provider_auth::check,
+        ));
+
+    let late = futures_util::stream::once(async {
+        Err::<axum::body::Bytes, _>(std::io::Error::from(std::io::ErrorKind::TimedOut))
+    });
+    let mut request = Request::post(PATH).body(Body::from_stream(late)).unwrap();
+    request
+        .headers_mut()
+        .insert(header::FROM, HeaderValue::from_static("mimi@a.example"));
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+
+    let span = spans.only("provider_auth");
+    assert_eq!(span.field("outcome"), Some("refused"), "{span:?}");
+    assert_eq!(
+        span.field("reason"),
+        Some("request body not received in time"),
+        "{span:?}"
+    );
+}
+
 /// A request that `check` passes through untouched opens no span: a
 /// non-`/v1/` path, and a `/v1/` request with no usable `From` header,
 /// which its handler refuses with `400` inside its own

@@ -16,7 +16,9 @@
 //! Status mapping (decision mimid-1wgh.6.8): a protocol result is `200` with
 //! an `application/mimi-protocol` body (protocol-07 §10.6); an undecodable
 //! request, including a missing or malformed `From` header, is `400`; a
-//! room not hosted here is `404`; a body over [`MAX_BODY_LEN`] is `413`. An endpoint not
+//! room not hosted here is `404`; a body over [`MAX_BODY_LEN`] is `413`, and one not received within
+//! [`REQUEST_DEADLINE`](crate::net::REQUEST_DEADLINE) `408` (bead
+//! mimid-hehk.31). An endpoint not
 //! implemented yet answers `501`. An abuse report whose franks do not
 //! verify is `422` (decision mimid-1wgh.6.65), and a keyMaterial request
 //! the target provider fails is `502` (decision mimid-1wgh.6.64). An
