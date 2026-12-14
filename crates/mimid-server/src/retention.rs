@@ -27,6 +27,16 @@
 //! not restore either. With unlimited retention rows are retried until
 //! delivered or refused, as before.
 //!
+//! Each sweep also deletes the KeyPackage claims made longer ago than
+//! both the retention and the longest KeyPackage lifetime
+//! ([`MAX_KEY_PACKAGE_LIFETIME_SECONDS`], RFC 9420 §7.2; an upload's
+//! lifetime must hold the time of upload, so by then the KeyPackage has
+//! expired) whose KeyPackage no stored Welcome names, so a peer claiming
+//! a reusable last-resort KeyPackage again and again does not grow the
+//! table for good (bead mimid-hehk.304; decision mimid-1wgh.12.38 as
+//! amended 2026-12-12). With unlimited retention no claim is older than
+//! both, and every claim is kept until its user's account is deleted.
+//!
 //! With [`MessageSweeper::with_hub`], each sweep also closes the hub's
 //! rooms that have had no event for the same retention and that are
 //! abandoned or left to their creator alone
@@ -44,11 +54,16 @@
 //! - An outbox row dropped this way is not reported to its destination;
 //!   a peer that returns finds the gap and asks catch-up, which answers
 //!   with what the room's kept fanout still holds.
+//! - With unlimited retention claims are kept until their user's account
+//!   is deleted, so last-resort reuse grows the claim table at the
+//!   requesters' rate, as the logs grow at their senders'.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
+
+use mimi_mls::wire::MAX_KEY_PACKAGE_LIFETIME_SECONDS;
 
 use crate::hub::{Clock, Hub};
 use crate::store::{ExpiredEvents, Store, StoreError};
@@ -157,9 +172,11 @@ impl MessageSweeper {
         self
     }
 
-    /// Deletes every event accepted `retention` or longer ago, and every
-    /// outbox row enqueued that long ago, batch by batch, and logs how
-    /// many: one event per sweep, never one per row.
+    /// Deletes every event accepted `retention` or longer ago, every
+    /// outbox row enqueued that long ago, and every KeyPackage claim made
+    /// that long and [`MAX_KEY_PACKAGE_LIFETIME_SECONDS`] ago that no
+    /// stored Welcome names, batch by batch, and logs how many: one event
+    /// per sweep, never one per row.
     ///
     /// # Errors
     ///
@@ -167,20 +184,21 @@ impl MessageSweeper {
     /// deleted stays deleted, and the next sweep goes on.
     pub async fn sweep(&self) -> Result<ExpiredEvents, StoreError> {
         let retention_ms = u64::try_from(self.retention.as_millis()).unwrap_or(u64::MAX);
-        // Accepted at or before now - retention: expired. A retention
-        // longer than the clock's reading expires nothing.
-        let cutoff_ms = self
-            .clock
-            .now_ms()
-            .checked_sub(retention_ms)
-            .map_or(0, |oldest_kept| oldest_kept.saturating_add(1));
+        let now_ms = self.clock.now_ms();
+        // Accepted at or before now - window: expired. A window longer
+        // than the clock's reading expires nothing.
+        let cutoff = |window_ms: u64| {
+            now_ms
+                .checked_sub(window_ms)
+                .map_or(0, |oldest_kept| oldest_kept.saturating_add(1))
+        };
+        let cutoff_ms = cutoff(retention_ms);
+        // A claim must be older than both (bead mimid-hehk.304).
+        let claim_cutoff_ms =
+            cutoff(retention_ms.max(MAX_KEY_PACKAGE_LIFETIME_SECONDS.saturating_mul(1000)));
         let mut total = ExpiredEvents::default();
         loop {
-            let deleted = match self
-                .store
-                .delete_expired_events(cutoff_ms, MESSAGE_SWEEP_BATCH)
-                .await
-            {
+            let deleted = match self.delete_batch(cutoff_ms, claim_cutoff_ms).await {
                 Ok(deleted) => deleted,
                 Err(error) => {
                     tracing::warn!(
@@ -189,6 +207,7 @@ impl MessageSweeper {
                         follower = total.follower,
                         hub = total.hub,
                         outbox = total.outbox,
+                        claims = total.claims,
                         "expired messages not all deleted; the next sweep goes on"
                     );
                     return Err(error);
@@ -197,9 +216,11 @@ impl MessageSweeper {
             total.follower += deleted.follower;
             total.hub += deleted.hub;
             total.outbox += deleted.outbox;
+            total.claims += deleted.claims;
             if deleted.follower < MESSAGE_SWEEP_BATCH
                 && deleted.hub < MESSAGE_SWEEP_BATCH
                 && deleted.outbox < MESSAGE_SWEEP_BATCH
+                && deleted.claims < MESSAGE_SWEEP_BATCH
             {
                 break;
             }
@@ -222,18 +243,37 @@ impl MessageSweeper {
                 ),
             }
         }
-        if total.follower > 0 || total.hub > 0 || total.outbox > 0 {
+        if total.follower > 0 || total.hub > 0 || total.outbox > 0 || total.claims > 0 {
             tracing::info!(
                 name: "message_sweep",
                 follower = total.follower,
                 hub = total.hub,
                 outbox = total.outbox,
+                claims = total.claims,
                 "expired messages deleted"
             );
         } else {
             tracing::debug!(name: "message_sweep", "no expired messages");
         }
         Ok(total)
+    }
+
+    /// One batch of each table: events and outbox rows before
+    /// `cutoff_ms`, claims before `claim_cutoff_ms`.
+    async fn delete_batch(
+        &self,
+        cutoff_ms: u64,
+        claim_cutoff_ms: u64,
+    ) -> Result<ExpiredEvents, StoreError> {
+        let mut deleted = self
+            .store
+            .delete_expired_events(cutoff_ms, MESSAGE_SWEEP_BATCH)
+            .await?;
+        deleted.claims = self
+            .store
+            .delete_expired_claims(claim_cutoff_ms, MESSAGE_SWEEP_BATCH)
+            .await?;
+        Ok(deleted)
     }
 
     /// Sweeps now and then every [`MESSAGE_SWEEP_INTERVAL`], until the

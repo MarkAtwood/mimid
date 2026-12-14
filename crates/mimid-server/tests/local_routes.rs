@@ -1176,7 +1176,8 @@ async fn a_local_user_has_a_name_and_attributes_and_can_be_deleted() {
     assert_eq!(gone["removed"]["tokens"], 1, "{gone:#?}");
     assert_eq!(gone["removed"]["blobs"], 0, "{gone:#?}");
     assert_eq!(gone["removed"]["blobOctets"], 0, "{gone:#?}");
-    assert!(gone["left"].get("keyPackageClaims").is_some(), "{gone:#?}");
+    assert_eq!(gone["removed"]["keyPackageClaims"], 0, "{gone:#?}");
+    assert!(gone["left"].get("keyPackageClaims").is_none(), "{gone:#?}");
     assert!(gone["left"].get("hostedRooms").is_some(), "{gone:#?}");
 
     // And it is gone from the listing as well as from its own route.

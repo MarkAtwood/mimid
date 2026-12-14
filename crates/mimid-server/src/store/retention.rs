@@ -18,6 +18,19 @@
 //! its catch-up could not restore either, since the events behind it are
 //! gone. Its `outbox_depth` counts fall with it, by the triggers of
 //! migration 0030.
+//!
+//! A `key_package_claim` row is kept while it can still matter (bead
+//! mimid-hehk.304; decision mimid-1wgh.12.38 as amended 2026-12-12): it
+//! shows a Welcome naming its KeyPackage to the claimant, and it refuses
+//! a re-upload of a claimed KeyPackage or a second hand-out of a
+//! last-resort one without reuse. Once it was made longer ago than both
+//! the longest KeyPackage lifetime (RFC 9420 §7.2,
+//! `MAX_KEY_PACKAGE_LIFETIME_SECONDS`, after which its KeyPackage is
+//! expired everywhere) and the retention (after which a Welcome sent in
+//! answer to it has gone), and no stored Welcome names it, the sweep
+//! deletes it. A Welcome still stored keeps its claims until it expires
+//! itself; its `welcome_ref` rows then go by the triggers of migration
+//! 0014, and the next sweep takes the claims.
 
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 
@@ -32,6 +45,10 @@ pub struct ExpiredEvents {
     /// Rows deleted from the fanout outbox (`outbox`): deliveries no
     /// destination took within the retention.
     pub outbox: u64,
+    /// Rows deleted from `key_package_claim` by
+    /// [`Store::delete_expired_claims`]; [`Store::delete_expired_events`]
+    /// leaves it 0, and [`Store::event_counts`] counts the rows stored.
+    pub claims: u64,
 }
 
 impl Store {
@@ -86,19 +103,52 @@ impl Store {
             follower,
             hub,
             outbox,
+            claims: 0,
         })
     }
 
+    /// Deletes at most `batch` KeyPackage claims made before `cutoff_ms`
+    /// (milliseconds since the UNIX epoch) whose KeyPackageRef no stored
+    /// Welcome names, oldest first, and says how many (bead
+    /// mimid-hehk.304; decision mimid-1wgh.12.38 as amended 2026-12-12).
+    /// The caller picks a cutoff past both the longest KeyPackage
+    /// lifetime and the retention (module documentation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `cutoff_ms` or `batch` does
+    /// not fit an SQLite integer, and [`StoreError::Sqlx`] if the query
+    /// fails, deleting nothing.
+    pub async fn delete_expired_claims(
+        &self,
+        cutoff_ms: u64,
+        batch: u64,
+    ) -> Result<u64, StoreError> {
+        Ok(sqlx::query(
+            "DELETE FROM key_package_claim WHERE rowid IN \
+             (SELECT rowid FROM key_package_claim AS c WHERE claimed_at < ? \
+              AND NOT EXISTS (SELECT 1 FROM welcome_ref AS w WHERE w.key_package_ref = c.ref) \
+              ORDER BY claimed_at LIMIT ?)",
+        )
+        .bind(to_sql_int(cutoff_ms)?)
+        .bind(to_sql_int(batch)?)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
     /// How many events of the follower log and of the hub log are
-    /// stored, and how many rows the outbox queues.
+    /// stored, how many rows the outbox queues, and how many KeyPackage
+    /// claims are kept.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] if a query fails.
     pub async fn event_counts(&self) -> Result<ExpiredEvents, StoreError> {
-        let (follower, hub, outbox): (i64, i64, i64) = sqlx::query_as(
+        let (follower, hub, outbox, claims): (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM follower_event), (SELECT COUNT(*) FROM room_event), \
-             (SELECT COALESCE(SUM(rows), 0) FROM outbox_depth)",
+             (SELECT COALESCE(SUM(rows), 0) FROM outbox_depth), \
+             (SELECT COUNT(*) FROM key_package_claim)",
         )
         .fetch_one(&self.reader)
         .await?;
@@ -106,6 +156,7 @@ impl Store {
             follower: from_sql_int(follower)?,
             hub: from_sql_int(hub)?,
             outbox: from_sql_int(outbox)?,
+            claims: from_sql_int(claims)?,
         })
     }
 }

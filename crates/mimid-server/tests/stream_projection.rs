@@ -216,15 +216,21 @@ impl Fixture {
 
     /// A claim by alice on `kp_ref`, as a keyMaterial answer leaves one.
     async fn claim(&self, kp_ref: &[u8]) {
+        self.claim_by(ALICE, kp_ref, 1).await;
+    }
+
+    /// A claim on `user`'s KeyPackage `kp_ref` made at `claimed_at`.
+    async fn claim_by(&self, user: &str, kp_ref: &[u8], claimed_at: u64) {
         let db = self.db().await;
         sqlx::query(
             "INSERT INTO key_package_claim \
              (ref, user_uri, client_id, requester, room_id, claimed_at) \
-             VALUES (?, ?, 'client', 'mimi://c.example/u/carol', ?, 1)",
+             VALUES (?, ?, 'client', 'mimi://c.example/u/carol', ?, ?)",
         )
         .bind(kp_ref)
-        .bind(ALICE)
+        .bind(user)
         .bind(DEN)
+        .bind(i64::try_from(claimed_at).unwrap())
         .execute(&db)
         .await
         .unwrap();
@@ -929,6 +935,102 @@ async fn the_sweep_deletes_expired_messages_in_batches() {
     assert_eq!((after.follower, after.hub), (2, 1));
     let (left, _) = f.everything(f.alice().await).await;
     assert_eq!(left.len(), 2);
+    f.close().await;
+}
+
+/// Every claim's (user, ref), in that order.
+async fn claims(f: &Fixture) -> Vec<(String, Vec<u8>)> {
+    let db = f.db().await;
+    let rows = sqlx::query_as("SELECT user_uri, ref FROM key_package_claim ORDER BY user_uri, ref")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    rows
+}
+
+/// Bead mimid-hehk.304; decision mimid-1wgh.12.38 as amended 2026-12-12:
+/// the message sweep deletes a KeyPackage claim made longer ago than both
+/// the longest KeyPackage lifetime (RFC 9420 §7.2,
+/// `MAX_KEY_PACKAGE_LIFETIME_SECONDS`) and the retention, unless a stored
+/// Welcome names its KeyPackage, so last-resort reuse cannot grow the
+/// table for good. A newer claim, and one a stored Welcome still needs
+/// for its visibility, stay.
+///
+/// Oracle: the claim times written here against the cutoffs worked by
+/// hand, at the sweep's own edge (made exactly a window ago: expired).
+#[tokio::test]
+async fn the_sweep_deletes_old_claims_no_stored_welcome_names() {
+    use mimi_mls::wire::MAX_KEY_PACKAGE_LIFETIME_SECONDS;
+    use mimid_server::retention::MessageSweeper;
+    const LIFETIME_MS: u64 = MAX_KEY_PACKAGE_LIFETIME_SECONDS * 1000;
+    const NOW: u64 = HUB_TS + 1;
+    let f = fixture().await;
+    f.join(DEN, ALICE, 1, JOINED).await;
+    f.claim_by(ALICE, b"1 old, unnamed", 1).await;
+    f.claim_by(ALICE, b"2 old, named", 1).await;
+    f.claim_by(ALICE, b"3 at the edge", NOW - LIFETIME_MS).await;
+    f.claim_by(ALICE, b"4 just kept", NOW - LIFETIME_MS + 1)
+        .await;
+    f.store
+        .append_fanout(
+            DEN,
+            &hub_of(DEN),
+            RECEIVED,
+            &[fanout(
+                b"welcome",
+                FanoutKind::Welcome,
+                vec![&b"2 old, named"[..]],
+            )],
+        )
+        .await
+        .unwrap();
+    let sweep = |retention_ms: u64| {
+        MessageSweeper::new(
+            f.store.clone(),
+            Arc::new(FixedClock(NOW)),
+            Duration::from_millis(retention_ms),
+        )
+    };
+    let refs = |rows: Vec<(String, Vec<u8>)>| -> Vec<Vec<u8>> {
+        rows.into_iter().map(|(_, r)| r).collect()
+    };
+
+    // A retention longer than the lifetime: the claim must be older
+    // than both, so "3 at the edge", past the lifetime only, stays.
+    let swept = sweep(2 * LIFETIME_MS).sweep().await.unwrap();
+    assert_eq!(swept.claims, 1, "{swept:?}");
+    assert_eq!(
+        refs(claims(&f).await),
+        [&b"2 old, named"[..], b"3 at the edge", b"4 just kept"]
+    );
+
+    // A retention shorter than the lifetime: the lifetime decides.
+    let swept = sweep(7 * 24 * 3600 * 1000).sweep().await.unwrap();
+    assert_eq!(swept.claims, 1, "{swept:?}");
+    assert_eq!(
+        refs(claims(&f).await),
+        [&b"2 old, named"[..], b"4 just kept"],
+        "the named claim stays while its Welcome is stored"
+    );
+    // ... and still shows the Welcome to its claimant.
+    let (seen, _) = f.everything(f.alice().await).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    f.close().await;
+}
+
+/// Bead mimid-hehk.304; decision mimid-1wgh.12.38 as amended 2026-12-12:
+/// deleting an account deletes the claims on its KeyPackages, and counts
+/// them; another user's claims stay.
+#[tokio::test]
+async fn deleting_an_account_deletes_its_claims() {
+    let f = fixture().await;
+    f.claim_by(ALICE, b"alice 1", 1).await;
+    f.claim_by(ALICE, b"alice 2", 2).await;
+    f.claim_by(BOB, b"bob", 3).await;
+    let gone = f.store.delete_account(ALICE).await.unwrap().unwrap();
+    assert_eq!(gone.claims, 2, "{gone:?}");
+    assert_eq!(claims(&f).await, [(BOB.to_owned(), b"bob".to_vec())]);
     f.close().await;
 }
 

@@ -1046,9 +1046,9 @@ pub struct DeletedUser {
     pub blobs: u64,
     /// Those blobs' octets in all.
     pub blob_octets: u64,
-    /// Claims against this user's KeyPackages, which are left: the
-    /// record that a one-time key was used outlives its owner.
-    pub claims_left: u64,
+    /// Claims against this user's KeyPackages, removed (bead
+    /// mimid-hehk.304; decision mimid-1wgh.12.38 as amended 2026-12-12).
+    pub claims: u64,
     /// Rooms this provider still hosts that the user was in, which are
     /// left: a room is an MLS group and not the user's property.
     pub rooms_left: u64,
@@ -1066,6 +1066,11 @@ impl Store {
     ///   go because a key nobody can use must not be handed out: a
     ///   claim on one would give the claimant a Welcome to a device
     ///   that is gone.
+    /// - **Removed too**: the claims made against this user's
+    ///   KeyPackages (bead mimid-hehk.304; decision mimid-1wgh.12.38 as
+    ///   amended 2026-12-12). A Welcome naming one is no longer shown to
+    ///   anyone, since its claimant is gone, and a re-upload of a
+    ///   claimed KeyPackage needs an account, and a client, again.
     /// - **Removed with it**: every blob the account uploaded (bead
     ///   mimid-1wgh.177.1.12). `blob.account_id` references the
     ///   account, so the account cannot go while they stay. Their files
@@ -1074,10 +1079,7 @@ impl Store {
     ///   other members' messages may carry one, so their links stop
     ///   working; the answer counts the blobs and their octets so the
     ///   operator knows what went.
-    /// - **Left**: the claims already made against this user's
-    ///   KeyPackages, because that record is what stops a one-time key
-    ///   being claimed twice and it has to outlive the key's owner; and
-    ///   every room this provider hosts, because a room is an MLS group
+    /// - **Left**: every room this provider hosts, because a room is an MLS group
     ///   whose members are leaves in a tree, not rows owned by an
     ///   account. Removing the user from those rooms is a Commit, which
     ///   is `remove` and not this.
@@ -1098,13 +1100,17 @@ impl Store {
         let Some((account_id,)) = account else {
             return Ok(None);
         };
-        let mut gone = DeletedUser::default();
-        let (claims,): (i64,) =
-            sqlx::query_as("SELECT count(*) FROM key_package_claim WHERE user_uri = ?1")
-                .bind(user)
-                .fetch_one(&mut *tx)
-                .await?;
-        gone.claims_left = u64::try_from(claims).unwrap_or_default();
+        // Bead mimid-hehk.304; decision mimid-1wgh.12.38 as amended
+        // 2026-12-12.
+        let claims = sqlx::query("DELETE FROM key_package_claim WHERE user_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let mut gone = DeletedUser {
+            claims,
+            ..DeletedUser::default()
+        };
         // A closed room is no longer hosted (decision mimid-1wgh.374).
         let (rooms,): (i64,) = sqlx::query_as("SELECT count(*) FROM room WHERE closed_at IS NULL")
             .fetch_one(&mut *tx)
