@@ -330,7 +330,7 @@ impl Session {
                 }
             }
             // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
-            Command::TailnetDeny(node) => self.tailnet_deny(node),
+            Command::TailnetDeny(node) => self.tailnet_deny(node).await,
             Command::Tailnet => self.tailnet(),
             // In process `run` answered these; outside it they are this
             // front end's, with `run`'s words (`service_at_agent`).
@@ -679,17 +679,19 @@ impl Session {
     /// `tailnet deny <node>` (§4.6): refuses the node from now on and
     /// closes its sessions. The real revocation is removing the node in
     /// the tailnet, which this does not do.
-    fn tailnet_deny(&mut self, node: &str) {
+    async fn tailnet_deny(&mut self, node: &str) {
         let Some(identity) = self.shared.peer_identity() else {
             self.service_says("tailnet identity is off: there is nothing to deny");
             return;
         };
-        match identity.deny(node) {
-            Ok(true) => self.service_says(&format!(
-                "denied {node}: its sessions close now. This agent refuses it; \
+        // Bead mimid-hehk.156: the answer names the node the daemon found,
+        // which is what it denied, not the word as typed.
+        match identity.deny(node).await {
+            Ok((full, true)) => self.service_says(&format!(
+                "denied {full}: its sessions close now. This agent refuses it; \
                  remove the node in the tailnet to revoke it everywhere."
             )),
-            Ok(false) => self.service_says(&format!("{node} was denied already")),
+            Ok((full, false)) => self.service_says(&format!("{full} was denied already")),
             Err(why) => self.service_says(&format!("tailnet deny {node} failed: {why}")),
         }
     }

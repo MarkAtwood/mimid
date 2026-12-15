@@ -136,11 +136,20 @@ impl Drop for FakeTailscaled {
     }
 }
 
-/// `status` for a node of alice's that is not tagged.
+/// `status` for a node of alice's that is not tagged, with her phone
+/// among its peers.
 pub fn status() -> Value {
     json!({
         "Self": {"ID": "nSELF", "UserID": 7, "Tags": []},
         "User": {"7": {"LoginName": "alice@github", "DisplayName": "Alice"}},
+        "Peer": {
+            "nodekey:pixel": {
+                "ID": "nPIXEL",
+                "HostName": "pixel-8",
+                "DNSName": "pixel-8.tailnet.ts.net.",
+                "UserID": 7,
+            },
+        },
     })
 }
 
