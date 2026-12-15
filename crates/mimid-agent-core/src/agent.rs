@@ -10253,14 +10253,17 @@ fn received(
     if let Some(claimed) = &content.mimi_extensions.sender_uri
         && claimed != sender
     {
+        // The claimed URI is the sender's own text, of any length: it is
+        // not repeated into the problem, which reaches the log (bead
+        // mimid-hehk.168).
         return Err(format!(
-            "senderUri {claimed} does not match the MLS sender {sender}"
+            "the senderUri does not match the MLS sender {sender}"
         ));
     }
     if let Some(claimed) = &content.mimi_extensions.room_uri
         && claimed != room
     {
-        return Err(format!("roomUri {claimed} does not match the room {room}"));
+        return Err(format!("the roomUri does not match the room {room}"));
     }
     let message_id = MessageId::compute(sender, room, data, &content.salt)
         .map_err(|e| format!("the message ID: {e}"))?;
@@ -11485,16 +11488,19 @@ mod tests {
             )
             .unwrap()
         );
-        assert!(received(&bytes, "mimi://a.example/u/eve", "mimi://a.example/r/x", 0).is_err());
-        assert!(
-            received(
-                &bytes,
-                "mimi://a.example/u/alice",
-                "mimi://a.example/r/y",
-                0
-            )
-            .is_err()
-        );
+        // The claimed URIs are the sender's text, so the problem, which
+        // reaches the log, does not repeat them (bead mimid-hehk.168).
+        let wrong_sender =
+            received(&bytes, "mimi://a.example/u/eve", "mimi://a.example/r/x", 0).unwrap_err();
+        assert!(!wrong_sender.contains("u/alice"), "{wrong_sender}");
+        let wrong_room = received(
+            &bytes,
+            "mimi://a.example/u/alice",
+            "mimi://a.example/r/y",
+            0,
+        )
+        .unwrap_err();
+        assert!(!wrong_room.contains("r/x"), "{wrong_room}");
     }
 }
 
