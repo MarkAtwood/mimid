@@ -310,10 +310,19 @@ async fn a_denied_node_loses_its_sessions_and_stays_denied() {
         "{listing}"
     );
 
-    // Denied: both sessions close, including the one that asked.
-    first
-        .send("PRIVMSG *mimid :tailnet deny pixel-8.tailnet.ts.net")
+    // Denied by its first label: the answer names the node found, and
+    // both sessions close, including the one that asked.
+    first.send("PRIVMSG *mimid :tailnet deny pixel-8").await;
+    let said = first
+        .until("the deny answer", |m| {
+            m.command == "NOTICE" && (m.text().starts_with("denied") || m.text().contains("failed"))
+        })
         .await;
+    assert!(
+        said.text().starts_with("denied pixel-8.tailnet.ts.net:"),
+        "{}",
+        said.text()
+    );
     // Each close is the event, so awaiting it is the assertion.
     assert!(second.closes().await, "the other session closed");
     assert!(first.closes().await, "the asking session closed");
@@ -332,7 +341,7 @@ async fn a_denied_node_loses_its_sessions_and_stays_denied() {
     // The denial is written, so a restart keeps it.
     let denied =
         std::fs::read_to_string(config.state_dir.join(mimid_agent::tailnet::DENIED_FILE)).unwrap();
-    assert!(denied.contains("pixel-8.tailnet.ts.net"), "{denied}");
+    assert!(denied.contains("nPIXEL pixel-8.tailnet.ts.net"), "{denied}");
     let restarted = Running::start(&config).await;
     let mut after = Irc::connect(restarted.irc.unwrap()).await;
     after.send("NICK alice").await;
@@ -357,6 +366,9 @@ fn the_tailnet_table_is_checked() {
     for bad in [
         // A node name in the tags list, which would never match.
         format!("{irc}[tailnet]\nidentity = true\ntags = [\"phone\"]\n"),
+        // A node's first label, which never matches a MagicDNS name
+        // (bead mimid-hehk.156).
+        format!("{irc}[tailnet]\nidentity = true\nnodes = [\"pixel-8\"]\n"),
         // A recheck that would ask tailscaled constantly.
         format!("{irc}[tailnet]\nidentity = true\nrecheck_s = 1\n"),
         // Identity with nothing to apply it to: JMAP keeps its
@@ -549,5 +561,75 @@ async fn a_stalled_whois_gives_up_within_its_bound() {
     assert!(
         waited <= mimid_agent::tailnet::WHOIS_TIMEOUT,
         "a login waited {waited:?} for a stalled whois"
+    );
+}
+
+/// A started [`mimid_agent::tailnet::Tailnet`] on `fake` with its deny
+/// list in `dir`.
+async fn tailnet_on(fake: &FakeTailscaled, dir: &Path) -> mimid_agent::tailnet::Tailnet {
+    let setting = mimid_agent::tailnet::TailnetSetting {
+        identity: true,
+        socket: fake.socket.clone(),
+        ..mimid_agent::tailnet::TailnetSetting::default()
+    };
+    mimid_agent::tailnet::Tailnet::start(&setting, dir)
+        .await
+        .expect("identity starts")
+}
+
+/// Oracle: bead mimid-hehk.156 (and the closed duplicate mimid-hehk.73).
+/// `tailnet deny` finds the node by its full MagicDNS name or a first
+/// label no other node shares, whatever the case and trailing dot, and
+/// denies its StableID: renaming the node does not let it back in, now
+/// or after a restart. A name that is no one node's is refused, not
+/// stored, and said so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_node_is_found_by_name_and_stays_denied_when_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut status = status();
+    // Another tailnet's node shared in, whose first label is the phone's.
+    status["Peer"]["nodekey:shared"] =
+        json!({"ID": "nSHARED", "DNSName": "pixel-8.bobs-tailnet.ts.net."});
+    status["Peer"]["nodekey:laptop"] =
+        json!({"ID": "nLAPTOP", "DNSName": "laptop.tailnet.ts.net."});
+    let fake = FakeTailscaled::start(dir.path(), status, Some(alices_phone())).await;
+    let tailnet = tailnet_on(&fake, dir.path()).await;
+    let phone = "100.64.1.9:41000".parse().unwrap();
+    assert!(tailnet.identify(phone).await.is_some(), "let in before");
+
+    // Nothing has that name: refused and not stored.
+    let refused = tailnet.deny("pixel-9").await.expect_err("no such node");
+    assert!(refused.to_string().contains("no node"), "{refused}");
+    // Two nodes share the first label: refused, both named.
+    let refused = tailnet.deny("pixel-8").await.expect_err("ambiguous");
+    assert!(
+        refused.to_string().contains("pixel-8.tailnet.ts.net")
+            && refused.to_string().contains("pixel-8.bobs-tailnet.ts.net"),
+        "{refused}"
+    );
+    assert!(tailnet.denied().is_empty(), "{:?}", tailnet.denied());
+    assert!(tailnet.identify(phone).await.is_some(), "still let in");
+
+    // The full name, in another case and with its dot.
+    let (name, new) = tailnet.deny("PIXEL-8.Tailnet.TS.net.").await.unwrap();
+    assert_eq!((name.as_str(), new), ("pixel-8.tailnet.ts.net", true));
+    assert_eq!(tailnet.identify(phone).await, None, "denied");
+    let (_, new) = tailnet.deny("pixel-8.tailnet.ts.net").await.unwrap();
+    assert!(!new, "denied already");
+    // A first label no other node shares finds its node too.
+    let (name, _) = tailnet.deny("Laptop").await.unwrap();
+    assert_eq!(name, "laptop.tailnet.ts.net");
+
+    // Renamed by whoever holds it: the same StableID, so still refused.
+    let mut renamed = alices_phone();
+    renamed["Node"]["Name"] = json!("not-a-phone.tailnet.ts.net.");
+    fake.set_whois(Some(renamed));
+    assert_eq!(tailnet.identify(phone).await, None, "renamed, still denied");
+    drop(tailnet);
+    let restarted = tailnet_on(&fake, dir.path()).await;
+    assert_eq!(
+        restarted.identify(phone).await,
+        None,
+        "renamed, still denied after a restart"
     );
 }

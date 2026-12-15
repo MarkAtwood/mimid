@@ -20,7 +20,10 @@
 //!   agent's own node, read from LocalAPI `status` at start — **and**
 //!   which is not tagged, not the agent's own node, and advertises no
 //!   routes; or
-//! - name is in `nodes`, or one of whose ACL tags is in `tags`.
+//! - MagicDNS name is in `nodes`, or one of whose ACL tags is in `tags`;
+//!
+//! and which is not on the deny list. The deny list holds each node's
+//! StableID, which a rename does not change (bead mimid-hehk.156).
 //!
 //! Anything else, a LocalAPI error included, falls back to the password
 //! rules of §3: a failed WhoIs never lets a connection in.
@@ -66,6 +69,15 @@
 //!   within `recheck_s`. Nothing takes a node off the deny list but
 //!   editing that file, which is deliberate: an undeny from a client the
 //!   denied node might be holding would be a way back in.
+//! - **`tailnet deny` asks for the whole `status`**, to find the node by
+//!   name, so on a tailnet whose `status` passes [`MAX_STATUS_ANSWER`] it
+//!   fails and says so; remove the node in the admin console instead.
+//! - **`nodes` matches by name.** A node's MagicDNS name follows its host
+//!   name unless an admin fixed it, so an entry lets in whichever node
+//!   carries the name now, and a node renamed away from it is refused.
+//!   The deny list does not have this weakness: it holds StableIDs.
+//! - **Past [`MAX_DENIED`] the oldest denial is dropped**, and that node
+//!   is matched by the rules again.
 //! - **XMPP and Matrix** have no mapping yet, because neither front end
 //!   exists (beads mimid-wmdj, mimid-rvqk). §4.6's table says what they
 //!   will do: a fixed SCRAM word for XMPP, node-bound tokens for Matrix.
@@ -131,8 +143,10 @@ pub const MAX_WHOIS_ANSWER: usize = 64 * 1024;
 /// the session, as any failed recheck does.
 pub const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The nodes the user denied, one a line, in the state directory
-/// (§4.6; bead mimid-e13m.18). INVENTED.
+/// The nodes the user denied, one a line as `<StableID> <name>`, in the
+/// state directory (§4.6; beads mimid-e13m.18, mimid-hehk.156). A line
+/// of one word, as files from before the StableID was kept hold, is a
+/// node denied by name alone. INVENTED.
 ///
 /// It is a file rather than a table in `mimid.sqlite`, which §4.6's
 /// wording suggests: it is a short list of names written only by the
@@ -159,7 +173,10 @@ pub struct TailnetSetting {
     /// default, means the owner of the agent's own node.
     #[serde(default)]
     pub owners: Vec<String>,
-    /// Node names let in whoever owns them, e.g. `pixel-8`.
+    /// Full MagicDNS names of nodes let in whoever owns them, e.g.
+    /// `pixel-8.tailnet.ts.net`; the trailing dot and case do not matter.
+    /// A name, not a node: a node renamed to it is let in (bead
+    /// mimid-hehk.156).
     #[serde(default)]
     pub nodes: Vec<String>,
     /// ACL tags let in, e.g. `tag:chat-client`.
@@ -199,12 +216,21 @@ impl TailnetSetting {
     ///
     /// # Errors
     ///
-    /// A `recheck_s` under [`MIN_RECHECK_SECS`], or a `tags` entry that
-    /// is not a `tag:` name, which would never match and is more likely a
-    /// node name in the wrong list.
+    /// A `recheck_s` under [`MIN_RECHECK_SECS`], a `tags` entry that is
+    /// not a `tag:` name, which would never match and is more likely a
+    /// node name in the wrong list, or a `nodes` entry with no dot, which
+    /// would never match a MagicDNS name either (bead mimid-hehk.156).
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         if self.recheck_s < MIN_RECHECK_SECS {
             return Err("[tailnet] recheck_s is too small");
+        }
+        if self
+            .nodes
+            .iter()
+            .any(|node| !node.trim_end_matches('.').contains('.'))
+        {
+            return Err("[tailnet] every nodes entry must be a full MagicDNS name, \
+                        e.g. \"pixel-8.tailnet.ts.net\"");
         }
         if self.tags.iter().any(|tag| !tag.starts_with("tag:")) {
             return Err("[tailnet] every tags entry must start with \"tag:\"");
@@ -258,8 +284,9 @@ struct WhoIs {
     user_profile: UserProfile,
 }
 
-/// What this module reads of LocalAPI `status`: the agent's own node and
-/// the users it knows.
+/// What this module reads of LocalAPI `status`: the agent's own node,
+/// the users it knows, and the other nodes, which `tailnet deny` looks a
+/// name up in.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Status {
@@ -267,6 +294,70 @@ struct Status {
     this: Option<StatusNode>,
     #[serde(default)]
     user: std::collections::BTreeMap<String, UserProfile>,
+    #[serde(default)]
+    peer: std::collections::BTreeMap<String, PeerNode>,
+}
+
+/// Another node in `status` (tailscale's `ipnstate.PeerStatus`).
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PeerNode {
+    /// Its StableID.
+    #[serde(default, rename = "ID")]
+    id: String,
+    /// Its MagicDNS name, with the trailing dot.
+    #[serde(default, rename = "DNSName")]
+    dns_name: String,
+}
+
+/// A node on the deny list: its StableID, which a rename does not
+/// change, and the name it had when it was denied, to show. `id` is
+/// empty for a line of a file from before the StableID was kept, which
+/// is then matched by name (bead mimid-hehk.156).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeniedNode {
+    id: String,
+    name: String,
+}
+
+impl DeniedNode {
+    /// Whether this denial refuses `node`.
+    fn refuses(&self, node: &Node) -> bool {
+        if self.id.is_empty() {
+            !self.name.is_empty() && self.name == node.name.trim_end_matches('.')
+        } else {
+            self.id == node.stable_id
+        }
+    }
+
+    /// How `/msg *mimid tailnet` shows it.
+    fn shown(&self) -> String {
+        if self.id.is_empty() {
+            format!("{} (by name only)", self.name)
+        } else {
+            format!("{} ({})", self.name, self.id)
+        }
+    }
+}
+
+/// Why `tailnet deny` did not deny a node.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DenyError {
+    /// No node of the tailnet has that name.
+    #[error("no node of the tailnet is named {0}; nothing was denied")]
+    NoSuchNode(String),
+    /// More than one node has that first label.
+    #[error("{name} could be any of {nodes}; give the full name")]
+    Ambiguous {
+        /// The name given.
+        name: String,
+        /// The nodes it could be, comma separated.
+        nodes: String,
+    },
+    /// tailscaled could not be asked, or the list could not be written;
+    /// the node is then not denied at all.
+    #[error(transparent)]
+    Tls(#[from] TlsError),
 }
 
 /// The agent's own node in `status`.
@@ -304,7 +395,7 @@ pub struct Tailnet {
     own_node: String,
     /// The nodes the user denied with `/msg *mimid tailnet deny`, read
     /// from [`DENIED_FILE`] at start (§4.6).
-    denied: std::sync::Mutex<Vec<String>>,
+    denied: std::sync::Mutex<Vec<DeniedNode>>,
     /// Where [`DENIED_FILE`] lives.
     state_dir: PathBuf,
     /// Ticks whenever the deny list changes, so a session of a node just
@@ -398,7 +489,7 @@ impl Tailnet {
         if !denied.is_empty() {
             tracing::info!(
                 name: "agent_tailnet_denied",
-                nodes = %denied.join(", "),
+                nodes = %denied.iter().map(DeniedNode::shown).collect::<Vec<_>>().join(", "),
                 "these tailnet nodes are denied"
             );
         }
@@ -441,42 +532,85 @@ impl Tailnet {
     }
 
     /// Whether `node` is on the deny list.
-    #[must_use]
-    pub fn is_denied(&self, node: &str) -> bool {
+    fn is_denied(&self, node: &Node) -> bool {
         self.denied
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .any(|denied| denied == node)
+            .any(|denied| denied.refuses(node))
     }
 
-    /// The nodes the user denied, in the order they were denied.
+    /// The nodes the user denied, in the order they were denied, each as
+    /// `<name> (<StableID>)`.
     #[must_use]
     pub fn denied(&self) -> Vec<String> {
         self.denied
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(DeniedNode::shown)
+            .collect()
     }
 
-    /// Adds `node` to the deny list and writes it; `false` if it was
-    /// there already. [`Tailnet::changes`] then ticks, which is what ends
-    /// that node's open sessions.
+    /// Finds the node named `name` among tailscaled's `status` peers and
+    /// adds its StableID to the deny list, then writes the list. `name`
+    /// is the full MagicDNS name or, if no other node shares it, its first
+    /// label; neither the trailing dot nor case matters. Answers the
+    /// node's full name and whether it was not denied already.
+    /// [`Tailnet::changes`] then ticks, which is what ends that node's
+    /// open sessions (bead mimid-hehk.156).
     ///
     /// # Errors
     ///
-    /// [`TlsError::Write`] if the file cannot be written. The node is
-    /// then not denied at all, rather than denied only until a restart.
-    pub fn deny(&self, node: &str) -> Result<bool, TlsError> {
+    /// [`DenyError::NoSuchNode`] or [`DenyError::Ambiguous`] if `name`
+    /// is not one node's; [`DenyError::Tls`] if tailscaled cannot be
+    /// asked or the file cannot be written. The node is then not denied
+    /// at all, rather than denied only until a restart.
+    pub async fn deny(&self, name: &str) -> Result<(String, bool), DenyError> {
+        let status: Status = fetch(
+            &self.setting.socket,
+            "/localapi/v0/status",
+            MAX_STATUS_ANSWER,
+            STATUS_TIMEOUT,
+        )
+        .await?;
+        let wanted = name.trim_end_matches('.').to_ascii_lowercase();
+        let mut found: Vec<DeniedNode> = Vec::new();
+        for peer in status.peer.values() {
+            let full = peer.dns_name.trim_end_matches('.').to_ascii_lowercase();
+            let label = full.split('.').next().unwrap_or_default();
+            let named =
+                !full.is_empty() && (full == wanted || (!wanted.contains('.') && label == wanted));
+            if named && !peer.id.is_empty() && !found.iter().any(|node| node.id == peer.id) {
+                found.push(DeniedNode {
+                    id: peer.id.clone(),
+                    name: full,
+                });
+            }
+        }
+        let node = match found.len() {
+            0 => return Err(DenyError::NoSuchNode(name.to_owned())),
+            1 => found.remove(0),
+            _ => {
+                return Err(DenyError::Ambiguous {
+                    name: name.to_owned(),
+                    nodes: found
+                        .iter()
+                        .map(|node| node.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            }
+        };
         let mut denied = self
             .denied
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if denied.iter().any(|listed| listed == node) {
-            return Ok(false);
+        if denied.iter().any(|listed| listed.id == node.id) {
+            return Ok((node.name, false));
         }
         let mut wanted = denied.clone();
-        wanted.push(node.to_owned());
+        wanted.push(node.clone());
         if wanted.len() > MAX_DENIED {
             wanted.remove(0);
         }
@@ -486,10 +620,11 @@ impl Tailnet {
         self.changes.send_modify(|count| *count += 1);
         tracing::info!(
             name: "agent_tailnet_deny",
-            node,
+            node = %node.name,
+            id = %node.id,
             "a tailnet node was denied; its sessions close now"
         );
-        Ok(true)
+        Ok((node.name, true))
     }
 
     /// Ticks whenever the deny list changes.
@@ -502,8 +637,9 @@ impl Tailnet {
     fn matches(&self, who: &WhoIs) -> Option<TailnetPeer> {
         let node = who.node.name.trim_end_matches('.').to_owned();
         // A denied node is refused before any rule, the listed ones
-        // included: the user said no to this node by name (§4.6).
-        if !node.is_empty() && self.is_denied(&node) {
+        // included: the user said no to this node, which its StableID
+        // names whatever it is called now (§4.6; bead mimid-hehk.156).
+        if self.is_denied(&who.node) {
             tracing::debug!(node = %node, "a denied tailnet node is refused");
             return None;
         }
@@ -515,7 +651,13 @@ impl Tailnet {
         };
         // The listed ways in, which need no owner and allow a tagged
         // node: the operator named this node or this tag.
-        if !node.is_empty() && self.setting.nodes.contains(&node) {
+        if !node.is_empty()
+            && self
+                .setting
+                .nodes
+                .iter()
+                .any(|listed| listed.trim_end_matches('.').eq_ignore_ascii_case(&node))
+        {
             return peer(&node);
         }
         if let Some(tag) = who
@@ -578,8 +720,9 @@ impl mimid_agent_irc::PeerIdentity for Tailnet {
         self.recheck()
     }
 
-    fn deny(&self, node: &str) -> Result<bool, String> {
-        self.deny(node).map_err(|error| error.to_string())
+    fn deny(&self, node: &str) -> mimid_agent_irc::DenyAnswer<'_> {
+        let node = node.to_owned();
+        Box::pin(async move { self.deny(&node).await.map_err(|error| error.to_string()) })
     }
 
     fn denied(&self) -> Vec<String> {
@@ -591,23 +734,29 @@ impl mimid_agent_irc::PeerIdentity for Tailnet {
     }
 }
 
-/// The denied node names from [`DENIED_FILE`]; empty if it cannot be
-/// read, which includes the first start.
-fn read_denied(state_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(state_dir.join(DENIED_FILE))
-        .map(|text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(str::to_owned)
-                .take(MAX_DENIED)
-                .collect()
+/// The denied nodes from [`DENIED_FILE`]; empty if it cannot be read,
+/// which includes the first start.
+fn read_denied(state_dir: &Path) -> Vec<DeniedNode> {
+    let text = std::fs::read_to_string(state_dir.join(DENIED_FILE)).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| match line.split_once(char::is_whitespace) {
+            Some((id, name)) => DeniedNode {
+                id: id.to_owned(),
+                name: name.trim().to_owned(),
+            },
+            None => DeniedNode {
+                id: String::new(),
+                name: line.to_owned(),
+            },
         })
-        .unwrap_or_default()
+        .take(MAX_DENIED)
+        .collect()
 }
 
 /// Writes `nodes` to [`DENIED_FILE`], mode 0600 as the consent file is.
-fn write_denied(state_dir: &Path, nodes: &[String]) -> Result<(), TlsError> {
+fn write_denied(state_dir: &Path, nodes: &[DeniedNode]) -> Result<(), TlsError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let path = state_dir.join(DENIED_FILE);
@@ -621,7 +770,11 @@ fn write_denied(state_dir: &Path, nodes: &[String]) -> Result<(), TlsError> {
          # real revocation is removing the node in the tailnet.\n",
     );
     for node in nodes {
-        text.push_str(node);
+        if !node.id.is_empty() {
+            text.push_str(&node.id);
+            text.push(' ');
+        }
+        text.push_str(&node.name);
         text.push('\n');
     }
     let mut file = std::fs::OpenOptions::new()
@@ -751,7 +904,9 @@ mod tests {
     #[test]
     fn listed_nodes_and_tags_are_let_in() {
         let setting = TailnetSetting {
-            nodes: vec!["pixel-8.tailnet.ts.net".to_owned()],
+            // Case and the trailing dot do not matter (bead
+            // mimid-hehk.156).
+            nodes: vec!["Pixel-8.tailnet.ts.net.".to_owned()],
             tags: vec!["tag:chat-client".to_owned()],
             ..TailnetSetting::default()
         };
@@ -802,6 +957,43 @@ mod tests {
             ..TailnetSetting::default()
         };
         assert!(too_often.check().is_err());
+        // Bead mimid-hehk.156: a first label alone never matches.
+        let short_node = TailnetSetting {
+            nodes: vec!["pixel-8".to_owned()],
+            ..TailnetSetting::default()
+        };
+        assert!(short_node.check().is_err());
         assert!(TailnetSetting::default().check().is_ok());
+    }
+
+    /// Oracle: bead mimid-hehk.156: a deny list line of one word, as the
+    /// file held before StableIDs were kept, still refuses that name,
+    /// and a `<StableID> <name>` line refuses the StableID under any name.
+    #[test]
+    fn deny_lines_old_and_new_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(DENIED_FILE),
+            "# comment\nold.tailnet.ts.net\nnPIXEL pixel-8.tailnet.ts.net\n",
+        )
+        .unwrap();
+        let tailnet = rules(TailnetSetting::default(), &["alice@github"], "nSELF");
+        *tailnet.denied.lock().unwrap() = read_denied(dir.path());
+        let owned = |name: &str, id: &str| {
+            tailnet.matches(&whois(serde_json::json!({
+                "Node": {"Name": name, "StableID": id},
+                "UserProfile": {"LoginName": "alice@github"},
+            })))
+        };
+        assert_eq!(owned("old.tailnet.ts.net.", "nOLD"), None);
+        assert_eq!(owned("renamed.tailnet.ts.net.", "nPIXEL"), None);
+        assert!(owned("pixel-8.tailnet.ts.net.", "nOTHER").is_some());
+        assert_eq!(
+            tailnet.denied(),
+            [
+                "old.tailnet.ts.net (by name only)",
+                "pixel-8.tailnet.ts.net (nPIXEL)"
+            ]
+        );
     }
 }

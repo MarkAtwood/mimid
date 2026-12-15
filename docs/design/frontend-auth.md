@@ -855,7 +855,8 @@ The three exclusions:
 identity = true                   # off by default
 owners = ["alice@github"]         # Tailscale login names; default: the
                                   # owner of the agent's own node
-nodes = []                        # extra node names, e.g. "pixel-8"
+nodes = []                        # extra full MagicDNS names, e.g.
+                                  # "pixel-8.tailnet.ts.net"
 tags = []                         # extra ACL tags, e.g. "tag:chat-client"
 socket = "/var/run/tailscale/tailscaled.sock"
 recheck_s = 300                   # re-ask WhoIs for open connections
@@ -886,7 +887,8 @@ credential. Every `recheck_s` seconds (INVENTED: 300) the agent asks
 WhoIs again for each such connection and closes it if the node no
 longer matches (removed from the tailnet, key expired, tag removed).
 `/msg *mimid tailnet` lists the matched nodes with their open sessions;
-`/msg *mimid tailnet deny <node>` adds a node to a deny list kept in the
+`/msg *mimid tailnet deny <node>` adds a node, by its StableID, which a
+rename does not change (bead mimid-hehk.156), to a deny list kept in the
 agent's database, closes its sessions and deletes its Matrix devices
 (INVENTED). The real revocation is removing the node in the tailnet
 admin console.

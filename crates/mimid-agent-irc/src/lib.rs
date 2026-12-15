@@ -403,16 +403,18 @@ pub trait PeerIdentity: std::fmt::Debug + Send + Sync {
     /// node removed from the tailnet loses its sessions (§4.6).
     fn recheck(&self) -> Duration;
 
-    /// Refuses `node` from now on, and says whether it was not refused
-    /// already. Its open sessions close, because [`PeerIdentity::changes`]
-    /// ticks and [`PeerIdentity::identify`] then answers `None` for it
-    /// (§4.6, `/msg *mimid tailnet deny`).
+    /// Refuses the node `node` names from now on, and answers its full
+    /// name and whether it was not refused already. Its open sessions
+    /// close, because [`PeerIdentity::changes`] ticks and
+    /// [`PeerIdentity::identify`] then answers `None` for it (§4.6,
+    /// `/msg *mimid tailnet deny`).
     ///
     /// # Errors
     ///
-    /// Whatever the daemon could not do, as a line to show the user; the
-    /// node is then not refused at all.
-    fn deny(&self, node: &str) -> Result<bool, String>;
+    /// Whatever the daemon could not do, a name that is no one node's
+    /// included, as a line to show the user; the node is then not
+    /// refused at all.
+    fn deny(&self, node: &str) -> DenyAnswer<'_>;
 
     /// The nodes refused so far, for `/msg *mimid tailnet`.
     fn denied(&self) -> Vec<String>;
@@ -421,6 +423,12 @@ pub trait PeerIdentity: std::fmt::Debug + Send + Sync {
     /// just refused ends at once rather than at the next recheck.
     fn changes(&self) -> tokio::sync::watch::Receiver<u64>;
 }
+
+/// What [`PeerIdentity::deny`] answers, once tailscaled has been asked:
+/// the node's full name and whether it was not refused already, or a line
+/// saying why nothing was refused.
+pub type DenyAnswer<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<(String, bool), String>> + Send + 'a>>;
 
 /// A peer [`PeerIdentity`] let in: what is logged and shown.
 #[derive(Debug, Clone, PartialEq, Eq)]

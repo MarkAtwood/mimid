@@ -86,8 +86,8 @@ impl PeerIdentity for AgentTailnet {
         self.recheck
     }
 
-    fn deny(&self, _node: &str) -> Result<bool, String> {
-        Err(DENY_AT_THE_AGENT.to_owned())
+    fn deny(&self, _node: &str) -> mimid_agent_irc::DenyAnswer<'_> {
+        Box::pin(std::future::ready(Err(DENY_AT_THE_AGENT.to_owned())))
     }
 
     fn denied(&self) -> Vec<String> {

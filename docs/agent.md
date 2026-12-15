@@ -328,7 +328,7 @@ Tailnet identity: a connection from a Tailscale node this agent recognises needs
 |---|---|---|---|
 | `identity` | boolean | `false` | Whether a matching node may register with no credential. |
 | `owners` | list of Tailscale login names | the owner of this node | Whose own devices are let in. Read from tailscaled at start when left empty. |
-| `nodes` | list of node names | `[]` | Extra nodes let in whoever owns them, e.g. `pixel-8.tailnet.ts.net`. |
+| `nodes` | list of full MagicDNS names | `[]` | Extra nodes let in whoever owns them, e.g. `pixel-8.tailnet.ts.net`; case and a trailing dot do not matter, and a name with no dot is refused at start. This matches by name: a node renamed to an entry is let in, and a node's name follows its host name unless an admin fixed it in the console. |
 | `tags` | list of ACL tags | `[]` | Extra tags let in, e.g. `tag:chat-client`. Each must start with `tag:`. |
 | `socket` | path | `/var/run/tailscale/tailscaled.sock` | tailscaled's LocalAPI socket. |
 | `recheck_s` | integer, at least 10 | `300` | How often an open session's node is checked again. |
@@ -337,7 +337,7 @@ A node is let in when its user's login name is in `owners` **and** it is not tag
 
 Anything else falls back to the password rules, including tailscaled not answering: a failed lookup never lets a connection in. On IRC a matched client is not told `soju.im/account-required`, so Goguma labels its password field optional; any password it does send is accepted and decides nothing.
 
-`/msg *mimid tailnet` says what matched for this connection, then lists every node with a connection open and the sessions from it, and the nodes denied. `/msg *mimid tailnet deny <node>` refuses a node from now on and closes its sessions at once; the list is kept in `tailnet-denied` in the state directory, so it survives a restart, and the only way to undo a denial is to edit that file — an undeny typed from a client the denied node might be holding would be a way back in.
+`/msg *mimid tailnet` says what matched for this connection, then lists every node with a connection open and the sessions from it, and the nodes denied. `/msg *mimid tailnet deny <node>` refuses a node from now on and closes its sessions at once. `<node>` is the node's full MagicDNS name or, if no other node shares it, its first label (`pixel-8`); the agent looks it up in tailscaled's `status`, which knows nodes that are offline too, refuses a name that is no one node's, and answers with the full name of the node it denied. What it keeps is the node's StableID, so renaming the device does not let it back in. The list is kept in `tailnet-denied` in the state directory as `<StableID> <name>` lines, so it survives a restart. The only way to undo a denial is to edit that file — an undeny typed from a client the denied node might be holding would be a way back in. `tailnet deny` asks for the whole `status`, so on a tailnet too large for it (see `owners`) it fails and says so; remove the node in the admin console instead.
 
 The agent reads tailscaled's `status` at start and refuses to start if it cannot — serving the password rules while you believe otherwise would be worse. It also refuses if this node is tagged and `owners` is empty (a tagged node has no owner to default to), so set `owners` on a tagged host.
 
