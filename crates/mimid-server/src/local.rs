@@ -668,7 +668,11 @@ async fn dump_table(
 /// or another user cannot get back the contents of. What is never
 /// recorded is the statement itself: the operator may have typed a
 /// verifier or a key into it, and a log is no place for one. So the
-/// event says what it touched and not what it said.
+/// event says what it touched and not what it said: the statement runs
+/// with sqlx's statement logging off
+/// ([`crate::store::Store::run_statement`]), and a failure is logged by
+/// its SQLite code while its message, which may quote the statement,
+/// goes to the caller as `detail` (bead mimid-hehk.80).
 async fn danger_sql(State(state): State<LocalState>, body: Json<DangerSql>) -> Response {
     let Json(DangerSql { statement }) = body;
     let warnings = crate::store::dump::invariants(&statement);
@@ -680,7 +684,36 @@ async fn danger_sql(State(state): State<LocalState>, body: Json<DangerSql>) -> R
             "warnings": warnings,
         }))
         .into_response(),
-        Err(error) => store_failure("run a statement", &error),
+        Err(error) => {
+            // SQLite's message for a statement it refuses quotes the token
+            // it stopped at, which may be the very literal that holds the
+            // secret, so a database error is logged by its code alone and
+            // its text goes only to the operator who typed the statement
+            // (bead mimid-hehk.80).
+            let detail = crate::stream::error_chain(&error);
+            if let HubError::Store(crate::store::StoreError::Sqlx(sqlx::Error::Database(db))) =
+                &error
+            {
+                tracing::error!(
+                    name: "local_store_failed",
+                    what = "run a statement",
+                    sqlite_code = db.code().as_deref(),
+                    "local control call failed"
+                );
+            } else {
+                tracing::error!(
+                    name: "local_store_failed",
+                    what = "run a statement",
+                    error = &error as &dyn std::error::Error,
+                    "local control call failed"
+                );
+            }
+            problem_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal-error",
+                &[("detail", detail.into())],
+            )
+        }
     }
 }
 
