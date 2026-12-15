@@ -1,2 +1,3 @@
 {"id":"01a26666-15de-7611-8cf0-8f8564bff5ab","issue_id":"mimid-hehk.88","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:38:16.030398583Z"}
 {"id":"01a26666-15e1-77cb-8920-40d153d04b8e","issue_id":"mimid-hehk.88","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:38:16.033511572Z"}
+{"id":"01a27110-7f85-7c81-b955-d046f0211995","issue_id":"mimid-hehk.88","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Worth-defending record, kept as a closed decision under mimid-1wgh (Mark 2026-12-13): read before simplifying this part.","created_at":"2026-12-13T20:20:36.357821115Z"}

@@ -2,13 +2,14 @@
   "id": "mimid-hehk.176",
   "title": "agent store publish_some: each failed KeyPackage publish leaves private keys behind, one set per sync",
   "description": "**Where:** crates/mimid-agent-store/src/runner.rs `publish_some` (493-539); crates/mimid-agent-core/src/agent.rs `mint_key_packages`, `publish_key_packages` (2797-2837).\n\n**Trigger:** a server that keeps refusing or failing PublishKeyPackage while the agent is short of its target, for example because of a rate limit, or a credential the hello did not rule out.\n\n**What goes wrong:** minting writes the KeyPackage's private keys to the database. When the publish fails nothing deletes them or sends that KeyPackage later. The top-up runs after every sync with no backoff, so a lasting failure adds one set of private keys per sync. The comment says \"at most one\" without saying that it is one for each pass. It is the same shape as the group leaked by each failed Room/create.\n\n**What I checked:** nothing in mimi-mls or the agent deletes a KeyPackage that was not used. `mint_key_packages` is stopped only before the provider is first reached and by the hello's credential types.\n\n**Suggested fix:** delete the KeyPackage when the outcome is Refused; otherwise keep the minted bytes and publish the same ones at the next pass.\n\n**Confidence:** high on the mechanism; medium on how often it lasts.\n",
+  "notes": "An interrupted agent drafted a fix inside the hehk158 worktree, unreviewed: Agent::key_package_not_published (delete keys on a refused first send, keep and resend on Unknown outcome), called from publish_key_packages and runner publish_some, lib.rs Limitations entry, and tests/key_packages_unpublished.rs (stand-in provider; adds tokio-tungstenite and futures-util dev-deps to mimid-agent-store). Saved in git stash commit cfc59385215deb107fdcdcc55a077d06874910c7; not committed anywhere.",
   "status": "open",
   "priority": 2,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:41:08.935714036Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:41:08.935714036Z",
+  "updated_at": "2026-12-15T16:23:04.062153343Z",
   "labels": [
     "review",
     "correctness"

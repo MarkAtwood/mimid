@@ -1,3 +1,4 @@
 {"id":"01a26665-600e-7b3c-93c3-820a2a4db3b6","issue_id":"mimid-hehk.35","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:37:29.486737207Z"}
 {"id":"01a26665-6013-7220-9137-0b128c015e4c","issue_id":"mimid-hehk.35","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:37:29.491141123Z"}
 {"id":"01a26665-601b-7824-8a87-f1e87655d739","issue_id":"mimid-hehk.35","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: risk","created_at":"2026-12-11T18:37:29.499533961Z"}
+{"id":"01a27a6c-e6d5-743f-88c6-64dd1e524c5a","issue_id":"mimid-hehk.35","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Done in P3 batch A, commit ac10694a (umask 077 in people.sh).","created_at":"2026-12-15T15:58:07.061279082Z"}

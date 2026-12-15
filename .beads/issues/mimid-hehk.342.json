@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.342",
+  "title": "follower catch-up probe: skip rooms with no current local member; stop a hub's sweep after repeated Rejected (503) answers",
+  "description": "From mimid-hehk.50 (per-hub concurrent sweeps, a hub skipped for the round after a no-answer). Left out there: the bead's suggestion to probe only rooms that still have a local member, and stopping a sweep when a hub answers 503 for every room (fast, so it costs no timeout, but it is wasted requests).",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T04:39:54.270458926Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T04:39:54.270458926Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.342",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T04:39:57.012610728Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

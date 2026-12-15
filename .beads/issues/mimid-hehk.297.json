@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.297",
+  "title": "agent-store: lifted bans of left rooms and the paused self-state queue never end",
+  "description": "From audit mimid-hehk.282 (half-done records). (1) Leaving a room (crates/mimid-agent-store/src/state.rs:520-533) drops pending attachments, reads and tombstones but not lifted_bans; a queued unban's kept record is cleared only by that room's ban mirror (sync/bans.rs:127), which never runs again for a left room, so it stays for ever and is rewritten at every save (db.rs:358). Queued edits/reactions end only on a sent/unsent event, so they are orphaned if hehk.272 drops a left room's outbox without an unsent event. Proposed: drop both when the room is removed. (2) While the self room is paused, self_state/queue.rs:409-411 returns before coalescing (:414-417); new ops (:359) and the read timer (read_timer.rs:265-269) keep adding, so each read adds a message, the whole queue is rewritten each save, and the pause has no end of its own. Proposed: coalesce when an op is added, before the pause check.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:14.157055904Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:36:14.157055904Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.297",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:15.452041945Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

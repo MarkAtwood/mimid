@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.290",
+  "title": "agent-core fingerprint cache: CAPACITY 1024 is process-wide but sized for one user's contacts",
+  "description": "From audit mimid-hehk.282 (tenant fairness). crates/mimid-agent-core/src/fingerprint/cache.rs:36 CAPACITY = 1024 'room for a few hundred contacts' (decision mimid-1wgh.219), shared by every user of a multi-user agent. Fails: one user's contacts evict the others' entries; each miss costs ITERATIONS = 5200 SHA-512 rounds (fingerprint.rs:70). Proposed: scale the capacity with the users running (users x per-user share), or give each user its own cache.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:35:59.873038218Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:35:59.873038218Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.290",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:01.49183618Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

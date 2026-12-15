@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.281",
+  "title": "test hang: mimid-agent-core retention a_room_that_refuses_the_rejoin_is_left_for_a_new_invite (futex wait in look_again under load)",
+  "description": "Seen 2026-12-12 in the hehk.277 full check run 1 (machine load average over 30): the test sat in a futex wait at ~1% CPU after logging 'waiting for bob to be told he is out of \u003croom\u003e' in common::look_again; killed after two SLOW periods. Passed 3/3 alone (~0.5 s) and on the rerun. Log: scratchpad hang-retention-rejoin.log (copied from hehk277-checks-run1-hang.log). Likely a lost wake under load, in the test loop or the agent's stream wake. Reproduce with many parallel copies (as mimid-hehk.268/.273 did), decide product or test, fix.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T01:56:01.883916751Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:26:18.472253641Z",
+  "closed_at": "2026-12-13T02:26:18.472253641Z",
+  "close_reason": "Done: test race, not product. by_hand helpers in retention.rs and rejoin_refused.rs now wait for the hub's fanout to drain (Server::drained) before deleting events; 0 hangs in 1,200 stressed copies, 2-4% before.",
+  "labels": [
+    "test",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.281",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T01:56:01.963694577Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

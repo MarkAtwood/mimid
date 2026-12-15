@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.383",
+  "title": "didwebvh -01 §5.2: which updateKeys elements count as 'a multikey-encoded public key'",
+  "description": "Draft: draft-atwood-mls-didwebvh-credential-01 §5.2 (did:webvh Profile, Parameters): 'An entry whose updateKeys contains an element that is not a multikey-encoded public key MUST be rejected: such an element can authorize nothing, and a log whose update keys are all malformed can never be updated again.'\n\nReadings: (1) any public-key multikey: z + base58btc of a public-key multicodec varint and a key of that type's length; (2) Ed25519 only (ed25519-pub 0xed, 32 bytes), the only key type eddsa-jcs-2022 can verify; (3) format only: well-formed multibase base58btc, multicodec not checked.\n\nChosen: (1), any public-key multikey (Mark, 2026-12-14). Accepted multicodecs are the multicodec table rows tagged key whose name ends in -pub (multiformats/multicodec table.csv at f1592100), each with its fixed key length where the type has one. Key bytes are not checked to be a valid point or key. Text over 4,096 digits is refused per §5.2 Lengths.\n\nWhy: the text says 'public key', not 'Ed25519 key', and did:webvh v1.0 allows other cryptosuites; Ed25519-only would reject logs a future suite can use. Format-only would accept a hash or private-key multicodec, which authorizes nothing, the harm the rule names. Implemented in mls-didwebvh keys::is_public_key_multikey, refused as LogError::UpdateKey (bead mimid-hehk.347).",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T20:06:11.329325775Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T20:06:11.996656609Z",
+  "closed_at": "2026-12-14T20:06:11.996656609Z",
+  "close_reason": "Decided by Mark 2026-12-14",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.383",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-14T20:06:11.482068566Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

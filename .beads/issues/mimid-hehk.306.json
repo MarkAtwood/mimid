@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.306",
+  "title": "server: blob quota fixed at 512 MiB and 4096 blobs per account, with no total against the disk",
+  "description": "From audit mimid-hehk.282 (computed limits). crates/mimid-server/src/store/blobs.rs:92, :96 set per-account quotas; accounts x 512 MiB is unrelated to the host's disk. Fails: enough accounts filling their quota fill the disk shared with the store. Proposed: each quota is the smaller of the configured value and free space / accounts, rechecked by the blob sweep. Low urgency: the operator creates accounts.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:56.611240426Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:36:56.611240426Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.306",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:57.779970929Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

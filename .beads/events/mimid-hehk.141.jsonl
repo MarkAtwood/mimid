@@ -3,3 +3,4 @@
 {"id":"01a26668-447b-71b0-ab17-4a77535b04a7","issue_id":"mimid-hehk.141","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: rust-standards","created_at":"2026-12-11T18:40:39.035112089Z"}
 {"id":"01a26668-447d-76e1-a8ba-37bb7745ca0a","issue_id":"mimid-hehk.141","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: docs","created_at":"2026-12-11T18:40:39.03745385Z"}
 {"id":"01a26668-4482-7366-b5af-9788250afcc8","issue_id":"mimid-hehk.141","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:40:39.042224525Z"}
+{"id":"01a275f4-6331-7709-a79f-b21185e4890e","issue_id":"mimid-hehk.141","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Done in P3 batch B, merge 8941cca6.","created_at":"2026-12-14T19:08:00.177461966Z"}

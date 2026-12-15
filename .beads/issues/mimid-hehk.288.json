@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.288",
+  "title": "agent front-end socket: a BlobPut left open keeps up to 16 MiB in memory until the connection ends",
+  "description": "From audit mimid-hehk.282 (half-done records). crates/mimid-agent/src/frontend_socket/request.rs:167-170, :1721-1760: Uploads.open keeps every BlobPut chunk in memory until the last chunk; only the connection closing ends an open upload (SCRAM sessions by contrast expire, SCRAM_SESSION_LIFETIME :1147). Fails: a front end that abandons uploads part way pins 4 x 16 MiB per connection, up to 8 connections (512 MiB), for the connection's life. Proposed: expire an upload after an idle time computed from its declared size and a floor rate, as SCRAM sessions expire; or spool chunks to disk.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:35:24.09815115Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:35:24.09815115Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.288",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:35:24.247783815Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

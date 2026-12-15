@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.326",
+  "title": "service command push: list and drop subscriptions by a short stable ID, not position (Mark 2026-12-13)",
+  "description": "Mark 2026-12-13, amending mimid-hehk.254 (commit 593ee3d8): 'push' lists Web Push subscriptions numbered by position and 'push drop \u003cn\u003e' drops by position, so a re-registration between the two commands can shift the list and drop the wrong device. Show a short stable ID per subscription (derived from the subscription's stored id) and drop by that ID, in both IRC's *mimid and the JMAP system Chat (shared service parser, decision mimid-1wgh.220). Update docs/agent.md and the tests.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T16:52:16.860388156Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T16:52:16.860388156Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.326",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T16:52:19.261079353Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

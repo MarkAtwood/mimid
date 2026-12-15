@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.314",
+  "title": "Decide: should a fresh send queue behind a room's held outbox entries (decision mimid-1wgh.349)?",
+  "description": "From mimid-hehk.310. Agent::send_content sends a new message at once even when earlier entries of the same room (an edit, reaction, retraction) are held in the outbox after a failed send. So a user's later message can reach peers before their earlier queued edit or retraction. Decision mimid-1wgh.349 says a stuck entry 'blocks only its own room's later entries'. Question: does that cover a fresh send (it would queue behind the held entries, preserving the user's order), or only later outbox entries? MLS is not broken either way; this is user-visible ordering.",
+  "notes": "Mark 2026-12-13: option A. A fresh send in a room queues behind that room's held outbox entries (the user's order is preserved); other rooms unaffected. Amend decision mimid-1wgh.349 to say a fresh send counts as a later entry.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T08:04:04.113892407Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T09:00:48.264740727Z",
+  "closed_at": "2026-12-13T09:00:48.264740727Z",
+  "close_reason": "Done per Mark 2026-12-13 (option A): a fresh send or proposal in a room with a held outbox entry is written behind it and reported queued (cause HeldBehind), sent with the same bytes after it; other rooms send at once. Decision mimid-1wgh.349 amended.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.314",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T08:04:04.278295097Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

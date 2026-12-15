@@ -1,0 +1,35 @@
+{
+  "id": "mimid-hehk.312",
+  "title": "server: expired KeyPackages count toward maxKeyPackages and are never deleted",
+  "description": "Found checking the audit's unsure note for mimid-hehk.285. crates/mimid-server/src/store/key_packages.rs:219-231 counts every key_package row of the user against max_key_packages, expired ones included, and nothing deletes a row past its not_after (claim_key_packages only skips them, not_after \u003e= now). key_packages_of_user, which ListKeyPackages answers from (follower/key_packages.rs list_key_packages), lists expired ones too. Fails: an agent whose KeyPackages all outlive their lifetime (84 days, OpenMLS default) without being claimed sees them all as still outstanding in the list (Agent::apply_key_package_list keeps what the list names), so it publishes none, and peers can no longer add the user, since claim skips the expired ones. Were it to publish anyway, KeyPackage/set answers OverQuota until the user deletes them by hand. Also violates AGENTS.md 'nothing half-done may pile up'. Suggested fix: delete expired rows (or leave them out of the count and the list) at insert and list time, recording each deletion in key_package_change so the KeyPackage state moves and the agent is told (Changed KeyPackage). Server-side only; the agent's own private keys are deleted by mimid-hehk.285.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T08:01:18.822281565Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T12:46:05.057194039Z",
+  "closed_at": "2026-12-13T12:46:05.057194039Z",
+  "close_reason": "Done: expired KeyPackages (not_after \u003c now) do not count toward maxKeyPackages, are not listed, are deleted at publish and by the hourly sweep (which tells the account so its agent tops up); idle-unbind rule unchanged via last_active_ms. Renewal before expiry filed as mimid-hehk.320.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.312",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T08:01:18.916410205Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-hehk.312",
+      "depends_on_id": "mimid-hehk.285",
+      "type": "discovered-from",
+      "created_at": "2026-12-13T08:01:19.004273078Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

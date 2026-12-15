@@ -2,16 +2,18 @@
   "id": "mimid-hehk.253",
   "title": "mimid-agent-store: a received text has no length bound, so each peer message can hold up to 4 MiB in the agent's memory",
   "description": "**Found while fixing** mimid-hehk.104 (the IRC render amplifier, now capped at render::MAX_MESSAGE_LINES).\n\n**Where.** crates/mimid-agent-store/src/sync.rs and content.rs keep a received message's text whole in the record (Store::state().messages, in memory and in mimid.sqlite). mimid_agent_core::MAX_TEXT_LEN (16 KiB) is checked only on send (action.rs send_message); on receive the only bound is the hub's 4 MiB request body (mimid-server http.rs MAX_BODY_LEN).\n\n**What goes wrong.** Not an amplifier (1:1 with what the hub accepted), but a member of a shared room can grow every recipient agent's in-memory state by up to 4 MiB per message, and every front end reads it whole: JMAP gets it as is, CHATHISTORY reads the room's records whole, and out of process the 1 MiB frame limit turns it into a too-large stub. The agent holds every user's MLS state, so memory spent here is shared.\n\n**Question for Mark.** Whether to bound received text in the store (e.g. refuse or truncate past MAX_TEXT_LEN or a larger receive limit, with a notice), which is a fidelity trade against implementing the drafts as written (mimi-content-10 sets no text length). Not done in mimid-hehk.104, which stays at IRC render.\n\n**Related.** A CHATHISTORY page is now bounded at MAX_HISTORY_PAGE x (MAX_MESSAGE_LINES + 1) = 101 000 lines, about 50 MB queued before any is written; a per-page line or octet budget would be the IRC-side follow-on if that matters.",
-  "status": "open",
+  "notes": "Mark 2026-12-12: a named receive limit of 256 KiB on a received message's text (INVENTED, NOT FROM SPEC; mimi-content-10 sets none; needs a decision bead citing it). Past it the message is stored as a stub saying a message of N KiB was too long to show, with a notice (Event::Problem); never truncated (a cut message could read as something its sender never said). The send cap MAX_TEXT_LEN (16 KiB) is unchanged.",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-12T04:26:58.577202174Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-12T04:26:58.577202174Z",
+  "updated_at": "2026-12-13T05:02:22.714179904Z",
+  "closed_at": "2026-12-13T05:02:22.714179904Z",
+  "close_reason": "Done per decision mimid-1wgh.381: a received text past MAX_RECEIVED_TEXT_LEN (256 KiB) is stored as a stub (Message::withheld = size) with one TextTooLong notice; edits likewise; never truncated. Follow-ups mimid-hehk.308 (bound at decode), .309 (front ends render withheld).",
   "labels": [
-    "review",
-    "human"
+    "review"
   ],
   "dependencies": [
     {

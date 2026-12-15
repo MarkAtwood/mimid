@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.324",
+  "title": "agent: invite eviction's 'contact' = anyone ever shared a room with (Mark 2026-12-13)",
+  "description": "Mark 2026-12-13, amending the reading built in mimid-hehk.318 (commit c5c3f6ce, Agent::evict_invite / staged_inviter, contact = in a participant list of a room this device is in now). New reading: a contact is anyone the user has ever shared a room with. The store's Person records (mimid-agent-store) hold every user seen; pass that set (or a membership predicate) down to agent-core for eviction, since agent-core has no contact list. Someone who has left a room stays a contact. Update docs (agent-frontends.md invites paragraph, lib.rs Limitations) and the tests (an inviter who left the shared room is still protected).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T16:35:40.987736131Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T21:22:26.529014621Z",
+  "closed_at": "2026-12-13T21:22:26.529014621Z",
+  "close_reason": "Done per Mark 2026-12-13: invite eviction counts as contacts everyone with a non-blocked Person record (kept after a room is left, pruned by forget_person), passed to agent-core by Store::sync via Agent::set_contacts; no new table.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.324",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T16:35:43.517790015Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

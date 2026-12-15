@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.350",
+  "title": "Move the crate-pkix pin past 1a02f504 once pkix-dane is written; replace dane.rs matches()/TlsaRecord",
+  "description": "From P3 batch C (.230 item 3): mimid-server provider_auth/dane.rs waits on crate-pkix pkix-dane, a 40-line stub at the pinned 1a02f504. No newer revision is in the local cargo git db.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T20:51:11.100028966Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T20:51:11.100028966Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.350",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T20:51:11.199302381Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

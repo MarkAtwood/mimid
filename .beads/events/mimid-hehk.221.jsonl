@@ -2,3 +2,4 @@
 {"id":"01a26669-5ad4-7124-aa6c-85ae57892bff","issue_id":"mimid-hehk.221","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:41:50.292075815Z"}
 {"id":"01a26669-5ad8-735d-ba30-f0b3a8dbaaeb","issue_id":"mimid-hehk.221","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: docs","created_at":"2026-12-11T18:41:50.296221098Z"}
 {"id":"01a26669-5adc-745e-8669-2b7a707b0ad2","issue_id":"mimid-hehk.221","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: maintainer-burden","created_at":"2026-12-11T18:41:50.300287477Z"}
+{"id":"01a27652-d8ba-7c42-b729-cce364f65082","issue_id":"mimid-hehk.221","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Done in P3 batch C, merge a5371f88.","created_at":"2026-12-14T20:51:10.650804435Z"}

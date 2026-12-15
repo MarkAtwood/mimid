@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.292",
+  "title": "agent blobs: one user's uploads fill the shared unreferenced quota and refuse every user's uploads for an hour",
+  "description": "From audit mimid-hehk.282 (tenant fairness). crates/mimid-agent-store/src/blobs.rs:82-86: the unreferenced quota (256 MiB or 256 files) covers the whole shared blob directory; blobs.rs:470-478 never makes room by deleting a blob younger than an hour, so the upload is refused (mimid-agent http.rs:1640-1645). Fails: one user's 256 small or 16 large uploads in an hour make every other user's JMAP upload 403 for up to an hour. Proposed: a per-user share counted from the uploads each store already records, with the total computed as running users x twice one Message's worth (decision mimid-1wgh.68's reasoning). docs/design/multi-user-agent.md §7 says there are no per-user limits but connections and names this as the next step, so the design changes: human.",
+  "notes": "Mark 2026-12-12: option A. Per-user share of unreferenced uploads, computed while running: total = running users x twice one Message's worth (decision mimid-1wgh.68's reasoning); each user capped at their own share, counted from the uploads each store records. Update docs/design/multi-user-agent.md §7.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:04.642714155Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T16:22:12.475195392Z",
+  "closed_at": "2026-12-13T16:22:12.475195392Z",
+  "close_reason": "Done per Mark option A: each user has their own unreferenced-upload share (defaults 256 MiB / 256 files); the directory total = share x running users; every upload path goes through Store::put_blob.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.292",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:05.040190013Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

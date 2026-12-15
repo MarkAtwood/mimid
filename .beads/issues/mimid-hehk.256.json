@@ -2,13 +2,15 @@
   "id": "mimid-hehk.256",
   "title": "Approve amendment to decision mimid-1wgh.37.104.10 (unfillable gaps, from hehk.48)",
   "description": "Commit c4eb785d (mimid-hehk.48) changed how decision mimid-1wgh.37.104.10 is carried out. Mark: approve this amendment, append it to the decision, or ask for the hole's position to be stored (a migration adding two columns) instead.\n\nOpen question: after a loss the store no longer says where the hole is; the operator follower view shows gapFrom null and only the catch_up_gap_unfillable log line carries lost_from/lost_to. Decision .10 had kept the position for operators.\n\nProposed amendment (append to mimid-1wgh.37.104.10):\n\n\u003e Amended 2026-12-12 (bead mimid-hehk.48): the rule stands (a range the hub has dropped is never asked for again); the mechanism changes. Keeping the dropped range as the room's gap_from turned catch-up off for the room for every later loss: note_position records no gap while one is recorded, and the probe skipped the room. Now, on outOfWindow, the follower counts the lost range once in gone and moves gap_from past it in the same write: it clears it, or sets it to the answer's oldest_held when the hub still holds part of the gap, which the same fill then asks for. gap_unfillable stays set, until the last local member leaves, as \"this room has lost fanout\", and is no longer read before asking. The hole's position is no longer stored. The catch_up_gap_unfillable log line carries lost_from and lost_to, which reverses the reason reading 2 was rejected (\"nothing else keeps it\"): one stored gap_from could only ever hold the first hole, and holding it is what disabled recovery.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-12T09:15:17.884503786Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-12T09:15:17.884503786Z",
+  "updated_at": "2026-12-12T16:32:02.240753502Z",
+  "closed_at": "2026-12-12T16:32:02.240753502Z",
+  "close_reason": "Mark approved 2026-12-12: log only; amendment appended to decision mimid-1wgh.37.104.10.",
   "labels": [
     "human",
     "review"

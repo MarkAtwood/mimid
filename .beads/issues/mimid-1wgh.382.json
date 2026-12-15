@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.382",
+  "title": "Front-end protocol v2: CredentialActive {credential} -\u003e bool, so an out-of-process front end learns of revocations made while it was away",
+  "description": "INVENTED, NOT FROM SPEC. Decided by Mark 2026-12-12 in bead mimid-hehk.255 (option A), beside the front-end protocol decisions mimid-1wgh.261 to mimid-1wgh.272; written up in docs/design/agent-frontend-protocol.md §4.1, §4.3, §4.4, §4.5 and §4.6.\n\nWhy: an out-of-process front end (mimid-irc) knows a credential is revoked only from the CredentialRevoked frames the agent pushes, and the agent pushes those only for credentials the connection was told of (§4.5). A credential revoked while the front end was stopped or disconnected, or one a user logged in with in an earlier run, was taken as active, so a Web Push subscription registered with it kept getting pushes (RFC 8620 §7.2: \"Should these credentials expire or be revoked, the push subscription MUST be destroyed\").\n\n1. The request. CredentialActive = {t: \"CredentialActive\", credential: int, req}. `credential` is a credential's id as Login's or ScramFinish's answer gave it (Credential.id, an int: the agent token's is negative). Never a secret or a name.\n\n2. The answer. Answer.result is a bool: true if the credential is active (an unrevoked app password of the connection's user, that user enabled, or the current agent token), false otherwise. An id that was never issued, was deleted after its 30 days, or belongs to another user is false, not notFound, so the answer says nothing of another user's credentials. A true answer adds the credential to those the connection was told of, so its revocation while the connection lasts is pushed as CredentialRevoked; that set is bounded by the user's active credentials (credentials::MAX_ACTIVE plus the token), so no new limit.\n\n3. Errors. badMessage, and the connection dropped, for a malformed request (no credential, not an integer, outside i64) or for CredentialActive on a connection whose hello said version 1 (no message of that version, §4.1). rateLimited past MAX_OUTSTANDING, as every request. No other.\n\n4. The version. It is a new member of a closed set (the request types), so a new v (§4.1, §4.3): VERSION 2. OLDEST_VERSION 1 is still spoken. Both hellos accept v 1 or 2; the agent answers AgentHello with the v the front end said, and a connection speaks that version. A front end that says 2 and is answered unsupportedVersion (an agent of version 1) connects again saying 1 and goes without CredentialActive: mimid-frontend-client logs that once per client (frontend_client_old_agent) and Client::credential_active answers None. The C library (clients/c) decodes both versions and CredentialActive, as the Rust codec does; its own connection still says version 1, since it sends no CredentialActive and so needs no fallback.\n\n5. The use. mimid-irc's Web Push (mimid-agent-irc webpush, out of process) asks CredentialActive for the credential of every stored push subscription at each connection to the agent (the first and every reconnection), before it pushes anything on that connection, and drops the subscriptions of a credential not active; then it relies on CredentialRevoked as before. Against an agent of version 1 it keeps the old behaviour.\n\nRejected: (B) the hello carrying the ids revoked since a point (a revocation history the agent would have to keep, and a point the front end would have to keep); (C) leaving the gap documented.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T05:07:17.887732851Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T05:07:22.726394917Z",
+  "closed_at": "2026-12-13T05:07:22.726394917Z",
+  "close_reason": "Decided by Mark 2026-12-12 (bead mimid-hehk.255 notes, option A).",
+  "labels": [
+    "INVENTED NOT FROM SPEC"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.382",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-13T05:07:18.036090965Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

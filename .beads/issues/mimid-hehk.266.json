@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.266",
+  "title": "agent users: show users not running in users list; a failed enable keeps the row; WrongUser at start leaves only that user out",
+  "description": "Mark decided 2026-12-12 (mimid-hehk.263), after fix .101 (commit da2ea7fa):\n(a) users list shows which users the running daemon is not serving (Daemon::not_started and any later failure): a new operator status request on the plain loopback users endpoint (same guard as POST /mimid/users/*: operator token, operator_guard), which the admin CLI's users list asks when the daemon is reachable; offline it shows the table as today.\n(b) A users enable whose start fails leaves the row as it was: an already-enabled user stays enabled, a disabled one stays disabled (today it marks the user disabled).\n(c) WrongUser at start (hub says a token belongs to another user) is per-user like any other start failure: that user is left out, logged and reported as not running, and the rest start. This reverses the rule in docs/design/multi-user-agent.md §5 (update it, and the daemon rustdoc/Limitations). Security check: the left-out user's routes must serve nothing, and the WrongUser's identity must not be adopted for anyone.\nTests for each.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T16:40:21.238251124Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T18:40:06.804555755Z",
+  "closed_at": "2026-12-12T18:40:06.804555755Z",
+  "close_reason": "Done (merged on main, per Mark's decision on .263): GET /mimid/users/status and users list show users not running; a failed enable keeps the row; WrongUser at start is per-user; failed enable/add log agent_user_not_started.",
+  "labels": [
+    "correctness",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.266",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T16:40:21.389248975Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

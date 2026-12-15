@@ -2,13 +2,15 @@
   "id": "mimid-hehk.36",
   "title": "tools/interop/people/people.sh: adding a b: person after `up alice` leaves provider a without b as a peer",
   "description": "Where: tools/interop/people/people.sh:136-140 (`start_provider`), :157-164 (`up`).\n\nTrigger: `./people.sh up alice`, then `./people.sh up b:bob`.\n\nWhat goes wrong: the second `up` calls `start_provider a b`, which returns at once because a is running. a's server.toml was written without `[peers]` and without `[provider_auth] mode = \"observe\"`, and is not rewritten or reread. b lists a, but a does not list b, so federated rooms between them do not work. The header says naming anyone on b \"lists each in the other's `[peers]`\".\n\nWhat I checked: the early return is deliberate (\"A later `up` beside a running provider leaves it be\"), and the script prints nothing about the missing peer.\n\nSuggested fix: always write both `[peers]` entries, or say on stderr that a must be taken down first.\n\nConfidence: high for the configuration, medium for how the failure looks, since nothing was run.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:29.682722419Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:29.682722419Z",
+  "updated_at": "2026-12-14T18:23:10.304585928Z",
+  "closed_at": "2026-12-14T18:23:10.304585928Z",
+  "close_reason": "Done in P3 batch A, merge d9b9076a.",
   "labels": [
     "review",
     "correctness"

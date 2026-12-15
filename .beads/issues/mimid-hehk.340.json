@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.340",
+  "title": "server shutdown: background sweeps run on after the pool closes and WARN 'closed pool' (consent, retention, blobs, client_idle); flakes json_log_format_writes_named_events",
+  "description": "From mimid-hehk.337: at every shutdown the sweeps log WARN '...not all deleted; ... attempted to acquire a connection on a closed pool', so binary_smoke json_log_format_writes_named_events fails ~2/40 with an extra message_sweep_failed. Stop the sweeps (or have them see shutdown) before the pool closes; a closed pool at shutdown is not a failure.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T04:06:43.777868184Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T16:38:06.720176992Z",
+  "closed_at": "2026-12-14T16:38:06.720176992Z",
+  "close_reason": "Done: main keeps the five background task handles and close_store aborts and joins them before closing the store, so no sweep meets a closed pool at shutdown.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.340",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T04:06:43.971379724Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

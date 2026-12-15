@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.310",
+  "title": "flaky test: mimid-agent provider_down edits_reactions_and_retractions_with_the_provider_down_are_applied_once (queued_changes not empty at :550)",
+  "description": "Seen 2026-12-12 in the hehk.164 full check (unrelated change in mimid-server follower/notify.rs): provider_down.rs:550 assertion failed: alice.store.state().queued_changes.is_empty(), right after waiting for bob to receive a later message. Likely the test asserts on alice's queue before alice's own sync has handled the hub's answer for the queued changes (bob receiving does not order alice's acknowledgement). Log: scratchpad flaky-provider-down.log. Reproduce under load; wait on alice's store change signal for the queue to empty, or find a product bug if the queue never empties.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T06:50:28.142800824Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T08:04:33.127559397Z",
+  "closed_at": "2026-12-13T08:04:33.127559397Z",
+  "close_reason": "Done: test checked too early (reachable notice can follow a sync whose outbox send failed). New until_round helper waits on sync rounds; the test and alice_ends_as_bob wait for alice's queue to empty. 0/300 stressed after, 4/240 before. Ordering question filed as mimid-hehk.314.",
+  "labels": [
+    "test",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.310",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T06:50:28.25040394Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

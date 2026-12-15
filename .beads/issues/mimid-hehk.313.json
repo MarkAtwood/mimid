@@ -1,0 +1,34 @@
+{
+  "id": "mimid-hehk.313",
+  "title": "mimi-mls: joining by a last-resort KeyPackage deletes its private keys",
+  "description": "Found working mimid-hehk.285, reproduced with a scratch test (not committed): bob mints KeyPackageKind::LastResort, alice adds it, Member::join_welcome succeeds, and afterwards bob's Store::key_packages() is empty. The openmls fork's StagedWelcome::into_group (openmls/src/group/mls_group/creation.rs:668) keeps a KeyPackage only if KeyPackage::last_resort() is true, which checks OpenMLS's pre-standard extension type 10; mimid marks last resort with the mls-extensions-11 §6.4 last_resort_key_package component and never sets type 10 (identity.rs). So the second Welcome to a mimid last-resort KeyPackage cannot be joined, contrary to decision mimid-1wgh.12.16 (not consumed) and to mimi-mls's # Limitations, which said last-resort KeyPackages are never deleted (that sentence was corrected in the mimid-hehk.285 change). The agent publishes no last-resort KeyPackage today; tools/interop/seed does. Fix options: have the fork recognise the component (needs Mark's OK for a fork write), or have mimi-mls re-store the bundle after into_group for a component-marked KeyPackage.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T08:02:13.463846864Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T08:02:13.463846864Z",
+  "labels": [
+    "review",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.313",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T08:02:13.564543279Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-hehk.313",
+      "depends_on_id": "mimid-hehk.285",
+      "type": "discovered-from",
+      "created_at": "2026-12-13T08:02:13.653729236Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

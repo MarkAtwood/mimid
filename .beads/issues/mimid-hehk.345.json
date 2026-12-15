@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.345",
+  "title": "didwebvh: default credential and component type 0x0008 must become private-use 0xF013 (draft-atwood-mls-didwebvh-credential-01 §11 MUST NOT)",
+  "description": "From mimid-hehk.245. -01 §11: until IANA assigns values, use private-use 0xF013 for both the credential type and the did_webvh_heads component type; MUST NOT use an unassigned Specification Required value such as 0x0008. mimid's CodePoints::DEFAULT uses 0x0008. Touches server and agent config tests, the mimid-live ProviderHello fixture (sha pinned: regenerate with PROVENANCE), the mls-rs interop test, docs, and possibly Haven interop. Gap is documented at CodePoints::DEFAULT.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T17:11:45.543594946Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T21:17:31.139171528Z",
+  "closed_at": "2026-12-14T21:17:31.139171528Z",
+  "close_reason": "Done: CodePoints::DEFAULT credential type is now private-use 0xF013 per -01 §11; fixture re-encoded by hand and checked with cbor2. Haven driver step 4h now sends 0xF013 (Haven's side unchanged).",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.345",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T17:11:45.612501934Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

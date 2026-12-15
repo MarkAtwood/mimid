@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.294",
+  "title": "agent credentials limiter: 32 unauthenticated slots shared by all users, so 4 sources hold every IRC login slot",
+  "description": "From audit mimid-hehk.282 (tenant fairness, computed limits). crates/mimid-agent-store/src/credentials/limits.rs:57-60 MAX_UNAUTHENTICATED = 32, MAX_UNAUTHENTICATED_PER_SOURCE = 8; one limiter per daemon (credentials.rs:899) shared by every user and listener; IRC checks it at accept (mimid-agent-irc conn.rs:996). The IRC listener may be on any address (decision mimid-1wgh.92). Fails: 4 IPv4 addresses, or 4 IPv6 /64s, hold 8 connections each for the login window and reconnect; every user's new IRC connection is refused 'too many connections'. Proposed: compute the total from running users x connections_per_user; reserve a share for loopback and for sources that have logged in before; optionally aggregate IPv6 per /56 for the total. docs/design/frontend-auth.md §7.1 fixes '32 in total and 8 per source', hence human. Separate from hehk.74 (HTTPS has no cap).",
+  "notes": "Mark 2026-12-12: option A. Unauthenticated total computed from running users x connections_per_user; reserved slots strangers cannot take, for loopback and for sources that logged in successfully before; IPv6 aggregated per /56 for the total; 8 per source kept. Amend docs/design/frontend-auth.md §7.1.\nMark 2026-12-13, confirming as built: three full-size pools (loopback, sources that logged in before, strangers), each running users x connections_per_user; not one pool with slices.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:07.998211448Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T18:41:17.902286188Z",
+  "closed_at": "2026-12-13T18:24:55.314225093Z",
+  "close_reason": "Done per Mark option A: unauthenticated pool = running users x connections_per_user (reset as users start/stop), with full-size pools each for loopback, sources that have logged in before, and strangers; 8 per source kept, IPv6 counted per /56; frontend-auth.md 7.1 amended.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.294",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:08.703743968Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

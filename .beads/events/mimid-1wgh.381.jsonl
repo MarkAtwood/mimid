@@ -1,0 +1,4 @@
+{"id":"01a26da7-e750-77cf-b08f-6b388d3eeb41","issue_id":"mimid-1wgh.381","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-13T04:27:30.000513568Z"}
+{"id":"01a26da7-ebc4-7071-981a-948486775686","issue_id":"mimid-1wgh.381","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: INVENTED","created_at":"2026-12-13T04:27:31.140030547Z"}
+{"id":"01a26da7-ed59-7364-a10e-833140a5b1d7","issue_id":"mimid-1wgh.381","event_type":"label_added","actor":"Mark Atwood","comment":"Added label:  NOT FROM SPEC","created_at":"2026-12-13T04:27:31.545223783Z"}
+{"id":"01a26db3-59bd-7b19-8610-f37f690729a3","issue_id":"mimid-1wgh.381","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Decided by Mark 2026-12-12 (bead mimid-hehk.253 notes).","created_at":"2026-12-13T04:40:00.189728714Z"}

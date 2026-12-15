@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.302",
+  "title": "hub: one account can create rooms without limit; each stays in memory and on disk until an operator closes it",
+  "description": "From audit mimid-hehk.282 (tenant fairness, half-done records). crates/mimid-server/src/stream/ops/room_create.rs and hub/mod.rs:897 create_room count nothing per account; only the admission delay brakes it. Each hosted room keeps an MLS store and observer in the registry (hub/mod.rs:145-160, hub/registry.rs:176), reloaded at every start, with group extensions up to ~4 MiB. Abandoned rooms end only by mimid admin close-room, and closed rooms keep every row. Fails: a CreateRoom loop grows hub memory and disk for good, for all tenants. Proposed: cap the rooms an account hosts with itself as the only member, computed from its rooms that have other members plus slack, refused with overQuota; close a room automatically once abandoned for the retention window. Adds a CreateRoom refusal to docs/design/binary-live-stream.md §8.4 and an automatic close where decision mimid-1wgh.374 chose operator-only, hence human.",
+  "notes": "Mark 2026-12-12: option A. (1) Cap the rooms an account hosts with itself as the only member, computed from its rooms that have other members + slack (INVENTED), a CreateRoom past it refused overQuota (add to docs/design/binary-live-stream.md §8.4); rooms with others never count. (2) Close a room automatically once it has had no members, or only its creator with no activity, for the retention window (relates to .269's 24 h creating-room expiry on the agent side). Amend decision mimid-1wgh.374 (operator-only close) for abandoned rooms.\nMark 2026-12-13: idle-closed rooms' rows to be deleted with a tombstone: mimid-hehk.335. Self-room exemption kept (agent default).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:50.851232191Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T23:33:08.579911709Z",
+  "closed_at": "2026-12-13T23:07:12.428040574Z",
+  "close_reason": "Done per Mark option A: an account's rooms it is alone in capped at its shared rooms + 16 (INVENTED); past it overQuota. Idle rooms (no event for the retention window) left to their creator or to no one close automatically, as close-room does (migration 0035 room.creator); self rooms kept.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.302",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:51.349540328Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

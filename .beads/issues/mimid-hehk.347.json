@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.347",
+  "title": "didwebvh -01 §5.2: an updateKeys element that is not a multikey public key MUST be rejected; which multicodecs count is ambiguous",
+  "description": "From mimid-hehk.245. Neither crate-jmap nor mls-didwebvh checks updateKeys elements. Readings: (1) any multicodec public-key type; (2) only Ed25519, the only one eddsa-jcs-2022 can verify. Needs a decision bead (and maybe a wg note on the draft, which is Mark's own). Documented in Limitations.",
+  "notes": "Mark 2026-12-14: reject an updateKeys element unless it is a well-formed multibase base58btc ('z') value whose multicodec prefix is a known public-key type (any key type, not only Ed25519). Implement in mls-didwebvh (no crate-jmap write). Record as a decision bead under mimid-1wgh citing -01 §5.2 and the readings (any public key / Ed25519 only / format only).",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T17:11:45.929925811Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T20:06:48.579051659Z",
+  "closed_at": "2026-12-14T20:06:48.579051659Z",
+  "close_reason": "Done with mimid-hehk.346, merge 9a57b112; decision mimid-1wgh.383.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.347",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T17:11:46.006632126Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

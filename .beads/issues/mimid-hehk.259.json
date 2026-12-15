@@ -2,13 +2,15 @@
   "id": "mimid-hehk.259",
   "title": "Decide: blob read rights from uploads are in memory and last one hour (from hehk.67)",
   "description": "From mimid-hehk.67 (landed). 1) Upload records are in memory only: after an agent restart, an upload no message or ext names yet cannot be read by anyone until uploaded again. Persisting needs a per-user table (schema bump; v16 refuses older databases). 2) Read rights from an upload last MIN_UNREFERENCED_AGE (one hour, RFC 8620 §6 allows it): a client that uploads and sends more than an hour later gets blob-not-found though the file may still be on disk. Accept, or persist upload records?",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-12T12:53:49.000642801Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-12T12:53:49.000642801Z",
+  "updated_at": "2026-12-12T16:35:46.359390254Z",
+  "closed_at": "2026-12-12T16:35:46.359390254Z",
+  "close_reason": "Mark decided 2026-12-12: accept as built (in-memory upload record, one hour, RFC 8620 §6); revisit if MU8 shows apps hitting it.",
   "labels": [
     "human",
     "review"

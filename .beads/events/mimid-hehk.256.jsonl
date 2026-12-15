@@ -1,3 +1,4 @@
 {"id":"01a26989-07ff-733d-aa87-58a27142f708","issue_id":"mimid-hehk.256","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-12T09:15:17.887213418Z"}
 {"id":"01a26989-0801-7801-b310-722eeca56383","issue_id":"mimid-hehk.256","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-12T09:15:17.889525465Z"}
 {"id":"01a26989-0803-7dfd-8787-31e188f7cac8","issue_id":"mimid-hehk.256","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-12T09:15:17.891917559Z"}
+{"id":"01a26b18-e2b6-753c-933d-d3c2d63e7585","issue_id":"mimid-hehk.256","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Mark approved 2026-12-12: log only; amendment appended to decision mimid-1wgh.37.104.10.","created_at":"2026-12-12T16:32:02.742345952Z"}

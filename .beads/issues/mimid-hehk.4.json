@@ -2,13 +2,15 @@
   "id": "mimid-hehk.4",
   "title": "server live stream: a Subscribe with after loads the account's whole history, bodies included, then drops most of it",
   "description": "**Where:** crates/mimid-server/src/stream/connection.rs `subscribe`, `Start::Replay(after)`: `projection.messages(\u0026self.account, None)` then `rows.retain(...)`; store/projection.rs `projection_messages` with `ids = None` and `limit = u32::MAX`.\n\n**Trigger:** an agent whose position cannot be resumed subscribes again with `after`. That is the normal case after the server deleted any expired event of a room the user was in: the `Since` arm calls `message_changes_since(.., past_deletions = false)`, so a changed `gone` count answers CANNOT_RESUME, and mimid's agent then sends `Subscribe` with `after` (mimid-agent-core stream.rs, findings log F12). The sweeper runs every 600 s, so on a server older than the retention most reconnections take this path.\n\n**What goes wrong:** the server selects every visible Message of the account, bodies included, into one Vec, and only then drops those the client named in `after`, which is nearly all of them. Memory and reads are proportional to the account's whole retained history for a client that needs nothing. At 100,000 events of 1 KiB that is about 100 MB per reconnecting agent; after a server restart every agent reconnects within the jitter window, so 50 such agents ask for about 5 GB at once. `Start::Since` has the same shape for a long absence: the rows are collected before the first is sent.\n\n**What I checked:** `after` is not passed to the store; `projection_messages` has a `limit` but the caller passes `u32::MAX`; the sender's own queue bounds only what is already encoded.\n\n**Suggested fix:** give the query the map, as `json_each(?2)` joined on chat_id with `e.message_id \u003e value` (the ids sort in log order), and read the replay in pages by seq instead of one `fetch_all`.\n\n**Confidence:** high on the behaviour; the memory figures are arithmetic, not measured.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:35:48.951906563Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:35:48.951906563Z",
+  "updated_at": "2026-12-12T22:25:26.884902821Z",
+  "closed_at": "2026-12-12T22:25:26.884902821Z",
+  "close_reason": "Fixed (merged on main): a Subscribe with after bounds each Chat in SQL (seq past the greatest stored id not after it), read through follower_event_by_room (room_id, seq\u003e?). Paging not done (ponytail, Limitations).",
   "labels": [
     "review",
     "efficiency"

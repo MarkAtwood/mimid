@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.285",
+  "title": "agent: KeyPackages claimed but never used keep their private keys for ever",
+  "description": "From audit mimid-hehk.282 (half-done records). crates/mimid-agent-core/src/agent.rs:2903-2920 apply_key_package_list drops a claimed KeyPackage from state.key_packages, but its private keys stay in OpenMLS's store: crates/mimi-mls/src/identity.rs (~:585) has no call that deletes a KeyPackage bundle and nothing in the agent deletes one. Fails: every claim by a peer that never sends a Welcome triggers a top-up minting a new set; the old set is never removed, so private key material piles up without end at a rate other people choose (the hub rate-limits claims but nothing ends them). Proposed: record each published KeyPackage's ref and not_after, and delete the bundle (new mimi-mls call) once not_after has passed, when no Welcome can validly use it; the expiry pass in the runner can do it. Distinct from hehk.176 (keys left by a failed publish).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:35:22.830583319Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T09:51:58.344380857Z",
+  "closed_at": "2026-12-13T09:51:58.344380857Z",
+  "close_reason": "Done: mimi-mls Store::key_packages/delete_key_package; agent deletes KeyPackages past not_after + 1h margin unless a pending Welcome names them, after each successful sync. Server expired-count bug filed as .312; last-resort keys deleted on join filed as .313.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.285",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:35:22.978472225Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

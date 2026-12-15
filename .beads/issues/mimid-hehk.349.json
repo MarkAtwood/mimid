@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.349",
+  "title": "didwebvh -01 §5.2 Lengths: base58btc text over 4,096 characters MUST be rejected; check proofValue and other base58btc fields (crate-jmap did:webvh verifier)",
+  "description": "From mimid-hehk.346/347: mls-didwebvh applies the 4,096-digit limit to updateKeys only. Other base58btc text (proofValue, etc.) is decoded in crate-jmap; check whether it enforces the limit. A fix there needs Mark's per-write approval.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T20:06:22.556984273Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T20:06:22.556984273Z",
+  "labels": [
+    "human",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.349",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T20:06:23.529035065Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.308",
+  "title": "agent-core: bound a received text where the message is decoded, not only at the record (decision mimid-1wgh.381)",
+  "description": "From mimid-hehk.253: MAX_RECEIVED_TEXT_LEN bounds the stored record only. mimid-agent-core's ReceivedMessage still carries the content, application_data and a copy of the text (up to 4 MiB each), and the journal holds them until the sync acknowledges. Check the length where agent-core decodes the message so those copies are bounded too, keeping the stub-and-notice behaviour.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T04:40:39.398817769Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T04:40:39.398817769Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.308",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T04:40:39.49243611Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

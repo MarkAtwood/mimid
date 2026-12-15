@@ -2,15 +2,15 @@
   "id": "mimid-v78f",
   "title": "crate-jmap MemoryBackend::get_changes answers a sinceState above its current state with no changes",
   "description": "crate-jmap at rev cce4362f, crate-jmap-chat-server/src/memory.rs get_changes (1227-1318): its only refusals are a sinceState that does not parse and one below change_log_floor. A sinceState above the current counter (one this backend never issued) is answered with empty created/updated/destroyed and the current newState, where RFC 8620 §5.2 calls for cannotCalculateChanges. mimid no longer reaches this (bead mimid-hehk.119: AgentChat prefixes a per-run id and refuses other runs' states before MemoryBackend sees them), but any other MemoryBackend user that restarts does. A check for since \u003e current fixes only that case; a counter that has passed the old value still answers wrongly, which needs a run id or persisted states. Writing to crate-jmap needs Mark's approval per write; this bead is the note for that.",
+  "notes": "Mark 2026-12-12: option B approved, as ONE write to ~/PROJECT/crate-jmap: MemoryBackend states carry a per-run id (as mimid's AgentChat does since mimid-hehk.119, commit 7ea2a3b7); a sinceState from another run, or above the counter, gets cannotCalculateChanges (RFC 8620 §5.2). With a test and docs. Commit there on a branch only; do not push crate-jmap without Mark's OK. Any further write needs its own approval.",
   "status": "open",
   "priority": 3,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-12T06:55:54.669764738Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-12T06:55:54.669764738Z",
+  "updated_at": "2026-12-13T01:48:16.792742477Z",
   "labels": [
-    "human",
     "upstream"
   ],
   "dependencies": [

@@ -2,13 +2,16 @@
   "id": "mimid-hehk.41",
   "title": "ci.yml: actions are used by movable tag or branch, and the workflow sets no permissions",
   "description": "Where: .github/workflows/ci.yml:15-16, 24-25, 30-31, 39-41, 47-48, 60-61, 78-80; no `permissions:` key in the file.\n\nTrigger: a third-party action's tag or branch is moved to bad code (dtolnay/rust-toolchain, crate-ci/typos, taiki-e/install-action).\n\nWhat goes wrong: that code runs in CI with whatever the repository's default GITHUB_TOKEN allows. The repository pins its git crates by commit, so this is the one unpinned input to its checks.\n\nWhat I checked: the workflow uses no secrets and publishes nothing, so the exposure is the token. I could not see the repository's default token setting, which may already be read-only.\n\nSuggested fix: `permissions: contents: read` at the top of the file, which is one setting and covers most of it; pin the third-party actions by commit if wanted.\n\nConfidence: medium, because of the unseen setting.\n",
-  "status": "open",
+  "notes": "permissions: contents: read landed on main 764ac595; actions not pinned by commit.",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:30.594685267Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:30.594685267Z",
+  "updated_at": "2026-12-15T15:58:07.275379466Z",
+  "closed_at": "2026-12-14T18:23:12.880794378Z",
+  "close_reason": "Done in P3 batch A, merge d9b9076a.",
   "labels": [
     "review",
     "risk"

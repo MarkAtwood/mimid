@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.338",
+  "title": "agent listeners spin or flood WARN when out of file descriptors (https.rs, agent-irc listen.rs, frontend_socket net.rs/mod.rs)",
+  "description": "From mimid-hehk.29 (the server's fix: skip connection errors at DEBUG, rate-limit accept_failed through a Refusal variant, pause 1 s ended early by a connection closing). Agent sites: crates/mimid-agent/src/https.rs ~114-125 agent_https_accept_failed (tight spin); crates/mimid-agent-irc/src/listen.rs ~625-667 agent_irc_accept_failed (TLS and plain arms spin); crates/mimid-agent/src/frontend_socket/net.rs ~143-152 and mod.rs ~607-626 (pause 100 ms, but ~10 unlimited WARN lines a second). Same pattern per crate, one Refusal variant per existing event name.",
+  "notes": "Also covers mimid-hehk.123 (duplicate, closed 2026-12-14): fix and test both descriptions.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T03:04:13.396199401Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T20:13:36.297786236Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.338",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T03:04:13.500748866Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

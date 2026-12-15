@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.301",
+  "title": "server consent: a peer can store any number of requests per local user, and consent_destroyed is never pruned",
+  "description": "From audit mimid-hehk.282 (half-done records). crates/mimid-server/src/store/consent.rs:77 inserts a row per (requester, target, room); the only delete is the peer's own cancel (:103); no expiry, no count cap (follower/consent.rs:33-35 Limitations say so). Each new room id or requester adds a consent_request and consent_record row and a Consent change to the target's agent; consent_destroyed is 'never pruned in v1', so request-then-cancel loops grow it for good. Proposed: expire an unanswered request after the message retention window; cap requests per (peer, local user), evicting the oldest, computed from the peer's users who share a room with the target plus slack; prune consent_destroyed past that window (Consent/changes from before it answers cannotCalculateChanges). Changes how long a protocol-07 §5.7 request stands and touches decision mimid-1wgh.7.35, hence human.",
+  "notes": "Mark 2026-12-12: option A. (1) An unanswered consent request expires after the server's message retention window; (2) open requests per (peer domain, local user) capped at the peer's users who share a room with the target + slack (the slack, INVENTED, covers first contact, when none share a room), a new one past it evicting that peer's oldest; (3) consent_destroyed rows pruned past the same window, Consent/changes from before it answering cannotCalculateChanges. Amend decision mimid-1wgh.7.35.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:48.653237655Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T22:10:30.380926278Z",
+  "closed_at": "2026-12-13T22:10:30.380926278Z",
+  "close_reason": "Done per Mark option A: a peer's consent requests per local user capped at the peer's users sharing a hosted room with the user + 16 (INVENTED); past it the peer's own oldest is evicted; requests, unchanged requested flags and consent_destroyed tombstones expire with message_retention_secs, with a per-account changes floor (migration 0034).",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.301",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:49.500810587Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

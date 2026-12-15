@@ -1,0 +1,4 @@
+{"id":"01a26b22-799c-7207-b452-19625c3afc6e","issue_id":"mimid-hehk.268","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-12T16:42:31.196133938Z"}
+{"id":"01a26b22-79a0-7853-b89d-5b99432b5e20","issue_id":"mimid-hehk.268","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: test","created_at":"2026-12-12T16:42:31.200546131Z"}
+{"id":"01a26b22-79a4-7a1d-a4f7-323e43b01501","issue_id":"mimid-hehk.268","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-12T16:42:31.204663443Z"}
+{"id":"01a26b36-fdf6-7723-880a-221ad268e8c6","issue_id":"mimid-hehk.268","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main): the test waits for the Member sighting a sync adds, then requires exactly [Member, Requested] (1/250 failed before under load; 750/750 after).","created_at":"2026-12-12T17:04:55.798469686Z"}

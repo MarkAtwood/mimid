@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.333",
+  "title": "agent live stream: wait retryAfter (capped by max backoff) after a connection-level rateLimited close (Mark 2026-12-13)",
+  "description": "From mimid-hehk.299 (merge ed84a352): the server closes an account's oldest live connection past its cap with Error rateLimited (no id) carrying retryAfter; binary-live-stream.md 4.6 says a client SHOULD wait it out. mimid's agent treats any id-less Error as a lost connection and reconnects on its usual short backoff, so after a restart it can close its own newest connection in a loop. Fix: after a rateLimited close, wait at least retryAfter, capped by the agent's maximum backoff. Update 4.6 to drop 'mimid's agent does not yet'. Regression test: the agent does not reconnect before retryAfter (event-observable, no sleeps beyond clock-is-the-event).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T20:21:54.44161631Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T20:21:54.44161631Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.333",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T20:21:54.861214481Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -2,13 +2,15 @@
   "id": "mimid-hehk.102",
   "title": "agent users disable: a stalled upload by the user blocks it, and every other operator command, without limit",
   "description": "**Where:** crates/mimid-agent/src/http.rs:1047-1068 (`guard` holds `connections().hold()` across the handler), `upload` and `read_capped` (1593, 1652); crates/mimid-agent/src/daemon.rs `stop_user` and `set_disabled`; crates/mimid-agent-store/src/connections.rs `close`.\n\n**Trigger:** the user being disabled (or their broken client) has an upload open and sends its body very slowly, or not at all.\n\n**What goes wrong:** `Connections::close` waits for every guard with no limit. An ordinary request does not watch `ConnectionGuard::closed()`, and no body read has a timeout. So `users disable` does not return until that client chooses to finish. It holds the Roster's `running` mutex throughout, so every other operator command (`add`, `enable`, `password`, disabling someone else) waits too, and `users remove` cannot begin. The person being removed decides whether they can be. The user's loops also keep running, since `user.stop` is raised only after the wait.\n\n**What I checked:** IRC, WebSocket and EventSource do watch the close. axum's connection builder sets no timer, so hyper has no read timeout. The design's \"waits for its requests in flight\" assumes they end.\n\n**Suggested fix:** in `guard`, race the route against `held.closed()` while the body is being read, or bound the body read with a timeout. Keep waiting for a request whose body has arrived, since that may be mid-write.\n\n**Confidence:** high.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 1,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:38:59.727549268Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:38:59.727549268Z",
+  "updated_at": "2026-12-12T16:42:35.413328871Z",
+  "closed_at": "2026-12-12T16:42:35.413328871Z",
+  "close_reason": "Fixed (merged on main): a user's request bodies still arriving are cut when the user's stop begins (400), so users disable no longer waits on a stalled upload.",
   "labels": [
     "review",
     "correctness"

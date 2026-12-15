@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.283",
+  "title": "agent http: maxConcurrentRequests and maxConcurrentUpload are shared by all users, so one user locks out the rest",
+  "description": "From audit mimid-hehk.282 (tenant fairness). crates/mimid-agent/src/daemon.rs:463-466 builds one Semaphore::new(MAX_CONCURRENT_REQUESTS) and one Semaphore::new(MAX_CONCURRENT_UPLOAD) (4 each, http.rs:294, :305) for every user ('the agent's rather than each listener's or each user's'). http.rs:1605 takes the upload permit before read_capped reads the body; post_api takes the request permit at http.rs:1906 and holds it through the methods, write-gate waits included. Fails: one user's 4 slowly-sent 16 MiB uploads, or 4 slow API requests, make every other user's get 429 maxConcurrentUpload / limit maxConcurrentRequests. Proposed: a semaphore pair per user (per route/Endpoint), as RFC 8620 advertises these per session; optionally a process-wide ceiling computed from the core count. Correct docs/design/multi-user-agent.md, which says requests are bounded by the listener's in-flight count. Advertised values do not change.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:35:22.031502731Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T07:46:20.121475309Z",
+  "closed_at": "2026-12-13T07:46:20.121475309Z",
+  "close_reason": "Done: maxConcurrentRequests and maxConcurrentUpload permits are per user (http::Permits, created and dropped with the user), advertised values unchanged; agent-wide total = 4 x running users. Regression test holds alice's uploads open via 100-continue. Downloads' missing limit filed as mimid-hehk.311.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.283",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:35:22.171553883Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

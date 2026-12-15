@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.278",
+  "title": "agent users: WrongUser learned while serving stops only that user, not the whole daemon",
+  "description": "Mark 2026-12-12 (question from mimid-hehk.266). Today StopOnWrongUser stops the whole daemon when a running user's agent learns WrongUser (e.g. opened from a saved hello with the hub down, told at its first connection). Make it per-user, as at start (commit 2c61b72d): stop that user exactly as users disable does (its routes serve nothing, its connections closed), keep its row enabled so users list shows it not-running, log agent_user_not_started (or a sibling event) with the reason; every other user keeps running. Update docs/design/multi-user-agent.md §5 and the Limitations that now say serving-time WrongUser is daemon-wide. Test: two users, one told WrongUser mid-serve; the other keeps receiving and the first is refused.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T01:40:04.513975227Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T03:02:08.516934518Z",
+  "closed_at": "2026-12-13T03:02:08.516934518Z",
+  "close_reason": "Done per Mark 2026-12-12: a serving-time WrongUser stops only that user (Roster::stop_wrong_user via stop_user), row kept enabled and shown not-running, event agent_user_stopping_wrong_user; configured-user mode unchanged.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.278",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T01:40:04.682590914Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

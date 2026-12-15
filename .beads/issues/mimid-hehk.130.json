@@ -2,13 +2,15 @@
   "id": "mimid-hehk.130",
   "title": "agent core finish_outbox: one room's accepted Commit that cannot be merged fails every later sync of every room",
   "description": "**Where:** crates/mimid-agent-core/src/agent.rs `finish_outbox` (about 7730, `Err(e) =\u003e return Err(e)`), `commit_accepted` (about 7848-7866), `finish_leaving` (8195-8213).\n\n**Trigger:** a hostile or faulty hub of one room. In one fetch it delivers a Proposal and then a Commit that removes this device. This device queues its own Commit for the Proposal, the hub withholds the answer, so the entry stays, and the removal Commit is then processed. At the next sync the hub answers the repeated Commit with success.\n\n**What goes wrong:** `finish_leaving` removes the room's member but leaves its outbox entries. `commit_accepted` then returns `NoSuchRoom`. `finish_outbox` treats everything but `UpdateQueued` as fatal, and it is the first step of `receive()`. The transaction rolls back, the entry stays, and every later sync fails at the same place: no room of the user receives anything until the database is repaired by hand. A member marked out of sync (`merge_pending_commit` refuses) and a failed `Member::load` in `joined_externally` are fatal in the same way.\n\n**What I checked:** decision mimid-1wgh.349 says that an entry that cannot finish blocks only its own room. The `held` set that defers a room's messages is computed before the Commit is queued in the paused path, so it does not hold the removal back. With an honest hub the stale Commit is refused and `update_refused` handles that.\n\n**Suggested fix:** drop the room's outbox entries in `finish_leaving`. When ending an accepted entry fails with an MLS or NoSuchRoom error, give the entry up with an `Event::Problem` and mark that room out of sync, and go on. Add the room to `held` when its Commit is left queued in the paused path.\n\n**Confidence:** high on the code path; medium on how likely it is.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 1,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:40:28.428960704Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:40:28.428960704Z",
+  "updated_at": "2026-12-12T21:13:15.016102188Z",
+  "closed_at": "2026-12-12T21:13:15.016102188Z",
+  "close_reason": "Fixed (merged on main): an accepted Room/update the agent cannot end is given up with a Problem and its room marked out of sync (group kept), so other rooms keep syncing (decision mimid-1wgh.349). Follow-ups: mimid-hehk.272.",
   "labels": [
     "review",
     "correctness"

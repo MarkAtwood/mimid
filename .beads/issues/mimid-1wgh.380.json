@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.380",
+  "title": "Decision: senderDeviceId/senderTrust follow an edit or retraction from another device, against draft-atwood-jmap-chat-00 §Message 'immutable, never rewritten'",
+  "description": "draft-atwood-jmap-chat-00 §Message calls senderDeviceId and senderTrust 'immutable, server-set' and says senderTrust is 'a snapshot and is never rewritten'. Readings: (A) as written: never change them, so an unverified device's edit of a verified device's message shows under the verified mark (the hole of mimid-hehk.126/.270); (B) the draft's 'never rewritten' is about re-verification, not edits: an edit or retraction from another device sets both to that device's, unless the message is already marked worse. Built: (B), mimid-hehk.270 (commit fix(agent-jmap): move senderTrust with an edit from another device), because (A) shows false assurance. Needs Mark: confirm (B), and approve a jmap-chat-spec amendment: 'An edit or retraction from another device sets both to that device's, unless the message is already marked worse.' Also open there: the Reaction object has no trust property. Related: mimid-hehk.271 (the IRC/store side, amendment to mimid-1wgh.208).",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T20:52:28.247522635Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T01:16:07.126437553Z",
+  "closed_at": "2026-12-13T01:16:07.126437553Z",
+  "close_reason": "Mark 2026-12-12: reading (B) confirmed, with one trust per message keeping the worse mark (not per revision). JMAP Chat draft amendment to be written separately with Mark's OK (bead filed).",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.380",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-12T20:52:28.316855904Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

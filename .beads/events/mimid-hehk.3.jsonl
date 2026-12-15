@@ -1,3 +1,4 @@
 {"id":"01a26663-d6b1-725b-8add-b20140cc7019","issue_id":"mimid-hehk.3","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:35:48.785154913Z"}
 {"id":"01a26663-d6b4-7b5a-b165-26635909e687","issue_id":"mimid-hehk.3","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:35:48.788744671Z"}
 {"id":"01a26663-d6b7-7748-8086-263511e29572","issue_id":"mimid-hehk.3","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: efficiency","created_at":"2026-12-11T18:35:48.791477607Z"}
+{"id":"01a26c45-262e-70ab-b1db-e60446fb84a6","issue_id":"mimid-hehk.3","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main): a live-stream connection runs follow only for a change naming its user, a room it has a Chat in, or Lagged; a lookup failure follows anyway.","created_at":"2026-12-12T22:00:00.814045205Z"}

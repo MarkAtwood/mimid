@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.318",
+  "title": "agent core: a full pending-invite list evicts the oldest non-contact invite (Mark 2026-12-12 note on hehk.274)",
+  "description": "Mark's note on mimid-hehk.274 (2026-12-12): when the pending-invite list is full, evict the oldest invite from a non-contact with an Event::Problem, instead of refusing the newest (invites_full_problem today). Not done in .274, which only moved storage. Evicting must drop its held messages and tree rows in the same transaction (drop_held_of_welcome).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T11:38:08.846607652Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T16:22:05.39947595Z",
+  "closed_at": "2026-12-13T16:22:05.39947595Z",
+  "close_reason": "Done per Mark 2026-12-12 note on .274: a full invite list evicts the oldest tree-less Welcome, else the oldest non-contact invite (Problem event; row, tree and held messages dropped in one save); all-contacts list still refuses the newest.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.318",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T11:38:09.028562961Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.319",
+  "title": "agent core: pending Welcomes in memory, awaiting_tree and consumed_welcomes rewritten as hex with every save",
+  "description": "From mimid-hehk.274: held messages and invite trees moved to rows, but pending Welcomes are still resident, and awaiting_tree plus consumed_welcomes are still hex in the agent_state row rewritten on every save. A Welcome can carry a large GroupInfo. Move them to rows as .274 did (state.rs held_message / pending_invite pattern), with a migration test from a fixture.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T11:38:09.314238637Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T18:06:28.255612915Z",
+  "closed_at": "2026-12-13T18:06:28.255612915Z",
+  "close_reason": "Done: waiting Welcomes in an awaiting_tree table, used Welcomes as SHA-256 digests in consumed_welcome, invites' Welcomes read from their rows; only number/room/digest stay in memory; migration from old rows tested against a fixture from fd50a743; limits and .318/.284/.279 semantics unchanged.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.319",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T11:38:09.5127783Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.276",
+  "title": "jmap-chat-spec: amend draft-atwood-jmap-chat §Message senderDeviceId/senderTrust for edits (needs Mark's OK to write)",
+  "description": "Decided 2026-12-12 (mimid-1wgh.380, mimid-1wgh.208 amendment). Proposed text for §Message, replacing 'immutable, server-set' / 'a snapshot and is never rewritten': 'senderDeviceId and senderTrust are server-set. An edit or retraction from another device of the same sender sets both to that device's, unless the message is already marked worse (a marked trust over an unmarked one; then changed, certificateUnverified, unverified). They are never rewritten by a later verification.' Also open: the Reaction object has no trust property. Each write to ~/PROJECT/jmap-chat-spec needs Mark's own approval.",
+  "notes": "Mark 2026-12-13: approved exactly one commit to ~/PROJECT/jmap-chat-spec with the proposed §Message text above, not pushed. Reaction trust stays open.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T01:16:11.241800442Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T20:05:17.714606985Z",
+  "labels": [
+    "human",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.276",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T01:16:12.562840077Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

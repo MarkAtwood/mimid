@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.273",
+  "title": "test flake: mimid-agent irc a_change_saved_before_a_line_is_shown_before_its_answer ('round 16: the rename before the PONG: []')",
+  "description": "Seen 2026-12-12 in the hehk.4 full check run (run 2), at crates/mimid-agent/tests/irc.rs:2153: 'round 16: the rename before the PONG: []'. The diff touched no agent code; the test passed 30/30 alone under --stress-count 30 and on the rerun. Reproduce under load (many parallel copies, as for mimid-hehk.268), find whether the product breaks its ordering promise (a change saved before a line is shown before that line's answer) or the test reads too early, and fix that.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T22:25:22.317078695Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T22:51:45.294998951Z",
+  "closed_at": "2026-12-12T22:51:45.294998951Z",
+  "close_reason": "Fixed (merged on main): a real race, not the test. Store::apply_merged and the person actions take turns (self_state_turn), so a rename made while a self-state entry is merged is no longer overwritten (decision mimid-1wgh.258/259).",
+  "labels": [
+    "test",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.273",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T22:25:22.396603809Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

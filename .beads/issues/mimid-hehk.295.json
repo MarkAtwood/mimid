@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.295",
+  "title": "agent frontend_socket: a stranger over TLS or WebSocket takes all 8 front-end slots before any hello",
+  "description": "From audit mimid-hehk.282 (tenant fairness). crates/mimid-agent/src/frontend_socket/connection.rs:307 takes the connection permit (8 in all) before the hello; the Unix socket and the [frontend] listen_tls / websocket listeners (any address) share the pool. An unauthenticated peer keeps its slot through the 10 s hello timeout and through the limiter's delay of up to 30 s after a wrong credential. Fails: 8 connections from anywhere keep mimid-irc from reconnecting over the uid-checked Unix socket. Proposed: take the slot only after the hello's credential checks, bounding pre-hello connections by the limiter's per-source caps; or give the Unix socket its own pool. docs/design/agent-frontend-protocol.md §4 and decision mimid-1wgh.275 say when the limit applies, hence human. Not hehk.74, .115 or .152.",
+  "notes": "Mark 2026-12-12: option A. Take the front-end connection slot only after the hello's credential checks; give the uid-checked Unix socket its own pool; before the hello, network connections are bounded by the computed unauthenticated limits of mimid-hehk.294 (reserved slots, 8 per source). Amend docs/design/agent-frontend-protocol.md §4 and decision mimid-1wgh.275. Do after .294.\nMark 2026-12-13: accepted as built: two pools of 8 (socket; network) so up to 16 front ends; network front-end hellos share the limiter's pools with IRC. Doc line for frontend-auth.md 7.1 filed separately.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:09.578280337Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T20:23:14.618105719Z",
+  "closed_at": "2026-12-13T20:12:19.622872215Z",
+  "close_reason": "Done per Mark option A: a front-end slot is taken only after the hello's credential passes, from two pools of 8 (Unix socket; network transports); network connections before the hello counted by the credentials limiter; agent-frontend-protocol.md 4.5 and decision 1wgh.275 amended.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.295",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:10.514692135Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

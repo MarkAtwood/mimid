@@ -1,0 +1,29 @@
+{
+  "id": "mimid-hehk.282",
+  "title": "Audit: fixed limits that should be computed at runtime, tenant fairness, and half-done records without an end",
+  "description": "Mark 2026-12-12 (now in AGENTS.md, Wire formats and tests): 'instead of fixed numbers, compute what is reasonable, either compute them now, or better yet, while it's running. With the tenants, don't let anything DoS it, and don't let half-done garbage accumulate.' Read-only first pass: list every named size/depth/count/time limit in the workspace (grep MAX_, _LIMIT, _CAP, TIMEOUT, Backoff::new) and, for each, whether it can be computed from what it guards (room devices/users, frame bytes left, host memory/cores, configured users), whether one tenant (a user of a multi-user agent, a user or peer of the server) can exhaust a resource shared with others, and every table or in-memory record of an unfinished operation (pending invites, State::creating, outbox, held messages, pending proposals, accepted_request, upload records, tickets, gaps) and what ends it. File one bead per change worth making under mimid-hehk (grouped per crate where small), and recompute a fixed number only where the reasoning is sound; note already-done ones (mimid-hehk.280 proposal cap; .269 creating expiry; .274 invite eviction). Plan approval by Mark before the beads are worked if any changes a protocol rule.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:07:10.859890672Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:37:08.373849282Z",
+  "started_at": "2026-12-13T02:27:17.307318163Z",
+  "closed_at": "2026-12-13T02:37:08.373849282Z",
+  "close_reason": "24 beads filed: mimid-hehk.283-.306 (13 P2, 11 P3; 9 labelled human: .289 .292 .294 .295 .299 .301 .302 .303 .304). Agent: shared HTTP semaphores, held messages, unused KeyPackage keys, retry without end, stream deadline, open BlobPut, fingerprint cache, blobs without end, shared blob quota, credential table growth, shared unauthenticated cap, pre-hello front-end slots, reaction/retry fairness, left-room records, frontend-client channel. mimi-mls: did:webvh cache thrash. Server: connections per account, 16 MiB pre-hello buffer, consent pile-up, unbounded room creation, outbox expiry, key_package_claim pruning, FetchAsset size, blob quota vs disk.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.282",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:07:11.21044192Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

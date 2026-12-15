@@ -1,0 +1,28 @@
+{
+  "id": "mimid-1wgh.381",
+  "title": "Agent store: a received text past 256 KiB is stored as a stub with one notice, never truncated",
+  "description": "INVENTED, NOT FROM SPEC. Bead mimid-hehk.253. Decided by Mark 2026-12-12.\n\nSection: draft-ietf-mimi-content-10 sets no length for a message's text (§4, §5); the only bound on receive was the hub's 4 MiB request body (mimid-server MAX_BODY_LEN, decision mimid-1wgh.6.8).\n\nDecision:\n1. Receive limit: MAX_RECEIVED_TEXT_LEN = 256 KiB (262 144 octets) of a received message's text, counted in octets of its UTF-8 (mimid-agent-store content.rs). The send cap mimid_agent_core::MAX_TEXT_LEN (16 KiB) is unchanged.\n2. Past it the text is never truncated (a cut message could read as something its sender never said). The message is stored as a stub: its record with sender, times, ids, attachments and calls as usual, an empty body, and Message.withheld = Some(octets), the text's size. The same for an edit whose new text is past it: the message becomes a stub (and an edit within the limit clears withheld).\n3. The room gets one agent notice (NoticeKind::TextTooLong { message, octets }), keyed by the room and the MIMI message ID of the version, so a journal replay or a delivery again makes no second one. Its text names the sender and the size in KiB, rounded up.\n4. Enforced in Store::store_message and the edit path (sync/replace.rs), where the decoded content first becomes a record, before the text is copied into it.\n\nWhy: Mark's rule of no silent truncation; and it bounds what one peer's message costs every recipient agent, which holds every user's state in one process (bead mimid-hehk.253), to 1/16 of the hub's body.\n\nCould it be computed instead (AGENTS.md limits rule)? Considered and not chosen:\n- From MAX_TEXT_LEN (say 16 x it): our send cap is a local choice, not a fact about what peers send; tying the two would make raising the send cap silently raise what we accept, and it is still a fixed number, only spelled differently.\n- From a frame (the front-end protocol's 1 MiB MAX_FRAME_LEN, decision mimid-1wgh.272, or the hub's 4 MiB body): those bound what can arrive, not what is reasonable to keep; JSON escaping can grow a text up to six times, so no clean bound follows; and an in-process front end has no frame.\n- From host resources (free memory, users served): the same message would be shown on one agent and a stub on another, or on the same agent at a quieter moment; what a user is shown should not depend on load.\nSo a fixed number, 16 times the send cap: every mimid sender's text and any ordinary long paste is whole, and one message's record is bounded. What stays unbounded is how many messages a room keeps (not this decision).\n\nLimitations: the text is still held transiently while decoded (mimid-agent-core's ReceivedMessage carries the content, application_data and the text) and in the journal until acknowledged; the limit bounds the record, in memory and in mimid.sqlite. A revision of a stubbed version in edit_history has an empty body.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T04:27:29.261055886Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T04:40:00.183674818Z",
+  "closed_at": "2026-12-13T04:40:00.183674818Z",
+  "close_reason": "Decided by Mark 2026-12-12 (bead mimid-hehk.253 notes).",
+  "labels": [
+    "INVENTED",
+    " NOT FROM SPEC"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.381",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-13T04:27:32.215864953Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

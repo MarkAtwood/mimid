@@ -2,3 +2,4 @@
 {"id":"01a26668-3dc2-782c-959d-b60701aceb46","issue_id":"mimid-hehk.139","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:40:37.314536912Z"}
 {"id":"01a26668-3dc4-7c47-81fd-3e662c5405ee","issue_id":"mimid-hehk.139","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: rust-standards","created_at":"2026-12-11T18:40:37.31680541Z"}
 {"id":"01a26668-3dc7-709c-90b7-c41c9b17fb35","issue_id":"mimid-hehk.139","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: async","created_at":"2026-12-11T18:40:37.319040545Z"}
+{"id":"01a27630-7991-7ab5-ae88-049e9b650f91","issue_id":"mimid-hehk.139","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Duplicate of mimid-hehk.189 (P2 grouping pass 2026-12-14).","created_at":"2026-12-14T20:13:38.065703489Z"}

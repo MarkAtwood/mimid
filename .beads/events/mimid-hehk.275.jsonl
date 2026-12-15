@@ -1,0 +1,4 @@
+{"id":"01a26cdd-39b5-7df7-80ab-14f3f961a96e","issue_id":"mimid-hehk.275","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-13T00:46:07.285916489Z"}
+{"id":"01a26cdd-39ba-7a63-82b8-9058f9a5fc05","issue_id":"mimid-hehk.275","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-13T00:46:07.29068117Z"}
+{"id":"01a26cdd-39be-7e3f-a044-b1d213aff3b7","issue_id":"mimid-hehk.275","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-13T00:46:07.29493445Z"}
+{"id":"01a26cfb-bbe2-7333-bb30-57d0fde968ec","issue_id":"mimid-hehk.275","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Mark 2026-12-12: hello limit optional (MAY) in the spec, mimid caps at 8 KiB; add the item cap; keep stats_alloc. Work filed as mimid-hehk.277.","created_at":"2026-12-13T01:19:26.690211365Z"}

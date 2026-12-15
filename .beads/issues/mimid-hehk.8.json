@@ -2,13 +2,15 @@
   "id": "mimid-hehk.8",
   "title": "agent core: pending invites, with their ratchet trees, are rewritten with every message, and have no cap",
   "description": "**Where:** crates/mimid-agent-core/src/state.rs `State::{invites, awaiting_tree, held}` and `save`; src/agent.rs `add_invite`, `fetch_trees`, `incoming_mls`.\n\n**Trigger:** pending invites the policy does not join (the default `FromAllowed` leaves one from a stranger pending until the user acts) to a large room.\n\n**What goes wrong:** the Welcome, the room's full ratchet tree and up to 256 held messages are kept as hex inside the one JSON row that also holds the agent's bookkeeping, and that row is serialized and rewritten at least twice for every message sent or received in any room. `in_transaction` and `begin_batch` also read the row back and compare it (`is_saved`). A ratchet tree is roughly 400 octets a member with a BasicCredential, so a pending invite to a 1,000-member room adds about 800 KB of hex, and ten of them make each chat message write some 16 MB. `held` can add 256 times the largest message, doubled by the hex.\n\nThere is no cap on `invites` or `awaiting_tree`, while the lists beside them have one (`MAX_HELD`, `MAX_CONSUMED_WELCOMES`, `MAX_DECLINING`). AGENTS.md asks for every count limit to be a named constant. An inviter needs one of the user's KeyPackages per invite, and the agent replaces each one used.\n\n**What I checked:** no bead or Limitations entry about the row's size. The state is loaded again from the same row after any rollback, so the cost falls on failures too.\n\n**Suggested fix:** move the bulky octets to a table of their own (`pending_welcome (user_id, number, welcome, tree)` as BLOBs, and `held`), leaving the number and room in `State`. Cap the pending invites, refusing the newest with an `Event::Problem`.\n\n**Confidence:** high on the mechanism; medium on how often large pending invites occur.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:35:49.66676457Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:35:49.66676457Z",
+  "updated_at": "2026-12-13T00:02:02.640264803Z",
+  "closed_at": "2026-12-13T00:02:02.640264803Z",
+  "close_reason": "Fixed (merged on main): pending invites' Welcomes and trees live in the pending_invite table, written only when they change; MAX_PENDING_INVITES = 32 refuses a new invite past it with a Problem. Follow-up: mimid-hehk.274.",
   "labels": [
     "review",
     "efficiency"

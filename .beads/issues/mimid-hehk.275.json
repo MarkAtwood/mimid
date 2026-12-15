@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.275",
+  "title": "Amend decisions mimid-1wgh.78 and .272 with the hello limits from mimid-hehk.11; confirm §3.5 protocol text",
+  "description": "From mimid-hehk.11 (landed). Proposed appends: mimid-1wgh.78: 'MAX_HELLO_BYTES, 64 KiB: the largest ClientHello, refused tooLarge before decoding; fixed by the protocol (§3.5), not stated in ProviderHello, since the client sends its hello first (bead mimid-hehk.11).' mimid-1wgh.272: 'flow::MAX_HELLO_LEN, 64 KiB: the largest FrontEndHello body, refused tooLarge by the agent before decoding (bead mimid-hehk.11).' Open for Mark: (1) binary-live-stream.md §3.5 now fixes the hello limit as protocol text (client MUST NOT exceed 64 KiB, provider MUST refuse) instead of MAY at maxRequestBytes: acceptable? (2) no per-frame item-count limit added (nothing is reserved any more; an authenticated 8 MiB frame of one-octet items still decodes to a few hundred MiB, stated in mimid-live Limitations): want one? (3) new dev-dependency stats_alloc =0.1.10 for the allocation test (test crates forbid unsafe, so a counting allocator cannot be written in-tree): acceptable?",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T00:46:07.280543074Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T01:19:26.683541906Z",
+  "closed_at": "2026-12-13T01:19:26.683541906Z",
+  "close_reason": "Mark 2026-12-12: hello limit optional (MAY) in the spec, mimid caps at 8 KiB; add the item cap; keep stats_alloc. Work filed as mimid-hehk.277.",
+  "labels": [
+    "human",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.275",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T00:46:07.353073247Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

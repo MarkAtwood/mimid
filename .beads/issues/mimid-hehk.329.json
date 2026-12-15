@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.329",
+  "title": "tests: sweep mimid-agent tests that wait on Store::state then read through JMAP/IRC (change shown only at the save)",
+  "description": "From mimid-hehk.322: common::until_store (~173 uses in crates/mimid-agent/tests) waits on Store::state, which a sync round updates before the save that writes the JMAP projection and publishes the change. A caller that then reads through JMAP or IRC can race. Find such callers and wait on the published change (published_since / Store::changes_since) instead.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T17:26:20.880735357Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T17:26:20.880735357Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.329",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T17:26:21.015402115Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

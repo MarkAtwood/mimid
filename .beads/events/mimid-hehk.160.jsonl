@@ -3,3 +3,4 @@
 {"id":"01a26668-81c6-71fa-b8b8-4e49a06d786d","issue_id":"mimid-hehk.160","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: readability","created_at":"2026-12-11T18:40:54.726130495Z"}
 {"id":"01a26668-81c8-7bea-ad93-ab8afae79389","issue_id":"mimid-hehk.160","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: idiomatic-rust","created_at":"2026-12-11T18:40:54.728782024Z"}
 {"id":"01a26668-81cb-78cf-aac1-6a43d808a570","issue_id":"mimid-hehk.160","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: error-handling","created_at":"2026-12-11T18:40:54.731578218Z"}
+{"id":"01a275dd-38e7-725d-b71c-1b4bfa0b299f","issue_id":"mimid-hehk.160","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Done in P3 batch D, merge d5726a67.","created_at":"2026-12-14T18:42:42.023156581Z"}

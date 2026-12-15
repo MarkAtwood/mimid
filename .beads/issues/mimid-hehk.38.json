@@ -2,13 +2,15 @@
   "id": "mimid-hehk.38",
   "title": "AGENTS.md build and test: the interop-tools loop exits 0 when a tool does not compile",
   "description": "Where: AGENTS.md:225-227.\n\nTrigger: one of the eight interop tools fails `cargo check`.\n\nWhat goes wrong: the loop is `cargo check ... || break`, and `break` succeeds, so the loop's status is 0. An agent or script that runs the block and reads the exit status sees a pass. This loop was added because tools stopped compiling unnoticed.\n\nWhat I checked: I ran the same shape in bash with `false` in place of cargo; the status is 0. CI is not affected: .github/workflows/ci.yml:51 has no `|| break` and runs under `bash -e`.\n\nSuggested fix: run the loop in a subshell that does `|| exit 1`.\n\nConfidence: high.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:30.045138036Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:30.045138036Z",
+  "updated_at": "2026-12-14T18:23:11.31375133Z",
+  "closed_at": "2026-12-14T18:23:11.31375133Z",
+  "close_reason": "Done in P3 batch A, merge d9b9076a.",
   "labels": [
     "review",
     "correctness"

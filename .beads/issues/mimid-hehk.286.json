@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.286",
+  "title": "agent core: awaiting-tree Welcomes and outbox entries retried at every sync with no backoff and no end",
+  "description": "From audit mimid-hehk.282. (1) crates/mimid-agent-core/src/agent.rs:8938-8986, :9019-9023: a Welcome whose ratchet-tree fetch keeps failing in a passing way (dead peer hub, serverFail) is asked for again on every receive for ever (its own ponytail comment says so), and holds a pending-invite slot (state.rs:592), so unreachable hubs can hold slots for good. Proposed: per-Welcome crate::backoff, and drop it with Event::Problem once the KeyPackage it used is past not_after (see the KeyPackage-expiry bead filed with this audit). (2) crates/mimid-agent-core/src/outbox.rs:178-187: an entry answered serverFail/serverUnavailable/unauthorized is resent at every sync; outbox_not_before is kept only for rateLimited, the table has no timestamp column, and past mimid-server's ACCEPTED_RETENTION_MS (30 days) a resend is no longer answered from the server's record (outbox Limitations: duplicate or wrongEpoch). Proposed: add queued_at, back off per room, give up an entry older than the provider's retention (refusal notice, room marked). hehk.272 covers only left rooms.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:35:23.261929903Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:35:23.261929903Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.286",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:35:23.402567947Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

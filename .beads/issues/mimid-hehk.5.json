@@ -2,13 +2,15 @@
   "id": "mimid-hehk.5",
   "title": "server fanout: finding the queue heads scans a destination's whole backlog, so draining it is quadratic",
   "description": "**Where:** crates/mimid-server/src/store/outbox.rs `outbox_heads_to` and `outbox_domains`; callers hub/fanout.rs `deliver_due_to` (once per round, in a loop) and `start_workers` (on every wake, so after every accepted message).\n\n**Trigger:** a peer that is down or slow while its rooms stay busy. The cap lets one destination queue 1,000,000 rows or 1 GiB (`DEFAULT_OUTBOX_MAX_ROWS`, `DEFAULT_OUTBOX_MAX_BYTES`).\n\n**What goes wrong:** the head of each queue is found with `SELECT MIN(id) FROM outbox WHERE domain = ? GROUP BY room_id`. The index on (domain, id) does not hold room_id, so SQLite reads every queued row of the domain from the table and groups in a temporary B-tree, to return one row per room. `SELECT DISTINCT domain` walks every row of the index.\n\nMeasured with Python's SQLite 3.45, 1,000,000 rows of 700 octets in 20 rooms, in memory: 400 ms for `outbox_heads_to` (on disk it also reads the whole table). Two effects:\n\n1. While the peer is down, each accepted message in any room wakes its worker, which runs the scan before finding nothing due. One of the four read connections is then busy with it for as long as messages keep coming.\n2. When the peer returns, each round sends at most one request per room and scans again, so draining N rows costs N/rooms scans of what is left. One room with 100,000 queued rows, to a peer that takes one row a request (the default for every peer not named in `Batching::peers`), is 100,000 scans averaging about 20 ms: over half an hour of scanning, on top of the requests. The time is quadratic in the backlog.\n\n**What I checked:** the plan is `SEARCH outbox USING INDEX outbox_by_domain (domain=?)` with `USE TEMP B-TREE FOR GROUP BY`. mimid-1wgh.6.87 tracks the rows of a dead peer being kept, not the cost of reading past them; the cap (mimid-1wgh.360) bounds N at a size where this already hurts.\n\n**Suggested fix:** replace `outbox_by_domain (domain, id)` with an index on (domain, room_id, id) and step through the rooms with a recursive query (`SELECT MIN(room_id) ... WHERE domain = ? AND room_id \u003e ?`), which is one seek per room. Read the domains from `outbox_depth WHERE rows \u003e 0`, which the triggers already keep. `outbox_depths` finds the oldest row with ORDER BY id LIMIT 1 and needs enqueued_at by (domain, id), so check that query if the old index goes.\n\n**Confidence:** high on the plans and the growth; the drain time is estimated from the measured scan.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:35:49.129352533Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:35:49.129352533Z",
+  "updated_at": "2026-12-12T23:12:22.265894622Z",
+  "closed_at": "2026-12-12T23:12:22.265894622Z",
+  "close_reason": "Fixed (merged on main): migration 0033 adds outbox_by_domain_room; outbox_heads_to steps room by room with one seek each; outbox_domains reads outbox_depth. outbox_by_domain kept for the depths query.",
   "labels": [
     "review",
     "efficiency"

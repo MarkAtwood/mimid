@@ -1,0 +1,24 @@
+{
+  "id": "mimid-hehk.341",
+  "title": "docs: PeerClient::catch_up rustdoc still says the out-of-window refusal is HTTP 410 (a response code in a 200 since decision mimid-1wgh.37.104.14)",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T04:24:26.382926707Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T04:24:26.382926707Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.341",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T04:24:26.501671151Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

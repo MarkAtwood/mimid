@@ -1,3 +1,4 @@
 {"id":"01a26665-6184-7747-8d04-f524480540d9","issue_id":"mimid-hehk.37","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-11T18:37:29.860478269Z"}
 {"id":"01a26665-6188-7bb2-9628-6922eeeafceb","issue_id":"mimid-hehk.37","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:37:29.864767506Z"}
 {"id":"01a26665-618f-7868-9f3a-1d4c413a23a1","issue_id":"mimid-hehk.37","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-11T18:37:29.871551714Z"}
+{"id":"01a275cb-59d9-7e38-ac66-2e01b5bb04df","issue_id":"mimid-hehk.37","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Done in P3 batch A, merge d9b9076a.","created_at":"2026-12-14T18:23:10.809933629Z"}

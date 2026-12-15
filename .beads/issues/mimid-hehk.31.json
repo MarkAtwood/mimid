@@ -2,13 +2,15 @@
   "id": "mimid-hehk.31",
   "title": "server net: no deadline on request headers, bodies or idle connections, because hyper's default needs a timer that is not set",
   "description": "**Where:** crates/mimid-server/src/net.rs `connection`, l.271-275: the hyper-util `auto::Builder` is built without a timer.\n\n**Trigger:** anyone who can reach the protocol listener opens connections and sends nothing, part of a header, or part of a body.\n\n**What goes wrong:** hyper's 30 s header timeout is on by default but needs a timer (hyper 1.12.0 server/conn/http1.rs: \"Requires a Timer set by Builder::timer to take effect\"), so it never runs. Reading a body has no deadline either (provider_auth::check, `to_bytes`), nor does an idle keep-alive connection. Such a connection is held until the client closes it. A source may hold 256, and nothing limits all sources together, so a few addresses use up the process's file descriptors without authenticating. A source holding `source_bodies` unfinished bodies also keeps every other client at its address at 429.\n\n**What I checked:** the module's Limitations accept this for the TLS handshake only (\"has no deadline of its own; the source's connection limit bounds how many one source can hold open\"); they say nothing of headers, bodies or idle connections. connections.rs has no age or idle limit. Shutdown is bounded by SHUTDOWN_GRACE, so it is not affected.\n\n**Suggested fix:** `builder.http1().timer(TokioTimer::new())`, which turns the default on, the same for `http2()` with a keep-alive interval, and a `tokio::time::timeout` around the TLS handshake and `to_bytes`. If it is meant as an accepted limit, say so in Limitations beside the handshake's.\n\n**Confidence:** high on the missing timer; the effect depends on the deployment's descriptor limit.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:10.279699662Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:10.279699662Z",
+  "updated_at": "2026-12-14T15:50:48.291954417Z",
+  "closed_at": "2026-12-14T15:50:48.291954417Z",
+  "close_reason": "Done: net::serve sets hyper's timer with header_read_timeout = REQUEST_DEADLINE (30 s = peer::REQUEST_TIMEOUT), a body deadline answered 408, an idle close covering version sniffing and HTTP/2, a TLS handshake deadline (= peer::CONNECT_TIMEOUT), and a bounded graceful close. Agent listeners: mimid-hehk.344.",
   "labels": [
     "review",
     "correctness"

@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.311",
+  "title": "agent http: JMAP downloads have no concurrency limit, per user or in total",
+  "description": "From mimid-hehk.283: uploads and API requests now have per-user permits (maxConcurrentUpload/maxConcurrentRequests, RFC 8620 §2), but blob downloads have none, so one user's many parallel downloads can take the agent's IO and memory from the others. Per AGENTS.md's limits rule, bound downloads in flight per user, computed (e.g. from maxConcurrentRequests or the user's share), and note it in docs/design/multi-user-agent.md.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T07:46:05.703611322Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T07:46:05.703611322Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.311",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T07:46:05.784766896Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

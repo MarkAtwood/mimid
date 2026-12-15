@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.293",
+  "title": "agent-store credentials: add/revoke loops grow the shared credential table and slow every user's login",
+  "description": "From audit mimid-hehk.282 (tenant fairness, half-done records). Users add and revoke their own app passwords (service.rs:74-75); add limits only the unrevoked count (crates/mimid-agent-store/src/credentials.rs:1637 MAX_ACTIVE). Revoked rows are kept REVOKED_KEPT_MS (30 days) and purged only when that user's store opens at start (credentials.rs:914-925). The reload reads every row of every user, revoked included (:965-967); it runs whenever PRAGMA data_version moves (:1088), the table is in the shared mimid.sqlite (daemon.rs:414) so any user's sync write moves it, and that check runs before every login check (:1219, :1309, :1326, :1353). Fails: one user's add/revoke loop makes every user's logins re-read an ever-larger table. Proposed: keep at most MAX_ACTIVE revoked rows per user (delete the oldest on revoke) and purge past-30-day rows on revoke and refresh, not only at open.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:05.781831914Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T10:25:34.159792884Z",
+  "closed_at": "2026-12-13T10:25:34.159792884Z",
+  "close_reason": "Done: revoked rows bounded (30 days or newest MAX_REVOKED=MAX_ACTIVE), purged at open/revoke/replace; in-memory table holds unrevoked rows keyed by user, so a check walks only its own user's rows. Tests assert rows read and the query plan.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.293",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:07.102533934Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

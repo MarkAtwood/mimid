@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.305",
+  "title": "server: FetchAsset proxies assets up to 64 MiB that the 16 MiB live-stream frame cannot carry",
+  "description": "From audit mimid-hehk.282 (computed limits). crates/mimid-server/src/hub/assets.rs:46 lets FetchAsset fetch up to 64 MiB; the answer goes out as one frame with no size check (stream/connection.rs:141), while the hello declares a 16 MiB frame limit (:336) and the agent reads under it (mimid-agent-core/src/stream.rs:353). Fails: a 16-64 MiB asset on another provider costs the server up to 64 MiB and a fetch, then drops the agent's connection; the agent's attachment retry repeats it. Proposed: for FetchAsset compute the limit as the frame limit less the answer's envelope and refuse larger as tooLarge before reading; keep 64 MiB for proxyDownload.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:55.874770685Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:36:55.874770685Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.305",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:56.130234471Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

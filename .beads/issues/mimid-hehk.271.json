@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.271",
+  "title": "Amend decision mimid-1wgh.208: an edit or retraction carries its own device's trust (keep the worse mark)",
+  "description": "From mimid-hehk.126 (landed). Proposed addition to mimid-1wgh.208: 'A received edit or retraction is new content from a device of its own: the message's senderClient and senderTrust take that device's snapshot unless the message's trust is marked worse (marked over unmarked, then changed, certificateUnverified, unverified), so editing never escapes a mark (bead mimid-hehk.126). A reaction keeps its own device's snapshot. Neither is rewritten by a later verification.' Open for Mark: (1) one trust per message, keeping the worse (as built, ponytail-marked), or trust per revision of the edit history, which lets the mark drop when a verified device edits again and shows who wrote each version? (2) a reaction's take-back carries no mark (its record is gone); an edit still loses the (via ...) attribution.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T20:33:19.359877443Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T01:16:08.941068512Z",
+  "closed_at": "2026-12-13T01:16:08.941068512Z",
+  "close_reason": "Mark 2026-12-12: keep the worse mark, one per message; mimid-1wgh.208 amended.",
+  "labels": [
+    "human",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.271",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T20:33:19.426746629Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

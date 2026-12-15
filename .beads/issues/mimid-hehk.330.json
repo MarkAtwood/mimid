@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.330",
+  "title": "agent-store notice: verification_notice prints 'fingerprint 61930 ....' (ellipsis plus full stop)",
+  "description": "From mimid-hehk.327: notice::verification_notice writes the fingerprint's first group, then '...', then the sentence's full stop, giving '....'. Cosmetic; update the text and the irc_identity test that matches it.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T17:48:15.355890107Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T18:42:43.009961389Z",
+  "closed_at": "2026-12-14T18:42:43.009961389Z",
+  "close_reason": "Done in P3 batch D, merge d5726a67.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.330",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T17:48:15.568569895Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

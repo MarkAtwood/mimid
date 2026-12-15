@@ -2,3 +2,4 @@
 {"id":"01a26665-f838-799c-9e69-7dccb29f9789","issue_id":"mimid-hehk.73","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:38:08.440630141Z"}
 {"id":"01a26665-f83b-77fd-995e-fdb669a5f903","issue_id":"mimid-hehk.73","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: crypto-security","created_at":"2026-12-11T18:38:08.443523885Z"}
 {"id":"01a26665-f83e-76bd-bda4-649b898fc787","issue_id":"mimid-hehk.73","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: untrusted-input","created_at":"2026-12-11T18:38:08.446442103Z"}
+{"id":"01a27630-8955-71eb-ab5b-c39e0a08c10b","issue_id":"mimid-hehk.73","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Duplicate of mimid-hehk.156 (P2 grouping pass 2026-12-14).","created_at":"2026-12-14T20:13:42.101127889Z"}

@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.336",
+  "title": "agent-store: an undone retraction (Undo::Retraction) does not restore the pending attachment entry it removed",
+  "description": "From mimid-hehk.23: when a queued retraction is refused and undone, the message's earlier content comes back but a pending_attachments entry the retraction removed does not, so an attachment still waiting for a retry stays unfetched. Pre-existing.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T01:59:51.37479721Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T01:59:51.37479721Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.336",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T01:59:51.562470354Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

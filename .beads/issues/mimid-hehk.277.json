@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.277",
+  "title": "live/frontend: hello cap optional in the spec, 8 KiB in mimid; add a per-frame CBOR item cap",
+  "description": "Mark 2026-12-12, deciding mimid-hehk.275. (1) binary-live-stream.md §3.5: undo the fixed MUST from mimid-hehk.11 (commit 0bc3b277); the protocol says a provider MAY refuse a ClientHello larger than it is willing to decode (keep the client advice short). mimid itself caps the hello at 8 KiB: mimid_live::MAX_HELLO_BYTES = 8 KiB and mimid_frontend::flow::MAX_HELLO_LEN = 8 KiB (mimid's ClientHello is ~120 octets, a long provider token such as a JWT fits; FrontEndHello is under 500 octets). Update Appendix B, agent-frontend-protocol.md accept step 3, rustdoc, and the at/past-limit tests. (2) Add a named per-frame item cap to mimid-live's CBOR decoder (shared by mimid-frontend), about 1M items (counting every array element, map key and value), enforced as items are read, fail closed; test at and past it, and confirm the largest legitimate frames stay well under. (3) stats_alloc dev-dependency: kept (Mark). Then amend decisions: mimid-1wgh.78 'MAX_HELLO_BYTES, 8 KiB: mimid refuses a larger ClientHello tooLarge before decoding; the protocol leaves the limit to the provider (MAY)'; mimid-1wgh.272 'flow::MAX_HELLO_LEN, 8 KiB: the largest FrontEndHello body, refused tooLarge before decoding'; and the item cap's constant.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T01:19:25.331703033Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T01:56:07.182609756Z",
+  "closed_at": "2026-12-13T01:56:07.182609756Z",
+  "close_reason": "Done (merged on main, per Mark's decision on .275): hello caps 8 KiB in mimid with a MAY in §3.5; cbor::MAX_ITEMS = 2^20 per frame; decisions .78, .272, .76 amended. Hang seen in run 1 filed as mimid-hehk.281.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.277",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T01:19:26.116679467Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

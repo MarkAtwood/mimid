@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.291",
+  "title": "agent-store blobs: unreferenced blob files from retractions, deletions and put() have no end and no quota",
+  "description": "From audit mimid-hehk.282 (half-done records). Only three things delete a blob file: a JMAP upload making room (crates/mimid-agent-store/src/blobs.rs:453, only enough for that upload), message expiry (store.rs:598-630 / expiry.rs:408) and forgetting a room (action.rs:1779-1798). Left behind for good: retract_message (state.rs:411-417) clears message.attachments but not the files; delete_message (state.rs:350, action.rs:2385; JMAP Message/destroy, front-end request.rs:1451) likewise; a retry fetch that succeeds after its message was deleted stores the file anyway (sync/attachments.rs:281-286); BlobStore::put (blobs.rs:350) has no quota, and its callers (front-end BlobPut api.rs:670, IRC DCC, drive Attach drive.rs:472) leave the file when the send fails. Fails: on an IRC-only agent (no JMAP uploads, so no making room) a room member sending and retracting 16 MiB attachments grows the shared blob directory without bound; blobs.rs:45's Limitations ('stay on disk up to the quota') is false for these paths. Proposed: delete blobs on delete_message and retraction as forgetting a room does; put put() under the upload quota; and a sweep in the runner's expiry pass for files no user names, not held, older than an hour.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:02.708012986Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T10:56:09.762229392Z",
+  "closed_at": "2026-12-13T10:56:09.762229392Z",
+  "close_reason": "Done: blob files deleted when their last reference goes (delete, retract, peer retraction, late retry fetch), periodic sweep of unreferenced files older than the 1h rule (at start and every quarter hour), put_blob held to the quota. Filed mimid-hehk.316, mimid-hehk.317.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.291",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:03.371768062Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

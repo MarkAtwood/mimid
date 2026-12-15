@@ -2,13 +2,15 @@
   "id": "mimid-hehk.29",
   "title": "server net: the accept loop spins and floods the log when the process is out of file descriptors",
   "description": "**Where:** crates/mimid-server/src/net.rs `serve`, l.181-190: on an accept error, a WARN `accept_failed` and `continue`.\n\n**Trigger:** the process is out of file descriptors (EMFILE or ENFILE). Connections are limited to 256 per source address with no limit over all sources, so with the usual soft limit of 1024 descriptors four or five sources reach it. Connections that send nothing are never closed (see the issue on the missing header timeout), so this needs no authentication and no traffic.\n\n**What goes wrong:** the pending connection stays in the listen queue, so `accept` fails again at once. The loop uses a whole worker and writes WARN lines as fast as it can until a descriptor is freed. SQLite opens and outgoing peer connections are failing in the same period, and the log can fill the disk the database is on.\n\n**What I checked:** `accept` (same file) returns the listener's error unchanged; tokio does not back off; `axum::serve`, used for the local listener, sleeps one second on such errors, which is what this loop replaced. No NOFILE setting or advice exists in the repository, and no Limitation or bead covers it.\n\n**Suggested fix:** as axum does: continue at once for connection errors (ConnectionAborted, ConnectionReset, ConnectionRefused), otherwise wait a second, still selecting on shutdown, before accepting again. Consider a limit on connections over all sources.\n\n**Confidence:** high.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:09.904976227Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:09.904976227Z",
+  "updated_at": "2026-12-14T03:04:18.983242504Z",
+  "closed_at": "2026-12-14T03:04:18.983242504Z",
+  "close_reason": "Done: server accept loop skips connection errors at DEBUG, logs other failures through the rate-limited Refusal::AcceptFailed and pauses 1 s, cut short when a connection ends. Agent listeners: mimid-hehk.338; connection cap from RLIMIT_NOFILE: mimid-hehk.339.",
   "labels": [
     "review",
     "correctness"

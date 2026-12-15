@@ -2,13 +2,15 @@
   "id": "mimid-hehk.22",
   "title": "agent-store sync.rs: participants stay stale after a kick and re-invite read in one sync",
   "description": "Where: crates/mimid-agent-store/src/sync.rs:829-879 (`reconcile_rooms`, `rejoined`), 1127-1149 (`MembersChanged`, `Left`), 1219 (`set_participants`), 718 (`fill_roles`).\n\nTrigger: while this device is offline it is removed from a room and later invited back to the same room, and the participants change between its removal and the new Welcome. Any moderator's ordinary kick and re-invite does it.\n\nWhat goes wrong: one `agent.receive()` returns both the events from before the removal, with `Event::Left`, and the new invite. The round runs in this order:\n1. `accept_invites` joins, so the agent is Active in the room.\n2. `reconcile_rooms` sees a record still `Active` (its `Left` is not applied yet), so `rejoined` returns early and refreshes nothing.\n3. The old `MembersChanged` events set the record's participants to the pre-removal lists they carry.\n4. `Event::Left` is ignored, because the agent is active again.\nThe second pass of the loop finds an Active record and refreshes nothing either. Somebody who was added while the user was out is missing from the room's participant list in every front end, with the name and subject stale too, until the next Commit that changes them. The user can send to a room without seeing who reads it.\n\nWhat I checked: `Agent::join_now` (agent-core agent.rs:3415) journals no `MembersChanged` for a join from a Welcome (a join by external Commit does, `joined_externally`). `fill_roles` refreshes only a record with empty names, capabilities or participants, or a participant without a role; a missing participant is none of those. `refresh_access` covers two flags only. `refresh_clients` writes Client and Person records, not `Room::participants`. Bead mimid-bmtk fixed the case where `Left` was applied in an earlier sync, not this one.\n\nSuggested fix: for a room in `report.joined`, or where `Event::Left` is ignored because the agent is active, set participants, roles, name and subject from the agent after the events are applied. Alternatively have `set_participants` use `agent.participants(uri)` rather than the event's list when the agent is Active.\n\nConfidence: medium-high (from the code, not run).\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:08.635783234Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:08.635783234Z",
+  "updated_at": "2026-12-14T01:13:53.699763052Z",
+  "closed_at": "2026-12-14T01:13:53.699763052Z",
+  "close_reason": "Done: when a sync reads a removal and a new Welcome, the skipped Left now runs rejoined, which resets participants with roles, person records, name and subject from the agent and pushes RoomChanged; subject_set cleared if the subject changed while out.",
   "labels": [
     "review",
     "correctness"

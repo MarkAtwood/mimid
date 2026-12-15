@@ -2,13 +2,15 @@
   "id": "mimid-hehk.126",
   "title": "mimid-agent-irc render: an edit is shown with no trust mark, so an unverified device can avoid it by editing",
   "description": "**Where.** crates/mimid-agent-irc/src/render.rs `show_change` (about 1170-1213); crates/mimid-agent-store/src/sync/replace.rs (about 95-163) and state.rs `edit_message` (390); crates/mimid-agent-irc/src/webpush.rs `message_line`.\n\n**Trigger.** A device of a contact's account that is marked `unverified` or `changed`, such as one a dishonest provider added, sends an edit of a message the contact sent earlier from a device the user trusts.\n\n**What goes wrong.** The edit is shown as `(edited) \u003cnew text\u003e` from the contact's nick, with no `[unverified device] ` or `[changed identity] ` prefix and no `reviewcommit.com/trust` tag. The same device's new messages would carry both. docs/design/identity-trust.md §6.1 asks for the prefix on a message \"because a stock client shows nothing else\", and for the tag on \"every received message\". So the mark is avoided by editing an old message instead of sending one.\n\nTwo causes: IRC ignores `sender_trust` when it shows an edit, so even a message already marked loses its mark when edited; and the store does not look at the edit's own sending device, so the record keeps the trust of the original. JMAP readers of `senderTrust` would see the original's too. I did not check the JMAP front end.\n\nA pushed line (`message_line`) has no trust prefix either, so a push notification never shows the mark. An edit also loses the `(via ...)` attribution of `via_text`.\n\n**What I checked.** `snapshot` is called only for new messages in sync.rs; replace.rs never reads `sender_key` for trust; no edit case in mimid-agent/tests/irc_identity.rs; nothing on edits in identity-trust.md or the Limitations; bead mimid-7n7n.10.7 (the prefix) is closed and silent on it.\n\n**Suggested fix.** Take the snapshot for an edit as for a new message and keep the worse of the two, or store it with the revision; use the prefix and tag in `show_change`; use the prefix in the pushed line.\n\n**Confidence.** High on the code path. That an attacker can add such a device is the case identity-trust.md is written for.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 1,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:40:27.584051347Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:40:27.584051347Z",
+  "updated_at": "2026-12-12T20:33:24.831220138Z",
+  "closed_at": "2026-12-12T20:33:24.831220138Z",
+  "close_reason": "Fixed (merged on main): IRC marks edits, retractions, reactions and Web Push lines by the authenticated sending device's trust; the store keeps the worse mark across edits. JMAP gap filed as mimid-hehk.270; decision amendment as mimid-hehk.271.",
   "labels": [
     "review",
     "correctness"

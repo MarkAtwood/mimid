@@ -2,13 +2,15 @@
   "id": "mimid-hehk.7",
   "title": "agent core: catching up n Messages rewrites a list of all n after each one (State::handled)",
   "description": "**Where:** crates/mimid-agent-core/src/state.rs `State::handled`, `mark_handled`, `was_handled`, `save`; src/agent.rs `handle_message`, `batch_step`, `receive`.\n\n**Trigger:** an agent catching up: back after days offline, a new device replayed the account's store, or a busy room after an outage.\n\n**What goes wrong:** `messages_since` returns the whole replay at once. Each Message handled appends its chat and id to `handled`, which is cleared only at the end of `receive`. After each one the whole `State` is serialized and written twice, once at the end of `handle_message` and once in `batch_step`. So Message n writes a record of about n entries, and looking each one up (`was_handled`) walks the list: the catch-up is quadratic.\n\nAn entry is about 80 octets of JSON (two 26-character ULIDs and the member names). For 10,000 Messages the row reaches 800 KB and averages 400 KB, times 20,000 saves is about 8 GB serialized and put through SQLite, with `secure_delete` overwriting what it replaces, all under the write gate. For 50,000 it is 200 GB.\n\n**The list is not needed for a Message with a Chat.** `handle_message` sets `last_handled[chat]` to the id in the same save, and `handle_fetched` already skips any Message whose id is at or below it. Only a Message with an empty `chat` depends on `handled`. The Messages of a held room are skipped without moving `last_handled`, so they are unaffected.\n\n**What I checked:** no cap on `handled`, unlike `sent` and `own_ids` (`MAX_SENT`) or `held` (`MAX_HELD`). Batching (bead mimid-vc8m.9) groups the commits, not the state writes. Bead mimid-604m.9 looked at the second save and kept it because it writes an unchanged page; that reasoning is about one transaction with a small row, and it still serializes the state again.\n\n**Suggested fix:** push to `handled` only when `chat` is empty. Within a batch, save the state once before the COMMIT, and keep the per-delivery save for the journal rows only, or let `handle_message` leave the save to `batch_step`.\n\n**Confidence:** high on the growth; the totals are arithmetic.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:35:49.489775007Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:35:49.489775007Z",
+  "updated_at": "2026-12-12T23:32:59.062095913Z",
+  "closed_at": "2026-12-12T23:32:59.062095913Z",
+  "close_reason": "Fixed (merged on main): State::handled keeps only empty-chat Messages (last_handled covers the rest) and each delivery saves the state once, so a catch-up's writes no longer grow with the backlog.",
   "labels": [
     "review",
     "efficiency"

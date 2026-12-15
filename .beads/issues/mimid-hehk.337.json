@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.337",
+  "title": "flaky: mimid-server binary_smoke sigint_during_startup_stops_cleanly hangs under load (seen in .27 and .299 runs)",
+  "description": "Hung until nextest's 10-minute kill in a targeted run during mimid-hehk.27 (2026-12-13); also timed out once in a full mimid-server run during .299 at load ~188. Passes alone (36-46 s). Find what the test or the binary waits on when SIGINT arrives during startup under load; a hang, not slowness.",
+  "notes": "Also 2026-12-14 full check at d8134e30: sigusr1_during_startup_does_not_end_the_server failed because mimid exited 1 with 'binding local_listen 127.0.0.1:36345: Address already in use'. The binary_smoke tests pick a free port and the child binds it later, so a parallel test can take it first. Fix both: hand the child its port without a gap (port 0 and read the bound address from the log, or pass a held listener), and find the SIGINT hang.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T02:15:25.867114512Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T04:07:34.379782051Z",
+  "closed_at": "2026-12-14T04:07:34.379782051Z",
+  "close_reason": "Done: test-only. binary_smoke holds its ports until mimid binds them (shared common/port.rs with mtls_binaries); wait_for_line drains both pipes on exit; the SIGINT-at-startup test does one start per line at three lines (the 'hang' was 50 SQLite migrations under I/O pressure, not a hang). Shutdown sweep WARNs: mimid-hehk.340.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.337",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T02:15:26.023158549Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.284",
+  "title": "agent core: held messages are bounded by count not octets, and those of a dropped invite end only by eviction",
+  "description": "From audit mimid-hehk.282 (half-done records). crates/mimid-agent-core/src/agent.rs:96 MAX_HELD = 256; :9212-9219 pushes a message for a not-yet-joined room onto state.held, stored as hex (state.rs:201-212). Only the join paths (agent.rs:3825, :5045) and oldest-first eviction past 256 empty it. Fails: a stranger who invites the user and posts 256 messages near mimid_live::MAX_MESSAGE_BYTES (~16 MiB) pins up to ~8 GiB (hex doubles it) in memory and in the agent_state row; if the invite is then refused as full, evicted (hehk.274), discarded (hehk.279) or declined, its held messages stay until 256 newer ones push them out. Proposed: bound held by total octets computed from the frame cap times the pending invites (one frame's worth per pending invite/awaiting-tree Welcome); drop a room's held messages when its invite is dropped, refused or declined. Complements hehk.274 (1), which moves held messages to rows but gives them no byte bound or end.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:35:22.408457974Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T08:19:30.208358216Z",
+  "closed_at": "2026-12-13T08:19:30.208358216Z",
+  "close_reason": "Done: held messages bounded by octets computed from the frame cap (one frame per room, one per pending invite or tree-waiting Welcome, +1), oldest dropped without gaps; a dropped/discarded/refused invite's held messages deleted in the same transaction. MAX_HELD count cap removed.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.284",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:35:22.570007766Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

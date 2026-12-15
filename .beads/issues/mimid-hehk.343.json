@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.343",
+  "title": "server local listener: refuse any request carrying an Origin header (a blind cross-site POST still reaches danger/sql and token minting without local_token)",
+  "description": "From mimid-hehk.55: the Host check stops DNS rebinding, but a page can still send a simple cross-site POST with Host 127.0.0.1:\u003cport\u003e and no preflight. It can't read the answer, but with no local_token it can run /local/v1/danger/sql or mint tokens blind. mimid admin and curl never send Origin; browsers always do on cross-site POST. Refuse (403) any request with an Origin header on the local listener, before the token check; test with a cross-site Origin.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T04:58:23.472649249Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T16:23:44.709329767Z",
+  "closed_at": "2026-12-14T16:23:44.709329767Z",
+  "close_reason": "Done: the local control listener refuses (403 cross-origin) any request carrying Origin, after the Host check and before the token check; startup WARN, operating.md and the AGENTS.md security row updated.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.343",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T04:58:23.559956444Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

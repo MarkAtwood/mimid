@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.327",
+  "title": "flaky: mimid-agent irc_identity identity_verify_accept_and_marked_lines_over_irc (late security-warning notice taken as the verify reply, :266)",
+  "description": "Full check on main at 011f109b: the test's 'verify alice-a-cr3p 1234' read said[0] = the asynchronous 'Security warning from your mimid agent: you accepted ... without a did:webvh identity' notice from the earlier 'accept ... basic confirm', instead of the verify reply. Log: scratchpad batch-checks.log around line 1580. The helper ask() takes the next lines after the command without matching them to it; the notice is a service NOTICE that can arrive after the accept reply. Fix the test to wait for that notice after accept (or match replies to their command), or, if the product should send the warning before the accept reply, fix ordering there. No sleeps.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T17:08:55.669055804Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T17:48:00.58174048Z",
+  "closed_at": "2026-12-13T17:48:00.58174048Z",
+  "close_reason": "Done: product bug. The service's identity commands (verify, unverify, accept) never saved, so their notices waited for another save (verify's could wait indefinitely). They now save after each store write; test checks each notice follows its answer. 120/120 failed before under load, 0/200 after.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.327",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T17:08:56.406215713Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

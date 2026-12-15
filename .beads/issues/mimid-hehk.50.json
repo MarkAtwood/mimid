@@ -2,13 +2,15 @@
   "id": "mimid-hehk.50",
   "title": "server follower: the catch-up probe asks every room of every peer in turn, so one dead peer holds up all the others",
   "description": "Where\ncrates/mimid-server/src/follower/notify.rs:609-745 (spawn_probe, probe_all); crates/mimid-server/src/store/follower_log.rs:361 (probeable_rooms).\n\nTrigger\nA peer that is down, or slow to answer, hosts many of the rooms this provider follows. Or a hostile peer sends numbered fanout for many room IDs under its own domain: nothing requires a local member, so each one becomes a room to probe.\n\nWhat goes wrong\nprobe_all asks one room at a time, for all peers, and waits up to CONNECT_TIMEOUT (10 s) or REQUEST_TIMEOUT (30 s) for each. 1,000 rooms on a dead peer make a sweep last hours instead of the 15 minute interval, and rooms of healthy peers that sort after them wait for all of it. The probe is the only thing that finds a missing tail, so their users miss messages meanwhile, and one hub's retention window may pass. Nothing skips a peer that has just failed. Rooms with no current local member are probed as well, if one never joined.\n\nWhat I checked\nThe doc comment on probe_all argues for one room at a time because a probe \"almost always returns nothing\"; it does not consider a peer that does not answer. The breaker of decision mimid-1wgh.366 is the outbound fanout worker's and is not consulted here. leave_follower_room resets the position when the last member leaves, so only rooms that never had a member stay.\n\nSuggested fix\nGroup the rooms by hub and sweep each hub in its own task, one room at a time within it, and stop a hub's sweep after its first transport failure until the next tick. Leave out rooms with no current local member.\n\nConfidence: high on the code; medium on impact.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:36.665676391Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:36.665676391Z",
+  "updated_at": "2026-12-14T15:50:18.283356322Z",
+  "closed_at": "2026-12-14T15:50:18.283356322Z",
+  "close_reason": "Done: the periodic probe sweeps each hub concurrently (one request in flight per hub), rooms of one hub in order; a hub that gives no answer is skipped for the rest of the round with one warn. Follow-ups: mimid-hehk.342.",
   "labels": [
     "review",
     "correctness"

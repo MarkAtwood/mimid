@@ -2,13 +2,15 @@
   "id": "mimid-hehk.231",
   "title": "Worth defending: the agent's write gate, a FIFO queue the compiler and a commit hook enforce",
   "description": "**Where:** crates/mimid-agent-core/src/write_gate.rs (docs/design/multi-user-agent.md §5.1).\n\n**Worth defending:** all of an agent process's writers to `mimid.sqlite` wait in one first-come queue, instead of SQLite's busy handler, which sleeps and has no order, so one user's catch-up could starve the rest. Three things make it hard to misuse:\n\n- `Turn` is neither `Send` nor `Sync`, so the compiler refuses a spawned future that holds it across an `.await`;\n- a commit hook on every watched connection notices a commit made without a turn: it rolls it back in a debug build, so a test fails, and logs `agent_write_outside_gate` in a release build;\n- a batch lets a waiting writer in after the message under way, and is bounded by count and octets.\n\nThe busy timeout stays, as the backstop for another process only, and `busy_waits` counts it.\n\n**Do not** replace it with an async mutex (a turn could then span a network wait), a write connection pool, or a longer busy timeout.\n\n**What I checked:** write_gate.rs, `Agent::transaction` and the batch loop. The long hold in a store save (mimid-hehk.6) is a fault of what is done under the turn, not of the gate.\n\n**Confidence:** high.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:41:56.23904335Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:41:56.23904335Z",
+  "updated_at": "2026-12-13T20:20:51.191423451Z",
+  "closed_at": "2026-12-13T20:20:51.191423451Z",
+  "close_reason": "Worth-defending record, kept as a closed decision under mimid-1wgh (Mark 2026-12-13): read before simplifying this part.",
   "labels": [
     "review",
     "praise"
@@ -16,9 +18,9 @@
   "dependencies": [
     {
       "issue_id": "mimid-hehk.231",
-      "depends_on_id": "mimid-hehk",
+      "depends_on_id": "mimid-1wgh",
       "type": "parent-child",
-      "created_at": "2026-12-11T18:41:56.327684987Z",
+      "created_at": "2026-12-13T20:20:50.370175454Z",
       "created_by": "Mark Atwood",
       "metadata": "{}"
     }

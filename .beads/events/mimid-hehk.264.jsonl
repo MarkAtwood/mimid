@@ -1,0 +1,4 @@
+{"id":"01a26b1a-f880-7bcb-b540-5c22d68005ac","issue_id":"mimid-hehk.264","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-12T16:34:19.392774745Z"}
+{"id":"01a26b1a-f99b-73b1-a4f9-08c3bbfc3d6d","issue_id":"mimid-hehk.264","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: correctness","created_at":"2026-12-12T16:34:19.675243868Z"}
+{"id":"01a26b1a-fc99-7076-aaee-1301385215ed","issue_id":"mimid-hehk.264","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-12T16:34:20.441031319Z"}
+{"id":"01a26b4b-d924-79e2-8e3f-a61505c328f7","issue_id":"mimid-hehk.264","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed (merged on main, per Mark's decision on .258): retry::may_pass retries an attachment fetch answered unauthorized under MAX_ATTEMPTS.","created_at":"2026-12-12T17:27:42.628649386Z"}

@@ -2,3 +2,4 @@
 {"id":"01a26669-21da-72d0-8fa2-0c855f8fca96","issue_id":"mimid-hehk.205","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-11T18:41:35.706185237Z"}
 {"id":"01a26669-21dc-7d23-8299-792d0706845b","issue_id":"mimid-hehk.205","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: c-safety","created_at":"2026-12-11T18:41:35.708861952Z"}
 {"id":"01a26669-21e1-7348-977f-b5f9a3f79942","issue_id":"mimid-hehk.205","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: null","created_at":"2026-12-11T18:41:35.713216117Z"}
+{"id":"01a275dd-3a1f-7ab5-a538-dea773c88fc1","issue_id":"mimid-hehk.205","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Done in P3 batch D, merge d5726a67.","created_at":"2026-12-14T18:42:42.335703182Z"}

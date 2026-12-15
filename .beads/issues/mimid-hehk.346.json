@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.346",
+  "title": "didwebvh -01 §5.2: numbers are doubles with no other limit, but mimid refuses integers above 2^53-1 (decision 4.81.9)",
+  "description": "From mimid-hehk.245. Lifting the check is safe only if crate-jmap's JCS serialises big integers as RFC 8785 does (as doubles); otherwise entry hashes differ. Needs a look at crate-jmap's JCS, and any change there needs Mark's per-write approval. Documented in mls-didwebvh json.rs and lib.rs Limitations.",
+  "notes": "Mark 2026-12-14: follow -01. Drop the 2^53-1 integer refusal in mls-didwebvh; numbers are read and hashed as doubles per RFC 8785. crate-jmap-did-types/src/jcs.rs already writes integers above 2^53 via its f64 path, so no crate-jmap change. Amend decision mimid-1wgh.4.81.9 to say it is superseded by -01 §5.2. Test: a log entry with an integer above 2^53 verifies and hashes as the RFC 8785 form.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-14T17:11:45.734522886Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-14T20:06:47.906317347Z",
+  "closed_at": "2026-12-14T20:06:47.906317347Z",
+  "close_reason": "Done with .347 (Mark 2026-12-14): integers past 2^53 are read as RFC 8785 doubles (only non-finite refused); updateKeys elements must be public-key multikeys (decision mimid-1wgh.383). Vectors regenerated with generate.mjs; earlier vectors byte-identical. Other base58btc lengths: mimid-hehk.349.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.346",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-14T17:11:45.818136079Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

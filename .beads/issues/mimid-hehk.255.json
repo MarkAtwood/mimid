@@ -2,15 +2,17 @@
   "id": "mimid-hehk.255",
   "title": "mimid-irc: push subscriptions of a credential revoked while it was not connected keep being pushed",
   "description": "Found while fixing mimid-hehk.118. The out-of-process IRC front end (mimid-irc) keeps its Web Push subscriptions in irc.sqlite and checks each one's credential with its Authenticator over the front-end socket. That Authenticator's is_active (mimid-frontend-client api.rs) knows only the CredentialRevoked frames the agent pushed to the current connection, and the agent pushes those only for credentials the connection was told of (agent-frontend-protocol.md §4.5). So a credential revoked while mimid-irc was stopped or disconnected, or one that registered in an earlier mimid-irc run, is taken as active, and its subscription goes on getting pushes. In process the check reads the credential table and catches every revocation.\n\nFixing it needs the front-end protocol to answer whether a credential is active (a request such as CredentialActive {credential} -\u003e bool, or the hello carrying the revoked ids since a point), a new member of a closed set and so a new v (§4.3). A protocol decision for Mark. Documented as a limitation in mimid-agent-store push.rs, mimid-agent-irc webpush.rs and docs/agent.md.",
-  "status": "open",
+  "notes": "Mark 2026-12-12: option A. New front-end protocol request CredentialActive {credential} -\u003e bool (new member of a closed set, so a new v per agent-frontend-protocol.md §4.3; record it in a decision bead under mimid-1wgh beside .261-.272). mimid-irc asks it for every stored push subscription's credential at each connect and reconnect, drops subscriptions whose credential is not active, then relies on the live CredentialRevoked frames as now. Rejected: (B) revocation history in the hello; (C) leaving the gap.",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-12T05:52:55.799762267Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-12T05:52:55.799762267Z",
+  "updated_at": "2026-12-13T06:30:48.200027451Z",
+  "closed_at": "2026-12-13T06:30:48.200027451Z",
+  "close_reason": "Done per decision mimid-1wgh.382: front-end protocol v2 CredentialActive {credential} -\u003e bool (own user's or agent token only); mimid-irc checks every push subscription's credential at each connect and drops inactive ones; v1 peers keep working (fallback logged once). Agent ended by an account API error; I reviewed the diff, merged main (one conflict, both fields kept) and reran the full check.",
   "labels": [
-    "human",
     "review"
   ],
   "dependencies": [

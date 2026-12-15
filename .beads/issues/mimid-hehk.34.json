@@ -2,13 +2,15 @@
   "id": "mimid-hehk.34",
   "title": "tools/acceptance/jmap-chat-js/run.sh: a caller's WORK directory is deleted at exit",
   "description": "Where: tools/acceptance/jmap-chat-js/run.sh:31-34 and :55.\n\nTrigger: run the script with WORK set to an existing directory and KEEP unset.\n\nWhat goes wrong: line 33 sets the removing trap only when the script made the directory itself with mktemp. Line 55 then replaces that trap with one that runs `rm -rf \"$WORK\"` whenever KEEP is empty, whoever made the directory. Everything the caller had in it is deleted, not only the `app` copy the script put there. The header says of WORK \"(a new mktemp -d, removed)\", which reads as the default being removed, and does not list KEEP at all.\n\nWhat I checked: the README mentions `WORK=... KEEP=1` together for installing Chromium, so KEEP is known there, but neither text warns that a given WORK is deleted without it.\n\nSuggested fix: remove $WORK only when the script created it; otherwise remove $APP at most. List KEEP in the header.\n\nConfidence: high (read, not run).\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:29.297350195Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:29.297350195Z",
+  "updated_at": "2026-12-14T03:33:12.508031114Z",
+  "closed_at": "2026-12-14T03:33:12.508031114Z",
+  "close_reason": "Done: run.sh removes only what it made (a mktemp WORK whole; in a caller's WORK only app/, stdin, fixture.json); KEEP=1 documented; offline run_test.sh added. No other tools/ script had the bug.",
   "labels": [
     "review",
     "correctness"

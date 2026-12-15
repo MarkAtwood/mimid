@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.268",
+  "title": "test flake: mimid-agent catalogue_join_two_providers a_room_from_a_requested_sighting_joins_the_same_way sees [Member, Requested]",
+  "description": "Seen 2026-12-12 in the hehk.102 full check run: panicked 'no second sighting', saw [Member, Requested] where [Requested] was expected (around line 381). Passed 6/6 alone and on the full rerun. Likely a Member sighting from bob's sync racing the assertion under load. Make the test wait on the event it means, not on what has arrived so far.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-12T16:42:31.191091398Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-12T17:04:55.733830025Z",
+  "closed_at": "2026-12-12T17:04:55.733830025Z",
+  "close_reason": "Fixed (merged on main): the test waits for the Member sighting a sync adds, then requires exactly [Member, Requested] (1/250 failed before under load; 750/750 after).",
+  "labels": [
+    "test",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.268",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-12T16:42:31.261013672Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

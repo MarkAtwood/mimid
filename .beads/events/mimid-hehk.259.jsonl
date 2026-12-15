@@ -1,3 +1,4 @@
 {"id":"01a26a51-174c-7e13-92d4-49a1f4dab302","issue_id":"mimid-hehk.259","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-12T12:53:49.004923771Z"}
 {"id":"01a26a51-1751-741a-b4ea-c072b86ea715","issue_id":"mimid-hehk.259","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-12T12:53:49.009269659Z"}
 {"id":"01a26a51-1755-76ed-a73f-5f83e76d2b70","issue_id":"mimid-hehk.259","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-12T12:53:49.013454881Z"}
+{"id":"01a26b1c-4e7d-7575-9c4f-1b50760bd660","issue_id":"mimid-hehk.259","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Mark decided 2026-12-12: accept as built (in-memory upload record, one hour, RFC 8620 §6); revisit if MU8 shows apps hitting it.","created_at":"2026-12-12T16:35:46.941361108Z"}

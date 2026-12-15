@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.332",
+  "title": "flaky: mimid-agent frontend_client the_store_api_through_the_client_is_the_stores (step-15 subject race, store vs client mirror)",
+  "description": "From mimid-hehk.295: fails 2 of 10 runs on main without that change. A step-15 subject race between the store and the client mirror. Find the race; wait on the event, not state.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T20:11:49.659098293Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T21:48:11.528644114Z",
+  "closed_at": "2026-12-13T21:48:11.528644114Z",
+  "close_reason": "Done: test-only. Store::set_subject returns when the hub takes the Commit; the record changes at the sync that reads it back, and the scenario's settle didn't wait for that. Now waits on the change feed for the subject's read-back. 9/40 failed before under load, 0/80 after.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.332",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T20:11:51.167442299Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{"id":"01a26b1f-0a8f-7b7d-94c2-721bbf2cf4dc","issue_id":"mimid-hehk.265","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-12T16:38:46.159753988Z"}
+{"id":"01a26b1f-0aa1-7703-bbff-59a6c475a5e3","issue_id":"mimid-hehk.265","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: security","created_at":"2026-12-12T16:38:46.177460683Z"}
+{"id":"01a26b1f-0ab0-7cd2-915d-be526089bd14","issue_id":"mimid-hehk.265","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: review","created_at":"2026-12-12T16:38:46.192841502Z"}
+{"id":"01a26b62-46dd-7884-a023-f5962875ef98","issue_id":"mimid-hehk.265","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Done (merged on main, per Mark's decision on .261): startup WARN agent_local_ca_unexcluded for an old local CA (never remade); new CAs carry EKU serverAuth.","created_at":"2026-12-12T17:52:12.509559766Z"}

@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.296",
+  "title": "agent-store: reaction and attachment-retry caps that one room member fills for everyone",
+  "description": "From audit mimid-hehk.282 (tenant fairness). (1) Reactions: the 1024 cap is a total per message (crates/mimid-agent-store/src/sync.rs:2116, :2189); after one member's 1024 reactions every other member's are left out. Proposed: a small cap per sender, total computed as room members x that cap. (2) Attachment retries: 256 per user across all rooms (retry.rs:65, sync.rs:2259); a member whose provider answers serverUnavailable fills the list for ~12 attempts (hours) and meanwhile every other room's failed fetch is given up at once. Proposed: a fair share per room (when full, drop the newest entry of the room holding most), cap computed from the user's rooms.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T02:36:11.734374075Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T02:36:11.734374075Z",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.296",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T02:36:13.217419732Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.279",
+  "title": "agent core: discard a pending invite whose Welcome fails verification for good; retry only passing failures",
+  "description": "Mark 2026-12-12 (question from mimid-hehk.9). Since c757e6b5 a failed Welcome staging is retried at every sync (up to MAX_PENDING_INVITES). Classify the staging error: a permanent verification failure (signature, tree hash, leaf signature, credential/X509 KeyMismatch, did:webvh rule, malformed Welcome) discards the invite (removed from State and pending_invite, in one transaction) with Event::Problem 'an invite from \u003cinviter if known\u003e could not be verified and was discarded' and a WARN; a passing failure (storage/database error reading this device's KeyPackage) is retried at the next sync as now. Freeing the invite's place counts against the cap. Tests: a Welcome failing verification is discarded once with one Problem and staged once; a storage failure is retried and the invite then shows.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T01:41:09.507733749Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T03:35:21.153218129Z",
+  "closed_at": "2026-12-13T03:35:21.153218129Z",
+  "close_reason": "Done per Mark 2026-12-12: permanent Welcome failures discard the invite (one transaction, Problem in the Chat's room, WARN agent_invite_discarded, slot freed); storage failures (new MemberError::Storage) are kept and retried.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.279",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T01:41:10.018925927Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

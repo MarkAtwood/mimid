@@ -2,13 +2,15 @@
   "id": "mimid-hehk.146",
   "title": "agent tailnet: LocalAPI limits made for certificates stop the agent starting on a larger tailnet and stall IRC logins",
   "description": "**Where:** crates/mimid-agent/src/tls.rs:77-83 and `localapi_get` (MAX_LOCALAPI_ANSWER 64 KiB, LOCALAPI_TIMEOUT 120 s); used by crates/mimid-agent/src/tailnet.rs:297 (`/localapi/v0/status`) and :368 (`whois`).\n\n**Trigger and what goes wrong:** both limits were chosen for a certificate, and tailnet identity reuses them.\n\n1. `[tailnet] identity = true` on a tailnet of some dozens of devices. `status` lists every peer, at roughly a kilobyte or more of JSON each, so the answer passes 64 KiB. `Tailnet::start` fails with \"the answer is too long\" and the agent refuses to start. A tailnet that grows past the size breaks an agent that worked, at its next restart.\n2. tailscaled accepts connections but does not answer. Every new IRC connection awaits `identify` before its first line is read and outside the registration deadline, so each client hears nothing for two minutes before the password rules apply. The design says a tailscaled that does not answer falls back to the password.\n\n**What I checked:** `Tailnet::start` uses only `Self` and the owner's entry of `User`, and asks for neither less nor more. In mimid-agent-irc conn.rs `identify` is awaited before `login_by` is set. The tests use a small fake status. The size per peer is an estimate from tailscale's PeerStatus fields, not measured.\n\n**Suggested fix:** ask `/localapi/v0/status?peers=false` (check that it keeps the owner's `User` entry), give status its own larger cap, and give `whois` a timeout of a few seconds.\n\n**Confidence:** high that the limits apply as described; medium on the number of devices.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 1,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:40:43.579372952Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:40:43.579372952Z",
+  "updated_at": "2026-12-12T21:36:15.117960384Z",
+  "closed_at": "2026-12-12T21:36:15.117960384Z",
+  "close_reason": "Fixed (merged on main): LocalAPI limits per call (status 8 MiB/10 s, whois 64 KiB/5 s, cert unchanged); with [tailnet] owners set the agent asks status?peers=false; a stalled whois gives up in 5 s.",
   "labels": [
     "review",
     "correctness"

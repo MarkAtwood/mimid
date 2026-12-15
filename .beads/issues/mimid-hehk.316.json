@@ -1,0 +1,27 @@
+{
+  "id": "mimid-hehk.316",
+  "title": "flaky/hang: mimid-agent-store messages_lost one_notice_for_messages_lost_while_away futex wait under load",
+  "description": "Seen in the hehk.291 check run: the test hung in a futex wait at \u003c1% CPU with load ~90; killed after ~3 min. Passed alone 5/5 (~1 s) and in two later runs. No stack (ptrace not allowed). Find the missed wakeup (a wait on a change signal that fired before the wait began?).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-13T10:56:04.449031692Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-13T12:22:54.500264449Z",
+  "closed_at": "2026-12-13T12:22:54.500264449Z",
+  "close_reason": "Done: test race, not product. The follower stores an accepted Commit directly and the hub's fanout copy again; deleting between the two let the copy back in, so no gap and no notice. common::drained waits for the hub's outbox before the delete (also self_state_snapshot). 7/2400 hangs before, 0/1600 after.",
+  "labels": [
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.316",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-13T10:56:04.534693997Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

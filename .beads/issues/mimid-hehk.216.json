@@ -2,13 +2,15 @@
   "id": "mimid-hehk.216",
   "title": "docs/operating.md: two configuration keys and four admin commands missing, and JMAP method names of the removed binding",
   "description": "docs/operating.md against the code. It says it is the operator's guide and lists the configuration keys and admin commands in tables, so a reader takes a missing one as not existing.\n\n**Missing:**\n\n1. The key `catch_up_probe_secs`, default 900, 0 turns it off (crates/mimid-server/src/config.rs:322, follower/mod.rs:137).\n2. The table `[key_material_rate]`, `burst` 30 and `refill_ms` 1000, `burst = 0` for no limit (config.rs:335, stream/rate.rs:32). An account past it is refused `rateLimited`; the Admission section, which lists what answers that way, does not mention it.\n3. The admin commands `views room \u003croom\u003e`, `views retention`, `views followers` and `danger sql \u003cstatement\u003e` (crates/mimid-server/src/admin.rs:272-281). The command table has only `views outbox` and `views peers`, although the `close-room` row refers to `views room` and the outbox section tells the operator to run `danger sql`. What `danger sql` does beyond running the statement is nowhere in the guide: `Hub::admin_statement` stops hub writes and rebuilds every room from the database afterwards.\n\n**Wrong or stale:**\n\n4. SIGUSR1: the depth of the fanout queue is left out because \"nothing can read\" it. `Store::outbox_depths` reads it (store/outbox.rs:322) and `views outbox` prints it. main.rs's Limitations entry says the same (\"which have no accessor\").\n5. \"Starting\": \"`Client/changes` shows the old ID destroyed and the new one created\", and `Room/send`, `Room/update` and `GroupInfo/fetch` under \"Idle clients\". These are methods of the JMAP binding the same document says is gone (decision mimid-1wgh.177).\n\n**Trigger:** an operator configuring or repairing a server from the guide.\n\n**What I checked:** grepped each key and command name in docs/operating.md, docs/agent.md and README.md; the other defaults in the tables agree with their constants. mimid-f8u8, which moved the server's configuration into this guide, is closed.\n\n**Suggested fix:** two rows and one small table for the keys, four rows for the commands, and edits for 4 and 5.\n\n**Confidence:** high.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:41:45.634318094Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:41:45.634318094Z",
+  "updated_at": "2026-12-14T20:51:10.946149525Z",
+  "closed_at": "2026-12-14T20:51:10.946149525Z",
+  "close_reason": "Done in P3 batch C, merge a5371f88.",
   "labels": [
     "review",
     "docs"

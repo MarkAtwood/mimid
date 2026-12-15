@@ -2,13 +2,15 @@
   "id": "mimid-hehk.30",
   "title": "agent-store store.rs: records, registers and acknowledgement in one transaction is worth defending",
   "description": "Where: crates/mimid-agent-store/src/store.rs:422-502 (`save_acknowledging`), db.rs (`save_with`, `write_self_state`), state.rs `tombstone_generation`.\n\nWorth defending: a sync's records, its self-state registers and the journal acknowledgement commit in one SQLite transaction, with the registers marked written only after it commits. A crash or a failed save therefore delivers the round again, instead of losing or half-applying it, and redelivery is made harmless by the MessageId index and the tombstones. The tombstones' generations are what let the attachment fetch run without the agent's lock: a message deleted between the two phases keeps its tombstone past that round's clean-up.\n\nDo not split this into a save and a later acknowledgement, and do not clear tombstones without comparing generations, to make a sync shorter.\n\nWhat I checked: every path in `save_acknowledging`, the ordering of `clear_message_tombstones`, and that every SQL statement in db.rs is scoped by `user_id`, except `blobs_of_others`, which is meant to cross users.\n\nConfidence: high.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-11T18:37:10.089953745Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-11T18:37:10.089953745Z",
+  "updated_at": "2026-12-14T18:02:43.292745826Z",
+  "closed_at": "2026-12-14T18:02:43.292745826Z",
+  "close_reason": "Done in P3 batch E (with .178 .206 .247 .242 .44): save_acknowledging explains why save and acknowledgement stay one transaction.",
   "labels": [
     "review"
   ],
