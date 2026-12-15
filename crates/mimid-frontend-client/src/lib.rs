@@ -737,22 +737,48 @@ async fn apply_batch(
     }
 }
 
+/// Notes that the agent revoked credential `id`, and wakes the front
+/// end's users of it.
+fn note_revoked(shared: &Arc<Shared>, id: i64) {
+    lock(&shared.revoked).insert(id);
+    shared.credential_changes.send_modify(|n| *n += 1);
+}
+
+/// Applies every revocation the reader has queued.
+///
+/// A channel yields its queued frames before its `None`, so the end of
+/// one pushed channel can leave revocations queued on the other
+/// (bead mimid-hehk.195).
+fn drain_revocations(
+    shared: &Arc<Shared>,
+    revoked: &mut tokio::sync::mpsc::UnboundedReceiver<i64>,
+) {
+    while let Ok(id) = revoked.try_recv() {
+        note_revoked(shared, id);
+    }
+}
+
 /// Follows `session` until its connection ends or the client stops.
 async fn serve(shared: &Arc<Shared>, session: &mut Session, stop: &mut watch::Receiver<bool>) {
-    loop {
+    // The reader routes a `CredentialRevoked` and then ends, which
+    // closes both pushed channels together: the revocation can still be
+    // queued when the changes channel's `None` is seen. Each channel is
+    // therefore followed to its own end rather than returning on the
+    // first `None`, so no queued revocation or change is left
+    // (bead mimid-hehk.195).
+    let mut changes_open = true;
+    let mut revoked_open = true;
+    while changes_open || revoked_open {
         tokio::select! {
             biased;
-            () = link::until_set(stop) => return,
-            changed = session.pushed.changes.recv() => match changed {
+            () = link::until_set(stop) => break,
+            changed = session.pushed.changes.recv(), if changes_open => match changed {
                 Some(first) => apply_batch(shared, first, &mut session.pushed.changes).await,
-                None => return,
+                None => changes_open = false,
             },
-            revoked = session.pushed.revoked.recv() => match revoked {
-                Some(id) => {
-                    lock(&shared.revoked).insert(id);
-                    shared.credential_changes.send_modify(|n| *n += 1);
-                }
-                None => return,
+            revoked = session.pushed.revoked.recv(), if revoked_open => match revoked {
+                Some(id) => note_revoked(shared, id),
+                None => revoked_open = false,
             },
             message = session.subscription.next() => match message {
                 Ok(AgentMessage::TooOld(_)) => {
@@ -768,15 +794,18 @@ async fn serve(shared: &Arc<Shared>, session: &mut Session, stop: &mut watch::Re
                                 error = &error as &dyn std::error::Error,
                                 "the mirror could not be loaded again; reconnecting"
                             );
-                            return;
+                            break;
                         }
                     }
                 }
                 Ok(other) => tracing::debug!(?other, "a frame for the subscription that is not TooOld"),
-                Err(_) => return,
+                Err(_) => break,
             },
         }
     }
+    // Whatever ended the loop, a revocation the reader routed before
+    // it ended is applied before the connection is given up.
+    drain_revocations(shared, &mut session.pushed.revoked);
 }
 
 /// Connects again: a new connection, its hello and [`begin`].
@@ -856,5 +885,119 @@ async fn run(shared: Arc<Shared>, mut session: Session) {
             name: "frontend_client_up",
             "connected to the agent's front-end socket again"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mimid_agent_store::Change as StoreChange;
+    use mimid_frontend::{Change, Changed};
+    use tokio::sync::mpsc;
+
+    /// A client's shared state with no connection, as `connect` makes
+    /// it, for a test that drives [`serve`] with pushed frames.
+    fn shared() -> Arc<Shared> {
+        let (ticks, _) = broadcast::channel(16);
+        let (status, _) = watch::channel(Status::Down);
+        let (credential_changes, _) = watch::channel(0);
+        let (stop, _) = watch::channel(false);
+        Arc::new(Shared {
+            config: Config::new("/nonexistent", "test", "test", b"secret".to_vec()),
+            user: "user".to_owned(),
+            state: Mutex::new(State::new("user".to_owned())),
+            stubs: Mutex::default(),
+            feed: Mutex::default(),
+            ticks,
+            link: Mutex::new(None),
+            status,
+            keys: Mutex::new(ulid::Generator::new()),
+            hook: None,
+            revoked: Mutex::default(),
+            used_this_run: Mutex::default(),
+            told_old: AtomicBool::new(false),
+            credential_changes,
+            limiter: Arc::new(Limiter::new()),
+            at: Mutex::new(None),
+            loaded: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            stop,
+        })
+    }
+
+    /// A session whose pushed channels are the test's; the returned
+    /// sender holds the subscription's frame stream open.
+    fn session(
+        changes: mpsc::UnboundedReceiver<Changed>,
+        revoked: mpsc::UnboundedReceiver<i64>,
+    ) -> (Session, mpsc::UnboundedSender<AgentMessage>) {
+        let (subscription, sender) = Call::detached();
+        (
+            Session {
+                link: Arc::new(Link::detached()),
+                pushed: Pushed { changes, revoked },
+                subscription,
+                boot: [0; 16],
+            },
+            sender,
+        )
+    }
+
+    fn changed(seq: u64) -> Changed {
+        Changed {
+            seq,
+            change: Change::InvitePending(7),
+            record: None,
+            stub: None,
+            extra: Vec::new(),
+        }
+    }
+
+    /// The agent writes `CredentialRevoked` before it closes, so the
+    /// reader routes it and then ends both pushed channels. The
+    /// changes channel's `None` must not end `serve` with the
+    /// revocation still queued (bead mimid-hehk.195).
+    #[tokio::test]
+    async fn a_revocation_queued_before_the_reader_ends_is_applied() {
+        let shared = shared();
+        let (changes_tx, changes) = mpsc::unbounded_channel();
+        let (revoked_tx, revoked) = mpsc::unbounded_channel();
+        let (mut session, _subscription) = session(changes, revoked);
+        let (_stop_tx, mut stop) = watch::channel(false);
+
+        revoked_tx.send(42).unwrap();
+        drop(revoked_tx);
+        drop(changes_tx);
+        serve(&shared, &mut session, &mut stop).await;
+
+        assert_eq!(
+            lock(&shared.revoked).iter().copied().collect::<Vec<_>>(),
+            [42]
+        );
+        assert_ne!(*shared.credential_changes.borrow(), 0);
+    }
+
+    /// A reader ending with both kinds of frame queued loses neither:
+    /// the changes go to the mirror's feed, and the revocations to the
+    /// client's set.
+    #[tokio::test]
+    async fn changes_and_a_revocation_queued_together_are_both_applied() {
+        let shared = shared();
+        let (changes_tx, changes) = mpsc::unbounded_channel();
+        let (revoked_tx, revoked) = mpsc::unbounded_channel();
+        let (mut session, _subscription) = session(changes, revoked);
+        let (_stop_tx, mut stop) = watch::channel(false);
+
+        changes_tx.send(changed(1)).unwrap();
+        revoked_tx.send(42).unwrap();
+        drop(revoked_tx);
+        drop(changes_tx);
+        serve(&shared, &mut session, &mut stop).await;
+
+        assert!(lock(&shared.revoked).contains(&42));
+        let feed = lock(&shared.feed);
+        let queued = feed.since(0).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1, StoreChange::InvitePending(7));
     }
 }

@@ -146,6 +146,22 @@ impl Call {
         self.keep = true;
         self.permit = None;
     }
+
+    /// A call no connection carries, for a test of the connection task:
+    /// the returned sender is what a frame for it would come on, and
+    /// keeps [`Call::next`] waiting while it is held.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, mpsc::UnboundedSender<AgentMessage>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let call = Self {
+            pending: Arc::new(Mutex::new(None)),
+            id: 0,
+            rx,
+            permit: None,
+            keep: true,
+        };
+        (call, tx)
+    }
 }
 
 impl Drop for Call {
@@ -702,6 +718,25 @@ impl Link {
             other => Err(RemoteError::BadAnswer(format!(
                 "{other:?} in answer to Subscribe"
             ))),
+        }
+    }
+
+    /// A link with no reader or writer, for a test of what the
+    /// connection task does with the frames the reader pushed.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        let (frames, _) = mpsc::channel(1);
+        let (closer, closed) = watch::channel(false);
+        Self {
+            frames,
+            pending: Arc::new(Mutex::new(Some(HashMap::new()))),
+            next_id: AtomicU64::new(1),
+            slots: Arc::new(Semaphore::new(1)),
+            closed,
+            closer: Arc::new(closer),
+            tasks: Mutex::new(Vec::new()),
+            generation: 1,
+            version: mimid_frontend::VERSION,
         }
     }
 }
