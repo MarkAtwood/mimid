@@ -21,7 +21,6 @@ fn with_https(dir: &std::path::Path, server: &common::Server) -> mimid_agent::Co
             cert: fixture("server.pem"),
             key: fixture("server.key"),
         }),
-        tailscale: None,
         local_ca: None,
         acme: None,
     });
@@ -489,7 +488,7 @@ fn a_jmap_tls_listener_needs_tls_and_jmap_on() {
         listen = "127.0.0.1:0"
     "#;
     let refused = mimid_agent::Config::parse(&format!(
-        "{base}\n[jmap]\nlisten_tls = \"100.64.1.2:8448\"\n"
+        "{base}\n[jmap]\nlisten_tls = \"192.168.1.2:8448\"\n"
     ));
     assert!(
         matches!(refused, Err(mimid_agent::ConfigError::NoTls(_))),
@@ -499,17 +498,20 @@ fn a_jmap_tls_listener_needs_tls_and_jmap_on() {
                [tls.files]\ncert = \"/nonexistent\"\nkey = \"/nonexistent\"\n";
     let refused = mimid_agent::Config::parse(&format!(
         "{base}\n[irc]\nlisten = \"127.0.0.1:6667\"\n\
-         [jmap]\nenabled = false\nlisten_tls = \"100.64.1.2:8448\"\n{tls}"
+         [jmap]\nenabled = false\nlisten_tls = \"192.168.1.2:8448\"\n{tls}"
     ));
     assert!(
         matches!(refused, Err(mimid_agent::ConfigError::JmapOff(_))),
         "{refused:?}"
     );
     let ok = mimid_agent::Config::parse(&format!(
-        "{base}\n[jmap]\nlisten_tls = \"100.64.1.2:8448\"\n{tls}"
+        "{base}\n[jmap]\nlisten_tls = \"192.168.1.2:8448\"\n{tls}"
     ))
     .expect("an HTTPS listener with [tls] is accepted");
-    assert_eq!(ok.jmap.listen_tls, Some("100.64.1.2:8448".parse().unwrap()));
+    assert_eq!(
+        ok.jmap.listen_tls,
+        Some("192.168.1.2:8448".parse().unwrap())
+    );
     // The plain HTTP listener still refuses to leave loopback: off
     // loopback, JMAP goes over TLS (decision S1).
     let refused = mimid_agent::Config::parse(
@@ -518,7 +520,7 @@ fn a_jmap_tls_listener_needs_tls_and_jmap_on() {
         user_uri = "mimi://a.example/u/alice"
         token_file = "/nonexistent"
         state_dir = "/nonexistent"
-        listen = "100.64.1.2:8484"
+        listen = "192.168.1.2:8484"
     "#,
     );
     assert!(

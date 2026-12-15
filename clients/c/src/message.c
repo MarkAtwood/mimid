@@ -15,7 +15,7 @@
 static const char *const OP_NAMES[] = {
     NULL, "Load", "Subscribe", "History", "AttachmentLink", "BlobPut",
     "BlobGet", "BlobInfo", "Service", "Login", "ScramStart", "ScramFinish",
-    "PeerIdentify", "Ping", "RecordCounts", "CreateRoom", "OpenDirect",
+    "Ping", "RecordCounts", "CreateRoom", "OpenDirect",
     "ChangeMembers", "SetSubject", "Leave", "ForgetRoom", "HideRoom", "Send",
     "Edit", "Retract", "React", "Unreact", "DeleteMessage", "Ban",
     "SetBanTerms", "Unban", "Kick", "Report", "AddPerson", "RenamePerson",
@@ -278,7 +278,6 @@ static const member S_SCRAM_START[] = {
     MAX(K_BYTES_1_TO, "clientFirst", MFE_MAX_SCRAM_LEN), M(K_OPT_TEXT, "source"), END};
 static const member S_SCRAM_FINISH[] = {
     M(K_UINT, "session"), MAX(K_BYTES_1_TO, "clientFinal", MFE_MAX_SCRAM_LEN), END};
-static const member S_PEER_IDENTIFY[] = {M(K_TEXT, "addr"), END};
 static const member S_CREATE_ROOM[] = {
     M(K_KEY, "key"), M(K_TEXT, "name"), M(K_TEXTS, "invite"),
     M(K_OPT_BOOL, "discoverable"), M(K_OPT_BOOL, "openJoin"), END};
@@ -336,7 +335,7 @@ static const member S_CREDENTIAL_ACTIVE[] = {M(K_INT, "credential"), END};
 static const member *const SPECS[] = {
     NULL, S_NONE, S_SUBSCRIBE, S_HISTORY, S_ATTACHMENT_LINK, S_BLOB_PUT,
     S_BLOB_GET, S_BLOB_INFO, S_SERVICE, S_LOGIN, S_SCRAM_START,
-    S_SCRAM_FINISH, S_PEER_IDENTIFY, S_NONE /* Ping */,
+    S_SCRAM_FINISH, S_NONE /* Ping */,
     S_NONE /* RecordCounts */, S_CREATE_ROOM, S_OPEN_DIRECT,
     S_CHANGE_MEMBERS, S_SET_SUBJECT, S_ROOM /* Leave */,
     S_ROOM /* ForgetRoom */, S_ROOM /* HideRoom */, S_SEND, S_EDIT,

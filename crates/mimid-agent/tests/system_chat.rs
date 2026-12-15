@@ -375,8 +375,8 @@ fn active(store: &mimid_agent_store::Store, uri: &str) -> Option<String> {
 
 /// Bead mimid-1wgh.138.14: the room commands IRC alone took are taken in
 /// the system Chat, a room named by URI or Chat id, a message by its
-/// msgid or message ID, each doing the real thing at the hub; `tailnet`,
-/// `dcc` and `xdcc` stay IRC's, with their answer.
+/// msgid or message ID, each doing the real thing at the hub; `dcc` and
+/// `xdcc` stay IRC's, with their answer.
 ///
 /// Oracles: what bob's agent receives (the burn rule, the call), what
 /// alice's store and bob's hold after each change (the expiry policy,
@@ -619,7 +619,7 @@ async fn the_room_commands_work_in_the_system_chat() {
 
     // IRC's alone, as before.
     let dcc = format!("dcc {uri} {file_msgid}");
-    for text in ["tailnet", "tailnet deny n1", dcc.as_str(), "xdcc list"] {
+    for text in [dcc.as_str(), "xdcc list"] {
         let answer = ask(&client, &chat, text).await;
         assert!(
             answer.contains("is a command of the IRC front end"),

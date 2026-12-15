@@ -141,11 +141,10 @@ have a TLS listener (`listen_tls`). There are two ways a phone can use it.
      relay sees no text (step 4 in §2). Still missing: the relays of the
      front ends not yet built.
 
-A tunnel is the shape the agent recommends: the user runs WireGuard or
-Tailscale on host and phone, and binds `listen_tls` to the tunnel
-address only. agent.md calls a tailnet or WireGuard address the safe
-choice for either front end's TLS listener, since the exposure is
-smaller than a public address.
+A tunnel is the shape the agent recommends: the user runs WireGuard on
+host and phone, and binds `listen_tls` to the tunnel address only.
+agent.md calls a private address the safe choice for either front end's
+TLS listener, since the exposure is smaller than a public address.
 
 ### 1.2 Push goes through the app vendor's relay
 
@@ -626,7 +625,7 @@ mimid-qqtk (store groundwork).
 - **S1. A listener that is not loopback: yes.** The agent may open a TLS
   listener on an address the user names, off by default, with the same
   token, and it refuses to start without TLS. The docs suggest binding it
-  to a WireGuard or Tailscale address.
+  to a private address.
 
   Amended for IRC by decision mimid-1wgh.92 (Mark, 2026-11-22): the plain
   `[irc] listen` takes any address and does not refuse to start without

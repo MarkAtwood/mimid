@@ -347,12 +347,6 @@ pub enum Op {
         /// The client-final message, which carries the proof.
         client_final: Secret,
     },
-    /// `PeerIdentify`: who a peer address is on the tailnet (decision
-    /// mimid-1wgh.270).
-    PeerIdentify {
-        /// The peer's socket address.
-        addr: String,
-    },
     /// `Ping`: answered once the agent's lock is taken (decision
     /// mimid-1wgh.270).
     Ping,
@@ -670,7 +664,6 @@ pub(crate) const OP_NAMES: &[&str] = &[
     "Login",
     "ScramStart",
     "ScramFinish",
-    "PeerIdentify",
     "Ping",
     "RecordCounts",
     "CreateRoom",
@@ -738,7 +731,6 @@ impl Op {
             Self::Login { .. } => "Login",
             Self::ScramStart { .. } => "ScramStart",
             Self::ScramFinish { .. } => "ScramFinish",
-            Self::PeerIdentify { .. } => "PeerIdentify",
             Self::Ping => "Ping",
             Self::RecordCounts => "RecordCounts",
             Self::CreateRoom { .. } => "CreateRoom",
@@ -857,9 +849,6 @@ impl Op {
             "ScramFinish" => Self::ScramFinish {
                 session: f.uint("session")?,
                 client_final: Secret(f.bounded_bytes("clientFinal", MAX_SCRAM_LEN)?),
-            },
-            "PeerIdentify" => Self::PeerIdentify {
-                addr: f.text("addr")?,
             },
             "Ping" => Self::Ping,
             "RecordCounts" => Self::RecordCounts,
@@ -1098,9 +1087,6 @@ impl Op {
             } => {
                 w.uint("session", *session)
                     .bytes("clientFinal", &client_final.0);
-            }
-            Self::PeerIdentify { addr } => {
-                w.text("addr", addr);
             }
             Self::CreateRoom {
                 key,

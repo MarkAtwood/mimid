@@ -27,8 +27,8 @@
 //! JMAP system Chat takes them too (bead mimid-7n7n.31). This module is
 //! IRC's part: the [`Caller`] that answers in NOTICEs and names a user by
 //! nick and a room by channel, and the commands only IRC serves: `help`
-//! with IRC's prose, `tailnet`, `dcc`, `xdcc`, and `password add`, which
-//! the system Chat refuses (decision mimid-1wgh.221). `rooms` and
+//! with IRC's prose, `dcc`, `xdcc`, and `password add`, which the system
+//! Chat refuses (decision mimid-1wgh.221). `rooms` and
 //! `invites` are answered here too, by the channel names this front end
 //! holds, though the system Chat takes both; the room commands (`expire`,
 //! `burn`, `call`, `report`, `remove`, `kick`, `link`) are the shared
@@ -120,12 +120,9 @@ pub(crate) struct Pack {
 impl Session {
     /// What made a credential from here: `irc (<credential>)`.
     fn credential_label(&self) -> String {
-        match (&self.login, &self.tailnet) {
-            (Some(login), _) => format!("irc ({})", login.name),
-            // A tailnet session has no credential, so the node is what
-            // made this one (docs/design/frontend-auth.md §4.6).
-            (None, Some(matched)) => format!("irc (tailnet {})", matched.node),
-            (None, None) => "irc".to_owned(),
+        match &self.login {
+            Some(login) => format!("irc ({})", login.name),
+            None => "irc".to_owned(),
         }
     }
 
@@ -329,9 +326,6 @@ impl Session {
                     self.service_says(&line);
                 }
             }
-            // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
-            Command::TailnetDeny(node) => self.tailnet_deny(node).await,
-            Command::Tailnet => self.tailnet(),
             // In process `run` answered these; outside it they are this
             // front end's, with `run`'s words (`service_at_agent`).
             Command::Version => self.service_says(VERSION),
@@ -612,88 +606,6 @@ impl Session {
             Err(error) => self.service_says(&agent_did_not_answer(&error)),
         }
         None
-    }
-
-    /// `tailnet` (docs/design/frontend-auth.md §4.6): whether tailnet
-    /// identity is on, every node it has let in with the sessions open
-    /// from it, and the nodes denied.
-    fn tailnet(&mut self) {
-        let Some(identity) = self.shared.peer_identity() else {
-            self.service_says(
-                "tailnet identity is off: every connection logs in with a credential",
-            );
-            return;
-        };
-        match (&self.tailnet, self.by_tailnet) {
-            (Some(matched), true) => self.service_says(&format!(
-                "this connection was let in by its node {} ({})",
-                matched.node, matched.matched
-            )),
-            (Some(matched), false) => self.service_says(&format!(
-                "this connection's node {} matches ({}), but it logged in with a credential",
-                matched.node, matched.matched
-            )),
-            (None, _) => self.service_says(
-                "this connection's peer matches no node: it logged in with a credential",
-            ),
-        }
-        // Every registered connection, which is what makes this a listing
-        // and not a statement about the asking one alone.
-        let sessions = self.shared.sessions();
-        let mut nodes: std::collections::BTreeMap<&str, Vec<&crate::conn::SessionInfo>> =
-            std::collections::BTreeMap::new();
-        for session in &sessions {
-            if let Some(node) = session.node.as_deref() {
-                nodes.entry(node).or_default().push(session);
-            }
-        }
-        if nodes.is_empty() {
-            self.service_says("no connection is open from a tailnet node");
-        }
-        for (node, open) in nodes {
-            let by_node = open.iter().filter(|s| s.by_tailnet).count();
-            self.service_says(&format!(
-                "  {node}  {} session(s), {by_node} let in by the node",
-                open.len()
-            ));
-            for session in open {
-                self.service_says(&format!(
-                    "    {} since {}{}",
-                    session.peer,
-                    crate::render::server_time(session.since_ms),
-                    match &session.credential {
-                        Some(name) => format!(" (credential {name})"),
-                        None => String::new(),
-                    }
-                ));
-            }
-        }
-        let denied = identity.denied();
-        if denied.is_empty() {
-            self.service_says("no node is denied; `tailnet deny <node>` refuses one");
-        } else {
-            self.service_says(&format!("denied: {}", denied.join(", ")));
-        }
-    }
-
-    /// `tailnet deny <node>` (§4.6): refuses the node from now on and
-    /// closes its sessions. The real revocation is removing the node in
-    /// the tailnet, which this does not do.
-    async fn tailnet_deny(&mut self, node: &str) {
-        let Some(identity) = self.shared.peer_identity() else {
-            self.service_says("tailnet identity is off: there is nothing to deny");
-            return;
-        };
-        // Bead mimid-hehk.156: the answer names the node the daemon found,
-        // which is what it denied, not the word as typed.
-        match identity.deny(node).await {
-            Ok((full, true)) => self.service_says(&format!(
-                "denied {full}: its sessions close now. This agent refuses it; \
-                 remove the node in the tailnet to revoke it everywhere."
-            )),
-            Ok((full, false)) => self.service_says(&format!("{full} was denied already")),
-            Err(why) => self.service_says(&format!("tailnet deny {node} failed: {why}")),
-        }
     }
 
     /// Numbers the newest attachments this agent holds, in `channel` or

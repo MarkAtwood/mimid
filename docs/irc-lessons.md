@@ -60,11 +60,8 @@ from Mark Atwood's two IRC servers in Go:
   - **MIMI:** bead ircd-atjq already points at mimid-agent's local IRC
     interface as the E2EE route.
 - **tailircd:**
-  - **Design:** a stripped fork of about 6000 lines, listening via tsnet on
-    the tailnet only, with no TLS of its own.
-  - **Identity:** the connection is the identity (`WhoIs(remoteAddr)`).
-    The nick is forced to `login_tailnet`, +r is set, and 001 goes out
-    with no handshake.
+  - **Design:** a stripped fork of about 6000 lines, listening via tsnet
+    only, with no TLS of its own.
   - **Devices:** a second device takes over with KILL.
   - **Storage and federation:** channels persist to JSON. Federation is
     meshIRCd's envelopes over WebSocket through Funnel, with remote users
@@ -224,8 +221,8 @@ read for what it sends and expects. Details are in agent-frontends.md
   - Never truncate a requested nick silently (meshIRCd main.go:1517).
   - Derived nicks need a collision rule. tailircd let a remote nick shadow
     a local one (bridge.go:390-415).
-  - tailircd's `user_tailnet` nicks stayed unique but got long, and
-    collided with NICKLEN 30.
+  - tailircd's derived nicks stayed unique but got long, and collided with
+    NICKLEN 30.
 
 ### Channel state
 

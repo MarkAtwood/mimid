@@ -68,10 +68,10 @@ impl std::fmt::Debug for IrcRoster {
 }
 
 impl IrcRoster {
-    /// Serves `store`'s user from now on, with `credentials`, tailnet
-    /// identity and REHASH as the front end has them switched on, and
-    /// with `pushes` soju.im/webpush over that user's subscriptions,
-    /// delivered by the task this returns until `stop` becomes true.
+    /// Serves `store`'s user from now on, with `credentials`, REHASH as the
+    /// front end has it switched on, and with `pushes` soju.im/webpush over
+    /// that user's subscriptions, delivered by the task this returns until
+    /// `stop` becomes true.
     ///
     /// # Errors
     ///
@@ -98,9 +98,6 @@ impl IrcRoster {
             Box::new(ExtNames::default()),
         );
         let lobby = self.routes.lobby();
-        if let Some(identity) = lobby.peer_identity() {
-            let _ = shared.peer_identity.set(identity);
-        }
         if let Some(reload) = lobby.reload() {
             let _ = shared.reload.set(reload);
         }
@@ -539,18 +536,6 @@ impl IrcFrontEnd {
         self.tls.as_ref().map(|(_, addr, _)| *addr)
     }
 
-    /// The connection to the agent of a front end made by
-    /// [`IrcFrontEnd::connect`], for the requests a program around it
-    /// sends itself (the `mimid-irc` program's `PeerIdentify`, decision
-    /// mimid-1wgh.270); `None` in the agent's process.
-    #[must_use]
-    pub fn agent_client(&self) -> Option<Client> {
-        self.users.iter().find_map(|shared| match &shared.agent {
-            Agent::Remote(client) => Some(client.clone()),
-            Agent::InProcess { .. } => None,
-        })
-    }
-
     /// Switches on soju.im/webpush (docs/design/client-survey.md §10 S4;
     /// docs/design/agent-frontends.md §7.35) over `subscriptions`: in
     /// process the push tables of the agent's database, and for an
@@ -585,17 +570,6 @@ impl IrcFrontEnd {
             let _ = user.web_push.set(Arc::new(push));
         }
         Ok(())
-    }
-
-    /// Switches on tailnet identity (docs/design/frontend-auth.md §4.6):
-    /// `identity` says who a peer is before any credential, and the
-    /// rules behind it are the daemon's. Called once, before
-    /// [`IrcFrontEnd::serve`]; a second call changes nothing.
-    pub fn enable_peer_identity(&self, identity: Arc<dyn crate::PeerIdentity>) {
-        self.lobby.enable_peer_identity(Arc::clone(&identity));
-        for shared in &self.users {
-            let _ = shared.peer_identity.set(Arc::clone(&identity));
-        }
     }
 
     /// Switches on `REHASH` (docs/design/agent-frontends.md §7.38):

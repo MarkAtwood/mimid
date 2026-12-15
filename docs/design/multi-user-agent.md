@@ -27,7 +27,7 @@ The new mode runs one process for N users of this provider:
   bearer token, the sync, expiry and KeyPackage loops
   (`mimid-agent-store` `runner`), the MLS identity and groups. Two local
   users in one room are two leaves, exactly as two processes are now.
-- **Shared once:** the IRC and JMAP listeners, TLS, tailnet identity,
+- **Shared once:** the IRC and JMAP listeners, TLS,
   telemetry, configuration, and the blob files.
 - **A login picks the user** (§4). A connection is bound to that user
   for its life.
@@ -407,7 +407,7 @@ As built (bead mimid-vc8m.6):
   in the lobby (`lobby::Lobby`), which holds what registration needs
   and no user's store: the server name, the credential checks across
   users (behind `Authenticator`, which reads no record), the keepalive,
-  tailnet identity, whether Web Push is on with the process's VAPID key,
+  whether Web Push is on with the process's VAPID key,
   and outside the agent's process whether the agent is up. The
   connection is a `register::Unregistered` until registration ends,
   and that type has no `Shared` to name until a login binds one
@@ -418,8 +418,7 @@ As built (bead mimid-vc8m.6):
   system Chat then speak for that user. A test sends every
   pre-registration command, and each registered command, to a daemon of
   two users and finds none of either user's markers in the answers
-  (`crates/mimid-agent/tests/irc_lobby.rs`). A tailnet node names no user, so it logs in only while the
-  front end serves one.
+  (`crates/mimid-agent/tests/irc_lobby.rs`).
 - **One store per user, however many connections.** Every connection of
   a user, IRC or JMAP, is served by that user's one `Store`: a message
   sent on one is seen on the others, as from a bouncer. The tests are in

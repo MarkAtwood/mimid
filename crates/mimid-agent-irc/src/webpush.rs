@@ -18,8 +18,7 @@
 //!   the connection logged in with, and lasts no longer than it does
 //!   (docs/design/frontend-auth.md §3.7): once that app password is
 //!   revoked, or that agent token replaced, nothing more is pushed to it
-//!   and it is dropped ([`PushSubscriptions::list_active`]). A connection
-//!   a tailnet node let in with no credential cannot register one.
+//!   and it is dropped ([`PushSubscriptions::list_active`]).
 //!   **`WEBPUSH UNREGISTER <endpoint>`**
 //!   drops it, and is echoed whether or not there was one. Errors are
 //!   `FAIL WEBPUSH INVALID_PARAMS` or `INTERNAL_ERROR`.
@@ -58,8 +57,6 @@
 //!   protocol version 1, which cannot be asked, a credential revoked
 //!   while the front end was not connected still gets pushes
 //!   ([`mimid_agent_store::push`]'s limitations).
-//! - A tailnet node let in with no credential cannot register: a
-//!   subscription would have nothing to end with.
 
 use std::sync::Arc;
 use std::time::Duration;

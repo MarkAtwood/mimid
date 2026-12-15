@@ -1030,9 +1030,6 @@ fn every_op() -> Vec<Op> {
             session: 1,
             client_final: Secret::new(b"c=biws".to_vec()),
         },
-        Op::PeerIdentify {
-            addr: s("100.1.2.3:4"),
-        },
         Op::Ping,
         Op::RecordCounts,
         Op::CreateRoom {

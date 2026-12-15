@@ -1,4 +1,4 @@
-//! `[tls] source = "local-ca"` (docs/design/frontend-auth.md §5.2 rank 4,
+//! `[tls] source = "local-ca"` (docs/design/frontend-auth.md §5.2 rank 3,
 //! §6.6; bead mimid-e13m.9): the agent's own name-constrained certificate
 //! authority, the certificate it signs for its listeners, and the setup
 //! page a device fetches it from.
@@ -30,7 +30,6 @@ fn with_local_ca(
         // has to cover for a client to accept it.
         names: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
         files: None,
-        tailscale: None,
         local_ca: Some(mimid_agent::local_ca::LocalCaSetting {
             bootstrap: bootstrap.then(|| "127.0.0.1:0".parse().unwrap()),
         }),
@@ -39,7 +38,7 @@ fn with_local_ca(
     config
 }
 
-/// Oracle: §5.2 rank 4: the agent makes an authority and a certificate
+/// Oracle: §5.2 rank 3: the agent makes an authority and a certificate
 /// from it, the HTTPS listener serves that certificate, and a client that
 /// trusts the authority — and only it — accepts the connection. That is
 /// the whole point of the source: a certificate the client takes without
@@ -94,7 +93,7 @@ async fn the_local_authority_signs_a_certificate_clients_accept() {
     alice.stop().await;
 }
 
-/// Oracle: §5.2 rank 4: the leaf is kept rather than made again at each
+/// Oracle: §5.2 rank 3: the leaf is kept rather than made again at each
 /// start, because Goguma and Conversations pin the leaf they first saw
 /// (§5.1); and changing `[tls] names` remakes both, because neither the
 /// constraint nor the subject alternative names would cover the new ones.

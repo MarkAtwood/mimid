@@ -180,12 +180,8 @@ pub(crate) const MAX_UNREGISTERED_VERBS: usize = 16;
 pub(crate) struct Registration {
     /// The user's, from [`crate::lobby::Routes`].
     pub(crate) shared: Arc<Shared>,
-    /// The credential, or `None` for a tailnet node let in with none.
+    /// The credential.
     pub(crate) login: Option<Login>,
-    /// Whether the node, not a credential, let it in.
-    pub(crate) by_tailnet: bool,
-    /// Who the daemon said the peer is.
-    pub(crate) tailnet: Option<crate::PeerName>,
     /// The capabilities turned on.
     pub(crate) caps: Caps,
     /// The nick the client asked for, which the burst changes to the
@@ -216,11 +212,6 @@ pub(crate) struct Unregistered {
     /// What the last PASS logged in as: `None` before any, `Some(None)`
     /// for a wrong one.
     pass: Option<Option<Login>>,
-    /// Who the daemon said this peer is, asked once when the connection
-    /// arrived (docs/design/frontend-auth.md §4.6). `Some` means the
-    /// connection may register with no credential, and that any
-    /// credential it does send succeeds.
-    pub(crate) tailnet: Option<crate::PeerName>,
     /// Where an AUTHENTICATE exchange stands.
     pub(crate) sasl: crate::sasl::Sasl,
     /// What SASL logged in as, before registration ends.
@@ -287,10 +278,6 @@ impl Negotiate for Unregistered {
         self.lobby.web_push()
     }
 
-    fn tailnet_matched(&self) -> bool {
-        self.tailnet.is_some()
-    }
-
     fn caps_mut(&mut self) -> &mut Caps {
         &mut self.caps
     }
@@ -314,7 +301,6 @@ impl Unregistered {
             caps: Caps::default(),
             cap_negotiating: false,
             pass: None,
-            tailnet: None,
             sasl: crate::sasl::Sasl::Idle,
             sasl_login: None,
             sasl_failures: false,
@@ -545,30 +531,6 @@ impl Unregistered {
             _ => (None, false),
         };
         let Some(login) = login else {
-            // docs/design/frontend-auth.md §4.6: a matched tailnet node
-            // registers with no credential, and any credential it did
-            // send is not held against it (the user may have left an old
-            // password in the client). The node, not a credential, is
-            // what authorized it, so the connection closes when the node
-            // stops matching rather than when a credential is revoked.
-            // It names no user, so it is taken only while this front
-            // end serves one (docs/design/multi-user-agent.md §5).
-            if let Some(matched) = self.tailnet.clone()
-                && self.attach_only()
-            {
-                self.lobby.credentials.limiter().succeeded(self.peer.ip());
-                tracing::info!(
-                    name: "agent_login",
-                    front_end = "irc",
-                    peer = %self.peer,
-                    mechanism = "tailnet",
-                    node = %matched.node,
-                    matched = %matched.matched,
-                    "IRC login by tailnet identity"
-                );
-                self.registered(None, true);
-                return;
-            }
             let nothing = self.pass.is_none() && !self.sasl_failures;
             if self.pass.is_some() && !self.sasl_failures {
                 self.login_failed("PASS", "no-such-credential").await;
@@ -598,14 +560,13 @@ impl Unregistered {
             self.lobby.credentials.limiter().succeeded(self.peer.ip());
             self.log_login(&login, "PASS");
         }
-        self.registered(Some(login), false);
+        self.registered(Some(login));
     }
 
-    /// Ends registration as `login`, or by the tailnet node if
-    /// `by_tailnet`, on the user [`Unregistered::attach`] bound: the
-    /// connection takes a place under the user's connection cap, leaves
-    /// the caps on connections not logged in, and the run loop begins its
-    /// [`Session`].
+    /// Ends registration as `login` on the user [`Unregistered::attach`]
+    /// bound: the connection takes a place under the user's connection
+    /// cap, leaves the caps on connections not logged in, and the run
+    /// loop begins its [`Session`].
     ///
     /// A user who has the most connections open at once
     /// ([`mimid_agent_store::connections::Connections::max`]) is
@@ -616,7 +577,7 @@ impl Unregistered {
     /// per-account connection limit (464 would have the client ask for
     /// another password, 465 says banned), and the line is the one
     /// charybdis, ratbox and hybrid send for theirs.
-    fn registered(&mut self, login: Option<Login>, by_tailnet: bool) {
+    fn registered(&mut self, login: Option<Login>) {
         let Some(shared) = self.user.clone() else {
             return;
         };
@@ -635,8 +596,6 @@ impl Unregistered {
         self.registration = Some(Registration {
             shared,
             login,
-            by_tailnet,
-            tailnet: self.tailnet.clone(),
             caps: self.caps,
             client_nick: self.client_nick.clone(),
             place,
@@ -649,17 +608,6 @@ impl Unregistered {
     /// not serve that user.
     pub(crate) fn attach(&mut self, login: &Login) -> bool {
         let user = self.routes.route(login);
-        self.bind(user)
-    }
-
-    /// Binds the connection to the one user this front end serves, for a
-    /// matched tailnet node, which names none; false when there is no
-    /// match or it serves several.
-    pub(crate) fn attach_only(&mut self) -> bool {
-        let user = self
-            .tailnet
-            .as_ref()
-            .and_then(|matched| self.routes.only(matched));
         self.bind(user)
     }
 
@@ -687,9 +635,6 @@ pub(crate) trait Negotiate: Wire {
     fn end_negotiating(&mut self);
     /// Whether Web Push is on, so `soju.im/webpush` is offered.
     fn web_push(&self) -> bool;
-    /// Whether the peer is a matched tailnet node, which is not offered
-    /// `soju.im/account-required`.
-    fn tailnet_matched(&self) -> bool;
     /// The capabilities, to turn on and off.
     fn caps_mut(&mut self) -> &mut Caps;
 }
@@ -701,10 +646,6 @@ impl Negotiate for Session {
 
     fn web_push(&self) -> bool {
         self.shared.web_push().is_some()
-    }
-
-    fn tailnet_matched(&self) -> bool {
-        self.tailnet.is_some()
     }
 
     fn caps_mut(&mut self) -> &mut Caps {
@@ -740,15 +681,9 @@ pub(crate) fn cap(conn: &mut impl Negotiate, line: &Line) {
                 .is_some_and(|v| v >= 302);
             // CAP 302 shows values (IRCv3 Capability Negotiation).
             let push = conn.web_push();
-            // docs/design/frontend-auth.md §4.6: a matched tailnet
-            // node needs no credential, so `account-required` is not
-            // offered to it; Goguma then labels its password field
-            // "Password (optional)" instead of demanding one.
-            let account_required = !conn.tailnet_matched();
             let caps: Vec<String> = CAPS
                 .iter()
                 .filter(|c| push || **c != "soju.im/webpush")
-                .filter(|c| account_required || **c != "soju.im/account-required")
                 .map(|c| match *c {
                     "sasl" if multiline => format!("sasl={}", crate::sasl::MECHANISMS),
                     // `max-keys=0` says what SET's refusal says, so
@@ -889,11 +824,6 @@ impl Session {
     pub(crate) fn send_isupport(&mut self) {
         let server = self.shared.server.clone();
         let mut tokens = isupport();
-        // §4.6: the ISUPPORT token says the same as the capability, so
-        // it goes too for a matched tailnet node.
-        if self.tailnet.is_some() {
-            tokens.retain(|token| token != "draft/ACCOUNTREQUIRED");
-        }
         // soju.im/webpush: the VAPID public key, which never changes.
         if let Some(push) = self.shared.web_push() {
             tokens.push(format!("VAPID={}", push.vapid_public));
@@ -917,16 +847,9 @@ impl Session {
         let me = self.shared.names().own().clone();
         self.me = Some(me.clone());
         self.connected_at = crate::render::now_ms();
-        // docs/design/frontend-auth.md §4.6: the connection joins the
-        // registry now that it is registered, and leaves it when the
-        // guard drops with the session.
-        self.registered = Some(self.shared.register(crate::conn::SessionInfo {
-            peer: self.peer,
-            node: self.tailnet.as_ref().map(|matched| matched.node.clone()),
-            by_tailnet: self.by_tailnet,
-            credential: self.login.as_ref().map(|login| login.name.clone()),
-            since_ms: self.connected_at,
-        }));
+        // The connection joins the registry now that it is registered, and
+        // leaves it when the guard drops with the session.
+        self.registered = Some(self.shared.register(crate::conn::SessionInfo));
         let server = self.shared.server.clone();
         self.numeric(
             "001",

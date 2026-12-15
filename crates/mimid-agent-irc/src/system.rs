@@ -9,9 +9,8 @@
 //! - At connect: the notices stored since this login's last session are
 //!   sent after the burst, oldest first, each with `msgid` and, with
 //!   server-time, its `time` (decision mimid-1wgh.217). A login is the
-//!   credential it used (`credential:<id>`, ids never reused) or, for a
-//!   connection let in by its tailnet node alone, that node
-//!   (`tailnet:<node>`). For each, the name store
+//!   credential it used (`credential:<id>`, ids never reused). For each,
+//!   the name store
 //!   ([`crate::name_store`]: in process the store's own
 //!   `ext["irc"]["systemShown"]`, out of process a table of
 //!   `irc.sqlite`) keeps the highest [`Message::seq`] of a notice of the
@@ -52,11 +51,9 @@ impl Session {
     /// The name this connection's login has in the marks, if it logged in
     /// at all (decision mimid-1wgh.217).
     fn system_login(&self) -> Option<String> {
-        match (&self.login, &self.tailnet) {
-            (Some(login), _) => Some(format!("credential:{}", login.id)),
-            (None, Some(node)) => Some(format!("tailnet:{}", node.node)),
-            (None, None) => None,
-        }
+        self.login
+            .as_ref()
+            .map(|login| format!("credential:{}", login.id))
     }
 
     /// The highest `seq` of a system notice this login was shown.

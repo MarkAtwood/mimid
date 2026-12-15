@@ -85,7 +85,6 @@ fn commands_parse_as_the_irc_service_read_them() {
         parse("password add phone", &IRC),
         Command::PasswordAdd("phone")
     );
-    assert_eq!(parse("tailnet deny n1", &IRC), Command::TailnetDeny("n1"));
     assert_eq!(parse("frob", &IRC), Command::Unknown("frob".to_owned()));
     // Bead mimid-1wgh.138.3: either form of a message's id, as typed;
     // the handler, not the parser, says which form it is.
@@ -257,7 +256,6 @@ fn the_system_chat_help_lists_what_it_takes() {
         );
     }
     for gone in [
-        "  tailnet",
         "  dcc",
         "  xdcc",
         "DCC",
@@ -985,7 +983,7 @@ fn repair_verbs_parse() {
 }
 
 /// Bead mimid-1wgh.138.14: the room commands are no longer IRC's alone;
-/// only `tailnet`, `dcc` and `xdcc` are, and the system Chat's usage
+/// only `dcc` and `xdcc` are, and the system Chat's usage
 /// lines name a `<room>` and a `<user>`, never a channel or a nick.
 #[test]
 fn the_room_commands_are_shared_and_read_rooms_by_any_name() {
@@ -994,7 +992,7 @@ fn the_room_commands_are_shared_and_read_rooms_by_any_name() {
     ] {
         assert_eq!(irc_only(&format!("{word} x y")), None, "{word}");
     }
-    for word in ["tailnet", "dcc", "xdcc"] {
+    for word in ["dcc", "xdcc"] {
         assert_eq!(irc_only(&format!("{word} x")).as_deref(), Some(word));
     }
     const CHAT: Dialect = Dialect {

@@ -28,11 +28,6 @@
 //! powerful"): a command stays IRC's only if it means nothing outside an
 //! IRC connection.
 //!
-//! - `tailnet` and `tailnet deny`: IRC's. Tailnet identity lets in IRC
-//!   connections only (JMAP keeps its credential;
-//!   docs/design/frontend-auth.md §4.6), and what `tailnet` lists is the
-//!   IRC front end's sessions and the node rules it was handed; elsewhere
-//!   there is nothing to list or deny.
 //! - `dcc` and `xdcc`: IRC's. Both offer a transfer over a DCC connection
 //!   to the IRC client that asked, and `xdcc`'s numbers are kept on that
 //!   connection.
@@ -45,7 +40,6 @@
 //! | Command | Does | System Chat |
 //! |---|---|---|
 //! | `help` | lists these commands | yes, the ones it takes |
-//! | `tailnet` | whether the tailnet node let this connection in (docs/design/frontend-auth.md §4.6) | no |
 //! | `allow <nick, user URI or user@domain>` | consents to the user: their invites are joined from the next sync (`Store::allow`) | yes |
 //! | `deny <nick, user URI or user@domain>` | refuses the user: they may no longer fetch the user's KeyPackages to invite them, and their invites are not joined (`Store::deny`) | yes |
 //! | `invites` | lists the pending invites; on IRC each accepted by JOIN of the channel name it is shown under (§7.13) or of `&invite-<number>` ([`rooms`]) | yes, by number, inviter and room |
@@ -125,7 +119,7 @@
 //!   verbs. A front end that takes fewer commands shows the entries of
 //!   those it takes ([`help_for_system_chat`]) with prose of its own.
 //! - The commands that act on the IRC connection are IRC's alone
-//!   ([`IRC_ONLY`]): `tailnet`, `dcc` and `xdcc`.
+//!   ([`IRC_ONLY`]): `dcc` and `xdcc`.
 
 pub mod catalogue;
 pub mod contacts;
@@ -166,10 +160,10 @@ use crate::sync::now_ms;
 pub const MAX_COMMAND_BYTES: usize = 1024;
 
 /// The commands only the IRC front end serves: each acts on the IRC
-/// connection, the tailnet nodes that let it in or a DCC transfer to it
-/// (decision mimid-1wgh.220; bead mimid-1wgh.138.14, which gave every
-/// other command the system Chat too). Lowercase command words.
-pub const IRC_ONLY: &[&str] = &["tailnet", "dcc", "xdcc"];
+/// connection or a DCC transfer to it (decision mimid-1wgh.220; bead
+/// mimid-1wgh.138.14, which gave every other command the system Chat
+/// too). Lowercase command words.
+pub const IRC_ONLY: &[&str] = &["dcc", "xdcc"];
 
 /// Every command word [`parse`] takes, lowercase and in alphabetical
 /// order: the one list of the service's verbs. IRC's CTCP surface reads
@@ -222,7 +216,6 @@ pub const VERBS: &[&str] = &[
     "rooms",
     "status",
     "sync",
-    "tailnet",
     "unban",
     "unplug",
     "unverify",
@@ -254,9 +247,6 @@ pub const HELP: &[&str] = &[
     "                or a contact's, each with its fingerprint",
     "  forget-device <id>  forget a lost device: it is unbound and removed from your rooms",
     "  passwords     list your app passwords and the agent token",
-    "  tailnet       whether tailnet identity is on, the nodes it has let in",
-    "                with their open sessions, and the nodes denied",
-    "  tailnet deny <node>  refuse a node from now on; its sessions close",
     "  password add <name>  make an app password for a device; shown once",
     "  password revoke <name>  revoke one; its connections close",
     "  push          list your Web Push subscriptions, numbered: the front end,",
@@ -724,10 +714,6 @@ pub enum Command<'a> {
     /// `push drop <n>`: the number as parsed, any `usize`; one out of
     /// range is the handler's to refuse.
     PushDrop(usize),
-    /// `tailnet`.
-    Tailnet,
-    /// `tailnet deny <node>`.
-    TailnetDeny(&'a str),
     /// `catalogue [<text>]`: the text, if any, filters the listing
     /// (docs/design/room-catalogue.md §6.1).
     Catalogue(Option<&'a str>),
@@ -1005,14 +991,6 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
             }
         }
         ("push", _) => Command::Usage(push::PUSH_USAGE.to_owned()),
-        // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
-        ("tailnet", Some("deny")) => match words.next() {
-            Some(node) => Command::TailnetDeny(node),
-            None => Command::Usage(
-                "usage: tailnet deny <node>, from the node column of `tailnet`".to_owned(),
-            ),
-        },
-        ("tailnet", _) => Command::Tailnet,
         // docs/design/room-catalogue.md §6.1; decisions mimid-1wgh.319,
         // mimid-1wgh.328.
         ("catalogue", _) => {

@@ -799,7 +799,7 @@ async fn the_system_chat_takes_commands_and_never_sends_them() {
     assert_eq!(unknown, "unknown command \"frob\"; try help");
 
     // IRC's alone (decision mimid-1wgh.220; bead mimid-1wgh.138.14).
-    for word in ["tailnet", "tailnet deny n1", "dcc r m1", "xdcc list"] {
+    for word in ["dcc r m1", "xdcc list"] {
         let answer = bob.command(word).await;
         assert!(
             answer.contains("is a command of the IRC front end"),

@@ -5,7 +5,7 @@
 use mimid_frontend::cbor::Value;
 use mimid_frontend::result::{
     ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryEntry,
-    HistoryPage, Link, Outcome, PeerName, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
+    HistoryPage, Link, Outcome, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
 };
 use mimid_frontend::{
     AgentHello, AgentMessage, Answer, BodyType, Change, Changed, CredentialRevoked, Direction,
@@ -83,9 +83,6 @@ fn ops() -> Vec<Op> {
         Op::ScramFinish {
             session: 2,
             client_final: Secret::new(b"c=biws,r=a,p=x".to_vec()),
-        },
-        Op::PeerIdentify {
-            addr: s("100.64.0.1:6697"),
         },
         Op::Ping,
         Op::RecordCounts,
@@ -518,11 +515,6 @@ fn every_result_round_trips() {
             extra: Vec::new(),
         },
         server_final: b"v=x".to_vec(),
-        extra: Vec::new(),
-    });
-    round(PeerName {
-        node: s("laptop"),
-        matched: s("tag:mimid"),
         extra: Vec::new(),
     });
     round(RecordCounts {

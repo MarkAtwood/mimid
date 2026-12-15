@@ -1,4 +1,4 @@
-//! `[tls] source = "acme"` (docs/design/frontend-auth.md §5.2 rank 2; bead
+//! `[tls] source = "acme"` (docs/design/frontend-auth.md §5.2 rank 1; bead
 //! mimid-e13m.8): the whole order against a **fake ACME authority**, so
 //! the test is offline like every other (AGENTS.md).
 //!
@@ -347,7 +347,7 @@ fn setting(authority: &Authority, script: &std::path::Path) -> mimid_agent::acme
     }
 }
 
-/// Oracle: docs/design/frontend-auth.md §5.2 rank 2: the agent registers
+/// Oracle: docs/design/frontend-auth.md §5.2 rank 1: the agent registers
 /// an account, orders a certificate for the `[tls] names`, has the TXT
 /// record written at `_acme-challenge.<name>` with the challenge's value,
 /// and keeps what the authority issued. The account and the certificate
@@ -425,7 +425,7 @@ async fn an_order_registers_writes_the_record_and_keeps_the_certificate() {
     );
 }
 
-/// Oracle: §5.2 rank 2 and the `[tls.acme]` table: a hook that refuses
+/// Oracle: §5.2 rank 1 and the `[tls.acme]` table: a hook that refuses
 /// fails the order rather than letting it go on to a challenge the
 /// authority will fail, and `[tls]` is checked before anything starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -453,7 +453,7 @@ async fn a_refusing_hook_fails_the_order() {
     assert!(state.join(mimid_agent::acme::ACCOUNT_FILE).exists());
 }
 
-/// Oracle: docs/design/frontend-auth.md §5.2 rank 2 and bead
+/// Oracle: docs/design/frontend-auth.md §5.2 rank 1 and bead
 /// mimid-e13m.8.2: with `dns = "acme-dns"` the agent posts the challenge
 /// value to the acme-dns instance with the two headers its registration
 /// gave, and the body names the subdomain rather than the record, since

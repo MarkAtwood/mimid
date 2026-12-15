@@ -169,7 +169,6 @@ pub use net::FrontendNet;
 pub(crate) use websocket::{FrontendWebSocket, WebSocketMount, websocket_router};
 
 use crate::http::stopped;
-use crate::tailnet::Tailnet;
 
 /// The most octets of a Unix socket's path, its terminating NUL
 /// included: `sun_path` of `sockaddr_un`, 108 on Linux and 104 on macOS
@@ -311,7 +310,6 @@ pub struct Shared {
     users: std::sync::RwLock<Vec<(Arc<Store>, Arc<Credentials>)>>,
     /// The credential checks, across users.
     pub(crate) logins: Arc<Logins>,
-    pub(crate) tailnet: Option<Arc<Tailnet>>,
     /// The `instance` of every connection past its hello (decision
     /// mimid-1wgh.266).
     pub(crate) instances: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -333,14 +331,12 @@ impl std::fmt::Debug for Shared {
 
 impl Shared {
     /// What the transports share, with `logins` checking every credential
-    /// presented and `tailnet` answering `PeerIdentify`, serving no user
-    /// until [`Shared::add_user`].
+    /// presented, serving no user until [`Shared::add_user`].
     #[must_use]
-    pub fn new(logins: Arc<Logins>, tailnet: Option<Arc<Tailnet>>) -> Arc<Self> {
+    pub fn new(logins: Arc<Logins>) -> Arc<Self> {
         Arc::new(Self {
             users: std::sync::RwLock::default(),
             logins,
-            tailnet,
             instances: std::sync::Mutex::default(),
             network_slots: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),
             socket_slots: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),

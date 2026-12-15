@@ -350,14 +350,14 @@ fn system_shown_marks_survive_a_restart() {
         let mut names = loaded(kind.open(dir.path()), &mut state);
         names.note_system_shown(&mut state, "credential:1", 5);
         names.note_system_shown(&mut state, "credential:1", 3);
-        names.note_system_shown(&mut state, "tailnet:n1", 9);
+        names.note_system_shown(&mut state, "credential:7", 9);
         assert_eq!(names.system_shown(&state, "credential:1"), 5, "{kind:?}");
         drop(names);
 
         let mut state = kind.restart(dir.path(), &state);
         let names = loaded(kind.open(dir.path()), &mut state);
         assert_eq!(names.system_shown(&state, "credential:1"), 5, "{kind:?}");
-        assert_eq!(names.system_shown(&state, "tailnet:n1"), 9, "{kind:?}");
+        assert_eq!(names.system_shown(&state, "credential:7"), 9, "{kind:?}");
         assert_eq!(names.system_shown(&state, "credential:2"), 0, "{kind:?}");
     }
 }

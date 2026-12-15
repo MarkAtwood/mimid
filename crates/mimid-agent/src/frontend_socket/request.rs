@@ -12,7 +12,6 @@
 //! | `Service` | `service::run_for_socket`, then [`Store::save`] |
 //! | `Login` | [`Logins::check_plain`](mimid_agent_store::credentials::Logins::check_plain), the limiter per `source` and name |
 //! | `ScramStart`, `ScramFinish` | [`Logins::scram_start`](mimid_agent_store::credentials::Logins::scram_start), [`Logins::scram_finish`](mimid_agent_store::credentials::Logins::scram_finish) |
-//! | `PeerIdentify` | the daemon's [`crate::tailnet::Tailnet::identify`] |
 //! | `CredentialActive` (version 2) | [`Credentials::is_active`], for a credential of the user's or the agent token; one active joins those the connection was told of |
 //! | `Ping` | the agent's lock taken and let go (decision mimid-1wgh.132) |
 //! | `RecordCounts` | [`Store::record_counts`] |
@@ -45,7 +44,7 @@ use mimid_agent_store::{
 use mimid_frontend::cbor::{self, Value};
 use mimid_frontend::result::{
     ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryEntry,
-    HistoryPage, Link, Outcome, PeerName, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
+    HistoryPage, Link, Outcome, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
 };
 use mimid_frontend::{
     AgentMessage, Answer, BLOB_CHUNK_LEN, BodyType, Change, Changed, Direction, ErrorCode,
@@ -426,7 +425,6 @@ fn is_store_action(op: &Op) -> bool {
             | Op::Login { .. }
             | Op::ScramStart { .. }
             | Op::ScramFinish { .. }
-            | Op::PeerIdentify { .. }
             | Op::Ping
             | Op::RecordCounts
             | Op::CredentialActive { .. }
@@ -1253,22 +1251,6 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 }
                 Err(error) => Err(refused(ErrorCode::InvalidArguments, error.to_string())),
             }
-        }
-        Op::PeerIdentify { addr } => {
-            let peer: SocketAddr = addr.parse().map_err(|_| {
-                refused(ErrorCode::InvalidArguments, "addr is not a socket address")
-            })?;
-            let Some(tailnet) = &ctx.shared.tailnet else {
-                return Ok(None);
-            };
-            Ok(tailnet.identify(peer).await.map(|matched| {
-                PeerName {
-                    node: matched.node,
-                    matched: matched.matched,
-                    extra: Vec::new(),
-                }
-                .to_payload()
-            }))
         }
         Op::CredentialActive { credential } => {
             // Decision mimid-1wgh.382: true only for an active credential

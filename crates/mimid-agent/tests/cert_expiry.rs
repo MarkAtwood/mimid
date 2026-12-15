@@ -96,7 +96,6 @@ async fn the_daemon_complains_about_a_certificate_near_expiry_and_past_it() {
         source: mimid_agent::tls::TlsSource::Files,
         names: vec!["127.0.0.1".to_owned()],
         files: Some(expired.clone()),
-        tailscale: None,
         local_ca: None,
         acme: None,
     });

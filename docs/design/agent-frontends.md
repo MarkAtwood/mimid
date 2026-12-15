@@ -1247,10 +1247,8 @@ src/webpush.rs   soju.im/webpush (§7.35)
 - AGENTS.md's boundary table has the row for this boundary: Agent (IRC,
   any plain or TLS listener), a credential by SASL PLAIN, SASL
   SCRAM-SHA-256 or `PASS` against the stored SCRAM-SHA-256 verifiers
-  before registration ends, or, with `[tailnet] identity = true`, the
-  connection's Tailscale node instead (frontend-auth.md §4.6, decision
-  A7), with a test that a wrong credential is refused (mimid-agent
-  `tests/front_end_auth.rs`
+  before registration ends, with a test that a wrong credential is
+  refused (mimid-agent `tests/front_end_auth.rs`
   `app_passwords_and_the_agent_token_log_in_everywhere`).
 
 Several IRC connections at once are fine. Each is the same user, as with a
@@ -3083,8 +3081,7 @@ Added on 2026-11-20:
       (frontend-auth.md §3.7; bead mimid-hehk.118). Out of process the
       agent is asked about each subscription's credential at every
       connection (`CredentialActive`; decision mimid-1wgh.382; bead
-      mimid-hehk.255). A connection a tailnet node let in with no
-      credential cannot register.
+      mimid-hehk.255).
     - **Listing and dropping** (INVENTED, NOT FROM SPEC; bead
       mimid-hehk.254, Mark 2026-12-12). The service's `push` numbers
       the user's subscriptions of every front end, oldest first, each
@@ -3263,7 +3260,6 @@ Added on 2026-11-20:
     fields of a `OnceLock`; `allowed_origins`, `[jmap] enabled`,
     `[jmap] webpush`, `[jmap] vtc` and `[irc] webpush`, which are routes,
     a Session and capabilities built once at start; `[tls]` entire;
-    `[tailnet]` entire, read from tailscaled once and held by value; and
     `[telemetry]` entire, since the exporter and the subscriber are
     installed before the daemon exists. The bead guessed that the expiry
     policy and the log level could reload: neither is a key of the file
@@ -3303,8 +3299,8 @@ Added on 2026-11-20:
     inotify says they changed (bead mimid-67e0.1). Both are re-read while the daemon runs, by something else,
     and bead mimid-1wgh.140.9 is where whether a client may make the
     daemon do it on demand is decided: `files` and `local-ca` stay on
-    this machine, but `tailscale` asks tailscaled and `acme` can talk to
-    a rate-limited authority, and a client can send `REHASH` in a loop.
+    this machine, but `acme` can talk to a rate-limited authority, and a
+    client can send `REHASH` in a loop.
     The consequence for the output is the reason it matters here: every
     setting `REHASH` puts in use is one it names, because the report is
     driven by what differs in the file. Adding an unconditional re-read
@@ -3339,9 +3335,8 @@ Added on 2026-11-20:
     **The path on the wire.** 382 is `<client> <config file> :Rehashing`,
     so the path is a middle parameter and the client is told it. The
     connection is the owner's, but a plain IRC listener may be off
-    loopback and in the clear, and with `[tailnet] identity = true` it
-    may have been let in by its node with no credential at all (§4.6), so
-    this is the path shown to whoever that is. It is sent as given, not
+    loopback and in the clear, so this is the path shown to whoever
+    that is. It is sent as given, not
     canonicalized: resolving symlinks would show the operator a path they
     did not write. A path that cannot be a middle parameter -- empty,
     holding a space, CR, LF or NUL, or starting with `:` -- and a path
@@ -3354,9 +3349,8 @@ Added on 2026-11-20:
     like the five class-2 verbs.** `Session::command` runs only after
     registration; until then `register` answers 451 for every verb it
     does not know, which is what keeps `REHASH` off an unauthenticated
-    connection. What ended registration was the credential check, or on
-    a tailnet connection the node, and which of the two is the daemon's
-    rule, not this verb's. Asking a daemon one user runs to re-read its
+    connection. What ended registration was the credential check, which is
+    the daemon's rule, not this verb's. Asking a daemon one user runs to re-read its
     own file escalates nothing, which is why it is not refused. But mimid
     has no operator state anywhere -- no `OPER` that grants it, no user
     mode `o`, no 381 -- so sending 382 at all treats that one user as

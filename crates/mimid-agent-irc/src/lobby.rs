@@ -6,15 +6,14 @@
 //! holds what registration needs and nothing of any user's: the server
 //! name, the credential checks (the database's, across users, behind
 //! [`Authenticator`], which has no read of a record), the keepalive,
-//! tailnet identity, whether Web Push is on and the process's VAPID key,
+//! whether Web Push is on and the process's VAPID key,
 //! and outside the agent's process whether the agent is up. It holds no
 //! [`crate::conn::Shared`], no store and no names, so code that runs
 //! before a login cannot read one user's records, by construction rather
 //! than by convention.
 //!
-//! The one way from here to a user's [`Shared`] is [`Routes::route`],
-//! with a [`Login`] the credential checks gave, or [`Routes::only`] with a
-//! matched tailnet node, while one user is served.
+//! The one way from here to a user's [`Shared`] is [`Routes::route`], with
+//! a [`Login`] the credential checks gave, while one user is served.
 //!
 //! # Limitations
 //!
@@ -50,9 +49,6 @@ pub(crate) struct Lobby {
     /// process (docs/design/multi-user-agent.md §5), so CAP LS offers
     /// `soju.im/webpush` the same to every connection.
     vapid_public: OnceLock<String>,
-    /// Tailnet identity, once switched on (docs/design/frontend-auth.md
-    /// §4.6).
-    peer_identity: OnceLock<Arc<dyn crate::PeerIdentity>>,
     /// REHASH, once switched on, for a user added later
     /// ([`crate::IrcRoster::add`]).
     reload: OnceLock<Arc<dyn crate::Reload>>,
@@ -73,7 +69,6 @@ impl Lobby {
             ping_after: options.ping_after,
             pong_within: options.pong_within,
             vapid_public: OnceLock::new(),
-            peer_identity: OnceLock::new(),
             reload: OnceLock::new(),
             agent_status,
         }
@@ -88,16 +83,6 @@ impl Lobby {
     /// second call changes nothing.
     pub(crate) fn enable_web_push(&self, vapid_public: &str) {
         let _ = self.vapid_public.set(vapid_public.to_owned());
-    }
-
-    /// Tailnet identity, if the daemon switched it on.
-    pub(crate) fn peer_identity(&self) -> Option<Arc<dyn crate::PeerIdentity>> {
-        self.peer_identity.get().cloned()
-    }
-
-    /// Switches tailnet identity on; a second call changes nothing.
-    pub(crate) fn enable_peer_identity(&self, identity: Arc<dyn crate::PeerIdentity>) {
-        let _ = self.peer_identity.set(identity);
     }
 
     /// REHASH, if the daemon switched it on.
@@ -129,7 +114,7 @@ impl Lobby {
 /// [`Shared`] over that user's one store.
 ///
 /// The users are private to this module: a connection reaches one only
-/// through a login ([`Routes::route`], [`Routes::only`]). Once it has,
+/// through a login ([`Routes::route`]). Once it has,
 /// it is served by that user's `Shared` for its life, so every
 /// connection of one user is served by the same store and sees the same
 /// change feed, as with a bouncer.
@@ -193,23 +178,5 @@ impl Routes {
             .iter()
             .find(|shared| shared.serves(login))
             .cloned()
-    }
-
-    /// The one user's `Shared`, for a connection `matched` lets in with
-    /// no credential (a tailnet node, docs/design/frontend-auth.md §4.6):
-    /// `None` when this front end serves several users, since nothing
-    /// then says whose the connection is.
-    pub(crate) fn only(&self, matched: &crate::PeerName) -> Option<Arc<Shared>> {
-        let _ = matched;
-        match self.users().as_slice() {
-            [only] => Some(Arc::clone(only)),
-            _ => None,
-        }
-    }
-
-    /// Whether this front end serves exactly one user, so a matched
-    /// tailnet node could be let in ([`Routes::only`]).
-    pub(crate) fn serves_one(&self) -> bool {
-        self.users().len() == 1
     }
 }

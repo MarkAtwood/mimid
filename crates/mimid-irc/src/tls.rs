@@ -1,5 +1,5 @@
 //! The TLS listener's certificate, from the program's own `[tls]` files
-//! (decision mimid-1wgh.270): the agent's ACME, Tailscale or local-CA
+//! (decision mimid-1wgh.270): the agent's ACME or local-CA
 //! certificate is not shared with a front end out of its process.
 //!
 //! The files are read at start and again at each `REHASH` (and SIGHUP);

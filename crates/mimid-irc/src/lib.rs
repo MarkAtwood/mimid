@@ -21,9 +21,7 @@
 //! - **its own TLS certificate and key files** ([`tls`]);
 //! - **a credential**, the agent token or an app password, read from
 //!   `credential_file` and presented in its hello (decision
-//!   mimid-1wgh.264);
-//! - **tailnet identity asked of the agent** with `PeerIdentify`, whose
-//!   rules decide ([`tailnet`]).
+//!   mimid-1wgh.264).
 //!
 //! The agent's in-process `[irc]` stays the default; this program is the
 //! switch. Both may run against one agent at once, and so may two of
@@ -43,9 +41,6 @@
 //!   must succeed ([`mimid_frontend_client::Client::connect`]). After
 //!   that the agent may come and go (decision mimid-1wgh.301).
 //! - `credential_file` is read once, at start ([`config`]).
-//! - `tailnet deny` is refused here ([`tailnet::DENY_AT_THE_AGENT`]),
-//!   and `tailnet` lists no denied node: the denied nodes are the
-//!   agent's, which the protocol does not carry.
 //! - No `[telemetry]` export: the program writes its log to standard
 //!   output only, in the format the other two binaries write.
 //! - Unix only: the state directory's and credential file's modes, the
@@ -59,7 +54,6 @@
 
 pub mod config;
 mod reload;
-pub mod tailnet;
 pub mod tls;
 
 use std::net::SocketAddr;
@@ -192,14 +186,6 @@ impl Program {
         {
             irc.enable_web_push(push).await?;
         }
-        if config.tailnet.identity
-            && let Some(client) = irc.agent_client()
-        {
-            irc.enable_peer_identity(Arc::new(tailnet::AgentTailnet::new(
-                client,
-                config.tailnet.recheck(),
-            )));
-        }
         let reload = config.loaded_from().map(|path| {
             Arc::new(reload::Reloader::new(
                 path.to_owned(),
@@ -216,7 +202,6 @@ impl Program {
             listen = %irc.local_addr(),
             listen_tls = %irc.tls_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             webpush = config.irc.webpush,
-            tailnet_identity = config.tailnet.identity,
             "mimid-irc is connected to the agent and listening"
         );
         Ok(Self { irc, reload, lock })

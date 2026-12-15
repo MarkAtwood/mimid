@@ -18,9 +18,8 @@ without TLS) and S3 (SASL PLAIN and PASS in IRC), both on branch
 change. Sizes marked *estimate* are guesses against mimid-agent-irc
 (about 4,200 lines). Built so far: the credential table and SCRAM
 verifiers (`mimid-agent-store/src/credentials/`), the TLS core, ACME
-DNS-01, the local CA and tailnet identity
-(`mimid-agent/src/{tls,acme,local_ca,tailnet}.rs`), with tests in
-`mimid-agent/tests/`. Epic mimid-e13m records which step each section
+DNS-01 and the local CA (`mimid-agent/src/{tls,acme,local_ca}.rs`), with
+tests in `mimid-agent/tests/`. Epic mimid-e13m records which step each section
 became; §9's step plan is the record of the plan, not work outstanding.
 Nothing here was posted anywhere.
 
@@ -54,10 +53,6 @@ paragraph, at the commit below.
 | Nheko; mtxclient | 0.12.1 `b15dcd1`; mtxclient 0.10.1 `f5766cb` |
 | iamb | 0.14.0-alpha.1 `fbc4700` |
 | Delta Chat core (chatmail/core) | 2.70.0-dev, `3027da4` |
-| tailscale | 1.105.0, `1db8e79` |
-| tailircd (github.com/MarkAtwood/tailircd) | `f218190` |
-| Headscale docs (`docs/about/features.md`) | `0c304b06` |
-| libtailscale (`tailscale.h`); crates.io | main on 2026-11-21; tailscale-localapi 0.6.0, libtailscale 0.2.2, tailscale (tailscale-rs) 0.7.1 |
 | crate-jmapchat-client; jmap-chat-js; gurk-to-jmap (local) | `74d32a8`; `7789c2b`; `6f05569` |
 | crates.io | instant-acme 0.8.5, rustls-acme 0.15.4, rcgen 0.14.10, argon2 0.6.0, rsasl 2.3.1 (2026-11-21) |
 | mimid | main at `ca712fe2`; S1 to S7 from branch `store-groundwork` (`aeb548f6`) |
@@ -76,12 +71,9 @@ today.
 - **Per protocol** (§4): IRC SASL PLAIN, SCRAM-SHA-256 and PASS; JMAP
   Bearer and Basic; Matrix `m.login.password`; XMPP SCRAM and PLAIN on
   SASL1 and SASL2.
-- **TLS, ranked by friction** (§5.2): `tailscale cert`, then ACME DNS-01
+- **TLS, ranked by friction** (§5.2): ACME DNS-01
   or the user's own files, then a name-constrained local CA. No
   self-signed certificate by default.
-- **Tailnet identity** (§4.6): on a tailnet listener the agent MAY let
-  the owner's own devices in by their Tailscale node. Off by default,
-  IRC and the other front ends only; JMAP keeps its credential.
 - **Onboarding** (§6): `setup <client> <device>` makes an app password
   and prints what that client needs, with a QR code where one is useful.
 
@@ -258,7 +250,7 @@ What matters for the agent:
   `MLStream.m:428-439`) and libstrophe (`tls_openssl.c:720-740`) check
   the JID domain; Conversations also accepts the manual hostname
   (`crypto/XmppDomainVerifier.java:107-141`). So the agent's XMPP domain
-  is its TLS name (`alice@host.tailnet.ts.net`), not the MIMI domain.
+  is its TLS name (`alice@host.example.org`), not the MIMI domain.
 - **No client takes a password from a URI or QR code** for an existing
   account. The setup URIs make a new account by in-band
   registration (XEP-0077) with a token: Conversations sends it in a
@@ -796,161 +788,6 @@ The setup output would be a `dclogin:` URL carrying an app password;
 Delta Chat is the only client here that takes a password by QR code
 (§2.5).
 
-### 4.6 Tailnet identity: the connection is the login
-
-Added at Mark's request (2026-11-21), from his tailircd
-(github.com/MarkAtwood/tailircd at `f218190`; irc-lessons.md, "The two
-servers"). There the server asks Tailscale who is on the other end of
-each connection, `lc.WhoIs(ctx, remoteAddr)`, and takes the answer's
-`UserProfile.LoginName` and `Node` as the user, with no password
-(`identity.go:29-60`). tailircd listens through tsnet on port 6667 with
-no TLS of its own (`main.go`, `srv.Listen("tcp", ":6667")`).
-
-**The rule for mimid-agent** (INVENTED, NOT FROM SPEC; decision A7:
-off by default, setup offers it, owners default and the three
-exclusions as below, the fixed word `tailnet` for XMPP SCRAM and
-Matrix). When a connection arrives on a listener bound to a tailnet
-address and `[tailnet] identity = true`, the agent MAY identify the
-client by asking tailscaled who it is, and skip the password, if the
-answer matches:
-
-- the node's user's `LoginName` is in `owners` (default: the user who
-  owns the agent's own node, from LocalAPI `status`), **and** the node
-  is not tagged, not the agent's own node, and not advertising routes;
-  or
-- the node's name is in `nodes`, or one of its ACL tags is in `tags`;
-  both lists are empty by default.
-
-If the agent's own node is tagged, as servers often are, it has no
-owner to default to, and identity stays off until `owners` is set.
-
-Anything else, including a WhoIs error or tailscaled not answering,
-falls back to the password rules of §3. A failed WhoIs never lets a
-connection in. "Not answering" is bounded: a WhoIs gives up after
-`WHOIS_TIMEOUT` (INVENTED: 5 s), because an IRC connection waits for
-it before its first line is read. `status` is read once at start, with
-a limit of its own (`MAX_STATUS_ANSWER`, INVENTED: 8 MiB) since it
-lists every peer; with `owners` set the agent asks
-`status?peers=false`, which is its own node alone, and only the default
-owner needs the whole status, for the peers' user profiles (bead
-mimid-hehk.146).
-
-The three exclusions:
-
-- **Tagged nodes** have no user: Tailscale gives them a placeholder
-  profile (*from memory*: login name `tagged-devices`), and tags are
-  granted by whoever writes the ACL policy. A tag matches only if it is
-  listed by name.
-- **The agent's own node**: a connection from the host to its own
-  tailnet address is answered with the host's node and owner, so every
-  local account on the host would pass as the owner. Same-host clients
-  use loopback and the token, as today.
-- **Nodes advertising subnet routes or acting as exit nodes**: traffic
-  a subnet router forwards from its LAN is source-NATed to the
-  router's tailnet address by default (*from memory*), so a LAN device
-  behind the owner's router would pass as the owner's router.
-
-```toml
-[tailnet]                         # INVENTED names
-identity = true                   # off by default
-owners = ["alice@github"]         # Tailscale login names; default: the
-                                  # owner of the agent's own node
-nodes = []                        # extra full MagicDNS names, e.g.
-                                  # "pixel-8.tailnet.ts.net"
-tags = []                         # extra ACL tags, e.g. "tag:chat-client"
-socket = "/var/run/tailscale/tailscaled.sock"
-recheck_s = 300                   # re-ask WhoIs for open connections
-```
-
-**How it maps onto each protocol.** The agent knows the peer's
-address when it accepts the connection, before the first byte, so it
-can ask WhoIs then and tailor what it offers.
-
-| Front end | What a matched client sends | What the agent does | What the user types |
-|---|---|---|---|
-| IRC | nothing, or PASS or SASL PLAIN with anything | accepts registration with no credential; any PASS or SASL PLAIN succeeds (903, 900). It still offers `sasl=PLAIN,SCRAM-SHA-256` (§4.1) but **not** `soju.im/account-required`, so Goguma labels the field "Password (optional)" (§2.1). SASL SCRAM-SHA-256 is the one mechanism a matched node gains nothing from: the proof must match a stored verifier, so it still needs a credential of the agent's | server and nick; password empty |
-| XMPP | SCRAM or PLAIN | PLAIN with any password succeeds. SCRAM cannot accept "anything": the server must prove it knows the password's key. So the agent also accepts the fixed password `tailnet` (INVENTED) by SCRAM, from matched peers only, with verifiers made for that word. That keeps SASL2, SCRAM and -PLUS on offer, so Monal and Conversations' pinning are not disturbed (§2.3) | address; password `tailnet` |
-| Matrix | `m.login.password` with something in the field | any password succeeds; the device and its token belong to a pseudo-credential `tailnet:<node>`, and the token is accepted only from that node | server, username; any password (setup says `tailnet`) |
-| JMAP | — | **no change: Bearer or Basic still required** (below) | an app password |
-
-**Why not HTTP** (decision A7: JMAP stays on tokens). With no Authorization header, a request would be
-authorised by where it comes from. A web page open in a browser on the
-owner's laptop comes from the laptop, so any site the owner visits
-could POST JMAP calls to `https://<name>` (a simple cross-origin POST
-needs no preflight; CORS stops the page reading the answer, not the
-call happening). The Host check does not help: the page uses the real
-name. So JMAP keeps its token, and Matrix uses tailnet identity only at
-`/login`, where it mints a token that every later request must carry.
-
-**Sessions.** A connection let in by WhoIs records the node, not a
-credential. Every `recheck_s` seconds (INVENTED: 300) the agent asks
-WhoIs again for each such connection and closes it if the node no
-longer matches (removed from the tailnet, key expired, tag removed).
-`/msg *mimid tailnet` lists the matched nodes with their open sessions;
-`/msg *mimid tailnet deny <node>` adds a node, by its StableID, which a
-rename does not change (bead mimid-hehk.156), to a deny list kept in the
-agent's database, closes its sessions and deletes its Matrix devices
-(INVENTED). The real revocation is removing the node in the tailnet
-admin console.
-
-**Off the tailnet.** A phone with Tailscale switched off cannot reach a
-tailnet-only listener at all; turning Tailscale on fixes it. If the
-agent also listens on a LAN or public address, WhoIs has no answer for
-those peers and the password rules apply, so a client set up with no
-password fails there with the protocol's normal "password required"
-answer. `setup` says so, and offers an app password for that case.
-
-**TLS still runs.** WireGuard already encrypts tailnet traffic, and
-tailircd ran plain. But Goguma uses TLS by default, Conversations and
-Dino refuse to log in without it, and S1 says no non-loopback listener
-without TLS. So tailnet identity goes with `tailscale cert` (§5.2,
-rank 1): a trusted certificate and no password, nothing installed on
-the phone but Tailscale.
-
-**From Rust: tailscaled's LocalAPI, not tsnet.**
-
-- **LocalAPI** (recommended). HTTP/1.1 over the Unix socket
-  `/var/run/tailscale/tailscaled.sock`:
-  `GET /localapi/v0/whois?addr=<ip>:<port>` with `Host:
-  local-tailscaled.sock` and no `Origin` or `Referer`, which the
-  LocalAPI refuses (tailscale `ipn/localapi/localapi.go:250`,
-  `client/local/local.go:159-161`). WhoIs needs only read access, which
-  every local user gets on the Unix socket on Linux
-  (`ipn/ipnserver/server.go:336-353`); the certificate endpoint needs
-  write access (root or the operator user) or `TS_PERMIT_CERT_UID`
-  (§5.2). The answer is `{Node, UserProfile, CapMap}`
-  (`client/tailscale/apitype/apitype.go:35-42`); `Node.Tags`, and
-  `Node.PrimaryRoutes` and `Node.AllowedIPs` beyond the node's own
-  `Addresses`, carry what the exclusions need. The crate
-  `tailscale-localapi` (0.6.0) does this; a client of our own over
-  hyper and `tokio::net::UnixStream` is about 150 to 250 lines
-  (*estimate*), with no new dependency beyond what reqwest already
-  pulls in. The agent binds the host's tailnet address; the host runs
-  tailscaled as usual.
-- **tsnet** is Go only: the program becomes its own tailnet node, with
-  its own name, state directory and auth key, in user-space
-  networking. tailircd uses it. From Rust it means libtailscale (C over
-  cgo, crate `libtailscale` 0.2.2), which puts a Go runtime in the agent
-  binary and reaches WhoIs and certificates through a LocalAPI loopback
-  server it starts (`tailscale_loopback` in `tailscale.h`). What it
-  buys: an agent node with its own name and ACL target, on a host that
-  is not otherwise on the tailnet. Tailscale's own Rust implementation
-  (crate `tailscale` 0.7.1, tailscale-rs) calls itself a work in
-  progress. Not for now.
-- macOS's App Store Tailscale exposes the LocalAPI differently
-  (*from memory*: a TCP port and a token file); Linux is the first
-  target.
-
-**Headscale.** WhoIs works the same: tailscaled answers it locally
-from the network map, and Headscale fills that with users, tags and ACL
-policy (Headscale `docs/about/features.md` at `0c304b06` lists tags,
-ACLs, grants and MagicDNS). Login names are Headscale's user names, so
-`owners` is written in that form (*unverified* exact format).
-`tailscale cert` does not work: HTTPS certificates are not in
-Headscale's feature list. MagicDNS under Headscale uses a base domain
-the operator owns, so the certificate comes from ACME DNS-01 on that
-domain (§5.2, rank 2) instead.
-
 ## 5. TLS
 
 S1 says a listener that is not loopback needs TLS, and the agent
@@ -962,7 +799,7 @@ accept it without a warning.
 
 ### 5.1 What clients do with a certificate they do not trust
 
-| Client | Publicly trusted (tailscale, ACME) | A CA installed on the phone or desktop | Self-signed, no CA |
+| Client | Publicly trusted (ACME) | A CA installed on the phone or desktop | Self-signed, no CA |
 |---|---|---|---|
 | Goguma | works | works through the system store (*unverified* on Android, where an app must opt in to user CAs) | dialog, "Accept Always", pinned SHA-1 |
 | WeeChat, irssi | works | works if the CA is in the system store | refused; pin a fingerprint in the config |
@@ -982,41 +819,7 @@ accept it without a warning.
 
 ### 5.2 Where the certificate comes from, ranked
 
-1. **`tailscale cert`, when the listener is on a tailnet.** Tailscale's
-   control plane does the ACME DNS-01 challenge for
-   `<machine>.<tailnet>.ts.net` and hands the node a Let's Encrypt
-   certificate. Every client trusts it; nothing is installed on the
-   phone; the phone is already on the tailnet to reach the agent.
-   - Needs MagicDNS and "HTTPS certificates" turned on in the tailnet's
-     admin console.
-   - The name goes into the public Certificate Transparency logs, so
-     the tailnet's name and the machine's name become public. Tailscale
-     says so when the feature is turned on (*from memory*). So the
-     agent never asks tailscaled for a certificate until the user has
-     answered yes to a question that says this (decision A6; §6.1):
-     `mimid-agent <config> setup tls` asks it, and records the answer
-     and the names it covered in the state directory. With `source =
-     "tailscale"` and no recorded yes for the configured names, the
-     agent refuses to start and says to run it.
-   - The agent asks tailscaled for the pair over its LocalAPI,
-     `GET /localapi/v0/cert/<name>?type=pair` on the tailscaled socket
-     (tailscale `ipn/localapi/cert.go:48-60`). tailscaled answers root,
-     its operator user, or the uid in `TS_PERMIT_CERT_UID`
-     (`ipn/ipnserver/server.go:384-401`); the agent runs as an ordinary
-     user, so the docs say to set one of the last two. The other way is
-     a systemd timer running `tailscale cert` as root and writing files
-     the agent reads (mode 3 below).
-   - tailscaled caches the certificate and renews it after two thirds
-     of its lifetime, or earlier if Let's Encrypt's ARI says so
-     (`feature/acme/cert.go:171-250`). The agent asks again once a day
-     (INVENTED) and swaps the certificate in without dropping
-     connections.
-   - With the listener on the tailnet address the agent can also learn
-     which tailnet node and user is connecting, and let the owner's
-     devices in with no password (§4.6), so a phone has nothing to
-     install but Tailscale, which it needs anyway to reach the agent,
-     and nothing to type but the server name.
-2. **ACME DNS-01, when the user has a domain.** A name such as
+1. **ACME DNS-01, when the user has a domain.** A name such as
    `chat.example.org`, pointing at the agent's address, public or
    private: DNS-01 needs no inbound connection, so it works for a
    WireGuard address too. The agent needs a way to write a TXT record:
@@ -1038,12 +841,12 @@ accept it without a warning.
    reachable on port 80 or 443 from the internet, which a personal
    agent usually is not; they are left out (`rustls-acme` 0.15.4 does
    TLS-ALPN-01 only, so it does not fit).
-3. **Files the user already has.** `cert` and `key` paths in PEM, read
+2. **Files the user already has.** `cert` and `key` paths in PEM, read
    at start and again when the files change. This covers a certificate
-   from certbot, Caddy, a homelab CA or `tailscale cert` run by a timer.
-   It is the escape hatch for everything else, so it is in the first TLS
-   step even though it ranks below ACME for ease.
-4. **A local CA, as the last resort.** The agent makes a CA key and
+   from certbot, Caddy, a homelab CA or any other source. It is the
+   escape hatch for everything else, so it is in the first TLS step
+   even though it ranks below ACME for ease.
+3. **A local CA, as the last resort.** The agent makes a CA key and
    certificate in its state directory, and a server certificate from
    it for the names the user gives (a LAN name, an IP address). The CA
    carries an X.509 name constraint for exactly those names, so a phone
@@ -1057,9 +860,9 @@ accept it without a warning.
    risk and the remedy (delete `local-ca.names`, then reinstall; bead
    mimid-hehk.265). The CA's extended key usage is serverAuth alone, so
    a verifier that applies a CA's key usage to what it signs does not
-   take it for S/MIME or code signing (bead mimid-hehk.265). The user installs
-   the CA on each phone (§6.6). The leaf is renewed by the agent
-   itself, every 60 days for a 90-day certificate (INVENTED), well
+   take it for S/MIME or code signing (bead mimid-hehk.265). The user
+   installs the CA on each phone (§6.6). The leaf is renewed by the
+   agent itself, every 60 days for a 90-day certificate (INVENTED), well
    under Apple's 825-day limit for TLS server certificates (from
    memory; whether it applies under a user-installed root is
    *unverified*). Whether every client honours name constraints is
@@ -1069,9 +872,9 @@ accept it without a warning.
 default.** Clients that pin (Goguma, Conversations, WeeChat with a
 fingerprint) would cope; Element X, Monal and Dino would not, and
 everyone else would see a warning on every new device. The local CA
-(4) is the same work for the agent and gives a certificate the phone
+(3) is the same work for the agent and gives a certificate the phone
 then trusts for good. A user who wants a self-signed certificate can
-make one and use mode 3.
+make one and use mode 2.
 
 ### 5.3 Configuration
 
@@ -1079,8 +882,8 @@ INVENTED names; agent.md gets the final form with the code.
 
 ```toml
 [tls]                            # needed by any listener that is not loopback
-source = "tailscale"             # "tailscale", "acme", "files" or "local-ca"
-names = ["host.tailnet.ts.net"]  # what the certificate covers; the first is
+source = "acme"                # "acme", "files" or "local-ca"
+names = ["host.example.org"]    # what the certificate covers; the first is
                                  # the name setup output prints
 
 # source = "acme"
@@ -1088,7 +891,7 @@ names = ["host.tailnet.ts.net"]  # what the certificate covers; the first is
 # directory = "https://acme-v02.api.letsencrypt.org/directory"
 # contact = "mailto:..."         # optional
 # dns = "acme-dns"              # "acme-dns" or "hook" (rfc2136 dropped,
-#                               # see rank 2 above)
+#                               # see rank 1 above)
 # acme-dns = { url = "...", username = "...", password = "...", subdomain = "..." }
 # hook = "/usr/local/bin/acme-dns-hook"
 
@@ -1099,10 +902,10 @@ names = ["host.tailnet.ts.net"]  # what the certificate covers; the first is
 
 [irc]
 listen = "127.0.0.1:6667"        # loopback, plain, as now
-listen_tls = "100.64.1.2:6697"   # optional; refused without [tls]
+listen_tls = "192.168.1.2:6697"   # optional; refused without [tls]
 
 [matrix]                         # mimid-rvqk
-listen_tls = "100.64.1.2:8448"
+listen_tls = "192.168.1.2:8448"
 ```
 
 - A `listen` that is loopback stays plain and keeps today's behaviour.
@@ -1113,22 +916,20 @@ listen_tls = "100.64.1.2:8448"
   the loopback names. It still blocks DNS rebinding: a rebinding page
   cannot present a name the certificate covers.
 - One certificate serves every front end. Each front end uses its own
-  port; there is no ALPN or SNI routing on one port. The Matrix and
-  JMAP HTTPS listener defaults to 443 on the tailnet address with the
-  `tailscale` source, else 8448, and setup prints the full URL either
-  way (decision A8).
+  port; there is no ALPN or SNI routing on one port. The Matrix and JMAP
+  HTTPS listener defaults to 8448, and setup prints the full URL.
 - A listener on an address that is not loopback, private (RFC 1918,
-  RFC 4193), link-local or the tailnet's CGNAT range (100.64.0.0/10) is
-  allowed, never by default, and logged as a WARN at start naming the
-  address as public (decision A9).
+  RFC 4193), link-local or otherwise special-purpose is allowed, never
+  by default, and logged as a WARN at start naming the address as
+  public (decision A9).
 
 ### 5.4 Renewal and failure
 
 - The agent keeps the current certificate in memory behind a lock and
   swaps it when a new one arrives; open connections keep theirs.
 - It starts renewing at two thirds of the lifetime (Let's Encrypt's
-  advice, which tailscaled follows), retries with backoff, and logs
-  WARN from 14 days before expiry and ERROR from 3 days (INVENTED).
+  advice), retries with backoff, and logs WARN from 14 days before
+  expiry and ERROR from 3 days (INVENTED).
 - An expired certificate is still served, with an ERROR each hour,
   rather than closing the listener: clients will refuse it, and the log
   says why. A failed start (no certificate at all) refuses to start, as
@@ -1160,59 +961,25 @@ $ mimid-agent agent.toml setup goguma phone
 App password "phone" made. It is shown once.
 
   Goguma
-    Server     host.tailnet.ts.net:6697
+    Server     host.example.org:6697
     Nickname   alice
     Password   kqzv-trwm-hpaf-dnye
 
   Scan with the phone's camera to open Goguma with the server and
   nickname filled in; then type the password.
 
-  [QR: ircs://alice@host.tailnet.ts.net:6697]
+  [QR: ircs://alice@host.example.org:6697]
 ```
 
 The password is never put in a QR code or URL, because no client in
 §2 except Delta Chat reads one from there, and a URL ends up in browser
 history and screenshots.
 
-Tailnet identity is off by default (decision A7). When `setup` sees a
-listener on a tailnet address with the `tailscale` certificate source,
-it offers to turn it on; it never turns it on by itself.
+The ranking for a phone, least friction first:
 
-**Asking before `tailscale cert`** (decision A6). With `[tls] source =
-"tailscale"`, `setup` (any client, or `setup tls` alone) first checks
-whether the user has agreed for these names. If not, it explains and
-asks:
-
-```text
-The agent can get its TLS certificate from Tailscale (tailscale cert).
-Every certificate a public CA issues is published in Certificate
-Transparency logs, which anyone can search. These names would become
-public, with the time the certificate was made:
-
-    host.tailnet.ts.net
-
-That reveals your tailnet's name and this machine's name. If you do not
-want that, answer no and use your own certificate files ([tls] source =
-"files") instead.
-
-Get a certificate from Tailscale for these names? [y/N]
-```
-
-Only `y` or `yes` counts. The answer and the names are kept in the
-state directory; a change of names asks again. Without a yes the agent
-does not start with that source.
-
-With `[tailnet] identity = true`, `setup` asks WhoIs nothing (the phone
-is not connected yet); it prints the tailnet variant first, "leave the
-password empty" for IRC and "password: `tailnet`" for XMPP and Matrix,
-and makes an app password only if asked (`--password`) or if the
-client is JMAP. The ranking for a phone, least friction first:
-
-1. On a tailnet: `tailscale cert` and tailnet identity. Server name
-   only.
-2. On a tailnet or with a domain: a trusted certificate and an app
-   password typed once.
-3. A local CA installed on the phone (§6.6) and an app password.
+1. With a domain: a publicly trusted certificate and an app password
+   typed once.
+2. A local CA installed on the phone (§6.6) and an app password.
 
 ### 6.2 IRC
 
@@ -1229,7 +996,7 @@ client is JMAP. The ranking for a phone, least friction first:
 
 - **Homeserver URL**: `https://<name>` if the Matrix listener is on
   port 443, else `https://<name>:<port>`. Every client takes a typed URL
-  (§2.2). 443 with the `tailscale` source, else 8448 (decision A8).
+  (§2.2).
 - **Username**: `<local>`; for Nheko, which wants a full id,
   `@<local>:<MIMI domain>` (decision A10), which works only where the
   MIMI domain delegates to the agent (§4.3); else `<local>` with the
@@ -1379,8 +1146,6 @@ Following AGENTS.md's "secrets never reach logs":
 | A front end's user logged in at the agent (the front-end protocol's `Login` or `ScramFinish`) | INFO, `agent_login`; from a loopback `source`, as a loopback login | front end, instance, mechanism, credential name, the user's source address |
 | The operator's users endpoint called (`/mimid/users/...`) | INFO, `agent_login`, each call | front end `operator`, method, operation (the path), credential name, peer address |
 | Login refused after its credential checked out, because the front end no longer serves its user (IRC) | as a failed login, reason `user-not-served`; no `agent_login` | front end, mechanism, peer address |
-| Login by tailnet identity | INFO | front end, node name, login name or matching tag, peer address |
-| A tailnet session closed because its node no longer matches | INFO | node name, why (gone, tag removed, denied) |
 | A JMAP request authenticated from the cache | TRACE | credential name |
 | Login failed | INFO for the first failure from a source in 10 minutes, then DEBUG | front end, mechanism, peer address, reason (`no-such-credential`, `bad-proof`, `username-mismatch` for XMPP, `revoked`) |
 | A source starts being slowed | WARN | peer address, failures counted |
@@ -1422,44 +1187,20 @@ this note. Browsers are kept off by the Host check for HTTP and by port
 6667 being on the Fetch standard's bad-port list for IRC
 (agent-frontends.md §4). Loopback stays plain, without TLS.
 
-**Tailnet address with tailnet identity (§4.6).** Here the gate is
-Tailscale's word about who is connecting, not a password. Who gets in:
-
-- **any device logged in to the tailnet as an owner**, including a lost
-  phone until its node is removed or its key expires. Removing the node
-  in the admin console is the revocation; the agent notices within
-  `recheck_s`;
-- **any node whose name or tag is listed.** Tags are granted by whoever
-  edits the tailnet's ACL policy, so listing a tag trusts every policy
-  editor;
-- **not** sharees of a shared node (they show up as their own users),
-  not tagged nodes unless listed, not the agent's host itself, and not
-  subnet routers or exit nodes (§4.6);
-- **whoever runs the control plane.** Tailscale Inc., or the Headscale
-  operator, says which user owns which node key; a control plane that
-  lies can add a node as the owner. Tailnet Lock (*from memory*: nodes
-  must be signed by trusted keys held on the user's devices) closes
-  that for Tailscale; Headscale has no equivalent that I know of.
-
-For a personal tailnet whose owner is its only admin, that is about as
-strong as an app password on a phone, with less typing. For a company
-tailnet, the tailnet admins can get in, and identity should stay off.
-
-**Tailnet or WireGuard address.** Every device on the tailnet, and
-anyone the tailnet admin shares the node with, can reach the port.
-Tailscale ACLs can narrow that to the user's own devices; the docs say
-to. The tailnet is encrypted, but TLS still runs, because clients
-require it (§2) and because a shared or compromised tailnet node can
+**A private-network address.** Every device that can reach the
+address, and anyone the network's administrator shares it with, can
+reach the port. A VPN's access rules can narrow that to the user's own
+devices. The network may be encrypted, but TLS still runs, because
+clients require it (§2) and because a shared or compromised node can
 watch a plaintext stream. Passwords are the real gate. A stolen phone
-is the realistic threat: revoke its app password (and the node in the
-tailnet admin).
+is the realistic threat: revoke its app password.
 
 **A public address.** Anyone on the internet. Expect scanners within
 minutes and credential-stuffing lists; generated passwords are not on
-any list, and §7 keeps the noise down. What this adds over the tailnet
-case is exposure of the agent's code to strangers before login: the
-IRC line parser, the XMPP XML parser, the HTTP stack. That is the
-larger risk, and the reason the docs recommend a tailnet or WireGuard
+any list, and §7 keeps the noise down. What this adds over the
+private-network case is exposure of the agent's code to strangers
+before login: the IRC line parser, the XMPP XML parser, the HTTP stack.
+That is the larger risk, and the reason the docs recommend a private
 address. A public listener is allowed, never a default, with a WARN at
 start (decision A9).
 
@@ -1470,14 +1211,14 @@ start (decision A9).
   keys and all plaintext already;
 - a malicious provider (AGENTS.md: never claim that);
 - push relays seeing metadata (S4 and client-survey.md §1.2);
-- traffic analysis on the tailnet or the internet.
+- traffic analysis on a private network or the internet.
 
 ## 9. Step plan and effort
 
-Steps 1 to 6, 8, 9, 11 and 12 are built, and epic mimid-e13m closed on
+Steps 1 to 6, 8, 9 and 11 are built, and epic mimid-e13m closed on
 them: what it was for -- one credential model across the front ends, the
 TLS a client trusts, onboarding, per-device revocation -- is in this
-note and in its decisions A1 to A10.
+note and in its decisions A1 to A5, A9 and A10.
 
 The steps that remain are tracked under the epic that gates each, since
 each waits on something outside this one: step 7 (Matrix login) under
@@ -1494,16 +1235,15 @@ its work was measured against, as step 8's row records.
 |---|---|---|---|
 | 1 | **Credential store.** The table (§3.1), secret generation and normalisation (§3.2), SCRAM-SHA-256 verifiers and the plain check against them (§3.3), the Bearer cache, `agent-token` as a credential (§3.4), `last_used`. The daemon's one check per boundary becomes `Credentials::check_plain(secret) -> Option<CredentialId>`, handed to each front end in place of `PasswordCheck`. JMAP and IRC switch to it with no change a client can see. The canary test grows. | 700 to 1,000 | IRC v2 |
 | 2 | **CLI and revocation.** `mimid-agent <config> app-password list/add/revoke/rotate-token`; the `data_version` watch; closing IRC connections and EventSource streams of a revoked credential. | 400 to 600 | IRC v2 |
-| 3 | **TLS core.** `[tls]` with `source = "files"` and `"tailscale"`, `listen_tls` for IRC, certificate swap without dropping connections, the Host check taking `[tls] names`, refusal to start without TLS on a non-loopback address (S1). agent.md and AGENTS.md change with it. | 600 to 900 | IRC v2 |
+| 3 | **TLS core.** `[tls]` with `source = "files"`, `listen_tls` for IRC, certificate swap without dropping connections, the Host check taking `[tls] names`, refusal to start without TLS on a non-loopback address (S1). agent.md and AGENTS.md change with it. | 600 to 900 | IRC v2 |
 | 4 | **IRC SASL.** `sasl=PLAIN` in CAP, AUTHENTICATE PLAIN (pipelined, as Goguma sends it), `soju.im/account-required` and ISUPPORT `draft/ACCOUNTREQUIRED`, `FAIL * ACCOUNT_REQUIRED`, PASS kept, PASS and SASL together accepted, 903/904/905/906/907/908, the rate limiter and connection caps of §7 as a shared module. irc-lessons.md updated (S3). | 500 to 700 | IRC v2 |
 | 5 | **Management in IRC and setup output.** `/msg *mimid passwords`, `password add` (decision A5), `password revoke`; `mimid-agent <config> setup <client> <device>` printing the per-client text and a terminal QR code (§6). | 400 to 600 | IRC v2 |
 | 6 | **JMAP over the network.** `listen_tls` for HTTP, Basic beside Bearer, the `…:mimid:app-passwords` capability with `AppPassword/get` and `/set`. | 400 to 600 | Matrix (it shares the HTTPS listener) |
 | 7 | **Matrix login.** `/login` (GET and POST, `m.login.password`), per-device access tokens, `/logout`, `/logout/all`, `/devices` and `DELETE /devices/{id}` (with the UIA answer of §4.3), `/whoami`, soft logout never, hard logout on revoke, `.well-known/matrix/client`. | 600 to 900 | Matrix |
-| 8 | **ACME DNS-01.** `source = "acme"` with acme-dns and hook; account key and order state in the state directory; renewal. RFC 2136 was dropped (see rank 2), so this came in under the estimate. | 800 to 1,200 | none; after IRC v2 |
+| 8 | **ACME DNS-01.** `source = "acme"` with acme-dns and hook; account key and order state in the state directory; renewal. RFC 2136 was dropped (see rank 1), so this came in under the estimate. | 800 to 1,200 | none; after IRC v2 |
 | 9 | **Local CA.** `source = "local-ca"`, the name-constrained CA, leaf renewal, the setup page serving the CA for iOS and Android with fingerprints (§6.6). | 500 to 800 | none |
 | 10 | **XMPP SASL.** SASL1 SCRAM-SHA-256 and PLAIN; SASL2 with SCRAM-SHA-256; FAST tokens; `tls-exporter` and -PLUS with XEP-0440. | 900 to 1,300 | XMPP |
 | 11 | **IRC SCRAM-SHA-256** (decision A3: with step 4, before IRC v2). | 150 to 250 | IRC v2 |
-| 12 | **Tailnet identity.** LocalAPI client (`whois`, `status`) over the Unix socket, the `[tailnet]` table and matching rules with the three exclusions, the hooks in IRC (no `account-required` for matched peers), XMPP (the fixed SCRAM word) and Matrix `/login` (tokens bound to the node), the recheck timer, `/msg *mimid tailnet` and `deny`, setup output. | 600 to 900 | none, but best with IRC v2 for Goguma; needs steps 1 and 3 |
 
 ## 10. Decisions (Mark, 2026-11-21)
 
@@ -1530,16 +1270,6 @@ the note first recommended, the item says so.
   12 characters.
 - **A5. Adding an app password from IRC: allowed.** The NOTICE that
   carries it warns that the client may log it.
-- **A6. `tailscale cert`: ask first.** Setup asks before the agent
-  uses `tailscale cert`, and explains that the names go into public
-  Certificate Transparency logs. There is no silent default. This
-  differs from the recommendation, which made it the first choice
-  without asking.
-- **A7. Tailnet identity: off by default, setup offers it.** The
-  default `owners` and the three exclusions as proposed; the fixed word
-  `tailnet` for XMPP SCRAM and Matrix; JMAP stays on tokens.
-- **A8. Port 443** for the Matrix and JMAP HTTPS listener on the
-  tailnet with `tailscale cert`, else 8448; setup prints the full URL.
 - **A9. A listener on a public address: allowed with a WARN**, never a
   default.
 - **A10. The Matrix and XMPP domain.** XMPP addresses use the TLS name.
@@ -1565,15 +1295,6 @@ the note first recommended, the item says so.
   webpki does not on a trust anchor, and checks only the leaf's.
 - Apple's 825-day certificate limit under a user-installed root, and
   the iOS menu names in §6.6 (from memory).
-- That `tailscale cert` warns about CT logs when turned on (from
-  memory). The operator user's access is from source: root and the
-  operator get write access on the Unix socket
-  (`ipn/ipnserver/server.go:336-353`, `localapi/cert.go:48-51`); not run.
-- Tailnet identity: the placeholder profile of tagged nodes, source NAT
-  at subnet routers, Tailnet Lock's guarantee, Headscale's login-name
-  format, and the macOS app's LocalAPI transport, all from memory;
-  whether every Matrix client allows an empty password field (setup
-  says `tailnet` so it does not matter).
 - What Monal does if SASL2 `<success>` lacks `<authorization-identifier>`;
   the agent always sends it.
 - Whether Matrix clients show `429 M_LIMIT_EXCEEDED` on `/login` well.

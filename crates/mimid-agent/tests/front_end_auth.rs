@@ -377,7 +377,6 @@ fn with_irc_tls(dir: &std::path::Path, server: &common::Server) -> mimid_agent::
             cert: common::fixture("server.pem"),
             key: common::fixture("server.key"),
         }),
-        tailscale: None,
         local_ca: None,
         acme: None,
     });
@@ -443,7 +442,7 @@ fn a_tls_listener_needs_tls_and_plain_stays_loopback() {
         listen = "127.0.0.1:0"
     "#;
     let refused = mimid_agent::Config::parse(&format!(
-        "{base}\n[irc]\nlisten_tls = \"100.64.1.2:6697\"\n"
+        "{base}\n[irc]\nlisten_tls = \"192.168.1.2:6697\"\n"
     ));
     assert!(
         matches!(refused, Err(mimid_agent::ConfigError::NoTls(_))),
@@ -452,173 +451,12 @@ fn a_tls_listener_needs_tls_and_plain_stays_loopback() {
     // Decision mimid-1wgh.92: a plain IRC listener takes any address;
     // the operator controls exposure with a firewall or a proxy.
     let accepted =
-        mimid_agent::Config::parse(&format!("{base}\n[irc]\nlisten = \"100.64.1.2:6667\"\n"))
+        mimid_agent::Config::parse(&format!("{base}\n[irc]\nlisten = \"192.168.1.2:6667\"\n"))
             .expect("a plain IRC listener off loopback is accepted");
     assert_eq!(
         accepted.irc.expect("[irc] parsed").listen,
-        "100.64.1.2:6667".parse().unwrap()
+        "192.168.1.2:6667".parse().unwrap()
     );
-    let tailscale_without_name = mimid_agent::Config::parse(&format!(
-        "{base}\n[irc]\nlisten_tls = \"100.64.1.2:6697\"\n[tls]\nsource = \"tailscale\"\n"
-    ));
-    assert!(matches!(
-        tailscale_without_name,
-        Err(mimid_agent::ConfigError::Tls(_))
-    ));
-    let ok = mimid_agent::Config::parse(&format!(
-        "{base}\n[irc]\nlisten_tls = \"100.64.1.2:6697\"\n[tls]\nsource = \"tailscale\"\n\
-         names = [\"host.tailnet.ts.net\"]\n[tls.tailscale]\nsocket = \"/run/ts.sock\"\n"
-    ))
-    .unwrap();
-    assert_eq!(
-        ok.irc.unwrap().listen_tls,
-        Some("100.64.1.2:6697".parse().unwrap())
-    );
-}
-
-/// A stand-in for tailscaled's LocalAPI on a Unix socket: answers each
-/// request with the test key and certificate as `type=pair` does, and
-/// keeps the request heads.
-fn fake_localapi(socket: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::UnixListener::bind(socket).unwrap();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let kept = std::sync::Arc::clone(&seen);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).await.unwrap_or(0) == 1 {
-                head.push(byte[0]);
-            }
-            kept.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&head).into_owned());
-            let mut body = std::fs::read(common::fixture("server.key")).unwrap();
-            body.extend(std::fs::read(common::fixture("server.pem")).unwrap());
-            let mut answer = b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n".to_vec();
-            answer.extend(body);
-            let _ = stream.write_all(&answer).await;
-        }
-    });
-    seen
-}
-
-/// Oracle: decision A6: with `source = "tailscale"` the agent asks
-/// tailscaled for nothing until the user said yes for the names, and
-/// refuses to start; after the yes it fetches the pair over the LocalAPI
-/// (tailscale `ipn/localapi/cert.go`: `GET /localapi/v0/cert/<name>?type=pair`,
-/// `Host: local-tailscaled.sock`) and serves it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tailscale_cert_is_used_only_after_the_user_agreed() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = server(dir.path(), &[ALICE, BOB]).await;
-    let socket = dir.path().join("tailscaled.sock");
-    let seen = fake_localapi(&socket);
-    let mut config = with_irc_tls(dir.path(), &server);
-    config.tls = Some(mimid_agent::tls::TlsSetting {
-        source: mimid_agent::tls::TlsSource::Tailscale,
-        names: vec!["host.tailnet.ts.net".to_owned()],
-        files: None,
-        tailscale: Some(mimid_agent::tls::TailscaleSetting {
-            socket: socket.clone(),
-        }),
-        local_ca: None,
-        acme: None,
-    });
-    let refused = mimid_agent::Daemon::start(&config).await;
-    assert!(
-        matches!(
-            refused,
-            Err(mimid_agent::StartError::Tls(
-                mimid_agent::tls::TlsError::NoConsent { .. }
-            ))
-        ),
-        "{refused:?}"
-    );
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "nothing asked before the yes"
-    );
-
-    mimid_agent::tls::record_consent(&config.state_dir, &["host.tailnet.ts.net".to_owned()])
-        .unwrap();
-    let alice = Running::start(&config).await;
-    let request = seen.lock().unwrap()[0].clone();
-    assert!(
-        request.starts_with("GET /localapi/v0/cert/host.tailnet.ts.net?type=pair HTTP/1."),
-        "{request}"
-    );
-    assert!(
-        request.contains("Host: local-tailscaled.sock\r\n"),
-        "{request}"
-    );
-    assert!(!request.contains("Origin"), "{request}");
-    let mut irc = Irc::connect_tls(alice.irc_tls.unwrap(), "host.tailnet.ts.net").await;
-    irc.send(&format!("PASS {}", alice.token())).await;
-    irc.send("NICK alice").await;
-    irc.send("USER alice 0 * :x").await;
-    irc.until_command("001").await;
-    alice.stop().await;
-}
-
-/// Oracle: decision A6 and docs/design/frontend-auth.md §6.1: `setup
-/// tls` explains Certificate Transparency and asks; only `y` or `yes`
-/// records consent, for exactly the configured names.
-#[test]
-fn setup_tls_asks_before_tailscale_cert() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let config = mimid_agent::Config::parse(&format!(
-        r#"
-        server_url = "http://127.0.0.1:1"
-        user_uri = "mimi://a.example/u/alice"
-        token_file = "/nonexistent"
-        state_dir = "{}"
-        listen = "127.0.0.1:0"
-        [irc]
-        listen_tls = "100.64.1.2:6697"
-        [tls]
-        source = "tailscale"
-        names = ["host.tailnet.ts.net"]
-        "#,
-        state.display()
-    ))
-    .unwrap();
-    let run = |answer: &str| {
-        let mut out = Vec::new();
-        mimid_agent::cli::setup(
-            &config,
-            &["tls".to_owned()],
-            &mut std::io::Cursor::new(answer.as_bytes().to_vec()),
-            &mut out,
-        )
-        .unwrap();
-        String::from_utf8(out).unwrap()
-    };
-    let said = run("\n");
-    assert!(said.contains("Certificate\nTransparency"), "{said}");
-    assert!(said.contains("    host.tailnet.ts.net\n"), "{said}");
-    assert!(said.contains("[y/N]"), "{said}");
-    assert!(!mimid_agent::tls::has_consent(
-        &state,
-        &["host.tailnet.ts.net".to_owned()]
-    ));
-    run("nope\n");
-    assert!(!mimid_agent::tls::has_consent(
-        &state,
-        &["host.tailnet.ts.net".to_owned()]
-    ));
-    let said = run("Yes\n");
-    assert!(said.contains("Recorded"), "{said}");
-    assert!(mimid_agent::tls::has_consent(
-        &state,
-        &["host.tailnet.ts.net".to_owned()]
-    ));
-    assert!(run("").contains("Already agreed"));
 }
 
 /// Oracle: docs/design/frontend-auth.md §2.1 and §4.1, after Goguma

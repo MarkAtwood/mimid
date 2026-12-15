@@ -146,7 +146,7 @@ SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
 SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
 SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 /* A [tls] source of "local-ca": the agent's CA, from its setup page
- * /mimid/ca. "acme" or "tailscale": the system's roots instead, with
+ * /mimid/ca. "acme": the system's roots instead, with
  * SSL_CTX_set_default_verify_paths(ctx). */
 SSL_CTX_load_verify_locations(ctx, "agent-ca.pem", NULL);
 

@@ -16,7 +16,6 @@
 //! | `Login` | [`Credential`] |
 //! | `ScramStart` | [`ScramChallenge`] |
 //! | `ScramFinish` | [`ScramFinal`] |
-//! | `PeerIdentify` | [`PeerName`], or none for a peer the password rules apply to |
 //! | `RecordCounts` | [`RecordCounts`] |
 //! | every other Store action | [`ActionResult`] |
 
@@ -364,29 +363,6 @@ answer_result!(
     |s, w| w
         .put("credential", s.credential.to_payload().into_value())
         .bytes("serverFinal", &s.server_final)
-);
-
-/// The result of `PeerIdentify` for a peer let in by its node
-/// (mimid-agent-irc `PeerName`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerName {
-    /// The node's name.
-    pub node: String,
-    /// What matched it: a login name, a node name or a tag.
-    pub matched: String,
-    /// Members the CDDL does not name.
-    pub extra: Extra,
-}
-
-answer_result!(
-    PeerName,
-    "result",
-    |f| Ok::<_, DecodeError>(PeerName {
-        node: f.text("node")?,
-        matched: f.text("matched")?,
-        extra: Vec::new(),
-    }),
-    |s, w| w.text("node", &s.node).text("matched", &s.matched)
 );
 
 /// The result of `RecordCounts` (mimid-agent-store `RecordCounts`).

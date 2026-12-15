@@ -81,9 +81,6 @@ pub struct Daemon {
     frontend_websocket: Option<crate::frontend_socket::FrontendWebSocket>,
     /// The TLS certificate source, with `[tls]`.
     tls: Option<Arc<crate::tls::Tls>>,
-    /// Whether tailnet identity is on (`[tailnet] identity`), for the
-    /// start event; the rules themselves went to the front end.
-    tailnet: bool,
     /// The plain-HTTP listener that serves the CA setup page and nothing
     /// else, with `[tls.local-ca] bootstrap` (decision mimid-1wgh.127).
     ca_bootstrap: Option<(TcpListener, SocketAddr, Arc<http::CaPage>)>,
@@ -423,8 +420,7 @@ impl Daemon {
         // The operator's, no user's (docs/design/multi-user-agent.md §4).
         logins.set_operator_token(token.as_bytes())?;
         drop(turn);
-        // docs/design/frontend-auth.md §5; decision A6 is checked here
-        // for the tailscale source.
+        // docs/design/frontend-auth.md §5.
         let tls = match &config.tls {
             Some(setting) => Some(Arc::new(
                 crate::tls::Tls::start(setting, &config.state_dir).await?,
@@ -474,18 +470,6 @@ impl Daemon {
             Some(ca) => Some(Arc::new(http::CaPage::new(ca, &config.tls_names())?)),
             None => None,
         };
-        // docs/design/frontend-auth.md §4.6, decision A7: off unless
-        // `[tailnet] identity = true`. Reading `status` now means a
-        // tailscaled that cannot be reached is a start failure, rather
-        // than the agent quietly serving the password rules while the
-        // operator believes a node needs none.
-        let tailnet = if config.tailnet.identity {
-            Some(Arc::new(
-                crate::tailnet::Tailnet::start(&config.tailnet, &config.state_dir).await?,
-            ))
-        } else {
-            None
-        };
         // What every front-end transport shares: one connection limit
         // and one set of instance names (decision mimid-1wgh.334 item 4).
         // The front-end protocol serves an agent of one user; with
@@ -494,7 +478,7 @@ impl Daemon {
         let frontend = config
             .frontend
             .serves()
-            .then(|| crate::frontend_socket::Shared::new(Arc::clone(&logins), tailnet.clone()));
+            .then(|| crate::frontend_socket::Shared::new(Arc::clone(&logins)));
         // `[frontend] websocket`: /mimid/frontend on its own TLS
         // listener and on the `[jmap] listen_tls` listener when that is
         // on, never the plain HTTP one (beads mimid-wmdj.1.14,
@@ -602,13 +586,6 @@ impl Daemon {
                     tls.as_ref().map(|t| t.server_config()),
                 )
                 .await?;
-                // §4.6: the rules are the daemon's (the `tailnet`
-                // module); the front end only asks who a peer is.
-                if let Some(tailnet) = &tailnet {
-                    irc.enable_peer_identity(
-                        Arc::clone(tailnet) as Arc<dyn mimid_agent_irc::PeerIdentity>
-                    );
-                }
                 // §7.38: REHASH reads the file this configuration came
                 // from. A configuration built in code has no file, so an
                 // embedder and every test that builds one get the
@@ -725,7 +702,6 @@ impl Daemon {
             frontend_socket,
             frontend_net,
             frontend_websocket,
-            tailnet: tailnet.is_some(),
             ca_bootstrap,
             tls,
             reload,
@@ -924,9 +900,6 @@ impl Daemon {
             irc = self.irc.is_some(),
             irc_listen = %self.irc_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             irc_listen_tls = %self.irc_tls_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
-            // docs/design/frontend-auth.md §4.6: an operator reading the
-            // log should see that a node can log in with no credential.
-            tailnet = self.tailnet,
             ca_bootstrap = %self.ca_bootstrap_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             frontend_socket = %self.frontend_socket_path().map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
             frontend_listen = %self.frontend_tcp_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),

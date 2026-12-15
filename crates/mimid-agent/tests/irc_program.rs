@@ -14,8 +14,6 @@
 //!   listener serves its own certificate files (decision mimid-1wgh.270).
 //! - Web Push subscriptions and the VAPID key are in `irc.sqlite`, and a
 //!   push goes out signed with that key.
-//! - Tailnet identity is the agent's answer to `PeerIdentify`, and `tailnet
-//!   deny` is refused here (decision mimid-1wgh.303).
 //! - The agent going and coming back is told, and writes go through
 //!   again (decision mimid-1wgh.301).
 //! - A message too large for a frame of the agent's socket is a line
@@ -37,7 +35,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use common::irc::{Irc, Msg};
-use common::tailscaled::{FakeTailscaled, alices_phone, status};
 use common::webpush::{ClientKeys, FakePushService, check_vapid};
 use common::{ALICE, Running, Server, config_at, config_toml, fixture, server};
 use mimid_agent::Config;
@@ -577,68 +574,6 @@ async fn web_push_lives_in_irc_sqlite() {
             .is_err(),
         "no VAPID key in the agent's"
     );
-}
-
-/// Tailnet identity through the program: with `[tailnet] identity` on
-/// both sides a peer registers with no credential, because the agent,
-/// asked with `PeerIdentify`, asked tailscaled; with it off at the
-/// program nobody is asked and a credential is needed. `tailnet deny` is
-/// refused here, the denied nodes being the agent's (decision
-/// mimid-1wgh.303).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tailnet_identity_is_asked_of_the_agent() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeTailscaled::start(dir.path(), status(), Some(alices_phone())).await;
-    let server = server(dir.path(), &[ALICE]).await;
-    let mut config = agent(&server, dir.path(), "");
-    config.tailnet = mimid_agent::tailnet::TailnetSetting {
-        identity: true,
-        socket: fake.socket.clone(),
-        recheck_s: 3600,
-        ..mimid_agent::tailnet::TailnetSetting::default()
-    };
-    let alice = Running::start(&config).await;
-    let on = Started::start(&program_file(
-        dir.path(),
-        "on",
-        "on",
-        &config,
-        &format!("{IRC}[tailnet]\nidentity = true\n"),
-    ))
-    .await;
-    let off = Started::start(&program_file(dir.path(), "off", "off", &config, IRC)).await;
-
-    let asked = fake.whois_calls();
-    let mut irc = Irc::connect(on.addr).await;
-    irc.send("NICK alice").await;
-    irc.send("USER alice 0 * :x").await;
-    irc.until_command("001").await;
-    assert!(fake.whois_calls() > asked, "the agent asked tailscaled");
-    irc.send("PRIVMSG *mimid :tailnet deny pixel-8.tailnet.ts.net")
-        .await;
-    let said = irc
-        .until("the deny answer", |m| {
-            m.command == "NOTICE" && m.source.starts_with("*mimid!")
-        })
-        .await;
-    assert!(
-        said.text().ends_with(mimid_irc::tailnet::DENY_AT_THE_AGENT),
-        "{}",
-        said.text()
-    );
-    drop(irc);
-
-    let asked = fake.whois_calls();
-    let mut irc = Irc::connect(off.addr).await;
-    irc.send("NICK alice").await;
-    irc.send("USER alice 0 * :x").await;
-    irc.until("464", |m| m.command == "464").await;
-    assert_eq!(fake.whois_calls(), asked, "nobody was asked");
-    drop(irc);
-
-    on.stop().await;
-    off.stop().await;
-    alice.stop().await;
 }
 
 /// The agent stopped under a running program: its users stay connected

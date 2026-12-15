@@ -141,8 +141,7 @@ the hour, is `notFound` as one not kept, bead mimid-hehk.67); the PING that wait
 lock (`Ping`; decision mimid-1wgh.270); a user's password or SCRAM
 exchange, checked by the agent's credential table (`Login`,
 `ScramStart`, `ScramFinish`), with revocations pushed back
-(`CredentialRevoked`); and the tailnet identity of a peer
-(`PeerIdentify`). The system Chat comes as records and changes like
+(`CredentialRevoked`). The system Chat comes as records and changes like
 any room.
 
 ### 3.3 The four pieces with real design content
@@ -409,7 +408,7 @@ AgentHello = {
 
 Request = Load / Subscribe / History / AttachmentLink / BlobPut /
           BlobGet / BlobInfo / Service / Login / ScramStart /
-          ScramFinish / PeerIdentify / Ping / RecordCounts /
+          ScramFinish / Ping / RecordCounts /
           CredentialActive / StoreAction
 
 Load = {t: "Load", req}
@@ -429,13 +428,15 @@ ScramStart = {t: "ScramStart", clientFirst: bstr .size (1..1024),
               ? source: tstr, req}                 ; MAX_SCRAM_LEN
 ScramFinish = {t: "ScramFinish", session: uint,
                clientFinal: bstr .size (1..1024), req}
-PeerIdentify = {t: "PeerIdentify", addr: tstr, req}
 Ping = {t: "Ping", req}
 RecordCounts = {t: "RecordCounts", req}
 ; Version 2 only. Whether a credential, by the id Login's or ScramFinish's
 ; answer gave (the agent token's is negative), is still active: never a
 ; secret or a name (decision mimid-1wgh.382).
 CredentialActive = {t: "CredentialActive", credential: int, req}
+
+The request `PeerIdentify` and the result `PeerName` were removed before
+any release (decision mimid-1wgh.384).
 
 ; The user's actions, one per mimid_agent_store::Store method. A request
 ; that makes a record names its key, which the front end makes (a ULID,
@@ -616,7 +617,6 @@ ScramChallenge = {session: uint, serverFirst: bstr .size (1..1024),
                   unknown}                        ; ScramStart
 ScramFinal = {credential: Credential,
               serverFinal: bstr .size (1..1024), unknown}  ; ScramFinish
-PeerName = {node: tstr, matched: tstr, unknown}   ; PeerIdentify
 CredentialActive = bool                           ; CredentialActive
 RecordCounts = {roomsActive: uint, roomsLeaving: uint, roomsLeft: uint,
                 messages: uint, people: uint, invitesPending: uint,
@@ -643,8 +643,7 @@ or another user's included, so the answer says nothing of other users'
 credentials; it has no error of its own (decision mimid-1wgh.382).
 
 `Subscribe`, `Ping`, `HideRoom`, `Allow`, `Deny`, `DeclineInvite` and
-`SendCallSignal` have no result, and nor does a `PeerIdentify` whose
-peer the password rules apply to. For the other Store actions,
+`SendCallSignal` have no result. For the other Store actions,
 `ActionResult` holds what the `Store` method returns:
 
 | Request | Members |
@@ -875,13 +874,12 @@ since superseded by decision mimid-1wgh.177).
    and not a bin of mimid-agent-irc, so the library the agent links
    gains none of a program's dependencies). It has its own TOML file
    (`state_dir`, `socket`, `credential_file`, `instance`, and `[irc]`
-   with the agent's own `[irc]` keys, `[tls]` `cert` and `key`,
-   `[tailnet]`), its own state directory under its own state lock
+   with the agent's own `[irc]` keys, `[tls]` `cert` and `key`), its own
+   state directory under its own state lock
    holding `irc.sqlite`, its own certificate files, and presents the
    agent token or an app password in its hello. `REHASH` and SIGHUP
    read its own file only and put in use only the certificate;
-   tailnet identity is the agent's answer to `PeerIdentify`, and
-   `tailnet deny` is refused there; Web Push is in `irc.sqlite`. A
+   Web Push is in `irc.sqlite`. A
    restart that reaches the agent before it has seen the old
    connection end is answered `busy`, so the program tries again three
    times over 7 s. The agent's in-process `[irc]` stays the default,

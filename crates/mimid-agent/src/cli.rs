@@ -8,9 +8,8 @@
 //! | `app-password add <name>` | makes an app password and prints it, once |
 //! | `app-password revoke <name>` | revokes it: a running daemon closes its sessions within [`crate::CREDENTIAL_RECHECK`] |
 //! | `app-password rotate-token` | writes a new `agent-token` file; a running daemon closes the old token's sessions |
-//! | `setup tls` | with `[tls] source = "tailscale"`, explains that the names go into public Certificate Transparency logs and asks before the agent may use `tailscale cert` (decision A6) |
 //! | `setup ca` | with `[tls] source = "local-ca"`: the authority's SHA-256 fingerprint and where a device fetches it (docs/design/frontend-auth.md §6.6) |
-//! | `setup <client> <device>` | asks the `setup tls` question if it is due, makes an app password named `<device>`, and prints what the IRC client needs, with a terminal QR code of the `ircs://` URL for Goguma (docs/design/frontend-auth.md §6.1, §6.2); the password never goes into the QR code |
+//! | `setup <client> <device>` | makes an app password named `<device>`, and prints what the IRC client needs, with a terminal QR code of the `ircs://` URL for Goguma (docs/design/frontend-auth.md §6.1, §6.2); the password never goes into the QR code |
 //!
 //! The commands open `<state_dir>/mimid.sqlite` themselves, so they work
 //! whether or not the daemon runs; a running daemon notices the change
@@ -23,12 +22,11 @@
 //!   token at start.
 
 use std::io::{BufRead, Write};
-use std::os::unix::fs::DirBuilderExt;
 
 use mimid_agent_store::credentials::{CredentialError, Credentials, describe};
 
 use crate::config::Config;
-use crate::tls::{TlsSource, consent_question, has_consent, record_consent};
+use crate::tls::TlsSource;
 use crate::token::{LocalToken, TokenError};
 
 /// Why a command failed.
@@ -53,7 +51,7 @@ pub enum CliError {
     NoConfiguredUser,
     /// The arguments are not a `setup` command.
     #[error(
-        "usage: mimid-agent <config.toml> setup tls | setup ca | setup <goguma|weechat|irssi|hexchat|halloy|thelounge|generic> <device name>"
+        "usage: mimid-agent <config.toml> setup ca | setup <goguma|weechat|irssi|hexchat|halloy|thelounge|generic> <device name>"
     )]
     SetupUsage,
     /// The credential table refused or failed.
@@ -208,56 +206,9 @@ fn local_part(user_uri: &str) -> &str {
     user_uri.rsplit('/').next().unwrap_or("user")
 }
 
-/// Asks `question` on `out` and reads one line from `input`: whether the
-/// answer is `y` or `yes`, in any case.
-fn ask(question: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<bool, CliError> {
-    write!(out, "{question}")?;
-    out.flush()?;
-    let mut answer = String::new();
-    input.read_line(&mut answer)?;
-    let answer = answer.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
-}
-
-/// Decision A6: with `[tls] source = "tailscale"`, asks before the agent
-/// may use `tailscale cert`, unless the user agreed for these names
-/// already, and records a yes. Returns whether the agent may.
-fn tailscale_consent(
-    config: &Config,
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-) -> Result<bool, CliError> {
-    let Some(tls) = &config.tls else {
-        return Ok(true);
-    };
-    if tls.source != TlsSource::Tailscale || has_consent(&config.state_dir, &tls.names) {
-        return Ok(true);
-    }
-    if ask(&consent_question(&tls.names), input, out)? {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&config.state_dir)?;
-        record_consent(&config.state_dir, &tls.names)?;
-        writeln!(
-            out,
-            "Recorded. The agent will ask tailscaled for the certificate at its next start."
-        )?;
-        Ok(true)
-    } else {
-        writeln!(
-            out,
-            "Not using tailscale cert. Set [tls] source = \"files\" with your own certificate, \
-             or run setup tls again."
-        )?;
-        Ok(false)
-    }
-}
-
-/// Runs `setup <words>` for `config`: `setup tls` asks the question of
-/// decision A6 if it is due; `setup <client> <device>` asks it too, then
-/// makes an app password named `<device>` and prints what `<client>`
-/// needs, with a QR code where a phone's camera can use one (§6).
+/// Runs `setup <words>` for `config`: `setup <client> <device>` makes an
+/// app password named `<device>` and prints what `<client>` needs, with a
+/// QR code where a phone's camera can use one (§6).
 ///
 /// # Errors
 ///
@@ -265,17 +216,13 @@ fn tailscale_consent(
 pub fn setup(
     config: &Config,
     words: &[String],
-    input: &mut dyn BufRead,
+    _input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
-        ["tls"] => setup_tls(config, input, out),
         ["ca"] => setup_ca(config, out),
         [client, device] if SETUP_CLIENTS.contains(client) => {
-            if !tailscale_consent(config, input, out)? {
-                return Ok(());
-            }
             let Some(irc) = &config.irc else {
                 writeln!(
                     out,
@@ -301,19 +248,6 @@ pub fn setup(
             let password = password.shown();
             writeln!(out, "App password {:?} made. It is shown once.", info.name)?;
             writeln!(out)?;
-            // docs/design/frontend-auth.md §4.6: with identity on, a
-            // matched node needs no password at all, so say so rather
-            // than let the user wonder why the field may be left empty.
-            if config.tailnet.identity {
-                writeln!(
-                    out,
-                    "Tailnet identity is on ([tailnet]). From a tailnet node this agent \
-                     recognises, the password may be left empty: the node is the login. \
-                     Keep this password for anywhere else, and off the tailnet it is what \
-                     works."
-                )?;
-                writeln!(out)?;
-            }
             if !tls {
                 writeln!(
                     out,
@@ -490,31 +424,6 @@ fn setup_ca(config: &Config, out: &mut dyn Write) -> Result<(), CliError> {
         out,
         "Compare the fingerprint above with the one the page shows before trusting it."
     )?;
-    Ok(())
-}
-
-/// `setup tls`: with `[tls] source = "tailscale"`, asks the user's
-/// consent to `tailscale cert` for the `[tls] names` (decision A6), unless
-/// they agreed for these names already; with any other source there is
-/// nothing to ask.
-fn setup_tls(
-    config: &Config,
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-) -> Result<(), CliError> {
-    let Some(tls) = config
-        .tls
-        .as_ref()
-        .filter(|t| t.source == TlsSource::Tailscale)
-    else {
-        writeln!(out, "Nothing to ask: [tls] source is not \"tailscale\".")?;
-        return Ok(());
-    };
-    if has_consent(&config.state_dir, &tls.names) {
-        writeln!(out, "Already agreed for these names.")?;
-        return Ok(());
-    }
-    tailscale_consent(config, input, out)?;
     Ok(())
 }
 

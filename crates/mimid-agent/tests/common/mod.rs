@@ -6,7 +6,6 @@
 #![allow(dead_code)]
 
 pub mod irc;
-pub mod tailscaled;
 pub mod webpush;
 
 use std::collections::BTreeMap;
@@ -742,7 +741,7 @@ pub fn config_at(
 
 /// The test CA and server certificate (tests/fixtures/tls, made by its
 /// make.sh): the server's names are localhost, 127.0.0.1 and
-/// host.tailnet.ts.net.
+/// host.example.com.
 pub fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/tls")

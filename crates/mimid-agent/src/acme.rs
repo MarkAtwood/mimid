@@ -1,19 +1,19 @@
 //! `[tls] source = "acme"`: a certificate from an ACME certificate
 //! authority, for a user who has a domain
-//! (docs/design/frontend-auth.md §5.2 rank 2; bead mimid-e13m.8).
+//! (docs/design/frontend-auth.md §5.2 rank 1; bead mimid-e13m.8).
 //!
-//! It is rank 2 of §5.2's four sources, below `tailscale` and above the
-//! certificate files a user already has, because what it buys is a
-//! publicly trusted certificate with nothing to install on any device and
-//! nothing to renew by hand.
+//! It is rank 1 of §5.2's three sources, above the certificate files a
+//! user already has, because what it buys is a publicly trusted
+//! certificate with nothing to install on any device and nothing to
+//! renew by hand.
 //!
 //! # Why DNS-01 and nothing else
 //!
 //! HTTP-01 and TLS-ALPN-01 need the agent reachable on port 80 or 443
-//! from the internet, which a personal agent on a laptop or a tailnet is
+//! from the internet, which a personal agent on a laptop behind NAT is
 //! not. **DNS-01 needs no inbound connection at all**, so it works for a
-//! name that resolves to a tailnet or WireGuard address. The cost is that
-//! something has to write a TXT record at
+//! name that resolves to a private address. The cost is that something
+//! has to write a TXT record at
 //! `_acme-challenge.<name>`, which is what `[tls.acme] dns` picks.
 //!
 //! # What is here, and what is not
@@ -57,7 +57,7 @@
 //!
 //! Renewal is the certificate's own schedule: the agent asks again once
 //! the certificate is past [`RENEW_AFTER`] of its lifetime, which is Let's
-//! Encrypt's advice and what tailscaled follows. The lifetime is the
+//! Encrypt's advice. The lifetime is the
 //! certificate's own, read from its leaf ([`crate::validity`]), so a
 //! short-lived profile renews on its own schedule; [`ASSUMED_LIFETIME`]
 //! against the file's age is only the fallback for a certificate whose
@@ -120,8 +120,7 @@ pub const CERT_FILE: &str = "acme-cert.pem";
 pub const KEY_FILE: &str = "acme-key.pem";
 
 /// How much of a certificate's life passes before a new one is asked for:
-/// two thirds, which is Let's Encrypt's advice and what tailscaled
-/// follows (§5.2).
+/// two thirds, which is Let's Encrypt's advice (§5.2).
 pub const RENEW_AFTER: f64 = 2.0 / 3.0;
 
 /// The lifetime a certificate is assumed to have when its own dates
@@ -182,7 +181,7 @@ pub struct AcmeSetting {
     pub root: Option<PathBuf>,
 }
 
-/// `[tls.acme] dns`: how the DNS-01 TXT record is written (§5.2 rank 2).
+/// `[tls.acme] dns`: how the DNS-01 TXT record is written (§5.2 rank 1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
@@ -191,13 +190,13 @@ pub enum DnsMethod {
     #[default]
     Hook,
     /// An acme-dns instance, which serves the record on the agent's
-    /// behalf (§5.2 rank 2; bead mimid-e13m.8.2).
+    /// behalf (§5.2 rank 1; bead mimid-e13m.8.2).
     #[serde(rename = "acme-dns")]
     AcmeDns,
 }
 
 /// `[tls.acme.acme-dns]`: an acme-dns instance and the credentials its
-/// registration gave (§5.2 rank 2). INVENTED names.
+/// registration gave (§5.2 rank 1). INVENTED names.
 ///
 /// acme-dns is a small DNS server made for this one job. The user
 /// registers once, puts a CNAME from `_acme-challenge.<name>` at the
@@ -700,7 +699,7 @@ mod tests {
         std::fs::write(path, issued.pem()).unwrap();
     }
 
-    /// Oracle: §5.2 rank 2 and §5.4: renewal at [`RENEW_AFTER`] of the
+    /// Oracle: §5.2 rank 1 and §5.4: renewal at [`RENEW_AFTER`] of the
     /// certificate's **own** lifetime. Measured against
     /// [`ASSUMED_LIFETIME`] instead, a short-lived certificate would be
     /// renewed long after it had expired, which is the bug this reads
@@ -766,7 +765,7 @@ mod tests {
         }
     }
 
-    /// Oracle: §5.2 rank 2: the hook is called with the record's name and
+    /// Oracle: §5.2 rank 1: the hook is called with the record's name and
     /// its value, and a non-zero exit is a failure rather than a silent
     /// pass, since the whole challenge rests on the record being live.
     #[tokio::test]

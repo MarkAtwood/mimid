@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 # The program around mimid-agent-irc's IrcFrontEnd::connect (bead
 # mimid-wmdj.1.7): its configuration file, state directory and lock, TLS
-# files, REHASH and tailnet hooks. A crate of its own rather than a bin of
+# files, REHASH and Web Push. A crate of its own rather than a bin of
 # mimid-agent-irc, so the IRC library the agent links gains none of a
 # program's dependencies (anyhow, toml, the log's export).
 [dependencies]

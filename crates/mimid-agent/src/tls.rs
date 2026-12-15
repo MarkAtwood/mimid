@@ -5,23 +5,13 @@
 //!
 //! - `source = "files"`: a PEM certificate chain and key the user already
 //!   has (`[tls.files] cert`, `key`), from certbot, Caddy, a homelab CA or
-//!   a timer running `tailscale cert`. The files are read at start and
-//!   again whenever either changes ([`RELOAD_FILES_EVERY`]).
-//! - `source = "tailscale"`: tailscaled's LocalAPI over its Unix socket,
-//!   `GET /localapi/v0/cert/<name>?type=pair` (tailscale
-//!   `ipn/localapi/cert.go`), for the first of `names`, at start and again
-//!   every [`RELOAD_TAILSCALE_EVERY`]. Decision A6: the agent asks for
-//!   no certificate until the user has agreed, at `setup tls`, to have
-//!   the names published in Certificate Transparency logs; the answer is
-//!   kept in `<state_dir>/`[`TAILSCALE_CONSENT_FILE`], and with no yes for
-//!   the configured names the daemon refuses to start
-//!   ([`TlsError::NoConsent`]).
-//!
+//!   a timer of their own. The files are read at start and again whenever
+//!   either changes ([`RELOAD_FILES_EVERY`]).
 //! - `source = "local-ca"`: a name-constrained certificate authority of
 //!   the agent's own, which the user installs on each device (the
-//!   [`crate::local_ca`] module; §5.2 rank 4, §6.6).
+//!   [`crate::local_ca`] module; §5.2 rank 3, §6.6).
 //! - `source = "acme"`: an ACME authority over DNS-01, for a user with a
-//!   domain (the [`crate::acme`] module; §5.2 rank 2).
+//!   domain (the [`crate::acme`] module; §5.2 rank 1).
 //!
 //! A new certificate is swapped in for new connections; open ones keep
 //! theirs ([`Certificates`], a rustls `ResolvesServerCert`). A failed
@@ -33,7 +23,7 @@
 //! expiry, an ERROR from [`EXPIRY_ERROR_WITHIN`], and an ERROR every
 //! [`EXPIRED_ERROR_EVERY`] once it has expired, which it is still served
 //! past. With `source = "files"` that is the only warning the user gets
-//! that their own certbot or `tailscale cert` timer has stopped working.
+//! that their own certbot timer has stopped working.
 //!
 //! # Limitations
 //!
@@ -41,8 +31,6 @@
 //!   expires first is not complained about.
 //! - A certificate whose validity [`crate::validity`] will not read is
 //!   served with no expiry check at all, logged once at DEBUG.
-//! - The tailscaled socket is Linux's; macOS's App Store build exposes the
-//!   LocalAPI otherwise.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -56,34 +44,16 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
-
-/// The file in the state directory that records the user's yes to
-/// `tailscale cert` for the names it lists, one a line (decision A6).
-pub const TAILSCALE_CONSENT_FILE: &str = "tailscale-cert-consent";
-
-/// tailscaled's LocalAPI socket on Linux.
-pub const DEFAULT_TAILSCALE_SOCKET: &str = "/var/run/tailscale/tailscaled.sock";
 
 /// How often the certificate files are looked at for a change. INVENTED
 /// VALUE, NOT FROM SPEC.
 pub const RELOAD_FILES_EVERY: Duration = Duration::from_secs(60);
 
-/// How often tailscaled is asked again; it renews by itself at two thirds
-/// of the lifetime. INVENTED VALUE, NOT FROM SPEC (§5.2: once a day).
-pub const RELOAD_TAILSCALE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// The largest LocalAPI `cert` answer read. INVENTED VALUE, NOT FROM
-/// SPEC: a key and a chain of a few certificates. Each LocalAPI call has
-/// limits of its own that fit its answer: [`crate::tailnet`] has those
-/// of `status` and `whois` (bead mimid-hehk.146).
-pub const MAX_CERT_ANSWER: usize = 64 * 1024;
-
-/// How long a LocalAPI `cert` request may take. INVENTED VALUE, NOT FROM
-/// SPEC: tailscaled may have to get the certificate from Let's Encrypt
-/// first.
-pub const CERT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often a certificate that does not come from files is read again:
+/// the local CA, and an ACME authority once a day (§5.2). INVENTED VALUE,
+/// NOT FROM SPEC.
+pub const RELOAD_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long before `notAfter` the certificate is complained about at WARN
 /// (§5.4, which invented the number).
@@ -188,16 +158,12 @@ pub struct TlsSetting {
     /// Where the certificate comes from.
     pub source: TlsSource,
     /// The names the certificate covers; the first is the one setup output
-    /// prints, and with `tailscale` the one asked for. Required with
-    /// `tailscale`.
+    /// prints.
     #[serde(default)]
     pub names: Vec<String>,
     /// `[tls.files]`, with `source = "files"`.
     #[serde(default)]
     pub files: Option<TlsFiles>,
-    /// `[tls.tailscale]`, optional with `source = "tailscale"`.
-    #[serde(default)]
-    pub tailscale: Option<TailscaleSetting>,
     /// `[tls.local-ca]`, optional with `source = "local-ca"`.
     #[serde(default, rename = "local-ca")]
     pub local_ca: Option<crate::local_ca::LocalCaSetting>,
@@ -213,15 +179,13 @@ pub struct TlsSetting {
 pub enum TlsSource {
     /// PEM files.
     Files,
-    /// tailscaled's LocalAPI.
-    Tailscale,
     /// A certificate authority of the agent's own, which the user
     /// installs on each device (the [`crate::local_ca`] module;
-    /// docs/design/frontend-auth.md §5.2 rank 4).
+    /// docs/design/frontend-auth.md §5.2 rank 3).
     #[serde(rename = "local-ca")]
     LocalCa,
     /// An ACME authority over DNS-01, for a user with a domain (the
-    /// [`crate::acme`] module; §5.2 rank 2).
+    /// [`crate::acme`] module; §5.2 rank 1).
     Acme,
 }
 
@@ -232,7 +196,6 @@ impl TlsSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Files => "files",
-            Self::Tailscale => "tailscale",
             Self::LocalCa => "local-ca",
             Self::Acme => "acme",
         }
@@ -249,30 +212,9 @@ pub struct TlsFiles {
     pub key: PathBuf,
 }
 
-/// `[tls.tailscale]`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TailscaleSetting {
-    /// tailscaled's LocalAPI socket.
-    #[serde(default = "default_socket")]
-    pub socket: PathBuf,
-}
-
-fn default_socket() -> PathBuf {
-    PathBuf::from(DEFAULT_TAILSCALE_SOCKET)
-}
-
 impl TlsSetting {
-    /// The LocalAPI socket, with `tailscale`.
-    #[must_use]
-    pub fn tailscale_socket(&self) -> PathBuf {
-        self.tailscale
-            .as_ref()
-            .map_or_else(default_socket, |t| t.socket.clone())
-    }
-
     /// What [`crate::Config::parse`] checks: `files` has `[tls.files]`,
-    /// `tailscale` has a name; every name is a DNS name.
+    /// `local-ca` and `acme` have a name; every name is a DNS name.
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         if !self.names.iter().all(|n| is_dns_name(n)) {
             return Err("[tls] names must be DNS names");
@@ -280,9 +222,6 @@ impl TlsSetting {
         match self.source {
             TlsSource::Files if self.files.is_none() => {
                 Err("[tls] source = \"files\" needs [tls.files] cert and key")
-            }
-            TlsSource::Tailscale if self.names.is_empty() => {
-                Err("[tls] source = \"tailscale\" needs names, the machine's MagicDNS name first")
             }
             // The CA is name-constrained to them, so there is nothing to
             // make without them (docs/design/frontend-auth.md §5.2).
@@ -340,35 +279,6 @@ pub enum TlsError {
     /// rustls refuses the key.
     #[error("rustls refused the private key")]
     Key(#[source] rustls::Error),
-    /// tailscaled could not be reached or refused.
-    #[error("tailscaled's LocalAPI at {}: {why}", socket.display())]
-    LocalApi {
-        /// The socket.
-        socket: PathBuf,
-        /// Why.
-        why: String,
-    },
-    /// tailscaled's answer was longer than the caller's limit for it.
-    #[error(
-        "tailscaled's LocalAPI at {}: the answer is longer than {max} octets",
-        socket.display()
-    )]
-    LocalApiTooLong {
-        /// The socket.
-        socket: PathBuf,
-        /// The limit it passed.
-        max: usize,
-    },
-    /// Decision A6: the user has not agreed to `tailscale cert` for these
-    /// names.
-    #[error(
-        "[tls] source = \"tailscale\" puts {names} into public Certificate Transparency \
-         logs; run `mimid-agent <config> setup tls` to be asked, or use source = \"files\""
-    )]
-    NoConsent {
-        /// The configured names.
-        names: String,
-    },
     /// A file could not be written (the local CA's own files).
     #[error("cannot write {}", path.display())]
     Write {
@@ -502,149 +412,6 @@ fn files_changed_at(files: &TlsFiles) -> Option<(SystemTime, SystemTime)> {
     Some((at(&files.cert)?, at(&files.key)?))
 }
 
-/// `GET <path>` on tailscaled's LocalAPI at `socket`: the body of a `200`
-/// (HTTP/1.0, so the answer is not chunked and ends with the connection).
-/// `Host: local-tailscaled.sock` and no `Origin` or `Referer`, as tailscale
-/// `client/local/local.go` sends.
-///
-/// An answer longer than `max` octets, head included, is
-/// [`TlsError::LocalApiTooLong`], and one not complete within `timeout`
-/// of the connect is [`TlsError::LocalApi`]: the caller sizes both for
-/// the answer it asks for.
-pub async fn localapi_get(
-    socket: &Path,
-    path: &str,
-    max: usize,
-    timeout: Duration,
-) -> Result<Vec<u8>, TlsError> {
-    let fail = |why: String| TlsError::LocalApi {
-        socket: socket.to_owned(),
-        why,
-    };
-    let exchange = async {
-        let mut stream = tokio::net::UnixStream::connect(socket)
-            .await
-            .map_err(|e| fail(e.to_string()))?;
-        let request = format!("GET {path} HTTP/1.0\r\nHost: local-tailscaled.sock\r\n\r\n");
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|e| fail(e.to_string()))?;
-        let mut answer = Vec::new();
-        let read = (&mut stream)
-            .take(u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1))
-            .read_to_end(&mut answer)
-            .await
-            .map_err(|e| fail(e.to_string()))?;
-        if read > max {
-            return Err(TlsError::LocalApiTooLong {
-                socket: socket.to_owned(),
-                max,
-            });
-        }
-        Ok(answer)
-    };
-    let answer = tokio::time::timeout(timeout, exchange)
-        .await
-        .map_err(|_| fail("no answer in time".to_owned()))??;
-    let split = answer
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| fail("not an HTTP answer".to_owned()))?;
-    let head = String::from_utf8_lossy(&answer[..split]);
-    let status = head.split(' ').nth(1).unwrap_or_default();
-    let body = answer[split + 4..].to_vec();
-    if status != "200" {
-        let text = String::from_utf8_lossy(&body);
-        return Err(fail(format!("status {status}: {}", text.trim())));
-    }
-    Ok(body)
-}
-
-/// The pair for `name` from tailscaled: one PEM text holding the key and
-/// the chain (`type=pair`).
-async fn load_tailscale(socket: &Path, name: &str) -> Result<CertifiedKey, TlsError> {
-    let body = localapi_get(
-        socket,
-        &format!("/localapi/v0/cert/{name}?type=pair"),
-        MAX_CERT_ANSWER,
-        CERT_TIMEOUT,
-    )
-    .await?;
-    certified_key(
-        &body,
-        &body,
-        &format!("tailscaled's certificate for {name}"),
-    )
-}
-
-/// The names the user agreed to publish, from the consent file.
-#[must_use]
-pub fn consented_names(state_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(state_dir.join(TAILSCALE_CONSENT_FILE))
-        .map(|text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Records the user's yes to `tailscale cert` for `names` (decision A6).
-///
-/// # Errors
-///
-/// The file's.
-pub fn record_consent(state_dir: &Path, names: &[String]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut text = String::from(
-        "# The user agreed at `mimid-agent setup tls` that tailscale cert may\n\
-         # publish these names in Certificate Transparency logs.\n",
-    );
-    for name in names {
-        text.push_str(name);
-        text.push('\n');
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(state_dir.join(TAILSCALE_CONSENT_FILE))?;
-    std::io::Write::write_all(&mut file, text.as_bytes())
-}
-
-/// Whether every one of `names` has the user's yes.
-#[must_use]
-pub fn has_consent(state_dir: &Path, names: &[String]) -> bool {
-    let agreed = consented_names(state_dir);
-    !names.is_empty() && names.iter().all(|n| agreed.contains(n))
-}
-
-/// The text `setup tls` shows before it asks (docs/design/frontend-auth.md
-/// §6.1).
-#[must_use]
-pub fn consent_question(names: &[String]) -> String {
-    let mut text = String::from(
-        "The agent can get its TLS certificate from Tailscale (tailscale cert).\n\
-         Every certificate a public CA issues is published in Certificate\n\
-         Transparency logs, which anyone can search. These names would become\n\
-         public, with the time the certificate was made:\n\n",
-    );
-    for name in names {
-        text.push_str(&format!("    {name}\n"));
-    }
-    text.push_str(
-        "\nThat reveals your tailnet's name and this machine's name. If you do not\n\
-         want that, answer no and use your own certificate files ([tls] source =\n\
-         \"files\") instead.\n\n\
-         Get a certificate from Tailscale for these names? [y/N] ",
-    );
-    text
-}
-
 /// The certificate source of a running daemon: the resolver its listeners
 /// use, and how to look for a new certificate.
 #[derive(Debug)]
@@ -670,19 +437,17 @@ pub struct Tls {
 /// Whether a reload a client can ask for reads this source (bead
 /// mimid-1wgh.140.9): the two that stay on this machine.
 ///
-/// `files` and `local-ca` read local files and are idempotent.
-/// `tailscale` asks tailscaled and `acme` can order from a rate-limited
-/// authority, and a registered IRC client sends REHASH as often as it
-/// likes; [`Tls::reload_loop`] asks those two on its own schedule, which
-/// no client drives.
+/// `files` and `local-ca` read local files and are idempotent. `acme` can
+/// order from a rate-limited authority, and a registered IRC client sends
+/// REHASH as often as it likes; [`Tls::reload_loop`] asks it on its own
+/// schedule, which no client drives.
 const fn source_stays_here(source: TlsSource) -> bool {
     matches!(source, TlsSource::Files | TlsSource::LocalCa)
 }
 
 impl Tls {
-    /// Loads the first certificate for `setting`. With `tailscale`, only if
-    /// the user agreed to it for the names (decision A6). With `acme`, a
-    /// failed order falls back to the stored certificate while it has not
+    /// Loads the first certificate for `setting`. With `acme`, a failed
+    /// order falls back to the stored certificate while it has not
     /// expired, and [`Tls::reload_loop`] retries the order (bead
     /// mimid-hehk.98).
     ///
@@ -699,14 +464,6 @@ impl Tls {
                     item: "certificate",
                 })?;
                 load_files(files)?
-            }
-            TlsSource::Tailscale => {
-                if !has_consent(state_dir, &setting.names) {
-                    return Err(TlsError::NoConsent {
-                        names: setting.names.join(", "),
-                    });
-                }
-                load_tailscale(&setting.tailscale_socket(), &setting.names[0]).await?
             }
             TlsSource::LocalCa => {
                 let ca = crate::local_ca::ensure(state_dir, &setting.names)?;
@@ -797,13 +554,12 @@ impl Tls {
     ///
     /// Only the two sources that stay on this machine. `files` and
     /// `local-ca` read local files and are idempotent, so asking twice
-    /// costs nothing. `tailscale` asks tailscaled over its local socket
-    /// and `acme` can order from a rate-limited authority: `ensure` only
-    /// orders past two thirds of the certificate's life, so the loop
-    /// cannot hammer an authority by itself, but past that point a
-    /// failing order would be retried once per ask, and a registered IRC
+    /// costs nothing. `acme` can order from a rate-limited authority:
+    /// `ensure` only orders past two thirds of the certificate's life, so
+    /// the loop cannot hammer an authority by itself, but past that point
+    /// a failing order would be retried once per ask, and a registered IRC
     /// client sends REHASH as often as it likes. `reload_loop` keeps
-    /// asking those two on its own schedule, which no client drives.
+    /// asking it on its own schedule, which no client drives.
     pub async fn reload_certificate_if_local(&self) -> Option<Result<(), TlsError>> {
         if !source_stays_here(self.setting.source) {
             return None;
@@ -843,9 +599,9 @@ impl Tls {
     }
 
     /// Looks for a new certificate until `stop` is true: the files when
-    /// they change, tailscaled, the local CA and the ACME authority every
-    /// [`RELOAD_TAILSCALE_EVERY`]. A failure is logged and the certificate
-    /// in use kept. A failed ACME order is tried again
+    /// they change, and the local CA and the ACME authority every
+    /// [`RELOAD_EVERY`]. A failure is logged and the certificate in use
+    /// kept. A failed ACME order is tried again
     /// [`crate::acme::RETRY_AFTER`] later, as is one that failed at
     /// [`Tls::start`] (bead mimid-hehk.98); each further failure in a row
     /// doubles the wait up to a day, and a success resets it
@@ -854,20 +610,18 @@ impl Tls {
     /// On its own cadence ([`EXPIRY_CHECK_EVERY`]) it also complains
     /// about a certificate that is near expiry or past it, which §5.4
     /// asks for and which is the only warning a `source = "files"` user
-    /// gets when their own certbot or `tailscale cert` timer has stopped
-    /// working. The two cadences are separate because the reload interval
-    /// is a day for every source but `files` (and from an hour up to a
-    /// day after a failed ACME order), and §5.4 wants an ERROR
-    /// each hour once the certificate has expired.
+    /// gets when their own certbot timer has stopped working. The two
+    /// cadences are separate because the reload interval is a day for
+    /// every source but `files` (and from an hour up to a day after a
+    /// failed ACME order), and §5.4 wants an ERROR each hour once the
+    /// certificate has expired.
     pub async fn reload_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let (every, mut seen) = match self.setting.source {
             TlsSource::Files => (
                 RELOAD_FILES_EVERY,
                 self.setting.files.as_ref().and_then(files_changed_at),
             ),
-            TlsSource::Tailscale | TlsSource::LocalCa | TlsSource::Acme => {
-                (RELOAD_TAILSCALE_EVERY, None)
-            }
+            TlsSource::LocalCa | TlsSource::Acme => (RELOAD_EVERY, None),
         };
         // Intervals, not a fresh `sleep` per iteration: a `sleep` in the
         // `select!` below would start again whenever the other branch
@@ -909,9 +663,6 @@ impl Tls {
                     load_files(files)
                 }
                 (TlsSource::Files, None) => continue,
-                (TlsSource::Tailscale, _) => {
-                    load_tailscale(&self.setting.tailscale_socket(), &self.setting.names[0]).await
-                }
                 // `ensure` makes a new leaf once the old one is past
                 // `RENEW_AFTER_DAYS` and otherwise hands back what is
                 // there, so this is both the renewal and a no-op.
@@ -1065,8 +816,8 @@ impl Tls {
 }
 
 /// Whether `ip` is public: not loopback, private (RFC 1918, RFC 4193),
-/// link-local, the shared CGNAT range Tailscale uses (100.64.0.0/10), or
-/// unspecified (decision A9: a public listener gets a WARN).
+/// link-local, the shared CGNAT range (RFC 6598), or unspecified
+/// (decision A9: a public listener gets a WARN).
 #[must_use]
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
@@ -1096,7 +847,7 @@ pub fn warn_if_public(front_end: &str, addr: SocketAddr) {
             front_end,
             listen = %addr,
             "a front end listens on an address that may be reachable from the internet; \
-             a tailnet or WireGuard address is safer"
+             a private address is safer"
         );
     }
 }
@@ -1223,8 +974,6 @@ mod tests {
             "10.1.2.3",
             "192.168.1.2",
             "172.16.0.1",
-            "100.64.1.2",
-            "100.127.255.255",
             "169.254.1.1",
             "::1",
             "fd7a:115c:a1e0::1",
@@ -1232,31 +981,27 @@ mod tests {
         ] {
             assert!(!is_public(private.parse().unwrap()), "{private}");
         }
-        for public in ["8.8.8.8", "100.128.0.1", "100.63.255.255", "2001:db8::1"] {
+        for public in ["8.8.8.8", "2001:db8::1"] {
             assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+        // The shared CGNAT range (RFC 6598) is not public.
+        for cgnat in [
+            std::net::Ipv4Addr::new(100, 64, 1, 2),
+            std::net::Ipv4Addr::new(100, 127, 255, 255),
+        ] {
+            assert!(!is_public(cgnat.into()), "{cgnat}");
+        }
+        for outside in [
+            std::net::Ipv4Addr::new(100, 128, 0, 1),
+            std::net::Ipv4Addr::new(100, 63, 255, 255),
+        ] {
+            assert!(is_public(outside.into()), "{outside}");
         }
     }
 
     #[test]
-    fn consent_is_per_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = vec!["host.tailnet.ts.net".to_owned()];
-        assert!(!has_consent(dir.path(), &names));
-        record_consent(dir.path(), &names).unwrap();
-        assert!(has_consent(dir.path(), &names));
-        assert!(!has_consent(
-            dir.path(),
-            &["other.tailnet.ts.net".to_owned()]
-        ));
-        assert!(!has_consent(dir.path(), &[]));
-        let question = consent_question(&names);
-        assert!(question.contains("Certificate\nTransparency"), "{question}");
-        assert!(question.contains("    host.tailnet.ts.net\n"));
-    }
-
-    #[test]
     fn names_must_be_dns_names() {
-        for good in ["host.tailnet.ts.net", "a", "x-1.example"] {
+        for good in ["host.example.com", "a", "x-1.example"] {
             assert!(is_dns_name(good), "{good}");
         }
         for bad in ["", "Host.example", "a..b", "-a.b", "a_b.c", &"a".repeat(64)] {
@@ -1279,7 +1024,6 @@ mod reload_tests {
     fn only_local_sources_are_read_again_on_demand() {
         assert!(source_stays_here(TlsSource::Files));
         assert!(source_stays_here(TlsSource::LocalCa));
-        assert!(!source_stays_here(TlsSource::Tailscale));
         assert!(!source_stays_here(TlsSource::Acme));
     }
 
@@ -1301,7 +1045,6 @@ mod reload_tests {
                 cert: cert.clone(),
                 key: key.clone(),
             }),
-            tailscale: None,
             local_ca: None,
             acme: None,
         };
@@ -1334,7 +1077,6 @@ mod reload_tests {
             source: TlsSource::Acme,
             names: names.to_vec(),
             files: None,
-            tailscale: None,
             local_ca: None,
             acme: Some(crate::acme::AcmeSetting {
                 directory: "https://127.0.0.1:1/directory".to_owned(),
@@ -1470,7 +1212,7 @@ mod reload_tests {
         // After that success the daily check finds a stale certificate
         // again and fails; the wait starts over at an hour.
         stored_acme(dir.path(), 20);
-        tokio::time::sleep(RELOAD_TAILSCALE_EVERY).await; // clock is the event: the daily check fails
+        tokio::time::sleep(RELOAD_EVERY).await; // clock is the event: the daily check fails
         assert_eq!(tls.certificates.not_after(), Some(fresh));
         let fresher = stored_acme(dir.path(), 85);
         tokio::time::sleep(HOUR).await; // clock is the event: the reset wait of an hour falls due
@@ -1523,7 +1265,6 @@ mod local_ca_tests {
             source: TlsSource::LocalCa,
             names: names.to_vec(),
             files: None,
-            tailscale: None,
             local_ca: None,
             acme: None,
         };

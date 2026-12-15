@@ -836,8 +836,7 @@ impl Session {
             // second authorization boundary: `Session::command` runs
             // only after registration, and until then `crate::register`
             // answers 451. What ended registration was the credential
-            // check, or on a tailnet connection the node (§4.6); which
-            // of the two it was is the daemon's rule, not this verb's.
+            // check; which rule applies is the daemon's, not this verb's.
             "REHASH" => self.rehash(line).await,
             // ERR_NOPRIVILEGES, Modern §"RESTART message", which lists
             // 481 as its only numeric and makes the command itself
@@ -908,8 +907,7 @@ impl Session {
     /// The other registered connections are not listed either.
     /// 205 carries a class and a nick, every connection here is
     /// this one user, so the lines would be identical; LUSERS
-    /// counts them and the service's `tailnet` command lists
-    /// them with what distinguishes them.
+    /// counts them.
     fn trace(&mut self, line: &Line) {
         let server = self.shared.server.clone();
         match line.param(0) {

@@ -17,8 +17,10 @@
 //! <name> [--abandon]` enrols and removes the users of an agent of
 //! several ([`mimid_agent::users`]), `dump ...` reads the
 //! database out, `dump live` asks the running daemon and `dump sync`
-//! makes it sync now, and `setup tls` asks
-//! before the agent may use `tailscale cert` ([`mimid_agent::cli`]).
+//! makes it sync now, `setup ca` shows where to install the local
+//! certificate authority ([`mimid_agent::local_ca`]) and `setup
+//! <client> <device>` prints an IRC client's settings
+//! ([`mimid_agent::cli`]).
 //!
 //! # Limitations
 //!

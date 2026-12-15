@@ -98,14 +98,10 @@ pub(crate) struct Shared {
     part_reasons: Mutex<HashMap<Key, String>>,
     /// The Web Push sender, once switched on (soju.im/webpush, §7.35).
     pub(crate) web_push: std::sync::OnceLock<Arc<crate::webpush::WebPush>>,
-    /// Tailnet identity, once switched on (docs/design/frontend-auth.md
-    /// §4.6): who the daemon says a peer is, before any credential.
-    pub(crate) peer_identity: std::sync::OnceLock<Arc<dyn crate::PeerIdentity>>,
     /// Reading the daemon's configuration file again, once switched on
     /// (docs/design/agent-frontends.md §7.38): what `REHASH` asks for.
     pub(crate) reload: std::sync::OnceLock<Arc<dyn crate::Reload>>,
-    /// Every registered connection, so `/msg *mimid tailnet` can list the
-    /// matched nodes with their open sessions (§4.6; bead
+    /// Every registered connection, for LUSERS's counts (§4.6; bead
     /// mimid-e13m.18). A connection adds itself when registration ends
     /// and takes itself out when it closes.
     sessions: Mutex<BTreeMap<u64, SessionInfo>>,
@@ -137,20 +133,10 @@ pub(crate) enum NotAdmitted {
     Stopped,
 }
 
-/// One registered connection, as `/msg *mimid tailnet` lists it.
+/// One registered connection's place in the registry, which LUSERS
+/// counts.
 #[derive(Debug, Clone)]
-pub(crate) struct SessionInfo {
-    /// Where it came from.
-    pub(crate) peer: SocketAddr,
-    /// The tailnet node the daemon matched, if any.
-    pub(crate) node: Option<String>,
-    /// Whether that node, rather than a credential, let it in.
-    pub(crate) by_tailnet: bool,
-    /// The credential that let it in, if one did.
-    pub(crate) credential: Option<String>,
-    /// When it registered, in milliseconds.
-    pub(crate) since_ms: u64,
-}
+pub(crate) struct SessionInfo;
 
 /// A connection's place in [`Shared::sessions`], taken out when dropped.
 pub(crate) struct Registered {
@@ -214,7 +200,6 @@ impl Shared {
             commands: Mutex::new(BTreeMap::new()),
             part_reasons: Mutex::new(HashMap::new()),
             web_push: std::sync::OnceLock::new(),
-            peer_identity: std::sync::OnceLock::new(),
             reload: std::sync::OnceLock::new(),
             sessions: Mutex::new(BTreeMap::new()),
             next_session: std::sync::atomic::AtomicU64::new(1),
@@ -250,26 +235,11 @@ impl Shared {
         self.web_push.get().cloned()
     }
 
-    /// Tailnet identity, if the daemon switched it on.
-    pub(crate) fn peer_identity(&self) -> Option<Arc<dyn crate::PeerIdentity>> {
-        self.peer_identity.get().cloned()
-    }
-
     /// Reading the configuration file again, if the daemon switched it
     /// on; `None` for a daemon that was configured in code and has no
     /// file to read.
     pub(crate) fn reload(&self) -> Option<Arc<dyn crate::Reload>> {
         self.reload.get().cloned()
-    }
-
-    /// Every registered connection, oldest first.
-    pub(crate) fn sessions(&self) -> Vec<SessionInfo> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect()
     }
 
     /// How many connections are registered.
@@ -612,19 +582,10 @@ pub(crate) struct Session {
     /// What is to be written after this turn.
     out: Vec<u8>,
     pub(crate) caps: Caps,
-    /// The credential the connection logged in with; `None` for a
-    /// tailnet node let in with none.
+    /// The credential the connection logged in with.
     pub(crate) login: Option<Login>,
-    /// Who the daemon said this peer is, asked once when the connection
-    /// arrived (docs/design/frontend-auth.md §4.6).
-    pub(crate) tailnet: Option<crate::PeerName>,
-    /// Whether the node, and not a credential, is what let this
-    /// connection register: then it closes when the node stops matching
-    /// (§4.6). A connection that sent a credential that checked out is
-    /// an ordinary session and lives by §3.7 instead.
-    pub(crate) by_tailnet: bool,
     /// This connection's place in the registry, from registration until
-    /// it closes (§4.6).
+    /// it closes.
     pub(crate) registered: Option<Registered>,
     /// Its place under the user's connection cap, given back when the
     /// session drops, however the connection ended (bead mimid-vc8m.10).
@@ -712,8 +673,6 @@ impl Session {
         let crate::register::Registration {
             shared,
             login,
-            by_tailnet,
-            tailnet,
             caps,
             client_nick: _,
             place,
@@ -724,8 +683,6 @@ impl Session {
             out: Vec::new(),
             caps,
             login,
-            tailnet,
-            by_tailnet,
             registered: None,
             place,
             me: None,
@@ -1003,35 +960,6 @@ pub(crate) async fn run<S>(
         return;
     };
     let mut pre = crate::register::Unregistered::new(routes, peer, unauthenticated);
-    // docs/design/frontend-auth.md §4.6: who the daemon says this peer
-    // is, asked once, before the client speaks, so CAP LS can leave out
-    // `soju.im/account-required` for a matched node. A failure is no
-    // answer, which is the password rules.
-    let identity = lobby.peer_identity();
-    if let Some(identity) = &identity {
-        pre.tailnet = identity.identify(peer).await;
-        if let Some(matched) = &pre.tailnet {
-            tracing::info!(
-                name: "agent_login_tailnet",
-                front_end = "irc",
-                peer = %peer,
-                node = %matched.node,
-                matched = %matched.matched,
-                "a tailnet node may register with no credential"
-            );
-        }
-    }
-    // §4.6: the node is asked about again while the connection is open,
-    // so a node removed from the tailnet, or whose key expired or whose
-    // tag was taken away, loses its session.
-    let mut tailnet_recheck = match (&identity, &pre.tailnet) {
-        (Some(identity), Some(_)) => Some(Instant::now() + identity.recheck()),
-        _ => None,
-    };
-    // `/msg *mimid tailnet deny <node>` must not wait for that recheck,
-    // so a change to the denied nodes brings the next one forward
-    // (bead mimid-e13m.18).
-    let mut denied = identity.as_ref().map(|identity| identity.changes());
     // docs/design/frontend-auth.md §3.7: a connection closes once the
     // credential it logged in with is revoked. Followed from the start,
     // so a revocation while the connection registers is not missed.
@@ -1046,22 +974,6 @@ pub(crate) async fn run<S>(
     let registration = loop {
         tokio::select! {
             () = stopped(&mut stop) => pre.close("mimid-agent is stopping"),
-            () = due(tailnet_recheck) => {
-                if let Some(identity) = &identity {
-                    match recheck(identity, peer, pre.tailnet.as_ref()).await {
-                        Some(now) => {
-                            pre.tailnet = Some(now);
-                            tailnet_recheck = Some(Instant::now() + identity.recheck());
-                        }
-                        None => pre.close("tailnet node no longer matches"),
-                    }
-                }
-            }
-            Ok(()) = changed(denied.as_mut()) => {
-                if pre.tailnet.is_some() {
-                    tailnet_recheck = Some(Instant::now());
-                }
-            }
             received = incoming.recv() => match received {
                 Some(Incoming::Line(bytes)) => pre.on_line(&bytes).await,
                 Some(Incoming::TooLong) => pre.numeric("417", &["Input line was too long"]),
@@ -1093,12 +1005,6 @@ pub(crate) async fn run<S>(
         status.borrow_and_update();
     }
     session.burst(asked);
-    // A connection that registered with a credential of its own is an
-    // ordinary session: the node is not what authorized it, so it is
-    // asked about no more. It lives by §3.7, like any other.
-    if !session.by_tailnet {
-        tailnet_recheck = None;
-    }
     if let Some(login) = &session.login
         && !session.shared.credentials.is_active(login.id)
     {
@@ -1141,24 +1047,6 @@ pub(crate) async fn run<S>(
                     "an IRC connection closed: the operator stopped its user"
                 );
                 session.close("the operator stopped this user");
-            }
-            // §4.6: every recheck, the node is asked about again.
-            () = due(tailnet_recheck) => {
-                if let Some(identity) = &identity {
-                    match recheck(identity, peer, session.tailnet.as_ref()).await {
-                        Some(now) => {
-                            session.tailnet = Some(now);
-                            tailnet_recheck = Some(Instant::now() + identity.recheck());
-                        }
-                        None => session.close("tailnet node no longer matches"),
-                    }
-                }
-            }
-            // A node was denied: ask about this connection's node now.
-            Ok(()) = changed(denied.as_mut()) => {
-                if session.by_tailnet {
-                    tailnet_recheck = Some(Instant::now());
-                }
             }
             Ok(up) = async {
                 match agent_status.as_mut() {
@@ -1247,46 +1135,6 @@ async fn flush(write: &mut (impl AsyncWrite + Unpin), out: &mut Vec<u8>, within:
         write.flush().await
     };
     matches!(tokio::time::timeout(within, write).await, Ok(Ok(())))
-}
-
-/// Resolves at `at`, or never for `None`.
-async fn due(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
-/// The next change of `receiver`, or never for `None`.
-async fn changed<T>(
-    receiver: Option<&mut watch::Receiver<T>>,
-) -> Result<(), watch::error::RecvError> {
-    match receiver {
-        Some(receiver) => receiver.changed().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Asks about `peer`'s node again (docs/design/frontend-auth.md §4.6):
-/// who it is now, or `None`, logged, once it no longer matches and the
-/// connection is to close. `before` is what it was last.
-async fn recheck(
-    identity: &Arc<dyn crate::PeerIdentity>,
-    peer: SocketAddr,
-    before: Option<&crate::PeerName>,
-) -> Option<crate::PeerName> {
-    let now = identity.identify(peer).await;
-    if now.is_none() {
-        let node = before.map(|p| p.node.clone()).unwrap_or_default();
-        tracing::info!(
-            name: "agent_tailnet_session_closed",
-            front_end = "irc",
-            node = %node,
-            peer = %peer,
-            "an IRC connection closed: its tailnet node no longer matches"
-        );
-    }
-    now
 }
 
 /// Reads lines from `read` into `lines` until the end of input: each line

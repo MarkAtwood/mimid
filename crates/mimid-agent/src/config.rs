@@ -22,22 +22,15 @@
 //!
 //! [jmap]                                  # optional
 //! enabled = true                          # the default
-//! listen_tls = "100.64.1.2:8448"          # optional; needs [tls]
+//! listen_tls = "192.168.1.2:8448"          # optional; needs [tls]
 //!
 //! [irc]                                   # optional; absent means no IRC
 //! listen = "127.0.0.1:6667"               # the default; any address allowed
-//! listen_tls = "100.64.1.2:6697"          # optional; needs [tls]
+//! listen_tls = "192.168.1.2:6697"          # optional; needs [tls]
 //! server_name = "mimid.invalid"           # the default
 //!
-//! [tailnet]                               # optional; off by default
-//! identity = true                         # no password from a matching node
-//! owners = ["alice@github"]                # default: this node's owner
-//! nodes = []                              # extra node names
-//! tags = []                               # extra ACL tags
-//! recheck_s = 300                         # re-ask about open sessions
-//!
 //! [tls]                                   # needed by any listen_tls
-//! source = "files"                        # or "tailscale", "acme", "local-ca"
+//! source = "files"                        # or "acme", "local-ca"
 //! names = ["chat.example.org"]            # the first is what setup prints
 //! [tls.files]
 //! cert = "/etc/ssl/chat/fullchain.pem"
@@ -51,8 +44,8 @@
 //! enabled = true                          # the Unix socket
 //! path = "/run/user/1000/mimid/fe.sock"   # optional; default <state_dir>/frontend.sock
 //! listen = "127.0.0.1:8486"               # optional plain TCP; loopback only
-//! listen_tls = "100.64.1.2:8487"          # optional TLS; needs [tls]
-//! websocket = "100.64.1.2:8488"           # optional; /mimid/frontend over TLS; needs [tls]
+//! listen_tls = "192.168.1.2:8487"          # optional TLS; needs [tls]
+//! websocket = "192.168.1.2:8488"           # optional; /mimid/frontend over TLS; needs [tls]
 //!
 //! [provider]                              # optional; for `users add` and `remove`
 //! admin = "127.0.0.1:8081"                # the hub's local_listen; loopback only
@@ -209,17 +202,6 @@
 //! `server_name` is the name the server gives itself, at most
 //! [`MAX_IRC_SERVER_NAME_LEN`] letters, digits, `-` and `.`, with at least
 //! one dot so that clients do not read it as a nick (mimid-agent-irc).
-//!
-//! `[tailnet]` turns on tailnet identity: a connection from a tailnet
-//! node the rules match needs no credential (the `tailnet` module;
-//! docs/design/frontend-auth.md §4.6, decision A7). It is off by default,
-//! applies to IRC alone — the HTTP endpoint keeps its credential on
-//! purpose, so `identity = true` without `[irc]` is refused rather than
-//! left to do nothing. With `identity = true`
-//! the daemon reads tailscaled's `status` at start, for the agent's own
-//! node and, with no `owners` configured, its owner; it refuses to start
-//! if tailscaled cannot be reached, rather than quietly serving the
-//! password rules.
 //!
 //! `[self_room] enabled` has this device make, join and read the user's
 //! self room, in which the user's own devices share user-level state
@@ -453,10 +435,6 @@ pub struct Config {
     /// `listen_tls`.
     #[serde(default)]
     pub tls: Option<crate::tls::TlsSetting>,
-    /// Tailnet identity (docs/design/frontend-auth.md §4.6, decision A7);
-    /// off by default.
-    #[serde(default)]
-    pub tailnet: crate::tailnet::TailnetSetting,
     /// The user's self room (docs/design/self-room.md); on by default
     /// (decision mimid-1wgh.237).
     #[serde(default)]
@@ -1045,7 +1023,6 @@ impl Config {
             jmap,
             irc,
             tls,
-            tailnet,
             self_room,
             frontend,
             telemetry,
@@ -1100,7 +1077,6 @@ impl Config {
             ("[jmap]", jmap == &running.jmap),
             ("[irc]", irc == &running.irc),
             ("[tls]", tls == &running.tls),
-            ("[tailnet]", tailnet == &running.tailnet),
             ("[self_room]", self_room == &running.self_room),
             ("[frontend]", frontend == &running.frontend),
             ("[telemetry]", telemetry == &running.telemetry),
@@ -1216,18 +1192,6 @@ impl Config {
         }
         if let Some(tls) = &self.tls {
             tls.check().map_err(ConfigError::Tls)?;
-        }
-        self.tailnet.check().map_err(ConfigError::Tailnet)?;
-        // docs/design/frontend-auth.md §4.6: identity applies to IRC
-        // alone, so with no [irc] it would do nothing. Refusing says so
-        // instead of leaving the operator to wonder.
-        // An IRC front end of its own process asks the same rules over
-        // the front-end socket (`PeerIdentify`; decision mimid-1wgh.270).
-        if self.tailnet.identity && self.irc.is_none() && !self.frontend.serves() {
-            return Err(ConfigError::Tailnet(
-                "[tailnet] identity = true needs [irc] or [frontend]: it applies to \
-                 IRC alone, because the HTTP endpoint keeps its credential",
-            ));
         }
         Ok(())
     }
@@ -1420,9 +1384,6 @@ pub enum ConfigError {
     /// A JMAP listener is configured with `[jmap] enabled = false`.
     #[error("{0} needs [jmap] enabled = true")]
     JmapOff(&'static str),
-    /// `[tailnet]` is wrong.
-    #[error("{0}")]
-    Tailnet(&'static str),
     /// `[frontend] listen` is not a loopback address.
     #[error(
         "[frontend] listen address {0} is not loopback; plain TCP is served only on \
@@ -1965,7 +1926,7 @@ mod tests {
             "192.168.1.10:6667",
             "[2001:db8::1]:6667",
             "[::ffff:127.0.0.1]:6667",
-            "100.64.1.2:6667",
+            "192.168.1.2:6667",
         ] {
             let config = Config::parse(&format!(
                 "{}\n[irc]\nlisten = \"{listen}\"\n",

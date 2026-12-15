@@ -57,7 +57,7 @@ With `[irc]` on, an IRC client also reloads the configuration file with `REHASH`
 
 The agent reads the file again and answers one notice per setting that changed, saying whether it is in use now or needs a restart, and then `382 Rehashing`. A file it cannot read or parse gets a notice and no `382`, and every setting in use stays as it was. The notices name settings and never their values.
 
-Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `unfranked_from`, `blob_quota_bytes`, `blob_quota_count`, `connections_per_user` and the tables `[server_tls]`, `[franking]`, `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]`, `[self_room]` and `[telemetry]`, each named as a whole.
+Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `unfranked_from`, `blob_quota_bytes`, `blob_quota_count`, `connections_per_user` and the tables `[server_tls]`, `[franking]`, `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[self_room]` and `[telemetry]`, each named as a whole.
 
 `REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path, which the agent re-reads on its own schedule, and not a `[did_webvh]` log file, which it re-reads whenever the file changes. So a setting it does not name did not change.
 
@@ -110,7 +110,6 @@ The listeners are shared, and the login picks the user:
 - An app password is `<name>.<secret>`, the name being the user's. A JMAP client's Session lists that user's account and nothing else, and a request naming another user's account is answered `accountNotFound`. An IRC client's nick with `PASS` must be that name.
 - Every connection of one user, IRC or JMAP, is served by that user's one store, so a message sent from one client appears on the user's others at once, as with a bouncer.
 - The agent token in `agent-token` is the operator's. While the database has exactly one enabled user it is that user's login too, as before; with several it is no user's, and JMAP and IRC refuse it. `/msg *mimid` and JMAP's system Chat speak for the user who logged in.
-- A Tailscale node (`[tailnet] identity`) names no user, so it logs in to IRC only while the agent runs one.
 - The front-end socket (`[frontend]`) serves an agent of one user: with several (or none, after the last is disabled), it refuses every hello, saying how many users the agent runs (bead mimid-g7qi). A connection admitted while one user ran stays that user's until the user is stopped.
 - The Web Push subscriptions are each user's; the VAPID key is one for the agent, in the global table `push_server_keys`.
 - `app-password` needs `user_uri`: with several users, each manages their own app passwords from their client (`*mimid` or the system Chat), and the operator gives a user a new one with `users password` ([Enrolling users](#enrolling-users)). `rotate-token` works either way.
@@ -157,7 +156,7 @@ mimid-agent <config.toml> setup ca                     # with source = "local-ca
 mimid-agent <config.toml> setup <client> <device>
 ```
 
-makes an app password named `<device>` and prints what the IRC client `<client>` needs: `goguma`, `weechat`, `irssi`, `hexchat`, `halloy`, `thelounge`, or `generic`. It uses the TLS listener (`[irc] listen_tls`) and the first of `[tls] names`; without a TLS listener it prints the loopback address and says so. For Goguma it also prints a QR code of `ircs://<nick>@<name>:<port>`, which a phone's camera opens in Goguma with the server and nickname filled in; the password is never in the QR code, so type it. With `[tls] source = "tailscale"` it first asks the question of `setup tls` if that is due.
+makes an app password named `<device>` and prints what the IRC client `<client>` needs: `goguma`, `weechat`, `irssi`, `hexchat`, `halloy`, `thelounge`, or `generic`. It uses the TLS listener (`[irc] listen_tls`) and the first of `[tls] names`; without a TLS listener it prints the loopback address and says so. For Goguma it also prints a QR code of `ircs://<nick>@<name>:<port>`, which a phone's camera opens in Goguma with the server and nickname filled in; the password is never in the QR code, so type it.
 
 ## The configuration file
 
@@ -228,7 +227,7 @@ The JMAP Chat front end. On by default.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | boolean | `true` | Serve JMAP Chat at `listen`. With `false`, the HTTP listener, if `listen` is set, still serves the did:webvh log endpoint and answers `404` on the JMAP paths after the Host and credential checks. |
-| `listen_tls` | socket address | none | Where the endpoint also listens with HTTPS, on any address: a tailnet or WireGuard address is the safe choice. Needs `[tls]` and `enabled = true`. Off by default. An address that may be reachable from the internet is allowed, with a WARN at start. |
+| `listen_tls` | socket address | none | Where the endpoint also listens with HTTPS, on any address: a private address is the safe choice. Needs `[tls]` and `enabled = true`. Off by default. An address that may be reachable from the internet is allowed, with a WARN at start. |
 | `webpush` | boolean | `true` | Whether a JMAP client may register for Web Push (`chatPush`). See [Push](#push-what-the-push-service-sees). |
 | `vtc` | boolean | `false` | Whether the agent offers calls: `VTCCall` and its signalling, and `VTCCall/exportMediaSecret`. Off by default, unlike everything else here. See below. |
 
@@ -259,7 +258,7 @@ The IRC front end. Absent means no IRC. An empty `[irc]` table turns it on with 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `listen` | socket address | `127.0.0.1:6667` | Where the IRC server listens, without TLS. Any address, not only loopback (decision mimid-1wgh.92). Off loopback the traffic is cleartext: message bodies, and the credential itself with `PASS` or SASL PLAIN, though not with SASL SCRAM-SHA-256. Keeping it off the wrong network is yours to do, with a firewall or a proxy. A credential is required on every listener. Browsers refuse to connect to port 6667, which blocks web pages from sending HTTP to it. |
-| `listen_tls` | socket address | none | Where the IRC server also listens with TLS, on any address: a tailnet or WireGuard address is the safe choice. Needs `[tls]`. Off by default. An address that may be reachable from the internet is allowed, with a WARN at start. |
+| `listen_tls` | socket address | none | Where the IRC server also listens with TLS, on any address: a private address is the safe choice. Needs `[tls]`. Off by default. An address that may be reachable from the internet is allowed, with a WARN at start. |
 | `server_name` | string | `"mimid.invalid"` | The name the IRC server gives itself: at most 63 characters, letters, digits, `-` and `.`, with at least one dot and no empty label. |
 | `webpush` | boolean | `true` | Whether IRC clients may register for Web Push (the `soju.im/webpush` capability). See [Push](#push-what-the-push-service-sees). |
 
@@ -310,7 +309,7 @@ The front-end protocol between the agent and a front end that runs as its own pr
 | `path` | absolute path | `<state_dir>/frontend.sock` | Where the Unix socket is. Needs `enabled`. |
 | `listen` | loopback address | none | Serve it over plain TCP, e.g. `127.0.0.1:8486`. Any other address is refused: the frames, the credential included, are plaintext. |
 | `listen_tls` | address | none | Serve it over TLS on any address, with the `[tls]` certificate, which it needs. A public address gets a warning at start. |
-| `websocket` | address | none | Serve it as a WebSocket at `/mimid/frontend` over TLS on a listener of its own, on any address, e.g. `100.64.1.2:8488`, with the `[tls]` certificate, which it needs. That listener serves nothing else, and works with `[jmap]` off. With `[jmap] listen_tls` the path is served there too. The plain HTTP listener (`listen`) never serves it. A public address gets a warning at start. `websocket = true` is refused: it is an address now. |
+| `websocket` | address | none | Serve it as a WebSocket at `/mimid/frontend` over TLS on a listener of its own, on any address, e.g. `192.168.1.2:8488`, with the `[tls]` certificate, which it needs. That listener serves nothing else, and works with `[jmap]` off. With `[jmap] listen_tls` the path is served there too. The plain HTTP listener (`listen`) never serves it. A public address gets a warning at start. `websocket = true` is refused: it is an address now. |
 
 Over every transport the front end's hello carries a credential, the agent token or an app password, checked and slowed on failure as every other login is (failures count against the peer's address; on the Unix socket against 127.0.0.1). Over TCP, TLS and the WebSocket that credential is the only gate. At most 8 front ends are connected at once, over all transports together, each must say its hello within 10 seconds, and each names an `instance`: a second connection with an instance already connected, over any transport, is refused.
 
@@ -318,36 +317,7 @@ The Unix socket is mode 0600, in a directory the agent requires to be 0700 and i
 
 The WebSocket carries one frame body (without the frame's length) in each binary message, at most 1 MiB. Its upgrade passes the Host check of `[jmap] listen_tls`, on either listener (a loopback name, a `[tls] names` entry or the listener's address, at its port), and must carry an `Origin` header naming one in `allowed_origins`, or it is refused with `403`; one with no `Origin` is refused too, so a front end that is a program sends one that is listed (`mimid-frontend-client` takes it in its WebSocket transport). No `Authorization` header is read on this path: the credential is in the hello.
 
-The front end gets the records without anything another front end keeps in them, never sees the user's self room, and sends every write and every credential check to the agent. With `[tailnet] identity = true` it can ask the agent who a peer is (`PeerIdentify`), so the rules below apply to it too.
-
-### `[tailnet]`
-
-Tailnet identity: a connection from a Tailscale node this agent recognises needs no password, because the connection itself is the login (docs/design/frontend-auth.md §4.6). **Off by default.** It applies to IRC only — the HTTP endpoint keeps its credential on purpose, see below.
-
-| Key | Type | Default | Meaning |
-|---|---|---|---|
-| `identity` | boolean | `false` | Whether a matching node may register with no credential. |
-| `owners` | list of Tailscale login names | the owner of this node | Whose own devices are let in. Read from tailscaled at start when left empty. |
-| `nodes` | list of full MagicDNS names | `[]` | Extra nodes let in whoever owns them, e.g. `pixel-8.tailnet.ts.net`; case and a trailing dot do not matter, and a name with no dot is refused at start. This matches by name: a node renamed to an entry is let in, and a node's name follows its host name unless an admin fixed it in the console. |
-| `tags` | list of ACL tags | `[]` | Extra tags let in, e.g. `tag:chat-client`. Each must start with `tag:`. |
-| `socket` | path | `/var/run/tailscale/tailscaled.sock` | tailscaled's LocalAPI socket. |
-| `recheck_s` | integer, at least 10 | `300` | How often an open session's node is checked again. |
-
-A node is let in when its user's login name is in `owners` **and** it is not tagged, is not this agent's own node, and advertises no routes; or when its name is in `nodes` or one of its tags is in `tags`. Each exclusion closes a hole: a tagged node has no user and its tags come from whoever writes the ACL policy; this agent's own node answers for connections from this host, so every local account would pass as the owner; and a subnet router or exit node source-NATs the traffic it forwards, so a device on its LAN would pass as the router's owner.
-
-Anything else falls back to the password rules, including tailscaled not answering: a failed lookup never lets a connection in. On IRC a matched client is not told `soju.im/account-required`, so Goguma labels its password field optional; any password it does send is accepted and decides nothing.
-
-`/msg *mimid tailnet` says what matched for this connection, then lists every node with a connection open and the sessions from it, and the nodes denied. `/msg *mimid tailnet deny <node>` refuses a node from now on and closes its sessions at once. `<node>` is the node's full MagicDNS name or, if no other node shares it, its first label (`pixel-8`); the agent looks it up in tailscaled's `status`, which knows nodes that are offline too, refuses a name that is no one node's, and answers with the full name of the node it denied. What it keeps is the node's StableID, so renaming the device does not let it back in. The list is kept in `tailnet-denied` in the state directory as `<StableID> <name>` lines, replaced whole on each deny, so it survives a restart and a crash; if that file is there and cannot be read the agent refuses to start rather than forget the denials. The only way to undo a denial is to edit that file — an undeny typed from a client the denied node might be holding would be a way back in. `tailnet deny` asks for the whole `status`, so on a tailnet too large for it (see `owners`) it fails and says so; remove the node in the admin console instead.
-
-The agent reads tailscaled's `status` at start and refuses to start if it cannot — serving the password rules while you believe otherwise would be worse. It also refuses if this node is tagged and `owners` is empty (a tagged node has no owner to default to), so set `owners` on a tagged host.
-
-**Real revocation is the tailnet admin console.** Removing the node, letting its key expire or taking its tag away ends its sessions within `recheck_s`. A `tailnet deny` here refuses the node at this agent only: it keeps its place in the tailnet and everything else on it.
-
-**Why not JMAP.** With no `Authorization` header a request would be authorized by where it comes from, and a web page open in a browser on your laptop comes from your laptop — so any site you visit could POST JMAP calls to the agent. CORS stops such a page reading the answer, not the call happening.
-
-With `tailscale cert` as the `[tls] source`, a phone needs only Tailscale installed, which it needs anyway to reach the agent, and the server name typed.
-
-Linux only: macOS's App Store Tailscale exposes the LocalAPI differently.
+The front end gets the records without anything another front end keeps in them, never sees the user's self room, and sends every write and every credential check to the agent.
 
 ### `[tls]`
 
@@ -355,24 +325,20 @@ Where the certificate of the TLS listeners comes from (docs/design/frontend-auth
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `source` | `"files"`, `"tailscale"`, `"acme"` or `"local-ca"` | required | `files`: a PEM certificate chain and key you already have. `tailscale`: tailscaled's certificate for the machine's MagicDNS name, fetched over its LocalAPI. `acme`: a publicly trusted certificate from an ACME authority over DNS-01, if you have a domain. `local-ca`: an authority the agent makes itself, which you install on each device (see below). |
-| `names` | list of DNS names | `[]` | The names the certificate covers. The first is the name setup prints, and with `tailscale` the one asked for, which must then be the machine's `<machine>.<tailnet>.ts.net`. Required with `tailscale`. |
+| `source` | `"files"`, `"acme"` or `"local-ca"` | required | `files`: a PEM certificate chain and key you already have. `acme`: a publicly trusted certificate from an ACME authority over DNS-01, if you have a domain. `local-ca`: an authority the agent makes itself, which you install on each device (see below). |
+| `names` | list of DNS names | `[]` | The names the certificate covers. The first is the name setup prints. |
 
 `[tls.files]` has `cert` and `key`, PEM paths. The agent reads them at start, and again within a minute of either changing; open connections keep the certificate they started with.
 
-`[tls.tailscale]` has `socket`, tailscaled's LocalAPI socket, default `/var/run/tailscale/tailscaled.sock`. tailscaled hands certificates only to root, its operator user (`tailscale set --operator=$USER`) or the uid in `TS_PERMIT_CERT_UID`; the tailnet needs MagicDNS and HTTPS certificates turned on in its admin console. The agent asks again once a day.
-
-**`tailscale cert` makes your names public.** Every certificate a public CA issues is published in Certificate Transparency logs, which anyone can search, so the tailnet's name and the machine's name become public. The agent therefore asks first: `mimid-agent <config.toml> setup tls` explains this and asks. A yes is kept in `<state_dir>/tailscale-cert-consent` with the names; without it, or after the names change, the agent refuses to start with `source = "tailscale"`. If you do not want the names public, use your own certificate with `source = "files"`.
-
 A renewal that works logs `agent_certificate_renewed` at INFO with the new `not_after`; one that fails logs `agent_certificate_renewal_failed` at WARN, or at ERROR once the certificate in use is within 3 days of expiry, and the old certificate stays in use either way.
 
-**The agent warns before the certificate expires.** Whatever `source` it came from, the agent reads the certificate's own `notAfter` and logs `agent_certificate_expiring` at WARN from 14 days before, at ERROR from 3 days before, and `agent_certificate_expired` at ERROR every hour once it has expired. Each carries `names`, `source`, `not_after` (RFC 3339) and `days_left`. An expired certificate keeps being served rather than closing the listener: clients will refuse it, and the log says why. With `source = "files"` this is the only sign you get that your own certbot or `tailscale cert` timer has stopped working. A certificate the agent cannot parse is served with no expiry check, which it says once at DEBUG.
+**The agent warns before the certificate expires.** Whatever `source` it came from, the agent reads the certificate's own `notAfter` and logs `agent_certificate_expiring` at WARN from 14 days before, at ERROR from 3 days before, and `agent_certificate_expired` at ERROR every hour once it has expired. Each carries `names`, `source`, `not_after` (RFC 3339) and `days_left`. An expired certificate keeps being served rather than closing the listener: clients will refuse it, and the log says why. With `source = "files"` this is the only sign you get that your own certbot timer has stopped working. A certificate the agent cannot parse is served with no expiry check, which it says once at DEBUG.
 
 #### `source = "acme"`
 
 A publicly trusted certificate from an ACME authority, renewed without you, for a user who has a domain. Nothing is installed on any device. `[tls] names` are the names it is ordered for, all in one certificate, and they have to be names you control the DNS for.
 
-**DNS-01 only.** HTTP-01 and TLS-ALPN-01 need the agent reachable on port 80 or 443 from the internet, which a personal agent usually is not. DNS-01 needs no inbound connection, so it works for a name pointing at a tailnet or WireGuard address — but something has to write a TXT record at `_acme-challenge.<name>`, which `dns` picks.
+**DNS-01 only.** HTTP-01 and TLS-ALPN-01 need the agent reachable on port 80 or 443 from the internet, which a personal agent usually is not. DNS-01 needs no inbound connection, so it works for a name pointing at a private address — but something has to write a TXT record at `_acme-challenge.<name>`, which `dns` picks.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -410,7 +376,7 @@ As with the hook, a 2xx is taken as proof the record is live; the CNAME is not c
 
 #### `source = "local-ca"`
 
-For a user with neither a domain nor a tailnet. The agent makes its own certificate authority, signs a certificate for the `[tls] names` with it, and you install the authority on each device; after that your clients trust it with no warning. This is the most work of the four. The alternative is a self-signed certificate, which many clients refuse outright and the rest warn about on every connection.
+For a user with no domain of their own. The agent makes its own certificate authority, signs a certificate for the `[tls] names` with it, and you install the authority on each device; after that your clients trust it with no warning. This is the most work of the three. The alternative is a self-signed certificate, which many clients refuse outright and the rest warn about on every connection.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -532,7 +498,7 @@ For the two loopback providers in [operating.md](operating.md#example-two-federa
 - **JMAP Chat over TLS**, with `[jmap] listen_tls`: the Session is at `https://<name>:<port>/.well-known/jmap`, where `<name>` is a `[tls] names` entry. The Host check takes those names and the listener's own address at that port, and the loopback names too; anything else is `421`. Failed credentials are slowed per source address exactly as IRC's are (see `[irc]` below).
 - **JMAP Chat identity and trust**: the Session advertises `urn:ietf:params:jmap:chat:trust`, whose account capability carries `ownIdentity`. A client sees a ChatContact's `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified` and `devices`, and a Message's `senderDeviceId` and `senderTrust`, only in a request whose `using` names that capability; without it they are left out, and a `ChatContact/set` that names one is refused.
 - **JMAP Chat abuse reports**: `Message/reportAbuse` (draft-atwood-jmap-chat-00, bound to MIMI by draft-atwood-jmap-chat-mimi-00 §Reporting Abuse) takes `messageIds` (received Messages of one Chat and one sender, at most 16), `reason` (`spam`, `abuse`, or `base:detail`), an optional `note` and an optional `reasonCode` (0 to 255). The hub receives one AbuseReport whose note is the `reason`, a line feed and the `note`. The answer's `status` is `accepted`, `refused:notAllowed`, `refused:unverifiedMessage` or `refused`, the last with `hubStatus`, the HTTP status of the hub's answer, when the server gave it. Before this version the method took `reasonCode` alone and answered `responseCode`.
-- **IRC**: connect to the `[irc]` `listen` address, or with TLS to `listen_tls`, and send a credential with SASL or `PASS`. With `[tailnet] identity = true`, a connection from a tailnet node the agent recognises needs no credential at all (see `[tailnet]`). The same holds for a `mimid-irc` program's listeners (below).
+- **IRC**: connect to the `[irc]` `listen` address, or with TLS to `listen_tls`, and send a credential with SASL or `PASS`. The same holds for a `mimid-irc` program's listeners (below).
 
 ## Rooms you are not in: the catalogue
 
@@ -600,17 +566,13 @@ instance = "mimid-irc"
 
 [irc]
 listen = "127.0.0.1:6667"
-listen_tls = "100.64.1.2:6697"
+listen_tls = "192.168.1.2:6697"
 server_name = "mimid.invalid"
 webpush = true
 
 [tls]
 cert = "/etc/ssl/chat/fullchain.pem"
 key = "/etc/ssl/chat/key.pem"
-
-[tailnet]
-identity = false
-recheck_s = 300
 ```
 
 | Key | Type | Default | Meaning |
@@ -621,9 +583,7 @@ recheck_s = 300
 | `credential_file` | path | required | A file holding the credential `mimid-irc` presents to the agent: the agent token (the agent's own `agent-token` file, as above) or an app password. It must not be readable by group or others. It is read once, at start: after a token rotation or a revoked password, start `mimid-irc` again. |
 | `instance` | string, 1 to 64 octets | `"mimid-irc"` | The name `mimid-irc` gives the agent. The agent lets one connection of each instance in; a second `mimid-irc` with the same instance is refused (`busy`) after trying again for 7 seconds, which also covers a restart that reaches the agent before it has seen the old connection go. |
 | `[irc]` | table | the defaults | The keys and defaults of the agent's own [`[irc]`](#irc), so the table can be moved from one file to the other as it is. With `webpush`, the subscriptions and the VAPID key are kept in `irc.sqlite`, not in the agent's database: a phone registered with one IRC server is pushed by that one. |
-| `[tls]` | table | none | `cert` and `key`, PEM files: the certificate of `listen_tls`, needed by it. The agent's own `[tls]` (Tailscale, ACME or local CA) is not shared. |
-| `[tailnet]` | table | off | `identity` (default `false`): ask the agent who a peer is before any credential; the agent's `[tailnet]` decides, so it must be on there too. `recheck_s` (default 300, at least 10): how often an open session's node is asked about again. `tailnet deny` is refused from `mimid-irc`: deny a node from the agent's own `[irc]`, or remove it in the tailnet, and its `mimid-irc` sessions end at the next recheck. |
-
+| `[tls]` | table | none | `cert` and `key`, PEM files: the certificate of `listen_tls`, needed by it. The agent's own `[tls]` (ACME or local CA) is not shared. |
 Clients log in with the agent token or an app password, exactly as with `[irc]`: `mimid-irc` holds no credential table and asks the agent to check each one, so failed logins are slowed per source by the agent.
 
 `REHASH` (and SIGHUP) reads `mimid-irc`'s own file, never the agent's. Every setting in it was taken at start, so a change to any is named as needing a restart; what is put in use is the TLS certificate, read again from the `[tls]` files. A certificate and key that are not a pair (a wrong path, or a renewal that has replaced one file and not yet the other) are refused: at start the program stops with an error naming the key file, and at `REHASH` the certificate in use stays and `irc_certificate_reload_refused` (WARN) is logged. A file that does not parse is `irc_config_reload_refused` (WARN), rate limited like the agent's own. SIGINT and SIGTERM stop it. The log is as the agent's (`RUST_LOG`, `MIMID_LOG_FORMAT`); there is no `[telemetry]`.
@@ -632,11 +592,11 @@ Clients log in with the agent token or an app password, exactly as with `[irc]`:
 
 **Running several.** The agent's in-process `[irc]` and any number of `mimid-irc` programs may run against one agent at once, each with its own `state_dir` and `instance`. They name people and rooms independently, each in its own store: the same room can be `#lobby` on one and `#lobby-x7q2` on another if their names were given in a different order, a query closed on one stays open on the other, and each shows the system notices its own logins have not seen. Give each its own `listen` port.
 
-What `mimid-irc` cannot do that `[irc]` can: show the user's own DID in `WHOIS` (`/msg *mimid identity <your nick>` asks the agent), and add a node to the agent's `tailnet deny` list. The room catalogue's commands work there, but a number from `catalogue` is refused (give the channel or the room URI), and a change of `MODE ±s±i` or a catalogue `JOIN` that the room's policy refuses is answered with a NOTICE or 403 instead of 482 or 473 (bead mimid-ltf0).
+What `mimid-irc` cannot do that `[irc]` can: show the user's own DID in `WHOIS` (`/msg *mimid identity <your nick>` asks the agent). The room catalogue's commands work there, but a number from `catalogue` is refused (give the channel or the room URI), and a change of `MODE ±s±i` or a catalogue `JOIN` that the room's policy refuses is answered with a NOTICE or 403 instead of 482 or 473 (bead mimid-ltf0).
 
 ## Goguma
 
-Goguma (Android and iOS) is the phone client the IRC front end is built for. Run `setup goguma <device>` (above) and add the server in Goguma from the QR code, with the app password it printed. It needs the TLS listener: Goguma offers no password field without TLS and SASL PLAIN. A self-signed or tailnet certificate is fine; Goguma asks once and pins it.
+Goguma (Android and iOS) is the phone client the IRC front end is built for. Run `setup goguma <device>` (above) and add the server in Goguma from the QR code, with the app password it printed. It needs the TLS listener: Goguma offers no password field without TLS and SASL PLAIN. A self-signed or private-CA certificate is fine; Goguma asks once and pins it.
 
 What works:
 
@@ -661,7 +621,7 @@ The push goes to the endpoint the client registered: for Goguma, its own relay (
 
 With `[jmap] webpush = true` (the default) the Session names `urn:ietf:params:jmap:chat:push`, and a JMAP client that names it in `using` can give a `PushSubscription` a `chatPush` (draft-atwood-jmap-chat-push-00). Each new message from someone else that its `chatPush` covers is then pushed as a `ChatMessagePush`, whose encrypted body carries the sender, the Chat and a snippet of the text; a message it leaves out (by `chatPush`, a mute, a block, or because it is your own), and one whose entry does not fit 4096 bytes, is pushed as a `StateChange` naming only the account's Message state. The relay and the push service see the same things as for IRC.
 
-They can count your messages and see when they come. Set `webpush = false` to send nothing; the phone then only learns of messages when Goguma connects. An endpoint must be `https`, or `http` on loopback. A subscription belongs to the credential (app password or agent token) the client logged in with when it registered, and a JMAP client lists and changes only its own credential's. It is dropped when the client unregisters it, the push service answers 404 or 410, or that credential is revoked or replaced; nothing is pushed to it after that. An IRC connection that a tailnet node let in without a credential cannot register (`FAIL WEBPUSH INVALID_PARAMS`). With `mimid-irc`, which keeps its subscriptions in `irc.sqlite`, the agent is asked about each subscription's credential every time `mimid-irc` connects to it, so a credential revoked while `mimid-irc` was stopped or the agent was down has its subscriptions dropped before anything more is pushed. An agent older than `mimid-irc` (one that speaks only version 1 of the front-end protocol) cannot be asked: `mimid-irc` says so once in its log (`frontend_client_old_agent`), and such a revocation is then not noticed: its subscriptions go on being pushed to, as before. On upgrading to this version every subscription is dropped once, because the ones stored before name no credential; clients register again when they next connect (Goguma does at every connection). To see your subscriptions, `/msg *mimid push` (or `push` in the JMAP system Chat) numbers them, oldest first, each with the front end that took it, the app password (or token) that registered it, when, and the push service's host; never the rest of the endpoint, which is what lets anyone push to the device. `push drop <n>` stops pushing to subscription `n` and names the one it dropped, without revoking the password; a client that registers again (Goguma does at every connection) comes back. With `mimid-irc` these list and drop the subscriptions it keeps, naming each password by number. Design: docs/design/agent-frontends.md §7.35.
+They can count your messages and see when they come. Set `webpush = false` to send nothing; the phone then only learns of messages when Goguma connects. An endpoint must be `https`, or `http` on loopback. A subscription belongs to the credential (app password or agent token) the client logged in with when it registered, and a JMAP client lists and changes only its own credential's. It is dropped when the client unregisters it, the push service answers 404 or 410, or that credential is revoked or replaced; nothing is pushed to it after that. With `mimid-irc`, which keeps its subscriptions in `irc.sqlite`, the agent is asked about each subscription's credential every time `mimid-irc` connects to it, so a credential revoked while `mimid-irc` was stopped or the agent was down has its subscriptions dropped before anything more is pushed. An agent older than `mimid-irc` (one that speaks only version 1 of the front-end protocol) cannot be asked: `mimid-irc` says so once in its log (`frontend_client_old_agent`), and such a revocation is then not noticed: its subscriptions go on being pushed to, as before. On upgrading to this version every subscription is dropped once, because the ones stored before name no credential; clients register again when they next connect (Goguma does at every connection). To see your subscriptions, `/msg *mimid push` (or `push` in the JMAP system Chat) numbers them, oldest first, each with the front end that took it, the app password (or token) that registered it, when, and the push service's host; never the rest of the endpoint, which is what lets anyone push to the device. `push drop <n>` stops pushing to subscription `n` and names the one it dropped, without revoking the password; a client that registers again (Goguma does at every connection) comes back. With `mimid-irc` these list and drop the subscriptions it keeps, naming each password by number. Design: docs/design/agent-frontends.md §7.35.
 
 ## Attachment links
 

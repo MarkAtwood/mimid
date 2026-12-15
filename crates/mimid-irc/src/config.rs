@@ -11,17 +11,13 @@
 //!
 //! [irc]                                                 # optional; the defaults
 //! listen = "127.0.0.1:6667"                             # any address allowed
-//! listen_tls = "100.64.1.2:6697"                        # optional; needs [tls]
+//! listen_tls = "192.168.1.2:6697"                        # optional; needs [tls]
 //! server_name = "mimid.invalid"
 //! webpush = true
 //!
 //! [tls]                                                 # needed by listen_tls
 //! cert = "/etc/ssl/chat/fullchain.pem"
 //! key = "/etc/ssl/chat/key.pem"
-//!
-//! [tailnet]                                             # optional; off by default
-//! identity = true                                       # ask the agent who a peer is
-//! recheck_s = 300
 //! ```
 //!
 //! `[irc]` has the keys and defaults of the agent's own `[irc]` table, so
@@ -35,7 +31,6 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use mimid_agent_core::WorldAccess;
 use serde::Deserialize;
@@ -54,12 +49,6 @@ pub const DEFAULT_SERVER_NAME: &str = "mimid.invalid";
 /// The longest `[irc] server_name`: RFC 2812 §1.1's limit on a server's
 /// name, as the agent has it.
 pub const MAX_SERVER_NAME_LEN: usize = 63;
-
-/// The default `[tailnet] recheck_s`, the agent's own default.
-pub const DEFAULT_RECHECK_S: u64 = 300;
-
-/// The least `[tailnet] recheck_s`, the agent's own least.
-pub const MIN_RECHECK_S: u64 = 10;
 
 /// The most octets of the file at `credential_file`: a secret past
 /// [`mimid_frontend::MAX_SECRET_LEN`] is refused at the agent, and a
@@ -95,9 +84,6 @@ pub struct Config {
     /// The TLS listener's certificate.
     #[serde(default)]
     pub tls: Option<TlsTable>,
-    /// Tailnet identity, asked of the agent.
-    #[serde(default)]
-    pub tailnet: TailnetTable,
     /// The file this was read from; `None` for one built in code.
     #[serde(skip)]
     loaded_from: Option<PathBuf>,
@@ -145,38 +131,6 @@ pub struct TlsTable {
     pub key: PathBuf,
 }
 
-/// The `[tailnet]` table.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct TailnetTable {
-    /// Whether a connection is first asked about at the agent
-    /// (`PeerIdentify`), whose `[tailnet]` rules decide.
-    #[serde(default)]
-    pub identity: bool,
-    /// How often an open session's node is asked about again, in
-    /// seconds.
-    #[serde(default = "default_recheck_s")]
-    pub recheck_s: u64,
-}
-
-impl Default for TailnetTable {
-    fn default() -> Self {
-        Self {
-            identity: false,
-            recheck_s: DEFAULT_RECHECK_S,
-        }
-    }
-}
-
-impl TailnetTable {
-    /// [`TailnetTable::recheck_s`] as a duration.
-    #[must_use]
-    pub fn recheck(&self) -> Duration {
-        Duration::from_secs(self.recheck_s)
-    }
-}
-
 fn default_instance() -> String {
     DEFAULT_INSTANCE.to_owned()
 }
@@ -187,10 +141,6 @@ fn default_listen() -> SocketAddr {
 
 fn default_server_name() -> String {
     DEFAULT_SERVER_NAME.to_owned()
-}
-
-fn default_recheck_s() -> u64 {
-    DEFAULT_RECHECK_S
 }
 
 fn yes() -> bool {
@@ -228,9 +178,6 @@ pub enum ConfigError {
     /// `[irc] listen_tls` without `[tls]`.
     #[error("[irc] listen_tls needs [tls]")]
     NoTls,
-    /// `[tailnet] recheck_s` below [`MIN_RECHECK_S`].
-    #[error("[tailnet] recheck_s must be at least {MIN_RECHECK_S}")]
-    Recheck,
 }
 
 impl Config {
@@ -277,9 +224,6 @@ impl Config {
         if self.irc.listen_tls.is_some() && self.tls.is_none() {
             return Err(ConfigError::NoTls);
         }
-        if self.tailnet.recheck_s < MIN_RECHECK_S {
-            return Err(ConfigError::Recheck);
-        }
         Ok(())
     }
 
@@ -325,7 +269,6 @@ impl Config {
         differ("instance", self.instance != running.instance);
         differ("[irc]", self.irc != running.irc);
         differ("[tls]", self.tls != running.tls);
-        differ("[tailnet]", self.tailnet != running.tailnet);
         changed
     }
 }
@@ -358,7 +301,6 @@ mod tests {
         assert_eq!(config.irc.listen.to_string(), "127.0.0.1:6667");
         assert!(config.irc.webpush);
         assert_eq!(config.tls, None);
-        assert!(!config.tailnet.identity);
         assert_eq!(config.loaded_from(), None);
         assert!(!config.allow_world_access_to_state);
         assert_eq!(config.world_access(), WorldAccess::Refuse);
@@ -431,14 +373,6 @@ mod tests {
         assert!(matches!(
             Config::parse(&format!("{LEAST}[irc]\nlisten_tls = \"127.0.0.1:0\"\n")),
             Err(ConfigError::NoTls)
-        ));
-        assert!(Config::parse(&format!("{LEAST}[tailnet]\nrecheck_s = {MIN_RECHECK_S}\n")).is_ok());
-        assert!(matches!(
-            Config::parse(&format!(
-                "{LEAST}[tailnet]\nrecheck_s = {}\n",
-                MIN_RECHECK_S - 1
-            )),
-            Err(ConfigError::Recheck)
         ));
     }
 

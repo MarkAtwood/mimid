@@ -1018,7 +1018,7 @@ agent's `[frontend]` transports serve it:
   `mfe_conn_consumed` with what it took. The certificate is checked by
   libpurple's verifier, so an agent whose `[tls] source` is
   `local-ca` needs its CA (from `/mimid/ca`) added to libpurple's
-  certificate store; one with `acme` or `tailscale` needs nothing
+  certificate store; one with `acme` needs nothing
   (*from memory*, not checked: where libpurple 2 keeps CA certificates,
   and that its Windows build's TLS plugin is NSS). libpurple 3 dropped
   `PurpleSslConnection` for GIO (*from memory*): a `GSocketClient` with

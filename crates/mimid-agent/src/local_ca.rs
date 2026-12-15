@@ -1,6 +1,6 @@
 //! `[tls] source = "local-ca"`: a certificate authority of the agent's
-//! own, for a user with neither a domain nor a tailnet
-//! (docs/design/frontend-auth.md §5.2 rank 4, §6.6; bead mimid-e13m.9).
+//! own, for a user with no domain of their own
+//! (docs/design/frontend-auth.md §5.2 rank 3, §6.6; bead mimid-e13m.9).
 //!
 //! It is the last resort of §5.2's ranking, and the most upsetting path in
 //! that note, because the user installs the CA on every device. What it
@@ -104,10 +104,10 @@ pub const NAMES_FILE: &str = "local-ca.names";
 /// How long the CA lasts. INVENTED.
 pub const CA_VALID_DAYS: i64 = 3650;
 
-/// How long a leaf lasts (§5.2 rank 4). INVENTED.
+/// How long a leaf lasts (§5.2 rank 3). INVENTED.
 pub const LEAF_VALID_DAYS: i64 = 90;
 
-/// How old a leaf file may be before a new leaf is made (§5.2 rank 4).
+/// How old a leaf file may be before a new leaf is made (§5.2 rank 3).
 /// INVENTED.
 pub const RENEW_AFTER_DAYS: u64 = 60;
 
@@ -853,7 +853,7 @@ mod tests {
         chain
     }
 
-    /// Oracle: docs/design/frontend-auth.md §5.2 rank 4: "The CA carries
+    /// Oracle: docs/design/frontend-auth.md §5.2 rank 3: "The CA carries
     /// an X.509 name constraint for exactly those names, so a phone that
     /// trusts it trusts nothing else it might sign."
     ///
@@ -1098,7 +1098,7 @@ mod tests {
         assert!(lacks_exclusions(b"not a certificate", &every_form));
     }
 
-    /// Oracle: §5.2 rank 4: an IP address among the names becomes an
+    /// Oracle: §5.2 rank 3: an IP address among the names becomes an
     /// address subtree and an address SAN, so a listener reached by
     /// address works too.
     #[test]
@@ -1141,7 +1141,7 @@ mod tests {
         assert_ne!(one, two);
     }
 
-    /// Oracle: §5.2 rank 4's renewal, and the limitation this replaced:
+    /// Oracle: §5.2 rank 3's renewal, and the limitation this replaced:
     /// a leaf is judged by its own `notAfter`, so a leaf copied in with a
     /// fresh timestamp is still renewed when it is due. The file-age rule
     /// this had before would have called the last case fresh.

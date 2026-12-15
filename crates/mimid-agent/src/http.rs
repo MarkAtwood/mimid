@@ -2627,7 +2627,7 @@ mod tests {
     /// the names its certificate covers, and the loopback names stay.
     #[test]
     fn configured_names_pass_the_host_check_at_the_tls_port() {
-        let names = ["chat.example.org".to_owned(), "100.64.1.2".to_owned()];
+        let names = ["chat.example.org".to_owned(), "192.168.1.2".to_owned()];
         let check = |host: &str, port| {
             let mut headers = HeaderMap::new();
             headers.append(header::HOST, host.parse().unwrap());
@@ -2636,7 +2636,7 @@ mod tests {
         for good in [
             "chat.example.org:8448",
             "Chat.Example.ORG:8448",
-            "100.64.1.2:8448",
+            "192.168.1.2:8448",
             // The loopback names are still there, so a local client may
             // use the TLS port too.
             "localhost:8448",

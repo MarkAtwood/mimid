@@ -42,7 +42,6 @@ for the agent's own client-provider protocol.
 | `PASS <credential>` | `docs/design/frontend-auth.md` §4.1 | the local token or an app password, checked against SCRAM-SHA-256 verifiers in the store's credential table |
 | SASL `PLAIN` | `ircv3-sasl-3.1.md`, `ircv3-sasl-3.2.md` | the same credentials, as the AUTHENTICATE payload |
 | SASL `SCRAM-SHA-256` | `ircv3-sasl-3.2.md` | the stored verifier, so the credential never crosses the wire |
-| a Tailscale node instead of a credential | `frontend-auth.md` §4.6, decision A7 | tailscaled's identity for the peer, asked once and re-asked every `recheck_s`; IRC only, off by default |
 | `001`–`005`, `422` | Modern "Connection Registration", RFC 2812 §5.1 | the nick is the user URI's local part; `001`'s hostmask is `<local>!<local>@<domain>` of the user URI |
 | the nick a user is given | `names::base_identity` | the user URI's local part and its domain's first label, cut to `NICKLEN` 30 with a 4-character hash suffix on collision; kept in the Person record's `ext["irc"]` |
 
@@ -71,7 +70,7 @@ worse than one absent.
 | `multi-prefix` | `ircv3-multi-prefix.md` | acknowledged; a member has at most one prefix (`@`), so NAMES and WHO already list them all |
 | `sasl` | `ircv3-sasl-3.2.md` | `AUTHENTICATE`, with `sasl=PLAIN,SCRAM-SHA-256` under CAP LS 302 |
 | `server-time` | `ircv3-server-time.md` | every line carries `time=`, the hub's acceptance time for a message |
-| `soju.im/account-required` | soju's own | advertised unless a Tailscale node let the connection in |
+| `soju.im/account-required` | soju's own | always advertised |
 | `soju.im/webpush` | soju's own | `WEBPUSH`, with the VAPID key in ISUPPORT |
 | `standard-replies` | `ircv3-standard-replies.md` | `FAIL`/`WARN` lines; they are sent whether or not this was negotiated |
 | `userhost-in-names` | `ircv3-userhost-in-names.md` | 353 carries each member's `nick!user@host` |
@@ -98,7 +97,7 @@ Never offered, because nothing behind them exists: `away-notify`,
 | `MSGREFTYPES` | `ircv3-chathistory.md` | `timestamp,msgid` |
 | `MONITOR` | `ircv3-monitor.md` | 100 |
 | `CLIENTTAGDENY` | `ircv3-message-tags.md` | `*,-draft/reply,-reply,-draft/react,-draft/unreact`: the client tags this agent acts on, and no others |
-| `draft/ACCOUNTREQUIRED` | `ircv3-account-registration.md` | present unless a Tailscale node let the connection in |
+| `draft/ACCOUNTREQUIRED` | `ircv3-account-registration.md` | always present |
 | `VAPID` | soju's `webpush` | the push public key, with `[irc] webpush` |
 
 ## Verbs
@@ -255,7 +254,7 @@ notified as an empty value (decision `mimid-1wgh.171`).
 What IRC has no verb for reaches `/msg *mimid` (epic `mimid-1wgh.138`):
 `accept`, `allow`, `deny`, `burn`, `call`, `dcc`, `devices`, `expire`,
 `forget-device`, `help`, `identity`, `invites`, `link`, `password`,
-`passwords`, `report`, `rooms`, `sync`, `tailnet`, `unverify`, `verify`,
+`passwords`, `report`, `rooms`, `sync`, `unverify`, `verify`,
 `version`, `whoami`, `xdcc`. The same commands are reachable
 as the raw verb `MIMID`, as `SQUERY *mimid`, and as a CTCP query to
 the nick, answered in framed CTCP replies (§CTCP above).

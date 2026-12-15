@@ -190,24 +190,9 @@
 //!   log file are not read again either, although both are re-read
 //!   elsewhere while the daemon runs (bead mimid-1wgh.140.9). A daemon
 //!   with no `[irc]` reloads on SIGHUP only (bead mimid-1wgh.140.10).
-//! - With `[tailnet] identity = true` an IRC connection from a Tailscale
-//!   node the rules match registers with no credential (the [`tailnet`]
-//!   module; docs/design/frontend-auth.md §4.6, decision A7). Off by
-//!   default, and IRC only: the HTTP endpoint keeps its credential,
-//!   because with no `Authorization` header a request would be
-//!   authorized by where it comes from, and a page in a browser on the
-//!   owner's laptop comes from the laptop. `/msg *mimid tailnet` lists
-//!   the nodes let in with their open sessions, and `tailnet deny
-//!   <node>` refuses one here and closes what it has open; the real
-//!   revocation is removing the node in the tailnet, which ends its
-//!   sessions within `recheck_s`. A denial is undone only by editing
-//!   `tailnet-denied` in the state directory. A tailscaled that does not
-//!   answer holds a new IRC connection up to [`tailnet::WHOIS_TIMEOUT`],
-//!   and a tailnet of some thousands of devices starts only with
-//!   `owners` set.
 //! - With `[tls] source = "acme"` the agent orders a publicly trusted
 //!   certificate over DNS-01 and renews it (the [`acme`] module;
-//!   docs/design/frontend-auth.md §5.2 rank 2). The TXT record is
+//!   docs/design/frontend-auth.md §5.2 rank 1). The TXT record is
 //!   written by a hook of the operator's or by an acme-dns instance. The
 //!   RFC 2136 method §5.2 also names is deliberately not built (bead
 //!   mimid-e13m.8.1, closed 2026-11-24): a hook calling `nsupdate`
@@ -218,7 +203,7 @@
 //!   suggests; and nothing revokes a certificate.
 //! - With `[tls] source = "local-ca"` the agent is its own certificate
 //!   authority (the [`local_ca`] module; docs/design/frontend-auth.md
-//!   §5.2 rank 4, §6.6), name-constrained to the `[tls] names`, and
+//!   §5.2 rank 3, §6.6), name-constrained to the `[tls] names`, and
 //!   serves it for installing at `/mimid/ca` with no credential (decision
 //!   mimid-1wgh.127) — on every listener of the endpoint and, with
 //!   `[tls.local-ca] bootstrap`, in the clear on an address of its own
@@ -326,7 +311,6 @@ mod https;
 pub mod local_ca;
 mod reload;
 pub use reload::log_reloaded;
-pub mod tailnet;
 mod tcp;
 pub mod tls;
 pub mod token;
