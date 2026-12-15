@@ -66,6 +66,10 @@ pub enum Refusal {
     /// mimid-agent-store: a received message the agent will not show the
     /// user, once per message (`sync`). The sender chooses how many.
     AgentMessageDiscarded,
+    /// mimid-agent-store: a problem a sync reported, once per problem
+    /// (`runner`; bead mimid-hehk.158). A room member decides how many,
+    /// by sending what the agent refuses or cannot read.
+    AgentSyncProblem,
     /// mimid-agent-jmap: a push entry that does not fit a push body,
     /// once per entry (`push_deliver`).
     AgentJmapPushTooLarge,
@@ -128,8 +132,9 @@ pub enum Refusal {
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::AgentMessageDiscarded,
+        Self::AgentSyncProblem,
         Self::AgentJmapPushTooLarge,
         Self::LiveStreamFrameRefused,
         Self::FanoutDeliveryRefused,
@@ -152,6 +157,7 @@ impl Refusal {
     pub const fn event(self) -> &'static str {
         match self {
             Self::AgentMessageDiscarded => "agent_message_discarded",
+            Self::AgentSyncProblem => "agent_sync_problem",
             Self::AgentJmapPushTooLarge => "agent_jmap_push_too_large",
             Self::LiveStreamFrameRefused => "live_stream_frame_refused",
             Self::FanoutDeliveryRefused => "fanout_delivery_refused",
