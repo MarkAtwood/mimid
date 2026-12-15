@@ -148,6 +148,11 @@ pub const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
 /// of one word, as files from before the StableID was kept hold, is a
 /// node denied by name alone. INVENTED.
 ///
+/// It is replaced whole (a temporary file synced, then renamed over it),
+/// and any error reading it but its absence stops [`Tailnet::start`], so
+/// a list that cannot be read is never taken for an empty one (bead
+/// mimid-hehk.251).
+///
 /// It is a file rather than a table in `mimid.sqlite`, which §4.6's
 /// wording suggests: it is a short list of names written only by the
 /// running daemon, so it needs no transaction and no schema, and the
@@ -421,7 +426,9 @@ impl Tailnet {
     /// to ask would serve the password rules while the operator believes
     /// otherwise. A whole status longer than [`MAX_STATUS_ANSWER`] is
     /// such an error, whose text says to set `owners`, which is how such
-    /// a tailnet goes on.
+    /// a tailnet goes on. [`TlsError::Read`] if [`DENIED_FILE`] is there
+    /// and cannot be read, since starting without it would let the
+    /// denied nodes in (bead mimid-hehk.251).
     pub async fn start(setting: &TailnetSetting, state_dir: &Path) -> Result<Self, TlsError> {
         // Bead mimid-hehk.146: only the default owner needs the peers'
         // user profiles, so only then is the whole status asked for.
@@ -485,7 +492,7 @@ impl Tailnet {
                     .to_owned(),
             });
         }
-        let denied = read_denied(state_dir);
+        let denied = read_denied(state_dir)?;
         if !denied.is_empty() {
             tracing::info!(
                 name: "agent_tailnet_denied",
@@ -734,11 +741,23 @@ impl mimid_agent_irc::PeerIdentity for Tailnet {
     }
 }
 
-/// The denied nodes from [`DENIED_FILE`]; empty if it cannot be read,
-/// which includes the first start.
-fn read_denied(state_dir: &Path) -> Vec<DeniedNode> {
-    let text = std::fs::read_to_string(state_dir.join(DENIED_FILE)).unwrap_or_default();
-    text.lines()
+/// The denied nodes from [`DENIED_FILE`]; empty if there is none, as at
+/// the first start.
+///
+/// # Errors
+///
+/// [`TlsError::Read`] for any other failure to read it, not UTF-8
+/// included: an unreadable list is not an empty one (bead
+/// mimid-hehk.251).
+fn read_denied(state_dir: &Path) -> Result<Vec<DeniedNode>, TlsError> {
+    let path = state_dir.join(DENIED_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(TlsError::Read { path, source }),
+    };
+    Ok(text
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| match line.split_once(char::is_whitespace) {
@@ -752,14 +771,18 @@ fn read_denied(state_dir: &Path) -> Vec<DeniedNode> {
             },
         })
         .take(MAX_DENIED)
-        .collect()
+        .collect())
 }
 
-/// Writes `nodes` to [`DENIED_FILE`], mode 0600 as the consent file is.
+/// Writes `nodes` to [`DENIED_FILE`], mode 0600 as the consent file is:
+/// to a temporary file beside it, synced, then renamed over it, so a
+/// crash or a full disk leaves the old list or the new one, never a
+/// part of either (bead mimid-hehk.251).
 fn write_denied(state_dir: &Path, nodes: &[DeniedNode]) -> Result<(), TlsError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let path = state_dir.join(DENIED_FILE);
+    let temporary = state_dir.join(format!("{DENIED_FILE}.tmp"));
     let fail = |source| TlsError::Write {
         path: path.clone(),
         source,
@@ -782,9 +805,15 @@ fn write_denied(state_dir: &Path, nodes: &[DeniedNode]) -> Result<(), TlsError> 
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&path)
+        .open(&temporary)
         .map_err(fail)?;
-    file.write_all(text.as_bytes()).map_err(fail)
+    file.write_all(text.as_bytes()).map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    std::fs::rename(&temporary, &path).map_err(fail)?;
+    // The rename is durable once the directory is synced.
+    std::fs::File::open(state_dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(fail)
 }
 
 /// A LocalAPI `GET` whose JSON body is `T`, within `max` octets and
@@ -978,7 +1007,7 @@ mod tests {
         )
         .unwrap();
         let tailnet = rules(TailnetSetting::default(), &["alice@github"], "nSELF");
-        *tailnet.denied.lock().unwrap() = read_denied(dir.path());
+        *tailnet.denied.lock().unwrap() = read_denied(dir.path()).unwrap();
         let owned = |name: &str, id: &str| {
             tailnet.matches(&whois(serde_json::json!({
                 "Node": {"Name": name, "StableID": id},
