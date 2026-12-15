@@ -14,7 +14,8 @@
 //! reads what it is asked for.
 
 use serde_json::{Map, Value};
-use sqlx::{AssertSqlSafe, Column, Row, TypeInfo, ValueRef};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{AssertSqlSafe, Column, ConnectOptions, Connection, Row, TypeInfo, ValueRef};
 
 use super::{Store, StoreError};
 
@@ -226,11 +227,35 @@ impl Store {
     /// it ([`crate::hub::Hub::admin_statement`]) while holding the lock
     /// every hub write holds.
     ///
+    /// The statement runs on a connection of its own whose statement
+    /// logging is off, because the operator may have typed a verifier or
+    /// a key into it: sqlx logs every statement's text at DEBUG and a
+    /// slow one at WARN, and the store's pooled connections keep both
+    /// for the queries the code writes, whose values are bound and not
+    /// logged (bead mimid-hehk.80). The connection is the pool's options,
+    /// opened for this call and closed after it; its transaction is
+    /// `BEGIN IMMEDIATE`, so a write already under way on the pool's
+    /// connection is waited for (the busy timeout) rather than failing
+    /// the statement midway.
+    ///
     /// # Errors
     ///
-    /// [`StoreError`] if the statement cannot be run.
+    /// [`StoreError`] if the statement cannot be run. SQLite's message,
+    /// which the error carries, may quote the statement.
     pub async fn run_statement(&self, statement: &str) -> Result<u64, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let options = (*self.pool.connect_options())
+            .clone()
+            .disable_statement_logging();
+        let mut conn = SqliteConnection::connect_with(&options).await?;
+        let changed = Self::run_on(&mut conn, statement).await;
+        // Closing reports nothing the caller can act on: the statement's
+        // own outcome is what it asked for.
+        let _ = conn.close().await;
+        changed
+    }
+
+    async fn run_on(conn: &mut SqliteConnection, statement: &str) -> Result<u64, StoreError> {
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let (before,): (i64,) = sqlx::query_as("SELECT total_changes()")
             .fetch_one(&mut *tx)
             .await?;

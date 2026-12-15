@@ -1550,3 +1550,61 @@ async fn damaged_attributes_are_a_failure_not_an_empty_profile() {
         );
     }
 }
+
+/// Bead mimid-hehk.80: the statement an operator gives `danger sql` is
+/// never written to the log, at any level, whether it runs or fails.
+///
+/// The capture is at TRACE, so sqlx's own statement events (DEBUG, or
+/// WARN for one over a second) reach it if anything does, and a
+/// statement SQLite refuses for the very token holding the secret shows
+/// whether the refusal's text, which quotes that token, is logged.
+#[tokio::test]
+async fn a_statement_never_reaches_the_log() {
+    let logs = capture_logs();
+    let (_dir, _hub, app) = fixture().await;
+    let secret: [u8; 16] = *b"danger-sql-canry";
+    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let sql = |statement: String| {
+        Request::post("/local/v1/danger/sql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "statement": statement }).to_string(),
+            ))
+            .unwrap()
+    };
+
+    let (status, body) = call(
+        &app,
+        sql(format!("UPDATE client SET user_uri = x'{hex}' WHERE 0")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // A syntax error at the blob literal: SQLite's message quotes it.
+    let (status, body) = call(&app, sql(format!("UPDATE client SET x'{hex}'"))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let text = logs.contents();
+    assert_secret_absent(&text, &secret, "a danger sql statement");
+    assert!(
+        text.contains("local control call failed"),
+        "the failure itself is logged: {text}"
+    );
+    assert!(
+        text.contains("sqlite_code=\"1\""),
+        "by its SQLite code (SQLITE_ERROR): {text}"
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        answer["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with(":internal-error")),
+        "{answer}"
+    );
+    assert!(
+        answer["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("syntax error")),
+        "the operator who typed it is told why: {answer}"
+    );
+}
