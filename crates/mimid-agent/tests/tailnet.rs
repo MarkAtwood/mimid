@@ -633,3 +633,61 @@ async fn a_denied_node_is_found_by_name_and_stays_denied_when_renamed() {
         "renamed, still denied after a restart"
     );
 }
+
+/// Oracle: bead mimid-hehk.251: a deny list that is there and cannot be
+/// read, as a directory or as text that is not UTF-8, stops identity
+/// from starting instead of being read as empty, which would let every
+/// denied node in. An absent list is the first start, and empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_deny_list_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTailscaled::start(dir.path(), status(), Some(alices_phone())).await;
+    let setting = mimid_agent::tailnet::TailnetSetting {
+        identity: true,
+        socket: fake.socket.clone(),
+        ..mimid_agent::tailnet::TailnetSetting::default()
+    };
+    let list = dir.path().join(mimid_agent::tailnet::DENIED_FILE);
+    std::fs::create_dir(&list).unwrap();
+    let refused = mimid_agent::tailnet::Tailnet::start(&setting, dir.path()).await;
+    assert!(refused.is_err(), "a directory: {:?}", refused.map(|_| ()));
+    std::fs::remove_dir(&list).unwrap();
+    std::fs::write(&list, b"nPIXEL pixel-8\xff.tailnet.ts.net\n").unwrap();
+    let refused = mimid_agent::tailnet::Tailnet::start(&setting, dir.path()).await;
+    assert!(refused.is_err(), "not UTF-8: {:?}", refused.map(|_| ()));
+    std::fs::remove_file(&list).unwrap();
+    assert!(tailnet_on(&fake, dir.path()).await.denied().is_empty());
+}
+
+/// Oracle: bead mimid-hehk.251: the deny list is replaced whole through
+/// a temporary file beside it, so a write that fails leaves the list as
+/// it was, and a restart still refuses the node denied before. The
+/// temporary file's name is taken by a directory, so the write fails
+/// before anything reaches the list; an in-place write would have
+/// truncated the list first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_deny_write_keeps_the_old_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut status = status();
+    status["Peer"]["nodekey:laptop"] =
+        json!({"ID": "nLAPTOP", "DNSName": "laptop.tailnet.ts.net."});
+    let fake = FakeTailscaled::start(dir.path(), status, Some(alices_phone())).await;
+    let tailnet = tailnet_on(&fake, dir.path()).await;
+    tailnet.deny("pixel-8").await.unwrap();
+    let list = dir.path().join(mimid_agent::tailnet::DENIED_FILE);
+    let before = std::fs::read(&list).unwrap();
+
+    std::fs::create_dir(
+        dir.path()
+            .join(format!("{}.tmp", mimid_agent::tailnet::DENIED_FILE)),
+    )
+    .unwrap();
+    assert!(tailnet.deny("laptop").await.is_err(), "the write failed");
+    assert_eq!(std::fs::read(&list).unwrap(), before, "the old list stands");
+    assert_eq!(tailnet.denied().len(), 1, "{:?}", tailnet.denied());
+
+    drop(tailnet);
+    let restarted = tailnet_on(&fake, dir.path()).await;
+    let phone = "100.64.1.9:41000".parse().unwrap();
+    assert_eq!(restarted.identify(phone).await, None, "still denied");
+}
