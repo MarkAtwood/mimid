@@ -26,7 +26,7 @@ The log goes to standard output. Environment variables:
 
 | Variable | Values | Default | Meaning |
 |---|---|---|---|
-| `RUST_LOG` | a `tracing` filter, such as `info` or `mimid_agent=debug,info` | `info` | Which log events are written. |
+| `RUST_LOG` | a `tracing` filter, such as `info` or `mimid_agent=debug,info` | `info` | Which log events are written. The WebSocket layer is always capped at `debug`: its TRACE frames carry the live stream's bearer token, so `trace` does not write them. |
 | `MIMID_LOG_FORMAT` | `text` or `json` | `text` (also when unset or empty) | The format of the log on standard output. `json` writes one JSON object per line, with the event's stable name in `event`, and `level`, `target`, `message`, `fields` and `spans`. Any other value stops the agent at startup. |
 
 These are the server's variables and mean the same thing. The text format does not show event names; use `json` if you need them, for example to alert on `agent_sync_failed` or `agent_certificate_expiring`.

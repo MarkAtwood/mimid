@@ -18,7 +18,7 @@ Environment variables:
 
 | Variable | Values | Default | Meaning |
 |---|---|---|---|
-| `RUST_LOG` | a `tracing` filter, such as `info` or `mimid_server=debug,info` | `info` | Which log events are written. |
+| `RUST_LOG` | a `tracing` filter, such as `info` or `mimid_server=debug,info` | `info` | Which log events are written. The WebSocket layer is always capped at `debug`: its TRACE frames carry the live stream's bearer token, so `trace` does not write them. |
 | `MIMID_LOG_FORMAT` | `text` or `json` | `text` (also when unset or empty) | The format of the log on standard output. `json` writes one JSON object per line, with the event's stable name in `event`, and `level`, `target`, `message`, `fields` and `spans`. Any other value stops `mimid` at startup. |
 
 The text format does not show event names; use `json` if you need them, for example to alert on `shutdown_grace_expired` or `welcome_too_large`.
@@ -288,7 +288,7 @@ OpenTelemetry export over OTLP/HTTP with protobuf bodies. Off when the table is 
 | `endpoint` | string | required in the table | The collector's OTLP/HTTP base URL, such as `http://127.0.0.1:4318`. `/v1/traces`, `/v1/logs` and `/v1/metrics` are appended. It is not checked when the file is parsed; an endpoint the exporter cannot use stops `mimid` at startup ("starting telemetry"). |
 | `service_name` | string | `"mimid"` | The `service.name` resource attribute. `service.instance.id` is always this provider's domain. |
 | `traces` | boolean | `true` | Export spans. |
-| `span_level` | string | the log's own filter | The filter the exported spans follow, in `RUST_LOG` syntax (`"debug"`, `"info,mimid_server=debug"`). Set it to send the collector spans the terminal log does not print. A value that is not a filter stops `mimid` at startup ("[telemetry] span_level is not a filter"). It does not affect the log records, which always follow `RUST_LOG`. |
+| `span_level` | string | the log's own filter | The filter the exported spans follow, in `RUST_LOG` syntax (`"debug"`, `"info,mimid_server=debug"`). Set it to send the collector spans the terminal log does not print. A value that is not a filter stops `mimid` at startup ("[telemetry] span_level is not a filter"). It does not affect the log records, which always follow `RUST_LOG`. The WebSocket layer is capped at `debug` here too, so `trace` does not export its TRACE frames, which carry the live stream's bearer token. |
 | `logs` | boolean | `true` | Export the log events that `RUST_LOG` keeps, as log records. |
 | `metrics` | boolean | `true` | Export metrics. |
 | `metrics_interval_secs` | integer, seconds | `60` | How often metrics are exported. |

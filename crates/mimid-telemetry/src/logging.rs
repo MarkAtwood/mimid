@@ -77,6 +77,14 @@ pub const SECRET_BEARING_TARGETS: [&str; 2] = ["tungstenite", "tokio_tungstenite
 /// directive naming a more specific target under one of them (such as
 /// `tungstenite::protocol=trace`) is not overridden, and is the
 /// operator's explicit choice.
+///
+/// Both binaries apply this to `RUST_LOG` before building the text log,
+/// and [`crate::Telemetry::layers`] applies it again to the directives it
+/// is given for the exported spans and log records. The second
+/// application is what keeps a `span_level` of `trace` from exporting
+/// the `ClientHello` frame, so a caller that passes an uncapped `RUST_LOG`
+/// cannot bypass it either; applying it twice is harmless, since the
+/// later cap is the same one.
 #[must_use]
 pub fn cap_secret_bearing(directives: &str) -> String {
     let mut capped = directives.trim().trim_end_matches(',').to_owned();

@@ -24,6 +24,13 @@
 //! filter says `info`. The log records keep following `RUST_LOG`, because
 //! asking for verbose traces is not asking for verbose logs.
 //!
+//! Both directive sets are capped at DEBUG for the WebSocket layer
+//! ([`crate::logging::cap_secret_bearing`]). tungstenite writes whole
+//! frames at TRACE, and the live stream's `ClientHello` carries the
+//! bearer token, so neither `RUST_LOG` nor `[telemetry] span_level` may
+//! turn that back on for the collector. The cap is here, not only in the
+//! binaries' `main`, so a caller cannot forget it.
+//!
 //! **Metrics** are the global meter provider's: [`Telemetry::new`] sets
 //! it, so instruments a binary builds are no-ops until telemetry is
 //! configured, and a binary that builds none exports no metrics. The one
@@ -94,6 +101,10 @@ pub struct TelemetryConfig {
     /// operator who configures a collector wants it anyway
     /// (decision mimid-1wgh.46.20.1.2). This asks for the spans without
     /// the log lines.
+    ///
+    /// The WebSocket layer's targets are capped at DEBUG whatever this
+    /// says, as the text log's are: its TRACE frames carry the live
+    /// stream's bearer token ([`crate::logging::cap_secret_bearing`]).
     #[serde(default)]
     pub span_level: Option<String>,
     /// How often metrics are exported, in seconds.
@@ -290,11 +301,24 @@ impl Telemetry {
     /// The spans follow `span_level` when it is set and `log_directives`
     /// otherwise. The log records always follow `log_directives`, and
     /// additionally only mimid's own targets, as `exported` decides.
+    ///
+    /// Both sets are capped at DEBUG for the WebSocket layer here
+    /// ([`crate::logging::cap_secret_bearing`]), so no caller can pass a
+    /// `RUST_LOG` or `span_level` that exports its TRACE frames, which
+    /// carry the live stream's bearer token.
     pub fn layers<S>(&self, log_directives: &str) -> impl Layer<S> + Send + Sync + 'static
     where
         S: Subscriber + for<'a> LookupSpan<'a> + Send + Sync,
     {
-        let span_directives = self.span_level.as_deref().unwrap_or(log_directives);
+        // Capped here rather than in each binary's `main`, so a caller
+        // cannot forget it: the span directives are the collector's copy
+        // of the log's, and the OpenTelemetry layer records an event
+        // inside an open span as a span event (bead mimid-hehk.173).
+        let log_directives = crate::logging::cap_secret_bearing(log_directives);
+        let span_directives = match self.span_level.as_deref() {
+            Some(span_level) => crate::logging::cap_secret_bearing(span_level),
+            None => log_directives.clone(),
+        };
         let traces = self.tracer.as_ref().map(|provider| {
             tracing_opentelemetry::layer()
                 .with_tracer(provider.tracer("mimid"))
