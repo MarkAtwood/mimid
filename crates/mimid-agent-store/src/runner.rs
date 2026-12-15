@@ -819,11 +819,13 @@ fn log_report(report: &SyncReport) {
     }
     for problem in &report.problems {
         // One line per window, however many a sender causes (bead
-        // mimid-hehk.158); the user's notice has every one.
+        // mimid-hehk.158); the user's notice has every one. Recorded as
+        // `&str`, which the text format writes quoted and escaped, as the
+        // problem may carry a sender's text (bead mimid-hehk.168).
         if let Some(suppressed) = Refusal::AgentSyncProblem.count() {
             tracing::warn!(
                 name: "agent_sync_problem",
-                problem = %problem,
+                problem = problem.as_str(),
                 suppressed,
                 "the agent reported a problem"
             );
@@ -903,5 +905,17 @@ mod tests {
             "{log}"
         );
         assert_eq!(Refusal::AgentSyncProblem.total() - before, 10_000);
+    }
+
+    /// Bead mimid-hehk.168: a problem carrying a sender's newline and
+    /// terminal escape stays one line, with neither written raw. As
+    /// above, the first `agent_sync_problem` of its process.
+    #[test]
+    fn a_sync_problem_cannot_forge_log_lines() {
+        let forged = "x\n2026-12-14T00:00:00Z  INFO agent_login: forged\u{1b}[2J".to_owned();
+        let log = text_log(&problems(vec![forged]));
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(!log.contains('\u{1b}'), "{log}");
+        assert!(log.contains(r"x\n2026"), "{log}");
     }
 }
