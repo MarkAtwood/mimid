@@ -7,8 +7,12 @@
 //!   as a whole; `CAP LS` or `CAP REQ` before registration holds it until
 //!   `CAP END`. The CAP target is `*` until registered, then the nick.
 //! - Registration ends once NICK and USER came and CAP is not being
-//!   negotiated. The last PASS must have been the local token, or the
-//!   client gets 464 and `ERROR`, and the connection closes.
+//!   negotiated. The last PASS must have been a credential the nick may
+//!   use, or the client gets 464 and `ERROR`, and the connection closes.
+//!   PASS is not checked when it arrives: its parameter is kept, the
+//!   last one is checked once at the end of registration, and a client
+//!   that leaves before then has a wrong PASS counted, slowed and logged
+//!   at close (bead mimid-hehk.162).
 //! - The burst: 001 (`Welcome to the mimid IRC Network nick!user@host`,
 //!   to the user's own nick), a NICK change from the client's nick if it
 //!   differs, 002 to 004, 005 ([`isupport`]), 900 with the user URI, 422.
@@ -191,6 +195,25 @@ pub(crate) struct Registration {
     pub(crate) place: Option<mimid_agent_store::connections::ConnectionGuard>,
 }
 
+/// The last `PASS` before registration ends (bead mimid-hehk.162): its
+/// parameter, kept only so it can be checked once, and the user name it
+/// carries, under which a failure is counted. The parameter is a
+/// credential: no `Debug`, and never logged.
+struct Pass {
+    /// Taken by the one check; `None` once it has been made, so PASS
+    /// lines pipelined before registration ends cost one derivation,
+    /// not one each.
+    parameter: Option<String>,
+    /// The user the parameter named
+    /// ([`mimid_agent_store::credentials::login_name`]), kept apart from
+    /// [`Unregistered::login_name`], which a later SASL attempt sets for
+    /// its own failures.
+    name: Option<String>,
+    /// What the one check found: `None` until it is made, and for a
+    /// wrong credential.
+    login: Option<Login>,
+}
+
 /// A connection before registration ends, in the [`Lobby`]: it holds no
 /// user's store until a login binds it to one (`user`, set only by
 /// [`Unregistered::attach`] and [`Unregistered::attach_only`] from
@@ -209,18 +232,24 @@ pub(crate) struct Unregistered {
     /// The client is past `CAP LS` or `CAP REQ` and has not sent `CAP
     /// END`.
     cap_negotiating: bool,
-    /// What the last PASS logged in as: `None` before any, `Some(None)`
-    /// for a wrong one.
-    pass: Option<Option<Login>>,
+    /// The last PASS, checked once ([`Unregistered::check_pass`]), with the
+    /// name a failure of it is counted under (bead mimid-hehk.162).
+    pass: Option<Pass>,
+    /// Whether a failed PASS has been counted, so `try_register` and the
+    /// close path count it once.
+    pass_failure_accounted: bool,
     /// Where an AUTHENTICATE exchange stands.
     pub(crate) sasl: crate::sasl::Sasl,
     /// What SASL logged in as, before registration ends.
     pub(crate) sasl_login: Option<Login>,
     /// Whether a SASL exchange failed: then PASS is not looked at.
     pub(crate) sasl_failures: bool,
-    /// The user the last login attempt named (the `<name>` of its app
-    /// password, PLAIN's authcid, SCRAM's username), for the limiter's
-    /// count per name (docs/design/multi-user-agent.md §4). Never logged.
+    /// The user the last SASL attempt named (PLAIN's authcid, SCRAM's
+    /// username), with the last PASS's name as the fallback before one,
+    /// for the limiter's count of a SASL failure
+    /// (docs/design/multi-user-agent.md §4). A PASS failure is counted
+    /// under [`Pass::name`] instead, so a later SCRAM username cannot
+    /// take it over. Never logged.
     pub(crate) login_name: Option<String>,
     /// The connection's place under the caps on connections not logged
     /// in; dropped at login.
@@ -301,6 +330,7 @@ impl Unregistered {
             caps: Caps::default(),
             cap_negotiating: false,
             pass: None,
+            pass_failure_accounted: false,
             sasl: crate::sasl::Sasl::Idle,
             sasl_login: None,
             sasl_failures: false,
@@ -382,17 +412,25 @@ impl Unregistered {
             "AUTHENTICATE" => self.authenticate(line.param(0)).await,
             "PASS" => match line.param(0) {
                 Some(pass) => {
-                    self.login_name = mimid_agent_store::credentials::login_name(pass.as_bytes())
+                    // Kept, not checked: the check is one derivation, and
+                    // a client may pipeline many PASS lines. The last one
+                    // is checked once in `try_register`, or at close if
+                    // registration never ends (bead mimid-hehk.162).
+                    let name = mimid_agent_store::credentials::login_name(pass.as_bytes())
                         .map(str::to_owned);
                     // The nick is the username, checked when registration
                     // ends (`try_register`), since it may come after.
-                    let login = self
-                        .lobby
-                        .credentials
-                        .check_plain(pass.as_bytes(), None)
-                        .await
-                        .filter(|login| self.routes.route(login).is_some());
-                    self.pass = Some(login);
+                    // `login_name` stays the SASL failure name as before,
+                    // with this as its fallback; a PASS failure is counted
+                    // under `name`, which a later SCRAM username cannot
+                    // overwrite.
+                    self.login_name = name.clone();
+                    self.pass = Some(Pass {
+                        parameter: Some(pass.to_owned()),
+                        name,
+                        login: None,
+                    });
+                    self.pass_failure_accounted = false;
                 }
                 None => self.numeric("461", &["PASS", "Not enough parameters"]),
             },
@@ -444,13 +482,23 @@ impl Unregistered {
     }
 
     /// Counts a failed login and waits the limiter's delay before the
-    /// answer (§7.1); logs it (§7.2).
+    /// answer (§7.1); logs it (§7.2). The name is the one the SASL
+    /// attempt carried.
     pub(crate) async fn login_failed(&mut self, mechanism: &str, reason: &str) {
+        let name = self.login_name.clone();
+        self.login_failed_named(mechanism, reason, name.as_deref())
+            .await;
+    }
+
+    /// [`Unregistered::login_failed`] under `name`, for a PASS failure:
+    /// the name its PASS carried, not a later SASL attempt's
+    /// (bead mimid-hehk.162).
+    async fn login_failed_named(&mut self, mechanism: &str, reason: &str, name: Option<&str>) {
         let failure = self
             .lobby
             .credentials
             .limiter()
-            .failed(self.peer.ip(), self.login_name.as_deref());
+            .failed(self.peer.ip(), name);
         if failure.slowing_starts {
             tracing::warn!(
                 name: "agent_login_slowed",
@@ -487,6 +535,56 @@ impl Unregistered {
         }
     }
 
+    /// Checks the last PASS once, if it has not been: the one PBKDF2
+    /// derivation is made on the first call and its result kept. `None`
+    /// for no PASS, or a wrong one.
+    async fn check_pass(&mut self) -> Option<Login> {
+        let presented = self.pass.as_mut().and_then(|pass| pass.parameter.take());
+        if let Some(presented) = presented {
+            let login = self
+                .lobby
+                .credentials
+                .check_plain(presented.as_bytes(), None)
+                .await
+                .filter(|login| self.routes.route(login).is_some());
+            if let Some(pass) = self.pass.as_mut() {
+                pass.login = login;
+            }
+        }
+        self.pass.as_ref().and_then(|pass| pass.login.clone())
+    }
+
+    /// Counts the last PASS's failure once, under the name that PASS
+    /// carried (bead mimid-hehk.162).
+    async fn pass_failed(&mut self, reason: &str) {
+        if self.pass_failure_accounted {
+            return;
+        }
+        self.pass_failure_accounted = true;
+        let name = self.pass.as_ref().and_then(|pass| pass.name.clone());
+        self.login_failed_named("PASS", reason, name.as_deref())
+            .await;
+    }
+
+    /// Accounts for a PASS that never reached `try_register`, when the
+    /// connection closes: a wrong one is counted, slowed and logged once,
+    /// under the name the PASS carried (bead mimid-hehk.162). Nothing once
+    /// registered, when SASL decided, when no PASS came, or when the
+    /// failure was already counted.
+    pub(crate) async fn finish(&mut self) {
+        if self.registration.is_some()
+            || self.pass_failure_accounted
+            || self.sasl_login.is_some()
+            || self.sasl_failures
+            || self.pass.is_none()
+        {
+            return;
+        }
+        if self.check_pass().await.is_none() {
+            self.pass_failed("no-such-credential").await;
+        }
+    }
+
     /// Ends registration if it can: NICK and USER came, CAP is not being
     /// negotiated and no SASL exchange is under way. The login is SASL's
     /// if it succeeded; else, unless a SASL exchange failed, the PASS's
@@ -507,17 +605,19 @@ impl Unregistered {
             return;
         }
         // SASL's login was logged when it succeeded (`sasl_succeeded`);
-        // PASS's is logged below, once attached.
-        let (login, by_pass) = match (
-            self.sasl_login.clone(),
-            self.sasl_failures,
-            self.pass.clone(),
-        ) {
+        // PASS's is logged below, once attached. SASL decides, so PASS is
+        // not even checked when a SASL outcome is in.
+        let pass = if self.sasl_login.is_none() && !self.sasl_failures {
+            self.check_pass().await
+        } else {
+            None
+        };
+        let (login, by_pass) = match (self.sasl_login.clone(), self.sasl_failures, pass) {
             (Some(login), _, _) => (Some(login), false),
             // docs/design/multi-user-agent.md §4: the nick that comes
             // with PASS is a username, and with an app password must be
             // its user's name. The agent token names no user.
-            (None, false, Some(Some(login)))
+            (None, false, Some(login))
                 if self.routes.route(&login).is_some_and(|user| {
                     login.is_operator()
                         || self
@@ -533,7 +633,7 @@ impl Unregistered {
         let Some(login) = login else {
             let nothing = self.pass.is_none() && !self.sasl_failures;
             if self.pass.is_some() && !self.sasl_failures {
-                self.login_failed("PASS", "no-such-credential").await;
+                self.pass_failed("no-such-credential").await;
             }
             if nothing && self.caps.sasl {
                 self.send_raw(
@@ -550,8 +650,11 @@ impl Unregistered {
             // since is refused as a wrong password is, and logged as a
             // failure: a PASS login is logged only past this point
             // (§7.2).
-            let mechanism = if by_pass { "PASS" } else { "SASL" };
-            self.login_failed(mechanism, "user-not-served").await;
+            if by_pass {
+                self.pass_failed("user-not-served").await;
+            } else {
+                self.login_failed("SASL", "user-not-served").await;
+            }
             self.numeric("464", &["Password incorrect"]);
             self.close("Bad password");
             return;
@@ -908,7 +1011,276 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use mimid_agent_store::api::{ApiFuture, Authenticator, ScramExchange};
+    use mimid_agent_store::credentials::limits::Limiter;
+    use mimid_agent_store::credentials::scram::ScramError;
+    use mimid_agent_store::credentials::{CredentialId, Login};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+
+    /// An [`Authenticator`] that answers every plain check with "no such
+    /// credential" and counts the calls, so a test can see how many
+    /// PBKDF2 derivations a connection's PASS lines caused.
+    struct FakeAuth {
+        checks: AtomicUsize,
+        presented: std::sync::Mutex<Vec<Vec<u8>>>,
+        limiter: Arc<Limiter>,
+    }
+
+    impl FakeAuth {
+        fn new() -> Self {
+            Self {
+                checks: AtomicUsize::new(0),
+                presented: std::sync::Mutex::new(Vec::new()),
+                limiter: Arc::new(Limiter::new()),
+            }
+        }
+
+        fn checks(&self) -> usize {
+            self.checks.load(Ordering::SeqCst)
+        }
+
+        fn presented(&self) -> Vec<Vec<u8>> {
+            self.presented
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Authenticator for FakeAuth {
+        fn check_plain<'a>(
+            &'a self,
+            presented: &'a [u8],
+            _username: Option<&'a [u8]>,
+        ) -> ApiFuture<'a, Option<Login>> {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            self.presented
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(presented.to_vec());
+            Box::pin(std::future::ready(None))
+        }
+
+        fn scram_start<'a>(
+            &'a self,
+            _client_first: &'a [u8],
+        ) -> ApiFuture<'a, Result<ScramExchange, ScramError>> {
+            Box::pin(std::future::ready(Ok(ScramExchange::new(
+                "r=fake-nonce,s=AA==,i=4096".to_owned(),
+                (),
+            ))))
+        }
+
+        fn scram_finish<'a>(
+            &'a self,
+            _exchange: &'a ScramExchange,
+            _client_final: &'a [u8],
+        ) -> ApiFuture<'a, Result<(Login, String), ScramError>> {
+            Box::pin(std::future::ready(Err(ScramError::Malformed)))
+        }
+
+        fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+            tokio::sync::watch::channel(0).1
+        }
+
+        fn is_active(&self, _id: CredentialId) -> bool {
+            true
+        }
+
+        fn note_used(&self, _id: CredentialId, _by: &str) {}
+
+        fn first_use(&self, _id: CredentialId) -> bool {
+            true
+        }
+
+        fn limiter(&self) -> &Arc<Limiter> {
+            &self.limiter
+        }
+    }
+
+    /// Counts the `agent_login_failed` events a connection's failure
+    /// logs, through the subscriber of the test's own thread.
+    #[derive(Clone, Default)]
+    struct FailedEvents(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for FailedEvents {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().name() == "agent_login_failed" {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn options() -> crate::IrcOptions {
+        let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+        options.ping_after = std::time::Duration::from_secs(3600);
+        options.pong_within = std::time::Duration::from_secs(3600);
+        options
+    }
+
+    fn peer() -> SocketAddr {
+        "127.0.0.1:6667".parse().unwrap()
+    }
+
+    /// An unregistered connection with no user behind its routes, so
+    /// every credential the fake is given is a wrong one.
+    fn unregistered(auth: &Arc<FakeAuth>) -> Unregistered {
+        let lobby = Arc::new(Lobby::new(&options(), Arc::clone(auth) as _, None));
+        let routes = Arc::new(Routes::new(lobby, Vec::new()));
+        let place = auth.limiter.admit(peer().ip()).unwrap();
+        Unregistered::new(routes, peer(), place)
+    }
+
+    /// A line to an unregistered connection, as `conn::run` hands it
+    /// over (without CR-LF).
+    async fn line(pre: &mut Unregistered, line: &str) {
+        pre.on_line(line.as_bytes()).await;
+    }
+
+    /// The probe number at which `name` starts being slowed, with each
+    /// probe from a source of its own, so the per-source count cannot
+    /// hide the per-name one. A failure already counted under `name`
+    /// makes it the tenth probe, none the eleventh.
+    fn name_slowed_at(limiter: &Limiter, name: &str) -> Option<u32> {
+        for i in 1..=12u32 {
+            let ip = format!("127.0.0.{}", i + 1).parse().unwrap();
+            if limiter.failed(ip, Some(name)).name_slowing_starts {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Serves one connection over a pipe, handing it `input`, and waits
+    /// for it to end.
+    async fn served(auth: Arc<FakeAuth>, input: &[u8]) -> Arc<FakeAuth> {
+        let lobby = Arc::new(Lobby::new(&options(), Arc::clone(&auth) as _, None));
+        let routes = Arc::new(Routes::new(lobby, Vec::new()));
+        let (client, server) = tokio::io::duplex(4096);
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(crate::conn::run(routes, server, peer(), stopped));
+        let mut client = client;
+        client.write_all(input).await.unwrap();
+        client.flush().await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        task.await.unwrap();
+        auth
+    }
+
+    /// Bead mimid-hehk.162: every PASS used to run `check_plain` at once,
+    /// one PBKDF2 derivation each, although only the last result is kept.
+    /// The last one is checked once, when registration ends.
+    #[tokio::test(start_paused = true)]
+    async fn many_pass_lines_cause_one_credential_check() {
+        let auth = Arc::new(FakeAuth::new());
+        let mut pre = unregistered(&auth);
+        for i in 0..20 {
+            line(&mut pre, &format!("PASS victim.guess{i}")).await;
+        }
+        line(&mut pre, "NICK visitor").await;
+        line(&mut pre, "USER visitor 0 * :a visitor").await;
+        assert_eq!(auth.checks(), 1, "one derivation, not one per PASS");
+        assert_eq!(
+            auth.presented(),
+            [b"victim.guess19".to_vec()],
+            "the last PASS is the one checked"
+        );
+        assert!(pre.closing, "a wrong credential is refused");
+    }
+
+    /// Bead mimid-hehk.162: a client that sends a wrong PASS and quits
+    /// without ever reaching registration still has that one failed
+    /// attempt counted, slowed and logged.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_never_reaches_registration_is_counted_at_close() {
+        let events = FailedEvents::default();
+        let _capture = tracing::subscriber::set_default(events.clone());
+        let auth = Arc::new(FakeAuth::new());
+        let limiter = Arc::clone(&auth.limiter);
+        let auth = served(auth, b"PASS victim.guess\r\nQUIT\r\n").await;
+        assert_eq!(auth.checks(), 1, "the one PASS is checked once");
+        assert_eq!(
+            name_slowed_at(&limiter, "victim"),
+            Some(10),
+            "the failed attempt is counted once, under the name PASS carried"
+        );
+        assert_eq!(events.0.load(Ordering::SeqCst), 1, "logged once");
+    }
+
+    /// Bead mimid-hehk.162: `AUTHENTICATE *` leaves no SASL failure, so
+    /// the PASS failure is counted under the name the PASS carried, not
+    /// the SCRAM username that came after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_failure_is_counted_under_the_name_pass_carries() {
+        use base64::Engine;
+
+        let auth = Arc::new(FakeAuth::new());
+        let limiter = Arc::clone(&auth.limiter);
+        let mut pre = unregistered(&auth);
+        line(&mut pre, "PASS victim.guess").await;
+        line(&mut pre, "AUTHENTICATE SCRAM-SHA-256").await;
+        let first =
+            base64::engine::general_purpose::STANDARD.encode(b"n,,n=other,r=clientnonce0123456789");
+        line(&mut pre, &format!("AUTHENTICATE {first}")).await;
+        line(&mut pre, "AUTHENTICATE *").await;
+        line(&mut pre, "NICK visitor").await;
+        line(&mut pre, "USER visitor 0 * :a visitor").await;
+        assert!(pre.closing, "the wrong PASS is refused");
+        assert_eq!(auth.checks(), 1, "one derivation for the PASS");
+        assert_eq!(
+            name_slowed_at(&limiter, "victim"),
+            Some(10),
+            "counted under the name PASS carried"
+        );
+        assert_eq!(
+            name_slowed_at(&limiter, "other"),
+            Some(11),
+            "not under the later SCRAM username"
+        );
+    }
+
+    /// Bead mimid-hehk.162: the failure a registration attempt counts is
+    /// not counted again when the connection closes.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_registration_is_counted_once() {
+        let events = FailedEvents::default();
+        let _capture = tracing::subscriber::set_default(events.clone());
+        let auth = Arc::new(FakeAuth::new());
+        let limiter = Arc::clone(&auth.limiter);
+        let auth = served(
+            auth,
+            b"PASS victim.guess\r\nNICK visitor\r\nUSER visitor 0 * :a visitor\r\n",
+        )
+        .await;
+        assert_eq!(auth.checks(), 1, "the one PASS is checked once");
+        assert_eq!(
+            name_slowed_at(&limiter, "victim"),
+            Some(10),
+            "counted once, not once at registration and again at close"
+        );
+        assert_eq!(events.0.load(Ordering::SeqCst), 1, "logged once");
+    }
 
     /// Oracles: the capability name each of
     /// ~/PROJECT/IETF/specs/ircv3-*.md gives at "capability negotiation

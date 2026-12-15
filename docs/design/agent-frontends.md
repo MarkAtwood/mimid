@@ -1234,7 +1234,10 @@ src/webpush.rs   soju.im/webpush (§7.35)
   `ERROR :Closing Link`, and the connection closes. Before registration
   only CAP, AUTHENTICATE, PASS, NICK, USER, PING, PONG and QUIT are read
   (crates/mimid-agent-irc/src/register.rs:99-101). A first line that looks
-  like HTTP (`GET `, `POST `) closes the connection.
+  like HTTP (`GET `, `POST `) closes the connection. The last PASS is
+  checked once, at the end of registration or at close if the client
+  leaves before then, and a failure is counted under the name that PASS
+  carried, not one a later SCRAM attempt named (bead mimid-hehk.162).
 - The PASS line is never logged. The `no_token_in_logs.rs` canary gains an
   IRC connection.
 - `PASS` is kept alongside SASL, because every client has a server

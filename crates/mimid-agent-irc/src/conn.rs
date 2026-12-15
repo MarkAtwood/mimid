@@ -989,7 +989,11 @@ pub(crate) async fn run<S>(
         }
     };
     // The connection leaves the limiter's count of connections not
-    // logged in before its peer sees the end.
+    // logged in before its peer sees the end. A PASS that never reached
+    // registration is accounted for first (bead mimid-hehk.162).
+    if registration.is_none() {
+        pre.finish().await;
+    }
     drop(pre);
     let Some(registration) = registration else {
         let _ = write.shutdown().await;

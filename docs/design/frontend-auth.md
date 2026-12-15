@@ -641,7 +641,10 @@ credential on the wire, and SASL SCRAM-SHA-256 is what avoids that.
   the nick sent with it must be the user's name (§3.5). If both
   PASS and SASL arrive, SASL decides and PASS is ignored, as soju does;
   a wrong PASS with a good SASL is not an error, since irc-framework
-  sends the same secret twice.
+  sends the same secret twice. The last PASS is checked once, at the end
+  of registration or at close if the client leaves before then, and a
+  failure is counted under the name that PASS carried, not one a later
+  SCRAM attempt named (bead mimid-hehk.162).
 - With neither before registration ends: `FAIL * ACCOUNT_REQUIRED` if
   the client enabled `sasl`, else 464, then `ERROR` and close (as soju,
   §2.1).
