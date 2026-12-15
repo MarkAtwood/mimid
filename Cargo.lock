@@ -2835,6 +2835,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "ulid 3.0.0",
  "unicode-normalization",
  "unicode-properties",

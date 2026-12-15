@@ -58,6 +58,11 @@
 //!   once, as one notice ([`crate::reachability`]); an
 //!   embedder that must act on a failure otherwise (close the account)
 //!   installs an [`AfterSync`] hook.
+//! - A sync's problems are logged as `agent_sync_problem` at most once
+//!   per [`mimid_telemetry::refusals::WINDOW`], whatever room or kind
+//!   they are (bead mimid-hehk.158): a member flooding one room hides,
+//!   in the log for that window, another room's problem. The user's
+//!   notice and `mimid.refusals` have every one.
 //! - A hook runs inside the sync loop, which waits for it: one that
 //!   blocks holds the next sync up.
 //! - Nothing here watches the state lock or takes an account over; that
@@ -79,6 +84,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mimid_agent_core::{Agent, AgentError, Notice};
+use mimid_telemetry::refusals::Refusal;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
@@ -812,7 +818,16 @@ fn log_report(report: &SyncReport) {
         tracing::info!(name: "agent_room_joined", room_id = %room, "joined a room");
     }
     for problem in &report.problems {
-        tracing::warn!(name: "agent_sync_problem", problem = %problem, "the agent reported a problem");
+        // One line per window, however many a sender causes (bead
+        // mimid-hehk.158); the user's notice has every one.
+        if let Some(suppressed) = Refusal::AgentSyncProblem.count() {
+            tracing::warn!(
+                name: "agent_sync_problem",
+                problem = %problem,
+                suppressed,
+                "the agent reported a problem"
+            );
+        }
     }
     tracing::debug!(
         messages = report.messages,
@@ -820,4 +835,73 @@ fn log_report(report: &SyncReport) {
         skipped = ?report.skipped,
         "sync done"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::*;
+
+    /// The text log `log_report` writes for `report`, through the format
+    /// the binaries use when `[log] format` is text.
+    fn text_log(report: &SyncReport) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                // A test's buffer: a panic mid-write leaves nothing to
+                // keep consistent.
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_report(report));
+        let bytes = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn problems(problems: Vec<String>) -> SyncReport {
+        SyncReport {
+            problems,
+            ..SyncReport::default()
+        }
+    }
+
+    /// Bead mimid-hehk.158: ten thousand problems in one report, as a
+    /// room member sending ten thousand refused messages causes, write
+    /// one line, and every one is counted. The window is process-wide,
+    /// so this must be the first `agent_sync_problem` of its process, as
+    /// nextest runs it.
+    #[test]
+    fn sync_problems_are_rate_limited() {
+        let before = Refusal::AgentSyncProblem.total();
+        let log = text_log(&problems(
+            (0..10_000).map(|n| format!("problem {n}")).collect(),
+        ));
+        // The text format does not write the event's name.
+        assert_eq!(
+            log.matches("the agent reported a problem").count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(Refusal::AgentSyncProblem.total() - before, 10_000);
+    }
 }
