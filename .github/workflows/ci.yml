@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -48,7 +51,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           for d in tools/interop/{chat,seed,didwebvh-controller,haven/probe,haven/live/driver,haven/latency/alice,haven/room-policy,haven/unicode}; do
-            cargo check --manifest-path "$d/Cargo.toml" --all-targets
+            cargo check --locked --manifest-path "$d/Cargo.toml" --all-targets
           done
         shell: bash -e {0}
 
