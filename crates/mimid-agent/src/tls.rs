@@ -6,7 +6,9 @@
 //! - `source = "files"`: a PEM certificate chain and key the user already
 //!   has (`[tls.files] cert`, `key`), from certbot, Caddy, a homelab CA or
 //!   a timer of their own. The files are read at start and again whenever
-//!   either changes ([`RELOAD_FILES_EVERY`]).
+//!   either changes ([`RELOAD_FILES_EVERY`]). A read that failed is tried
+//!   again at the next tick even when neither time moved, since a chown or
+//!   chmod after the copy moves neither (bead mimid-hehk.166).
 //! - `source = "local-ca"`: a name-constrained certificate authority of
 //!   the agent's own, which the user installs on each device (the
 //!   [`crate::local_ca`] module; §5.2 rank 3, §6.6).
@@ -601,7 +603,8 @@ impl Tls {
     /// Looks for a new certificate until `stop` is true: the files when
     /// they change, and the local CA and the ACME authority every
     /// [`RELOAD_EVERY`]. A failure is logged and the certificate in use
-    /// kept. A failed ACME order is tried again
+    /// kept; for files it is tried again at the next tick whether or not
+    /// their times moved. A failed ACME order is tried again
     /// [`crate::acme::RETRY_AFTER`] later, as is one that failed at
     /// [`Tls::start`] (bead mimid-hehk.98); each further failure in a row
     /// doubles the wait up to a day, and a success resets it
@@ -659,8 +662,15 @@ impl Tls {
                     if now == seen {
                         continue;
                     }
-                    seen = now;
-                    load_files(files)
+                    let loaded = load_files(files);
+                    // Only a read that worked is remembered: chown and
+                    // chmod move no modification time, so the next tick
+                    // would otherwise skip the repaired files for ever
+                    // (bead mimid-hehk.166).
+                    if loaded.is_ok() {
+                        seen = now;
+                    }
+                    loaded
                 }
                 (TlsSource::Files, None) => continue,
                 // `ensure` makes a new leaf once the old one is past
@@ -1067,6 +1077,85 @@ mod reload_tests {
         // the pair was changed between them.
         assert!(tls.certificates.not_after().is_some(), "one is in use");
         assert!(before.is_some(), "one was in use before");
+    }
+
+    /// Oracle: bead mimid-hehk.166: the loop remembers the files' times only
+    /// once their certificate is in use. A first read that fails for a
+    /// reason that moves no modification time (a certbot hook copies the
+    /// files, then chowns or chmods them) is tried again at the next tick,
+    /// not skipped as unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn a_files_certificate_whose_first_read_failed_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["mimid.test".to_owned()];
+        let cert = dir.path().join(crate::acme::CERT_FILE);
+        let key = dir.path().join(crate::acme::KEY_FILE);
+        let first = stored_acme(dir.path(), 20);
+        let setting = TlsSetting {
+            source: TlsSource::Files,
+            names,
+            files: Some(TlsFiles {
+                cert: cert.clone(),
+                key: key.clone(),
+            }),
+            local_ca: None,
+            acme: None,
+        };
+        let tls = Arc::new(Tls::start(&setting, dir.path()).await.expect("started"));
+        assert_eq!(tls.certificates.not_after(), Some(first));
+
+        let (stop_tx, stop) = watch::channel(false);
+        let running = tokio::spawn(Arc::clone(&tls).reload_loop(stop));
+        // Let the loop take the files' times as they are now.
+        tokio::task::yield_now().await;
+
+        // A renewal arrives, but its first read fails: the key is not a
+        // key, which fails the load as a read denied by the mode does.
+        // Both files are then given the same times they will have once
+        // repaired, as chown and chmod leave the modification times of
+        // the files they fix.
+        let second = stored_acme(dir.path(), 80);
+        let key_pem = std::fs::read(&key).unwrap();
+        std::fs::write(&key, b"not a private key").unwrap();
+        let changed = SystemTime::now() + Duration::from_secs(5);
+        for path in [&cert, &key] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(changed)
+                .unwrap();
+        }
+
+        tokio::time::advance(RELOAD_FILES_EVERY).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            tls.certificates.not_after(),
+            Some(first),
+            "the old certificate stays in use"
+        );
+
+        // The hook finishes: the same bytes, with the same modification
+        // times as when the read failed.
+        std::fs::write(&key, &key_pem).unwrap();
+        for path in [&cert, &key] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(changed)
+                .unwrap();
+        }
+        tokio::time::advance(RELOAD_FILES_EVERY).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            tls.certificates.not_after(),
+            Some(second),
+            "the repaired certificate is read"
+        );
+
+        stop_tx.send(true).unwrap();
+        running.await.unwrap();
     }
 
     /// An `[tls] source = "acme"` setting whose authority cannot be
