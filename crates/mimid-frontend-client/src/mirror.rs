@@ -7,6 +7,10 @@
 //! large for a frame ([`Stubs`]; decision mimid-1wgh.330): a stub is no
 //! record the store's types can hold, so it is kept apart, and a record
 //! sent whole before its stub is kept in the state as it was.
+//!
+//! The mirror also remembers what the changes took out ([`Deletions`]),
+//! so an action's answer does not put a record back after another front
+//! end deleted it while the answer was on its way (bead mimid-hehk.201).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -26,9 +30,180 @@ use serde::de::DeserializeOwned;
 
 use crate::LoadedKeys;
 
+/// A record's type and key.
+pub(crate) type RecordKey = (RecordType, String);
+
 /// The records the agent sent only as stubs, by type and key: each
 /// stub's size and room (decision mimid-1wgh.330).
-pub(crate) type Stubs = HashMap<(RecordType, String), TooLarge>;
+pub(crate) type Stubs = HashMap<RecordKey, TooLarge>;
+
+/// How many deletions the mirror keeps to tell an action's late answer
+/// "already deleted" from "not yet seen" (bead mimid-hehk.201).
+/// INVENTED, NOT FROM SPEC: the same bound as the agent's change log
+/// ([`MAX_LOGGED_CHANGES`]); a request older than this much deletion is
+/// not used to put an absent record back.
+pub(crate) const MAX_TRACKED_DELETIONS: usize = MAX_LOGGED_CHANGES;
+
+/// What an [`apply_tracked`] took out of the state, which a late action
+/// answer must not put back (bead mimid-hehk.201): record keys, and the
+/// rooms whose read positions went with them (their keys are not in a
+/// `RoomForgotten` or `SystemChatForgotten` change).
+#[derive(Debug, Default)]
+pub(crate) struct Removals {
+    /// The records removed, by type and key.
+    pub(crate) keys: Vec<RecordKey>,
+    /// Rooms (and system Chats) whose read positions were removed.
+    pub(crate) rooms: Vec<String>,
+}
+
+impl Removals {
+    fn key(&mut self, record_type: RecordType, key: &str) {
+        self.keys.push((record_type, key.to_owned()));
+    }
+
+    fn room(&mut self, key: &str) {
+        self.rooms.push(key.to_owned());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.rooms.is_empty()
+    }
+}
+
+/// One thing whose deletion the mirror remembers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Tombstone {
+    Record(RecordType, String),
+    /// A room, or the system Chat, whose read positions went with it.
+    Room(String),
+}
+
+/// The key an action's answer record is adopted under.
+fn key_of(record: &Typed) -> RecordKey {
+    match record {
+        Typed::Room(r) => (RecordType::Room, r.key.clone()),
+        Typed::SystemChat(c) => (RecordType::SystemChat, c.key.clone()),
+        Typed::Person(p) => (RecordType::Person, p.key.clone()),
+        Typed::Client(c) => (RecordType::Client, c.key.clone()),
+        Typed::Message(m) => (RecordType::Message, m.key.clone()),
+        Typed::Ban(b) => (RecordType::Ban, b.key.clone()),
+        Typed::ReadPosition(r) => (RecordType::ReadPosition, r.key.clone()),
+        Typed::Invite(i) => (RecordType::Invite, i.number.to_string()),
+        Typed::Catalogue(c) => (RecordType::Catalogue, c.room.uri.clone()),
+    }
+}
+
+/// The room whose forgetting also takes `record` away, when that is not
+/// named by a read-position key: a message, a ban or a read position of
+/// a room (or of the system Chat).
+fn scope_of(record: &Typed) -> Option<&str> {
+    match record {
+        Typed::Message(m) => Some(&m.room),
+        Typed::Ban(b) => Some(&b.room),
+        Typed::ReadPosition(r) => Some(&r.room),
+        _ => None,
+    }
+}
+
+/// Where an action was when it was sent, to tell whether the mirror has
+/// since seen its record deleted (bead mimid-hehk.201).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdoptAt {
+    epoch: u64,
+    revision: u64,
+}
+
+/// The keys deleted since a revision, for [`adopt`]: enough to tell a
+/// record not yet seen from one already deleted, bounded by
+/// [`MAX_TRACKED_DELETIONS`] and cleared by a full load (bead
+/// mimid-hehk.201).
+#[derive(Debug, Default)]
+pub(crate) struct Deletions {
+    /// Incremented by every full load: an action sent before one does
+    /// not put a record into the state it replaced.
+    epoch: u64,
+    /// The last revision a deletion was noted at.
+    revision: u64,
+    /// Every deletion after this revision is in `marks`, unless a newer
+    /// deletion replaced it; a mark older than this cannot be answered
+    /// for, so an action that old does not adopt an absent record.
+    complete_from: u64,
+    /// Each tracked deletion's latest revision.
+    marks: HashMap<Tombstone, u64>,
+    /// The same deletions in order, to bound `marks`.
+    log: VecDeque<(u64, Tombstone)>,
+}
+
+impl Deletions {
+    /// The point an action is at when it is sent.
+    pub(crate) fn mark(&self) -> AdoptAt {
+        AdoptAt {
+            epoch: self.epoch,
+            revision: self.revision,
+        }
+    }
+
+    /// Notes what an applied batch of changes took out of the state.
+    pub(crate) fn note(&mut self, removals: Removals) {
+        if removals.is_empty() {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        let revision = self.revision;
+        for (record_type, key) in removals.keys {
+            self.insert(revision, Tombstone::Record(record_type, key));
+        }
+        for room in removals.rooms {
+            self.insert(revision, Tombstone::Room(room));
+        }
+        while self.log.len() > MAX_TRACKED_DELETIONS {
+            let Some((old, tombstone)) = self.log.pop_front() else {
+                break;
+            };
+            if self.marks.get(&tombstone) == Some(&old) {
+                self.marks.remove(&tombstone);
+            }
+            self.complete_from = self.complete_from.max(old);
+        }
+    }
+
+    fn insert(&mut self, revision: u64, tombstone: Tombstone) {
+        self.marks.insert(tombstone.clone(), revision);
+        self.log.push_back((revision, tombstone));
+    }
+
+    /// The mirror was loaded anew: what it holds now is authoritative,
+    /// so an action sent before the load adopts nothing into it.
+    pub(crate) fn reload(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+        self.complete_from = self.revision;
+        self.marks.clear();
+        self.log.clear();
+    }
+
+    /// Whether an action sent at `at` may put `record`, which the state
+    /// does not hold, into the mirror: not if the mirror has seen it
+    /// deleted since, or has forgotten the deletion history it needs.
+    fn allows(&self, at: AdoptAt, record: &Typed) -> bool {
+        if at.epoch != self.epoch || at.revision > self.revision || at.revision < self.complete_from
+        {
+            return false;
+        }
+        let (record_type, key) = key_of(record);
+        let key = Tombstone::Record(record_type, key);
+        if self.marks.get(&key).is_some_and(|rev| *rev > at.revision) {
+            return false;
+        }
+        if let Some(room) = scope_of(record) {
+            let scope = Tombstone::Room(room.to_owned());
+            if self.marks.get(&scope).is_some_and(|rev| *rev > at.revision) {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 fn note_stub(stubs: &mut Stubs, stub: &RecordStub) {
     stubs.insert(
@@ -172,8 +347,11 @@ fn put_catalogue(state: &mut State, record: CatalogueRecord) {
 /// Puts `record` in `state` if no record of its key is there: what an
 /// action's answer carries, so the front end that made it finds it in
 /// the mirror at once, as it would in the store. One already there is
-/// left for the change feed, which brings it as it is now.
-pub(crate) fn adopt(state: &mut State, record: Typed) {
+/// left for the change feed, which brings it as it is now. Nor is a
+/// record put back when the mirror has seen it deleted since the action
+/// was sent (bead mimid-hehk.201): that absence is a deletion, not a
+/// change still on its way.
+pub(crate) fn adopt(state: &mut State, deletions: &Deletions, at: AdoptAt, record: Typed) {
     let there = match &record {
         Typed::Room(r) => state.rooms.contains_key(&r.key),
         Typed::SystemChat(_) => state.system_chat.is_some(),
@@ -185,7 +363,7 @@ pub(crate) fn adopt(state: &mut State, record: Typed) {
         Typed::Invite(i) => state.invites.iter().any(|x| x.number == i.number),
         Typed::Catalogue(c) => state.catalogue.record(&c.room.uri).is_some(),
     };
-    if !there {
+    if !there && deletions.allows(at, &record) {
         put(state, record);
     }
 }
@@ -358,14 +536,27 @@ fn remove(state: &mut State, record_type: RecordType, key: &str) -> bool {
     }
 }
 
-/// Applies `changed` to `state` and `stubs`. The record it carries is the
-/// record as it is now; a stub says it is now too large for a frame, and
-/// leaves the state's record as it was (decision mimid-1wgh.330); none
-/// of either means it is gone. Returns whether the indexes need
-/// rebuilding, which removals do ([`State::reindex`]).
+/// Applies `changed` to `state` and `stubs`, for a test that needs no
+/// deletion tracking.
+#[cfg(test)]
 pub(crate) fn apply(state: &mut State, stubs: &mut Stubs, changed: &Changed) -> bool {
+    apply_tracked(state, stubs, changed, &mut Removals::default())
+}
+
+/// Applies `changed` to `state` and `stubs`, and notes in `removed` what
+/// it took out. The record it carries is the record as it is now; a stub
+/// says it is now too large for a frame, and leaves the state's record as
+/// it was (decision mimid-1wgh.330); none of either means it is gone.
+/// Returns whether the indexes need rebuilding, which removals do
+/// ([`State::reindex`]).
+pub(crate) fn apply_tracked(
+    state: &mut State,
+    stubs: &mut Stubs,
+    changed: &Changed,
+    removed: &mut Removals,
+) -> bool {
     apply_stub(stubs, changed);
-    apply_record(state, changed)
+    apply_record(state, changed, removed)
 }
 
 /// What `changed` does to the stubs: a stub of the record it names is
@@ -447,7 +638,7 @@ fn keyed(change: &Change) -> Option<String> {
 }
 
 /// What `changed` does to the state.
-fn apply_record(state: &mut State, changed: &Changed) -> bool {
+fn apply_record(state: &mut State, changed: &Changed, removed: &mut Removals) -> bool {
     let change = &changed.change;
     if let Some(record_type) = record_type_of(change) {
         if changed.stub.is_some() {
@@ -476,25 +667,54 @@ fn apply_record(state: &mut State, changed: &Changed) -> bool {
                 );
                 false
             }
-            None => remove(state, record_type, &key),
+            None => {
+                removed.key(record_type, &key);
+                remove(state, record_type, &key)
+            }
         };
     }
     match change {
-        Change::PersonForgotten(k) => remove(state, RecordType::Person, k),
-        Change::ClientForgotten(k) => remove(state, RecordType::Client, k),
+        Change::PersonForgotten(k) => {
+            removed.key(RecordType::Person, k);
+            remove(state, RecordType::Person, k)
+        }
+        Change::ClientForgotten(k) => {
+            removed.key(RecordType::Client, k);
+            remove(state, RecordType::Client, k)
+        }
         Change::MessageDeleted(k) | Change::MessageExpired(k) => {
+            removed.key(RecordType::Message, k);
             remove(state, RecordType::Message, k)
         }
-        Change::BanLifted(k) => remove(state, RecordType::Ban, k),
-        Change::ReadPositionForgotten(k) => remove(state, RecordType::ReadPosition, k),
-        Change::InviteGone(n) => remove(state, RecordType::Invite, &n.to_string()),
+        Change::BanLifted(k) => {
+            removed.key(RecordType::Ban, k);
+            remove(state, RecordType::Ban, k)
+        }
+        Change::ReadPositionForgotten(k) => {
+            removed.key(RecordType::ReadPosition, k);
+            remove(state, RecordType::ReadPosition, k)
+        }
+        Change::InviteGone(n) => {
+            removed.key(RecordType::Invite, &n.to_string());
+            remove(state, RecordType::Invite, &n.to_string())
+        }
         Change::RoomForgotten {
             key,
             messages,
             bans,
         } => {
             // As State::remove_room takes them: the room, its messages,
-            // its bans and its read positions.
+            // its bans and its read positions. The read positions are
+            // not named by the change; the room's own tombstone covers
+            // them (bead mimid-hehk.201).
+            removed.key(RecordType::Room, key);
+            removed.room(key);
+            for message in messages {
+                removed.key(RecordType::Message, message);
+            }
+            for ban in bans {
+                removed.key(RecordType::Ban, ban);
+            }
             state.rooms.remove(key);
             for message in messages {
                 state.messages.remove(message);
@@ -506,7 +726,14 @@ fn apply_record(state: &mut State, changed: &Changed) -> bool {
             true
         }
         Change::SystemChatForgotten { key, messages, .. } => {
-            // As State::remove_system_chat takes them.
+            // As State::remove_system_chat takes them. Its read
+            // positions are not named either; the Chat's tombstone
+            // covers them.
+            removed.key(RecordType::SystemChat, key);
+            removed.room(key);
+            for message in messages {
+                removed.key(RecordType::Message, message);
+            }
             remove(state, RecordType::SystemChat, key);
             for message in messages {
                 state.messages.remove(message);
@@ -650,6 +877,304 @@ mod tests {
             stub,
             extra: Vec::new(),
         }
+    }
+
+    /// The image of a record's JSON form, as the agent sends it.
+    fn json_image(json: serde_json::Value) -> RecordImage {
+        fn value(json: &serde_json::Value) -> Value {
+            match json {
+                serde_json::Value::Null => Value::Null,
+                serde_json::Value::Bool(b) => Value::Bool(*b),
+                serde_json::Value::Number(n) => match n.as_u64() {
+                    Some(n) => Value::Uint(n),
+                    None => Value::Nint((-1 - n.as_i64().unwrap()) as u64),
+                },
+                serde_json::Value::String(s) => Value::Text(s.clone()),
+                serde_json::Value::Array(items) => Value::Array(items.iter().map(value).collect()),
+                serde_json::Value::Object(entries) => Value::Map(
+                    entries
+                        .iter()
+                        .map(|(k, v)| (Value::Text(k.clone()), value(v)))
+                        .collect(),
+                ),
+            }
+        }
+        RecordImage::new(value(&json)).unwrap()
+    }
+
+    fn json_typed<T: DeserializeOwned>(json: serde_json::Value, what: &'static str) -> T {
+        typed(&json_image(json), what).unwrap()
+    }
+
+    /// Every kind of record [`adopt`] handles, as a store record.
+    fn one_of_every_record() -> Vec<(&'static str, Typed)> {
+        vec![
+            (
+                "Room",
+                Typed::Room(json_typed(
+                    serde_json::json!({
+                        "key": "R1",
+                        "uri": "mimi://a.example/r/one",
+                        "status": "active",
+                    }),
+                    "Room",
+                )),
+            ),
+            (
+                "SystemChat",
+                Typed::SystemChat(json_typed(
+                    serde_json::json!({"key": "SC1", "contact": "C1", "createdAt": 1}),
+                    "SystemChat",
+                )),
+            ),
+            (
+                "Person",
+                Typed::Person(json_typed(
+                    serde_json::json!({
+                        "key": "P1",
+                        "user": "mimi://a.example/u/bob",
+                        "firstSeen": 1,
+                    }),
+                    "Person",
+                )),
+            ),
+            (
+                "Client",
+                Typed::Client(json_typed(
+                    serde_json::json!({
+                        "key": "C1",
+                        "user": "mimi://a.example/u/bob",
+                        "signatureKey": "00",
+                        "binding": {"kind": "basic"},
+                        "firstSeen": 1,
+                        "lastSeen": 1,
+                    }),
+                    "Client",
+                )),
+            ),
+            (
+                "Message",
+                Typed::Message(Box::new(json_typed(
+                    serde_json::json!({
+                        "key": "M1",
+                        "room": "R1",
+                        "seq": 1,
+                        "sender": {"user": "mimi://a.example/u/alice"},
+                        "acceptedAt": 1,
+                        "receivedAt": 1,
+                        "senderMsgId": "01M7VA1QTK2Y4V6ER4Z3A3V6QN",
+                        "body": "hi",
+                        "bodyType": "text/plain",
+                    }),
+                    "Message",
+                ))),
+            ),
+            (
+                "Ban",
+                Typed::Ban(json_typed(
+                    serde_json::json!({
+                        "key": "B1",
+                        "room": "R1",
+                        "user": "mimi://a.example/u/bob",
+                        "bannedBy": "mimi://a.example/u/alice",
+                    }),
+                    "Ban",
+                )),
+            ),
+            (
+                "ReadPosition",
+                Typed::ReadPosition(json_typed(
+                    serde_json::json!({"key": "RP1", "room": "R1"}),
+                    "ReadPosition",
+                )),
+            ),
+            (
+                "Invite",
+                Typed::Invite(json_typed(
+                    serde_json::json!({"number": 7, "refused": false}),
+                    "Invite",
+                )),
+            ),
+            (
+                "Catalogue",
+                Typed::Catalogue(json_typed(
+                    serde_json::json!({
+                        "room": {
+                            "uri": "mimi://b.example/r/club",
+                            "firstMet": 1,
+                            "lastMet": 1,
+                        },
+                        "sightings": [],
+                    }),
+                    "Catalogue",
+                )),
+            ),
+        ]
+    }
+
+    /// Oracle: bead mimid-hehk.201. Every kind of record an action's
+    /// answer carries is kept out when the mirror saw its deletion after
+    /// the action was sent, and let in when the action came after it.
+    #[test]
+    fn a_deleted_record_of_any_kind_is_not_adopted() {
+        for (what, record) in one_of_every_record() {
+            let mut deletions = Deletions::default();
+            let at = deletions.mark();
+            let mut removed = Removals::default();
+            removed.keys.push(key_of(&record));
+            deletions.note(removed);
+            assert!(!deletions.allows(at, &record), "{what}");
+
+            let after = deletions.mark();
+            assert!(deletions.allows(after, &record), "{what}");
+        }
+    }
+
+    /// Oracle: bead mimid-hehk.201. Every change that takes a record out
+    /// of the mirror tells the deletion tracking which record went.
+    #[test]
+    fn every_removal_change_is_tracked() {
+        let cases: Vec<(Change, Vec<RecordKey>, Vec<String>)> = vec![
+            (
+                Change::PersonForgotten("P1".to_owned()),
+                vec![(RecordType::Person, "P1".to_owned())],
+                Vec::new(),
+            ),
+            (
+                Change::ClientForgotten("C1".to_owned()),
+                vec![(RecordType::Client, "C1".to_owned())],
+                Vec::new(),
+            ),
+            (
+                Change::MessageDeleted("M1".to_owned()),
+                vec![(RecordType::Message, "M1".to_owned())],
+                Vec::new(),
+            ),
+            (
+                Change::MessageExpired("M1".to_owned()),
+                vec![(RecordType::Message, "M1".to_owned())],
+                Vec::new(),
+            ),
+            (
+                Change::BanLifted("B1".to_owned()),
+                vec![(RecordType::Ban, "B1".to_owned())],
+                Vec::new(),
+            ),
+            (
+                Change::ReadPositionForgotten("RP1".to_owned()),
+                vec![(RecordType::ReadPosition, "RP1".to_owned())],
+                Vec::new(),
+            ),
+            (
+                Change::InviteGone(7),
+                vec![(RecordType::Invite, "7".to_owned())],
+                Vec::new(),
+            ),
+            (
+                Change::RoomForgotten {
+                    key: "R1".to_owned(),
+                    messages: vec!["M1".to_owned()],
+                    bans: vec!["B1".to_owned()],
+                },
+                vec![
+                    (RecordType::Room, "R1".to_owned()),
+                    (RecordType::Message, "M1".to_owned()),
+                    (RecordType::Ban, "B1".to_owned()),
+                ],
+                vec!["R1".to_owned()],
+            ),
+            (
+                Change::SystemChatForgotten {
+                    key: "SC1".to_owned(),
+                    contact: "C1".to_owned(),
+                    messages: vec!["M1".to_owned()],
+                },
+                vec![
+                    (RecordType::SystemChat, "SC1".to_owned()),
+                    (RecordType::Message, "M1".to_owned()),
+                ],
+                vec!["SC1".to_owned()],
+            ),
+            (
+                Change::CatalogueChanged("mimi://b.example/r/club".to_owned()),
+                vec![(RecordType::Catalogue, "mimi://b.example/r/club".to_owned())],
+                Vec::new(),
+            ),
+        ];
+        for (change, keys, rooms) in cases {
+            let mut removed = Removals::default();
+            apply_tracked(
+                &mut State::new("mimi://a/u/a"),
+                &mut Stubs::new(),
+                &changed(change.clone(), None, None),
+                &mut removed,
+            );
+            assert_eq!(removed.keys, keys, "{}", change.name());
+            assert_eq!(removed.rooms, rooms, "{}", change.name());
+        }
+    }
+
+    /// A room's forgetting takes its read positions without naming
+    /// them, so the room itself marks them deleted (bead
+    /// mimid-hehk.201).
+    #[test]
+    fn a_forgotten_rooms_read_position_is_not_adopted() {
+        let mut deletions = Deletions::default();
+        let at = deletions.mark();
+        deletions.note(Removals {
+            keys: Vec::new(),
+            rooms: vec!["R1".to_owned()],
+        });
+        let position = Typed::ReadPosition(typed(&position_image(), "ReadPosition").unwrap());
+        assert!(!deletions.allows(at, &position));
+        let after = deletions.mark();
+        assert!(deletions.allows(after, &position));
+    }
+
+    /// Oracle: bead mimid-hehk.201. Deletion tracking stays bounded; an
+    /// action older than what it forgot adopts nothing absent, and a
+    /// full load clears it.
+    #[test]
+    fn deletion_tracking_is_bounded_and_cleared_by_a_load() {
+        let mut deletions = Deletions::default();
+        let old = deletions.mark();
+        let mut removed = Removals::default();
+        for n in 0..MAX_TRACKED_DELETIONS + 10 {
+            removed.keys.push((RecordType::Message, format!("M{n}")));
+        }
+        deletions.note(removed);
+        assert!(deletions.log.len() <= MAX_TRACKED_DELETIONS);
+        assert!(deletions.marks.len() <= MAX_TRACKED_DELETIONS);
+
+        let message = |key: &str| {
+            Typed::Message(Box::new(json_typed(
+                serde_json::json!({
+                    "key": key,
+                    "room": "R1",
+                    "seq": 1,
+                    "sender": {"user": "mimi://a.example/u/alice"},
+                    "acceptedAt": 1,
+                    "receivedAt": 1,
+                    "senderMsgId": "01M7VA1QTK2Y4V6ER4Z3A3V6QN",
+                    "body": "hi",
+                    "bodyType": "text/plain",
+                }),
+                "Message",
+            )))
+        };
+        assert!(!deletions.allows(old, &message("M0")), "forgotten history");
+
+        let at = deletions.mark();
+        let mut removed = Removals::default();
+        removed.keys.push((RecordType::Message, "M-new".to_owned()));
+        deletions.note(removed);
+        assert!(!deletions.allows(at, &message("M-new")));
+
+        deletions.reload();
+        let after_reload = deletions.mark();
+        assert!(deletions.allows(after_reload, &message("M-new")));
+        // The action before the load never adopts into the new state.
+        assert!(!deletions.allows(at, &message("M-new")));
     }
 
     /// Oracle: decision mimid-1wgh.330 as written there. A stub is kept

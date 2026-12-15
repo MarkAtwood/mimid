@@ -39,7 +39,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, watch};
 
-use crate::mirror::{self, Typed};
+use crate::mirror::{self, AdoptAt, Typed};
 use crate::{Client, lock};
 
 /// Why `send_call` is refused (decision mimid-1wgh.286; bead
@@ -91,10 +91,23 @@ impl Client {
         result(payload, "a Store action")
     }
 
+    /// As [`Client::act`], with where the mirror stood when the action
+    /// was sent, for the answer's record: the connection task may have
+    /// deleted it in between (bead mimid-hehk.201).
+    async fn act_marked(&self, op: Op) -> Result<(ActionResult, AdoptAt), RemoteError> {
+        let at = lock(&self.shared.deletions).mark();
+        let payload = self.request(op).await?;
+        Ok((result(payload, "a Store action")?, at))
+    }
+
     /// Puts what an action's answer carries into the mirror, if no
-    /// record of its key is there yet (crate documentation, Limitations).
-    fn adopt(&self, record: Typed) {
-        mirror::adopt(&mut lock(&self.shared.state), record);
+    /// record of its key is there yet and the mirror has not seen it
+    /// deleted since the action was sent (crate documentation,
+    /// Limitations; bead mimid-hehk.201).
+    pub(crate) fn adopt(&self, at: AdoptAt, record: Typed) {
+        let mut state = lock(&self.shared.state);
+        let deletions = lock(&self.shared.deletions);
+        mirror::adopt(&mut state, &deletions, at, record);
     }
 
     /// [`Authenticator::check_plain`] with the address the front end's
@@ -286,8 +299,8 @@ impl Client {
         if !options.extensions.is_empty() {
             return Err(RemoteError::NotOverTheSocket(NO_EXTENSIONS).into());
         }
-        let result = self
-            .act(Op::Send {
+        let (result, at) = self
+            .act_marked(Op::Send {
                 key,
                 room: room.to_owned(),
                 text: text.to_owned(),
@@ -303,7 +316,7 @@ impl Client {
             })
             .await?;
         let message: Message = record(result.record.as_ref(), "Message")?;
-        self.adopt(Typed::Message(Box::new(message.clone())));
+        self.adopt(at, Typed::Message(Box::new(message.clone())));
         Ok(message)
     }
 
@@ -336,8 +349,8 @@ impl Client {
         access: RoomAccess,
         invite: &[String],
     ) -> Result<Room, ActionError> {
-        let result = self
-            .act(Op::CreateRoom {
+        let (result, at) = self
+            .act_marked(Op::CreateRoom {
                 key,
                 name: name.to_owned(),
                 invite: invite.to_vec(),
@@ -346,14 +359,15 @@ impl Client {
             })
             .await?;
         let room: Room = record(result.record.as_ref(), "Room")?;
-        self.adopt(Typed::Room(room.clone()));
+        self.adopt(at, Typed::Room(room.clone()));
         Ok(room)
     }
 
     /// `Store::lookup_room` over the socket (`LookupRoom`): the room's
     /// catalogue record as the look-up left it, put in the mirror if the
-    /// mirror holds none of it yet; one it holds is left for its
-    /// `CatalogueChanged`, as every answer's record is.
+    /// mirror holds none of it yet and has not seen it deleted since;
+    /// one it holds is left for its `CatalogueChanged`, as every
+    /// answer's record is.
     ///
     /// # Errors
     ///
@@ -364,14 +378,14 @@ impl Client {
         uri: &str,
         again: bool,
     ) -> Result<CatalogueRecord, ActionError> {
-        let result = self
-            .act(Op::LookupRoom {
+        let (result, at) = self
+            .act_marked(Op::LookupRoom {
                 uri: uri.to_owned(),
                 again: again.then_some(true),
             })
             .await?;
         let catalogue: CatalogueRecord = record(result.record.as_ref(), "Catalogue")?;
-        self.adopt(Typed::Catalogue(catalogue.clone()));
+        self.adopt(at, Typed::Catalogue(catalogue.clone()));
         Ok(catalogue)
     }
 
@@ -572,8 +586,8 @@ impl StoreApi for Client {
         at: Option<u64>,
     ) -> ApiFuture<'_, Result<ReadPosition, ActionError>> {
         Box::pin(async move {
-            let result = self
-                .act(Op::SetReadPosition {
+            let (result, at) = self
+                .act_marked(Op::SetReadPosition {
                     key,
                     room,
                     message,
@@ -581,7 +595,7 @@ impl StoreApi for Client {
                 })
                 .await?;
             let position: ReadPosition = record(result.record.as_ref(), "ReadPosition")?;
-            self.adopt(Typed::ReadPosition(position.clone()));
+            self.adopt(at, Typed::ReadPosition(position.clone()));
             Ok(position)
         })
     }
@@ -593,8 +607,8 @@ impl StoreApi for Client {
         invite: &'a [String],
     ) -> ApiFuture<'a, Result<Room, ActionError>> {
         Box::pin(async move {
-            let result = self
-                .act(Op::CreateRoom {
+            let (result, at) = self
+                .act_marked(Op::CreateRoom {
                     key,
                     name: name.to_owned(),
                     invite: invite.to_vec(),
@@ -603,7 +617,7 @@ impl StoreApi for Client {
                 })
                 .await?;
             let room: Room = record(result.record.as_ref(), "Room")?;
-            self.adopt(Typed::Room(room.clone()));
+            self.adopt(at, Typed::Room(room.clone()));
             Ok(room)
         })
     }
@@ -614,14 +628,14 @@ impl StoreApi for Client {
         user: &'a str,
     ) -> ApiFuture<'a, Result<(Room, bool), ActionError>> {
         Box::pin(async move {
-            let result = self
-                .act(Op::OpenDirect {
+            let (result, at) = self
+                .act_marked(Op::OpenDirect {
                     key,
                     user: user.to_owned(),
                 })
                 .await?;
             let room: Room = record(result.record.as_ref(), "Room")?;
-            self.adopt(Typed::Room(room.clone()));
+            self.adopt(at, Typed::Room(room.clone()));
             Ok((room, result.changed.unwrap_or(false)))
         })
     }
@@ -732,8 +746,8 @@ impl StoreApi for Client {
         expires_at: Option<u64>,
     ) -> ApiFuture<'a, Result<(Ban, StoreOutcome), ActionError>> {
         Box::pin(async move {
-            let result = self
-                .act(Op::Ban {
+            let (result, at) = self
+                .act_marked(Op::Ban {
                     key: ban_key,
                     room: key.to_owned(),
                     user: user.to_owned(),
@@ -742,7 +756,7 @@ impl StoreApi for Client {
                 })
                 .await?;
             let ban: Ban = record(result.record.as_ref(), "Ban")?;
-            self.adopt(Typed::Ban(ban.clone()));
+            self.adopt(at, Typed::Ban(ban.clone()));
             Ok((ban, outcome_of(&result)?))
         })
     }

@@ -87,7 +87,11 @@
 //! - A record an action's answer carries is put in the mirror only if
 //!   none of its key is there (so the front end finds what it made at
 //!   once); a record already there is left for the change feed, which
-//!   may bring it a little later than the answer.
+//!   may bring it a little later than the answer. Nor is one put back
+//!   when the connection task has since applied its deletion (bead
+//!   mimid-hehk.201): the mirror keeps a bounded number of recent
+//!   deletions, and a full load clears them. An action older than that
+//!   history leaves its absent record for the change feed.
 //! - `Load`, every reload, and a removal in a batch of changes rebuild the
 //!   mirror's indexes over every record.
 //! - The room catalogue comes as `Catalogue` records into the state's
@@ -432,6 +436,9 @@ struct Shared {
     /// The records the agent sent only as stubs; locked after `state`,
     /// and changed with it (decision mimid-1wgh.330).
     stubs: Mutex<mirror::Stubs>,
+    /// What the connection task has deleted, for an action's late
+    /// answer (bead mimid-hehk.201); locked after `state`.
+    deletions: Mutex<mirror::Deletions>,
     feed: Mutex<LocalFeed>,
     ticks: broadcast::Sender<u64>,
     /// The connection, while there is one.
@@ -535,6 +542,7 @@ impl Client {
             user: hello.user.clone(),
             state: Mutex::new(State::new(hello.user.clone())),
             stubs: Mutex::default(),
+            deletions: Mutex::default(),
             feed: Mutex::default(),
             ticks,
             link: Mutex::new(None),
@@ -668,6 +676,9 @@ async fn reload(
             let mut held = lock(&shared.state);
             *held = state;
             *lock(&shared.stubs) = stubs;
+            // The loaded state is authoritative: an action sent before
+            // this load adopts nothing into it (bead mimid-hehk.201).
+            lock(&shared.deletions).reload();
         }
         *lock(&shared.at) = Some((boot, seq));
         let last = if shared.loaded.swap(true, Ordering::SeqCst) {
@@ -711,15 +722,19 @@ async fn apply_batch(
     let changes: Vec<Change> = {
         let mut state = lock(&shared.state);
         let mut stubs = lock(&shared.stubs);
+        let mut removed = mirror::Removals::default();
         let mut reindex = false;
         let mut changes = Vec::with_capacity(batch.len());
         for changed in &batch {
-            reindex |= mirror::apply(&mut state, &mut stubs, changed);
+            reindex |= mirror::apply_tracked(&mut state, &mut stubs, changed, &mut removed);
             changes.extend(mirror::store_change(&changed.change));
         }
         if reindex {
             state.reindex();
         }
+        // Under the state lock, so an adopt that sees the deletion also
+        // sees the state it left (bead mimid-hehk.201).
+        lock(&shared.deletions).note(removed);
         changes
     };
     if let Some(last) = batch.last()
@@ -892,6 +907,7 @@ async fn run(shared: Arc<Shared>, mut session: Session) {
 mod tests {
     use super::*;
     use mimid_agent_store::Change as StoreChange;
+    use mimid_agent_store::record::Message;
     use mimid_frontend::{Change, Changed};
     use tokio::sync::mpsc;
 
@@ -907,6 +923,7 @@ mod tests {
             user: "user".to_owned(),
             state: Mutex::new(State::new("user".to_owned())),
             stubs: Mutex::default(),
+            deletions: Mutex::default(),
             feed: Mutex::default(),
             ticks,
             link: Mutex::new(None),
@@ -951,6 +968,132 @@ mod tests {
             stub: None,
             extra: Vec::new(),
         }
+    }
+
+    fn text(t: &str) -> mimid_frontend::cbor::Value {
+        mimid_frontend::cbor::Value::Text(t.to_owned())
+    }
+
+    fn message_image(key: &str, room: &str) -> mimid_frontend::RecordImage {
+        message_image_with_body(key, room, "hi")
+    }
+
+    fn message_image_with_body(key: &str, room: &str, body: &str) -> mimid_frontend::RecordImage {
+        use mimid_frontend::cbor::Value;
+        mimid_frontend::RecordImage::new(Value::Map(vec![
+            (text("key"), text(key)),
+            (text("room"), text(room)),
+            (text("seq"), Value::Uint(1)),
+            (
+                text("sender"),
+                Value::Map(vec![(text("user"), text("mimi://a/u/a"))]),
+            ),
+            (text("acceptedAt"), Value::Uint(1)),
+            (text("receivedAt"), Value::Uint(1)),
+            (text("senderMsgId"), text("01M7VA1QTK2Y4V6ER4Z3A3V6QN")),
+            (text("body"), text(body)),
+            (text("bodyType"), text("text/plain")),
+        ]))
+        .unwrap()
+    }
+
+    /// Regression for bead mimid-hehk.201: an action's answer arrives
+    /// after the connection task applied another front end's add and
+    /// delete of the same message. The late answer must not put the
+    /// deleted message back.
+    #[tokio::test]
+    async fn a_late_answer_does_not_put_back_a_deleted_message() {
+        let shared = shared();
+        let client = Client {
+            shared: Arc::clone(&shared),
+            _owner: None,
+        };
+        // The action has been sent; its answer is still on the way.
+        let at = lock(&shared.deletions).mark();
+        let image = message_image("M1", "R1");
+        let message: Message = mirror::typed(&image, "Message").unwrap();
+        let (_tx, mut queued) = mpsc::unbounded_channel();
+
+        let added = Changed {
+            seq: 1,
+            change: Change::MessageAdded("M1".to_owned()),
+            record: Some(image.clone()),
+            stub: None,
+            extra: Vec::new(),
+        };
+        apply_batch(&shared, added, &mut queued).await;
+        assert!(lock(&shared.state).messages.contains_key("M1"));
+        let deleted = Changed {
+            seq: 2,
+            change: Change::MessageDeleted("M1".to_owned()),
+            record: None,
+            stub: None,
+            extra: Vec::new(),
+        };
+        apply_batch(&shared, deleted, &mut queued).await;
+        assert!(!lock(&shared.state).messages.contains_key("M1"));
+        let published = lock(&shared.feed).last();
+
+        client.adopt(at, mirror::Typed::Message(Box::new(message)));
+
+        assert!(
+            !lock(&shared.state).messages.contains_key("M1"),
+            "the late answer put the deleted message back"
+        );
+        assert_eq!(
+            lock(&shared.feed).last(),
+            published,
+            "the late answer published a change"
+        );
+    }
+
+    /// The other side of the same rule (bead mimid-hehk.201): a record
+    /// the mirror has not seen is still adopted at once, before its
+    /// change arrives.
+    #[test]
+    fn an_answer_adopts_a_record_the_mirror_has_not_seen() {
+        let shared = shared();
+        let client = Client {
+            shared: Arc::clone(&shared),
+            _owner: None,
+        };
+        let at = lock(&shared.deletions).mark();
+        let image = message_image("M1", "R1");
+        let message: Message = mirror::typed(&image, "Message").unwrap();
+        let published = lock(&shared.feed).last();
+
+        client.adopt(at, mirror::Typed::Message(Box::new(message)));
+
+        assert!(lock(&shared.state).messages.contains_key("M1"));
+        assert_eq!(lock(&shared.feed).last(), published);
+    }
+
+    /// And an answer never overwrites the newer record the change feed
+    /// already brought (bead mimid-hehk.201).
+    #[tokio::test]
+    async fn an_answer_does_not_overwrite_a_newer_record() {
+        let shared = shared();
+        let client = Client {
+            shared: Arc::clone(&shared),
+            _owner: None,
+        };
+        let at = lock(&shared.deletions).mark();
+        let old: Message = mirror::typed(&message_image("M1", "R1"), "Message").unwrap();
+        let (_tx, mut queued) = mpsc::unbounded_channel();
+        let newer = Changed {
+            seq: 1,
+            change: Change::MessageAdded("M1".to_owned()),
+            record: Some(message_image_with_body("M1", "R1", "newer")),
+            stub: None,
+            extra: Vec::new(),
+        };
+        apply_batch(&shared, newer, &mut queued).await;
+        let published = lock(&shared.feed).last();
+
+        client.adopt(at, mirror::Typed::Message(Box::new(old)));
+
+        assert_eq!(lock(&shared.state).messages["M1"].body, "newer");
+        assert_eq!(lock(&shared.feed).last(), published);
     }
 
     /// The agent writes `CredentialRevoked` before it closes, so the
