@@ -1072,15 +1072,25 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
         }
         return response;
     }
-    // The checks are across users (docs/design/multi-user-agent.md §4).
-    let login = presented.as_ref().and_then(|presented| match presented {
-        Presented::Ticket(ticket) => endpoint.logins.redeem_ticket(ticket),
-        Presented::Bearer(secret) => endpoint.logins.check_bearer(secret, None),
-        Presented::Basic { username, secret } => endpoint.logins.check_bearer(
+    // The checks are across users (docs/design/multi-user-agent.md §4). A
+    // cache hit is no new login, so the log's INFO line is only for a
+    // fresh check (docs/design/frontend-auth.md §7.2).
+    let (login, from_cache) = match presented.as_ref().and_then(|presented| match presented {
+        // A ticket is spent on this request: a fresh login, not one
+        // answered from the Bearer cache.
+        Presented::Ticket(ticket) => endpoint
+            .logins
+            .redeem_ticket(ticket)
+            .map(|login| (login, false)),
+        Presented::Bearer(secret) => endpoint.logins.check_bearer_with_cache(secret, None),
+        Presented::Basic { username, secret } => endpoint.logins.check_bearer_with_cache(
             secret,
             (!username.is_empty()).then_some(username.as_slice()),
         ),
-    });
+    }) {
+        Some((login, from_cache)) => (Some(login), from_cache),
+        None => (None, false),
+    };
     // docs/design/multi-user-agent.md §3, §5: a login is bound to the
     // user whose credential matched, and served by that user's routes
     // over that user's store; a login of no user served here is none.
@@ -1103,7 +1113,13 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
     };
     let login = login.filter(|_| routes.is_some());
     if let Some(login) = &login {
-        login_succeeded(&endpoint.logins, login, presented.as_ref(), peer);
+        login_succeeded(
+            &endpoint.logins,
+            login,
+            presented.as_ref(),
+            peer,
+            from_cache,
+        );
     }
     let mut request = request;
     if let Some(login) = login {
@@ -1441,16 +1457,22 @@ fn basic_secret(encoded: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 /// credential form, and no more.
 const MAX_BASIC_LEN: usize = 512;
 
-/// Notes a successful login: the limiter forgets the source's failures,
-/// the credential records the use with its peer, and §7.2's line is
-/// logged: INFO from the network; on loopback INFO for the credential's
-/// first login this run and DEBUG after ([`Logins::first_use`]), so that
-/// a client polling the endpoint does not fill the log.
+/// Notes a request authenticated as `login`: the limiter forgets the
+/// source's failures, the credential records the use with its peer, and
+/// §7.2's line is logged:
+///
+/// - off loopback, INFO for a fresh check of the credential only. A
+///   request the Bearer cache answered keeps the cache's TRACE event
+///   and is no new login;
+/// - on loopback, INFO for the credential's first login this run and
+///   DEBUG after ([`Logins::first_use`]), so that a client polling the
+///   endpoint does not fill the log.
 fn login_succeeded(
     logins: &Logins,
     login: &Login,
     presented: Option<&Presented>,
     peer: Option<SocketAddr>,
+    from_cache: bool,
 ) {
     let mechanism = presented.map_or("bearer", Presented::mechanism);
     let first = logins.first_use(login.id);
@@ -1462,9 +1484,8 @@ fn login_succeeded(
     }
     let local = peer.is_none_or(|peer| peer.ip().is_loopback());
     let peer = peer.map(tracing::field::display);
-    if local && !first {
-        tracing::debug!(peer, mechanism, credential = %login.name, "JMAP login");
-    } else {
+    let network_login = !local && !from_cache;
+    if (local && first) || network_login {
         tracing::info!(
             name: "agent_login",
             front_end = "jmap",
@@ -1473,6 +1494,8 @@ fn login_succeeded(
             credential = %login.name,
             "JMAP login"
         );
+    } else if local {
+        tracing::debug!(peer, mechanism, credential = %login.name, "JMAP login");
     }
 }
 

@@ -1149,7 +1149,7 @@ Following AGENTS.md's "secrets never reach logs":
 | A front end's user logged in at the agent (the front-end protocol's `Login` or `ScramFinish`) | INFO, `agent_login`; from a loopback `source`, as a loopback login | front end, instance, mechanism, credential name, the user's source address |
 | The operator's users endpoint called (`/mimid/users/...`) | INFO, `agent_login`, each call | front end `operator`, method, operation (the path), credential name, peer address |
 | Login refused after its credential checked out, because the front end no longer serves its user (IRC) | as a failed login, reason `user-not-served`; no `agent_login` | front end, mechanism, peer address |
-| A JMAP request authenticated from the cache | TRACE | credential name |
+| A JMAP request authenticated from the Bearer cache | TRACE (`bearer credential from the cache`) | credential name |
 | Login failed | INFO for the first failure from a source in 10 minutes, then DEBUG | front end, mechanism, peer address, reason (`no-such-credential`, `bad-proof`, `username-mismatch` for XMPP, `revoked`) |
 | A source starts being slowed | WARN | peer address, failures counted |
 | A name starts being slowed (as built, bead mimid-vc8m.5) | WARN | none: the name is a username, never logged |
@@ -1157,6 +1157,12 @@ Following AGENTS.md's "secrets never reach logs":
 | Session closed because its credential was revoked | INFO | front end, credential name, peer |
 | Certificate renewed | INFO | names, not-after |
 | Certificate renewal failed | WARN, ERROR near expiry (§5.4) | source, error |
+
+A network request answered from the Bearer cache is not a new login:
+`Logins::check_bearer` writes its TRACE line and the guard writes no
+second `agent_login` (bead mimid-hehk.177). A fresh check, which misses
+the cache, logs the login. On loopback the first-login rule above still
+applies, including its DEBUG line, beside the cache's TRACE.
 
 A loopback login's first use is counted per credential across every
 front end of the agent's (the `Logins` checks they share): a credential

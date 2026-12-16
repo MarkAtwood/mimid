@@ -1429,6 +1429,21 @@ impl Logins {
     /// whole token in memory, without reading the database or deriving.
     #[must_use]
     pub fn check_bearer(&self, presented: &[u8], username: Option<&[u8]>) -> Option<Login> {
+        self.check_bearer_with_cache(presented, username)
+            .map(|(login, _)| login)
+    }
+
+    /// [`Logins::check_bearer`], with whether it was answered from the
+    /// cache: `true` for a cache hit, which does no database read or
+    /// derivation, and `false` for a fresh check of the credential. A
+    /// caller that logs each login uses it to leave a cached request at
+    /// the cache's TRACE event (docs/design/frontend-auth.md §7.2).
+    #[must_use]
+    pub fn check_bearer_with_cache(
+        &self,
+        presented: &[u8],
+        username: Option<&[u8]>,
+    ) -> Option<(Login, bool)> {
         // No database read on a hit: changes reach the cache through the
         // daemon's timed refresh and this crate's own writes.
         let digest: [u8; 32] = Sha256::digest(presented).into();
@@ -1443,7 +1458,7 @@ impl Logins {
                 login.is_operator() || user.is_some_and(|a| username_is(username, a.name()));
             if loaded.still_valid(&login) && named {
                 tracing::trace!(credential = %login.name, "bearer credential from the cache");
-                return Some(login);
+                return Some((login, true));
             }
             if loaded.still_valid(&login) {
                 // The right token under another username.
@@ -1456,7 +1471,7 @@ impl Logins {
             cache.clear();
         }
         cache.insert(digest, login.clone());
-        Some(login)
+        Some((login, false))
     }
 
     /// The credential of a front end's `FrontEndHello`
