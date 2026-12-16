@@ -3,16 +3,16 @@
 use mimi_mls::observer::Observer;
 use mimi_mls::tls_codec::{Deserialize, Serialize, VLBytes};
 use mimi_mls::wire::GroupInfo;
+use mimi_protocol::components::{ComponentError, decode};
 use mimi_protocol::{
     FrankingAgentData, IdentifierUri, ParticipantListData, RoomMetaData, component_id,
 };
 use mimi_room_policy::BaseRoomPolicy;
-use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
+use mimi_room_policy::component_id::{BASE_ROOM_POLICY, PREAUTH_LIST, ROLES_LIST};
 
-use super::state::room_uri_domain;
+use super::state::{StateError, room_uri_domain};
 use super::{HubError, HubRequirements};
 use crate::config::Domain;
-use mimi_protocol::components::decode;
 
 /// RFC 9420 §5.3: `CredentialType` basic (0x0001).
 const BASIC_CREDENTIAL_TYPE: [u8; 2] = [0x00, 0x01];
@@ -192,6 +192,9 @@ pub(super) fn is_franked(observer: &Observer) -> Result<bool, HubError> {
 /// - the participant list (protocol-07 §7.5) lists `creator` and the
 ///   credential identity of every member, which is the member's user URI
 ///   (decision mimid-1wgh.6.1).
+/// - `roles_list` and `preauth_list` are held to the decoder every later
+///   request uses by [`check_policy_state`] (decision mimid-1wgh.6.51;
+///   bead mimid-hehk.51).
 ///
 /// Both the `external_senders` entry and the `franking_agent` must carry
 /// the hub's key and a BasicCredential whose identity is
@@ -284,6 +287,47 @@ pub(super) fn check_group(
         return Err(HubError::MemberNotListed { leaf_index });
     }
     Ok(())
+}
+
+/// Checks every policy component of a new room with the decoder later
+/// requests use, `state::room_state` (decision mimid-1wgh.6.51; bead
+/// mimid-hehk.51).
+///
+/// [`check_group`] already decodes `base_room_policy` and
+/// `participant_list`; this repeats those two decodes so that all four
+/// policy components are held to the same decoder as the state every
+/// later request reads. Without it a room with a malformed `roles_list`
+/// or `preauth_list` would be hosted and then refuse every request,
+/// with its room ID taken and no in-band repair.
+///
+/// The error names the component as the other create checks do, so the
+/// caller's refusal is the usual one for a group the hub will not host.
+pub(super) fn check_policy_state(observer: &Observer, room_id: &str) -> Result<(), HubError> {
+    match super::state::room_state(observer, room_id) {
+        Ok(_) => Ok(()),
+        Err(StateError::Component(error)) => Err(invalid_policy_component(error)),
+    }
+}
+
+/// The create error for a policy component's decoding failure.
+fn invalid_policy_component(error: ComponentError) -> HubError {
+    let decode_error = |component_id, source| ComponentError::Decode {
+        component_id,
+        source,
+    };
+    match error {
+        ComponentError::Decode {
+            component_id,
+            source,
+        } => match component_id {
+            BASE_ROOM_POLICY => HubError::InvalidBaseRoomPolicy(decode_error(component_id, source)),
+            component_id::PARTICIPANT_LIST => HubError::InvalidParticipantList(source),
+            ROLES_LIST => HubError::InvalidRolesList(decode_error(component_id, source)),
+            PREAUTH_LIST => HubError::InvalidPreauthList(decode_error(component_id, source)),
+            _ => HubError::InvalidPolicyComponent(decode_error(component_id, source)),
+        },
+        other => HubError::InvalidPolicyComponent(other),
+    }
 }
 
 /// Checks the first `RoomMetaData` of a group this hub is about to host

@@ -19,8 +19,11 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use common::*;
 use mimi_mls::observer::ObserverError;
+use mimi_mls::tls_codec::Serialize;
 use mimi_protocol::component_id;
-use mimi_room_policy::component_id::BASE_ROOM_POLICY;
+use mimi_protocol::components::decode;
+use mimi_room_policy::component_id::{BASE_ROOM_POLICY, PREAUTH_LIST, ROLES_LIST};
+use mimi_room_policy::{PreAuthData, PreAuthRoleEntry, Role, RoleData};
 use mimid_server::config::BaseUrl;
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -493,6 +496,108 @@ async fn create_room_rejects_missing_or_malformed_participant_list() {
         matches!(err, HubError::InvalidParticipantList(_)),
         "{err:?}"
     );
+}
+
+/// A `Role` with index 2 and the given name and description.
+fn policy_role(name: &str, description: &str) -> Role {
+    Role {
+        role_index: 2,
+        role_name: name.to_owned(),
+        role_description: description.to_owned(),
+        role_capabilities: vec![],
+        minimum_participants_constraint: 0,
+        maximum_participants_constraint: None,
+        minimum_active_participants_constraint: 0,
+        maximum_active_participants_constraint: None,
+        authorized_role_changes: vec![],
+    }
+}
+
+fn roles_list(role: Role) -> Vec<u8> {
+    RoleData { roles: vec![role] }
+        .tls_serialize_detached()
+        .unwrap()
+}
+
+fn preauth_list(target_role: Role) -> Vec<u8> {
+    PreAuthData {
+        preauthorized_entries: vec![PreAuthRoleEntry {
+            claimset: vec![],
+            target_role,
+        }],
+    }
+    .tls_serialize_detached()
+    .unwrap()
+}
+
+/// Bead mimid-hehk.51: create_room must hold `roles_list` and
+/// `preauth_list` to the decoder `state::room_state` uses for every later
+/// request, so that a room which would refuse every request is never
+/// hosted. The create error is that decoder's error, unchanged.
+#[tokio::test]
+async fn create_room_rejects_malformed_roles_and_preauth_lists() {
+    let role = policy_role("member", "a member");
+    for (component_id, valid) in [
+        (ROLES_LIST, roles_list(role.clone())),
+        (PREAUTH_LIST, preauth_list(role.clone())),
+    ] {
+        // An encoded empty list is 0x00, so these are malformed: no
+        // length octet, trailing bytes after the list, and a list that
+        // says it holds one entry but does not.
+        let mut trailing = valid.clone();
+        trailing.push(0x00);
+        for malformed in [vec![], trailing, vec![0x01]] {
+            let expected = match component_id {
+                ROLES_LIST => decode::<RoleData>(ROLES_LIST, &malformed).unwrap_err(),
+                PREAUTH_LIST => decode::<PreAuthData>(PREAUTH_LIST, &malformed).unwrap_err(),
+                _ => unreachable!("the two components under test"),
+            };
+            let err = rejected(
+                |hub| GroupSpec {
+                    roles_list: (component_id == ROLES_LIST).then(|| malformed.clone()),
+                    preauth_list: (component_id == PREAUTH_LIST).then(|| malformed.clone()),
+                    ..GroupSpec::valid_for(hub)
+                },
+                ALICE,
+            )
+            .await;
+            let actual = match (component_id, &err) {
+                (ROLES_LIST, HubError::InvalidRolesList(error)) => error,
+                (PREAUTH_LIST, HubError::InvalidPreauthList(error)) => error,
+                _ => panic!("component {component_id:#06x}: {err:?}"),
+            };
+            // `state::room_state` decodes these components with this
+            // same `decode`, so this is the error every later request
+            // in the room would have had.
+            assert_eq!(actual, &expected, "component {component_id:#06x}");
+        }
+    }
+}
+
+/// Bead mimid-hehk.51: the new check is the strict decoder, not a size
+/// limit: components whose fields are exactly at the hub's limits still
+/// create a room.
+#[tokio::test]
+async fn create_room_accepts_policy_lists_at_their_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
+    let role = policy_role(
+        &"n".repeat(mimid_server::limits::DEFAULT_MAX_NAME_OCTETS),
+        &"d".repeat(mimid_server::limits::DEFAULT_MAX_DESCRIPTION_OCTETS),
+    );
+    let group = build_group(
+        &GroupSpec {
+            roles_list: Some(roles_list(role.clone())),
+            preauth_list: Some(preauth_list(role)),
+            ..GroupSpec::valid_for(&hub)
+        },
+        b"group-limits",
+    );
+    hub.create_room(ROOM_ID, ALICE, &group.group_info, &group.ratchet_tree)
+        .await
+        .expect("fields at their limits are accepted");
+    assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, 1);
+    close_hub(store, hub).await;
 }
 
 /// Decision mimid-1wgh.6.57: a hosted room needs a valid base_room_policy.

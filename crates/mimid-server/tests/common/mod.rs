@@ -14,7 +14,7 @@ use mimi_mls::wire::{Credential, SignaturePublicKey};
 use mimi_mls::{ErrorSource, Identity, KeyPackageKind};
 use mimi_protocol::{FrankingAgentData, ParticipantListData, UserRolePair, component_id};
 use mimi_room_policy::BaseRoomPolicy;
-use mimi_room_policy::component_id::BASE_ROOM_POLICY;
+use mimi_room_policy::component_id::{BASE_ROOM_POLICY, PREAUTH_LIST, ROLES_LIST};
 use mimid_server::config::Domain;
 use mimid_server::hub::{Clock, Hub};
 use mimid_server::store::Store;
@@ -218,6 +218,10 @@ pub struct GroupSpec {
     pub participant_list: Option<Vec<u8>>,
     /// The encoded `base_room_policy` component, if any.
     pub base_room_policy: Option<Vec<u8>>,
+    /// The encoded `roles_list` component (room-policy-04 §3), if any.
+    pub roles_list: Option<Vec<u8>>,
+    /// The encoded `preauth_list` component (room-policy-04 §4), if any.
+    pub preauth_list: Option<Vec<u8>>,
     /// The encoded `safe_aad` component (a `ComponentsList` of the required
     /// Safe AAD components), if any.
     pub safe_aad: Option<Vec<u8>>,
@@ -242,6 +246,8 @@ impl GroupSpec {
             franking_agent: Some(franking_agent(&key, HUB_IDENTITY)),
             participant_list: Some(participant_list(&[ALICE, BOB])),
             base_room_policy: Some(base_room_policy()),
+            roles_list: None,
+            preauth_list: None,
             safe_aad: Some(FRANK_AAD_ONLY.to_vec()),
             // No external_receivers: every room today sends ordinary
             // handshakes (semiprivatemessage-08 is bead mimid-1wgh.4.79).
@@ -315,6 +321,12 @@ pub fn build_group(spec: &GroupSpec, group_id: &[u8]) -> BuiltGroup {
     }
     if let Some(data) = &spec.base_room_policy {
         components.push((BASE_ROOM_POLICY, data.clone()));
+    }
+    if let Some(data) = &spec.roles_list {
+        components.push((ROLES_LIST, data.clone()));
+    }
+    if let Some(data) = &spec.preauth_list {
+        components.push((PREAUTH_LIST, data.clone()));
     }
     if let Some(data) = &spec.external_receivers {
         components.push((mimi_mls::wire::EXTERNAL_RECEIVERS_COMPONENT, data.clone()));

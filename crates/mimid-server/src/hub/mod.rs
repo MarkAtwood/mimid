@@ -907,10 +907,15 @@ impl Hub {
     /// mimid-1wgh.6.35), and the
     /// participant list lists `creator` and every member's credential
     /// identity, and the group must carry a valid `base_room_policy`
-    /// (decision mimid-1wgh.6.57). A `room_metadata`, which is optional,
-    /// must decode and name `room_id`, byte for byte, as its `room_uri`
-    /// (decision mimid-1wgh.351 as amended). The GroupInfo must not carry a ratchet_tree
-    /// extension (decision mimid-1wgh.6.11).
+    /// (decision mimid-1wgh.6.57). Every policy component
+    /// (`base_room_policy`, `participant_list`, `roles_list` and
+    /// `preauth_list`) must decode with the decoder every later request
+    /// uses, so that a hosted room always has readable policy state
+    /// (decision mimid-1wgh.6.51; bead mimid-hehk.51). A
+    /// `room_metadata`, which is optional, must decode and name `room_id`,
+    /// byte for byte, as its `room_uri` (decision mimid-1wgh.351 as
+    /// amended). The GroupInfo must not carry a ratchet_tree extension
+    /// (decision mimid-1wgh.6.11).
     ///
     /// The bytes are stored as received.
     ///
@@ -930,6 +935,8 @@ impl Hub {
     /// [`HubError::InvalidBaseRoomPolicy`],
     /// [`HubError::MissingParticipantList`],
     /// [`HubError::InvalidParticipantList`],
+    /// [`HubError::InvalidRolesList`],
+    /// [`HubError::InvalidPreauthList`],
     /// [`HubError::CreatorNotListed`], [`HubError::MemberNotListed`],
     /// [`HubError::InvalidRoomMetadata`] or [`HubError::RoomUriNotRoomId`]
     /// if it breaks a hub rule, [`HubError::ParentNotHosted`] or
@@ -983,6 +990,11 @@ impl Hub {
             &self.limits,
         )?;
         room::check_room_metadata(&observer, room_id)?;
+        // Bead mimid-hehk.51: the policy components the checks above do
+        // not decode (roles_list and preauth_list) must decode with the
+        // decoder every later request uses, before the room ID is
+        // reserved or anything is stored.
+        room::check_policy_state(&observer, room_id)?;
         // The checks against the other rooms and the reservation of the
         // room ID are one hold of the map, so two creations of one room
         // or of one group cannot both pass.
@@ -1959,6 +1971,16 @@ pub enum HubError {
     /// The `participant_list` component is malformed.
     #[error("malformed participant_list component")]
     InvalidParticipantList(#[source] mimi_mls::tls_codec::Error),
+    /// The `roles_list` component does not decode (room-policy-04 §3).
+    #[error("malformed roles_list component")]
+    InvalidRolesList(#[source] components::ComponentError),
+    /// The `preauth_list` component does not decode (room-policy-04 §4).
+    #[error("malformed preauth_list component")]
+    InvalidPreauthList(#[source] components::ComponentError),
+    /// A component `state::room_state` reads that has no error of its
+    /// own does not decode.
+    #[error("malformed room policy component")]
+    InvalidPolicyComponent(#[source] components::ComponentError),
     /// The participant list does not list the creating user.
     #[error("the creator is not in the participant list")]
     CreatorNotListed,

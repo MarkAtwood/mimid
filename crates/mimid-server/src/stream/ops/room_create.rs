@@ -211,6 +211,9 @@ pub(crate) async fn create_core(
             | HubError::InvalidBaseRoomPolicy(_)
             | HubError::MissingParticipantList
             | HubError::InvalidParticipantList(_)
+            | HubError::InvalidRolesList(_)
+            | HubError::InvalidPreauthList(_)
+            | HubError::InvalidPolicyComponent(_)
             | HubError::CreatorNotListed
             | HubError::MemberNotListed { .. }
             | HubError::InvalidRoomMetadata(_)

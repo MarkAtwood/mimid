@@ -1320,6 +1320,9 @@ async fn create_room(State(hub): State<Arc<Hub>>, body: Json<CreateRoom>) -> Res
                 | HubError::InvalidBaseRoomPolicy(_)
                 | HubError::MissingParticipantList
                 | HubError::InvalidParticipantList(_)
+                | HubError::InvalidRolesList(_)
+                | HubError::InvalidPreauthList(_)
+                | HubError::InvalidPolicyComponent(_)
                 | HubError::CreatorNotListed
                 | HubError::MemberNotListed { .. }
                 | HubError::InvalidRoomMetadata(_)

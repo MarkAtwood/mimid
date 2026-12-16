@@ -118,6 +118,28 @@ async fn a_group_the_hub_refuses_is_422() {
 }
 
 #[tokio::test]
+async fn a_malformed_policy_list_is_422() {
+    // Bead mimid-hehk.51: roles_list or preauth_list that does not decode
+    // is refused by Hub::create_room like any other group it will not
+    // host, not accepted and then found unusable by every request.
+    for (roles_list, preauth_list) in [(Some(vec![0x01]), None), (None, Some(vec![0x01]))] {
+        let (_dir, hub, app) = fixture().await;
+        let mut spec = GroupSpec::valid_for(&hub);
+        spec.roles_list = roles_list;
+        spec.preauth_list = preauth_list;
+        let group = build_group(&spec, b"group-one");
+        let (status, body) = call(
+            &app,
+            create(ROOM_ID, &group.group_info, &group.ratchet_tree),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(problem_kind(&body), "group-refused");
+        assert!(hub.public_state(ROOM_ID).await.is_err(), "nothing hosted");
+    }
+}
+
+#[tokio::test]
 async fn a_room_under_another_domain_or_bad_base64_is_400() {
     let (_dir, hub, app) = fixture().await;
     let group = build_group(&GroupSpec::valid_for(&hub), b"group-one");
