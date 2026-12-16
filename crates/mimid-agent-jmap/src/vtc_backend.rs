@@ -20,8 +20,13 @@
 //! # Limitations
 //!
 //! - The VTC records live in the agent's own object store beside its
-//!   Chats and Messages, as a projection does. The MIMI room is the
-//!   durable thing; a VTCCall is how a client addresses it.
+//!   Chats and Messages, as a projection does, except a VTCCall, which
+//!   is derived from its MIMI room and is never stored. The MIMI room is
+//!   the durable thing; a VTCCall is how a client addresses it.
+//! - Ending or destroying a call leaves its room, the one change a
+//!   derived call can take, so `VTCCall/get` then reports it notFound
+//!   rather than `"ended"`: there is no stored ended call to return.
+//!   Every other patch is refused whole with `invalidProperties`.
 //! - `active_call_count` counts what this account holds, which is what
 //!   `maxConcurrentCalls` is about, and mimid advertises no limit.
 //! - A call the agent has not joined cannot carry an observed state
@@ -57,6 +62,70 @@ fn refuse(kind: SetErrorType, why: impl Into<String>) -> BackendSetError<MemoryE
     BackendSetError::SetError(Box::new(error))
 }
 
+/// The properties of the patch crate-jmap's handler builds to end a call:
+/// the requested state and the two server-set fields it fills in.
+const END_PATCH_PROPERTIES: &[&str] = &["state", "endedAt", "endReason"];
+
+/// `patch` as the JSON object an RFC 8620 §5.3 patch is, or `invalidPatch`.
+fn patch_map<O: SetObject>(
+    patch: &O::Patch,
+) -> Result<serde_json::Map<String, serde_json::Value>, BackendSetError<MemoryError>> {
+    match serde_json::to_value(patch) {
+        Ok(serde_json::Value::Object(map)) => Ok(map),
+        Ok(_) => Err(refuse(
+            SetErrorType::InvalidPatch,
+            "a VTCCall patch is not a JSON object",
+        )),
+        Err(e) => Err(refuse(
+            SetErrorType::InvalidPatch,
+            format!("a VTCCall patch does not serialize: {e}"),
+        )),
+    }
+}
+
+/// What refuses `patch` as a change to a derived call: `None` when it is
+/// the one patch a call here can take, and otherwise the properties to
+/// name in the refusal.
+///
+/// A call is its room ([`Render::new_call`](crate::render::Render::new_call)),
+/// so there is no stored object to change. Only `state: "ended"` means
+/// anything, and it leaves the room; anything beside it would be
+/// silently dropped if it were allowed through.
+fn unsupported_call_patch(
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<String>> {
+    if patch.get("state").and_then(serde_json::Value::as_str) == Some("ended") {
+        let mut extra: Vec<String> = patch
+            .keys()
+            .filter(|key| !END_PATCH_PROPERTIES.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        extra.sort_unstable();
+        return (!extra.is_empty()).then_some(extra);
+    }
+    let mut properties: Vec<String> = patch.keys().cloned().collect();
+    properties.sort_unstable();
+    Some(properties)
+}
+
+/// `invalidProperties` for a patch a derived call cannot take.
+fn unsupported_call_patch_error(properties: Vec<String>) -> BackendSetError<MemoryError> {
+    let error = SetError::new(SetErrorType::InvalidProperties)
+        .with_properties(properties)
+        .with_description(
+            "a VTCCall here is derived from its MIMI room, so the only patch \
+             it takes is state \"ended\", which leaves that room",
+        );
+    BackendSetError::SetError(Box::new(error))
+}
+
+/// `call` as an `O`, for the state comparison of a conditional update.
+fn call_as<O: SetObject>(call: &VtcCall) -> Result<O, MemoryError> {
+    serde_json::to_value(call)
+        .and_then(serde_json::from_value::<O>)
+        .map_err(|e| MemoryError::new(format!("a derived VTCCall: {e}")))
+}
+
 impl AgentChat {
     /// The store key of `call`'s own room, or a refusal naming why there
     /// is none: a call this agent is not in the room of.
@@ -75,6 +144,28 @@ impl AgentChat {
             SetErrorType::NotFound,
             "this agent is not in the call's room",
         ))
+    }
+
+    /// The one change a derived call can take: leave its own MIMI room.
+    ///
+    /// The call is the room ([`crate::render::Render::new_call`]), so this
+    /// is what `state: "ended"` and a destroy both mean. The room record
+    /// stays, as it does for every leave, and the derived call disappears
+    /// from `/get`. A room that has already gone is `notFound`, as the
+    /// object store would answer for an unknown id.
+    async fn leave_call(&self, call: &VtcCall) -> Result<(), BackendSetError<MemoryError>> {
+        match self.store().leave(call.id.as_ref()).await {
+            Ok(_) => {}
+            Err(mimid_agent_store::ActionError::NoSuchRoom(_)) => {
+                return Err(refuse(SetErrorType::NotFound, "no such call"));
+            }
+            Err(e) => return Err(refuse(SetErrorType::Forbidden, e.to_string())),
+        }
+        self.store()
+            .save()
+            .await
+            .map_err(|e| refuse(SetErrorType::Forbidden, e.to_string()))?;
+        Ok(())
     }
 
     /// The `VTCCall` of the room `room_key`, derived from the room, or
@@ -455,6 +546,16 @@ impl VtcBackend for AgentChat {
             .await
     }
 
+    /// Update a VTC object.
+    ///
+    /// A VTCCall is derived from its room, so there is no stored object
+    /// to patch. The only update this backend applies to one is the
+    /// handler's end patch (`state: "ended"` with the server-set
+    /// `endedAt` and `endReason`), which leaves the call's room; the call
+    /// is then no longer derived, and `/get` reports it notFound. Every
+    /// other patch is refused whole with `invalidProperties`, because
+    /// there is nowhere to keep it. Other VTC types are stored and go to
+    /// the object store as before.
     async fn update_object<O: SetObject + Send + Sync>(
         &self,
         caller: &Id,
@@ -462,53 +563,89 @@ impl VtcBackend for AgentChat {
         id: &Id,
         patch: O::Patch,
     ) -> Result<Option<O>, BackendSetError<MemoryError>> {
-        self.inner
-            .update_object(caller, account_id, id, patch)
-            .await
+        if O::TYPE_NAME != VtcCall::TYPE_NAME {
+            return self
+                .inner
+                .update_object(caller, account_id, id, patch)
+                .await;
+        }
+        let Some(call) = self.call_in_room(id.as_ref()) else {
+            return Err(refuse(SetErrorType::NotFound, "no such call"));
+        };
+        let patch = patch_map::<O>(&patch)?;
+        if patch.is_empty() {
+            return Ok(None);
+        }
+        if let Some(properties) = unsupported_call_patch(&patch) {
+            return Err(unsupported_call_patch_error(properties));
+        }
+        self.leave_call(&call).await?;
+        Ok(None)
     }
 
-    /// The conditional update, as far as this backend can make it one.
+    /// The conditional update of a VTC object.
     ///
-    /// THE CONDITION IS NOT ENFORCED HERE, and the reason is a bound
-    /// rather than a choice: `O` is only [`StatefulObject`], whose
-    /// supertrait is [`SetObject`], and reading an object back needs
-    /// [`GetObject`] — a sibling marker, not a supertrait. So there is no
-    /// way to read `O` generically to compare its state, and no way to
-    /// build an `O::State` to return if it differed. The reference
-    /// backend compares by decoding its own raw storage, which the
-    /// agent's object store does not expose.
+    /// For a derived VTCCall the stored state is the one `/get` derives:
+    /// `"active"` whenever the call exists. It is compared with `expected`
+    /// before the patch is looked at, as `MemoryBackend` compares its
+    /// stored state, so an end does not apply over a state that has moved.
+    /// `Ok(Err(state))` is the state now, exactly as it is for a stored
+    /// object, and a call that has gone is `notFound`.
     ///
-    /// What protects the invariant instead: the handlers read the call
-    /// and check its state before they call this, so `expected` is
-    /// already known to hold at that moment. The window this leaves is
-    /// two concurrent `VTCCall/set` requests on one call, where the
-    /// second would apply a patch the first had just made redundant —
-    /// an end applied twice, not a state the draft forbids. The agent
-    /// serves one user over loopback, so that window needs two of their
-    /// own clients racing.
-    ///
-    /// `Ok(Err(..))` is therefore never returned, and a caller that
-    /// needs a real compare-and-set should not read this as one.
+    /// Other VTC types keep the old limitation: there is no conditional
+    /// write to the Chat object store, and `O` cannot be read as a
+    /// [`StatefulObject`] without the [`GetObject`] marker it does not
+    /// require, so the condition is not checked for them. Their handlers
+    /// read and check the state first.
     async fn update_object_if<O: StatefulObject + Send + Sync>(
         &self,
         caller: &Id,
         account_id: &Id,
         id: &Id,
-        _expected: &[O::State],
+        expected: &[O::State],
         patch: O::Patch,
     ) -> Result<Result<Option<O>, O::State>, BackendSetError<MemoryError>> {
-        VtcBackend::update_object::<O>(self, caller, account_id, id, patch)
-            .await
-            .map(Ok)
+        if O::TYPE_NAME != VtcCall::TYPE_NAME {
+            return VtcBackend::update_object::<O>(self, caller, account_id, id, patch)
+                .await
+                .map(Ok);
+        }
+        let Some(call) = self.call_in_room(id.as_ref()) else {
+            return Err(refuse(SetErrorType::NotFound, "no such call"));
+        };
+        let stored = call_as::<O>(&call).map_err(BackendSetError::Other)?;
+        if !expected.contains(stored.state()) {
+            return Ok(Err(stored.state().clone()));
+        }
+        let patch = patch_map::<O>(&patch)?;
+        if patch.is_empty() {
+            return Ok(Ok(None));
+        }
+        if let Some(properties) = unsupported_call_patch(&patch) {
+            return Err(unsupported_call_patch_error(properties));
+        }
+        self.leave_call(&call).await?;
+        Ok(Ok(None))
     }
 
+    /// Destroy a VTC object.
+    ///
+    /// A VTCCall has no stored object to remove, so destroying it leaves
+    /// its room, which is how the call ends. Other VTC types are stored
+    /// and go to the object store as before.
     async fn destroy_object<O: SetObject + Send + Sync>(
         &self,
         caller: &Id,
         account_id: &Id,
         id: &Id,
     ) -> Result<(), BackendSetError<MemoryError>> {
-        self.inner.destroy_object::<O>(caller, account_id, id).await
+        if O::TYPE_NAME != VtcCall::TYPE_NAME {
+            return self.inner.destroy_object::<O>(caller, account_id, id).await;
+        }
+        let Some(call) = self.call_in_room(id.as_ref()) else {
+            return Err(refuse(SetErrorType::NotFound, "no such call"));
+        };
+        self.leave_call(&call).await
     }
 
     async fn get_objects_unscoped<O: GetObject + Send + Sync>(

@@ -70,6 +70,52 @@ fn with_vtc(dir: &std::path::Path, server: &common::Server) -> mimid_agent::Conf
     config
 }
 
+/// A chat made through the store, and a call started in it through
+/// `VTCCall/set`, as a client does. The call's id is the call room's
+/// store key (`Render::new_call`), so it also names that room.
+async fn chat_and_call(
+    alice: &Running,
+    client: &common::Client,
+    vtc: &str,
+    name: &str,
+) -> (mimid_agent_store::record::Room, String) {
+    let chat = alice
+        .store
+        .create_room(alice.store.new_key(), name, &[])
+        .await
+        .unwrap();
+    alice.store.save().await.unwrap();
+    let created = client
+        .call_using(
+            &[vtc],
+            "VTCCall/set",
+            json!({"create": {"k": {
+                "callType": "room",
+                "mediaTypes": ["audio"],
+                "chatId": chat.key,
+            }}}),
+        )
+        .await;
+    let call = created["created"]["k"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the call should be created: {created}"))
+        .to_owned();
+    (chat, call)
+}
+
+/// The ids of the account's Chats, sorted: a call room is a VTCCall, not
+/// a Chat, so a call that starts or ends must leave this list alone.
+async fn chat_ids(client: &common::Client) -> Vec<String> {
+    let mut ids: Vec<String> = client
+        .get("Chat", None)
+        .await
+        .iter()
+        .filter_map(|chat| chat["id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Oracle: decision mimid-1wgh.119, and RFC 8620 §3.3. Off by default,
 /// and off means the capability is absent from the Session and refused in
 /// `using`: a request naming it gets the request-level
@@ -815,5 +861,209 @@ async fn a_call_is_refused_when_the_participant_list_holds_three() {
     assert_eq!(messages, 0, "and announces nothing");
 
     drop(no_sync);
+    alice.stop().await;
+}
+
+/// Oracle: draft-atwood-jmap-vtc-00 §State Machine `"active" -> "ended"`
+/// and §Ending a Call, where the server sets `endedAt` and `endReason`.
+///
+/// A VTCCall here is derived from its own MIMI room rather than stored,
+/// so there is no call object for `VTCCall/set` to patch. Ending one must
+/// leave that room, after which the derivation has no call to return:
+/// `VTCCall/get` reports it notFound. The room record stays, as every
+/// left room does, and no Chat is made for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_a_call_over_jmap_leaves_its_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_vtc(dir.path(), &server)).await;
+    let client = alice.client().await;
+    let vtc = mimid_agent_jmap::vtc::CAPABILITY;
+
+    let (chat, call) = chat_and_call(&alice, &client, vtc, "planning").await;
+    let chats_before = chat_ids(&client).await;
+    assert!(
+        !chats_before.contains(&call),
+        "a call room is not a Chat: {chats_before:?}"
+    );
+    {
+        let state = alice.store.state();
+        let room = &state.rooms[&call];
+        assert!(room.call, "the call's own room");
+        assert_eq!(room.parent.as_deref(), Some(chat.uri.as_str()));
+        assert_eq!(room.status, mimid_agent_store::record::RoomStatus::Active);
+        assert!(
+            room.participants.iter().any(|p| p.user == ALICE),
+            "the user is in the call room they started: {room:?}"
+        );
+    }
+
+    let answer = client
+        .call_using(
+            &[vtc],
+            "VTCCall/set",
+            json!({"update": {&call: {"state": "ended"}}}),
+        )
+        .await;
+    assert!(
+        answer["notUpdated"]
+            .as_object()
+            .is_none_or(|m| m.is_empty()),
+        "{answer}"
+    );
+    let changed = &answer["updated"][&call];
+    assert_eq!(changed["endReason"], json!("completed"), "{answer}");
+    assert!(changed["endedAt"].is_string(), "{answer}");
+
+    // The derived call is gone: the room is no longer active, which is
+    // what `Render::new_call` derives a call from.
+    let get = client
+        .call_using(&[vtc], "VTCCall/get", json!({"ids": [&call]}))
+        .await;
+    assert_eq!(get["list"], json!([]), "{get}");
+    assert_eq!(get["notFound"], json!([&call]), "{get}");
+
+    {
+        let state = alice.store.state();
+        let room = &state.rooms[&call];
+        assert_ne!(
+            room.status,
+            mimid_agent_store::record::RoomStatus::Active,
+            "the user has left the call room"
+        );
+        assert!(
+            matches!(
+                room.status,
+                mimid_agent_store::record::RoomStatus::Leaving
+                    | mimid_agent_store::record::RoomStatus::Left
+            ),
+            "{room:?}"
+        );
+        assert!(room.call, "the room record is kept, not deleted");
+    }
+    assert_eq!(
+        chat_ids(&client).await,
+        chats_before,
+        "ending a call must not invent a Chat for its room"
+    );
+
+    alice.stop().await;
+}
+
+/// Oracle: the crate-jmap-vtc-server `VTCCall/set` destroy path, which
+/// has no `state` to patch, ends in `VtcBackend::destroy_object`. For a
+/// derived call that means leaving the room as well; destroying is not
+/// erasing the record of a room the user was in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn destroying_a_call_over_jmap_leaves_its_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_vtc(dir.path(), &server)).await;
+    let client = alice.client().await;
+    let vtc = mimid_agent_jmap::vtc::CAPABILITY;
+
+    let (_chat, call) = chat_and_call(&alice, &client, vtc, "standup").await;
+    let chats_before = chat_ids(&client).await;
+    assert!(!chats_before.contains(&call), "{chats_before:?}");
+
+    let answer = client
+        .call_using(&[vtc], "VTCCall/set", json!({"destroy": [&call]}))
+        .await;
+    assert!(
+        answer["notDestroyed"]
+            .as_object()
+            .is_none_or(|m| m.is_empty()),
+        "{answer}"
+    );
+    assert_eq!(answer["destroyed"], json!([&call]), "{answer}");
+
+    let get = client
+        .call_using(&[vtc], "VTCCall/get", json!({"ids": [&call]}))
+        .await;
+    assert_eq!(get["list"], json!([]), "{get}");
+    assert_eq!(get["notFound"], json!([&call]), "{get}");
+
+    {
+        let state = alice.store.state();
+        let room = &state.rooms[&call];
+        assert_ne!(
+            room.status,
+            mimid_agent_store::record::RoomStatus::Active,
+            "destroying the call leaves its room"
+        );
+        assert!(room.call, "the room record is kept, not deleted");
+    }
+    assert_eq!(
+        chat_ids(&client).await,
+        chats_before,
+        "destroying a call must not invent a Chat for its room"
+    );
+
+    alice.stop().await;
+}
+
+/// Oracle: RFC 8620 §5.3 `invalidProperties`, and `Render::new_call`'s
+/// rule that a call is the room: there is no stored object behind it to
+/// change. Only `state: "ended"` means anything here, so every other
+/// patch is refused whole, with the property that cannot be changed, and
+/// the call stays live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_patch_that_does_not_end_a_call_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_vtc(dir.path(), &server)).await;
+    let client = alice.client().await;
+    let vtc = mimid_agent_jmap::vtc::CAPABILITY;
+
+    let (_chat, call) = chat_and_call(&alice, &client, vtc, "planning").await;
+    let chats_before = chat_ids(&client).await;
+
+    // A property the draft lets a client set, but a derived call has
+    // nowhere to keep: the room carries no subject for a call.
+    let answer = client
+        .call_using(
+            &[vtc],
+            "VTCCall/set",
+            json!({"update": {&call: {"subject": "a subject the room cannot carry"}}}),
+        )
+        .await;
+    let refusal = &answer["notUpdated"][&call];
+    assert_eq!(refusal["type"], json!("invalidProperties"), "{answer}");
+    assert_eq!(refusal["properties"], json!(["subject"]), "{answer}");
+    let why = refusal["description"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("only") && why.contains("ended"),
+        "the refusal should say that ending is all a call accepts: {answer}"
+    );
+
+    // The same property beside an end: the whole patch is refused rather
+    // than the unsupported part being silently dropped.
+    let answer = client
+        .call_using(
+            &[vtc],
+            "VTCCall/set",
+            json!({"update": {&call: {"state": "ended", "subject": "and this"}}}),
+        )
+        .await;
+    let refusal = &answer["notUpdated"][&call];
+    assert_eq!(refusal["type"], json!("invalidProperties"), "{answer}");
+    assert_eq!(refusal["properties"], json!(["subject"]), "{answer}");
+
+    // Neither refusal touched the call: it is still live, in an active
+    // call room, and no Chat has appeared for it.
+    let get = client
+        .call_using(&[vtc], "VTCCall/get", json!({"ids": [&call]}))
+        .await;
+    assert_eq!(get["list"][0]["state"], json!("active"), "{get}");
+    {
+        let state = alice.store.state();
+        assert_eq!(
+            state.rooms[&call].status,
+            mimid_agent_store::record::RoomStatus::Active,
+            "a refused patch leaves the call room alone"
+        );
+    }
+    assert_eq!(chat_ids(&client).await, chats_before, "{chats_before:?}");
+
     alice.stop().await;
 }

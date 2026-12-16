@@ -33,6 +33,11 @@
 //!   call under a larger chat ([`mimid_agent_store::action::
 //!   CallOptions`]'s `among`); reaching it from here is bead
 //!   mimid-1wgh.131.
+//! - ENDING IS LEAVING. A `VTCCall/set` that sets `state` to `"ended"`,
+//!   or destroys the call, leaves the call's own MIMI room
+//!   (`VtcBackend::update_object`, `destroy_object`). There is no stored
+//!   ended call: `VTCCall/get` then reports the id notFound. The room
+//!   record stays, as a left room does, and no Chat is made for it.
 //! - NAT traversal is the one part of a call no amount of MLS makes
 //!   peer-to-peer. A relay learns the addresses of the clients that use
 //!   it and that encrypted bytes flow between them; it never learns the

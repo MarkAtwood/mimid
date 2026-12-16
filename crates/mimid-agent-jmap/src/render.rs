@@ -335,8 +335,12 @@ impl Render<'_> {
     ///
     /// `None` for a room that is not a call ([`Render::is_call_room`]),
     /// one with no parent, or one whose parent room this agent is not
-    /// in: there would be no chat for a client to show the call against. Also `None` for a room the user is leaving or has
-    /// left, which is how a call ends here.
+    /// in: there would be no chat for a client to show the call against.
+    /// Also `None` for a room the user is leaving or has left, which is
+    /// how a call ends here: `VTCCall/set` maps `state: "ended"` and
+    /// destroy to `Store::leave` of the call's room
+    /// (`crate::vtc_backend`), so an ended call disappears from `/get`
+    /// rather than being reported `"ended"`.
     ///
     /// # Limitations
     ///
@@ -346,7 +350,9 @@ impl Render<'_> {
     ///   time a client fetched it.
     /// - `endedAt` and `endReason` are absent. Nothing in the room says
     ///   why a call stopped, and a call that has stopped is a room the
-    ///   user is no longer in, which this returns `None` for.
+    ///   user is no longer in, which this returns `None` for. The
+    ///   `VTCCall/set` answer to ending one carries the handler's
+    ///   `endedAt` and `endReason`, but no later read does.
     /// - `mediaTypes` is empty and `subject` absent: the room carries
     ///   neither, and the announcement that used to carry them is gone.
     ///   The SDP is what says which media a call carries.
@@ -1047,6 +1053,13 @@ mod tests {
         assert!(Render::is_call_room(&state.rooms["R3"]));
         let vtc = render.new_call(&state.rooms["R3"]).expect("a VTCCall");
         assert_eq!(vtc["chatId"], json!("R1"), "{vtc}");
+        // A call ends by leaving its room, which is how `VTCCall/set`'s
+        // state "ended" and destroy are served (vtc_backend).
+        let mut ended = state.rooms["R3"].clone();
+        ended.status = mimid_agent_store::record::RoomStatus::Leaving;
+        assert_eq!(render.new_call(&ended), None);
+        ended.status = mimid_agent_store::record::RoomStatus::Left;
+        assert_eq!(render.new_call(&ended), None);
     }
 
     #[test]
