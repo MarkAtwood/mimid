@@ -854,7 +854,7 @@ fn a_joiner_cannot_change_the_built_in_components() {
 /// An mls-rs identity provider that accepts every successor, so that the
 /// independent implementation builds and signs an external Commit whose
 /// Remove targets another user's client, as a room-policy `canKick` would
-/// let a joiner do. RFC 9420 §12.4.3.2 still forbids it; mimi-mls must
+/// let a joiner do. RFC 9420 §12.2 still forbids it; mimi-mls must
 /// refuse it in both of its roles.
 #[derive(Clone, Debug)]
 struct Permissive;
@@ -917,8 +917,8 @@ fn permissive_client(name: &[u8]) -> Client<impl MlsConfig + use<>> {
         .build()
 }
 
-/// RFC 9420 §12.4.3.2: an external Commit may remove only an old version
-/// of the joiner. A joiner that room policy would let kick another user
+/// RFC 9420 §12.2: an external Commit may remove only an old version of
+/// the joiner. A joiner that room policy would let kick another user
 /// (`canKick`) may not do it in its external Commit: the remove is signed
 /// by mls-rs, and both a Member and an Observer refuse it.
 #[test]

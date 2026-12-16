@@ -373,8 +373,8 @@ fn a_key_package_to_add_is_refused_unless_its_chain_validates() {
     assert_eq!(alice.x509(&ec_trust(), NOW), Ok(None));
 }
 
-/// RFC 9420 §12.4.3.2: a resync's external Commit removes only the
-/// joiner's old leaf, and its path leaf must meet the Update successor
+/// RFC 9420 §12.2: a resync's external Commit removes only the joiner's
+/// old leaf, and its path leaf must meet the Update successor
 /// rules for that leaf. Here the old leaf is `x509`; the joiner has the
 /// same signature key but a BasicCredential with the same user URI. The
 /// Commit is built and signed by OpenMLS itself, then both a Member and an

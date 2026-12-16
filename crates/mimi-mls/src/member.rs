@@ -146,7 +146,7 @@
 //!   becomes a resync, allowed but reported to the caller (RFC 9420
 //!   §12.4.3.2, decision mimid-1wgh.4.55). Finding the removed leaf
 //!   verifies the GroupInfo and tree a second time.
-//! - An external Commit is held to RFC 9420 §12.2 and §12.4.3.2: at most
+//! - An external Commit is held to RFC 9420 §12.2: at most
 //!   one Remove, and it must remove an old leaf of the joiner; the
 //!   UpdatePath leaf must be a valid successor of the removed leaf, as an
 //!   Update's leaf must be (the same member identity, the same credential
@@ -3485,7 +3485,7 @@ pub(crate) fn check_staged_leaves_with_code_points(
     committer: Option<LeafNodeIndex>,
     code_points: Option<mls_didwebvh::CodePoints>,
 ) -> Result<(), SharedError> {
-    // RFC 9420 §12.2 and §12.4.3.2: an external Commit's Remove, and the
+    // RFC 9420 §12.2: an external Commit's Remove, and the
     // leaf that replaces it. `committer` is None for an external Commit;
     // every other caller names the committer.
     if committer.is_none() {
@@ -3959,7 +3959,7 @@ pub(crate) fn check_credential(leaf: &LeafNode) -> Result<(), SharedError> {
         .map_err(SharedError::X509)
 }
 
-/// RFC 9420 §12.2 and §12.4.3.2 for an external Commit: its one Remove,
+/// RFC 9420 §12.2 for an external Commit: its one Remove,
 /// if any, must remove an old leaf of the joiner, and the UpdatePath
 /// LeafNode must meet the same criteria as an Update's LeafNode for the
 /// removed leaf: the same member identity, the same credential type, the
@@ -3970,7 +3970,7 @@ pub(crate) fn check_credential(leaf: &LeafNode) -> Result<(), SharedError> {
 /// OpenMLS already refuses more than one inline Remove
 /// (`ExternalCommitValidationError::MultipleExternalInitProposals`), and
 /// refuses Remove proposals by reference; the count here states the
-/// RFC's rule where an application must (RFC 9420 §12.4.3.2).
+/// RFC's rule where an application must (RFC 9420 §12.2).
 pub(crate) fn check_external_commit(
     staged: &StagedCommit,
     current: &PublicGroup,
@@ -4183,11 +4183,10 @@ mod external_commit_tests {
         Err(format!("unexpected AppDataUpdate for {component_id:#06x}").into())
     }
 
-    /// RFC 9420 §12.4.3.2: an external Commit's list holds at most one
-    /// Remove. OpenMLS rejects two inline Removes before it stages an
-    /// external Commit, so the shared check is exercised on a staged
-    /// Commit with two Removes, as an external Commit's list would reach
-    /// it.
+    /// RFC 9420 §12.2: an external Commit's list holds at most one Remove.
+    /// OpenMLS rejects two inline Removes before it stages an external
+    /// Commit, so the shared check is exercised on a staged Commit with
+    /// two Removes, as an external Commit's list would reach it.
     #[test]
     fn a_staged_commit_with_two_removes_is_refused() {
         let alice =

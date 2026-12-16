@@ -51,8 +51,8 @@
 //!   the extension list, as ratchet-tree-options-02 §4 requires. A committer
 //!   that put it elsewhere signed different bytes, and the signature check
 //!   fails.
-//! - An external Commit is held to RFC 9420 §12.2 and §12.4.3.2: at most
-//!   one Remove, and it must remove an old leaf of the joiner; the
+//! - An external Commit is held to RFC 9420 §12.2: at most one Remove,
+//!   and it must remove an old leaf of the joiner; the
 //!   UpdatePath leaf must be a valid successor of the removed leaf, as an
 //!   Update's leaf must be (the same member identity, the same credential
 //!   type, decisions mimid-1wgh.192 and mimid-1wgh.4.81.15). A resync

@@ -570,8 +570,8 @@ fn permissive_client(name: &[u8]) -> Client<impl MlsConfig + use<>> {
         .build()
 }
 
-/// RFC 9420 §12.4.3.2 and decision mimid-1wgh.4.81.15: an external resync
-/// may not replace a `did_webvh` leaf by a BasicCredential of the same user
+/// RFC 9420 §12.2 and decision mimid-1wgh.4.81.15: an external resync may
+/// not replace a `did_webvh` leaf by a BasicCredential of the same user
 /// URI. mls-rs builds and signs the Commit; mimi-mls refuses it as a
 /// Member and as an Observer.
 #[test]

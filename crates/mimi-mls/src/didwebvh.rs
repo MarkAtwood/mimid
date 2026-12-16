@@ -12,7 +12,7 @@
 //!   §Binding to the LeafNode);
 //! - an Update, UpdatePath or external-Commit path leaf that replaces a
 //!   `did_webvh` leaf must be a valid successor (§Successor Credentials;
-//!   RFC 9420 §12.4.3.2);
+//!   RFC 9420 §12.2);
 //! - every Commit is checked against the tree and GroupContext it leads to
 //!   (§Group Consistency Rules), and a joiner checks what it receives;
 //! - the `did_webvh_heads` record is never removed once present, the
@@ -357,8 +357,8 @@ pub(crate) fn resulting_leaves<'a>(
         })
         .collect();
     let mut added = Vec::new();
-    // RFC 9420 §12.4.3.2: an external Commit's Remove removes an old
-    // version of the joiner, and its UpdatePath leaf replaces that leaf.
+    // RFC 9420 §12.2: an external Commit's Remove removes an old version
+    // of the joiner, and its UpdatePath leaf replaces that leaf.
     // `committer` is None for an external Commit, so remember the removed
     // leaf here for the path leaf below.
     let mut external_removed = None;
