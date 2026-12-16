@@ -97,10 +97,11 @@
 //!   credential, so it can be that much behind. The agent token keeps no
 //!   last use.
 //! - When the table cannot be read again after a write of this process's
-//!   (an add, replace or revoke, which then still succeeds; bead
-//!   mimid-hehk.182), or before a check, checks go by the rows read
-//!   before, until a read succeeds: a revoked password still logs in
-//!   and a new one does not.
+//!   (an add, replace, revoke or agent-token replacement, which then
+//!   still succeeds; beads mimid-hehk.182 and mimid-hehk.352), or before
+//!   a check, checks go by the rows read before, until a read succeeds:
+//!   a revoked password or replaced agent token still logs in and a new
+//!   one does not.
 //! - The Bearer cache holds at most [`MAX_CACHED`] entries and is emptied
 //!   when full.
 //! - Every user's unrevoked rows are read again on each change to the
@@ -1231,10 +1232,11 @@ impl Logins {
     }
 
     /// [`Logins::reload`] after this connection committed a write, which
-    /// cannot be undone by then (bead mimid-hehk.182): a failure is logged
-    /// and the rows read before are marked stale, so the next
-    /// [`Logins::refresh`] (every check runs one) reads them again. Until
-    /// one succeeds, checks go by the rows read before the write.
+    /// cannot be undone by then (beads mimid-hehk.182 and mimid-hehk.352):
+    /// a failure is logged and the rows read before are marked stale, so
+    /// the next [`Logins::refresh`] (every check runs one) reads them
+    /// again. Until one succeeds, checks go by the rows read before the
+    /// write.
     fn reload_after_write(&self) {
         if let Err(error) = self.reload() {
             lock(&self.loaded).data_version = None;
@@ -1309,7 +1311,9 @@ impl Logins {
     ///
     /// # Errors
     ///
-    /// The database's.
+    /// The database's, before the token is replaced; once it is, a
+    /// failure to read the table again is logged, and the next check
+    /// reads it.
     ///
     /// # Panics
     ///
@@ -1346,7 +1350,7 @@ impl Logins {
             tx.commit().map_err(self.database_error())?;
             id
         };
-        self.reload()?;
+        self.reload_after_write();
         if current {
             tracing::info!(
                 name: "agent_credential_token_replaced",
@@ -2536,6 +2540,36 @@ mod tests {
         assert_eq!(logins.check_plain(password.shown().as_bytes(), None), None);
         assert!(!logins.is_active(info.id));
         assert_eq!(credentials.list(), vec![revoked]);
+    }
+
+    /// A reload that fails after `set_operator_token` has committed does
+    /// not make it report an error (bead mimid-hehk.352): the write is
+    /// already durable, so the new id is returned, and the next check
+    /// reads the table again, which the connection's own write would not
+    /// make it do: the old token is refused and the new one admits the
+    /// front end.
+    #[test]
+    fn a_failed_reload_after_set_operator_token_keeps_the_new_token() {
+        let (dir, credentials) = open();
+        let logins = credentials.logins();
+        let old = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+        let new = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
+        let old_id = logins.set_operator_token(old).unwrap();
+        assert_eq!(logins.check_hello(old).unwrap().id, old_id);
+        fail_next_reload(logins);
+        let new_id = logins.set_operator_token(new).unwrap();
+        reload_failed(logins);
+        assert_ne!(new_id, old_id);
+        assert_eq!(logins.check_hello(old), None);
+        let login = logins.check_hello(new).unwrap();
+        assert_eq!(login.id, new_id);
+        assert!(login.is_operator());
+        assert!(!logins.is_active(old_id));
+        assert!(logins.is_active(new_id));
+        // Durable, not only in this instance's rows after the next read.
+        let reopened = Logins::open(&dir.path().join("state/mimid.sqlite")).unwrap();
+        assert_eq!(reopened.check_hello(old), None);
+        assert_eq!(reopened.check_hello(new).unwrap().id, new_id);
     }
 
     /// `replace` swaps an app password in one step: the old one stops
