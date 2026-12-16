@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use jmap_server::{Dispatcher, Id, JmapRequest, State};
 use mimid_agent_core::{Agent, AgentConfig};
 use mimid_agent_jmap::{AgentChat, Options, SyncError};
+use mimid_agent_store::record::Octets;
+use mimid_agent_store::sync::MAX_ALIASES;
 use mimid_agent_store::{Change, Frontend};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -302,6 +304,16 @@ async fn send(alice: &Client, chat: &str, body: &str) -> String {
         .await
 }
 
+/// `send` with more of the Message's properties.
+async fn send_with(alice: &Client, chat: &str, body: &str, extra: Value) -> String {
+    let mut object = json!({"chatId": chat, "body": body, "sentAt": SENT_AT});
+    object
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    alice.create("Message", object).await
+}
+
 /// A front end whose part in a save that adds a message fails while it
 /// is set, so the save writes nothing and the delivery it would
 /// acknowledge is not. Only such a save: over the live stream a sync can
@@ -517,4 +529,408 @@ async fn a_message_destroyed_here_stays_destroyed_when_delivered_again() {
     send(&alice, &chat, "third").await;
     bob.sync_until_body("third").await.unwrap();
     assert_eq!(bob.bodies().await, ["third"]);
+}
+
+/// A read beside a reaction in one `Message/set` update: the reaction
+/// makes the patch a content write, but the read is local and must still
+/// reach the store, with the delete-after-read deadline it starts
+/// (bead mimid-hehk.163).
+#[tokio::test]
+async fn read_at_and_a_reaction_in_one_patch_reach_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (alice, bob, chat) = chat_of_two(&server, dir.path()).await;
+    send_with(
+        &alice,
+        &chat,
+        "read me",
+        json!({"expiresAfterReadSeconds": 3600}),
+    )
+    .await;
+    bob.sync_until_body("read me").await.unwrap();
+    let id = bob.all("Message").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read_at = "2026-12-04T10:00:00Z";
+    let at = mimid_agent_store::convert::parse_utc_date(read_at).unwrap();
+
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&id: {
+                "readAt": read_at,
+                "reactions/r1": {"emoji": "\u{1f44d}"},
+            }}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&id).is_some(), "{answer}");
+
+    let store = bob.chat.store();
+    let record = store.state().messages[&id].clone();
+    assert_eq!(record.read_at, Some(at), "{record:?}");
+    assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
+    assert_eq!(store.next_expiry(), Some(at + 3_600_000));
+
+    let shown = bob
+        .all("Message")
+        .await
+        .into_iter()
+        .find(|m| m["id"] == json!(id))
+        .unwrap();
+    assert!(shown["readAt"].is_string(), "{shown}");
+    assert_eq!(shown["reactions"]["r1"]["emoji"], json!("\u{1f44d}"));
+}
+
+/// A local deletion beside a reaction in one `Message/set` update: the
+/// reaction's content write must not lose the deletion (bead
+/// mimid-hehk.163).
+#[tokio::test]
+async fn deleted_at_and_a_reaction_in_one_patch_reach_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (alice, bob, chat) = chat_of_two(&server, dir.path()).await;
+    send(&alice, &chat, "delete me").await;
+    bob.sync_until_body("delete me").await.unwrap();
+    let id = bob.all("Message").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deleted_at = "2026-12-04T10:00:00Z";
+    let at = mimid_agent_store::convert::parse_utc_date(deleted_at).unwrap();
+
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&id: {
+                "deletedAt": deleted_at,
+                "reactions/r1": {"emoji": "\u{1f44d}"},
+            }}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&id).is_some(), "{answer}");
+
+    let store = bob.chat.store();
+    let record = store.state().messages[&id].clone();
+    let deletion = record.deleted.as_ref().expect("the deletion is recorded");
+    assert_eq!(deletion.at, at, "{record:?}");
+    assert!(!deletion.for_all, "{record:?}");
+    assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
+
+    let shown = bob
+        .all("Message")
+        .await
+        .into_iter()
+        .find(|m| m["id"] == json!(id))
+        .unwrap();
+    assert!(shown["deletedAt"].is_string(), "{shown}");
+    assert_eq!(shown["body"], json!(""), "{shown}");
+}
+
+/// The same with an edit beside the local deletion: crate-jmap empties
+/// the Message for `deletedAt`, and the store's record must hold the
+/// deletion too (bead mimid-hehk.163).
+#[tokio::test]
+async fn deleted_at_beside_an_edit_and_a_reaction_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (_alice, bob, _chat) = chat_of_two(&server, dir.path()).await;
+    let chat_b = bob.all("Chat").await[0]["id"].as_str().unwrap().to_owned();
+    let id = bob
+        .create(
+            "Message",
+            json!({"chatId": chat_b, "body": "mine", "sentAt": SENT_AT}),
+        )
+        .await;
+    let deleted_at = "2026-12-04T10:00:00Z";
+    let at = mimid_agent_store::convert::parse_utc_date(deleted_at).unwrap();
+
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&id: {
+                "deletedAt": deleted_at,
+                "body": "edited",
+                "reactions/r1": {"emoji": "\u{1f44d}"},
+            }}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&id).is_some(), "{answer}");
+
+    let store = bob.chat.store();
+    let state = store.state();
+    let record = &state.messages[&id];
+    let deletion = record.deleted.as_ref().expect("the deletion is recorded");
+    assert_eq!(deletion.at, at, "{record:?}");
+    assert!(!deletion.for_all, "{record:?}");
+    assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
+}
+
+/// A patch that carries only content (a reaction) leaves the local read
+/// and deletion state alone: the fix records local fields only when the
+/// patch holds them (bead mimid-hehk.163).
+#[tokio::test]
+async fn a_content_only_patch_leaves_local_read_and_deletion_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (alice, bob, chat) = chat_of_two(&server, dir.path()).await;
+    send_with(
+        &alice,
+        &chat,
+        "content only",
+        json!({"expiresAfterReadSeconds": 60}),
+    )
+    .await;
+    bob.sync_until_body("content only").await.unwrap();
+    let id = bob.all("Message").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&id: {"reactions/r1": {"emoji": "\u{1f44d}"}}}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&id).is_some(), "{answer}");
+
+    let store = bob.chat.store();
+    let state = store.state();
+    let record = &state.messages[&id];
+    assert_eq!(record.read_at, None, "{record:?}");
+    assert!(record.deleted.is_none(), "{record:?}");
+    assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
+    drop(state);
+    assert_eq!(store.next_expiry(), None);
+}
+
+/// `burnOnRead` keeps its own path (crate-jmap's
+/// `read_and_burn_message`), which the mixed-patch fix must not disturb
+/// (bead mimid-hehk.163).
+#[tokio::test]
+async fn read_at_on_a_burn_on_read_message_still_burns_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (alice, bob, chat) = chat_of_two(&server, dir.path()).await;
+    send_with(&alice, &chat, "burn", json!({"burnOnRead": true})).await;
+    bob.sync_until_body("burn").await.unwrap();
+    let id = bob.all("Message").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&id: {"readAt": "2026-12-04T10:00:00Z"}}}),
+        )
+        .await;
+    assert!(
+        answer["notUpdated"]
+            .as_object()
+            .is_none_or(|m| m.is_empty()),
+        "{answer}"
+    );
+    assert!(bob.all("Message").await.is_empty());
+    assert!(!bob.chat.store().state().messages.contains_key(&id));
+}
+
+/// A reaction and an edit in one patch are two writes, in that order.
+/// When the edit is refused the client gets `notUpdated` although the
+/// reaction reached the room: there is no rollback (bead
+/// mimid-hehk.163).
+#[tokio::test]
+async fn a_reaction_is_sent_before_a_refused_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (_alice, bob, _chat) = chat_of_two(&server, dir.path()).await;
+    let chat_b = bob.all("Chat").await[0]["id"].as_str().unwrap().to_owned();
+    let id = bob
+        .create(
+            "Message",
+            json!({"chatId": chat_b, "body": "mine", "sentAt": SENT_AT}),
+        )
+        .await;
+    // The edit is refused by the store: the message has as many versions
+    // as it may. The reaction before it is still sent.
+    {
+        let store = bob.chat.store();
+        let mut state = store.state();
+        state.messages.get_mut(&id).unwrap().aliases =
+            (0..MAX_ALIASES).map(|n| Octets([n as u8; 32])).collect();
+    }
+
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&id: {
+                "reactions/r1": {"emoji": "\u{1f44d}"},
+                "body": "edited",
+            }}}),
+        )
+        .await;
+    assert_eq!(answer["notUpdated"][&id]["type"], "forbidden", "{answer}");
+
+    let store = bob.chat.store();
+    let state = store.state();
+    let record = &state.messages[&id];
+    assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
+    assert_eq!(record.body, "mine", "the edit was not applied");
+}
+
+/// The same partial failure, and the local read beside the content
+/// writes: the read must be recorded although the edit is refused. The
+/// handler refuses an edit of a received Message before the backend
+/// (crate-jmap `edit_forbidden`), so this calls the backend the handler
+/// calls, with the patch the handler would pass (bead mimid-hehk.163).
+#[tokio::test]
+async fn local_read_state_is_recorded_when_a_combined_content_write_fails() {
+    use jmap_chat_server::ChatStore;
+    use jmap_chat_types::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (alice, bob, chat) = chat_of_two(&server, dir.path()).await;
+    send_with(
+        &alice,
+        &chat,
+        "read and react",
+        json!({"expiresAfterReadSeconds": 60}),
+    )
+    .await;
+    bob.sync_until_body("read and react").await.unwrap();
+    let id = bob.all("Message").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The edit is refused by the store (too many versions); the reaction
+    // before it is still sent.
+    {
+        let store = bob.chat.store();
+        let mut state = store.state();
+        state.messages.get_mut(&id).unwrap().aliases =
+            (0..MAX_ALIASES).map(|n| Octets([n as u8; 32])).collect();
+    }
+    let read_at = "2026-12-04T10:00:00Z";
+    let at = mimid_agent_store::convert::parse_utc_date(read_at).unwrap();
+    let account = bob.chat.account_id().clone();
+    let patch: jmap_types::PatchObject = serde_json::from_value(json!({
+        "readAt": read_at,
+        "reactions/r1": {"emoji": "\u{1f44d}"},
+        "body": "edited",
+    }))
+    .unwrap();
+
+    let result = bob
+        .chat
+        .update_object::<Message>(&account, &account, &Id::from(id.as_str()), patch)
+        .await;
+    assert!(result.is_err(), "the edit is refused");
+
+    let store = bob.chat.store();
+    let state = store.state();
+    let record = &state.messages[&id];
+    assert_eq!(record.read_at, Some(at), "{record:?}");
+    assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
+}
+
+/// A failed delete-for-all leaves no local deletion. crate-jmap's
+/// `augment_patch` replaces the client's `deletedAt` with its own time
+/// whenever `deletedForAll` is true, so the backend cannot treat the
+/// patch's `deletedAt` as a local deletion: a retraction is all or
+/// nothing (draft-atwood-jmap-chat-00 §Deleting a Message; bead
+/// mimid-hehk.163).
+#[tokio::test]
+async fn a_failed_retraction_leaves_the_message_undeleted_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (_alice, bob, _chat) = chat_of_two(&server, dir.path()).await;
+    let chat_b = bob.all("Chat").await[0]["id"].as_str().unwrap().to_owned();
+    let id = bob
+        .create(
+            "Message",
+            json!({"chatId": chat_b, "body": "mine", "sentAt": SENT_AT}),
+        )
+        .await;
+    // The retraction is refused by the store: the message has as many
+    // versions as it may. The reaction before it is still sent.
+    {
+        let store = bob.chat.store();
+        let mut state = store.state();
+        state.messages.get_mut(&id).unwrap().aliases =
+            (0..MAX_ALIASES).map(|n| Octets([n as u8; 32])).collect();
+    }
+
+    // Both fields, as a client sends them: crate-jmap replaces the
+    // `deletedAt` with its own time for a delete-for-all.
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&id: {
+                "deletedAt": "2026-12-04T10:00:00Z",
+                "deletedForAll": true,
+                "reactions/r1": {"emoji": "\u{1f44d}"},
+            }}}),
+        )
+        .await;
+    assert_eq!(answer["notUpdated"][&id]["type"], "forbidden", "{answer}");
+
+    let store = bob.chat.store();
+    let record = store.state().messages[&id].clone();
+    assert!(record.deleted.is_none(), "{record:?}");
+    assert_eq!(record.body, "mine", "{record:?}");
+    assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
+
+    let shown = bob
+        .all("Message")
+        .await
+        .into_iter()
+        .find(|m| m["id"] == json!(id))
+        .unwrap();
+    assert_eq!(shown["body"], json!("mine"), "{shown}");
+    assert!(
+        shown.get("deletedAt").is_none() || shown["deletedAt"].is_null(),
+        "{shown}"
+    );
+}
+
+/// A local deletion is still recorded when the content write of the
+/// same patch fails: `deletedAt` without `deletedForAll` is the
+/// client's own, and the store keeps it (bead mimid-hehk.163).
+#[tokio::test]
+async fn a_local_deletion_is_recorded_when_a_reaction_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (alice, bob, chat) = chat_of_two(&server, dir.path()).await;
+    send(&alice, &chat, "delete me").await;
+    bob.sync_until_body("delete me").await.unwrap();
+    let id = bob.all("Message").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deleted_at = "2026-12-04T10:00:00Z";
+    let at = mimid_agent_store::convert::parse_utc_date(deleted_at).unwrap();
+
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&id: {
+                "deletedAt": deleted_at,
+                "reactions/r1": {"emoji": "\u{1f44d}", "customEmojiId": "x"},
+            }}}),
+        )
+        .await;
+    assert_eq!(
+        answer["notUpdated"][&id]["type"], "invalidProperties",
+        "{answer}"
+    );
+
+    let store = bob.chat.store();
+    let state = store.state();
+    let record = &state.messages[&id];
+    let deletion = record.deleted.as_ref().expect("the deletion is recorded");
+    assert_eq!(deletion.at, at, "{record:?}");
+    assert!(!deletion.for_all, "{record:?}");
+    assert!(record.reactions.is_empty(), "{record:?}");
 }

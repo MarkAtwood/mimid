@@ -2604,7 +2604,16 @@ Added on 2026-11-20:
       `reactions/<senderReactionId>` with an object reacts, the
       `senderReactionId` kept as the store key, `sentAt` set to the hub's
       time; `null` takes it back; a changed `emoji` takes the old one back
-      and sends the new. `customEmojiId` is `invalidProperties`.
+      and sends the new. `customEmojiId` is `invalidProperties`. A patch
+      that also edits or retracts the Message sends the reaction first;
+      if the edit or retraction is then refused, the reaction has reached
+      the room although the update answers `notUpdated` (bead
+      mimid-hehk.163). The local `readAt`, and `deletedAt` when
+      `deletedForAll` is not set (a local deletion), of the same patch
+      are recorded in the store whatever the content writes do. A
+      `deletedForAll` patch is a retraction: crate-jmap replaces its
+      `deletedAt` with the server's time, so a failed retraction records
+      no local deletion.
     - **IRC.** With message-tags: TAGMSG from the reacting user with
       `+draft/react=<text>` and `+draft/reply=<msgid>`; taken back,
       `+draft/unreact=<text>` (the unreact tag is *unverified* against

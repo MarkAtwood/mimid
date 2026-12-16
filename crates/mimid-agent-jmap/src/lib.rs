@@ -310,6 +310,14 @@
 //!   receivers (an INVENTED extension, decision mimid-1wgh.84); other
 //!   implementations keep such a Message. The `Chat/set` update of
 //!   `messageExpirySeconds` is honoured only on a room-bound Chat.
+//! - A `Message/set` update that combines a reaction with an edit or a
+//!   retraction sends the reaction first. If the edit or retraction is
+//!   then refused, the reaction has reached the room although the
+//!   update answers `notUpdated`; there is no rollback. The local
+//!   `readAt`, and `deletedAt` when `deletedForAll` is not set (a local
+//!   deletion), of the same update are recorded in the store whatever
+//!   the content writes do; a failed retraction records no local
+//!   deletion (bead mimid-hehk.163).
 //! - Sending attachments needs a server that stores them, and receiving
 //!   them one that fetches them, as its live stream hello says
 //!   (`stores_assets`, `fetches_assets`; docs/design/binary-live-stream.md);

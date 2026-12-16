@@ -986,8 +986,11 @@ impl AgentChat {
     /// Writes into the records what a client changed of a local object
     /// `id` of type `type_name` (a ChatContact's `displayName`, a
     /// ReadPosition, a Message's local deletion), as the backend holds it
-    /// after the write, through the store's method for it. A failure to
-    /// read the object is logged: the write has already succeeded.
+    /// after the write, through the store's method for it. A Message's
+    /// local read/deletion beside a content write is recorded by
+    /// [`Self::record_message_local`] instead, whatever that write did.
+    /// A failure to read the object is logged: the write has already
+    /// succeeded.
     async fn record_local(&self, type_name: &str, id: &Id) {
         if let Err(error) = self.try_record_local(type_name, id).await {
             tracing::error!(
@@ -1053,6 +1056,43 @@ impl AgentChat {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Records the local read and deletion state a `Message/set` update
+    /// `patch` carries, as [`Store::mark_read`] and
+    /// [`Store::mark_deleted`] keep it, after the content writes have
+    /// been attempted, whatever their result. A reaction and an edit are
+    /// sent one after the other, and a failure of the edit leaves the
+    /// reaction sent (bead mimid-hehk.163); the local state is recorded
+    /// all the same.
+    ///
+    /// A `deletedAt` beside `deletedForAll` is not local. crate-jmap's
+    /// `augment_patch` replaces it with the server's time whenever
+    /// `deletedForAll` is true, so the backend sees only the retraction's
+    /// timestamp; the client's value, if it supplied both, is gone before
+    /// the patch arrives. A retraction that was sent keeps its deletion,
+    /// at the hub's acceptance time and for everyone
+    /// ([`Store::retract`]); one that was not leaves no local deletion.
+    /// Without `deletedForAll`, `deletedAt` is the client's local
+    /// deletion, and it is recorded even when a reaction or edit in the
+    /// same patch fails.
+    fn record_message_local(&self, id: &Id, patch: &Value) {
+        let at = |field: &str| {
+            patch
+                .get(field)
+                .filter(|value| !value.is_null())
+                .and_then(Value::as_str)
+                .and_then(parse_utc_date)
+        };
+        let retracts = patch.get("deletedForAll").and_then(Value::as_bool) == Some(true);
+        if !retracts && let Some(at) = at("deletedAt") {
+            self.store.mark_deleted(id.as_ref(), at);
+        }
+        // The owner's readAt is the read of the read rules
+        // (docs/design/agent-frontends.md §7.22); only the first counts.
+        if let Some(at) = at("readAt") {
+            self.store.mark_read(id.as_ref(), at);
+        }
     }
 
     /// Forgets in the records the local object `id` of type `type_name`
@@ -1759,15 +1799,25 @@ impl ChatStore for AgentChat {
             // first (crate::edits).
             "Message" => {
                 let mut value = serde_json::to_value(&patch).map_err(serde_failure)?;
-                if let Some(reacted) = self.send_reactions(id, &value).await? {
-                    value = reacted;
-                    patch = serde_json::from_value(value.clone()).map_err(serde_failure)?;
-                    content = true;
+                let written = async {
+                    if let Some(reacted) = self.send_reactions(id, &value).await? {
+                        value = reacted;
+                        patch = serde_json::from_value(value.clone()).map_err(serde_failure)?;
+                        content = true;
+                    }
+                    if let Some(changed) = self.send_change(id, &value).await? {
+                        patch = serde_json::from_value(changed).map_err(serde_failure)?;
+                        content = true;
+                    }
+                    Ok::<(), BackendSetError<MemoryError>>(())
                 }
-                if let Some(changed) = self.send_change(id, &value).await? {
-                    patch = serde_json::from_value(changed).map_err(serde_failure)?;
-                    content = true;
-                }
+                .await;
+                // A reaction is sent before an edit, and a failure of
+                // the edit leaves the reaction sent (bead
+                // mimid-hehk.163): record the local read and deletion
+                // whatever the content writes did.
+                self.record_message_local(id, &value);
+                written?;
             }
             // draft-atwood-jmap-chat-00 §Verifying a Contact: the store
             // checks and makes the verifications; the echoes are never
