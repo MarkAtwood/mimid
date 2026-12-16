@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use tokio_tungstenite::tungstenite::Message;
 
 const ALICE: &str = "mimi://a.example/u/alice";
+const BOB: &str = "mimi://a.example/u/bob";
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -335,6 +336,78 @@ async fn revoking_a_token_by_id_closes_its_idle_connections() {
     );
     expect_error(&mut first, None, code::UNAUTHORIZED, true).await;
     expect_error(&mut second, None, code::UNAUTHORIZED, true).await;
+    send(&mut kept, &request(1, Op::ListChats)).await;
+    assert!(matches!(
+        receive(&mut kept, Some(OpKind::ListChats)).await,
+        Some(ProviderMessage::Ack(_))
+    ));
+}
+
+/// Bead mimid-hehk.59: deleting an account revokes its tokens, so the
+/// idle connections they opened close at once, with `Error` `unauthorized`;
+/// another account's connection stays open.
+#[tokio::test]
+async fn deleting_an_account_closes_its_idle_connections() {
+    let server = server().await;
+    let account = server
+        .store
+        .account_for_token(&server.token)
+        .await
+        .unwrap()
+        .unwrap();
+    let tablet = server
+        .store
+        .issue_named_token(&account.account_id, Some("tablet"), 3)
+        .await
+        .unwrap();
+    let mut laptop = server.open().await;
+    let mut tablet_socket = server.connect().await;
+    send(&mut tablet_socket, &hello(&tablet.token.expose_secret())).await;
+    assert!(matches!(
+        receive(&mut tablet_socket, None).await,
+        Some(ProviderMessage::Hello(_))
+    ));
+
+    // Another account's connection, to check that it stays open.
+    let bob = server
+        .store
+        .create_account(&Domain::try_from("a.example".to_owned()).unwrap(), BOB, 4)
+        .await
+        .unwrap();
+    let bob_token = server.store.issue_token(&bob, 5).await.unwrap();
+    let mut kept = server.connect().await;
+    send(&mut kept, &hello(&bob_token.expose_secret())).await;
+    assert!(matches!(
+        receive(&mut kept, None).await,
+        Some(ProviderMessage::Hello(_))
+    ));
+
+    let revocations = server.store.subscribe_revocations();
+    let gone = server.store.delete_account(ALICE).await.unwrap().unwrap();
+    assert_eq!(gone.tokens, 2, "{gone:?}");
+    assert_eq!(server.store.tokens_of_user(ALICE).await.unwrap(), None);
+    for token in [&server.token, &tablet.token] {
+        assert!(
+            server
+                .store
+                .account_for_token(token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // The socket is the event: the deadline only turns a missing close
+    // into a failure in seconds, not at nextest's ten-minute limit.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        expect_error(&mut laptop, None, code::UNAUTHORIZED, true).await;
+        expect_error(&mut tablet_socket, None, code::UNAUTHORIZED, true).await;
+    })
+    .await
+    .expect("deleting the account left its idle connection open");
+    assert!(revocations.borrow().contains(&account.token_id));
+    assert!(revocations.borrow().contains(&tablet.id));
+
     send(&mut kept, &request(1, Op::ListChats)).await;
     assert!(matches!(
         receive(&mut kept, Some(OpKind::ListChats)).await,

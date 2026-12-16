@@ -345,10 +345,12 @@ impl Store {
     }
 
     /// The ids of the tokens revoked since the store was opened, updated as
-    /// each is revoked ([`Store::revoke_token_id`], [`Store::revoke_token`]).
-    /// A connection authenticated by a token waits for its id to appear,
-    /// then closes; an id already in the set ends it at once, so a token
-    /// revoked between its check and the subscription is not missed.
+    /// each is revoked ([`Store::revoke_token_id`], [`Store::revoke_token`])
+    /// or its account is deleted ([`Store::delete_account`], which
+    /// announces only the tokens that were still valid). A connection
+    /// authenticated by a token waits for its id to appear, then closes; an
+    /// id already in the set ends it at once, so a token revoked between its
+    /// check and the subscription is not missed.
     pub fn subscribe_revocations(&self) -> tokio::sync::watch::Receiver<BTreeSet<String>> {
         self.revoked.subscribe()
     }

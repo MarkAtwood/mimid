@@ -849,6 +849,60 @@ mod tests {
         store.close().await;
     }
 
+    /// Bead mimid-hehk.59: deleting an account announces the ids of the
+    /// tokens that were still valid, so its idle streams close. A token
+    /// already revoked was announced when it was revoked; announcing it
+    /// again would wake every subscriber for nothing.
+    #[tokio::test]
+    async fn deleting_an_account_announces_only_its_unrevoked_tokens() {
+        const BOB: &str = "mimi://a.example/u/bob";
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir).await;
+        let mut revocations = store.subscribe_revocations();
+        revocations.borrow_and_update();
+
+        let alice = store
+            .create_account(&domain("a.example"), ALICE, 1)
+            .await
+            .unwrap();
+        let old = store.issue_named_token(&alice, None, 2).await.unwrap();
+        let live = store
+            .issue_named_token(&alice, Some("laptop"), 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.revoke_token_id(&old.id, 4).await.unwrap(),
+            TokenRevocation::Revoked
+        );
+        assert!(revocations.has_changed().unwrap());
+        revocations.borrow_and_update();
+        let gone = store.delete_account(ALICE).await.unwrap().unwrap();
+        assert_eq!(gone.tokens, 2, "{gone:?}");
+        assert!(revocations.has_changed().unwrap());
+        let announced = revocations.borrow_and_update();
+        assert!(announced.contains(&live.id));
+        assert!(announced.contains(&old.id), "announced when revoked");
+        drop(announced);
+
+        let bob = store
+            .create_account(&domain("a.example"), BOB, 5)
+            .await
+            .unwrap();
+        let old = store.issue_named_token(&bob, None, 6).await.unwrap();
+        assert_eq!(
+            store.revoke_token_id(&old.id, 7).await.unwrap(),
+            TokenRevocation::Revoked
+        );
+        assert!(revocations.has_changed().unwrap());
+        revocations.borrow_and_update();
+        assert!(store.delete_account(BOB).await.unwrap().is_some());
+        assert!(
+            !revocations.has_changed().unwrap(),
+            "an already revoked token was announced again"
+        );
+        store.close().await;
+    }
+
     /// A name is 1 to 64 characters without control characters; a
     /// refused one stores nothing.
     #[tokio::test]
@@ -1101,6 +1155,12 @@ impl Store {
     ///   state shared by all its users and stays; only the user's
     ///   memberships and Chats above go. The provider-wide counters
     ///   (`consent_modseq`, `follower_gone`) stay too.
+    /// - **Announced locally**: after the commit, the ids of the account's
+    ///   tokens that were still valid are announced to the live-stream
+    ///   connections they authenticated ([`Store::subscribe_revocations`]),
+    ///   which close as `unauthorized` (bead mimid-hehk.59). A token
+    ///   already revoked was announced when it was revoked and is not
+    ///   announced again.
     /// - **Not announced**: no other provider is told. There is no MIMI
     ///   operation that says a user is gone, so a peer learns it from
     ///   the next refusal, and what a peer stored under the URI is that
@@ -1226,6 +1286,12 @@ impl Store {
             .bind(&account_id)
             .execute(&mut *tx)
             .await?;
+        let unrevoked_token_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT token_id FROM token WHERE account_id = ?1 AND revoked_at IS NULL",
+        )
+        .bind(&account_id)
+        .fetch_all(&mut *tx)
+        .await?;
         let done = sqlx::query("DELETE FROM token WHERE account_id = ?1")
             .bind(&account_id)
             .execute(&mut *tx)
@@ -1236,6 +1302,13 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        // As revoke_token: close the connections these tokens opened.
+        // A token already revoked was announced then, so it is not
+        // announced again. A failed transaction returns above and
+        // announces nothing.
+        for token_id in unrevoked_token_ids {
+            self.announce_revoked(token_id);
+        }
         // The files after the rows: a crash between leaves files no row
         // names, which the blob sweep deletes once expired.
         self.remove_blob_files(&blob_ids).await;
