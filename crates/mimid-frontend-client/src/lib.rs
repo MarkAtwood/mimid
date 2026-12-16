@@ -88,6 +88,12 @@
 //!   lock, so an operation that holds that lock for longer than
 //!   [`IDLE_PONG_TIMEOUT`] can look like a dead peer. Any frame counts as
 //!   the answer, not only the `Ping`'s.
+//! - A load whose connection ends after `Load` but before its
+//!   `Subscribe` is answered is not announced: [`ChangeHook::on_reload`]
+//!   does not run and no tick is sent for it. The next connection loads
+//!   again, even on the same `boot`, so the state the subscribers are
+//!   shown is the one the hook saw; a reload whose hook has run and
+//!   whose tick has been sent is not replayed (bead mimid-hehk.181).
 //! - The user's own DID is no record, so [`StoreApi::did_of`] answers it
 //!   `None`; other users' come from their person records
 //!   (decision mimid-1wgh.286).
@@ -175,8 +181,9 @@ pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// How many times one connection loads the records again when the
 /// `Subscribe` after a `Load` is answered `TooOld` (the feed moved more
 /// than its log keeps while the load was read), before it gives the
-/// connection up and connects again later. INVENTED, NOT FROM SPEC
-/// (decision mimid-1wgh.286).
+/// connection up and connects again later. The last load is then still
+/// owed, so the next connection loads again (bead mimid-hehk.181).
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.286).
 pub const MAX_RELOADS: usize = 3;
 
 /// How long connecting and the hello together may take before the
@@ -428,8 +435,9 @@ pub trait ChangeHook: Send + Sync {
     /// agent, or a feed that no longer reached back): any record may have
     /// come, gone or changed, and no change says which. `loaded` holds
     /// the keys that load sent. It runs only after a `Load` that ended
-    /// with `Loaded`: a connection that ends during one runs nothing.
-    /// None by default.
+    /// with `Loaded` and whose `Subscribe` was answered: a connection
+    /// that ends before the answer runs nothing, and the next connection
+    /// loads again (bead mimid-hehk.181). None by default.
     fn on_reload<'a>(&'a self, client: &'a Client, loaded: &'a LoadedKeys) -> ApiFuture<'a, ()> {
         let _ = (client, loaded);
         Box::pin(std::future::ready(()))
@@ -511,9 +519,17 @@ struct Shared {
     told_old: AtomicBool,
     credential_changes: watch::Sender<u64>,
     limiter: Arc<Limiter>,
-    /// The agent's run and the feed number the mirror stands at.
+    /// The agent's run and the feed number the mirror stands at, once the
+    /// load is announced: set after the hook and the subscribers' tick
+    /// (bead mimid-hehk.181).
     at: Mutex<Option<(Boot, u64)>>,
-    /// Whether the mirror was loaded once: a later load is a reload.
+    /// Whether the mirror was loaded anew and the load has not been
+    /// announced: the connection ended after `Load`, before
+    /// `Subscribe` was answered. The next connection loads again rather
+    /// than resuming `at`, so the state the subscribers are shown is
+    /// the one `on_reload` saw (bead mimid-hehk.181).
+    reload_owed: AtomicBool,
+    /// Whether a load has been announced: a later one is a reload.
     loaded: AtomicBool,
     generation: AtomicU64,
     stop: watch::Sender<bool>,
@@ -610,6 +626,7 @@ impl Client {
             credential_changes,
             limiter: Arc::new(Limiter::new()),
             at: Mutex::new(None),
+            reload_owed: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             stop,
@@ -685,8 +702,13 @@ async fn begin(
     let link = Arc::new(link);
     *lock(&shared.link) = Some(Arc::clone(&link));
     let saved = *lock(&shared.at);
+    // A load whose Subscribe was never answered swapped the mirror but
+    // told no one: resuming `at` would leave the subscribers with no
+    // on_reload and no tick for the state they read (bead
+    // mimid-hehk.181).
+    let owed = shared.reload_owed.load(Ordering::SeqCst);
     let resumed = match saved {
-        Some((boot, seq)) if boot == hello.boot => link.subscribe(seq).await?,
+        Some((boot, seq)) if !owed && boot == hello.boot => link.subscribe(seq).await?,
         _ => None,
     };
     let subscription = match resumed {
@@ -734,13 +756,13 @@ async fn reload(
             // The loaded state is authoritative: an action sent before
             // this load adopts nothing into it (bead mimid-hehk.201).
             lock(&shared.deletions).reload();
+            // The mirror holds the load, but no one has been told. If
+            // the connection ends before the Subscribe below is
+            // answered, the next connection loads again: resuming `at`
+            // would leave on_reload unrun and the subscribers asleep
+            // for this state (bead mimid-hehk.181).
+            shared.reload_owed.store(true, Ordering::SeqCst);
         }
-        *lock(&shared.at) = Some((boot, seq));
-        let last = if shared.loaded.swap(true, Ordering::SeqCst) {
-            lock(&shared.feed).gap()
-        } else {
-            lock(&shared.feed).last()
-        };
         let Some(subscription) = link.subscribe(seq).await? else {
             continue;
         };
@@ -752,7 +774,19 @@ async fn reload(
         if let Some(hook) = &shared.hook {
             hook.on_reload(&Client::hook_handle(shared), &keys).await;
         }
+        // The hook sees the feed as it was; only then does the reload
+        // leave its gap, and the tick that follows is what makes the
+        // subscribers look again (decision mimid-1wgh.286 item 4).
+        let last = if shared.loaded.swap(true, Ordering::SeqCst) {
+            lock(&shared.feed).gap()
+        } else {
+            lock(&shared.feed).last()
+        };
         let _ = shared.ticks.send(last);
+        // The state the mirror stands at now: committed after the hook,
+        // so a reconnect that finds it can resume (bead mimid-hehk.181).
+        *lock(&shared.at) = Some((boot, seq));
+        shared.reload_owed.store(false, Ordering::SeqCst);
         return Ok(subscription);
     }
     Err(RemoteError::BadAnswer(format!(
@@ -1015,6 +1049,7 @@ mod tests {
             credential_changes,
             limiter: Arc::new(Limiter::new()),
             at: Mutex::new(None),
+            reload_owed: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             stop,

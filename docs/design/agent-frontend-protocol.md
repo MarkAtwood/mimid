@@ -837,8 +837,13 @@ mimid-hehk.255).
 **Resuming.** On the agent's same run (`boot`) the client subscribes
 from where its mirror stands; on a new run, or on `TooOld`, it loads
 again, and leaves a gap in its own numbers so that every subscriber
-reloads what it shows. What it does while the agent is down is §6
-item 5.
+reloads what it shows. A load whose connection ends after `Load` but
+before its `Subscribe` is answered is not announced: `on_reload` does
+not run and no tick is sent for it, and the next connection loads
+again, even on the same run, so the state the subscribers are shown is
+the one the hook saw (bead mimid-hehk.181). A reload whose hook has run
+and whose tick has been sent is not replayed. What it does while the
+agent is down is §6 item 5.
 
 ## 5. Order of work
 
