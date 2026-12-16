@@ -32,6 +32,12 @@
 //! - The users' writes to the one database file wait for one another at
 //!   the write gate (`mimid_agent_core::write_gate`), in the order they
 //!   came.
+//! - Every HTTP listener, `[jmap] listen`, `[jmap] listen_tls`, the CA
+//!   bootstrap and the front-end WebSocket's own listener, serves
+//!   through [`crate::serve`], whose fixed deadlines bound a request
+//!   head, a body and an idle connection. A WebSocket, once upgraded,
+//!   is no longer an HTTP connection and is not closed by those
+//!   deadlines; its own protocol decides when it ends.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -970,7 +976,7 @@ impl Daemon {
         // module). `ConnectInfo` carries the peer to the guard, for the
         // per-source slowdown and the logs of §7.
         let serving_tls = self.https.map(|https| {
-            let mut stopping = stop.subscribe();
+            let stopping = stop.subscribe();
             let listener = crate::https::TlsListener::spawn(
                 https.listener,
                 https.local_addr,
@@ -978,39 +984,26 @@ impl Daemon {
                 stop.subscribe(),
             );
             tokio::spawn(async move {
-                axum::serve(
-                    axum::serve::ListenerExt::tap_io(listener, |_| {}),
-                    http::router(https.endpoint)
-                        .into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move { stopped(&mut stopping).await })
-                .await
+                crate::serve::serve(listener, http::router(https.endpoint), stopping).await
             })
         });
         // The CA bootstrap listener: plain HTTP, the three CA paths and a
         // 404 on everything else (decision mimid-1wgh.127).
         let serving_ca = self.ca_bootstrap.map(|(listener, _, page)| {
-            let mut stopping = stop.subscribe();
+            let stopping = stop.subscribe();
             tokio::spawn(async move {
-                axum::serve(listener, http::ca_router(page))
-                    .with_graceful_shutdown(async move { stopped(&mut stopping).await })
-                    .await
+                crate::serve::serve(listener, http::ca_router(page), stopping).await
             })
         });
         let served = match self.http {
             Some(http) => {
-                let mut stopping = stop.subscribe();
+                let stopping = stop.subscribe();
                 // The operator's `users` commands, on this loopback
                 // listener only (bead mimid-vc8m.7.2).
                 let routes = http::router(Arc::clone(&http.endpoint)).merge(
                     crate::users::operator_router(http.endpoint, Arc::clone(&roster)),
                 );
-                axum::serve(
-                    crate::tcp::plain(http.listener),
-                    routes.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move { stopped(&mut stopping).await })
-                .await
+                crate::serve::serve(crate::tcp::plain(http.listener), routes, stopping).await
             }
             None => {
                 stopped(&mut stop.subscribe()).await;

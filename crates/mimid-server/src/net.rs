@@ -1,7 +1,7 @@
 //! Accepting TCP connections with Nagle's algorithm off (`TCP_NODELAY`;
 //! bead mimid-6z9i), for every listener the binary serves: the protocol
 //! listener, plain or TLS ([`serve`], through [`accept`]), and the local
-//! control listener ([`plain`]).
+//! control listener ([`serve_local`], also through [`accept`]).
 //!
 //! The live stream writes small frames back to back: an agent's own
 //! message delivered back to it, then a reply. With Nagle's algorithm on
@@ -14,7 +14,7 @@
 //! source address before anything is read from it
 //! ([`crate::connections`]; bead mimid-1wgh.6.92): a connection over its
 //! source's limits is closed as it is accepted, before a TLS or HTTP
-//! byte. A connection let in carries a [`ConnectionHandle`](crate::connections::ConnectionHandle) in each
+//! byte. A connection let in carries a [`ConnectionHandle`] in each
 //! request, through which a handler can have it closed once its
 //! responses are written. On shutdown it stops accepting, asks every
 //! connection to close once its requests in flight are answered, and
@@ -29,13 +29,19 @@
 //!   starts waiting for it, which also ends an idle keep-alive connection;
 //! - each request body, [`REQUEST_DEADLINE`] from its head: a body not
 //!   received by then ends with an [`io::ErrorKind::TimedOut`] error,
-//!   which `crate::provider_auth::check` answers `408`;
+//!   which `crate::provider_auth::check` answers `408`; a response body
+//!   still streaming keeps its request in flight, so it is not an idle
+//!   connection;
 //! - the connection, closed gracefully once no request has been in
 //!   flight on it for [`REQUEST_DEADLINE`]: one that never sends a
 //!   request, HTTP/1 or HTTP/2, and an idle HTTP/2 connection;
 //! - a graceful close, for whatever reason, [`REQUEST_DEADLINE`] to
 //!   finish (an HTTP/2 close waits for the client's answer to a PING),
 //!   after which the connection is dropped.
+//!
+//! The local control listener ([`serve_local`]) has the same deadlines
+//! without the per-source admission: its boundary is loopback and its
+//! `loopback_host_only` checks (bead mimid-hehk.344).
 //!
 //! # Limitations
 //!
@@ -45,11 +51,18 @@
 //!   configurable: a peer whose client waits longer than mimid's is cut
 //!   off at mimid's. A request may take [`REQUEST_DEADLINE`] for its head
 //!   and again for its body; the handler's own time is not bounded here.
+//!   A body is bounded by that one deadline from its head, not by a
+//!   fresh one per read: a handler that does not read its body until
+//!   after the deadline gets a timeout even if the bytes reached the
+//!   socket earlier.
 //! - A source can still hold [`ConnectionLimits::source_connections`](crate::connections::ConnectionLimits::source_connections)
 //!   connections by sending one request in each deadline on each.
 //! - A connection upgraded to a WebSocket (the live stream) is not closed
 //!   by shutdown or by [`ConnectionHandle::close`](crate::connections::ConnectionHandle::close); it keeps its place in
 //!   its source's count until it ends.
+//! - The local control listener has no per-source connection limit: any
+//!   process on the host can open connections to it, bounded only by the
+//!   same deadlines.
 //! - There is no limit on connections over all sources, only per source,
 //!   so enough sources can hold the process's file descriptors. Then
 //!   [`accept`] fails: it waits a second, or in [`serve`]
@@ -78,7 +91,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tower::ServiceExt;
 
-use crate::connections::{Admitted, Connections};
+use crate::connections::{Admitted, ConnectionHandle, Connections};
 use crate::tls::{CertificateSource, ClientCertificate};
 
 /// A listener for [`axum::serve()`] whose connections have Nagle's
@@ -174,10 +187,11 @@ fn no_delay(stream: &mut TcpStream) {
 
 /// A connection's stream, plain or TLS, with its place in its source's
 /// count, released when the stream is dropped: after an upgrade too,
-/// since the upgraded connection keeps the stream.
-struct Counted {
-    stream: Stream,
-    _admitted: Admitted,
+/// since the upgraded connection keeps the stream. A local control
+/// connection has no admission count.
+struct Counted<I> {
+    stream: I,
+    _admitted: Option<Admitted>,
 }
 
 enum Stream {
@@ -185,42 +199,42 @@ enum Stream {
     Tls(Box<TlsStream<TcpStream>>),
 }
 
-impl AsyncRead for Counted {
+impl AsyncRead for Stream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().stream {
-            Stream::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
 }
 
-impl AsyncWrite for Counted {
+impl AsyncWrite for Stream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.get_mut().stream {
-            Stream::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().stream {
-            Stream::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().stream {
-            Stream::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 
@@ -229,17 +243,63 @@ impl AsyncWrite for Counted {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.get_mut().stream {
-            Stream::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
         }
     }
 
     fn is_write_vectored(&self) -> bool {
-        match &self.stream {
-            Stream::Plain(stream) => stream.is_write_vectored(),
-            Stream::Tls(stream) => stream.is_write_vectored(),
+        match self {
+            Self::Plain(stream) => stream.is_write_vectored(),
+            Self::Tls(stream) => stream.is_write_vectored(),
         }
+    }
+}
+
+impl<I> AsyncRead for Counted<I>
+where
+    I: AsyncRead + Unpin,
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl<I> AsyncWrite for Counted<I>
+where
+    I: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
     }
 }
 
@@ -251,7 +311,7 @@ impl AsyncWrite for Counted {
 /// Each connection is counted against its source address in
 /// `connections` and closed at once if over its limits
 /// ([`Connections::open`], [`Connections::handshake`]). Each request
-/// carries the connection's [`ConnectInfo`], its [`ConnectionHandle`](crate::connections::ConnectionHandle)
+/// carries the connection's [`ConnectInfo`], its [`ConnectionHandle`]
 /// and, over TLS, the peer's [`ClientCertificate`] if it presented one.
 pub async fn serve(
     listener: TcpListener,
@@ -287,6 +347,34 @@ pub async fn serve(
             acceptor.clone(),
             app.clone(),
             stopping.clone(),
+        ));
+    }
+    let _ = stop.send(true);
+    while tasks.join_next().await.is_some() {}
+}
+
+/// Serves the local control listener's `app` on `listener` until
+/// `shutdown` resolves, with the same deadlines as [`serve`] but no
+/// per-source admission: the listener is loopback only and its
+/// `loopback_host_only` checks are its boundary (bead mimid-hehk.344).
+/// Every request carries its peer's [`ConnectInfo`].
+pub async fn serve_local(listener: TcpListener, app: Router, shutdown: impl Future<Output = ()>) {
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let mut tasks = JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        let (stream, peer) = tokio::select! {
+            () = &mut shutdown => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            accepted = accept(&listener) => accepted,
+        };
+        tasks.spawn(serve_http(
+            stream,
+            peer,
+            app.clone(),
+            stopping.clone(),
+            None,
+            None,
         ));
     }
     let _ = stop.send(true);
@@ -341,8 +429,25 @@ async fn connection(
     };
     let io = Counted {
         stream,
-        _admitted: admitted,
+        _admitted: Some(admitted),
     };
+    serve_http(io, peer, app, stopping, Some(handle), certificate).await;
+}
+
+/// The HTTP half of one connection: hyper with its timer, a body
+/// deadline, an idle close and a bounded graceful close. `handle` and
+/// `certificate` are the protocol listener's; the local control
+/// listener has neither.
+async fn serve_http<I>(
+    io: I,
+    peer: SocketAddr,
+    app: Router,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+    handle: Option<ConnectionHandle>,
+    certificate: Option<ClientCertificate>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let request_handle = handle.clone();
     let (in_flight, mut idle) = tokio::sync::watch::channel(0_usize);
     let in_flight = Arc::new(in_flight);
@@ -350,7 +455,9 @@ async fn connection(
         hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
             let extensions = request.extensions_mut();
             extensions.insert(ConnectInfo(peer));
-            extensions.insert(request_handle.clone());
+            if let Some(handle) = &request_handle {
+                extensions.insert(handle.clone());
+            }
             if let Some(certificate) = &certificate {
                 extensions.insert(certificate.clone());
             }
@@ -363,8 +470,18 @@ async fn connection(
             });
             let response = app.clone().oneshot(request);
             async move {
-                let _busy = busy;
-                response.await
+                // The request is in flight until its response body ends,
+                // not until its headers: a streaming response must not
+                // look idle while it streams.
+                let response = response.await;
+                response.map(|response| {
+                    response.map(|body| {
+                        axum::body::Body::new(InFlightBody {
+                            body,
+                            _in_flight: busy,
+                        })
+                    })
+                })
             }
         });
     let mut builder =
@@ -380,7 +497,7 @@ async fn connection(
     tokio::pin!(conn);
     let ended = tokio::select! {
         result = conn.as_mut() => Some(result),
-        () = handle.closed() => None,
+        () = closed(&handle) => None,
         () = stopped(&mut stopping) => None,
         () = idle_for(&mut idle, REQUEST_DEADLINE) => None,
     };
@@ -404,8 +521,17 @@ async fn connection(
     }
 }
 
+/// Resolves when the connection's handle asks it to close, or never for
+/// a connection that has none.
+async fn closed(handle: &Option<ConnectionHandle>) {
+    match handle {
+        Some(handle) => handle.closed().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// One request in flight on a connection, counted until it is dropped
-/// with its response future: answered or cancelled.
+/// with its response body: answered, streamed to its end, or cancelled.
 struct InFlight(Arc<tokio::sync::watch::Sender<usize>>);
 
 impl InFlight {
@@ -418,6 +544,36 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// A response body that keeps its request counted as in flight until
+/// the body ends or is dropped.
+struct InFlightBody<B> {
+    body: B,
+    _in_flight: InFlight,
+}
+
+impl<B> Body for InFlightBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -435,13 +591,19 @@ async fn idle_for(in_flight: &mut tokio::sync::watch::Receiver<usize>, period: D
 }
 
 /// A request body that fails with [`io::ErrorKind::TimedOut`] once its
-/// deadline has passed before it ended.
-struct Deadline {
-    body: hyper::body::Incoming,
+/// deadline has passed before it ended. The deadline is checked before
+/// the body, so a peer that trickles one byte at a time cannot keep the
+/// body from ever looking stalled.
+struct Deadline<B = hyper::body::Incoming> {
+    body: B,
     deadline: Pin<Box<tokio::time::Sleep>>,
 }
 
-impl Body for Deadline {
+impl<B> Body for Deadline<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     type Data = Bytes;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -450,16 +612,14 @@ impl Body for Deadline {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = &mut *self;
-        match Pin::new(&mut this.body).poll_frame(cx) {
-            Poll::Pending if this.deadline.as_mut().poll(cx).is_ready() => {
-                Poll::Ready(Some(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the request body was not received in time",
-                )
-                .into())))
-            }
-            polled => polled.map_err(Into::into),
+        if this.deadline.as_mut().poll(cx).is_ready() && !this.body.is_end_stream() {
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the request body was not received in time",
+            )
+            .into())));
         }
+        Pin::new(&mut this.body).poll_frame(cx).map_err(Into::into)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -523,6 +683,22 @@ mod tests {
                         Ok(bytes) => (axum::http::StatusCode::OK, bytes.len().to_string()),
                         Err(_) => (axum::http::StatusCode::REQUEST_TIMEOUT, String::new()),
                     }
+                }),
+            )
+            .route(
+                "/stream",
+                axum::routing::get(|| async {
+                    let stream = futures_util::stream::unfold(0_u8, |state| async move {
+                        match state {
+                            0 => Some((Ok::<Bytes, io::Error>(Bytes::from_static(b"start\n")), 1)),
+                            1 => {
+                                tokio::time::sleep(3 * REQUEST_DEADLINE).await; // clock is the event: the second chunk is late, past the HTTP idle deadline.
+                                Some((Ok::<Bytes, io::Error>(Bytes::from_static(b"later\n")), 2))
+                            }
+                            _ => std::future::pending().await,
+                        }
+                    });
+                    axum::body::Body::from_stream(stream)
                 }),
             );
         let connections = Arc::new(Connections::new(
@@ -605,12 +781,141 @@ mod tests {
         assert!(!answer.is_empty(), "no HTTP/2 SETTINGS from the server");
     }
 
+    /// A response whose body is still streaming is not an idle
+    /// connection: the idle close must wait for the body to end.
+    #[tokio::test(start_paused = true)]
+    async fn a_streaming_response_is_not_closed_as_idle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let addr = deadline_server(false).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(4 * REQUEST_DEADLINE, async {
+            let mut buf = [0_u8; 4096];
+            loop {
+                match client.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        answer.extend_from_slice(&buf[..n]);
+                        if answer
+                            .windows(b"later\n".len())
+                            .any(|window| window == b"later\n")
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            read.is_ok(),
+            "the streaming response ended before its late chunk: {}",
+            String::from_utf8_lossy(&answer)
+        );
+        assert!(
+            String::from_utf8_lossy(&answer).contains("later\n"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+
     /// A TLS connection whose client never starts the handshake is
     /// closed by the server (bead mimid-hehk.31).
     #[tokio::test(start_paused = true)]
     async fn a_stalled_tls_handshake_is_closed() {
         let addr = deadline_server(true).await;
         assert_eq!(closed_after(addr, b"", HANDSHAKE_DEADLINE).await, "");
+    }
+
+    /// A local control listener on a free loopback port, serving `/` and,
+    /// at `/body`, the length of a body or `408` when reading it fails.
+    async fn local_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/body",
+                axum::routing::post(|body: axum::body::Body| async move {
+                    match axum::body::to_bytes(body, 1024).await {
+                        Ok(bytes) => (axum::http::StatusCode::OK, bytes.len().to_string()),
+                        Err(_) => (axum::http::StatusCode::REQUEST_TIMEOUT, String::new()),
+                    }
+                }),
+            );
+        tokio::spawn(serve_local(listener, app, std::future::pending()));
+        addr
+    }
+
+    /// The local control listener has the protocol listener's deadlines
+    /// (bead mimid-hehk.344): a connection that sends nothing, a partial
+    /// head or a partial body is closed, and a whole request is
+    /// answered.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_local_connections_are_closed() {
+        let addr = local_server().await;
+        assert_eq!(closed_after(addr, b"", REQUEST_DEADLINE).await, "");
+        assert_eq!(
+            closed_after(addr, b"GET / HTTP/1.1\r\nHost:", REQUEST_DEADLINE).await,
+            ""
+        );
+        let answer = closed_after(
+            addr,
+            b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc",
+            REQUEST_DEADLINE,
+        )
+        .await;
+        assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+        let answer =
+            closed_after(addr, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", REQUEST_DEADLINE).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.ends_with("ok"), "{answer}");
+    }
+
+    /// A body whose frames keep arriving after the deadline is still
+    /// refused: the deadline is checked before the body, not only when
+    /// the body has nothing ready (bead mimid-hehk.344).
+    #[tokio::test(start_paused = true)]
+    async fn a_body_trickling_past_the_deadline_is_refused() {
+        struct Trickle;
+
+        impl Body for Trickle {
+            type Data = Bytes;
+            type Error = Box<dyn std::error::Error + Send + Sync>;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
+            }
+        }
+
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut body = Box::pin(Deadline {
+            body: Trickle,
+            deadline: Box::pin(tokio::time::sleep(REQUEST_DEADLINE)), // clock is the event: the test advances to the body's deadline.
+        });
+        assert!(
+            body.as_mut().poll_frame(&mut cx).is_ready(),
+            "the body answers at once"
+        );
+        tokio::time::advance(REQUEST_DEADLINE + Duration::from_secs(1)).await;
+        let next = body.as_mut().poll_frame(&mut cx);
+        let Poll::Ready(Some(Err(error))) = next else {
+            panic!("a body that never ends was not cut off at its deadline");
+        };
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut),
+            "{error}"
+        );
     }
 
     /// Out of file descriptors, `serve` neither spins nor floods the log,

@@ -310,6 +310,7 @@ mod http;
 mod https;
 pub mod local_ca;
 mod reload;
+mod serve;
 pub use reload::log_reloaded;
 mod tcp;
 pub mod tls;

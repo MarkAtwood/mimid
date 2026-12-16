@@ -2656,6 +2656,8 @@ dependencies = [
  "hex",
  "hkdf 0.13.0",
  "hmac 0.13.0",
+ "hyper",
+ "hyper-util",
  "instant-acme",
  "jmap-base-client",
  "jmap-chat-client",

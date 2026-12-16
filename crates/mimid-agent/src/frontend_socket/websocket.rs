@@ -36,6 +36,15 @@
 //! checked and a failure is slowed against the peer's address, as over
 //! TCP and TLS; the connection limit and the instance names are the
 //! [`Shared`] every transport has.
+//!
+//! # Limitations
+//!
+//! - Before the upgrade, [`crate::serve`] gives the connection the HTTP
+//!   listeners' head, body and idle deadlines. After the `101` the
+//!   connection is the WebSocket's, and those deadlines no longer
+//!   apply: the front-end hello and keepalives decide when it ends.
+//! - The TLS handshake is bounded by
+//!   [`crate::https::HANDSHAKE_WITHIN`], as on the HTTPS listener.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -54,7 +63,7 @@ use tokio_rustls::rustls::ServerConfig;
 use super::{Input, Output, Peer, Shared, SocketError, WEBSOCKET_PATH, admit};
 use crate::http::{
     FORBIDDEN_BODY, MISDIRECTED_BODY, NOT_FOUND_BODY, allowed_origin, host_allowed,
-    problem_response, stopped,
+    problem_response,
 };
 use crate::https::TlsListener;
 
@@ -221,17 +230,13 @@ impl FrontendWebSocket {
             listen = %self.local_addr,
             "the front-end WebSocket listener is listening"
         );
-        let mut stopping = stop.clone();
+        let stopping = stop.clone();
         let listener = TlsListener::spawn(self.listener, self.local_addr, self.config, stop);
-        // tap_io, as the HTTPS listener is served: axum fills ConnectInfo
-        // from a TcpListener or a TapIo-wrapped listener only.
-        let served = axum::serve(
-            axum::serve::ListenerExt::tap_io(listener, |_| {}),
-            websocket_router(self.mount)
-                .fallback(not_found)
-                .into_make_service_with_connect_info::<SocketAddr>(),
+        let served = crate::serve::serve(
+            listener,
+            websocket_router(self.mount).fallback(not_found),
+            stopping,
         )
-        .with_graceful_shutdown(async move { stopped(&mut stopping).await })
         .await;
         tracing::info!(
             name: "frontend_websocket_stopped",

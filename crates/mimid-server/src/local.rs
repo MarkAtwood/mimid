@@ -19,6 +19,14 @@
 //! `401` (decision 2 of bead mimid-1wgh.47, for hosts where others have
 //! shells).
 //!
+//! The listener is served by [`crate::net::serve_local`], which gives
+//! every connection the protocol listener's deadlines (bead
+//! mimid-hehk.31): a request head, a request body and an idle
+//! connection each get [`crate::net::REQUEST_DEADLINE`], and a graceful
+//! close is bounded by the same. It has no per-source admission: any
+//! process on the host can open connections, and only those deadlines
+//! bound them (bead mimid-hehk.344).
+//!
 //! Routes:
 //!
 //! - `GET /local/v1/hub-sender`: the hub's external-sender identity, as

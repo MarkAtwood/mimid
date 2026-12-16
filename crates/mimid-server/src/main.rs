@@ -478,30 +478,27 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             let mut stopped = local_stopped;
-            Some(tokio::spawn(
-                axum::serve(
-                    mimid_server::net::plain(listener),
-                    // The Host and Origin checks outermost, before the
-                    // token (beads mimid-hehk.55, mimid-hehk.343).
-                    mimid_server::local::loopback_host_only(
-                        mimid_server::local::router_with_signer(
-                            Arc::clone(&hub),
-                            store.clone(),
-                            config.local_token.clone(),
-                            Some(Arc::clone(&signer)),
-                        )
-                        .merge(mimid_server::local::peers_router(
-                            Arc::clone(&admission),
-                            config.local_token.clone(),
-                        )),
-                        port,
-                    ),
-                )
-                .with_graceful_shutdown(async move {
+            Some(tokio::spawn(mimid_server::net::serve_local(
+                listener,
+                // The Host and Origin checks outermost, before the
+                // token (beads mimid-hehk.55, mimid-hehk.343).
+                mimid_server::local::loopback_host_only(
+                    mimid_server::local::router_with_signer(
+                        Arc::clone(&hub),
+                        store.clone(),
+                        config.local_token.clone(),
+                        Some(Arc::clone(&signer)),
+                    )
+                    .merge(mimid_server::local::peers_router(
+                        Arc::clone(&admission),
+                        config.local_token.clone(),
+                    )),
+                    port,
+                ),
+                async move {
                     let _ = stopped.changed().await;
-                })
-                .into_future(),
-            ))
+                },
+            )))
         }
         None => None,
     };
@@ -605,10 +602,7 @@ async fn main() -> anyhow::Result<()> {
         if let Some(local) = local {
             // Nothing waits for a stop if the receiver is gone already.
             let _ = stop_local.send(());
-            local
-                .await
-                .context("joining the local control listener")?
-                .context("serving the local control listener")?;
+            local.await.context("joining the local control listener")?;
         }
         close_store(background, &store).await;
         anyhow::Ok(())

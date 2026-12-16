@@ -18,6 +18,12 @@ anyhow.workspace = true
 # "ws": the JMAP WebSocket of RFC 8887 (src/http.rs get_websocket).
 axum = { workspace = true, features = ["ws"] }
 tower = { version = "=0.5.2", features = ["util"] }
+# The HTTP listener's connection loop (src/serve.rs), copied from
+# mimid-server's net::serve (bead mimid-hehk.344): the agent has no
+# mimid-server dependency and axum::serve has no timer hook. Versions
+# are the server's, already in the lockfile.
+hyper = { version = "=1.12.0", features = ["server", "http1", "http2"] }
+hyper-util = { version = "=0.1.21", features = ["server-auto", "tokio"] }
 # The local bearer token, unpadded base64url; the version mimid uses.
 base64 = "=0.22.1"
 # 32 octets of the OS RNG for the local bearer token; already in the

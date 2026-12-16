@@ -27,6 +27,10 @@
 //!   while descriptors are short, accepting waits a second, or until a
 //!   handshake ends, and a connection that ended before it was accepted
 //!   is a DEBUG line (bead mimid-hehk.338).
+//! - A stream whose handshake finished is served by [`crate::serve`],
+//!   which bounds each request head and body and each idle HTTP
+//!   connection; [`MAX_HANDSHAKES`] bounds handshakes only, not the
+//!   connections they become.
 
 use std::io;
 use std::net::SocketAddr;
