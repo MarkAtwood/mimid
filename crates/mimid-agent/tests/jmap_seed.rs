@@ -37,9 +37,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use common::{ALICE, BOB, Client, Running, Server, config, server};
+use mimid_agent::config::IrcSetting;
 use mimid_agent::{Config, Daemon};
-use mimid_agent_store::convert::parse_utc_date;
-use mimid_agent_store::record::Sender;
+use mimid_agent_store::convert::{parse_utc_date, utc_date};
+use mimid_agent_store::record::{Delivery, Sender};
 use mimid_agent_store::{Change, State, Store};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -157,6 +158,54 @@ fn shows_everything(snapshot: &Snapshot) -> bool {
         .filter_map(|m| m["body"].as_str())
         .collect();
     bodies.contains(&EDITED) && bodies.contains(&SECOND) && snapshot["ChatBan"].len() == 1
+}
+
+/// bob's configuration with JMAP off: an IRC-only run (§7.11).
+fn jmap_off(server: &Server, dir: &std::path::Path) -> Config {
+    let mut config = config(server, BOB, dir, "any");
+    config.jmap.enabled = false;
+    config.irc = Some(IrcSetting {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..IrcSetting::default()
+    });
+    config
+}
+
+/// bob's Chat named `name`.
+async fn chat_named(client: &Client, name: &str) -> Value {
+    let chats = client.get("Chat", None).await;
+    chats
+        .into_iter()
+        .find(|chat| chat["name"] == json!(name))
+        .unwrap_or_else(|| panic!("no Chat named {name:?}"))
+}
+
+/// The members of `chat`, by user URI: `me` for the account's own entry,
+/// the ChatContact's `identity` for everyone else.
+fn members_by_user(
+    snapshot: &Snapshot,
+    chat: &Value,
+    account: &str,
+    me: &str,
+) -> BTreeMap<String, Value> {
+    let contacts: BTreeMap<&str, &str> = snapshot["ChatContact"]
+        .iter()
+        .map(|(id, contact)| (id.as_str(), contact["identity"].as_str().unwrap()))
+        .collect();
+    chat["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| {
+            let id = member["id"].as_str().unwrap();
+            let user = if id == account {
+                me.to_owned()
+            } else {
+                (*contacts.get(id).unwrap_or(&id)).to_owned()
+            };
+            (user, member.clone())
+        })
+        .collect()
 }
 
 /// `snapshot` with every id named by what it is, the same in both runs,
@@ -480,6 +529,291 @@ async fn records_kept_with_jmap_off_are_shown_when_jmap_is_on_again() {
 
     bob.stop().await;
     carol.stop().await;
+    alice.stop().await;
+}
+
+/// A room's members and roles changed while bob's JMAP was off are
+/// seeded from the records, not the `ext["jmap"]` the last JMAP-on save
+/// left (bead mimid-hehk.153). The Chat's JMAP-only `muted` and its
+/// `createdAt`, and an existing member's `joinedAt`, stay as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_and_roles_changed_while_jmap_was_off_come_from_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let carol = Running::start(&config(&server, CAROL, dir.path(), "any")).await;
+    let bob = Bob::start(&config(&server, BOB, dir.path(), "any")).await;
+    let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let a = alice.client().await;
+    let b = bob.client().await;
+
+    let bob_contact = a.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let carol_contact = a.create("ChatContact", json!({"identity": CAROL})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat = a
+        .create(
+            "Chat",
+            json!({"kind": "group", "name": "changing",
+                   "memberIds": [bob_contact, carol_contact]}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    common::until_store("bob's store to hold the room", &bob.store, |store| {
+        let state = store.state();
+        state
+            .rooms
+            .values()
+            .any(|room| room.name.as_deref() == Some("changing") && room.participants.len() == 3)
+    })
+    .await;
+    let room_key = bob
+        .store
+        .state()
+        .rooms
+        .values()
+        .find(|room| room.name.as_deref() == Some("changing"))
+        .unwrap()
+        .key
+        .clone();
+    bob.store.save().await.unwrap();
+    let before = chat_named(&b, "changing").await;
+    assert_eq!(before["id"].as_str(), Some(room_key.as_str()), "{before}");
+    assert_eq!(before["members"].as_array().unwrap().len(), 3, "{before}");
+
+    // `muted` is JMAP's own, and `createdAt` and the members' `joinedAt`
+    // are kept in ext["jmap"]: they must survive the recomputation.
+    let answer = b
+        .call("Chat/set", json!({"update": {&room_key: {"muted": true}}}))
+        .await;
+    assert!(answer["updated"].get(&room_key).is_some(), "{answer}");
+    bob.store.save().await.unwrap();
+    let before = snapshot(&b).await;
+    let before_chat = before["Chat"][room_key.as_str()].clone();
+    assert_eq!(before_chat["muted"], json!(true), "{before_chat}");
+    let before_members = members_by_user(&before, &before_chat, &b.account, BOB);
+    assert_eq!(
+        before_members[BOB]["role"],
+        json!("member"),
+        "{before_chat}"
+    );
+    assert!(before_members.contains_key(CAROL), "{before_chat}");
+    bob.stop().await;
+
+    // JMAP off: alice removes carol and makes bob an admin. The store
+    // syncs; no JMAP object is saved, so ext["jmap"] keeps the old list.
+    let off = Bob::start(&jmap_off(&server, dir.path())).await;
+    let answer = a
+        .call(
+            "Chat/set",
+            json!({"update": {&chat: {
+                "removeMembers": [carol_contact],
+                "updateMemberRoles": [{"id": bob_contact, "role": "admin"}],
+            }}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&chat).is_some(), "{answer}");
+    common::until_store(
+        "bob's store to see the new members and roles",
+        &off.store,
+        |store| {
+            let state = store.state();
+            state.rooms.get(&room_key).is_some_and(|room| {
+                !room.participants.iter().any(|p| p.user == CAROL)
+                    && room.participants.iter().any(|p| {
+                        p.user == BOB
+                            && p.role
+                                .and_then(|role| room.role_names.get(&role))
+                                .is_some_and(|name| name == "admin")
+                    })
+            })
+        },
+    )
+    .await;
+    {
+        let state = off.store.state();
+        let kept = state.rooms[&room_key].ext["jmap"]["members"]
+            .as_array()
+            .unwrap();
+        assert_eq!(kept.len(), 3, "the old list is still in ext: {kept:?}");
+        assert!(
+            kept.iter()
+                .any(|m| m["id"] == json!(b.account) && m["role"] == json!("member")),
+            "{kept:?}"
+        );
+    }
+    off.stop().await;
+
+    // JMAP on again: the record's members and roles, and the JMAP-only
+    // fields the record does not own.
+    let bob = Bob::start(&config(&server, BOB, dir.path(), "any")).await;
+    let b = bob.client().await;
+    let after = snapshot(&b).await;
+    let chat = after["Chat"][room_key.as_str()].clone();
+    assert_eq!(chat["muted"], json!(true), "{chat}");
+    assert_eq!(chat["createdAt"], before_chat["createdAt"], "{chat}");
+    let members = members_by_user(&after, &chat, &b.account, BOB);
+    let mut users: Vec<&str> = members.keys().map(String::as_str).collect();
+    users.sort_unstable();
+    assert_eq!(users, [ALICE, BOB], "{chat}");
+    assert_eq!(members[BOB]["role"], json!("admin"), "{chat}");
+    assert!(members[BOB].get("membership").is_none(), "{chat}");
+    // The entry an existing member keeps: joinedAt is not re-minted.
+    assert_eq!(
+        members[ALICE]["joinedAt"], before_members[ALICE]["joinedAt"],
+        "{chat}"
+    );
+    assert_eq!(
+        members[BOB]["joinedAt"], before_members[BOB]["joinedAt"],
+        "{chat}"
+    );
+    // crate-jmap's push gate (`owner_is_member`) reads the account's own
+    // entry in a group Chat's members.
+    assert!(
+        chat["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == json!(b.account)),
+        "the owner is a member, so push is offered: {chat}"
+    );
+
+    bob.stop().await;
+    carol.stop().await;
+    alice.stop().await;
+}
+
+/// A send queued while JMAP was on and delivered while it was off is
+/// seeded with the record's delivery, not the "pending" `ext["jmap"]`
+/// kept (bead mimid-hehk.153).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivery_changed_while_jmap_was_off_comes_from_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let bob = Bob::start(&config(&server, BOB, dir.path(), "any")).await;
+    let a = alice.client().await;
+    let bob_contact = a.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.create(
+        "Chat",
+        json!({"kind": "group", "name": "queued", "memberIds": [bob_contact]}),
+    )
+    .await;
+    common::until_store("bob's store to hold the room", &bob.store, |store| {
+        let state = store.state();
+        state
+            .rooms
+            .values()
+            .any(|room| room.name.as_deref() == Some("queued"))
+    })
+    .await;
+    let room_key = bob
+        .store
+        .state()
+        .rooms
+        .values()
+        .find(|room| room.name.as_deref() == Some("queued"))
+        .unwrap()
+        .key
+        .clone();
+    bob.store.save().await.unwrap();
+    let b = bob.client().await;
+
+    // The provider away: the send is queued, pending, and saved so.
+    let refused = server.push.refused();
+    server.push.refuse(true);
+    server.push.cut();
+    server
+        .push
+        .until("bob's daemon to be refused", refused + 1, |p| p.refused())
+        .await;
+    let answer = b
+        .call(
+            "Message/set",
+            json!({"create": {"k": {
+                "chatId": room_key,
+                "body": "queued while JMAP is on",
+                "sentAt": "2026-12-02T12:00:00Z",
+            }}}),
+        )
+        .await;
+    let id = answer["created"]["k"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{answer}"))
+        .to_owned();
+    let made = b.get("Message", Some(vec![&id])).await;
+    assert_eq!(made[0]["deliveryState"], json!("pending"), "{made:?}");
+    bob.store.save().await.unwrap();
+    {
+        let state = bob.store.state();
+        let message = &state.messages[&id];
+        assert_eq!(message.delivery, Delivery::Pending);
+        assert_eq!(message.ext["jmap"]["deliveryState"], json!("pending"));
+    }
+    bob.stop().await;
+
+    // JMAP off, the provider back: the outbox delivers it. No JMAP save.
+    server.push.refuse(false);
+    let off = Bob::start(&jmap_off(&server, dir.path())).await;
+    common::until_store(
+        "the queued message to be delivered while JMAP is off",
+        &off.store,
+        |store| {
+            let state = store.state();
+            state
+                .messages
+                .get(&id)
+                .is_some_and(|message| message.delivery == Delivery::Delivered)
+        },
+    )
+    .await;
+    {
+        let state = off.store.state();
+        assert_eq!(
+            state.messages[&id].ext["jmap"]["deliveryState"],
+            json!("pending")
+        );
+    }
+    off.stop().await;
+
+    // JMAP on again: the record's delivery.
+    let bob = Bob::start(&config(&server, BOB, dir.path(), "any")).await;
+    let b = bob.client().await;
+    let got = b.get("Message", Some(vec![&id])).await;
+    let record = bob.store.state().messages[&id].clone();
+    assert_eq!(record.delivery, Delivery::Delivered);
+    assert_eq!(got[0]["deliveryState"], json!("delivered"), "{got:?}");
+    assert_eq!(
+        got[0]["deliveredAt"],
+        json!(utc_date(record.accepted_at)),
+        "{got:?}"
+    );
+    assert_eq!(
+        got[0]["senderMsgId"],
+        json!(record.sender_msg_id),
+        "{got:?}"
+    );
+    assert_eq!(
+        got[0]["sentAt"],
+        json!(utc_date(record.accepted_at)),
+        "{got:?}"
+    );
+    assert_eq!(
+        got[0]["receivedAt"],
+        json!(utc_date(record.received_at)),
+        "{got:?}"
+    );
+
+    bob.stop().await;
     alice.stop().await;
 }
 

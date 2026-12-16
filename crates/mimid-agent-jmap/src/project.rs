@@ -234,7 +234,7 @@ pub(crate) fn delivered_at(message: &record::Message) -> Option<jmap_server::UTC
 }
 
 /// The [`MESSAGE_DELIVERY`] properties of `message`.
-fn delivery_json(message: &record::Message) -> Map<String, Value> {
+pub(crate) fn delivery_json(message: &record::Message) -> Map<String, Value> {
     let mut fields = Map::new();
     fields.insert(
         "deliveryState".to_owned(),

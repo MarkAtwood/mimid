@@ -2021,9 +2021,32 @@ Added on 2026-11-20:
     JMAP was off, for example in an IRC-only run) is shown as a JMAP
     object made new from the record alone, so a JMAP client sees every
     room, message, person and ban the store holds. Records with
-    `ext["jmap"]` keep their exact rendering. The store stays the only
-    source of truth: nothing of JMAP's is kept while JMAP is off. Bead
-    mimid-1vul.12 built it:
+    `ext["jmap"]` keep their exact rendering, apart from what the record
+    owns and can change while JMAP is off (bead mimid-hehk.153, below).
+    The store stays the only source of truth: nothing of JMAP's is kept
+    while JMAP is off. Bead mimid-1vul.12 built it:
+
+    - What the record owns is re-derived at the start (bead
+      mimid-hehk.153). A group Chat's `members` is rebuilt from the
+      room's participants and roles by `Render::members`: someone added
+      or removed, or whose role changed, while JMAP was off is shown as
+      the record has them. The owner's entry is there exactly when the
+      record has the user, which is what crate-jmap's admin checks and
+      its push membership (`owner_is_member`) read. The entry of a
+      member the room still has keeps its `joinedAt` and any JMAP-only
+      property; a new member's `joinedAt` is the start; a banned
+      participant and a user with no ChatContact are not shown, as the
+      projection makes them, and the user is left out of a room they are
+      leaving or have left. A list the record confirms is left exactly as
+      it was, order included; a room record that has no participants yet
+      (a front end has just made it, and no sync has filled them) keeps
+      the `ext["jmap"]` list rather than being shown as empty. A Message
+      whose `deliveryState` differs from its record's gets the record's
+      delivery fields (`deliveryState`, `deliveredAt`, `senderMsgId`,
+      `sentAt`, `receivedAt`), so a send accepted while JMAP was off
+      reads `delivered`; one whose delivery state is unchanged keeps its
+      exact rendering. Everything else in `ext["jmap"]` is kept, so a
+      JMAP-only property such as `muted` or `readAt` survives.
 
     - The new object is the one the projection makes when a sync brings
       the record, built by the same functions (`Render::new_chat`,
@@ -2063,7 +2086,13 @@ Added on 2026-11-20:
       own, so the test checks what the dates say: the ones above are not
       before the start, and `receivedAt` is the record's arrival time,
       before the restart (§7.18). A second start shows every object as the
-      first did, and `/changes` names only a new Message.
+      first did, and `/changes` names only a new Message. Two more tests
+      cover records changed while bob's JMAP was off (bead
+      mimid-hehk.153): alice removes carol and makes bob an admin, and a
+      send queued with JMAP on is delivered by the outbox with it off;
+      after the restart the Chat's members and roles and the Message's
+      delivery fields are the record's, while `muted`, `createdAt` and
+      existing members' `joinedAt` are as they were.
 
 12. **JOIN 0 leaves every room (Mark, 2026-11-20).** `JOIN 0` is honoured
     as IRC defines it: the user leaves every room, for real, as §7.1 makes

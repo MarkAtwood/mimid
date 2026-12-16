@@ -16,11 +16,15 @@
 //! store has this front end rebuild `ext["jmap"]` from the backend's
 //! objects ([`JmapExt`], a [`Frontend`]), then writes what changed in one
 //! transaction. At start each record goes back into the
-//! `MemoryBackend` under its key (`seed_object`), as the object it was;
-//! a record without `ext["jmap"]`, stored while JMAP was off, gets an
-//! object made new from the record alone, and the next save keeps it
-//! (docs/design/agent-frontends.md §7.11). There is no reading of the
-//! `chat.json` this crate wrote before the store (§7.10).
+//! `MemoryBackend` under its key (`seed_object`), as the object it was,
+//! with what the record owns and JMAP cannot see change while it is off
+//! re-derived: a group Chat's members from the room's participants and
+//! roles, and a Message's delivery fields from its delivery
+//! (docs/design/agent-frontends.md §7.11); a record without
+//! `ext["jmap"]`, stored while JMAP was off, gets an object made new
+//! from the record alone, and the next save keeps it (§7.11). There is
+//! no reading of the `chat.json` this crate wrote before the store
+//! (§7.10).
 //!
 //! The same save first has this front end show the changes it publishes
 //! ([`crate::project`]), so every record saved, whoever made it (a sync,
@@ -31,6 +35,13 @@
 //!
 //! - Each save rebuilds every record's `ext["jmap"]` and encodes every
 //!   record to find what changed, though it writes only that.
+//! - At start a group Chat's `members` is rebuilt from the room record.
+//!   A member added while JMAP was off gets the start as `joinedAt`; a
+//!   participant who is banned or has no ChatContact is not shown, as in
+//!   the projection; a room record that has no participants yet keeps
+//!   the `ext["jmap"]` list rather than being shown as empty. A Message's
+//!   delivery fields are re-derived only when its delivery state differs
+//!   from the record's, so every other JMAP-only property stays exact.
 //! - The change log is in memory and starts empty at each start, so a
 //!   restart costs every client a full resync: its `/changes` and
 //!   `/queryChanges` from a state of the run before are
@@ -53,15 +64,18 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use jmap_chat_server::memory::MemoryBackend;
-use jmap_chat_types::{Chat, ChatBan, ChatContact, Message, ReadPosition};
+use jmap_chat_types::{
+    Chat, ChatBan, ChatContact, ChatMember, DeliveryState, Message, ReadPosition,
+};
 use jmap_server::{GetObject, Id, JmapObject, JmapReads, UTCDate, now_utc_string};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use mimid_agent_store::record::Ext;
+use mimid_agent_store::record::{self, Ext, RoomStatus};
 use mimid_agent_store::{Change, FileError, Frontend, State, Store};
 
 use crate::backend::AgentChat;
+use crate::project::{delivery_json, delivery_state};
 use crate::render::{JMAP, Render, laid_over, not_rendered};
 
 /// Why the plaintext store could not be read or written.
@@ -159,6 +173,83 @@ enum Seed {
     Fresh(Result<Map<String, Value>, String>),
 }
 
+/// The group Chat `object` of `room` with `members` from the record as
+/// it is now (bead mimid-hehk.153). A group's rendering leaves its
+/// members to `ext["jmap"]`, which is from the last save with JMAP on;
+/// membership and roles can have changed while it was off. The record's
+/// participants are the source: [`Render::members`] keeps the old entry
+/// of anyone still a member (their `joinedAt` and any JMAP-only
+/// property), takes their role from the record, adds a new member at
+/// `now`, and drops one the room no longer has. The user is left out of
+/// a room they are leaving or have left, as [`Render::new_chat`] does.
+fn current_members(
+    render: &Render<'_>,
+    room: &record::Room,
+    mut object: Map<String, Value>,
+    now: &UTCDate,
+) -> Result<Map<String, Value>, String> {
+    // An active room's record has no participants until a sync fills
+    // them (one a front end has just made). It cannot say who is in the
+    // room, so keep the list `ext["jmap"]` has rather than show it empty
+    // (bead mimid-hehk.153).
+    if room.status == RoomStatus::Active && room.participants.is_empty() {
+        return Ok(object);
+    }
+    let existing: Vec<ChatMember> = match object.get("members") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(members) => {
+            serde_json::from_value(members.clone()).map_err(|e| format!("members: {e}"))?
+        }
+    };
+    let mut members = render.members(room, &existing, now);
+    if room.status != RoomStatus::Active {
+        members.retain(|member| member.id != *render.account);
+    }
+    // The same members in another order is not a change: leave the
+    // object exactly as it was, JMAP-only properties included.
+    let by_id = |members: &[ChatMember]| -> BTreeMap<String, ChatMember> {
+        members
+            .iter()
+            .map(|member| (member.id.to_string(), member.clone()))
+            .collect()
+    };
+    if existing.len() == members.len() && by_id(&existing) == by_id(&members) {
+        return Ok(object);
+    }
+    object.insert(
+        "members".to_owned(),
+        serde_json::to_value(members).map_err(|e| e.to_string())?,
+    );
+    Ok(object)
+}
+
+/// The Message `object` of `message` with the delivery fields the
+/// record owns when the delivery it says is not the object's (bead
+/// mimid-hehk.153): a send queued while JMAP was on and accepted while
+/// it was off is `delivered`, not the `pending` kept in `ext["jmap"]`.
+/// A Message whose delivery state is already the record's is left
+/// exactly as it was, so a date text or other JMAP-only property in
+/// `ext["jmap"]` survives.
+fn current_delivery(
+    message: &record::Message,
+    mut object: Map<String, Value>,
+) -> Map<String, Value> {
+    let current = object
+        .get("deliveryState")
+        .and_then(|state| serde_json::from_value::<DeliveryState>(state.clone()).ok());
+    if current == Some(delivery_state(message.delivery)) {
+        return object;
+    }
+    for (key, value) in delivery_json(message) {
+        if value.is_null() {
+            object.remove(&key);
+        } else {
+            object.insert(key, value);
+        }
+    }
+    object
+}
+
 fn object_of(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
@@ -194,7 +285,13 @@ fn seeds(render: &Render<'_>, now: &UTCDate) -> Vec<(&'static str, String, Seed)
             continue;
         }
         let fresh = || json_of(&render.new_chat(r, now.clone()));
-        let object = seed::<Chat>(&r.ext, || render.room(r), fresh);
+        let mut object = seed::<Chat>(&r.ext, || render.room(r), fresh);
+        if !r.direct {
+            object = match object {
+                Seed::Kept(Ok(object)) => Seed::Kept(current_members(render, r, object, now)),
+                other => other,
+            };
+        }
         out.push((Chat::TYPE_NAME, r.key.clone(), object));
     }
     // The system Chat and its contact (bead mimid-7n7n.28): what the
@@ -228,7 +325,11 @@ fn seeds(render: &Render<'_>, now: &UTCDate) -> Vec<(&'static str, String, Seed)
             message.delivery_state = crate::project::delivery_state(m.delivery);
             json_of(&message)
         };
-        let object = seed::<Message>(&m.ext, || render.message(m), fresh);
+        let mut object = seed::<Message>(&m.ext, || render.message(m), fresh);
+        object = match object {
+            Seed::Kept(Ok(object)) => Seed::Kept(Ok(current_delivery(m, object))),
+            other => other,
+        };
         out.push((Message::TYPE_NAME, m.key.clone(), object));
     }
     for r in state.read_positions.values() {

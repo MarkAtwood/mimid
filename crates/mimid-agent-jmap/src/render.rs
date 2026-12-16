@@ -9,8 +9,11 @@
 //!
 //! `ext["jmap"]` is rebuilt from the backend's objects at each save
 //! (`AgentChat::save`), not kept current between saves: the backend
-//! changes JMAP-only properties itself (`unreadCount`, a Chat's
-//! `members`), and the save is the one place that sees every object.
+//! changes JMAP-only properties itself (`unreadCount`), and the save is
+//! the one place that sees every object. A group Chat's `members` is the
+//! room's, and is re-derived from it at each start
+//! (docs/design/agent-frontends.md §7.11), since membership and roles
+//! can change while JMAP is off.
 //!
 //! A record without `ext["jmap"]` was made while no JMAP front end was
 //! registered on the store (JMAP off, an IRC-only run). It is shown as a
@@ -21,13 +24,16 @@
 //! (docs/design/agent-frontends.md §7.11).
 //!
 //! What a rendering cannot know comes from `ext["jmap"]`: a Chat's
-//! `members`, `createdAt` and the other JMAP-only properties, the date
-//! texts a client wrote with more or fewer digits than the store keeps,
-//! and the JMAP id of a user who has no ChatContact (one a client
-//! destroyed). A rendering fills those deterministically ([`EPOCH`],
-//! [`UNKNOWN_ID`]), so the same record always renders the same. A
-//! Message's `receivedAt` is the record's `received_at`, its arrival
-//! here (docs/design/agent-frontends.md §7.18).
+//! `createdAt` and the other JMAP-only properties, the date texts a
+//! client wrote with more or fewer digits than the store keeps, and the
+//! JMAP id of a user who has no ChatContact (one a client destroyed). A
+//! group Chat's `members` is the exception: it is rendered from the room
+//! when the Chat is made new, and re-derived from the room at every
+//! start, so a membership or role change made while JMAP was off is not
+//! hidden by `ext["jmap"]`. A rendering fills the rest deterministically
+//! ([`EPOCH`], [`UNKNOWN_ID`]), so the same record always renders the
+//! same. A Message's `receivedAt` is the record's `received_at`, its
+//! arrival here (docs/design/agent-frontends.md §7.18).
 //!
 //! # Limitations
 //!
