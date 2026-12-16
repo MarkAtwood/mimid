@@ -47,6 +47,14 @@ async fn fixture() -> (tempfile::TempDir, Arc<Hub>, Router) {
     (dir, hub, app)
 }
 
+/// `app` on a loopback listener, as `mimid admin` reaches it.
+async fn serve_admin(app: Router) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
 #[tokio::test]
 async fn hub_sender_names_the_hub_key_and_domain() {
     let (_dir, hub, app) = fixture().await;
@@ -525,9 +533,7 @@ async fn the_admin_cli_drives_a_running_listener() {
     let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
     let token = LocalToken::try_from("k".repeat(mimid_server::local::MIN_LOCAL_TOKEN_LEN)).unwrap();
     let app = router(Arc::new(hub), store, Some(token.clone()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let addr = serve_admin(app).await;
     let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     let alice = std::str::from_utf8(ALICE).unwrap();
 
@@ -586,6 +592,123 @@ async fn the_admin_cli_drives_a_running_listener() {
         run(None, None, &args(&["users"])).await,
         Err(AdminError::NoListener)
     ));
+}
+
+/// `dump <table> --to <file>` creates its file readable by its owner
+/// alone: the table may be key material, and `mode` applies only to a
+/// file the call itself creates (bead mimid-hehk.61).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_dump_file_is_created_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use mimid_server::admin::run;
+
+    let (dir, _hub, app) = fixture().await;
+    let addr = serve_admin(app).await;
+    let to = dir.path().join("hub_secret.json");
+    let to_arg = to.display().to_string();
+    let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+    let written = run(
+        Some(addr),
+        None,
+        &args(&["dump", "hub_secret", "--to", &to_arg]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(written, format!("written to {}", to.display()));
+    let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "a new file is its owner's alone");
+    let answer: serde_json::Value = serde_json::from_slice(&std::fs::read(&to).unwrap()).unwrap();
+    assert_eq!(answer["table"], "hub_secret", "{answer:#?}");
+}
+
+/// An existing `--to` path is refused, not truncated: `mode` would not
+/// apply to it, so key material would keep whatever wider mode the file
+/// already had (bead mimid-hehk.61).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_existing_dump_file_is_refused_and_left_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use mimid_server::admin::{AdminError, run};
+
+    let (dir, _hub, app) = fixture().await;
+    let addr = serve_admin(app).await;
+    let to = dir.path().join("hub_secret.json");
+    std::fs::write(&to, b"an earlier dump\n").unwrap();
+    std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let to_arg = to.display().to_string();
+    let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+    let source = match run(
+        Some(addr),
+        None,
+        &args(&["dump", "hub_secret", "--to", &to_arg]),
+    )
+    .await
+    {
+        Err(AdminError::File { path, source }) => {
+            assert_eq!(path, to);
+            source
+        }
+        other => panic!("an existing dump file is refused: {other:?}"),
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        std::fs::read(&to).unwrap(),
+        b"an earlier dump\n",
+        "not truncated"
+    );
+    let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "and its mode is not changed");
+}
+
+/// A symlink at the `--to` path is refused with the path itself, and
+/// the file it points at is not emptied (bead mimid-hehk.61).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_dump_file_is_refused_and_its_target_left_alone() {
+    use std::os::unix::fs::symlink;
+
+    use mimid_server::admin::{AdminError, run};
+
+    let (dir, _hub, app) = fixture().await;
+    let addr = serve_admin(app).await;
+    let target = dir.path().join("target.json");
+    std::fs::write(&target, b"keep me\n").unwrap();
+    let to = dir.path().join("hub_secret.json");
+    symlink(&target, &to).unwrap();
+    let to_arg = to.display().to_string();
+    let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+    let source = match run(
+        Some(addr),
+        None,
+        &args(&["dump", "hub_secret", "--to", &to_arg]),
+    )
+    .await
+    {
+        Err(AdminError::File { path, source }) => {
+            assert_eq!(path, to);
+            source
+        }
+        other => panic!("a symlinked dump file is refused: {other:?}"),
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"keep me\n",
+        "the target is not truncated"
+    );
+    assert!(
+        std::fs::symlink_metadata(&to)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "and the link itself is left"
+    );
 }
 
 /// Every table of the provider's database, and the rule that keeps key

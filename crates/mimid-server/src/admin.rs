@@ -34,9 +34,11 @@
 //!   and whether it holds key material; `dump <table> [--to <file>]`:
 //!   that table's rows, each an object of its columns (bead
 //!   mimid-1wgh.172.3). A table holding key material is served only with
-//!   a file to write it to, made readable by its owner alone, because a
-//!   terminal keeps the answer in scrollback and a shell keeps the
-//!   command in its history. `provider-key --private` prints the seed to
+//!   a file to write it to, because a terminal keeps the answer in
+//!   scrollback and a shell keeps the command in its history. The file
+//!   is created 0600 and must not exist: an existing path is refused,
+//!   so key material cannot land in a file with a wider mode or follow
+//!   a symlink. `provider-key --private` prints the seed to
 //!   stdout and stays that way (Mark, 2026-11-29): it is one key the
 //!   operator asked for by name, not a table of them.
 //!
@@ -92,7 +94,8 @@
 //!   INVENTED, NOT FROM SPEC.
 //!
 //! The answer's JSON body is printed as is, except that `dump <table>
-//! --to <file>` writes it there and prints where it went. A problem
+//! --to <file>` writes it to a new file readable by its owner alone and
+//! prints where it went; an existing path is refused. A problem
 //! answer is an error, whose message carries the status and the problem
 //! `type`.
 
@@ -110,7 +113,8 @@ pub enum AdminError {
         "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | close-room <roomId> | drop-proposals <roomId> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | peers | peers forget <domain> [<kind>] | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
     )]
     Usage,
-    /// The answer could not be written to the file asked for.
+    /// The answer could not be written to the file asked for, or the
+    /// path already exists.
     #[error("writing {}", .path.display())]
     File {
         /// The file.
@@ -176,6 +180,8 @@ enum Command {
     /// `dump <table> [--to <file>]`: its rows. A table holding key
     /// material is served only with a file to write it to, so that it
     /// does not land in a terminal's scrollback or a shell's history.
+    /// The file must be new: it is created 0600, and an existing path
+    /// is refused.
     DumpTable {
         /// The table asked for.
         table: String,
@@ -434,15 +440,17 @@ pub async fn run(
     let status = response.status();
     let body = response.text().await.map_err(http)?;
     if status.is_success() {
-        // A file is named only by `dump <table> --to`, and is made
+        // A file is named only by `dump <table> --to`, and is created
         // readable by its owner alone: the answer may be key material.
+        // An existing path is refused, a symlink included: `mode`
+        // applies only to a file this call creates, so reusing one
+        // could leave key material in a file others can read.
         if let Command::DumpTable { to: Some(to), .. } = &command {
             use std::io::Write as _;
             use std::os::unix::fs::OpenOptionsExt;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(to)
                 .map_err(|source| AdminError::File {
