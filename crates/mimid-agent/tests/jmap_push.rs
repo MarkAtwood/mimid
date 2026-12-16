@@ -258,17 +258,32 @@ impl Pushes {
     /// Adds a second subscription of bob's, with the same client keys,
     /// pointed at the fake service's `path`.
     async fn add_subscription(&self, device: &str, path: &str) {
+        self.add_subscription_with_expiry(device, path, None).await;
+    }
+
+    /// [`Self::add_subscription`] with `expires` in the create, returning
+    /// the endpoint the stored row was moved to.
+    async fn add_subscription_with_expiry(
+        &self,
+        device: &str,
+        path: &str,
+        expires: Option<&str>,
+    ) -> String {
         let never = format!("https://127.0.0.1:1{path}");
+        let mut subscription = json!({
+            "deviceClientId": device,
+            "url": never,
+            "keys": self.keys.jmap_keys(),
+            "chatPush": {self.b.account.clone(): {}},
+        });
+        if let Some(expires) = expires {
+            subscription["expires"] = json!(expires);
+        }
         let (status, answer) = self
             .b
             .post(&json!({
                 "using": [CORE, CHAT, PUSH],
-                "methodCalls": [["PushSubscription/set", {"create": {"s": {
-                    "deviceClientId": device,
-                    "url": never,
-                    "keys": self.keys.jmap_keys(),
-                    "chatPush": {self.b.account.clone(): {}},
-                }}}, "c0"]],
+                "methodCalls": [["PushSubscription/set", {"create": {"s": subscription}}, "c0"]],
             }))
             .await;
         assert_eq!(status, 200, "{answer}");
@@ -286,6 +301,25 @@ impl Pushes {
         pushes.unregister("jmap", &row.endpoint).await.unwrap();
         let mut row = row;
         row.endpoint = format!("http://{}{path}", self.service.addr);
+        pushes.register(&row).await.unwrap();
+        row.endpoint
+    }
+
+    /// Removes `expires` from the stored row at `endpoint`, as an older
+    /// subscription that no server set one on would look.
+    async fn without_stored_expires(&self, endpoint: &str) {
+        let pushes = self.bob.pushes.as_ref().expect("JMAP push is on");
+        let mut row = pushes
+            .list("jmap")
+            .unwrap()
+            .into_iter()
+            .find(|row| row.endpoint == endpoint)
+            .expect("the subscription");
+        pushes.unregister("jmap", endpoint).await.unwrap();
+        row.ext
+            .as_object_mut()
+            .expect("JMAP's stored fields are an object")
+            .remove("expires");
         pushes.register(&row).await.unwrap();
     }
 
@@ -587,5 +621,105 @@ async fn a_message_from_a_destroyed_contact_is_a_state_change() {
     p.b.call("Message/changes", json!({"sinceState": state}))
         .await;
     p.message_push("after").await;
+    p.stop().await;
+}
+
+/// RFC 8620 §7.2 `expires`: after it, no request is made to the
+/// subscription's URL, and the agent drops the row. Another subscription
+/// is still pushed to.
+#[tokio::test]
+async fn a_subscription_past_expires_is_not_pushed_and_is_dropped() {
+    let mut p = Pushes::start().await;
+    let expired = p
+        .add_subscription_with_expiry(
+            "bob-expired",
+            "/aardvark-expired",
+            Some("2000-01-01T00:00:00Z"),
+        )
+        .await;
+    p.send("after the expiry").await;
+
+    // /aardvark-expired sorts before /bob: pushing to the expired row
+    // would be seen first.
+    assert_eq!(p.service.next().await.path, "/bob");
+    let pushes = p.bob.pushes.as_ref().expect("JMAP push is on");
+    assert!(
+        pushes
+            .list("jmap")
+            .unwrap()
+            .iter()
+            .all(|row| row.endpoint != expired),
+        "the expired subscription is dropped, not merely skipped"
+    );
+
+    // And nothing for it is sent for a later message either.
+    p.send("still after the expiry").await;
+    assert_eq!(p.service.next().await.path, "/bob");
+    p.stop().await;
+}
+
+/// A stored row with no `expires` has no time at which it stops being
+/// pushed to.
+#[tokio::test]
+async fn a_subscription_without_expires_keeps_getting_pushes() {
+    let mut p = Pushes::start().await;
+    let forever = p
+        .add_subscription_with_expiry("bob-forever", "/forever", None)
+        .await;
+    p.without_stored_expires(&forever).await;
+
+    for body in ["first", "second"] {
+        p.send(body).await;
+        // The endpoints are read in their stored order.
+        assert_eq!(p.service.next().await.path, "/bob");
+        assert_eq!(p.service.next().await.path, "/forever");
+    }
+    p.stop().await;
+}
+
+/// One endpoint that accepts a push and never answers must not hold the
+/// delivery loop forever: the reqwest timeout ends that attempt and the
+/// later subscriptions are still pushed to.
+#[tokio::test]
+async fn a_hanging_endpoint_times_out_without_blocking_later_subscriptions() {
+    let mut p = Pushes::start().await;
+    p.add_subscription_with_expiry("bob-hang", "/a-hang", None)
+        .await;
+    p.add_subscription_with_expiry("bob-later", "/c-later", None)
+        .await;
+    p.service.hang_next();
+    p.send("one endpoint hangs").await;
+
+    // The hanging endpoint is first in the stored order.
+    assert_eq!(p.service.next().await.path, "/a-hang");
+    // The production timeout is 30 s, as the IRC sender's. This bound
+    // only turns a regression into a failure rather than a hang.
+    let next = tokio::time::timeout(std::time::Duration::from_secs(45), p.service.next())
+        .await
+        .expect("the hanging push timed out and the loop moved on");
+    assert_eq!(next.path, "/bob");
+    let next = tokio::time::timeout(std::time::Duration::from_secs(45), p.service.next())
+        .await
+        .expect("the subscription after the hanging one is pushed");
+    assert_eq!(next.path, "/c-later");
+    p.stop().await;
+}
+
+/// A push endpoint cannot steer the POST to another URL. RFC 8620 §7.2
+/// requires the registered URL to be https; following a redirect would
+/// let a push service send the request to a plain-HTTP loopback address.
+#[tokio::test]
+async fn a_push_redirect_is_not_followed() {
+    let mut p = Pushes::start().await;
+    p.add_subscription_with_expiry("bob-redirect", "/a-redirect", None)
+        .await;
+    p.service
+        .redirect_next_to(format!("http://{}/stolen", p.service.addr));
+    p.send("do not follow").await;
+
+    assert_eq!(p.service.next().await.path, "/a-redirect");
+    // Following the 302 would put /stolen here before the other
+    // subscription's push.
+    assert_eq!(p.service.next().await.path, "/bob");
     p.stop().await;
 }

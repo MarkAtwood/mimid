@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
@@ -35,6 +37,10 @@ pub struct FakePushService {
     pub received: mpsc::UnboundedReceiver<Pushed>,
     /// Whether a request that has arrived waits for its answer.
     hold: watch::Sender<bool>,
+    /// Whether the next request never gets an answer.
+    hang_next: Arc<AtomicBool>,
+    /// The `Location` the next request is answered with, as a 302.
+    redirect_next: Arc<Mutex<Option<String>>>,
 }
 
 impl FakePushService {
@@ -44,6 +50,10 @@ impl FakePushService {
         let (sender, received) = mpsc::unbounded_channel();
         let (hold, _) = watch::channel(false);
         let held = hold.clone();
+        let hang_next = Arc::new(AtomicBool::new(false));
+        let redirect_next = Arc::new(Mutex::new(None));
+        let hangs = Arc::clone(&hang_next);
+        let redirects = Arc::clone(&redirect_next);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -51,6 +61,8 @@ impl FakePushService {
                 };
                 let sender = sender.clone();
                 let mut held = held.subscribe();
+                let hangs = Arc::clone(&hangs);
+                let redirects = Arc::clone(&redirects);
                 tokio::spawn(async move {
                     let mut stream = BufReader::new(stream);
                     loop {
@@ -93,7 +105,20 @@ impl FakePushService {
                                 return;
                             }
                         }
-                        let answer = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+                        if hangs.swap(false, Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                        let redirect = redirects
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        let answer = if let Some(location) = redirect {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                            )
+                        } else {
+                            format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n")
+                        };
                         stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
                     }
                 });
@@ -103,6 +128,8 @@ impl FakePushService {
             addr,
             received,
             hold,
+            hang_next,
+            redirect_next,
         }
     }
 
@@ -117,6 +144,26 @@ impl FakePushService {
     /// Answers the held requests.
     pub fn release(&self) {
         self.hold.send_replace(false);
+    }
+
+    /// Never answers the next request. Later requests are answered
+    /// normally, so a test can prove one stuck endpoint does not hold
+    /// up the others.
+    pub fn hang_next(&self) {
+        self.hang_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Answers the next request with a 302 to `location`.
+    pub fn redirect_next_to(&self, location: impl Into<String>) {
+        let location = location.into();
+        assert!(
+            !location.contains(['\r', '\n']),
+            "a header value has no newline"
+        );
+        *self
+            .redirect_next
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(location);
     }
 
     /// The next request the service received.

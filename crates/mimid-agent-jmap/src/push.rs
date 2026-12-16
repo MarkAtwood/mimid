@@ -47,6 +47,11 @@
 //!   code of the required strength and will accept it, but sends none,
 //!   so a subscription stays unverified, and delivery does not wait for
 //!   verification.
+//! - `expires` is enforced by [`deliver`]'s delivery loop: when it next
+//!   reads a subscription at or after that time, it drops the row before
+//!   any request, and it checks again before each POST. There is no
+//!   timer at the expiry instant, so a quiet agent keeps the row until
+//!   its next read.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

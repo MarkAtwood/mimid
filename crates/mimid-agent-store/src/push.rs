@@ -44,10 +44,11 @@
 //!   the user (bead mimid-vc8m.6; decision recorded in
 //!   docs/design/multi-user-agent.md §5, for Mark to confirm).
 //! - A subscription is kept until its client unregisters it, its push
-//!   service says it is gone, or its credential stops being active. A
-//!   device that is lost goes on getting pushes until its credential is
-//!   revoked, or the user drops it with the service's `push drop <n>`
-//!   ([`crate::service::push`]).
+//!   service says it is gone, its credential stops being active, or (for
+//!   a JMAP subscription) its RFC 8620 §7.2 `expires` has passed and the
+//!   delivery loop next reads it. A device that is lost goes on getting
+//!   pushes until one of those, or the user drops it with the service's
+//!   `push drop <n>` ([`crate::service::push`]).
 //! - A revoked credential's subscriptions are dropped when a front end
 //!   next reads its subscriptions through
 //!   [`PushSubscriptions::list_active`] (at its start, on a change of the

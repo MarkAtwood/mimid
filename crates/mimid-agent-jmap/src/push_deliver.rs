@@ -63,8 +63,17 @@
 //!   pushed to (RFC 8620 §7.2; bead mimid-hehk.118): at the loop's start,
 //!   on each change of the credential table, and before each message's
 //!   pushes. Until one of those, its row stays in the database.
+//! - A subscription past its RFC 8620 §7.2 `expires` is treated the same
+//!   way: no request is made to it and its row is dropped when the loop
+//!   next reads subscriptions, and again before each POST. Expiry is
+//!   compared with the agent's clock. There is no timer at the expiry
+//!   instant, so the row of an otherwise quiet agent stays until the
+//!   next read.
 //! - A failing endpoint is not retried. A 404 or 410 unregisters it, as
 //!   RFC 8030 intends; any other failure is logged and the push is lost.
+//!   One attempt is bounded by [`PUSH_TIMEOUT`], and redirects are not
+//!   followed: a redirect could steer the POST away from the https URL
+//!   registration required (RFC 8620 §7.2).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,6 +84,7 @@ use jmap_server::{Id, JmapReads, State};
 use jmap_types::StateChange;
 use mimid_agent_store::Change;
 use mimid_agent_store::api::Authenticator;
+use mimid_agent_store::push::Subscription;
 use mimid_agent_store::push_crypto::{self, ClientKeys, SecretKey};
 use mimid_telemetry::refusals::Refusal;
 use tokio::sync::{broadcast, watch};
@@ -86,6 +96,11 @@ use crate::push::{CHAT_PUSH_PROPERTY, FRONT_END};
 /// IRC front end's value, for the same reason: a week covers a phone
 /// that is off over a holiday.
 const TTL_SECONDS: u64 = 7 * 24 * 3600;
+
+/// How long one push may take. The IRC front end's `PUSH_TIMEOUT`, for
+/// the same job: an endpoint that never answers must not stop every
+/// later push.
+const PUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a VAPID token stays valid, seconds (RFC 8292 caps it at 24
 /// hours).
@@ -145,7 +160,24 @@ pub(crate) async fn run(
             return;
         }
     };
-    let client = reqwest::Client::new();
+    let client = match reqwest::Client::builder()
+        .timeout(PUSH_TIMEOUT)
+        // A redirect could steer the POST away from the https URL
+        // registration required, to plain HTTP or a loopback address
+        // (RFC 8620 §7.2).
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(
+                name: "agent_jmap_push_client_failed",
+                error = &error as &dyn std::error::Error,
+                "the push client could not be built; push is off"
+            );
+            return;
+        }
+    };
     let store = Arc::clone(chat.store());
     let mut feed = store.subscribe();
     let mut mark = store.last_seq();
@@ -335,7 +367,7 @@ async fn state_change(
     chat: &Arc<AgentChat>,
     client: &reqwest::Client,
     vapid: &SecretKey,
-    subscription: &mimid_agent_store::push::Subscription,
+    subscription: &Subscription,
     state: &State,
 ) {
     if let Some(types) = subscription.ext.get("types").and_then(|t| t.as_array())
@@ -382,13 +414,53 @@ where
     }
 }
 
+/// The agent's clock as whole seconds since the UNIX epoch, for the
+/// `expires` comparison. RFC 8620 §7.2 lets a push at exactly `expires`;
+/// crate-jmap's `is_deliverable` takes whole seconds too.
+fn now_seconds() -> i64 {
+    i64::try_from(mimid_agent_store::sync::now_ms() / 1000).unwrap_or(i64::MAX)
+}
+
+/// Whether `subscription` is past its RFC 8620 §7.2 `expires` at
+/// `now_secs`. An absent or null `expires` never expires. An unreadable
+/// one is treated as expired: it cannot be shown to still be in the
+/// future, and crate-jmap's `is_deliverable` reads it the same way.
+fn expired(subscription: &Subscription, now_secs: i64) -> bool {
+    let Some(value) = subscription.ext.get("expires") else {
+        return false;
+    };
+    if value.is_null() {
+        return false;
+    }
+    serde_json::from_value::<jmap_types::UTCDate>(value.clone())
+        .ok()
+        .and_then(|expires| expires.to_epoch_seconds().ok())
+        .is_none_or(|expires| now_secs > expires)
+}
+
+/// Drops an expired subscription. Failure is logged; delivery skips the
+/// row either way, so a full disk cannot make the push go out.
+async fn drop_expired(chat: &AgentChat, subscription: &Subscription) {
+    let Some(store) = chat.push_store() else {
+        return;
+    };
+    if let Err(error) = store.unregister(FRONT_END, &subscription.endpoint).await {
+        tracing::warn!(
+            name: "agent_jmap_push_expired_drop_failed",
+            error = &error as &dyn std::error::Error,
+            "an expired push subscription could not be dropped"
+        );
+    }
+}
+
 /// Each stored subscription with a `chatPush` config for this account
-/// whose credential is active; the others are dropped first
+/// whose credential is active and whose RFC 8620 §7.2 `expires` has not
+/// passed; the others are dropped first
 /// ([`mimid_agent_store::push::PushSubscriptions::list_active`]).
 async fn configs(
     chat: &Arc<AgentChat>,
     credentials: &dyn Authenticator,
-) -> Vec<(mimid_agent_store::push::Subscription, ChatPushConfig)> {
+) -> Vec<(Subscription, ChatPushConfig)> {
     let Some(store) = chat.push_store() else {
         return Vec::new();
     };
@@ -406,8 +478,17 @@ async fn configs(
             return Vec::new();
         }
     };
+    let now = now_seconds();
+    let mut live = Vec::new();
+    for row in rows {
+        if expired(&row, now) {
+            drop_expired(chat, &row).await;
+        } else {
+            live.push(row);
+        }
+    }
     let account = chat.account_id().as_ref().to_owned();
-    rows.into_iter()
+    live.into_iter()
         .filter_map(|row| {
             let config = row
                 .ext
@@ -427,10 +508,16 @@ async fn send(
     chat: &Arc<AgentChat>,
     client: &reqwest::Client,
     vapid: &SecretKey,
-    subscription: &mimid_agent_store::push::Subscription,
+    subscription: &Subscription,
     body: &[u8],
     urgency: &str,
 ) {
+    // The row may have expired while an earlier subscription's push was
+    // in flight. Do not send to it now.
+    if expired(subscription, now_seconds()) {
+        drop_expired(chat, subscription).await;
+        return;
+    }
     let (Some(p256dh), Some(auth)) = (
         subscription.keys.get("p256dh"),
         subscription.keys.get("auth"),
