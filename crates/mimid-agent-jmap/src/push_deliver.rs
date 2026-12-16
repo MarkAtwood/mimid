@@ -483,6 +483,10 @@ async fn send(
             );
         }
         Err(error) => {
+            // The endpoint is a capability: `reqwest::Error`'s Display
+            // appends the URL, path included. The host is logged beside
+            // it, which is all the log needs.
+            let error = error.without_url();
             tracing::warn!(
                 name: "agent_jmap_push_unreachable",
                 host = %host,

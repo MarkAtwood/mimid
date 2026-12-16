@@ -241,12 +241,18 @@ impl WebPush {
                 status = response.status().as_u16(),
                 "a push service refused a push"
             ),
-            Err(error) => tracing::info!(
-                name: "agent_irc_push_failed",
-                host = %host,
-                error = &error as &dyn std::error::Error,
-                "a push did not reach its push service"
-            ),
+            Err(error) => {
+                // The endpoint is a capability: `reqwest::Error`'s
+                // Display appends the URL, path included. The host is
+                // logged beside it, which is all the log needs.
+                let error = error.without_url();
+                tracing::info!(
+                    name: "agent_irc_push_failed",
+                    host = %host,
+                    error = &error as &dyn std::error::Error,
+                    "a push did not reach its push service"
+                );
+            }
         }
     }
 }
