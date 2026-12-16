@@ -381,6 +381,7 @@ async fn a_device_the_log_adds_joins_a_did_webvh_room() {
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &[key(&a1)],

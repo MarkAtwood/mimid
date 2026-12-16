@@ -167,6 +167,7 @@ async fn a_credential_that_cannot_be_committed_is_proposed_and_another_member_co
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &[key(&alice)],
@@ -257,6 +258,7 @@ async fn a_revocation_proposed_by_the_user_is_committed_by_another_member() {
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &[key(&a1), key(&a2)],

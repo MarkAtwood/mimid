@@ -152,6 +152,7 @@ async fn did_webvh_agent(
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &[device],

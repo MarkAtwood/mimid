@@ -32,6 +32,7 @@ fn controller_log(seed: u8, entries: usize) -> DidLog {
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &[[seed; 32]],
@@ -122,6 +123,7 @@ fn a_truncated_log_or_another_last_entry_takes_the_full_path() {
         &Parameters {
             update_keys: Some(vec![UpdateKey::from_seed(&[3; 32]).multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &UpdateKey::from_seed(&[3; 32]),
         &[[3; 32]],

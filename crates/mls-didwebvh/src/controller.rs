@@ -83,10 +83,14 @@ pub enum ControllerError {
     #[error(transparent)]
     TooLong(#[from] CredentialError),
     /// The entry does not verify: for example a signer that is not an
-    /// active update key, a `versionTime` that does not increase, or an
-    /// update key the previous entry did not commit to.
+    /// active update key, a `versionTime` that does not increase, an
+    /// update key the previous entry did not commit to, or a move of a DID
+    /// that is not portable.
     #[error("the new entry does not verify")]
     Invalid(#[source] LogError),
+    /// A later entry sets `portable`, which only a first entry can.
+    #[error("only a first entry can make a DID portable")]
+    Portable,
 }
 
 /// RFC 8785 JSON Canonicalization of `value`, for the values a did:webvh
@@ -227,11 +231,17 @@ pub struct Parameters {
     /// `nextKeyHashes`: the pre-rotation commitments for the next entry.
     /// Required while pre-rotation is active; `Some(vec![])` turns it off.
     pub next_key_hashes: Option<Vec<String>>,
+    /// `portable`: the DID may later move to another domain, keeping its
+    /// SCID. Only a first entry can set it.
+    pub portable: bool,
 }
 
 impl Parameters {
     fn to_json(&self) -> Map<String, Value> {
         let mut map = Map::new();
+        if self.portable {
+            map.insert("portable".to_owned(), Value::Bool(true));
+        }
         if let Some(keys) = &self.update_keys {
             map.insert("updateKeys".to_owned(), json!(keys));
         }
@@ -248,6 +258,14 @@ impl Parameters {
 pub struct DidLog {
     lines: Vec<String>,
     verified: VerifiedLog,
+}
+
+/// Whether `s` is a usable domain or path: non-empty ASCII letters, digits,
+/// hyphens and dots.
+fn usable(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
 impl DidLog {
@@ -290,11 +308,6 @@ impl DidLog {
         devices: &[PublicKey],
         also_known_as: &[String],
     ) -> Result<Self, ControllerError> {
-        let usable = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        };
         if !usable(domain) || !usable(path) {
             return Err(ControllerError::InvalidDid);
         }
@@ -330,7 +343,8 @@ impl DidLog {
     /// `signer`: an active update key (the previous entry's, or under
     /// pre-rotation one of this entry's `update_keys` that the previous
     /// entry committed to). The head's `alsoKnownAs` string entries are
-    /// kept.
+    /// kept. [`DidLog::append_with`] also moves the DID or replaces its
+    /// `alsoKnownAs`.
     ///
     /// # Errors
     ///
@@ -343,13 +357,66 @@ impl DidLog {
         signer: &UpdateKey,
         devices: &[PublicKey],
     ) -> Result<(), ControllerError> {
-        let did = self.verified.head_did().to_owned();
-        let also_known_as: Vec<String> = self
-            .verified
-            .head_also_known_as()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        self.append_with(version_time, parameters, signer, devices, None, None)
+    }
+
+    /// As [`DidLog::append`], and the entry moves the DID to `host` in place
+    /// of its domain when one is given (the first entry must have made it
+    /// portable, or the entry does not verify), and sets the DID document's
+    /// `alsoKnownAs` to `also_known_as` when one is given, in place of the
+    /// head's. A moved DID's document also lists the DID it moved from in
+    /// `alsoKnownAs`, as did:webvh v1.0 §DID Portability requires.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControllerError::Portable`] if `parameters` sets `portable`,
+    /// [`ControllerError::InvalidDid`] if `host` is unusable, and otherwise
+    /// as [`DidLog::append`]; on any error the log is unchanged.
+    pub fn append_with(
+        &mut self,
+        version_time: &str,
+        parameters: &Parameters,
+        signer: &UpdateKey,
+        devices: &[PublicKey],
+        host: Option<&str>,
+        also_known_as: Option<&[String]>,
+    ) -> Result<(), ControllerError> {
+        if parameters.portable {
+            return Err(ControllerError::Portable);
+        }
+        let did = match host {
+            None => self.verified.head_did().to_owned(),
+            Some(host) => {
+                if !usable(host) {
+                    return Err(ControllerError::InvalidDid);
+                }
+                let rest = self
+                    .verified
+                    .head_did()
+                    .strip_prefix("did:webvh:")
+                    .and_then(|rest| rest.split_once(':'))
+                    .and_then(|(_, rest)| rest.split_once(':'))
+                    .map(|(_, path)| path)
+                    .ok_or(ControllerError::InvalidDid)?;
+                format!("did:webvh:{}:{host}:{rest}", self.verified.scid())
+            }
+        };
+        let mut also_known_as: Vec<String> = also_known_as.map_or_else(
+            || {
+                self.verified
+                    .head_also_known_as()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            },
+            <[String]>::to_vec,
+        );
+        // did:webvh v1.0 §DID Portability: the moved DID's document lists the
+        // DID it moved from in `alsoKnownAs`.
+        let previous = self.verified.head_did();
+        if did != previous && !also_known_as.iter().any(|entry| entry == previous) {
+            also_known_as.push(previous.to_owned());
+        }
         let n = self.lines.len() + 1;
         let mut entry = json!({
             "versionId": self.verified.head_version_id(),

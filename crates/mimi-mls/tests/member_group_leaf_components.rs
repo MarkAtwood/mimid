@@ -350,6 +350,7 @@ fn a_commit_carrying_a_newer_did_webvh_credential_keeps_the_group_leaf_list() {
         &Parameters {
             update_keys: Some(vec![first.multikey()]),
             next_key_hashes: Some(vec![second.key_hash()]),
+            portable: false,
         },
         &first,
         &[d1_key],
@@ -374,6 +375,7 @@ fn a_commit_carrying_a_newer_did_webvh_credential_keeps_the_group_leaf_list() {
         &Parameters {
             update_keys: Some(vec![second.multikey()]),
             next_key_hashes: Some(vec![third.key_hash()]),
+            portable: false,
         },
         &second,
         &[d1_key],
