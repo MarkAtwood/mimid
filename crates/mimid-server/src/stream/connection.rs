@@ -25,7 +25,10 @@
 //!    `badKeepalive`.
 //! 3. Each request runs in its own task, so a slow hub holds up nothing
 //!    else; its `Ack` or `Error` goes out when it ends (decision
-//!    mimid-1wgh.74). At most [`MAX_OUTSTANDING`] run at once.
+//!    mimid-1wgh.74). At most [`MAX_OUTSTANDING`] are outstanding at once:
+//!    a request stays outstanding until its answer is queued to the
+//!    connection's writer, so a client that does not read is stopped at
+//!    the limit (bead mimid-hehk.54).
 //! 4. `Subscribe` is handled in the connection's own loop: `Deliver`s of
 //!    the Messages created since `since` ([`super::projection`]), then the
 //!    `Ack`; afterwards, on each change-bus event that concerns the
@@ -71,7 +74,10 @@
 //!   taking the first message past [`MAX_HELLO_BYTES`](mimid_live::MAX_HELLO_BYTES) is refused as it
 //!   arrives ([`super::upgrade`]; bead mimid-hehk.300).
 //! - A request's task is not cancelled when the connection closes; its
-//!   answer is dropped.
+//!   answer is dropped. Its outstanding place is held until the writer
+//!   takes the answer or is gone, and released on either, so neither a
+//!   disconnect nor a cancelled task leaks the count (bead
+//!   mimid-hehk.54).
 //! - A write's deadline, the idle tolerance, covers one whole frame, not
 //!   the progress made on it: a client whose link carries less than a
 //!   frame of up to [`MAX_MESSAGE_BYTES`] in that time is closed although
@@ -80,7 +86,9 @@
 //!   `HelloGuard`, would lift that.
 //! - A client that stops reading is not closed until a write has waited
 //!   out its idle tolerance; until then, its queued frames (up to
-//!   `OUT_BUFFER`) and the rows of a replay being sent stay in memory.
+//!   `OUT_BUFFER`), the answers of up to [`MAX_OUTSTANDING`] requests
+//!   waiting to be queued, and the rows of a replay being sent stay in
+//!   memory (bead mimid-hehk.54).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -131,7 +139,9 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// cut off.
 const READ_SLACK: usize = 1024;
 
-/// Frames queued for a slow client before senders wait.
+/// Frames queued for a slow client before senders wait. A sender that
+/// waits is a request still counted in [`MAX_OUTSTANDING`], so a client
+/// that does not read is stopped at the limit (bead mimid-hehk.54).
 const OUT_BUFFER: usize = 64;
 
 /// The connection after the upgrade, its reads through the hello limit.
@@ -226,6 +236,38 @@ impl Sender {
     }
 }
 
+/// Hands a request's answer to the writer, holding `outstanding` until
+/// the writer's queue has it: a client that does not read must not let
+/// the connection start more work while finished answers wait (bead
+/// mimid-hehk.54).
+///
+/// Tests see the request reach the send (`sending`) and, after its
+/// outstanding place is released, the queue accept the answer (`queued`).
+async fn send_answer(
+    _state: &StreamState,
+    sender: &Sender,
+    outstanding: OutstandingGuard,
+    message: &ProviderMessage,
+) -> bool {
+    #[cfg(test)]
+    _state
+        .0
+        .requests
+        .send_modify(|progress| progress.sending += 1);
+    let sent = sender.send(message).await;
+    // The queue has the answer (or the writer is gone); the request no
+    // longer counts against MAX_OUTSTANDING.
+    drop(outstanding);
+    #[cfg(test)]
+    if sent {
+        _state
+            .0
+            .requests
+            .send_modify(|progress| progress.queued += 1);
+    }
+    sent
+}
+
 async fn connection<S>(state: StreamState, socket: WebSocket<S>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -278,7 +320,7 @@ where
             sender: sender.clone(),
             account,
             token,
-            outstanding: Arc::new(AtomicUsize::new(0)),
+            outstanding: Outstanding::new(),
             keepalive,
         };
         // The ends that must not wait behind a send to a client that is
@@ -531,12 +573,45 @@ fn rejection_code(rejection: AuthRejection) -> &'static str {
     }
 }
 
+/// The requests of one connection that are running or whose answers
+/// have not yet been queued to its writer: what [`MAX_OUTSTANDING`]
+/// bounds (bead mimid-hehk.54).
+struct Outstanding(Arc<AtomicUsize>);
+
+impl Outstanding {
+    fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    /// Claims a place for one request, or `None` when
+    /// [`MAX_OUTSTANDING`] are already outstanding. The caller holds the
+    /// guard until the request's answer is queued to the writer.
+    fn claim(&self) -> Option<OutstandingGuard> {
+        if self.0.fetch_add(1, Ordering::SeqCst) >= MAX_OUTSTANDING {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(OutstandingGuard(Arc::clone(&self.0)))
+    }
+}
+
+/// One request's place in [`MAX_OUTSTANDING`]. Dropping it releases the
+/// place, including when the task is cancelled or the writer is gone.
+#[must_use = "the outstanding place is released when this guard is dropped"]
+struct OutstandingGuard(Arc<AtomicUsize>);
+
+impl Drop for OutstandingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Connection {
     state: StreamState,
     sender: Sender,
     account: Account,
     token: String,
-    outstanding: Arc<AtomicUsize>,
+    outstanding: Outstanding,
     /// The pair this connection is probed on: what its `ClientHello`
     /// stated (draft-atwood-mimi-keepalive-00 §4.3).
     keepalive: Keepalive,
@@ -868,18 +943,30 @@ impl Connection {
                 }))
                 .await;
         }
-        if self.outstanding.fetch_add(1, Ordering::SeqCst) >= MAX_OUTSTANDING {
-            self.outstanding.fetch_sub(1, Ordering::SeqCst);
+        #[cfg(test)]
+        self.state
+            .0
+            .requests
+            .send_modify(|progress| progress.read += 1);
+        // A place is held until the answer is queued to the writer, not
+        // just until the operation is done: a client that does not read
+        // must not be able to pile up finished answers outside the limit
+        // (bead mimid-hehk.54).
+        let Some(outstanding) = self.outstanding.claim() else {
+            #[cfg(test)]
+            self.state
+                .0
+                .requests
+                .send_modify(|progress| progress.refused += 1);
             return self
                 .sender
                 .error(ErrorMessage::new(Some(id), code::RATE_LIMITED))
                 .await;
-        }
-        let (state, account, sender, outstanding) = (
+        };
+        let (state, account, sender) = (
             self.state.clone(),
             self.account.clone(),
             self.sender.clone(),
-            Arc::clone(&self.outstanding),
         );
         tokio::spawn(async move {
             // The account's queue (bead mimid-1wgh.6.95). An upload has its
@@ -897,13 +984,16 @@ impl Connection {
                     Ok(place) => Some(place),
                     Err(refused) => {
                         account_refused(refused);
-                        outstanding.fetch_sub(1, Ordering::SeqCst);
-                        sender
-                            .send(&ProviderMessage::Error(ErrorMessage {
+                        send_answer(
+                            &state,
+                            &sender,
+                            outstanding,
+                            &ProviderMessage::Error(ErrorMessage {
                                 retry_after: Some(refused.retry_after_s),
                                 ..ErrorMessage::new(Some(id), code::RATE_LIMITED)
-                            }))
-                            .await;
+                            }),
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -920,9 +1010,11 @@ impl Connection {
                     ProviderMessage::Error(error)
                 }
             };
+            // The account's admission place ends with the operation; the
+            // connection's outstanding place ends when the writer's
+            // queue has the answer.
             drop(place);
-            outstanding.fetch_sub(1, Ordering::SeqCst);
-            sender.send(&answer).await;
+            send_answer(&state, &sender, outstanding, &answer).await;
         });
         true
     }
@@ -1593,7 +1685,7 @@ mod tests {
     use crate::follower::Follower;
     use crate::follower::key_packages::KeyPackages;
     use crate::hub::{Clock, Hub, SystemClock};
-    use crate::store::{ConsentKey, FanoutKind, NewFanout, Store};
+    use crate::store::{BlobQuota, ConsentKey, FanoutKind, NewFanout, Store};
     use crate::stream::StreamOptions;
 
     const ALICE: &str = "mimi://a.example/u/alice";
@@ -1611,9 +1703,13 @@ mod tests {
     /// on its bus and read its `woken` record; Alice's token.
     struct Stack {
         _dir: tempfile::TempDir,
+        /// The HTTP base, for asset URLs.
+        base: String,
         url: String,
         store: Store,
         state: StreamState,
+        /// Alice's account id, for blobs she uploaded.
+        account_id: String,
         token: String,
         bearer: crate::store::BearerToken,
     }
@@ -1656,15 +1752,18 @@ mod tests {
             .unwrap();
             let app = super::super::routes(state.clone());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let url = format!(
+                "{}{}",
+                base_text.replacen("http", "ws", 1),
+                mimid_live::PATH
+            );
             Self {
                 _dir: dir,
-                url: format!(
-                    "{}{}",
-                    base_text.replacen("http", "ws", 1),
-                    mimid_live::PATH
-                ),
+                base: base_text,
+                url,
                 store,
                 state,
+                account_id: account,
                 token: token.expose_secret().to_string(),
                 bearer: token,
             }
@@ -2020,6 +2119,184 @@ mod tests {
             .await
             .expect("the revocation left the connection open")
             .unwrap();
+    }
+
+    /// Bead mimid-hehk.54: a client that stops reading must not be able to
+    /// keep the connection reading requests and leave their finished answers
+    /// waiting outside the outstanding limit. The writer's queue holds 64
+    /// frames and the writer holds one, all too large for the pipe. Once 16
+    /// more answers wait for room in the queue, the next request is refused
+    /// `rateLimited`; no further request is read, let alone run, until the
+    /// client takes the answers. The oracle is the connection's own progress
+    /// counters, not a clock.
+    #[tokio::test]
+    async fn answers_waiting_for_a_client_that_does_not_read_stay_outstanding() {
+        let t = Stack::start().await;
+        let c = Domain::try_from("c.example".to_owned()).unwrap();
+        assert!(
+            t.store
+                .add_follower_member(DEN, &c, ALICE, 1, 1)
+                .await
+                .unwrap()
+        );
+        // Larger than the pipe, so the writer cannot finish one while the
+        // client reads nothing.
+        let data = vec![0x5a; 16 * 1024];
+        let blob_id = t
+            .store
+            .insert_blob(
+                &t.account_id,
+                "application/octet-stream",
+                &data,
+                1,
+                BlobQuota::default(),
+            )
+            .await
+            .unwrap();
+        let url = format!("{}/assets/{blob_id}", t.base);
+        let (client, provider) = tokio::io::duplex(PIPE_BYTES);
+        let served = tokio::spawn(serve(t.state.clone(), provider));
+        let mut socket =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let hello = ClientMessage::Hello(ClientHello {
+            versions: vec![VERSION],
+            token: t.token.clone(),
+            keepalive: None,
+            extra: Vec::new(),
+        });
+        send(&mut socket, &hello).await;
+        assert!(matches!(
+            receive(&mut socket, None).await,
+            Some(ProviderMessage::Hello(_))
+        ));
+        let fetch = |id| {
+            request(
+                id,
+                Op::FetchAsset {
+                    room: DEN.to_owned(),
+                    url: url.clone(),
+                },
+            )
+        };
+        let mut progress = t.state.0.requests.subscribe();
+
+        // One answer in the writer and 64 in its queue: the queue is full.
+        for id in 1..=65_u64 {
+            send(&mut socket, &fetch(id)).await;
+            progress
+                .wait_for(|p| p.queued >= id as usize)
+                .await
+                .unwrap();
+        }
+        // Sixteen more, each of which the connection must keep outstanding
+        // while its answer waits for room.
+        for id in 66..=81_u64 {
+            send(&mut socket, &fetch(id)).await;
+            progress
+                .wait_for(|p| p.sending >= id as usize)
+                .await
+                .unwrap();
+        }
+        assert_eq!(progress.borrow().sending, 81);
+
+        // Five requests sent while the client still reads nothing. One is
+        // read and refused; the rest must not even be read.
+        for id in 82..=86_u64 {
+            send(&mut socket, &fetch(id)).await;
+        }
+        let mut refused = progress.clone();
+        let mut ran = progress.clone();
+        let refused = async move {
+            refused.wait_for(|p| p.refused >= 1).await.unwrap();
+        };
+        let ran = async move {
+            ran.wait_for(|p| p.sending >= 82).await.unwrap();
+        };
+        tokio::pin!(refused, ran);
+        tokio::select! {
+            _ = &mut ran => {
+                panic!("request 82 ran while 16 answers wait for a client that reads nothing")
+            }
+            _ = &mut refused => {}
+        }
+        {
+            let now = progress.borrow();
+            assert_eq!(
+                now.read, 82,
+                "the connection stopped reading at the refusal"
+            );
+            assert_eq!(now.sending, 81, "no request past the limit ran");
+            assert_eq!(now.queued, 65, "no answer reached the full queue");
+        }
+
+        // The client reads again: every request is answered, the refusal
+        // among them. Ids 83..=86 are answered once the connection reads
+        // them, `rateLimited` if the 16 places are still all taken.
+        let mut answered = BTreeMap::new();
+        while answered.len() < 86 {
+            match receive(&mut socket, Some(OpKind::FetchAsset)).await {
+                Some(ProviderMessage::Ack(ack)) => {
+                    match ack.result {
+                        AckResult::FetchAsset { data: got } => assert_eq!(got.len(), data.len()),
+                        other => panic!("{other:?}"),
+                    }
+                    assert!(
+                        answered.insert(ack.id, true).is_none(),
+                        "duplicate answer to {}",
+                        ack.id
+                    );
+                }
+                Some(ProviderMessage::Error(error)) => {
+                    let id = error.id.expect("a request's Error");
+                    assert!(
+                        id == 82 || (83..=86).contains(&id),
+                        "unexpected refusal of {id}"
+                    );
+                    assert_eq!(error.code, code::RATE_LIMITED);
+                    if id == 82 {
+                        // The outstanding-request limit's refusal has no
+                        // retryAfter (docs/design/binary-live-stream.md §5.1).
+                        assert_eq!(error.retry_after, None);
+                    }
+                    assert!(
+                        answered.insert(id, false).is_none(),
+                        "duplicate answer to {id}"
+                    );
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        for id in 1..=81 {
+            assert_eq!(answered.get(&id), Some(&true), "request {id}");
+        }
+        assert_eq!(answered.get(&82), Some(&false));
+
+        // And the connection still serves requests afterwards.
+        send(&mut socket, &request(87, Op::ListChats)).await;
+        match receive(&mut socket, Some(OpKind::ListChats)).await {
+            Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, 87),
+            other => panic!("unexpected {other:?}"),
+        }
+        drop(socket);
+        served.await.unwrap();
+    }
+
+    /// Bead mimid-hehk.54: the outstanding count is held by an RAII guard,
+    /// so a task that ends, is cancelled or finds the writer gone releases
+    /// its place exactly once.
+    #[test]
+    fn outstanding_places_are_released_when_their_guard_drops() {
+        let outstanding = Outstanding::new();
+        let mut guards = Vec::new();
+        for _ in 0..MAX_OUTSTANDING {
+            guards.push(outstanding.claim().expect("within the limit"));
+        }
+        assert!(outstanding.claim().is_none(), "the limit is reached");
+        drop(guards);
+        assert!(
+            outstanding.claim().is_some(),
+            "the dropped guards released their places"
+        );
     }
 
     /// Bead mimid-1wgh.177.1.27 (clean-room finding S15): the upload

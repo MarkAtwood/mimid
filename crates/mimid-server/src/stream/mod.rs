@@ -409,6 +409,23 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Tests only: where the requests of one connection have got to, so that
+/// a test can wait for the server's progress instead of a clock (bead
+/// mimid-hehk.54).
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RequestProgress {
+    /// Requests that reached the outstanding-limit check.
+    pub(crate) read: usize,
+    /// Request tasks that began handing their answer to the writer.
+    pub(crate) sending: usize,
+    /// Answers the writer's queue accepted, after the request's
+    /// outstanding place was released.
+    pub(crate) queued: usize,
+    /// Requests refused by the outstanding limit.
+    pub(crate) refused: usize,
+}
+
 /// The state the stream routes share.
 #[derive(Clone)]
 struct StreamState(Arc<Inner>);
@@ -451,6 +468,9 @@ struct Inner {
     /// in order, whether it ran the delivery step.
     #[cfg(test)]
     woken: tokio::sync::watch::Sender<Vec<bool>>,
+    /// Tests only: the progress of requests on each connection.
+    #[cfg(test)]
+    requests: tokio::sync::watch::Sender<RequestProgress>,
 }
 
 /// Builds the stream router for a server reachable at `base_url`, to be
@@ -530,5 +550,7 @@ fn state(
         admission: options.admission,
         #[cfg(test)]
         woken: tokio::sync::watch::Sender::new(Vec::new()),
+        #[cfg(test)]
+        requests: tokio::sync::watch::Sender::new(RequestProgress::default()),
     })))
 }
