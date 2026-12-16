@@ -647,9 +647,15 @@ impl PeerClient {
     /// [`PeerError::UnknownPeer`] if `domain` is not a configured peer,
     /// any error from fetching its directory, [`PeerError::Url`] if the
     /// template cannot be expanded, [`PeerError::Http`] if the request
-    /// fails, and [`PeerError::Rejected`] for any status but `200` --
-    /// including the `410` that says the range is older than the hub
-    /// holds (§5.1), which a caller tells apart by its status.
+    /// fails, and [`PeerError::Rejected`] for any status but `200`.
+    ///
+    /// A refusal is an answer, not a failed request: the hub sends a `200`
+    /// carrying a `CatchUpResponse` whose result says why. In particular,
+    /// §5.1's out-of-window refusal is
+    /// [`CatchUpResult::OutOfWindow`](mimi_protocol::CatchUpResult::OutOfWindow)
+    /// with `oldest_held`, so it comes back as `Ok(Some(body))` for the
+    /// caller to decode, not as [`PeerError::Rejected`] (decision
+    /// mimid-1wgh.37.104.14).
     #[tracing::instrument(
         name = "peer_call",
         level = "debug",
