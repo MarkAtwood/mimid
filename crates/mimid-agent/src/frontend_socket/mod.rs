@@ -133,8 +133,17 @@
 //!   held in memory until its last chunk, at most
 //!   [`crate::MAX_SIZE_UPLOAD`] octets in [`crate::MAX_CONCURRENT_UPLOAD`]
 //!   uploads per connection.
-//! - A front end's requests are not cancelled when it closes: one
-//!   already handed to the store runs to its end.
+//! - A front end's store actions are not cancelled when its connection
+//!   closes: one already handed to the store runs to its end, on a task
+//!   of its own, holding a guard that a user's stop waits for. The stop
+//!   is sent first, then the user's connections are closed and their
+//!   guards waited for, so a request that ends at the stop is not waited
+//!   for before it. Every other request (`Load`, `Subscribe`, the reads,
+//!   logins and blob transfers) ends with the connection. An action's
+//!   answer is written only if the connection is still there to write it.
+//! - At most [`MAX_ACTIONS`] store actions run at once, including those
+//!   whose connection has closed; one past that is answered
+//!   `rateLimited`, and the connection stays.
 //! - Plain TCP is plaintext, credential included: it is served on
 //!   loopback only, where it is no worse than the HTTP listener.
 //! - A TLS handshake that fails is counted nowhere, as on the HTTPS
@@ -161,7 +170,7 @@ use mimid_agent_store::Store;
 use mimid_agent_store::credentials::{Credentials, Logins};
 use mimid_frontend::flow;
 use tokio::net::UnixListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
 pub(crate) use connection::{Input, Output, Peer, admit};
@@ -209,6 +218,15 @@ pub const SOCKET_SOURCE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4A
 /// descriptors, say) before it tries again, so it does not spin.
 /// INVENTED, NOT FROM SPEC.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+
+/// The most store actions that run at once over the front-end protocol,
+/// including those whose connection has closed: two pools of
+/// [`flow::MAX_CONNECTIONS`] connections (the Unix socket's and the
+/// network's), each with [`flow::MAX_OUTSTANDING`] requests outstanding.
+/// A closed connection's actions keep their places here, so a front end
+/// reconnecting cannot leave an unbounded number running (bead
+/// mimid-hehk.241). INVENTED, NOT FROM SPEC.
+pub const MAX_ACTIONS: usize = 2 * flow::MAX_CONNECTIONS * flow::MAX_OUTSTANDING;
 
 /// Why a front-end transport could not be set up.
 #[derive(Debug, thiserror::Error)]
@@ -321,6 +339,9 @@ pub struct Shared {
     /// The Unix socket's own [`flow::MAX_CONNECTIONS`] places, so that
     /// no one on the network can lock its peer, the agent's own uid, out.
     socket_slots: Arc<Semaphore>,
+    /// The places of [`MAX_ACTIONS`] store actions, whether their
+    /// connection is open or has closed.
+    action_slots: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for Shared {
@@ -340,6 +361,7 @@ impl Shared {
             instances: std::sync::Mutex::default(),
             network_slots: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),
             socket_slots: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),
+            action_slots: Arc::new(Semaphore::new(MAX_ACTIONS)),
         })
     }
 
@@ -349,6 +371,12 @@ impl Shared {
             Peer::Unix { .. } => &self.socket_slots,
             Peer::Tcp(_) | Peer::Tls(_) | Peer::WebSocket(_) => &self.network_slots,
         })
+    }
+
+    /// A place for one store action, or `None` while [`MAX_ACTIONS`] are
+    /// running.
+    pub(crate) fn action_slot(self: &Arc<Self>) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.action_slots).try_acquire_owned().ok()
     }
 
     fn users_mut(&self) -> std::sync::RwLockWriteGuard<'_, Vec<(Arc<Store>, Arc<Credentials>)>> {

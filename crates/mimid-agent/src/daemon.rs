@@ -1491,9 +1491,11 @@ impl Roster {
         let tenant = user.store.tenant().clone();
         self.detach(&tenant);
         // The connection guards: IRC, the JMAP WebSocket and EventSource,
-        // the front-end socket, and every request in flight.
-        user.store.connections().close().await;
-        user.stop.send_replace(true);
+        // the front-end socket, and every request in flight. The stop goes
+        // first: a long-lived request may end at it, and closing first
+        // would wait for that request before the signal that ends it
+        // (bead mimid-hehk.241).
+        stop_then_close(&user.stop, user.store.connections()).await;
         join(&mut user).await;
         if let Err(error) = user.store.close().await {
             tracing::warn!(
@@ -1532,10 +1534,16 @@ impl Roster {
     }
 
     /// Stops every user's tasks, once the daemon has stopped serving.
+    ///
+    /// A store action a front-end connection handed over holds an
+    /// uncounted guard of its user's connections, so closing them waits
+    /// for it to finish before the user's tasks and store go. The user's
+    /// stop is sent first: a long-lived request that ends at it must not
+    /// be waited for before that signal (bead mimid-hehk.241).
     async fn shutdown(&self) {
         let users = std::mem::take(&mut *self.running.lock().await);
         for mut user in users {
-            user.stop.send_replace(true);
+            stop_then_close(&user.stop, user.store.connections()).await;
             join(&mut user).await;
         }
     }
@@ -1733,6 +1741,19 @@ impl Roster {
         self.table()?;
         crate::users::replace_password(&self.database, name).await
     }
+}
+
+/// Ends the user's work in the order it can end: the stop signal first,
+/// which ends the loops and every request that ends at stop, then the
+/// connections' close, which waits for the guards of requests and of
+/// store actions still running. Sending the stop second can deadlock on
+/// a guard whose holder ends only at the stop (bead mimid-hehk.241).
+async fn stop_then_close(
+    stop: &watch::Sender<bool>,
+    connections: &mimid_agent_store::connections::Connections,
+) {
+    stop.send_replace(true);
+    connections.close().await;
 }
 
 /// Waits for `user`'s loops and tasks to end (after its stop), logging
@@ -1963,5 +1984,37 @@ async fn forward_feed(
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mimid_agent_store::connections::Connections;
+
+    /// A request holding a guard until its user's stop is sent must not
+    /// deadlock the shutdown: the stop goes first, then the close that
+    /// waits for the guard (bead mimid-hehk.241).
+    #[tokio::test]
+    async fn stop_is_sent_before_the_connections_are_waited_for() {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+        let connections = Arc::new(Connections::new());
+        let (stop, mut stopped) = watch::channel(false);
+        let guard = connections.hold().unwrap();
+        let request = tokio::spawn(async move {
+            // A long-lived request that ends only at the stop.
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+            drop(guard);
+        });
+        let closing = tokio::spawn({
+            let connections = Arc::clone(&connections);
+            async move { stop_then_close(&stop, &connections).await }
+        });
+        tokio::time::timeout(WAIT, closing)
+            .await
+            .expect("the stop waited for a guard whose holder waits for the stop")
+            .unwrap();
+        request.await.unwrap();
     }
 }

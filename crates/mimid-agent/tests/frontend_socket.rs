@@ -1133,3 +1133,190 @@ async fn credential_active_answers_on_version_2_and_is_no_message_of_version_1()
     newer.closed().await;
     alice.stop().await;
 }
+
+/// A daemon for `user`, with the KeyPackages an invite fetches published.
+async fn key_package_user(server: &common::Server, user: &'static str, dir: &Path) -> Running {
+    let config = Config::parse(&config_toml(server, user, dir, "never", "")).unwrap();
+    let running = Running::start(&config).await;
+    running
+        .store
+        .agent()
+        .lock()
+        .await
+        .publish_key_packages(2)
+        .await
+        .unwrap();
+    running
+}
+
+/// A request that holds a guard of the user's until it is let go, which
+/// is what it takes for a daemon's shutdown to finish: the user's stop
+/// goes out before the connections are closed, because a long-lived
+/// request may end at that stop rather than at `Connections::close` (bead
+/// mimid-hehk.241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_sends_the_user_stop_before_it_waits_for_connection_guards() {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let store = std::sync::Arc::clone(&alice.store);
+    let guard = store.connections().hold().unwrap();
+    let request = tokio::spawn(async move {
+        // A request whose end waits for the user's stop learns of it at
+        // the same time as the close. It ends only if the stop came first.
+        guard.closed().await;
+        let stopping = store.stopping();
+        drop(guard);
+        stopping
+    });
+    let stopping = tokio::spawn(alice.stop());
+    tokio::time::timeout(WAIT, stopping)
+        .await
+        .expect("the daemon's shutdown deadlocked on a request's guard")
+        .unwrap();
+    assert!(
+        request.await.unwrap(),
+        "the user's stop was not sent before its connections were closed"
+    );
+}
+
+/// A `CreateRoom` held between its two invites, and its connection closed
+/// before it is let go: the action finishes both invites, saves and
+/// publishes the room, and a user's stop waits for it (bead
+/// mimid-hehk.241). The connection's place and instance are free while it
+/// runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_action_outlives_its_connection_and_a_user_stop_waits_for_it() {
+    const CAROL: &str = "mimi://a.example/u/carol";
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let bob = key_package_user(&server, BOB, dir.path()).await;
+    let carol = key_package_user(&server, CAROL, dir.path()).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let (mut fe, _) = Fe::hello(&path, &alice.token(), "one").await;
+
+    let handle = alice.store.agent().lock().await.provider_handle();
+    let mut first_fetch = handle.hold_next(mimid_live::OpKind::FetchKeyMaterial);
+    let room_key = alice.store.new_key();
+    fe.request(Op::CreateRoom {
+        key: room_key.clone(),
+        name: "two invitees".to_owned(),
+        invite: vec![BOB.to_owned(), CAROL.to_owned()],
+        discoverable: None,
+        open_join: None,
+    })
+    .await;
+    // The room is hosted, and the first invite's KeyMaterial/fetch is
+    // held before it is sent.
+    tokio::time::timeout(WAIT, first_fetch.reached())
+        .await
+        .expect("the first invite's KeyMaterial/fetch was not held");
+    // The first invite's Commit is the next Update once the fetch goes.
+    let mut first_commit = handle.hold_next(mimid_live::OpKind::Update);
+
+    // A second hello ends the connection, as a front end sending a bad
+    // frame does; the close is what says the agent has let go of it.
+    fe.send(&FrontEndMessage::Hello(FrontEndHello {
+        v: VERSION,
+        front_end: "test".to_owned(),
+        instance: "one".to_owned(),
+        credential: Secret::new(alice.token().into_bytes()),
+        extra: Vec::new(),
+    }))
+    .await;
+    tokio::time::timeout(WAIT, async { while fe.recv().await.is_some() {} })
+        .await
+        .expect("the agent did not close the connection");
+
+    // The action goes on from where it was held: the first invite's
+    // Commit is built, and held before it is sent.
+    first_fetch.release();
+    tokio::time::timeout(WAIT, first_commit.reached())
+        .await
+        .expect("the action did not go on to its first Commit after the close");
+    // The second invite's KeyMaterial/fetch is the next one once the
+    // first Commit goes.
+    let mut second_fetch = handle.hold_next(mimid_live::OpKind::FetchKeyMaterial);
+    first_commit.release();
+    tokio::time::timeout(WAIT, second_fetch.reached())
+        .await
+        .expect("the action did not reach its second invite after the close");
+
+    // Its connection's instance and place are free while it runs on.
+    let (again, _) = tokio::time::timeout(WAIT, Fe::hello(&path, &alice.token(), "one"))
+        .await
+        .expect("the closed connection's instance was not given back");
+    drop(again);
+
+    // The daemon's shutdown waits for the action's guard. It sends the
+    // user's stop first, then closes the connections; the close waits.
+    let store = std::sync::Arc::clone(&alice.store);
+    let stopping = tokio::spawn(alice.stop());
+    tokio::time::timeout(WAIT, async {
+        while !store.connections().is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the user's stop did not start");
+    tokio::task::yield_now().await;
+    assert!(
+        !stopping.is_finished(),
+        "the user's stop did not wait for the store action"
+    );
+
+    second_fetch.release();
+    tokio::time::timeout(WAIT, stopping)
+        .await
+        .expect("the user's stop did not finish")
+        .unwrap();
+
+    // Both invites are in the room, and the action's own save published
+    // RoomAdded: a room made whole, not one a later sync reconciled.
+    tokio::time::timeout(
+        WAIT,
+        common::until_store("the room to be saved and published", &store, |store| {
+            let has_room = store.state().rooms.contains_key(&room_key);
+            has_room
+                && store.changes_since(0).is_ok_and(|changes| {
+                    changes.iter().any(|(_, change)| {
+                        matches!(change, mimid_agent_store::Change::RoomAdded(key) if key == &room_key)
+                    })
+                })
+        }),
+    )
+    .await
+    .expect("the room was not made");
+    let room = store
+        .state()
+        .rooms
+        .get(&room_key)
+        .cloned()
+        .expect("the room is in the store");
+    let participants: std::collections::BTreeSet<&str> = room
+        .participants
+        .iter()
+        .map(|participant| participant.user.as_str())
+        .collect();
+    assert!(participants.contains(ALICE), "{participants:?}");
+    assert!(participants.contains(BOB), "{participants:?}");
+    assert!(participants.contains(CAROL), "{participants:?}");
+    let changes = store.changes_since(0).unwrap();
+    assert!(
+        changes.iter().any(|(_, change)| matches!(
+            change,
+            mimid_agent_store::Change::RoomAdded(key) if key == &room_key
+        )),
+        "the action's save did not publish RoomAdded"
+    );
+
+    bob.stop().await;
+    carol.stop().await;
+}

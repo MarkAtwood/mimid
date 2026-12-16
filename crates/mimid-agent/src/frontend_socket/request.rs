@@ -51,7 +51,7 @@ use mimid_frontend::{
     ErrorMessage, Loaded, MAX_FRAME_LEN, MAX_KEY_LEN, Op, Payload, Record, RecordEntry,
     RecordImage, RecordStub, RecordType, Records, Role, SignalKind, TooOld, Topic, flow,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::Shared;
 
@@ -204,6 +204,10 @@ pub(super) struct Ctx {
     pub(super) version: u64,
     /// The store's boot when the hello was answered.
     boot: Boot,
+    /// Raised when the connection's request loop has ended, so an action
+    /// running on past it does not wait to write to a front end that is
+    /// gone.
+    closed: watch::Receiver<bool>,
     /// The ids of the requests not yet answered.
     pub(super) outstanding: Mutex<HashSet<u64>>,
     /// The credentials this connection was told of: the hello's, those
@@ -235,6 +239,7 @@ impl Ctx {
         instance: String,
         source: IpAddr,
         version: u64,
+        closed: watch::Receiver<bool>,
     ) -> Self {
         let boot = store.boot();
         let seen = BTreeSet::from([login.id]);
@@ -249,6 +254,7 @@ impl Ctx {
             source,
             version,
             boot,
+            closed,
             outstanding: Mutex::default(),
             seen: Mutex::new(seen),
             subscribed: AtomicBool::new(false),
@@ -259,7 +265,14 @@ impl Ctx {
 
     pub(super) async fn send(&self, message: AgentMessage) {
         // A closed channel means the writer is gone with the connection.
-        let _ = self.tx.send(message).await;
+        // So does the connection's own end, which a store action running
+        // on past it must not wait for (bead mimid-hehk.241).
+        let mut closed = self.closed.clone();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => {}
+            _ = self.tx.send(message) => {}
+        }
     }
 
     /// Ends request `id` with `reply`: it stops being outstanding before
@@ -412,7 +425,7 @@ pub(super) async fn run(ctx: &Ctx, id: u64, op: Op) {
 /// one: a `Service` command such as `forget-room` or `create` changes the
 /// store too, and its changes go out with the save that follows, not
 /// with the next sync's.
-fn is_store_action(op: &Op) -> bool {
+pub(super) fn is_store_action(op: &Op) -> bool {
     !matches!(
         op,
         Op::Load

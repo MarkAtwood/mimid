@@ -492,3 +492,37 @@ async fn a_daemon_with_no_address_to_ask_is_refused() {
     ));
     daemon.stop().await;
 }
+
+/// A request holding a guard of the user's until it is let go must not
+/// hold `users disable` up: the user's stop is sent before the
+/// connections are closed and waited for (bead mimid-hehk.241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_stop_sends_the_signal_before_it_waits_for_connection_guards() {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, live, _) = start(dir.path(), &["alice"], "").await;
+    let store = Arc::clone(&daemon.alice);
+    let guard = store.connections().hold().unwrap();
+    let request = tokio::spawn(async move {
+        // A long-lived request ends at the stop, not at the close: it
+        // ends only if the stop came first.
+        guard.closed().await;
+        let stopping = store.stopping();
+        drop(guard);
+        stopping
+    });
+    let stopped = tokio::time::timeout(WAIT, run(&live, &["disable", "alice"]))
+        .await
+        .expect("the user's stop deadlocked on a request's guard")
+        .unwrap();
+    assert!(
+        stopped.contains("stopped it and closed its connections"),
+        "{stopped}"
+    );
+    assert!(
+        request.await.unwrap(),
+        "the user's stop was not sent before its connections were closed"
+    );
+    daemon.stop().await;
+}

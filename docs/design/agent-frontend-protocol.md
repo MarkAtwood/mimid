@@ -768,6 +768,18 @@ closes (decision mimid-1wgh.382). Every Store action is followed by a save, as t
 in-process front ends do, and so is every `Service` request, whose
 commands (`create`, `forget-room`, `access`) change the store too.
 
+A Store action (and a `Service` request) runs to its end once the store
+has it, even after the connection closes: it is not cut short between
+its steps, and a user's stop waits for it (bead mimid-hehk.241). The
+stop is sent first, then the user's connections are closed and waited
+for, including the guard of every store action still running, and only
+then are the user's tasks joined: a request that ends at the stop signal
+must not be waited for before that signal is sent. Every other request,
+`Load` and `Subscribe` among them, ends with the connection. At most
+`MAX_ACTIONS` store actions run at once, counting those whose connection
+has closed; one past that is answered `rateLimited` and the connection
+stays.
+
 ### 4.6 The front end's side
 
 Built as the crate `mimid-frontend-client` (bead mimid-wmdj.1.4), for a

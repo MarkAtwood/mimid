@@ -23,7 +23,7 @@ use mimid_frontend::{
     OLDEST_VERSION, Request, VERSION, flow,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::request::{self, Ctx};
@@ -254,24 +254,113 @@ async fn send(tx: &mpsc::Sender<AgentMessage>, message: AgentMessage) {
     let _ = tx.send(message).await;
 }
 
-/// Writes every frame sent on `rx` until all senders are gone, then
-/// hands back the output so the caller closes it when it chooses.
-async fn write_frames(mut output: Output, mut rx: mpsc::Receiver<AgentMessage>) -> Output {
-    while let Some(message) = rx.recv().await {
-        match message.to_frame() {
-            Ok(frame) => {
-                if !output.write(frame).await {
-                    break;
-                }
-            }
-            Err(error) => tracing::warn!(
+/// Writes one message; `false` once the peer is gone.
+async fn write_frame(output: &mut Output, message: AgentMessage) -> bool {
+    match message.to_frame() {
+        Ok(frame) => output.write(frame).await,
+        Err(error) => {
+            tracing::warn!(
                 name: "frontend_frame_too_large",
                 error = &error as &dyn std::error::Error,
                 "a frame for the front end was not sent"
-            ),
+            );
+            true
+        }
+    }
+}
+
+/// Writes every frame sent on `rx` until all senders are gone, then
+/// hands back the output so the caller closes it when it chooses.
+///
+/// `done` is raised when the connection's request loop has ended. What
+/// was queued then is written and no more: a store action that runs on
+/// past the connection still holds a sender, and must not keep the
+/// writer, and with it the connection's slot, alive for as long as it
+/// runs.
+async fn write_frames(
+    mut output: Output,
+    mut rx: mpsc::Receiver<AgentMessage>,
+    done: oneshot::Receiver<()>,
+) -> Output {
+    let mut done = done;
+    loop {
+        tokio::select! {
+            biased;
+            message = rx.recv() => match message {
+                Some(message) => {
+                    if !write_frame(&mut output, message).await {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            _ = &mut done => {
+                // A snapshot: a sender racing the end of the connection
+                // cannot make this wait for it.
+                for _ in 0..rx.len() {
+                    match rx.try_recv() {
+                        Ok(message) => {
+                            if !write_frame(&mut output, message).await {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                break;
+            }
         }
     }
     output
+}
+
+/// The requests of one connection, in the two lifetimes they have.
+///
+/// `local` requests mean nothing once the connection ends: `Load`,
+/// `Subscribe`, and every request that is no store action. `actions`
+/// were handed to the store, so they run to their end even after the
+/// connection is gone (the module's `# Limitations`).
+#[derive(Default)]
+struct RequestTasks {
+    local: JoinSet<()>,
+    actions: JoinSet<()>,
+}
+
+impl RequestTasks {
+    fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.actions.is_empty()
+    }
+
+    /// Starts `task`, for a request that is a store action or not.
+    fn spawn(&mut self, store_action: bool, task: impl Future<Output = ()> + Send + 'static) {
+        if store_action {
+            self.actions.spawn(task);
+        } else {
+            self.local.spawn(task);
+        }
+    }
+
+    /// Reaps one finished request of either lifetime, waiting for one if
+    /// none has finished. `None` once there is none.
+    async fn join_next(&mut self) -> Option<Result<(), tokio::task::JoinError>> {
+        let local = !self.local.is_empty();
+        let actions = !self.actions.is_empty();
+        if !local && !actions {
+            return None;
+        }
+        tokio::select! {
+            joined = self.local.join_next(), if local => joined,
+            joined = self.actions.join_next(), if actions => joined,
+        }
+    }
+
+    /// The connection is over: aborts and reaps its `local` requests,
+    /// and gives back its store actions, which run to their end.
+    async fn close(mut self) -> JoinSet<()> {
+        self.local.abort_all();
+        while self.local.join_next().await.is_some() {}
+        self.actions
+    }
 }
 
 fn refused(peer: Peer, reason: &'static str) {
@@ -309,7 +398,8 @@ pub(crate) async fn admit(
         return;
     }
     let (tx, rx) = mpsc::channel(OUT_QUEUE);
-    let writer = tokio::spawn(write_frames(output, rx));
+    let (done, done_rx) = oneshot::channel();
+    let writer = tokio::spawn(write_frames(output, rx, done_rx));
     // Before its hello a network connection is a stranger's, counted by
     // the limiter's unauthenticated caps like an IRC connection before
     // its login; it takes a front-end slot only once its credential has
@@ -355,6 +445,10 @@ pub(crate) async fn admit(
                     slot,
                 } = session;
                 admitted(&shared, peer, &login, &front_end, &instance.name);
+                // Raised once the request loop ends, so an action that
+                // runs on past the connection does not wait to write to
+                // a front end that is gone.
+                let (closed, closed_rx) = watch::channel(false);
                 serve(
                     input,
                     Ctx::new(
@@ -366,11 +460,13 @@ pub(crate) async fn admit(
                         instance.name.clone(),
                         peer.source(),
                         version,
+                        closed_rx,
                     ),
                     stop.clone(),
                     place.closing(),
                 )
                 .await;
+                let _ = closed.send(true);
                 // The connection's requests have ended and nothing of the
                 // user's is left in it; a front end that does not read
                 // must not hold up a daemon stopping the user.
@@ -381,7 +477,10 @@ pub(crate) async fn admit(
     }
     // Every frame queued is written, then the instance and the
     // connection's place are given back before the connection closes: a
-    // front end that sees the close may connect again at once.
+    // front end that sees the close may connect again at once. Store
+    // actions still running hold a sender of their own, so `done` is what
+    // ends the writer, not the channel closing.
+    let _ = done.send(());
     drop(tx);
     // Unless the daemon is stopping: a front end that no longer reads
     // would hold its writer, and the daemon's shutdown, for ever.
@@ -702,7 +801,7 @@ async fn serve(
 ) {
     let ctx = Arc::new(ctx);
     let mut revocations = ctx.shared.logins.changes();
-    let mut tasks = JoinSet::new();
+    let mut tasks = RequestTasks::default();
     loop {
         tokio::select! {
             () = stopped(&mut stop) => break,
@@ -758,8 +857,13 @@ async fn serve(
             }
         }
     }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    // Load, Subscribe and the other connection-bound requests end with
+    // the connection. A store action does not: it runs to its end, on a
+    // task of its own, so that a multi-step action is not cut in half.
+    let mut actions = tasks.close().await;
+    if !actions.is_empty() {
+        tokio::spawn(async move { while actions.join_next().await.is_some() {} });
+    }
     tracing::debug!(
         front_end = %ctx.front_end,
         instance = %ctx.instance,
@@ -769,7 +873,7 @@ async fn serve(
 
 /// Starts `request`, or refuses it: `false` if the connection is to close
 /// (decision mimid-1wgh.275).
-async fn dispatch(ctx: &Arc<Ctx>, tasks: &mut JoinSet<()>, request: Request) -> bool {
+async fn dispatch(ctx: &Arc<Ctx>, tasks: &mut RequestTasks, request: Request) -> bool {
     let Request { id, op, .. } = request;
     // A request of a later version than the hello's is no message of the
     // connection's version (§4.1; decision mimid-1wgh.382).
@@ -813,7 +917,97 @@ async fn dispatch(ctx: &Arc<Ctx>, tasks: &mut JoinSet<()>, request: Request) -> 
         ctx.send(error(Some(id), code, text)).await;
         return keep;
     }
+    let is_action = request::is_store_action(&op);
+    // A store action outlives the connection, so it holds a place of its
+    // own, and an uncounted guard of the user's: the user's stop waits
+    // for it, as it waits for every request in flight (bead
+    // mimid-vc8m.7.2). A store already closing takes none, and this
+    // connection is ending with it.
+    let (place, action_slot) = if is_action {
+        let Some(action_slot) = ctx.shared.action_slot() else {
+            ctx.outstanding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            ctx.send(error(
+                Some(id),
+                ErrorCode::RateLimited,
+                "too many store actions are still running",
+            ))
+            .await;
+            return true;
+        };
+        let Some(place) = ctx.store.connections().hold() else {
+            ctx.outstanding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            ctx.send(error(Some(id), ErrorCode::Refused, "the user is stopping"))
+                .await;
+            return false;
+        };
+        (Some(place), Some(action_slot))
+    } else {
+        (None, None)
+    };
     let ctx = Arc::clone(ctx);
-    tasks.spawn(async move { request::run(&ctx, id, op).await });
+    tasks.spawn(is_action, async move {
+        let _place = place;
+        let _action_slot = action_slot;
+        request::run(&ctx, id, op).await;
+    });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mimid_frontend::Op;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Sets its flag when dropped: the future a request owns.
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A closed connection aborts its `Load` and `Subscribe`, and every
+    /// other request that is no store action; a store action is handed
+    /// back and runs to its end (bead mimid-hehk.241).
+    #[tokio::test]
+    async fn closing_aborts_connection_requests_and_not_store_actions() {
+        let mut tasks = RequestTasks::default();
+        let mut flags = Vec::new();
+        for op in [
+            Op::Load,
+            Op::Subscribe { from: 0 },
+            Op::CreateRoom {
+                key: "room".to_owned(),
+                name: "room".to_owned(),
+                invite: Vec::new(),
+                discoverable: None,
+                open_join: None,
+            },
+        ] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let dropped = Dropped(Arc::clone(&flag));
+            tasks.spawn(request::is_store_action(&op), async move {
+                let _dropped = dropped;
+                std::future::pending::<()>().await;
+            });
+            flags.push(flag);
+        }
+        let mut actions = tasks.close().await;
+        assert!(flags[0].load(Ordering::SeqCst), "Load is aborted");
+        assert!(flags[1].load(Ordering::SeqCst), "Subscribe is aborted");
+        assert!(!flags[2].load(Ordering::SeqCst), "the store action runs on");
+        // Let the action end; the JoinSet holds it until then.
+        assert!(!actions.is_empty());
+        actions.abort_all();
+        while actions.join_next().await.is_some() {}
+        assert!(flags[2].load(Ordering::SeqCst));
+    }
 }
