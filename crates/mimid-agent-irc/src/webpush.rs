@@ -70,7 +70,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::conn::{Agent, Session, Shared, Wire, stopped};
 use crate::line::{Line, Out, unescape_tag_value};
-use crate::render::{data, server_time};
+use crate::render::{data, no_ctcp, no_dcc, server_time};
 use mimid_agent_store::push_crypto::{self, ClientKeys, SecretKey};
 
 /// The front end's name on its subscriptions.
@@ -470,6 +470,7 @@ fn message_line(shared: &Shared, m: &Message) -> Option<Pushed> {
         (target, direct, replies_to_me)
     };
     let first = data(m.body.lines().find(|l| !l.trim().is_empty())?);
+    let first = no_dcc(&first);
     if !direct && !replies_to_me && !mentions(&m.body, &me.nick) {
         return None;
     }
@@ -477,7 +478,13 @@ fn message_line(shared: &Shared, m: &Message) -> Option<Pushed> {
     // identity-trust.md §6.1; bead mimid-hehk.126).
     let prefix = crate::identity::trust_prefix(m.sender_trust);
     let mut text = match first.strip_prefix("/me ") {
-        Some(action) => format!("\x01ACTION {prefix}{action}\x01"),
+        // A raw `\x01` in an ACTION's body closes it and starts a
+        // second CTCP (command.rs's `errmsg` comment), so the `/me`
+        // text is shown with all its delimiters before wrapping.
+        Some(action) => {
+            let action = no_ctcp(action);
+            format!("\x01ACTION {prefix}{action}\x01")
+        }
         None => format!("{prefix}{first}"),
     };
     if text.len() > MAX_TEXT {

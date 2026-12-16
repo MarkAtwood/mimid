@@ -743,6 +743,99 @@ async fn a_message_of_many_lines_is_cut_short_live_and_in_history() {
     bob.stop().await;
 }
 
+/// A DCC whose leading delimiter falls at a CHATHISTORY length split is
+/// inert there too: history renders through the same `text_lines` as a
+/// live message (bead mimid-hehk.142; decision mimid-1wgh.169).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chathistory_makes_a_dcc_at_a_length_split_inert() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Running::start(&with_irc(config(&server, BOB, dir.path(), "any"))).await;
+    let (_a, b) = history_scene(&alice, &bob, 1).await;
+    drop(b);
+    let room = room_of_body(&alice, "channel 0").expect("the channel's room");
+    let mut b = register(
+        &bob,
+        &["message-tags", "server-time", "batch", "draft/chathistory"],
+    )
+    .await;
+
+    // The room CHATHISTORY leaves for text: a probe through the same
+    // path, since the batch tag is on every history line and not on a
+    // live one.
+    let probe = "p".repeat(2_000);
+    alice
+        .store
+        .send(alice.store.new_key(), &room, &probe, &[])
+        .await
+        .unwrap();
+    common::until_store("the probe at bob", &bob.store, |s| {
+        s.state()
+            .messages
+            .values()
+            .any(|m| m.body == probe.as_str())
+    })
+    .await;
+    b.send("CHATHISTORY LATEST #h * 1").await;
+    let (_, lines) = batch(&mut b, "chathistory").await;
+    let probe_pieces: Vec<&str> = lines
+        .iter()
+        .filter(|m| m.command == "PRIVMSG" && m.source == ALICE_MASK)
+        .map(Msg::text)
+        .filter(|text| text.bytes().all(|byte| byte == b'p'))
+        .collect();
+    assert!(probe_pieces.len() > 1, "{lines:#?}");
+    let piece_room = probe_pieces[0].len();
+    assert!(
+        probe_pieces.iter().all(|piece| piece.len() <= piece_room),
+        "{probe_pieces:?}"
+    );
+
+    for padding in [1, 2] {
+        let body = format!(
+            "{}\u{1}DCC SEND name 2130706433 9999\u{1}{}",
+            "p".repeat(piece_room * padding),
+            "q".repeat(piece_room)
+        );
+        alice
+            .store
+            .send(alice.store.new_key(), &room, &body, &[])
+            .await
+            .unwrap();
+        common::until_store("the padded offer at bob", &bob.store, |s| {
+            s.state().messages.values().any(|m| m.body == body.as_str())
+        })
+        .await;
+        b.send("CHATHISTORY LATEST #h * 1").await;
+        let (_, lines) = batch(&mut b, "chathistory").await;
+        let shown: Vec<&Msg> = lines
+            .iter()
+            .filter(|m| m.command == "PRIVMSG" && m.source == ALICE_MASK)
+            .collect();
+        assert!(shown.len() > padding, "{shown:#?}");
+        for m in &shown {
+            assert!(
+                !m.text().starts_with("\u{1}DCC"),
+                "a live DCC offer: {}",
+                m.raw
+            );
+            assert!(!m.text().contains('\u{1}'), "{}", m.raw);
+            assert!(m.raw.len() + 2 <= 512, "{} octets: {}", m.raw.len(), m.raw);
+        }
+        assert!(
+            shown[padding]
+                .text()
+                .starts_with("\u{2401}DCC SEND name 2130706433 9999\u{2401}"),
+            "{}",
+            shown[padding].raw
+        );
+    }
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
 /// Goguma's reconnect (goguma 5aa7baa5 `lib/client_controller.dart:483-581`,
 /// `:1197-1289`): its CAP set and SASL PLAIN, then after 422 `CHATHISTORY
 /// TARGETS` between the last message it had and the 422, and `BETWEEN`
@@ -1150,6 +1243,79 @@ async fn web_push_reaches_a_fake_push_service() {
         }
         dropped.await;
     }
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// A peer's DCC is inert in the line a Web Push carries too: the push
+/// path takes the body's first line directly, without the length split
+/// of [`crate::render::text_lines`] (decision mimid-1wgh.169; bead
+/// mimid-hehk.142).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_push_makes_a_peers_dcc_inert() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Running::start(&with_irc(config(&server, BOB, dir.path(), "any"))).await;
+    let mut service = FakePushService::start(201).await;
+    let endpoint = format!("http://{}/push/bob-phone", service.addr);
+    let keys = ClientKeys::new();
+    let (mut g, _) = goguma(&bob, "bob").await;
+    g.send(&format!(
+        "WEBPUSH REGISTER {endpoint} {}",
+        keys.register_keys()
+    ))
+    .await;
+    g.until_command("WEBPUSH").await;
+    drop(g);
+
+    // Open the query with an ordinary line, and read the push it makes.
+    let mut a = register(&alice, &CAPS).await;
+    a.send("PRIVMSG bob@a.example :hello").await;
+    privmsg_from(&mut a, ALICE_MASK).await;
+    service.next().await;
+    let room = room_of_body(&alice, "hello").expect("the query's room");
+
+    // Through alice's store, not her IRC front end, which takes a DCC
+    // SEND of her own as an attachment (bead mimid-mfl7).
+    let dcc = "\u{1}DCC SEND trap 2130706433 9999\u{1}";
+    alice
+        .store
+        .send(alice.store.new_key(), &room, dcc, &[])
+        .await
+        .unwrap();
+    let pushed = service.next().await;
+    let line = String::from_utf8(keys.decrypt(&pushed.body)).unwrap();
+    let msg = Msg::parse(&line);
+    assert_eq!(
+        msg.params,
+        [BOB_NICK, "\u{2401}DCC SEND trap 2130706433 9999\u{2401}"],
+        "{line}"
+    );
+    assert!(!line.contains('\u{1}'), "{line}");
+
+    // The same offer as the text of `/me` is an ACTION, and a raw
+    // delimiter inside an ACTION closes it and starts a second CTCP
+    // (command.rs's `errmsg` comment), so it is inert too.
+    let action = "/me \u{1}DCC SEND trap 2130706433 9999\u{1}";
+    alice
+        .store
+        .send(alice.store.new_key(), &room, action, &[])
+        .await
+        .unwrap();
+    let pushed = service.next().await;
+    let line = String::from_utf8(keys.decrypt(&pushed.body)).unwrap();
+    let msg = Msg::parse(&line);
+    assert_eq!(
+        msg.params,
+        [
+            BOB_NICK,
+            "\u{1}ACTION \u{2401}DCC SEND trap 2130706433 9999\u{2401}\u{1}"
+        ],
+        "{line}"
+    );
+    assert_eq!(msg.params[1].matches('\u{1}').count(), 2, "{line}");
 
     alice.stop().await;
     bob.stop().await;

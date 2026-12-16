@@ -30,7 +30,10 @@
 //!
 //! Text from peers is data: CR and LF split it into lines and NUL
 //! becomes U+2400. `\x01` passes, so a peer's CTCP reaches the user's
-//! client as the client's own to read or refuse ([`data`]).
+//! client as the client's own to read or refuse ([`data`]), except a DCC
+//! (decision mimid-1wgh.169) and the delimiters inside an ACTION this
+//! front end writes: those are shown as U+2401, because a raw one closes
+//! the ACTION and starts a second CTCP (command.rs's `errmsg` comment).
 //!
 //! # Limitations
 //!
@@ -276,7 +279,7 @@ fn ctcp_command(body: &str) -> Option<&str> {
 /// to channels". This filters one message in one direction and keeps the
 /// text visible rather than dropping it, so the user can see what was
 /// offered to them.
-fn no_dcc(line: &str) -> String {
+pub(crate) fn no_dcc(line: &str) -> String {
     match ctcp_command(line) {
         Some(command) if command.eq_ignore_ascii_case("DCC") => line.replace('\x01', "\u{2401}"),
         _ => line.to_owned(),
@@ -1480,13 +1483,19 @@ pub(crate) fn text_lines(
             // the first.
             let line = no_dcc(line);
             let (action, line) = match line.strip_prefix("/me ") {
-                Some(rest) if i == 0 && command == "PRIVMSG" => (true, rest),
-                _ => (false, line.as_str()),
+                Some(rest) if i == 0 && command == "PRIVMSG" => {
+                    // An ACTION's body is delimited too: a raw `\x01`
+                    // in it closes the ACTION and starts a second CTCP
+                    // (command.rs's `errmsg` comment). Show every
+                    // delimiter of the `/me` text before wrapping it.
+                    (true, no_ctcp(rest))
+                }
+                _ => (false, line),
             };
             let content = if out_lines.is_empty() {
                 format!("{prefix}{line}")
             } else {
-                line.to_owned()
+                line.clone()
             };
             let room = if action {
                 room.saturating_sub(action_len)
@@ -1495,22 +1504,45 @@ pub(crate) fn text_lines(
             };
             // The floor holds by MIN_PIECE_ROOM's arithmetic; the `max` is
             // only so that `split_text` can never be given less.
-            for piece in split_text(&content, room.max(MIN_PIECE_ROOM)) {
+            let piece_room = room.max(MIN_PIECE_ROOM);
+            for piece in split_text(&content, piece_room) {
                 if out_lines.len() >= MAX_MESSAGE_LINES {
                     left_out += piece.len();
                     continue;
                 }
-                let text = if action {
-                    format!("\x01ACTION {piece}\x01")
+                // A piece after the first begins a body of its own on
+                // the wire, so the length split can make a DCC leading
+                // though it was mid-line: filter every piece, not only
+                // the line before the split (decision mimid-1wgh.169).
+                // U+2401 is two octets longer than `\x01`, so a piece
+                // the filter changed can outgrow the room and is cut
+                // again. That cut cannot make a DCC leading: a changed
+                // piece holds no `\x01` at all. An ACTION's text was
+                // already shown with all its delimiters above, before
+                // the split, so its pieces hold none either.
+                let filtered = no_dcc(piece);
+                let pieces: Vec<&str> = if filtered.len() > piece_room {
+                    split_text(&filtered, piece_room)
                 } else {
-                    piece.to_owned()
+                    vec![filtered.as_str()]
                 };
-                let mut out = Out::new(source, command, vec![target.to_owned(), text]);
-                if out_lines.is_empty() {
-                    out.tags.clone_from(&tags);
+                for piece in pieces {
+                    if out_lines.len() >= MAX_MESSAGE_LINES {
+                        left_out += piece.len();
+                        continue;
+                    }
+                    let text = if action {
+                        format!("\x01ACTION {piece}\x01")
+                    } else {
+                        piece.to_owned()
+                    };
+                    let mut out = Out::new(source, command, vec![target.to_owned(), text]);
+                    if out_lines.is_empty() {
+                        out.tags.clone_from(&tags);
+                    }
+                    out.tags.extend(common.iter().cloned());
+                    out_lines.push(out);
                 }
-                out.tags.extend(common.iter().cloned());
-                out_lines.push(out);
             }
         }
     }
@@ -1751,6 +1783,213 @@ mod tests {
         assert_eq!(no_dcc("plain"), "plain");
         assert_eq!(ctcp_command("\x01DCC SEND f"), Some("DCC"));
         assert_eq!(ctcp_command("no delimiter"), None);
+    }
+
+    /// A length split makes a piece begin a body of its own on the wire,
+    /// so a DCC whose leading delimiter falls at the cut must be filtered
+    /// on the piece, not only on the line (decision mimid-1wgh.169).
+    ///
+    /// U+2401 is two octets longer than `\x01`, so a filtered piece that
+    /// filled the line's room is cut again; every line still fits.
+    #[test]
+    fn a_dcc_at_a_length_split_is_inert_and_fits() {
+        let target_long = format!("#{}", "c".repeat(CHANNELLEN - 1));
+        let cases = [
+            (
+                crate::conn::Caps::default(),
+                "#c".to_owned(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            (
+                crate::conn::Caps {
+                    server_time: true,
+                    ..crate::conn::Caps::default()
+                },
+                "#c".to_owned(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            (
+                crate::conn::Caps {
+                    message_tags: true,
+                    server_time: true,
+                    ..crate::conn::Caps::default()
+                },
+                "#c".to_owned(),
+                vec![("msgid".to_owned(), "0".repeat(26))],
+                Vec::new(),
+            ),
+            (
+                crate::conn::Caps {
+                    message_tags: true,
+                    server_time: true,
+                    account_tag: true,
+                    batch: true,
+                    ..crate::conn::Caps::default()
+                },
+                target_long,
+                vec![
+                    ("msgid".to_owned(), "0".repeat(26)),
+                    (crate::identity::TRUST_TAG.to_owned(), "verified".to_owned()),
+                    ("+draft/reply".to_owned(), "1".repeat(26)),
+                ],
+                vec![("account".to_owned(), "mimi://a.example/u/bob".to_owned())],
+            ),
+        ];
+        for (caps, target, tags, every) in cases {
+            let c = client(caps);
+            // The room is what the first piece of a long line gets: the
+            // tags and target of this case, as `text_lines` measures
+            // them. A probe finds it without restating the arithmetic.
+            let probe = "p".repeat(2_000);
+            let probe_lines = text_lines(
+                &c,
+                &bob().mask(),
+                "PRIVMSG",
+                &target,
+                std::slice::from_ref(&probe),
+                "",
+                tags.clone(),
+                &every,
+                1_500,
+            );
+            let room = probe_lines[0].params[1].len();
+            assert!(probe_lines.len() > 1, "the probe is cut");
+            for padding in [1, 2] {
+                let body = format!(
+                    "{}\x01DCC SEND name 2130706433 9999\x01{}",
+                    "a".repeat(room * padding),
+                    "b".repeat(room)
+                );
+                let lines = text_lines(
+                    &c,
+                    &bob().mask(),
+                    "PRIVMSG",
+                    &target,
+                    std::slice::from_ref(&body),
+                    "",
+                    tags.clone(),
+                    &every,
+                    1_500,
+                );
+                for out in &lines {
+                    let text = out.params[1].as_str();
+                    assert_eq!(no_dcc(text), text, "a live DCC in {text:?}");
+                    let wire = out.to_wire(true);
+                    assert!(
+                        wire.len() <= crate::line::MAX_LINE,
+                        "{} octets: {wire}",
+                        wire.len()
+                    );
+                }
+                assert!(
+                    lines[padding].params[1]
+                        .starts_with("\u{2401}DCC SEND name 2130706433 9999\u{2401}"),
+                    "{:?}",
+                    lines[padding].params[1]
+                );
+            }
+        }
+    }
+
+    /// An ACTION's body is itself delimited, so a raw `\x01` in its text
+    /// closes it and starts a second CTCP (the `errmsg` comment in
+    /// command.rs; draft-oakley-irc-ctcp-02 §2). A length split must not
+    /// put a peer's DCC at that place, and the piece must still fit.
+    #[test]
+    fn an_action_piece_cannot_carry_a_second_ctcp_dcc() {
+        let action_len = "\x01ACTION \x01".len();
+        let probe = plain_lines(&[format!("/me {}", "p".repeat(2_000))]);
+        let piece_room = probe[0].params[1].len() - action_len;
+        let body = format!(
+            "/me {}\x01DCC SEND name 2130706433 9999\x01{}",
+            "a".repeat(piece_room),
+            "b".repeat(piece_room)
+        );
+        let lines = plain_lines(&[body]);
+        assert!(lines.len() > 1, "{lines:#?}");
+        for out in &lines {
+            let text = out.params[1].as_str();
+            assert!(text.starts_with("\x01ACTION "), "{text:?}");
+            assert!(text.ends_with('\x01'), "{text:?}");
+            assert_eq!(
+                text.matches('\x01').count(),
+                2,
+                "a raw delimiter in the ACTION body starts a second CTCP: {text:?}"
+            );
+            assert!(!text.contains("\x01DCC"), "{text:?}");
+            let wire = out.to_wire(true);
+            assert!(
+                wire.len() <= crate::line::MAX_LINE,
+                "{} octets: {wire}",
+                wire.len()
+            );
+        }
+        assert!(
+            lines[1].params[1]
+                .starts_with("\x01ACTION \u{2401}DCC SEND name 2130706433 9999\u{2401}"),
+            "{}",
+            lines[1].params[1]
+        );
+    }
+
+    /// The ACTION of a first-line `/me` is sanitized before wrapping,
+    /// whether or not the line carries a trust prefix (decision
+    /// mimid-1wgh.169).
+    #[test]
+    fn a_first_line_action_with_a_dcc_is_inert() {
+        let lines = plain_lines(&["/me \x01DCC SEND f 1 2\x01".to_owned()]);
+        assert_eq!(
+            lines[0].params[1],
+            "\x01ACTION \u{2401}DCC SEND f 1 2\u{2401}\x01"
+        );
+        // Nor a DCC in the middle of the ACTION's text: the raw
+        // delimiter there is what closes the ACTION (command.rs's
+        // `errmsg` comment), so every delimiter is shown.
+        let lines = plain_lines(&["/me look: \x01DCC SEND f 1 2\x01 and more".to_owned()]);
+        assert_eq!(
+            lines[0].params[1],
+            "\x01ACTION look: \u{2401}DCC SEND f 1 2\u{2401} and more\x01"
+        );
+        assert_eq!(lines[0].params[1].matches('\x01').count(), 2);
+        let c = client(crate::conn::Caps::default());
+        let lines = text_lines(
+            &c,
+            &bob().mask(),
+            "PRIVMSG",
+            "#c",
+            &["/me \x01DCC SEND f 1 2\x01".to_owned()],
+            "[unverified device] ",
+            vec![],
+            &[],
+            0,
+        );
+        assert_eq!(
+            lines[0].params[1],
+            "\x01ACTION [unverified device] \u{2401}DCC SEND f 1 2\u{2401}\x01"
+        );
+        for out in &lines {
+            assert_eq!(out.params[1].matches('\x01').count(), 2);
+        }
+    }
+
+    /// The ordinary text a length split produces is exactly what it was
+    /// before the piece filter, and a first-line DCC is still refused.
+    #[test]
+    fn ordinary_pieces_and_a_first_line_dcc_are_unchanged() {
+        let probe = "p".repeat(2_000);
+        let probe_lines = plain_lines(std::slice::from_ref(&probe));
+        let room = probe_lines[0].params[1].len();
+        let body = format!("{}{}", "a".repeat(room * 2), "b".repeat(7));
+        let lines = plain_lines(std::slice::from_ref(&body));
+        let texts: Vec<String> = lines.iter().map(|o| o.params[1].clone()).collect();
+        assert_eq!(
+            texts,
+            vec!["a".repeat(room), "a".repeat(room), "b".repeat(7)]
+        );
+        let lines = plain_lines(&["\x01DCC SEND f 1 2\x01".to_owned()]);
+        assert_eq!(lines[0].params[1], "\u{2401}DCC SEND f 1 2\u{2401}");
     }
 
     /// Oracle: §4 "Text from peers is data": a peer cannot send CTCP.

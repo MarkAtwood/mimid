@@ -599,6 +599,66 @@ async fn summon_and_a_peers_ctcp_across_providers() {
         split_trap.raw
     );
 
+    // A length split can put an offer at the start of a piece of its
+    // own (bead mimid-hehk.142). Learn where this connection cuts, then
+    // put the offer exactly there, twice, with a piece that fills the
+    // line after it: U+2401 is two octets longer than the delimiter, so
+    // the filtered piece has to be cut again.
+    let probe = "p".repeat(2_000);
+    let start = ai.seen.len();
+    peer_says(&probe).await;
+    peer_says("probe-end").await;
+    ai.until("the probe's end", |m| {
+        m.command == "PRIVMSG" && m.text() == "probe-end"
+    })
+    .await;
+    let probe_pieces: Vec<&str> = ai.seen[start..]
+        .iter()
+        .filter(|m| m.command == "PRIVMSG" && m.source == BOB_MASK)
+        .map(Msg::text)
+        .filter(|text| text.bytes().all(|b| b == b'p'))
+        .collect();
+    assert!(probe_pieces.len() > 1, "{probe_pieces:?}");
+    let piece_room = probe_pieces[0].len();
+    assert!(
+        probe_pieces.iter().all(|piece| piece.len() <= piece_room),
+        "{probe_pieces:?}"
+    );
+    for padding in [1, 2] {
+        let body = format!(
+            "{}\u{1}DCC SEND trap3 2130706433 9999\u{1}{}",
+            "p".repeat(piece_room * padding),
+            "q".repeat(piece_room)
+        );
+        let start = ai.seen.len();
+        peer_says(&body).await;
+        peer_says("padded-end").await;
+        ai.until("the padded offer's end", |m| {
+            m.command == "PRIVMSG" && m.text() == "padded-end"
+        })
+        .await;
+        let shown: Vec<&Msg> = ai.seen[start..]
+            .iter()
+            .filter(|m| m.command == "PRIVMSG" && m.source == BOB_MASK && m.text() != "padded-end")
+            .collect();
+        assert!(shown.len() > padding, "{shown:#?}");
+        for m in &shown {
+            assert!(
+                !m.text().starts_with("\u{1}DCC"),
+                "a live DCC offer: {}",
+                m.raw
+            );
+            assert!(m.raw.len() + 2 <= 512, "{} octets: {}", m.raw.len(), m.raw);
+        }
+        assert!(
+            shown[padding]
+                .text()
+                .starts_with("\u{2401}DCC SEND trap3 2130706433 9999\u{2401}"),
+            "{}",
+            shown[padding].raw
+        );
+    }
+
     peer_says("first\r\nQUIT :bye").await;
     ai.until("the first piece", |m| {
         m.command == "PRIVMSG" && m.text() == "first"
