@@ -90,6 +90,19 @@ impl Kind {
     }
 }
 
+/// A test's hook into [`Connections::guard_unless_closed`], run after a
+/// guard's count is taken and before `closing` is checked (bead
+/// mimid-hehk.70).
+#[cfg(test)]
+struct TestHook(Arc<dyn Fn() + Send + Sync + 'static>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestHook(..)")
+    }
+}
+
 /// One user's open long-lived connections.
 #[derive(Debug)]
 pub struct Connections {
@@ -101,6 +114,11 @@ pub struct Connections {
     closing: watch::Sender<bool>,
     /// The most that may be.
     max: usize,
+    /// Runs after a guard's count is taken and before `closing` is
+    /// checked, so a test can hold a caller in that window (bead
+    /// mimid-hehk.70).
+    #[cfg(test)]
+    hook: Option<TestHook>,
 }
 
 impl Default for Connections {
@@ -125,6 +143,19 @@ impl Connections {
             held: Arc::new(watch::Sender::new(0)),
             closing: watch::Sender::new(false),
             max,
+            #[cfg(test)]
+            hook: None,
+        }
+    }
+
+    /// A [`Connections::with_max`] whose guard calls `hook` after its
+    /// count is taken and before `closing` is checked (bead
+    /// mimid-hehk.70).
+    #[cfg(test)]
+    fn with_hook(max: usize, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            hook: Some(TestHook(Arc::new(hook))),
+            ..Self::with_max(max)
         }
     }
 
@@ -140,9 +171,7 @@ impl Connections {
     /// [`Connections::close`] was called. `user` is the user URI, which
     /// the line names; nothing secret is logged.
     pub fn admit(&self, kind: Kind, user: &str) -> Option<ConnectionGuard> {
-        if self.is_closed() {
-            return None;
-        }
+        let mut guard = self.guard_unless_closed()?;
         let admitted = self.open.send_if_modified(|open| {
             if *open < self.max {
                 *open += 1;
@@ -151,20 +180,24 @@ impl Connections {
                 false
             }
         });
-        if admitted {
-            return Some(self.guard(Some(Arc::clone(&self.open))));
+        if !admitted {
+            drop(guard);
+            if let Some(suppressed) = Refusal::AgentConnectionCapReached.count() {
+                tracing::warn!(
+                    name: "agent_connection_cap_reached",
+                    front_end = kind.as_str(),
+                    user,
+                    max = self.max,
+                    suppressed,
+                    "a connection was refused: its user has the most connections open at once"
+                );
+            }
+            return None;
         }
-        if let Some(suppressed) = Refusal::AgentConnectionCapReached.count() {
-            tracing::warn!(
-                name: "agent_connection_cap_reached",
-                front_end = kind.as_str(),
-                user,
-                max = self.max,
-                suppressed,
-                "a connection was refused: its user has the most connections open at once"
-            );
-        }
-        None
+        // The place is the guard's from now on: dropping it gives the
+        // place back with the count.
+        guard.open = Some(Arc::clone(&self.open));
+        Some(guard)
     }
 
     /// A guard that is not counted under [`Connections::max`], for work
@@ -172,13 +205,36 @@ impl Connections {
     /// request in flight, a front end's connection); `None` once closed.
     #[must_use]
     pub fn hold(&self) -> Option<ConnectionGuard> {
-        (!self.is_closed()).then(|| self.guard(None))
+        self.guard_unless_closed()
     }
 
-    fn guard(&self, open: Option<Arc<watch::Sender<usize>>>) -> ConnectionGuard {
+    /// A guard whose count is taken before `closing` is checked.
+    ///
+    /// [`Connections::close`] writes `closing` before it reads the
+    /// count, and this writes the count before it reads `closing`. Each
+    /// is one watch operation, atomic under its channel's lock, so the
+    /// two cannot both miss: if this reads `closing` false, that read
+    /// comes before close's write, and close's later read of the count
+    /// sees this guard; if close reads zero, its write comes before this
+    /// read, and this sees closing. A guard is therefore never handed
+    /// out after close returned, and close always waits for a count
+    /// taken before it (bead mimid-hehk.70).
+    fn guard_unless_closed(&self) -> Option<ConnectionGuard> {
+        let guard = self.guard();
+        #[cfg(test)]
+        if let Some(hook) = &self.hook {
+            (hook.0)();
+        }
+        if self.is_closed() {
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn guard(&self) -> ConnectionGuard {
         self.held.send_modify(|held| *held += 1);
         ConnectionGuard {
-            open,
+            open: None,
             held: Arc::clone(&self.held),
             closing: self.closing.subscribe(),
         }
@@ -356,5 +412,118 @@ mod tests {
                 .admit(Kind::Irc, "mimi://a.example/u/alice")
                 .is_none()
         );
+    }
+
+    /// Runs [`Connections::close`] on a thread of its own, so a test
+    /// can hold a caller in its count-to-check window while the close
+    /// runs.
+    fn close_in_a_thread(connections: &Arc<Connections>) -> std::thread::JoinHandle<()> {
+        let connections = Arc::clone(connections);
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(connections.close());
+        })
+    }
+
+    /// Waits until [`Connections::close`] has set `closing`.
+    fn closing_started(connections: &Connections) {
+        let mut closing = connections.closing.subscribe();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _ = closing.wait_for(|closing| *closing).await;
+            });
+    }
+
+    /// A holder between its count and its closing check already counts
+    /// for `close`: the close sees the count, waits for it, and the
+    /// holder is refused (bead mimid-hehk.70). On the old order the
+    /// count was still zero here, so the close returned and the holder
+    /// was handed a guard after it.
+    #[test]
+    fn a_hold_is_counted_before_close_can_refuse_it() {
+        let at_check = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let connections = Arc::new(Connections::with_hook(1, {
+            let at_check = Arc::clone(&at_check);
+            let resume = Arc::clone(&resume);
+            move || {
+                at_check.wait();
+                resume.wait();
+            }
+        }));
+        let holder = {
+            let connections = Arc::clone(&connections);
+            std::thread::spawn(move || connections.hold())
+        };
+        at_check.wait();
+        assert_eq!(
+            *connections.held.borrow(),
+            1,
+            "a holder counts before it checks closing"
+        );
+        let closer = close_in_a_thread(&connections);
+        closing_started(&connections);
+        // The count was taken before closing, so the close cannot have
+        // returned while it is held.
+        assert!(
+            !closer.is_finished(),
+            "close returned while a counted guard was held"
+        );
+        resume.wait();
+        assert!(
+            holder.join().unwrap().is_none(),
+            "close began before the holder checked, so the holder is refused"
+        );
+        closer.join().unwrap();
+        assert_eq!(*connections.held.borrow(), 0);
+    }
+
+    /// The same for the counted place: `admit` takes its guard's count
+    /// before it checks closing, and a close begun in that window
+    /// refuses the admission without taking a place (bead
+    /// mimid-hehk.70).
+    #[test]
+    fn an_admission_is_counted_before_close_can_refuse_it() {
+        let at_check = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let connections = Arc::new(Connections::with_hook(1, {
+            let at_check = Arc::clone(&at_check);
+            let resume = Arc::clone(&resume);
+            move || {
+                at_check.wait();
+                resume.wait();
+            }
+        }));
+        let holder = {
+            let connections = Arc::clone(&connections);
+            std::thread::spawn(move || connections.admit(Kind::Irc, "mimi://a.example/u/alice"))
+        };
+        at_check.wait();
+        assert_eq!(
+            *connections.held.borrow(),
+            1,
+            "an admission counts before it checks closing"
+        );
+        assert_eq!(connections.open(), 0, "no place is taken before the check");
+        let closer = close_in_a_thread(&connections);
+        closing_started(&connections);
+        // The count was taken before closing, so the close cannot have
+        // returned while it is held.
+        assert!(
+            !closer.is_finished(),
+            "close returned while a counted guard was held"
+        );
+        resume.wait();
+        assert!(
+            holder.join().unwrap().is_none(),
+            "close began before the admission checked, so it is refused"
+        );
+        closer.join().unwrap();
+        assert_eq!(connections.open(), 0, "a refused admission takes no place");
+        assert_eq!(*connections.held.borrow(), 0);
     }
 }
