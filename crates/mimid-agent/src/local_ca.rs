@@ -704,9 +704,74 @@ pub(crate) fn write_public(path: &PathBuf, bytes: &[u8]) -> Result<(), TlsError>
     write_with_mode(path, bytes, 0o644)
 }
 
+/// Writes a private key and its certificate through temporary siblings,
+/// then renames the key and the certificate into place in that order.
+///
+/// Both complete temporary files are written before either final path is
+/// touched, so a failure while writing leaves the old pair usable. The
+/// temporary files are left on failure: in particular, once the key has
+/// been written, the only copy of that newly issued key is not discarded.
+/// The key's rename is synced before the certificate's, so a power cut
+/// cannot leave the new certificate with the old key either.
+///
+/// # Errors
+///
+/// [`TlsError::Write`].
+pub(crate) fn write_pair(
+    key_path: &Path,
+    key: &[u8],
+    cert_path: &Path,
+    cert: &[u8],
+) -> Result<(), TlsError> {
+    let key_tmp = temporary_sibling(key_path);
+    let cert_tmp = temporary_sibling(cert_path);
+    write_with_mode(&key_tmp, key, 0o600)?;
+    write_with_mode(&cert_tmp, cert, 0o644)?;
+    // local-ca writes its key first for the same reason: an interruption
+    // between the renames leaves the old certificate, which is still due
+    // and is remade, not a new certificate with the old key.
+    std::fs::rename(&key_tmp, key_path).map_err(|source| TlsError::Write {
+        path: key_path.to_owned(),
+        source,
+    })?;
+    sync_parent(key_path)?;
+    std::fs::rename(&cert_tmp, cert_path).map_err(|source| TlsError::Write {
+        path: cert_path.to_owned(),
+        source,
+    })?;
+    sync_parent(cert_path)?;
+    Ok(())
+}
+
+/// `path` with `.tmp` appended, in the same directory.
+fn temporary_sibling(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+/// Syncs the directory holding `path`, so a rename is durable before the
+/// next step (a power cut, not only a process crash).
+fn sync_parent(path: &Path) -> Result<(), TlsError> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| TlsError::Write {
+            path: dir.to_owned(),
+            source,
+        })
+}
+
 fn write_with_mode(path: &PathBuf, bytes: &[u8], mode: u32) -> Result<(), TlsError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    // local-ca uses this directly, key before certificate: an
+    // interruption leaves the old certificate, which is still due and is
+    // remade. ACME cannot rely on that, since its new certificate would
+    // look fresh, so it uses `write_pair` (bead mimid-hehk.100).
     let fail = |source| TlsError::Write {
         path: path.clone(),
         source,
@@ -722,6 +787,7 @@ fn write_with_mode(path: &PathBuf, bytes: &[u8], mode: u32) -> Result<(), TlsErr
     // An existing file keeps its mode, so it is set again.
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
         .map_err(fail)?;
+    file.sync_all().map_err(fail)?;
     Ok(())
 }
 
@@ -1175,6 +1241,83 @@ mod tests {
             needs_renewal(&path, RENEW_AFTER_DAYS),
             "an expired leaf in a brand-new file is still renewed"
         );
+    }
+
+    /// Oracle: bead mimid-hehk.100: the pair is written through temporary
+    /// siblings and renamed key first, so a failure before the renames
+    /// leaves the old pair exactly as it was. The new key is not thrown
+    /// away: its temporary file is what a retry or a human can recover
+    /// it from.
+    #[test]
+    fn an_interrupted_pair_write_keeps_the_old_pair_and_the_issued_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key.pem");
+        let cert = dir.path().join("cert.pem");
+        write_secret(&key, b"old key").unwrap();
+        write_public(&cert, b"old certificate").unwrap();
+        // The certificate's temporary path cannot be written, so the
+        // failure lands after the key's temporary file and before either
+        // rename.
+        std::fs::create_dir(temporary_sibling(&cert)).unwrap();
+
+        let failed = write_pair(&key, b"new key", &cert, b"new certificate");
+        assert!(failed.is_err(), "the blocked temporary file fails");
+        assert_eq!(std::fs::read(&key).unwrap(), b"old key");
+        assert_eq!(std::fs::read(&cert).unwrap(), b"old certificate");
+        assert_eq!(
+            std::fs::read(temporary_sibling(&key)).unwrap(),
+            b"new key",
+            "the issued key was not discarded"
+        );
+    }
+
+    /// The renames are key first, so a failure at the certificate's
+    /// rename leaves the new key in place rather than the old key under
+    /// the new certificate.
+    #[test]
+    fn a_pair_write_renames_the_key_before_the_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key.pem");
+        let cert = dir.path().join("cert.pem");
+        write_secret(&key, b"old key").unwrap();
+        // A directory cannot be replaced by the certificate file, which
+        // fails the second rename after the first has happened.
+        std::fs::create_dir(&cert).unwrap();
+
+        let failed = write_pair(&key, b"new key", &cert, b"new certificate");
+        assert!(failed.is_err(), "the certificate's rename fails");
+        assert_eq!(
+            std::fs::read(&key).unwrap(),
+            b"new key",
+            "the key was renamed first"
+        );
+        assert_eq!(
+            std::fs::read(temporary_sibling(&cert)).unwrap(),
+            b"new certificate"
+        );
+    }
+
+    /// A successful pair write leaves both files with the modes their
+    /// readers expect and no temporary file behind.
+    #[test]
+    fn a_pair_write_sets_the_modes_and_leaves_no_temporary_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key.pem");
+        let cert = dir.path().join("cert.pem");
+        write_pair(&key, b"key", &cert, b"certificate").unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), b"key");
+        assert_eq!(std::fs::read(&cert).unwrap(), b"certificate");
+        for (path, mode) in [(&key, 0o600), (&cert, 0o644)] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode,
+                "{}",
+                path.display()
+            );
+            assert!(!temporary_sibling(path).exists(), "{}", path.display());
+        }
     }
 
     /// A leaf this agent cannot parse falls back to the file's age, and a

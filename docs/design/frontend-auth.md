@@ -939,7 +939,15 @@ listen_tls = "192.168.1.2:8448"
   S1 says. With `acme`, a start whose order fails while the stored
   certificate has not expired is not a failed start: that certificate
   is served, with a WARN, and the order retried with the backoff below
-  (bead mimid-hehk.98).
+  (bead mimid-hehk.98). The certificate and key must also load together:
+  a mismatched pair cannot be served (bead mimid-hehk.100).
+- With `acme`, the stored pair is checked as a pair at start, not just
+  dated: a mismatch, a malformed file or a missing file is ordered
+  again even when the certificate is not due. The chain and key are
+  written through temporary files in the state directory and renamed
+  key first, so an interrupted renewal cannot leave a new certificate
+  over the old key. The temporary files are left on failure; the key's
+  may be the only copy of the issued key.
 - With `acme`, the backoff after a failed order, at start or later, is
   an hour, doubling with each failure in a row, at most a day, and a
   success resets it (`acme::RETRY`; INVENTED, Mark 2026-12-12, bead

@@ -12,7 +12,8 @@
 //! The certificate it returns is the fixture chain, which does not match
 //! the key `finalize` generated. That pairing is instant-acme's to get
 //! right, and the handshake path is covered by tests/local_ca.rs; nothing
-//! here opens a TLS connection with the result.
+//! here opens a TLS connection with the result. Where a test needs a
+//! stored pair TLS can load, it makes a certificate for that key itself.
 
 #![forbid(unsafe_code)]
 
@@ -347,6 +348,18 @@ fn setting(authority: &Authority, script: &std::path::Path) -> mimid_agent::acme
     }
 }
 
+/// A fresh self-signed certificate for the key `key_pem` holds, so the
+/// fake authority's deliberately mismatched fixture chain can be
+/// replaced by a pair `ensure` is willing to reuse.
+fn certificate_for(key_pem: &[u8]) -> Vec<u8> {
+    let key = rcgen::KeyPair::from_pem(std::str::from_utf8(key_pem).unwrap()).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["chat.example.org".to_owned()]).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    params.not_after = now + time::Duration::days(90);
+    params.not_before = now - time::Duration::days(1);
+    params.self_signed(&key).unwrap().pem().into_bytes()
+}
+
 /// Oracle: docs/design/frontend-auth.md §5.2 rank 1: the agent registers
 /// an account, orders a certificate for the `[tls] names`, has the TXT
 /// record written at `_acme-challenge.<name>` with the challenge's value,
@@ -400,13 +413,17 @@ async fn an_order_registers_writes_the_record_and_keeps_the_certificate() {
     );
     assert!(asked.iter().any(|p| p.ends_with("/new-order")), "{asked:?}");
 
-    // Again: the stored certificate is handed back, with no new order and
-    // no second account.
+    // Again: the stored pair is handed back, with no new order and no
+    // second account. The fake's fixture chain does not match the key it
+    // returned, so put a matching certificate in place first; `ensure`
+    // now refuses to reuse a pair TLS could not load.
     std::fs::remove_file(&published).ok();
+    let matching = certificate_for(&got.key_pem);
+    std::fs::write(state.join(mimid_agent::acme::CERT_FILE), &matching).unwrap();
     let again = mimid_agent::acme::ensure(&setting(&authority, &script), &state, &names)
         .await
         .expect("the stored certificate is reused");
-    assert_eq!(again.chain_pem, got.chain_pem);
+    assert_eq!(again.chain_pem, matching);
     assert_eq!(again.key_pem, got.key_pem);
     assert!(
         !published.exists(),

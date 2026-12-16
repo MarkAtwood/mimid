@@ -375,7 +375,12 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 /// A certificate chain and key from PEM text (`what` names it in errors).
-fn certified_key(pem: &[u8], key_pem: &[u8], what: &str) -> Result<CertifiedKey, TlsError> {
+/// `crate::acme` uses this to check a stored pair before it reuses it.
+pub(crate) fn certified_key(
+    pem: &[u8],
+    key_pem: &[u8],
+    what: &str,
+) -> Result<CertifiedKey, TlsError> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<_, _>>()
         .map_err(|_| TlsError::Pem {

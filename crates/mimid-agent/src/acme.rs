@@ -53,7 +53,9 @@
 //! 4. Poll until the order is ready, finalize (which makes the key and
 //!    the CSR), and poll for the certificate.
 //! 5. The chain and key are written beside the ones `local-ca` keeps
-//!    ([`CERT_FILE`], [`KEY_FILE`]) and used by every TLS listener.
+//!    ([`CERT_FILE`], [`KEY_FILE`]) and used by every TLS listener. Both
+//!    go to temporary siblings first and are renamed key first, so an
+//!    interruption cannot leave a new certificate with the old key.
 //!
 //! Renewal is the certificate's own schedule: the agent asks again once
 //! the certificate is past [`RENEW_AFTER`] of its lifetime, which is Let's
@@ -94,6 +96,16 @@
 //!   from the start.
 //! - **One certificate for every name**, as the other sources do; there is
 //!   no per-listener certificate and no SNI routing.
+//! - **A stored pair must load as a pair.** The certificate and key are
+//!   checked together, not just the certificate's dates. A mismatch,
+//!   malformed file or missing file is ordered again even when the
+//!   certificate is not due (bead mimid-hehk.100). If the order then
+//!   fails, only an unexpired pair that loads can be served; an old
+//!   certificate whose key was replaced is not a fallback.
+//! - **An interrupted pair write can leave `.tmp` files**, mode 0600 for
+//!   the key and 0644 for the certificate. The next write replaces them.
+//!   They are not removed on failure: the key's temporary file may be
+//!   the only copy of the key the authority issued.
 //! - Nothing revokes a certificate. `instant-acme` has `Account::revoke`,
 //!   and no caller here.
 
@@ -265,12 +277,27 @@ impl AcmeSetting {
 
 /// A certificate from the authority: the chain and its key, as the TLS
 /// listeners want them.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcmeCertificate {
     /// The chain, PEM, leaf first.
     pub chain_pem: Vec<u8>,
     /// Its private key, PEM.
     pub key_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for AcmeCertificate {
+    /// The chain's length, and the key's presence but never its bytes:
+    /// this type is secret-bearing (AGENTS.md's "secrets never reach
+    /// logs").
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcmeCertificate")
+            .field("chain_pem", &format_args!("{} bytes", self.chain_pem.len()))
+            .field(
+                "key_pem",
+                &format_args!("<redacted, {} bytes>", self.key_pem.len()),
+            )
+            .finish()
+    }
 }
 
 /// Loads the certificate for `names` from `state_dir`, asking the
@@ -286,6 +313,20 @@ pub async fn ensure(
     state_dir: &Path,
     names: &[String],
 ) -> Result<AcmeCertificate, TlsError> {
+    ensure_using(state_dir, names, || order(setting, state_dir, names)).await
+}
+
+/// [`ensure`], with the order itself supplied by `request`, so a test can
+/// put a known pair on disk without an authority.
+async fn ensure_using<F, Fut>(
+    state_dir: &Path,
+    names: &[String],
+    request: F,
+) -> Result<AcmeCertificate, TlsError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<AcmeCertificate, TlsError>>,
+{
     if names.is_empty() {
         return Err(TlsError::Acme(
             "[tls] source = \"acme\" needs names: they are what the order is for".to_owned(),
@@ -294,15 +335,13 @@ pub async fn ensure(
     install_provider();
     let chain = state_dir.join(CERT_FILE);
     let key = state_dir.join(KEY_FILE);
-    if chain.exists() && key.exists() && !past_renewal(&chain) {
-        return Ok(AcmeCertificate {
-            chain_pem: read(&chain)?,
-            key_pem: read(&key)?,
-        });
+    if !past_renewal(&chain)
+        && let Some(stored) = stored_pair(&chain, &key)
+    {
+        return Ok(stored);
     }
-    let fresh = order(setting, state_dir, names).await?;
-    crate::local_ca::write_public(&chain, &fresh.chain_pem)?;
-    crate::local_ca::write_secret(&key, &fresh.key_pem)?;
+    let fresh = request().await?;
+    crate::local_ca::write_pair(&key, &fresh.key_pem, &chain, &fresh.chain_pem)?;
     tracing::info!(
         name: "agent_acme_certificate",
         names = %names.join(", "),
@@ -311,13 +350,26 @@ pub async fn ensure(
     Ok(fresh)
 }
 
-/// The stored certificate and key in `state_dir`, if both can be read and
-/// the leaf has not expired: what [`crate::tls::Tls::start`] serves when
-/// [`ensure`]'s order fails, so that an agent restarted while renewal is
-/// failing starts on a certificate that is still good (frontend-auth.md
-/// §5.4: only "a failed start (no certificate at all) refuses to start";
-/// bead mimid-hehk.98). A leaf whose dates cannot be read is not served:
-/// nothing says it has not expired.
+/// The stored pair, if both files can be read and TLS can use them
+/// together. A certificate that does not match its key is not a pair:
+/// it is treated as needing a new order even when its dates are fresh
+/// (bead mimid-hehk.100).
+fn stored_pair(chain: &Path, key: &Path) -> Option<AcmeCertificate> {
+    let chain_pem = read(chain).ok()?;
+    let key_pem = read(key).ok()?;
+    crate::tls::certified_key(&chain_pem, &key_pem, "the stored ACME certificate").ok()?;
+    Some(AcmeCertificate { chain_pem, key_pem })
+}
+
+/// The stored certificate and key in `state_dir`, if both can be read, the
+/// key belongs to the certificate, and the leaf has not expired: what
+/// [`crate::tls::Tls::start`] serves when [`ensure`]'s order fails, so that
+/// an agent restarted while renewal is failing starts on a certificate
+/// that is still good (frontend-auth.md §5.4: only "a failed start (no
+/// certificate at all) refuses to start"; bead mimid-hehk.98). A leaf whose
+/// dates cannot be read is not served: nothing says it has not expired.
+/// Nor is a pair TLS cannot load, which could not be served anyway (bead
+/// mimid-hehk.100).
 pub(crate) fn unexpired(state_dir: &Path) -> Option<AcmeCertificate> {
     let chain = state_dir.join(CERT_FILE);
     let validity = leaf_validity(&chain)?;
@@ -325,10 +377,7 @@ pub(crate) fn unexpired(state_dir: &Path) -> Option<AcmeCertificate> {
     if SystemTime::now() > validity.not_after {
         return None;
     }
-    Some(AcmeCertificate {
-        chain_pem: read(&chain).ok()?,
-        key_pem: read(&state_dir.join(KEY_FILE)).ok()?,
-    })
+    stored_pair(&chain, &state_dir.join(KEY_FILE))
 }
 
 /// Whether `path`'s certificate is far enough through its lifetime to ask
@@ -699,6 +748,33 @@ mod tests {
         std::fs::write(path, issued.pem()).unwrap();
     }
 
+    /// A matching certificate and key, the certificate with `left_days`
+    /// of its `lifetime_days` left.
+    fn pair(lifetime_days: i64, left_days: i64) -> AcmeCertificate {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["mimid.example".to_owned()]).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        params.not_after = now + time::Duration::days(left_days);
+        params.not_before = params.not_after - time::Duration::days(lifetime_days);
+        let issued = params.self_signed(&key).unwrap();
+        AcmeCertificate {
+            chain_pem: issued.pem().into_bytes(),
+            key_pem: key.serialize_pem().into_bytes(),
+        }
+    }
+
+    /// Writes `pair`'s files in `state_dir`, as an earlier start left
+    /// them. The order here is deliberately the old, unsafe one: it is
+    /// how a test makes the state an interrupted write leaves.
+    fn store_certificate_then_key(state_dir: &Path, pair: &AcmeCertificate) {
+        std::fs::write(state_dir.join(CERT_FILE), &pair.chain_pem).unwrap();
+        std::fs::write(state_dir.join(KEY_FILE), &pair.key_pem).unwrap();
+    }
+
+    fn names() -> Vec<String> {
+        vec!["mimid.example".to_owned()]
+    }
+
     /// Oracle: §5.2 rank 1 and §5.4: renewal at [`RENEW_AFTER`] of the
     /// certificate's **own** lifetime. Measured against
     /// [`ASSUMED_LIFETIME`] instead, a short-lived certificate would be
@@ -740,6 +816,238 @@ mod tests {
             past_renewal(&path),
             "an expired certificate is past renewal"
         );
+    }
+
+    /// Oracle: bead mimid-hehk.100: a renewal used to write the new
+    /// certificate first and then its key. Cut short between the two,
+    /// the disk holds a certificate that is not due and a key from the
+    /// old pair; the next start must order again rather than hand that
+    /// pair to TLS.
+    #[tokio::test]
+    async fn an_interrupted_certificate_write_is_ordered_again() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = pair(90, 80);
+        let new = pair(90, 85);
+        store_certificate_then_key(dir.path(), &old);
+        // The old order: the new chain in place, then a crash before the
+        // key. The certificate is fresh, so only the pair check can
+        // notice.
+        std::fs::write(dir.path().join(CERT_FILE), &new.chain_pem).unwrap();
+        let asked = Cell::new(false);
+        let got = ensure_using(dir.path(), &names(), || {
+            asked.set(true);
+            std::future::ready(Ok(new.clone()))
+        })
+        .await
+        .expect("the mismatched pair is replaced");
+        assert!(asked.get(), "the authority was asked for a matching pair");
+        assert_eq!(got.chain_pem, new.chain_pem);
+        assert_eq!(got.key_pem, new.key_pem);
+        assert_eq!(
+            std::fs::read(dir.path().join(CERT_FILE)).unwrap(),
+            new.chain_pem
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(KEY_FILE)).unwrap(),
+            new.key_pem
+        );
+    }
+
+    /// The other half of an interrupted pair write: the key made it and
+    /// the certificate did not. The old certificate can still be fresh
+    /// if the pair was being made for another reason, so the pair check
+    /// is what notices.
+    #[tokio::test]
+    async fn an_interrupted_key_write_is_ordered_again() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = pair(90, 80);
+        let new = pair(90, 85);
+        store_certificate_then_key(dir.path(), &old);
+        // Key first, as local-ca writes: the new key in place and a crash
+        // before the certificate.
+        std::fs::write(dir.path().join(KEY_FILE), &new.key_pem).unwrap();
+        let asked = Cell::new(false);
+        let got = ensure_using(dir.path(), &names(), || {
+            asked.set(true);
+            std::future::ready(Ok(new.clone()))
+        })
+        .await
+        .expect("the mismatched pair is replaced");
+        assert!(asked.get(), "the authority was asked for a matching pair");
+        assert_eq!(got.chain_pem, new.chain_pem);
+        assert_eq!(got.key_pem, new.key_pem);
+        assert_eq!(
+            std::fs::read(dir.path().join(CERT_FILE)).unwrap(),
+            new.chain_pem
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(KEY_FILE)).unwrap(),
+            new.key_pem
+        );
+    }
+
+    /// Oracle: bead mimid-hehk.100: if the certificate's half of the pair
+    /// write fails, the old pair is still there and the newly issued key
+    /// is kept in its temporary file rather than discarded.
+    #[tokio::test]
+    async fn a_failed_pair_write_keeps_the_issued_key() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = pair(90, 20);
+        let new = pair(90, 85);
+        store_certificate_then_key(dir.path(), &old);
+        let cert_tmp = dir.path().join(format!("{CERT_FILE}.tmp"));
+        std::fs::create_dir(&cert_tmp).unwrap();
+        let asked = Cell::new(false);
+        let result = ensure_using(dir.path(), &names(), || {
+            asked.set(true);
+            std::future::ready(Ok(new.clone()))
+        })
+        .await;
+        assert!(result.is_err(), "the blocked certificate write fails");
+        assert!(asked.get(), "an order was made");
+        assert_eq!(
+            std::fs::read(dir.path().join(CERT_FILE)).unwrap(),
+            old.chain_pem,
+            "the old certificate was not truncated"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(KEY_FILE)).unwrap(),
+            old.key_pem,
+            "the old key was not replaced"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(format!("{KEY_FILE}.tmp"))).unwrap(),
+            new.key_pem,
+            "the issued key was kept"
+        );
+    }
+
+    /// Oracle: AGENTS.md's "secrets never reach logs": an
+    /// [`AcmeCertificate`] can be formatted without its private key.
+    #[test]
+    fn the_certificate_debug_does_not_include_the_key() {
+        let pair = pair(90, 80);
+        let key_debug = format!("{:?}", pair.key_pem);
+        let printed = format!("{pair:?}");
+        assert!(!printed.contains(&key_debug), "{printed}");
+        assert!(printed.contains("redacted"), "{printed}");
+    }
+
+    /// Oracle: a pair that is fresh and matches is left alone, not
+    /// ordered again (Goguma and Conversations pin the leaf they saw).
+    #[tokio::test]
+    async fn a_fresh_matching_pair_is_left_alone() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stored = pair(90, 80);
+        store_certificate_then_key(dir.path(), &stored);
+        let cert = dir.path().join(CERT_FILE);
+        let key = dir.path().join(KEY_FILE);
+        let before = (
+            std::fs::metadata(&cert).unwrap().modified().unwrap(),
+            std::fs::metadata(&key).unwrap().modified().unwrap(),
+        );
+        let asked = Cell::new(false);
+        let got = ensure_using(dir.path(), &names(), || {
+            asked.set(true);
+            std::future::ready(Ok(pair(90, 85)))
+        })
+        .await
+        .expect("the stored pair is used");
+        assert!(!asked.get(), "nothing was ordered");
+        assert_eq!(got.chain_pem, stored.chain_pem);
+        assert_eq!(got.key_pem, stored.key_pem);
+        assert_eq!(
+            std::fs::metadata(&cert).unwrap().modified().unwrap(),
+            before.0,
+            "the certificate was not written again"
+        );
+        assert_eq!(
+            std::fs::metadata(&key).unwrap().modified().unwrap(),
+            before.1,
+            "the key was not written again"
+        );
+    }
+
+    /// Oracle: the fallback `Tls::start` serves when an order fails must be
+    /// a pair TLS can load, not merely a certificate that has not
+    /// expired (bead mimid-hehk.100).
+    #[test]
+    fn a_stored_pair_is_served_only_when_it_loads_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = pair(90, 80);
+        store_certificate_then_key(dir.path(), &stored);
+        assert!(unexpired(dir.path()).is_some(), "a matching pair");
+
+        std::fs::write(dir.path().join(KEY_FILE), pair(90, 85).key_pem).unwrap();
+        assert!(
+            unexpired(dir.path()).is_none(),
+            "the key of another certificate"
+        );
+    }
+
+    /// Oracle: malformed or missing files cannot be served, so they are
+    /// treated as needing a new pair even when the certificate file
+    /// looks fresh by its timestamp.
+    #[tokio::test]
+    async fn a_malformed_or_missing_pair_is_ordered_again() {
+        use std::cell::Cell;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Broken {
+            Certificate,
+            Key,
+            NoCertificate,
+            NoKey,
+        }
+
+        for broken in [
+            Broken::Certificate,
+            Broken::Key,
+            Broken::NoCertificate,
+            Broken::NoKey,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let old = pair(90, 80);
+            let new = pair(90, 85);
+            let cert = dir.path().join(CERT_FILE);
+            let key = dir.path().join(KEY_FILE);
+            match broken {
+                Broken::Certificate => {
+                    std::fs::write(&cert, b"not a certificate").unwrap();
+                    std::fs::write(&key, &old.key_pem).unwrap();
+                }
+                Broken::Key => {
+                    std::fs::write(&cert, &old.chain_pem).unwrap();
+                    std::fs::write(&key, b"not a private key").unwrap();
+                }
+                Broken::NoCertificate => {
+                    std::fs::write(&key, &old.key_pem).unwrap();
+                }
+                Broken::NoKey => {
+                    std::fs::write(&cert, &old.chain_pem).unwrap();
+                }
+            }
+            let asked = Cell::new(false);
+            let got = ensure_using(dir.path(), &names(), || {
+                asked.set(true);
+                std::future::ready(Ok(new.clone()))
+            })
+            .await
+            .expect("the unusable pair is replaced");
+            assert!(asked.get(), "{broken:?}: the authority was asked");
+            assert_eq!(got.chain_pem, new.chain_pem, "{broken:?}");
+            assert_eq!(got.key_pem, new.key_pem, "{broken:?}");
+            assert_eq!(std::fs::read(&cert).unwrap(), new.chain_pem, "{broken:?}");
+            assert_eq!(std::fs::read(&key).unwrap(), new.key_pem, "{broken:?}");
+        }
     }
 
     /// Oracle: the `[tls.acme]` table: a directory has to be https, and
