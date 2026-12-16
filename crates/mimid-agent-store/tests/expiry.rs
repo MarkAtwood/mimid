@@ -1037,6 +1037,7 @@ fn queue_retraction(store: &Store, key: &Key, marker: &str) {
         message: key.clone(),
         undo: Undo::Retraction {
             before: Box::new(before),
+            pending_attachments: Vec::new(),
         },
     });
 }

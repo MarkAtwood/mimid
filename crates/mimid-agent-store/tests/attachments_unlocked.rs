@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use common::Outcome;
 use mimid_agent_core::{Agent, AgentConfig, HeldRequest, HostOptions, OutgoingAttachment};
+use mimid_agent_store::action::{Outcome as ActionOutcome, OutgoingFile};
 use mimid_agent_store::blobs::BlobStore;
 use mimid_agent_store::record::{Key, Tombstone};
 use mimid_agent_store::retry::PendingAttachment;
@@ -208,6 +209,25 @@ async fn pending_for(bob: &Store, uri: &str, message: &Key, content: &[u8]) {
     let mut entry = PendingAttachment::new(message.clone(), uri.to_owned(), 1, &part);
     entry.next_try = 0;
     bob.state().pending_attachments.push(entry);
+}
+
+/// Moves `alice`'s room `uri` on by one epoch, once she has caught up
+/// with `bob`, so the hub refuses as `epochTooOld` the outbox entry bob
+/// built at the epoch he is at now when he sends it again (protocol-07
+/// §5.4). Woken by the server and alice's stream, never by the clock.
+async fn advance_epoch(server: &Server, alice: &mut Agent, uri: &str, bob: &Store) {
+    let epoch = bob.agent().lock().await.epoch(uri).unwrap();
+    let mut watch = server.changes.watch_agent(alice);
+    watch
+        .until("alice to catch up with bob's epoch", async || {
+            if alice.epoch(uri).is_ok_and(|at| at >= epoch) {
+                return Outcome::Ready(());
+            }
+            let _ = alice.poll().await.unwrap();
+            Outcome::Waiting
+        })
+        .await;
+    alice.set_room_subject(uri, "moved on").await.unwrap();
 }
 
 /// Bead mimid-1wgh.177.1.40.8 (regression): a user's send does not wait
@@ -816,4 +836,120 @@ async fn a_message_retracted_while_a_retry_fetch_is_held_stays_without_the_file(
     assert!(message.attachments.is_empty(), "{:?}", message.attachments);
     assert_eq!(bob.pending_attachments(), 0);
     assert_eq!(blobs_on_disk(dir.path()), 0, "the fetched blob was kept");
+}
+
+/// Bead mimid-hehk.336 (regression): a retraction of a message with an
+/// attachment still waiting for a retry is queued, and the hub refuses it
+/// (`epochTooOld` after alice moved the room on). The undo gives back the
+/// message's earlier content and the entry the retraction took, and the
+/// retry the same sync runs claims that entry and fetches the attachment
+/// once. Before, only the content came back: the entry stayed gone, so
+/// the attachment was never fetched.
+///
+/// The fetch is held while the undo's state is read, so the test sees the
+/// restored entry before the retry takes it; the oracles are the record,
+/// the pending list and the blob store.
+#[tokio::test]
+async fn an_undone_queued_retraction_restores_the_pending_attachment_it_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
+    let mine = bob.send(bob.new_key(), &room, "mine", &[]).await.unwrap();
+    pending_for(&bob, &uri, &mine.key, b"a file").await;
+    assert_eq!(bob.pending_attachments(), 1);
+
+    bob.provider().fail_next_request(OpKind::Send);
+    let (_, outcome) = bob.retract(&mine.key).await.unwrap();
+    assert_eq!(outcome, ActionOutcome::Queued);
+    assert_eq!(
+        bob.pending_attachments(),
+        0,
+        "the retraction took the entry"
+    );
+    assert!(bob.state().messages[&mine.key].deleted.is_some());
+
+    advance_epoch(&server, &mut alice, &uri, &bob).await;
+
+    let mut held = bob.provider().hold_next(OpKind::FetchAsset);
+    let syncing = tokio::spawn({
+        let bob = Arc::clone(&bob);
+        async move { bob.sync().await }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        .await
+        .expect("the undo to restore the entry and the retry to claim it");
+    {
+        let state = bob.state();
+        let message = &state.messages[&mine.key];
+        assert_eq!(message.body, "mine", "{message:#?}");
+        assert_eq!(message.deleted, None, "{message:#?}");
+        assert!(message.attachments.is_empty(), "{message:#?}");
+        assert_eq!(state.pending_attachments.len(), 1, "the entry is back");
+    }
+    held.release();
+    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+        .await
+        .expect("the sync")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.attachments_retried, 1, "{:?}", report.problems);
+    let message = bob.state().messages[&mine.key].clone();
+    assert_eq!(message.body, "mine", "{message:#?}");
+    assert_eq!(message.deleted, None, "{message:#?}");
+    assert_eq!(message.attachments.len(), 1, "{message:#?}");
+    assert_eq!(bob.pending_attachments(), 0);
+    assert_eq!(blobs_on_disk(dir.path()), 1);
+
+    // Nothing fetches it a second time.
+    let held = bob.provider().hold_next(OpKind::FetchAsset);
+    let again = tokio::time::timeout(ANSWERS_WITHIN, bob.sync()).await;
+    assert!(again.is_ok(), "the attachment was fetched again");
+    again.unwrap().unwrap();
+    drop(held);
+    assert_eq!(bob.state().messages[&mine.key].attachments.len(), 1);
+}
+
+/// Bead mimid-hehk.336: an attachment already fetched before the
+/// retraction is on the message, not on the pending list; the undo must
+/// not put an entry for it back, so the retry does not fetch it again.
+/// The held fetch is the oracle: a sync that tries one waits here and
+/// times out, while a sync that has nothing to fetch finishes.
+#[tokio::test]
+async fn an_undone_queued_retraction_does_not_fetch_an_attachment_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
+    let blob = bob.put_blob(b"a file").unwrap();
+    let mine = bob
+        .send(
+            bob.new_key(),
+            &room,
+            "mine",
+            &[OutgoingFile::new(blob.id, "text/plain", "a.txt")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(mine.attachments.len(), 1, "{mine:#?}");
+    assert_eq!(bob.pending_attachments(), 0);
+
+    bob.provider().fail_next_request(OpKind::Send);
+    let (_, outcome) = bob.retract(&mine.key).await.unwrap();
+    assert_eq!(outcome, ActionOutcome::Queued);
+    assert!(bob.state().messages[&mine.key].attachments.is_empty());
+    advance_epoch(&server, &mut alice, &uri, &bob).await;
+
+    let held = bob.provider().hold_next(OpKind::FetchAsset);
+    let synced = tokio::time::timeout(ANSWERS_WITHIN, bob.sync()).await;
+    assert!(synced.is_ok(), "the fetched attachment was fetched again");
+    synced.unwrap().unwrap();
+    drop(held);
+
+    let message = bob.state().messages[&mine.key].clone();
+    assert_eq!(message.body, "mine", "{message:#?}");
+    assert_eq!(message.deleted, None, "{message:#?}");
+    assert_eq!(message.attachments.len(), 1, "{message:#?}");
+    assert_eq!(bob.pending_attachments(), 0);
+    assert!(bob.state().queued_changes.is_empty());
 }

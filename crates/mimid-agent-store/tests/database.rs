@@ -346,11 +346,13 @@ fn queued_changes_and_lifted_bans_read_back_and_go() {
     let mut db = database(&dir);
     db.save(&state).unwrap();
     let before = state.messages["M1"].clone();
+    let pending = state.pending_attachments[0].clone();
     state.queue_change(QueuedChange {
         mimi_id: Octets([7; 32]),
         message: "M1".to_owned(),
         undo: Undo::Retraction {
             before: Box::new(Content::of(&before)),
+            pending_attachments: vec![pending],
         },
     });
     state.queue_change(QueuedChange {

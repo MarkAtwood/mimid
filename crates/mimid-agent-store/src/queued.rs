@@ -22,6 +22,12 @@
 //! message whose own `Event::Sent` is read late need no such check: the
 //! record keeps its index entry, so that sync only settles it.
 //!
+//! A retraction takes the message's content and the entries of its
+//! attachments waiting for a retry ([`State::retract_message`]). The
+//! undo keeps both, so a retraction the hub refuses gives back what it
+//! took, and the retry of that sync fetches the attachment (bead
+//! mimid-hehk.336).
+//!
 //! A retracted message holds no reactions, and a peer's reaction to one
 //! is dropped whenever it is read ([`crate::sync`]; decision
 //! mimid-1wgh.347). A peer's reaction read while this device's
@@ -49,8 +55,6 @@
 //!   while a later version of the same message was taken is not undone
 //!   on the text: the record shows that later version, as the peers do,
 //!   and keeps the refused edit's text as a revision; only its ID goes.
-//! - A retraction undone brings back the attachments its record named,
-//!   but not an attachment fetch the retraction stopped.
 //! - A queued change whose message is deleted, expires or is removed
 //!   with its room here is dropped then, with what it kept and no
 //!   notice: there is no record to undo it on. The agent's outbox still
@@ -68,6 +72,7 @@ use crate::record::{
     Attachment, Call, Deletion, Key, Message, NoticeKind, Octets, Reaction, RefusedChange, Revision,
 };
 use crate::report::KeptFrank;
+use crate::retry::PendingAttachment;
 use crate::state::State;
 use crate::store::Store;
 
@@ -100,6 +105,11 @@ pub enum Undo {
     Retraction {
         /// The message's content before it.
         before: Box<Content>,
+        /// The attachments waiting for a retry that it took from
+        /// [`State::pending_attachments`], put back with the content if
+        /// the hub refuses it (bead mimid-hehk.336).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_attachments: Vec<PendingAttachment>,
     },
     /// A reaction: it is taken off the message.
     Reaction,
@@ -219,7 +229,7 @@ impl State {
         self.queued_changes.iter().any(|q| {
             let kept = match &q.undo {
                 Undo::Unreaction { reactions } => reactions.as_slice(),
-                Undo::Retraction { before } => before.reactions.as_slice(),
+                Undo::Retraction { before, .. } => before.reactions.as_slice(),
                 Undo::Edit { .. } | Undo::Reaction => &[],
             };
             kept.iter().any(|r| r.mimi_id.0 == id.0)
@@ -308,7 +318,10 @@ impl State {
                 self.remove_alias(key, &id);
                 (RefusedChange::Edit, None)
             }
-            Undo::Retraction { before } => {
+            Undo::Retraction {
+                before,
+                pending_attachments,
+            } => {
                 if latest {
                     let before = (**before).clone();
                     message.body = before.body;
@@ -321,6 +334,14 @@ impl State {
                     message.kept_frank = before.kept_frank;
                     for reaction in before.reactions {
                         self.add_reaction(key, reaction);
+                    }
+                    // The retraction took these with the content
+                    // (State::retract_message); give them back with it.
+                    // An entry already on the list is not put there twice.
+                    for pending in pending_attachments {
+                        if !self.pending_attachments.contains(pending) {
+                            self.pending_attachments.push(pending.clone());
+                        }
                     }
                 }
                 self.remove_alias(key, &id);

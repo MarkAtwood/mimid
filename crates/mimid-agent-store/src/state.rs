@@ -990,6 +990,7 @@ mod tests {
             message: "M1".into(),
             undo: crate::queued::Undo::Retraction {
                 before: Box::new(before),
+                pending_attachments: Vec::new(),
             },
         });
         assert!(state.add_reaction(
@@ -1023,6 +1024,33 @@ mod tests {
         );
         assert!(state.queued_changes.is_empty());
         assert_eq!(state.change_sent(&retraction, 4_000), None, "once");
+    }
+
+    /// Bead mimid-hehk.336: a retraction queued before the undo kept the
+    /// attachments waiting for a retry reads back with none, so a record
+    /// written by an earlier build still loads.
+    #[test]
+    fn a_retraction_queued_without_the_pending_entries_reads_back() {
+        let before = crate::queued::Content::of(&message("M1", "R1", "hello"));
+        let undo = crate::queued::Undo::Retraction {
+            before: Box::new(before),
+            pending_attachments: vec![pending("M1", "mimi://a.example/r/one")],
+        };
+        let mut encoded = serde_json::to_value(&undo).unwrap();
+        let retraction = encoded["retraction"].as_object_mut().unwrap();
+        assert!(
+            retraction.remove("pendingAttachments").is_some(),
+            "{encoded}"
+        );
+        let old: crate::queued::Undo = serde_json::from_value(encoded).unwrap();
+        let crate::queued::Undo::Retraction {
+            pending_attachments,
+            ..
+        } = old
+        else {
+            panic!("not a retraction");
+        };
+        assert!(pending_attachments.is_empty());
     }
 
     fn room(key: &str, uri: &str) -> Room {

@@ -1396,7 +1396,7 @@ fn referenced_blobs_of(state: &State) -> BTreeSet<String> {
     // A queued retraction keeps what it took, to give back if the hub
     // refuses it (crate::queued).
     let queued = state.queued_changes.iter().filter_map(|q| match &q.undo {
-        crate::queued::Undo::Retraction { before } => Some(before.attachments.iter()),
+        crate::queued::Undo::Retraction { before, .. } => Some(before.attachments.iter()),
         _ => None,
     });
     state

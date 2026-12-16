@@ -2258,6 +2258,15 @@ impl Store {
         let (retracted, taken) = {
             let mut state = self.state();
             let before = state.messages.get(key).map(Content::of);
+            // retract_message takes these with the content; keep them for
+            // the undo if the hub refuses the retraction (bead
+            // mimid-hehk.336).
+            let pending_attachments: Vec<_> = state
+                .pending_attachments
+                .iter()
+                .filter(|pending| pending.message == key)
+                .cloned()
+                .collect();
             let taken = before
                 .as_ref()
                 .map(|b| blobs_of(&b.attachments))
@@ -2266,6 +2275,7 @@ impl Store {
             if let Some(before) = before {
                 sent.keep(&mut state, key, || Undo::Retraction {
                     before: Box::new(before),
+                    pending_attachments,
                 });
             }
             state.add_alias(key, &sent.message_id);
