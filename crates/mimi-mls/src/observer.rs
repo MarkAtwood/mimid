@@ -51,6 +51,12 @@
 //!   the extension list, as ratchet-tree-options-02 §4 requires. A committer
 //!   that put it elsewhere signed different bytes, and the signature check
 //!   fails.
+//! - An external Commit is held to RFC 9420 §12.2 and §12.4.3.2: at most
+//!   one Remove, and it must remove an old leaf of the joiner; the
+//!   UpdatePath leaf must be a valid successor of the removed leaf, as an
+//!   Update's leaf must be (the same member identity, the same credential
+//!   type, decisions mimid-1wgh.192 and mimid-1wgh.4.81.15). A resync
+//!   that changes the credential type is refused.
 //! - [`Observer::group_info`] does not check the previous-epoch half of
 //!   `ratchet_tree_presence` (whether the previous GroupInfo had a
 //!   ratchet_tree extension). It uses only the current-epoch half, which the
@@ -97,8 +103,9 @@ use tls_codec::{Deserialize, Serialize, VLBytes};
 use crate::identity::{CIPHERSUITE, SAFE_AAD};
 use crate::member::{
     AppDataUpdate, CommitSummary, ComponentOp, RequiredLists, Sender, SharedError,
-    check_proposal_leaf, check_staged_leaves, check_tree, convert_sender, decode_components_list,
-    member_identity, member_leaf, required_lists, resolve_app_data_updates, summarize,
+    check_proposal_leaf, check_staged_leaves_with_code_points, check_tree, convert_sender,
+    decode_components_list, member_identity, member_leaf, required_lists, resolve_app_data_updates,
+    summarize,
 };
 use crate::store::Provider;
 use crate::wire::{
@@ -409,6 +416,11 @@ pub enum ObserverError {
     /// is unchanged. Chains are not validated: the Observer has no anchors.
     #[error("an x509 credential is invalid")]
     X509(#[source] crate::x509::X509Error),
+    /// An external Commit's proposal list is not the one RFC 9420 §12.2
+    /// allows: at most one Remove, of the joiner's own old leaf. The group
+    /// state is unchanged.
+    #[error("invalid external Commit: {0}")]
+    InvalidExternalCommit(&'static str),
 }
 
 impl From<SharedError> for ObserverError {
@@ -444,6 +456,7 @@ impl From<SharedError> for ObserverError {
                 Self::LeafComponentNotListed(component_id)
             }
             SharedError::X509(error) => Self::X509(error),
+            SharedError::InvalidExternalCommit(reason) => Self::InvalidExternalCommit(reason),
         }
     }
 }
@@ -701,7 +714,12 @@ impl Observer {
                 Ok(Observed::Proposal { sender })
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                check_staged_leaves(&staged, &self.group, member_leaf(&sender))?;
+                check_staged_leaves_with_code_points(
+                    &staged,
+                    &self.group,
+                    member_leaf(&sender),
+                    self.did_webvh,
+                )?;
                 if let Some(code_points) = self.did_webvh {
                     crate::didwebvh::check_staged(
                         code_points,

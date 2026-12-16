@@ -16,6 +16,7 @@ use openmls_traits::types::SignatureScheme;
 use tls_codec::Deserialize as _;
 
 use crate::member::{ComponentOp, Incoming, Member, MemberError, WelcomeJoin, X509Member};
+use crate::observer::{Observer, ObserverStart};
 use crate::wire::{KeyPackage, RequiredCapabilities};
 use crate::x509::{ChainProblem, TrustStore, X509Credential, X509Error};
 use crate::{Error, ErrorSource, Identity, KeyPackageKind, Store};
@@ -370,4 +371,51 @@ fn a_key_package_to_add_is_refused_unless_its_chain_validates() {
     );
     let alice = verified(&basic_client(b"mimi://a.example/u/alice", None));
     assert_eq!(alice.x509(&ec_trust(), NOW), Ok(None));
+}
+
+/// RFC 9420 §12.4.3.2: a resync's external Commit removes only the
+/// joiner's old leaf, and its path leaf must meet the Update successor
+/// rules for that leaf. Here the old leaf is `x509`; the joiner has the
+/// same signature key but a BasicCredential with the same user URI. The
+/// Commit is built and signed by OpenMLS itself, then both a Member and an
+/// Observer must refuse it (decision mimid-1wgh.192).
+#[test]
+fn an_external_resync_from_x509_to_basic_is_not_a_successor() {
+    let alice = basic_client(b"mimi://a.example/u/alice", Some(ec_trust()));
+    let bob = x509_client("bob", ec_trust(), NOW);
+    let (mut alice_group, _bob_group) = group_with(&alice, &bob);
+    let bundle = alice_group
+        .commit(&alice, &[], &[], &[], no_components)
+        .expect("empty Commit");
+    alice_group.merge_pending_commit(&alice).expect("merge");
+    let group_info = bundle.group_info;
+    let tree = alice_group.ratchet_tree().expect("tree");
+
+    // The same key as bob's x509 leaf, a fresh store, and a BasicCredential
+    // naming the same MIMI user URI.
+    let mut joiner = keyed_client("bob");
+    joiner.support_x509(ec_trust());
+    joiner
+        .set_credential_unchecked(BasicCredential::new(b"mimi://a.example/u/bob".to_vec()).into());
+    let joined = Member::join_external(&joiner, &group_info, Some(&tree)).expect("external join");
+    assert_eq!(joined.resync_removed, Some(1), "bob's leaf");
+    let refused = alice_group.process(&alice, &joined.commit_bundle.commit, no_components);
+    assert!(
+        matches!(refused, Err(MemberError::X509(X509Error::NotASuccessor))),
+        "{refused:?}"
+    );
+
+    let store = Store::open_in_memory().expect("store");
+    let ObserverStart { mut observer, .. } =
+        Observer::from_group_info(&store, &group_info, Some(&tree)).expect("observer");
+    let refused = observer.process(&store, &joined.commit_bundle.commit, no_components);
+    assert!(
+        matches!(
+            refused,
+            Err(crate::observer::ObserverError::X509(
+                X509Error::NotASuccessor
+            ))
+        ),
+        "{refused:?}"
+    );
 }

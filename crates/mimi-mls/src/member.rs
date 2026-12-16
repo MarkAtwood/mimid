@@ -146,6 +146,12 @@
 //!   becomes a resync, allowed but reported to the caller (RFC 9420
 //!   §12.4.3.2, decision mimid-1wgh.4.55). Finding the removed leaf
 //!   verifies the GroupInfo and tree a second time.
+//! - An external Commit is held to RFC 9420 §12.2 and §12.4.3.2: at most
+//!   one Remove, and it must remove an old leaf of the joiner; the
+//!   UpdatePath leaf must be a valid successor of the removed leaf, as an
+//!   Update's leaf must be (the same member identity, the same credential
+//!   type, decisions mimid-1wgh.192 and mimid-1wgh.4.81.15). A resync
+//!   that changes the credential type is refused.
 //! - [`Member::forget_later_epochs`] overwrites the `init_secret` inside
 //!   OpenMLS's stored `GroupEpochSecrets` by its JSON shape, since
 //!   OpenMLS offers no call for it. A new OpenMLS that stores it another
@@ -678,6 +684,11 @@ pub enum MemberError {
     /// (decision mimid-1wgh.190).
     #[error("an x509 credential is invalid")]
     X509(#[source] X509Error),
+    /// An external Commit's proposal list is not the one RFC 9420 §12.2
+    /// allows: at most one Remove, of the joiner's own old leaf. The group
+    /// state is unchanged.
+    #[error("invalid external Commit: {0}")]
+    InvalidExternalCommit(&'static str),
 }
 
 /// One client's membership in one MLS group.
@@ -2654,7 +2665,12 @@ impl Member {
                 Ok(Incoming::Proposal { sender })
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                check_staged_leaves(&staged, self.group.public_group(), member_leaf(&sender))?;
+                check_staged_leaves_with_code_points(
+                    &staged,
+                    self.group.public_group(),
+                    member_leaf(&sender),
+                    code_points,
+                )?;
                 // draft-atwood-mls-didwebvh-credential-01 §Group Consistency
                 // Rules, once per Commit, against the epoch it leads to.
                 if let Some(code_points) = code_points {
@@ -3382,6 +3398,7 @@ pub(crate) enum SharedError {
     ComponentNotListed(ComponentId),
     LeafComponentNotListed(ComponentId),
     X509(X509Error),
+    InvalidExternalCommit(&'static str),
 }
 
 impl From<SharedError> for MemberError {
@@ -3417,6 +3434,7 @@ impl From<SharedError> for MemberError {
                 Self::LeafComponentNotListed(component_id)
             }
             SharedError::X509(error) => Self::X509(error),
+            SharedError::InvalidExternalCommit(reason) => Self::InvalidExternalCommit(reason),
         }
     }
 }
@@ -3456,6 +3474,23 @@ pub(crate) fn check_staged_leaves(
     current: &PublicGroup,
     committer: Option<LeafNodeIndex>,
 ) -> Result<(), SharedError> {
+    check_staged_leaves_with_code_points(staged, current, committer, None)
+}
+
+/// [`check_staged_leaves`], with the `did_webvh` code points the caller
+/// enforces, for the external Commit's Remove check.
+pub(crate) fn check_staged_leaves_with_code_points(
+    staged: &StagedCommit,
+    current: &PublicGroup,
+    committer: Option<LeafNodeIndex>,
+    code_points: Option<mls_didwebvh::CodePoints>,
+) -> Result<(), SharedError> {
+    // RFC 9420 §12.2 and §12.4.3.2: an external Commit's Remove, and the
+    // leaf that replaces it. `committer` is None for an external Commit;
+    // every other caller names the committer.
+    if committer.is_none() {
+        check_external_commit(staged, current, code_points)?;
+    }
     // §5, before the Commit: the LeafNodes of Add (KeyPackage) and Update proposals and of
     // the UpdatePath against the GroupContext before the Commit
     // (mls-extensions-11 §5; decisions mimid-krmn.7,
@@ -3924,6 +3959,75 @@ pub(crate) fn check_credential(leaf: &LeafNode) -> Result<(), SharedError> {
         .map_err(SharedError::X509)
 }
 
+/// RFC 9420 §12.2 and §12.4.3.2 for an external Commit: its one Remove,
+/// if any, must remove an old leaf of the joiner, and the UpdatePath
+/// LeafNode must meet the same criteria as an Update's LeafNode for the
+/// removed leaf: the same member identity, the same credential type, the
+/// `x509` successor rules (decision mimid-1wgh.192) and the `did_webvh`
+/// ones (decision mimid-1wgh.4.81.15). `code_points` are the `did_webvh`
+/// code points the caller enforces.
+///
+/// OpenMLS already refuses more than one inline Remove
+/// (`ExternalCommitValidationError::MultipleExternalInitProposals`), and
+/// refuses Remove proposals by reference; the count here states the
+/// RFC's rule where an application must (RFC 9420 §12.4.3.2).
+pub(crate) fn check_external_commit(
+    staged: &StagedCommit,
+    current: &PublicGroup,
+    code_points: Option<mls_didwebvh::CodePoints>,
+) -> Result<(), SharedError> {
+    // RFC 9420 §12.4.3.2: an external Commit has a path.
+    let Some(path_leaf) = staged.update_path_leaf_node() else {
+        return Ok(());
+    };
+    let mut removes = staged.remove_proposals();
+    let Some(remove) = removes.next() else {
+        return Ok(());
+    };
+    if removes.next().is_some() {
+        return Err(SharedError::InvalidExternalCommit(
+            "more than one Remove proposal",
+        ));
+    }
+    let removed = remove.remove_proposal().removed();
+    let Some(old) = current.leaf(removed) else {
+        return Err(SharedError::InvalidExternalCommit(
+            "the Remove names a blank leaf",
+        ));
+    };
+    if !is_joiners_old_leaf(code_points, path_leaf, old) {
+        return Err(SharedError::InvalidExternalCommit(
+            "the Remove is not of the joiner's old leaf",
+        ));
+    }
+    check_credential_successor(old, path_leaf)
+}
+
+/// Whether `removed` is an old leaf of the member whose new leaf is
+/// `path`: the same MIMI user URI (BasicCredential identity, x509 user URI
+/// or `did_webvh` user URI), or, for a `did_webvh` log with no user URI,
+/// the same SCID.
+fn is_joiners_old_leaf(
+    code_points: Option<mls_didwebvh::CodePoints>,
+    path: &LeafNode,
+    removed: &LeafNode,
+) -> bool {
+    let path_identity = member_identity(code_points, path.credential());
+    let removed_identity = member_identity(code_points, removed.credential());
+    if !path_identity.is_empty() && path_identity == removed_identity {
+        return true;
+    }
+    if let Some(code_points) = code_points
+        && let (Some(path_scid), Some(removed_scid)) = (
+            didwebvh::scid_of(code_points, path.credential()),
+            didwebvh::scid_of(code_points, removed.credential()),
+        )
+    {
+        return path_scid == removed_scid;
+    }
+    false
+}
+
 /// RFC 9420 §5.3.1: `new`, an Update or UpdatePath leaf, is a valid
 /// successor of `old`, the leaf it replaces, where either is `x509`
 /// (decision mimid-1wgh.192).
@@ -4063,5 +4167,66 @@ mod forget {
             let mut stored = StoredEpochSecrets(serde_json::json!({}));
             assert!(overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod external_commit_tests {
+    use super::*;
+    use crate::{KeyPackageKind, Store};
+
+    fn no_components(
+        component_id: u16,
+        _current: Option<&[u8]>,
+        _op: ComponentOp<'_>,
+    ) -> Result<Option<Vec<u8>>, ErrorSource> {
+        Err(format!("unexpected AppDataUpdate for {component_id:#06x}").into())
+    }
+
+    /// RFC 9420 §12.4.3.2: an external Commit's list holds at most one
+    /// Remove. OpenMLS rejects two inline Removes before it stages an
+    /// external Commit, so the shared check is exercised on a staged
+    /// Commit with two Removes, as an external Commit's list would reach
+    /// it.
+    #[test]
+    fn a_staged_commit_with_two_removes_is_refused() {
+        let alice =
+            Identity::generate(b"alice", Store::open_in_memory().expect("store")).expect("alice");
+        let bob = Identity::generate(b"bob", Store::open_in_memory().expect("store")).expect("bob");
+        let carol =
+            Identity::generate(b"carol", Store::open_in_memory().expect("store")).expect("carol");
+        let mut alice_group = Member::create(&alice, b"room", &[], &[]).expect("create");
+        let bob_kp = bob.key_package(KeyPackageKind::OneTime).expect("bob kp");
+        let carol_kp = carol
+            .key_package(KeyPackageKind::OneTime)
+            .expect("carol kp");
+        alice_group
+            .commit(&alice, &[&bob_kp, &carol_kp], &[], &[], no_components)
+            .expect("add bob and carol");
+        alice_group.merge_pending_commit(&alice).expect("merge");
+        let bob_leaf = alice_group
+            .members()
+            .into_iter()
+            .find(|(_, identity)| identity == b"bob")
+            .map(|(index, _)| index)
+            .expect("bob's leaf");
+        let carol_leaf = alice_group
+            .members()
+            .into_iter()
+            .find(|(_, identity)| identity == b"carol")
+            .map(|(index, _)| index)
+            .expect("carol's leaf");
+        alice_group
+            .commit(&alice, &[], &[bob_leaf, carol_leaf], &[], no_components)
+            .expect("remove both");
+        let staged = alice_group
+            .group
+            .pending_commit()
+            .expect("the Commit is pending");
+        let refused = check_staged_leaves(staged, alice_group.group.public_group(), None);
+        assert!(
+            refused.is_err(),
+            "a staged Commit with two Removes must be refused"
+        );
     }
 }

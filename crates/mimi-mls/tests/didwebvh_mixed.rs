@@ -14,14 +14,28 @@
 
 #![forbid(unsafe_code)]
 
-use mimi_mls::didwebvh::mimi_user_uri;
-use mimi_mls::member::{ComponentOp, Incoming, Member};
+use std::convert::Infallible;
+
+use mimi_mls::didwebvh::{DidWebvhError, mimi_user_uri};
+use mimi_mls::member::{ComponentOp, Incoming, Member, MemberError};
 use mimi_mls::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
 use mimi_mls::mls_didwebvh::{CodePoints, PublicKey};
-use mimi_mls::observer::{Observed, Observer, ObserverStart, ProposalKind};
+use mimi_mls::observer::{Observed, Observer, ObserverError, ObserverStart, ProposalKind};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{KeyPackage, RequiredCapabilities};
 use mimi_mls::{ErrorSource, Identity, KeyPackageKind, Store};
+use mls_rs::client_builder::MlsConfig;
+use mls_rs::extension::ExtensionType;
+use mls_rs::group::ExportedTree;
+use mls_rs::identity::basic::BasicCredential;
+use mls_rs::identity::{CredentialType, SigningIdentity};
+use mls_rs::time::MlsTime;
+use mls_rs::{
+    CipherSuite, CipherSuiteProvider, Client, CryptoProvider, Extension, ExtensionList,
+    IdentityProvider, MlsMessage,
+};
+use mls_rs_core::identity::MemberValidationContext;
+use mls_rs_crypto_rustcrypto::RustCryptoProvider;
 
 const CP: CodePoints = CodePoints::DEFAULT;
 const ALICE: &str = "mimi://example.com/u/alice";
@@ -468,5 +482,160 @@ fn leaves_read_the_user_scid_and_did_of_each_leaf() {
                 Some(log.verified().head_did().to_owned()),
             ),
         ]
+    );
+}
+
+/// RFC 9420 §17.1: ciphersuite 0x0001.
+const SUITE_1: CipherSuite = CipherSuite::CURVE25519_AES128;
+
+/// mls-extensions-11 §7.1.1: app_data_dictionary extension type.
+const APP_DATA_DICTIONARY: ExtensionType = ExtensionType::new(0x0006);
+
+/// mls-extensions-11 §4.6 AppDataDictionary for the mls-rs LeafNode:
+/// its `app_components` list names the record component.
+const LEAF_LISTS_HEADS: [u8; 7] = [
+    0x06, // ComponentData component_data<V>: 6 bytes
+    0x00, 0x01, // component_id = app_components
+    0x03, // opaque data<V>: 3 bytes
+    0x02, //   ComponentsList.component_ids<V>: 2 bytes
+    0xf0, 0x13, //   did_webvh_heads
+];
+
+/// An mls-rs identity provider that accepts every successor, so that the
+/// independent implementation builds and signs an external Commit whose
+/// Remove targets a leaf of another user. mimi-mls must refuse it (RFC
+/// 9420 §12.4.3.2), however the room policy rates the joiner.
+#[derive(Clone, Debug)]
+struct Permissive;
+
+impl IdentityProvider for Permissive {
+    type Error = Infallible;
+
+    fn validate_member(
+        &self,
+        _signing_identity: &SigningIdentity,
+        _timestamp: Option<MlsTime>,
+        _context: MemberValidationContext<'_>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn validate_external_sender(
+        &self,
+        _signing_identity: &SigningIdentity,
+        _timestamp: Option<MlsTime>,
+        _extensions: Option<&ExtensionList>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn identity(
+        &self,
+        signing_identity: &SigningIdentity,
+        _extensions: &ExtensionList,
+    ) -> Result<Vec<u8>, Self::Error> {
+        Ok(signing_identity.signature_key.as_bytes().to_vec())
+    }
+
+    fn valid_successor(
+        &self,
+        _predecessor: &SigningIdentity,
+        _successor: &SigningIdentity,
+        _extensions: &ExtensionList,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    fn supported_types(&self) -> Vec<CredentialType> {
+        vec![
+            CredentialType::BASIC,
+            CredentialType::new(CP.credential_type()),
+        ]
+    }
+}
+
+fn permissive_client(name: &[u8]) -> Client<impl MlsConfig + use<>> {
+    let crypto = RustCryptoProvider::default();
+    let suite = crypto.cipher_suite_provider(SUITE_1).expect("suite 1");
+    let (secret, public) = suite.signature_key_generate().expect("key");
+    let signing_identity = SigningIdentity::new(
+        BasicCredential::new(name.to_vec()).into_credential(),
+        public,
+    );
+    Client::builder()
+        .identity_provider(Permissive)
+        .crypto_provider(crypto)
+        .extension_type(APP_DATA_DICTIONARY)
+        .signing_identity(signing_identity, secret, SUITE_1)
+        .build()
+}
+
+/// RFC 9420 §12.4.3.2 and decision mimid-1wgh.4.81.15: an external resync
+/// may not replace a `did_webvh` leaf by a BasicCredential of the same user
+/// URI. mls-rs builds and signs the Commit; mimi-mls refuses it as a
+/// Member and as an Observer.
+#[test]
+fn an_external_resync_from_did_webvh_to_basic_is_not_a_successor() {
+    let mut bob = device(BOB);
+    bob.support_did_webvh(CP);
+    let mut alice_d1 = device(b"unset");
+    let log = alice_log(&[key(&alice_d1)]);
+    alice_d1
+        .set_did_webvh_credential(CP, log.credential().expect("credential"))
+        .expect("d1");
+
+    let mut b = Member::create(&bob, b"room", &[], &[]).expect("create");
+    let alice_kp = alice_d1
+        .key_package(KeyPackageKind::OneTime)
+        .expect("alice KeyPackage");
+    let bundle = b
+        .commit(&bob, &[&alice_kp], &[], &[], no_components)
+        .expect("add alice");
+    b.merge_pending_commit(&bob).expect("merge");
+    let tree = b.ratchet_tree().expect("tree");
+    let group_info = bundle.group_info;
+    assert_eq!(
+        b.members(),
+        vec![(0, BOB.to_vec()), (1, ALICE.as_bytes().to_vec())]
+    );
+
+    // A BasicCredential naming Alice's user URI, removing her did_webvh
+    // leaf 1. mls-rs signs this valid external Commit.
+    let mut leaf_extensions = ExtensionList::new();
+    leaf_extensions.set(Extension::new(
+        APP_DATA_DICTIONARY,
+        LEAF_LISTS_HEADS.to_vec(),
+    ));
+    let joiner = permissive_client(ALICE.as_bytes());
+    let (_, commit) = joiner
+        .external_commit_builder()
+        .expect("builder")
+        .with_removal(1)
+        .with_leaf_node_extensions(leaf_extensions)
+        .with_tree_data(ExportedTree::from_bytes(&tree).expect("tree").into_owned())
+        .build(MlsMessage::from_bytes(&group_info).expect("GroupInfo"))
+        .expect("external Commit");
+    let commit = commit.to_bytes().expect("encode");
+
+    let refused = b.process(&bob, &commit, no_components);
+    assert!(
+        matches!(
+            refused,
+            Err(MemberError::DidWebvh(DidWebvhError::NotASuccessor))
+        ),
+        "{refused:?}"
+    );
+
+    let hub_store = Store::open_in_memory().expect("store");
+    let ObserverStart { mut observer, .. } =
+        Observer::from_group_info(&hub_store, &group_info, Some(&tree)).expect("observer");
+    observer.enforce_did_webvh(CP).expect("the rules");
+    let refused = observer.process(&hub_store, &commit, no_components);
+    assert!(
+        matches!(
+            refused,
+            Err(ObserverError::DidWebvh(DidWebvhError::NotASuccessor))
+        ),
+        "{refused:?}"
     );
 }

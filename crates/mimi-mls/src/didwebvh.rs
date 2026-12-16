@@ -10,8 +10,9 @@
 //!   a Welcome's or GroupInfo's tree) with a `did_webvh` credential has its
 //!   log verified and bound to its `signature_key` (§Log Verification,
 //!   §Binding to the LeafNode);
-//! - an Update or UpdatePath leaf that replaces a `did_webvh` leaf must be a
-//!   valid successor (§Successor Credentials);
+//! - an Update, UpdatePath or external-Commit path leaf that replaces a
+//!   `did_webvh` leaf must be a valid successor (§Successor Credentials;
+//!   RFC 9420 §12.4.3.2);
 //! - every Commit is checked against the tree and GroupContext it leads to
 //!   (§Group Consistency Rules), and a joiner checks what it receives;
 //! - the `did_webvh_heads` record is never removed once present, the
@@ -332,7 +333,9 @@ pub(crate) struct ResultingLeaf<'a> {
 
 /// The leaves of the epoch `staged` leads to, from `current` (the group
 /// before it) and the Commit's proposals and UpdatePath. `committer` is the
-/// committer's leaf, `None` for an external Commit.
+/// committer's leaf, `None` for an external Commit. An external Commit's
+/// Remove is the old leaf its UpdatePath leaf replaces (RFC 9420
+/// §12.4.3.2).
 pub(crate) fn resulting_leaves<'a>(
     staged: &'a StagedCommit,
     current: &'a PublicGroup,
@@ -354,6 +357,11 @@ pub(crate) fn resulting_leaves<'a>(
         })
         .collect();
     let mut added = Vec::new();
+    // RFC 9420 §12.4.3.2: an external Commit's Remove removes an old
+    // version of the joiner, and its UpdatePath leaf replaces that leaf.
+    // `committer` is None for an external Commit, so remember the removed
+    // leaf here for the path leaf below.
+    let mut external_removed = None;
     for queued in staged.queued_proposals() {
         let sender = match queued.sender() {
             openmls::prelude::Sender::Member(index) => Some(*index),
@@ -362,6 +370,9 @@ pub(crate) fn resulting_leaves<'a>(
         match queued.proposal() {
             Proposal::Remove(remove) => {
                 leaves.remove(&remove.removed());
+                if committer.is_none() {
+                    external_removed.get_or_insert(remove.removed());
+                }
             }
             Proposal::SelfRemove => {
                 if let Some(index) = sender {
@@ -396,7 +407,7 @@ pub(crate) fn resulting_leaves<'a>(
             None => added.push(ResultingLeaf {
                 leaf: path_leaf,
                 index: None,
-                replaces: None,
+                replaces: external_removed.and_then(|index| current.leaf(index)),
                 changed: true,
             }),
         }

@@ -11,6 +11,7 @@
 //!
 //! Every rejected join must leave the identity's [`Store`] file unchanged.
 
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 use mimi_mls::member::{ComponentOp, ExternalJoin, Member, MemberError, Sender};
@@ -19,13 +20,16 @@ use mimi_mls::{ErrorSource, Identity, Store};
 use mls_rs::client_builder::MlsConfig;
 use mls_rs::extension::ExtensionType;
 use mls_rs::group::ReceivedMessage;
+use mls_rs::identity::CredentialType;
 use mls_rs::identity::SigningIdentity;
 use mls_rs::identity::basic::{BasicCredential, BasicIdentityProvider};
 use mls_rs::mls_rs_codec::MlsEncode;
+use mls_rs::time::MlsTime;
 use mls_rs::{
     CipherSuite, CipherSuiteProvider, Client, CryptoProvider, Extension, ExtensionList, Group,
-    MlsMessage,
+    IdentityProvider, MlsMessage,
 };
+use mls_rs_core::identity::MemberValidationContext;
 use mls_rs_crypto_rustcrypto::RustCryptoProvider;
 use openmls_sqlite_storage::Connection;
 
@@ -845,4 +849,177 @@ fn a_joiner_cannot_change_the_built_in_components() {
         );
     }
     assert_eq!(store_bytes(&carol_path), before, "nothing stored");
+}
+
+/// An mls-rs identity provider that accepts every successor, so that the
+/// independent implementation builds and signs an external Commit whose
+/// Remove targets another user's client, as a room-policy `canKick` would
+/// let a joiner do. RFC 9420 §12.4.3.2 still forbids it; mimi-mls must
+/// refuse it in both of its roles.
+#[derive(Clone, Debug)]
+struct Permissive;
+
+impl IdentityProvider for Permissive {
+    type Error = Infallible;
+
+    fn validate_member(
+        &self,
+        _signing_identity: &SigningIdentity,
+        _timestamp: Option<MlsTime>,
+        _context: MemberValidationContext<'_>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn validate_external_sender(
+        &self,
+        _signing_identity: &SigningIdentity,
+        _timestamp: Option<MlsTime>,
+        _extensions: Option<&ExtensionList>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn identity(
+        &self,
+        signing_identity: &SigningIdentity,
+        _extensions: &ExtensionList,
+    ) -> Result<Vec<u8>, Self::Error> {
+        Ok(signing_identity.signature_key.as_bytes().to_vec())
+    }
+
+    fn valid_successor(
+        &self,
+        _predecessor: &SigningIdentity,
+        _successor: &SigningIdentity,
+        _extensions: &ExtensionList,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    fn supported_types(&self) -> Vec<CredentialType> {
+        vec![CredentialType::BASIC, CredentialType::X509]
+    }
+}
+
+fn permissive_client(name: &[u8]) -> Client<impl MlsConfig + use<>> {
+    let crypto = RustCryptoProvider::default();
+    let provider = crypto.cipher_suite_provider(SUITE_1).expect("suite");
+    let (secret, public) = provider.signature_key_generate().expect("key");
+    let signing_identity = SigningIdentity::new(
+        BasicCredential::new(name.to_vec()).into_credential(),
+        public,
+    );
+    Client::builder()
+        .identity_provider(Permissive)
+        .crypto_provider(crypto)
+        .signing_identity(signing_identity, secret, SUITE_1)
+        .build()
+}
+
+/// RFC 9420 §12.4.3.2: an external Commit may remove only an old version
+/// of the joiner. A joiner that room policy would let kick another user
+/// (`canKick`) may not do it in its external Commit: the remove is signed
+/// by mls-rs, and both a Member and an Observer refuse it.
+#[test]
+fn an_external_commit_removing_another_users_client_is_refused() {
+    let (mut bob, _dave, _) = mls_rs_pair(SUITE_1, None);
+    let carol =
+        Identity::generate(b"carol", Store::open_in_memory().expect("store")).expect("carol");
+    let tree = bob.export_tree().to_bytes().expect("tree");
+    let from_bob = group_info(&bob, true, true);
+    let ExternalJoin {
+        member: mut carol_member,
+        commit_bundle,
+        ..
+    } = Member::join_external(&carol, &from_bob, Some(&tree)).expect("carol joins");
+    assert_eq!(
+        mls_rs_accepts_commit(&mut bob, &commit_bundle.commit),
+        Vec::<u8>::new(),
+        "bob accepts carol"
+    );
+    let from_bob = group_info(&bob, true, true);
+    let tree = bob.export_tree().to_bytes().expect("tree");
+
+    // mallory joins and removes bob's leaf 0, not an old leaf of her own.
+    let mallory = permissive_client(b"mallory");
+    let (_, commit) = mallory
+        .external_commit_builder()
+        .expect("builder")
+        .with_removal(0)
+        .build(MlsMessage::from_bytes(&from_bob).expect("GroupInfo"))
+        .expect("external Commit");
+    let commit = commit.to_bytes().expect("encode");
+
+    let refused = carol_member.process(&carol, &commit, no_components);
+    assert!(
+        refused.is_err(),
+        "the Member accepted the Remove: {refused:?}"
+    );
+
+    let store = Store::open_in_memory().expect("store");
+    let ObserverStart { mut observer, .. } =
+        Observer::from_group_info(&store, &from_bob, Some(&tree)).expect("observer");
+    let refused = observer.process(&store, &commit, no_components);
+    assert!(
+        refused.is_err(),
+        "the Observer accepted the Remove: {refused:?}"
+    );
+}
+
+/// RFC 9420 §12.4.3.2, decision mimid-1wgh.4.55: a resync that removes
+/// only the joiner's own old leaf remains valid. A mimi-mls Member and an
+/// Observer both accept it.
+#[test]
+fn a_resync_removing_only_the_joiners_old_leaf_is_accepted() {
+    let alice =
+        Identity::generate(b"alice", Store::open_in_memory().expect("store")).expect("alice");
+    let bob = Identity::generate(b"bob", Store::open_in_memory().expect("store")).expect("bob");
+    let mut alice_group = Member::create(&alice, b"resync-room", &[], &[]).expect("create");
+    let bob_kp = bob
+        .key_package(mimi_mls::KeyPackageKind::OneTime)
+        .expect("kp");
+    let bundle = alice_group
+        .commit(&alice, &[&bob_kp], &[], &[], no_components)
+        .expect("add bob");
+    alice_group.merge_pending_commit(&alice).expect("merge");
+    let tree = alice_group.ratchet_tree().expect("tree");
+    let mut bob_group = Member::join_welcome(&bob, &bundle.welcome.expect("Welcome"), Some(&tree))
+        .expect("bob joins")
+        .member;
+
+    // An empty Commit gives both members a GroupInfo with external_pub at
+    // the epoch before the resync.
+    let bundle = alice_group
+        .commit(&alice, &[], &[], &[], no_components)
+        .expect("empty Commit");
+    alice_group.merge_pending_commit(&alice).expect("merge");
+    let incoming = bob_group
+        .process(&bob, &bundle.commit, no_components)
+        .expect("bob processes");
+    assert!(
+        matches!(incoming, mimi_mls::member::Incoming::Commit(_)),
+        "{incoming:?}"
+    );
+    let group_info = bundle.group_info;
+    let tree = alice_group.ratchet_tree().expect("tree");
+    let bob_leaf = bob_group.own_leaf_index();
+
+    // Bob loses his state and joins again with the same signature key.
+    bob_group.delete(&bob).expect("delete the old state");
+    let rejoined = Member::join_external(&bob, &group_info, Some(&tree)).expect("resync");
+    assert_eq!(rejoined.resync_removed, Some(bob_leaf));
+
+    let incoming = alice_group
+        .process(&alice, &rejoined.commit_bundle.commit, no_components)
+        .expect("alice accepts the resync");
+    assert!(matches!(incoming, mimi_mls::member::Incoming::Commit(_)));
+
+    let store = Store::open_in_memory().expect("store");
+    let ObserverStart { mut observer, .. } =
+        Observer::from_group_info(&store, &group_info, Some(&tree)).expect("observer");
+    let observed = observer
+        .process(&store, &rejoined.commit_bundle.commit, no_components)
+        .expect("the observer accepts the resync");
+    assert!(matches!(observed, Observed::Commit(_)));
 }
