@@ -5972,10 +5972,13 @@ impl Agent {
     /// refusal. An error reaching the server leaves the message in the
     /// outbox: the next [`Agent::receive`] sends the same bytes again, and
     /// the message then arrives through the journal. While an earlier
-    /// outbox entry of `room` waits, the message is not sent but kept
-    /// behind it, [`AgentError::Queued`] with
-    /// [`AgentError::HeldBehind`], and goes when it does (decision
-    /// mimid-1wgh.349; bead mimid-hehk.314).
+    /// outbox entry of `room` waits, or the provider's `retryAfter` holds
+    /// it, the message is not sent but kept behind that entry as
+    /// plaintext, [`AgentError::Queued`] with
+    /// [`AgentError::HeldBehind`]. The sync that sends the earlier entry
+    /// encrypts it then, in the epoch an accepted Commit among those
+    /// entries has made, and sends it (decision mimid-1wgh.349; beads
+    /// mimid-hehk.314, mimid-hehk.185).
     pub async fn send_content(
         &mut self,
         room: &str,
@@ -6022,11 +6025,46 @@ impl Agent {
         // (self-room.md §7.2; decisions mimid-1wgh.236, mimid-1wgh.254
         // item 4). Set on the group,
         // where it stays; a no-op once set.
-        let padding = if self.is_self_room(room).unwrap_or(false) {
-            crate::self_room::SELF_STATE_PAD_BUCKET
-        } else {
-            0
-        };
+        let padding = self.message_padding(room);
+        // The user's order holds within a room: a message made while an
+        // earlier outbox entry of its room waits, or while the provider
+        // asked for the room's requests later, is kept as plaintext
+        // behind that entry and is not sent now. It is encrypted when its
+        // turn comes, in the epoch an accepted Commit of that entry has
+        // made by then, so it cannot go out in the epoch before it
+        // (decision mimid-1wgh.349; beads mimid-hehk.314,
+        // mimid-hehk.185). The sync that sends the earlier entry sends
+        // it next.
+        if self.fresh_send_held(room)? {
+            let turn = self.turn().await;
+            self.in_transaction(|agent| {
+                if !agent.members.contains_key(room) {
+                    return Err(AgentError::NoSuchRoom(room.to_owned()));
+                }
+                let entry = outbox::insert(
+                    agent.db(),
+                    room,
+                    outbox::Kind::Message,
+                    &[],
+                    Some(&bytes),
+                    &[],
+                    None,
+                )
+                .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
+                if silent {
+                    outbox::mark_silent(agent.db(), entry)
+                        .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
+                }
+                Ok(entry)
+            })?;
+            drop(turn);
+            return Err(AgentError::Queued {
+                message_id,
+                cause: Box::new(AgentError::HeldBehind {
+                    room: room.to_owned(),
+                }),
+            });
+        }
         // One transaction: the ratchet generation the encryption uses, the
         // message's digest and its outbox entry (module outbox).
         //
@@ -6039,52 +6077,11 @@ impl Agent {
         let staged = tracing::debug_span!("mls_encrypt_and_stage").entered();
         let timed = crate::latency::MLS_ENCRYPT.start();
         let (message, entry) = self.in_transaction(|agent| {
-            let member = agent
-                .members
-                .get_mut(room)
-                .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
-            member
-                .set_padding(&agent.identity, padding)
-                .map_err(|e| AgentError::mls("setting the padding", e))?;
-            let safe_aad = frank_aad_items(member, &content.salt, &bytes);
-            let ciphertext = member
-                .send(&agent.identity, &bytes, &safe_aad)
-                .map_err(|e| AgentError::mls("encrypting", e))?;
-            let message = MLSMessage::tls_deserialize_exact(&ciphertext[..])
-                .map_err(|e| AgentError::tls("own message", e))?;
-            agent.provider.remember_sent(&message);
-            agent.state.sent = agent.provider.sent_digests();
-            let entry = outbox::insert(
-                agent.db(),
-                room,
-                outbox::Kind::Message,
-                &ciphertext,
-                Some(&bytes),
-                &[],
-                None,
-            )
-            .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
-            if silent {
-                outbox::mark_silent(agent.db(), entry)
-                    .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
-            }
-            Ok((message, entry))
+            agent.encrypt_and_stage(room, &bytes, &content.salt, padding, silent)
         })?;
         drop(timed);
         drop(staged);
         drop(turn);
-        // The user's order holds within a room: behind a held entry of
-        // its room the message waits in the outbox, and the sync that
-        // sends that entry sends it next (decision mimid-1wgh.349; bead
-        // mimid-hehk.314).
-        if self.held_behind(room, entry)? {
-            return Err(AgentError::Queued {
-                message_id,
-                cause: Box::new(AgentError::HeldBehind {
-                    room: room.to_owned(),
-                }),
-            });
-        }
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::BeforeSend)?;
         let submit = tracing::debug_span!("provider_submit");
@@ -8235,6 +8232,120 @@ impl Agent {
         self.send_update(&entry, what, false).await
     }
 
+    /// The padding of a message sent in `room`: the self room's messages
+    /// are padded, and no other room's (self-room.md §7.2; decisions
+    /// mimid-1wgh.236, mimid-1wgh.254 item 4). Set on the group, where it
+    /// stays; a no-op once set.
+    fn message_padding(&self, room: &str) -> usize {
+        if self.is_self_room(room).unwrap_or(false) {
+            crate::self_room::SELF_STATE_PAD_BUCKET
+        } else {
+            0
+        }
+    }
+
+    /// Whether a fresh send in `room` must wait behind what the room
+    /// already has: an outbox entry, or the not-before a `rateLimited`
+    /// with `retryAfter` left (decision mimid-1wgh.349; beads
+    /// mimid-hehk.314, mimid-hehk.185). The caller writes the message
+    /// behind it as plaintext, and the sync that sends the earlier entry
+    /// encrypts and sends it then.
+    fn fresh_send_held(&self, room: &str) -> Result<bool, AgentError> {
+        if self.retry_after_holds(room) {
+            return Ok(true);
+        }
+        Ok(outbox::summary(self.db())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .iter()
+            .any(|(_, r, _)| r == room))
+    }
+
+    /// Whether `room`'s entries may not be sent yet because the provider
+    /// answered `rateLimited` with a `retryAfter` the stream did not wait
+    /// out (binary-live-stream.md §5.6; bead mimid-xqh1).
+    fn retry_after_holds(&self, room: &str) -> bool {
+        let now = self.now();
+        self.outbox_not_before
+            .get(room)
+            .is_some_and(|not_before| *not_before > now)
+    }
+
+    /// Encrypts `bytes`, records its digest and writes its outbox entry,
+    /// in the caller's transaction: the direct send path. Returns the
+    /// MLSMessage to send and the entry.
+    fn encrypt_and_stage(
+        &mut self,
+        room: &str,
+        bytes: &[u8],
+        salt: &[u8; 16],
+        padding: usize,
+        silent: bool,
+    ) -> Result<(MLSMessage, i64), AgentError> {
+        let member = self
+            .members
+            .get_mut(room)
+            .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
+        member
+            .set_padding(&self.identity, padding)
+            .map_err(|e| AgentError::mls("setting the padding", e))?;
+        let safe_aad = frank_aad_items(member, salt, bytes);
+        let ciphertext = member
+            .send(&self.identity, bytes, &safe_aad)
+            .map_err(|e| AgentError::mls("encrypting", e))?;
+        let message = MLSMessage::tls_deserialize_exact(&ciphertext[..])
+            .map_err(|e| AgentError::tls("own message", e))?;
+        self.provider.remember_sent(&message);
+        self.state.sent = self.provider.sent_digests();
+        let entry = outbox::insert(
+            self.db(),
+            room,
+            outbox::Kind::Message,
+            &ciphertext,
+            Some(bytes),
+            &[],
+            None,
+        )
+        .map_err(|e| self.dir.database_error("writing the outbox", e))?;
+        if silent {
+            outbox::mark_silent(self.db(), entry)
+                .map_err(|e| self.dir.database_error("writing the outbox", e))?;
+        }
+        Ok((message, entry))
+    }
+
+    /// Encrypts deferred outbox entry `entry`, whose plaintext was kept
+    /// when it was made behind an earlier entry of its room (bead
+    /// mimid-hehk.185), and writes the bytes to send, in the caller's
+    /// transaction. The earlier entry may have been an accepted Commit:
+    /// this is the first encryption of these bytes, so it uses the epoch
+    /// that Commit made, and no ratchet generation is used twice.
+    fn encrypt_deferred(&mut self, entry: &outbox::Pending) -> Result<MLSMessage, AgentError> {
+        let content = entry.content.as_deref().ok_or_else(|| {
+            AgentError::Invalid(format!("outbox entry {} has no content", entry.id))
+        })?;
+        let decoded = MimiContent::decode(content)
+            .map_err(|e| AgentError::encoding("decoding a queued message", e))?;
+        let padding = self.message_padding(&entry.room);
+        let member = self
+            .members
+            .get_mut(&entry.room)
+            .ok_or_else(|| AgentError::NoSuchRoom(entry.room.clone()))?;
+        member
+            .set_padding(&self.identity, padding)
+            .map_err(|e| AgentError::mls("setting the padding", e))?;
+        let safe_aad = frank_aad_items(member, &decoded.salt, content);
+        let ciphertext = member
+            .send(&self.identity, content, &safe_aad)
+            .map_err(|e| AgentError::mls("encrypting", e))?;
+        let message = MLSMessage::tls_deserialize_exact(&ciphertext[..])
+            .map_err(|e| AgentError::tls("own message", e))?;
+        self.provider.remember_sent(&message);
+        self.state.sent = self.provider.sent_digests();
+        outbox::set_wire(self.db(), entry.id, &ciphertext)
+            .map_err(|e| self.dir.database_error("writing the outbox", e))?;
+        Ok(message)
+    }
+
     /// Whether an outbox entry of `room` older than entry `id` waits: a
     /// send made now then stays in the outbox behind it, and the sync
     /// that sends the older one sends it after, so peers see a room's
@@ -8358,9 +8469,12 @@ impl Agent {
                 })
                 .await;
         };
-        // A fresh request waits behind a held entry of its room, as a
-        // message does (decision mimid-1wgh.349; bead mimid-hehk.314).
-        if !again && self.held_behind(&entry.room, entry.id)? {
+        // A fresh request waits behind a held entry of its room, or the
+        // not-before of a `retryAfter`, as a message does (decision
+        // mimid-1wgh.349; beads mimid-hehk.314, mimid-hehk.185).
+        if !again
+            && (self.held_behind(&entry.room, entry.id)? || self.retry_after_holds(&entry.room))
+        {
             return Err(AgentError::UpdateQueued {
                 what: format!("{what} in {}", entry.room),
                 cause: Box::new(AgentError::HeldBehind {
@@ -8588,12 +8702,68 @@ impl Agent {
             }
             let kept = match entry.kind {
                 outbox::Kind::Message => {
-                    let Ok(message) = MLSMessage::tls_deserialize_exact(&entry.wire[..]) else {
-                        self.transaction(|agent| {
-                            agent.give_up(id, &entry.room, "it does not decode")
-                        })
-                        .await?;
-                        continue;
+                    // A message made behind an earlier entry of its
+                    // room was not encrypted then: an accepted Commit
+                    // among those entries makes the epoch it must use.
+                    // Encrypt it now, at its turn, and keep the bytes:
+                    // they were never sent, so this cannot use a ratchet
+                    // generation twice (bead mimid-hehk.185).
+                    let message = if entry.is_deferred() {
+                        if entry.content.is_none() {
+                            self.transaction(|agent| {
+                                agent.give_up_deferred(&entry, "it has no plaintext")
+                            })
+                            .await?;
+                            continue;
+                        }
+                        match self
+                            .transaction(|agent| agent.encrypt_deferred(&entry))
+                            .await
+                        {
+                            Ok(message) => message,
+                            // Its room is gone, or its kept plaintext is
+                            // not the content this agent encoded: sending
+                            // it again cannot help.
+                            Err(AgentError::NoSuchRoom(_)) => {
+                                self.transaction(|agent| {
+                                    agent.give_up_deferred(&entry, "its room is gone")
+                                })
+                                .await?;
+                                continue;
+                            }
+                            Err(AgentError::Encoding { .. } | AgentError::Invalid(_)) => {
+                                self.transaction(|agent| {
+                                    agent.give_up_deferred(&entry, "it cannot be encrypted")
+                                })
+                                .await?;
+                                continue;
+                            }
+                            // The group cannot encrypt now, as with
+                            // proposals of this device still waiting to
+                            // be committed: keep the entry, and hold its
+                            // room, for a later sync. The message may
+                            // still go, in the epoch that Commit makes.
+                            Err(AgentError::Mls { .. }) => {
+                                tracing::warn!(
+                                    name: "agent_outbox_held",
+                                    room_id = entry.room,
+                                    "a queued message cannot be encrypted yet; it and the room's \
+                                     later ones wait for the next sync"
+                                );
+                                held.insert(entry.room.clone());
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        let Ok(message) = MLSMessage::tls_deserialize_exact(&entry.wire[..]) else {
+                            self.transaction(|agent| {
+                                agent.give_up(id, &entry.room, "it does not decode")
+                            })
+                            .await?;
+                            continue;
+                        };
+                        message
                     };
                     let silent = outbox::is_silent(self.db(), id)
                         .map_err(|e| self.dir.database_error("reading the outbox", e))?;
@@ -9135,6 +9305,23 @@ impl Agent {
             description: format!("a message or Commit this device sent is given up: {why}"),
         }]);
         self.drop_outbox(entry)
+    }
+
+    /// Inside a transaction: gives up a message that was queued behind
+    /// an earlier entry (bead mimid-hehk.185), first telling a caller
+    /// that recorded it as queued that it will not be sent. The message
+    /// ID is computed from the plaintext kept with the entry, as
+    /// [`Agent::finish_outbox`] does for one the hub refused.
+    fn give_up_deferred(&mut self, entry: &outbox::Pending, why: &str) -> Result<(), AgentError> {
+        if let Some(content) = &entry.content
+            && let Ok(message) = received(content, &self.me, &entry.room, 0)
+        {
+            self.deliver(vec![Event::Unsent {
+                room: entry.room.clone(),
+                message_id: message.message_id,
+            }]);
+        }
+        self.give_up(entry.id, &entry.room, why)
     }
 
     /// Removes outbox entry `entry`.

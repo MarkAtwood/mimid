@@ -39,10 +39,16 @@
 //! is written behind that entry and not sent then (the caller is told it
 //! is queued, [`crate::AgentError::HeldBehind`]), and goes after it, so
 //! the room's peers see the user's actions in the order made (decision
-//! mimid-1wgh.349 as amended for bead mimid-hehk.314). One the hub
-//! accepted that the agent then cannot end (the group refuses to merge
-//! it, or is gone) is given up, its room's group marked out of sync, and
-//! the sync goes on (bead mimid-hehk.130). A room whose
+//! mimid-1wgh.349 as amended for bead mimid-hehk.314). Such a message is
+//! not encrypted until its turn: its entry holds the plaintext
+//! (`content`) and no `wire`, and the sync that sends the earlier entry
+//! encrypts it then, in the epoch an accepted Commit has made by then
+//! (bead mimid-hehk.185). It has never been sent, so that encryption
+//! cannot use a ratchet generation twice; an entry with `wire` is one
+//! that may have been, and is sent again only with the same bytes. One
+//! the hub accepted that the agent then cannot end (the group refuses
+//! to merge it, or is gone) is given up, its room's group marked out of
+//! sync, and the sync goes on (bead mimid-hehk.130). A room whose
 //! entry was answered `rateLimited` with a `retryAfter` the stream did not
 //! wait out itself is held so until that has passed: its entries are not
 //! sent before (docs/design/binary-live-stream.md §5.6; bead mimid-xqh1).
@@ -69,6 +75,11 @@
 //!   position read up to stays before its Messages, so each sync opens a
 //!   new connection and reads again what followed, skipping what it
 //!   handled already.
+//! - A message queued behind an earlier entry of its room is encrypted
+//!   only when its turn comes, so its bytes are not fixed until then. If
+//!   the group cannot encrypt it yet (its own proposals wait for a
+//!   Commit, say), it holds its room, and the Messages of its Chat, until
+//!   a later sync can (bead mimid-hehk.185).
 //! - An accepted entry given up because the agent cannot end it leaves its
 //!   room out of sync until [`crate::Agent::resync`] rejoins it, though
 //!   the hub applied the change; nothing retries on its own (bead
@@ -164,15 +175,29 @@ pub(crate) struct Pending {
     /// What it sends.
     pub kind: Kind,
     /// The bytes sent: the MLSMessage of a message, the UpdateRequest of
-    /// a Commit, exactly as the first attempt sent them.
+    /// a Commit, exactly as the first attempt sent them. Empty only for a
+    /// message queued behind an earlier entry before it was encrypted
+    /// (bead mimid-hehk.185): its plaintext is `content`, and it is
+    /// encrypted, and these bytes written, when its turn comes.
     pub wire: Vec<u8>,
-    /// A message's mimi-content, as encrypted.
+    /// A message's mimi-content, as encrypted; for a deferred message,
+    /// the plaintext to encrypt when its turn comes.
     pub content: Option<Vec<u8>>,
     /// The users a Commit removes for lacking AppDataUpdate
     /// ([`crate::Event::RemovedWithoutAppDataUpdate`]).
     pub removed: Vec<String>,
     /// What to record once proposals or an external Commit are accepted.
     pub finish: Option<Finish>,
+}
+
+impl Pending {
+    /// Whether this is a message waiting to be encrypted at its turn:
+    /// one queued behind an earlier entry of its room (bead
+    /// mimid-hehk.185). Every other entry carries `wire`, the bytes to
+    /// send again.
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.kind == Kind::Message && self.wire.is_empty()
+    }
 }
 
 /// The table, part of the agent's schema ([`crate::SCHEMA_VERSION`] 5).
@@ -226,6 +251,20 @@ pub(crate) fn mark_silent(db: Db<'_>, id: i64) -> rusqlite::Result<()> {
     connection.execute(
         "UPDATE outbox SET silent = 1 WHERE user_id = ?1 AND id = ?2",
         params![user, id],
+    )?;
+    Ok(())
+}
+
+/// Records what a message queued behind an earlier entry of its room
+/// was encrypted to when its turn came (bead mimid-hehk.185): its
+/// `wire`, written in the transaction that encrypted it, before it is
+/// sent. An entry with `wire` set is sent again with those same bytes,
+/// as any other.
+pub(crate) fn set_wire(db: Db<'_>, id: i64, wire: &[u8]) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
+    connection.execute(
+        "UPDATE outbox SET wire = ?3 WHERE user_id = ?1 AND id = ?2",
+        params![user, id, wire],
     )?;
     Ok(())
 }

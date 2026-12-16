@@ -1111,11 +1111,16 @@ step runs the full check list in AGENTS.md before its commit.
       retraction, a leave) count as later entries too: written behind it
       and not sent then, `AgentError::Queued` or `UpdateQueued` with
       `AgentError::HeldBehind` as cause, so the caller reports it queued
-      as it does a failed send, and sent with the same bytes after it, so
-      the room's peers see the user's actions in the order made; other
-      rooms send at once (Mark 2026-12-13, decision mimid-1wgh.349 as
-      amended; bead mimid-hehk.314; test mimid-agent-core
-      `tests/outbox_order.rs`). The held entry is logged
+      as it does a failed send, and sent after it, so the room's peers
+      see the user's actions in the order made; other rooms send at once
+      (Mark 2026-12-13, decision mimid-1wgh.349 as amended; bead
+      mimid-hehk.314; test mimid-agent-core `tests/outbox_order.rs`).
+      Proposals are kept as built and sent with the same bytes. A message
+      so queued is kept as plaintext and encrypted when its turn comes,
+      after an accepted Commit among the earlier entries has made the
+      epoch it must use, rather than in the epoch before it; its bytes
+      are then kept and sent again only as themselves (bead
+      mimid-hehk.185). The held entry is logged
       (`agent_outbox_held`) and sent again at each sync, except after a
       `rateLimited` whose `retryAfter` the stream did not wait out itself
       (over 30 s, or after its three waits): the agent then records a

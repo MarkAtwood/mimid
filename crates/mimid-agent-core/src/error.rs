@@ -140,14 +140,17 @@ pub enum AgentError {
         /// The response code and description.
         reason: String,
     },
-    /// A message was encrypted and kept in the outbox, but the provider
-    /// could not be asked to send it, its answer was lost, the provider
-    /// asked for it later, or an earlier entry of its room waits
+    /// A message was kept in the outbox, but the provider could not be
+    /// asked to send it, its answer was lost, the provider asked for it
+    /// later, or an earlier entry of its room waits
     /// ([`AgentError::HeldBehind`]) (`cause`, whose
     /// [`AgentError::request_outcome`] is not
     /// [`RequestOutcome::Refused`]): whether the hub has it is not known,
-    /// or it does not yet. This is not a refusal. The next
-    /// [`crate::Agent::receive`] sends the same bytes again, and the
+    /// or it does not yet. A message that was already sent is kept as the
+    /// bytes sent; one queued behind an earlier entry is kept as
+    /// plaintext and encrypted at its turn, after an accepted Commit has
+    /// made the epoch it goes in (bead mimid-hehk.185). This is not a
+    /// refusal. The next [`crate::Agent::receive`] sends it, and the
     /// message then arrives as [`crate::Event::Sent`] under `message_id`,
     /// or, if the hub or the provider refuses it then, as
     /// [`crate::Event::Unsent`] (module `outbox`; bead mimid-7n7n.19;
@@ -182,9 +185,11 @@ pub enum AgentError {
     },
     /// The `cause` of [`AgentError::Queued`] or
     /// [`AgentError::UpdateQueued`] for a send made while an earlier
-    /// outbox entry of its room waits: it is not sent yet, but kept in
-    /// the outbox behind that entry, and goes when it does (decision
-    /// mimid-1wgh.349 as amended for bead mimid-hehk.314).
+    /// outbox entry of its room waits, or while the provider's
+    /// `retryAfter` holds the room: it is not sent yet, but kept in the
+    /// outbox behind that entry, and goes when it does (decision
+    /// mimid-1wgh.349 as amended for bead mimid-hehk.314; bead
+    /// mimid-hehk.185).
     #[error("an earlier message or change in {room} waits to be sent, and goes first")]
     HeldBehind {
         /// The room URI.
