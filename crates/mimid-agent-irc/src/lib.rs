@@ -166,9 +166,13 @@
 //!   `PASS` or SASL PLAIN, though not with SASL SCRAM-SHA-256 — and
 //!   keeping it off the wrong network is the operator's, with a firewall
 //!   or a proxy (decision mimid-1wgh.92). A credential is still required
-//!   either way. A TLS handshake must end within [`HANDSHAKE_WITHIN`].
-//!   A listener's own accept failures (out of file descriptors most
-//!   often) are logged as `agent_irc_accept_failed`, at most one per
+//!   either way. A TLS handshake must end within [`HANDSHAKE_WITHIN`],
+//!   and at most [`MAX_TLS_HANDSHAKES`] run at once: past that a
+//!   connection waits in the listener's queue until a handshake ends, so
+//!   one that never finishes costs one task and one descriptor, not an
+//!   unbounded number (bead mimid-hehk.152). A listener's own accept
+//!   failures (out of file descriptors most often) are logged as
+//!   `agent_irc_accept_failed`, at most one per
 //!   [`mimid_telemetry::refusals::Refusal`] window, and accepting waits a second, or until one of
 //!   the listener's connections ends; a connection that ended before it
 //!   was accepted is a DEBUG line (bead mimid-hehk.338).
@@ -355,6 +359,18 @@ pub const DEFAULT_PONG_WITHIN: Duration = Duration::from_secs(90);
 /// How long a client has to finish the TLS handshake. INVENTED VALUE, NOT
 /// FROM SPEC.
 pub const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
+
+/// The most TLS handshakes in progress at once. INVENTED VALUE, NOT FROM
+/// SPEC: the same bound as mimid-agent's HTTPS listener
+/// (`https::MAX_HANDSHAKES`, 32). Past it a connection waits in the
+/// listener's queue, so a peer that never finishes its handshake costs
+/// one task and one descriptor, not an unbounded number of them (bead
+/// mimid-hehk.152).
+///
+/// The credential limiter's per-source places are not these: one is
+/// taken in `run` once a connection exists, for plain and TLS alike, and
+/// moving it before the handshake would change that accounting.
+pub const MAX_TLS_HANDSHAKES: usize = 32;
 
 /// How the IRC front end serves.
 #[derive(Debug, Clone, PartialEq, Eq)]

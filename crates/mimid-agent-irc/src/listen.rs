@@ -13,7 +13,7 @@ use mimid_agent_store::{Change, Frontend, State, Store};
 use mimid_frontend_client::{ChangeHook, Client, LoadedKeys};
 use mimid_telemetry::refusals::Refusal;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
@@ -321,12 +321,27 @@ async fn listen(
     Ok((listener, local_addr, tls))
 }
 
-/// Accepts on the TLS listener, or never without one.
+/// Accepts on the TLS listener, or never without one. A place among the
+/// handshakes in progress ([`crate::MAX_TLS_HANDSHAKES`]) is taken
+/// before accepting, so past the cap a connection waits in the
+/// listener's queue instead of in a task of its own (bead
+/// mimid-hehk.152); the permit travels with the connection and is
+/// released when its handshake ends ([`serve_tls`]).
 async fn accept_tls(
     tls: Option<&(TcpListener, SocketAddr, TlsAcceptor)>,
-) -> (tokio::net::TcpStream, SocketAddr) {
+    handshake_slots: &Arc<Semaphore>,
+) -> (tokio::net::TcpStream, SocketAddr, OwnedSemaphorePermit) {
     match tls {
-        Some((listener, _, _)) => accept(listener).await,
+        Some((listener, _, _)) => {
+            let permit = match Arc::clone(handshake_slots).acquire_owned().await {
+                Ok(permit) => permit,
+                // The semaphore is never closed; a pending future keeps
+                // a path reachable from the network from panicking.
+                Err(_) => std::future::pending().await,
+            };
+            let (stream, peer) = accept(listener).await;
+            (stream, peer, permit)
+        }
         None => std::future::pending().await,
     }
 }
@@ -419,19 +434,53 @@ where
 
 /// The next connection on either listener.
 enum Accepted {
-    Tls(tokio::net::TcpStream, SocketAddr),
+    Tls(tokio::net::TcpStream, SocketAddr, OwnedSemaphorePermit),
     Plain(tokio::net::TcpStream, SocketAddr),
 }
 
 /// The next plain or TLS connection; each listener's accept ends the
-/// other's pause, as a connection ending does.
+/// other's pause, as a connection ending does. A TLS connection carries
+/// its handshake place ([`accept_tls`]).
 async fn next_connection(
     tls: Option<&(TcpListener, SocketAddr, TlsAcceptor)>,
     plain: &TcpListener,
+    handshake_slots: &Arc<Semaphore>,
 ) -> Accepted {
     tokio::select! {
-        accepted = accept_tls(tls) => Accepted::Tls(accepted.0, accepted.1),
+        accepted = accept_tls(tls, handshake_slots) => {
+            Accepted::Tls(accepted.0, accepted.1, accepted.2)
+        }
         accepted = accept(plain) => Accepted::Plain(accepted.0, accepted.1),
+    }
+}
+
+/// One accepted TLS connection: the handshake within
+/// [`crate::HANDSHAKE_WITHIN`], then [`run`]. `permit` is held until the
+/// handshake ends, whatever the outcome, so its place is free before the
+/// connection's registered life starts (bead mimid-hehk.152).
+async fn serve_tls(
+    acceptor: TlsAcceptor,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
+    routes: Arc<Routes>,
+    stop: watch::Receiver<bool>,
+) {
+    let accepted = {
+        let _permit = permit;
+        tokio::time::timeout(crate::HANDSHAKE_WITHIN, acceptor.accept(stream)).await
+    };
+    match accepted {
+        Ok(Ok(stream)) => {
+            tracing::debug!(peer = %peer, "IRC connection over TLS");
+            run(routes, stream, peer, stop).await;
+        }
+        Ok(Err(error)) => tracing::debug!(
+            peer = %peer,
+            error = &error as &dyn std::error::Error,
+            "IRC TLS handshake failed"
+        ),
+        Err(_) => tracing::debug!(peer = %peer, "IRC TLS handshake timed out"),
     }
 }
 
@@ -687,6 +736,7 @@ impl IrcFrontEnd {
     /// connection the server is closing and waits for them to end.
     pub async fn serve(self, mut stop: watch::Receiver<bool>) {
         let mut connections = JoinSet::new();
+        let handshake_slots = Arc::new(Semaphore::new(crate::MAX_TLS_HANDSHAKES));
         for shared in &self.users {
             if let Some(push) = shared.web_push() {
                 connections.spawn(crate::webpush::run(Arc::clone(shared), push, stop.clone()));
@@ -696,28 +746,19 @@ impl IrcFrontEnd {
             tokio::select! {
                 () = stopped(&mut stop) => break,
                 accepted = accept_or_reap(
-                    next_connection(self.tls.as_ref(), &self.listener),
+                    next_connection(self.tls.as_ref(), &self.listener, &handshake_slots),
                     &mut connections,
                 ) => match accepted {
-                    Some(Accepted::Tls(stream, peer)) => {
+                    Some(Accepted::Tls(stream, peer, permit)) => {
                         let Some((_, _, acceptor)) = &self.tls else { continue };
-                        let acceptor = acceptor.clone();
-                        let routes = Arc::clone(&self.routes);
-                        let stop = stop.clone();
-                        connections.spawn(async move {
-                            match tokio::time::timeout(crate::HANDSHAKE_WITHIN, acceptor.accept(stream)).await {
-                                Ok(Ok(stream)) => {
-                                    tracing::debug!(peer = %peer, "IRC connection over TLS");
-                                    run(routes, stream, peer, stop).await;
-                                }
-                                Ok(Err(error)) => tracing::debug!(
-                                    peer = %peer,
-                                    error = &error as &dyn std::error::Error,
-                                    "IRC TLS handshake failed"
-                                ),
-                                Err(_) => tracing::debug!(peer = %peer, "IRC TLS handshake timed out"),
-                            }
-                        });
+                        connections.spawn(serve_tls(
+                            acceptor.clone(),
+                            stream,
+                            peer,
+                            permit,
+                            Arc::clone(&self.routes),
+                            stop.clone(),
+                        ));
                     }
                     Some(Accepted::Plain(stream, peer)) => {
                         // Any peer that can reach the address is served;
@@ -743,8 +784,60 @@ mod tests {
 
     use mimid_telemetry::logging::testing;
     use serde_json::Value;
+    use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     use super::*;
+
+    /// The most TLS handshakes this listener runs at once, as
+    /// mimid-agent's HTTPS listener does (`https::MAX_HANDSHAKES`).
+    const CAP: usize = 32;
+
+    /// mimid-agent's test certificate for `localhost` and its CA
+    /// (crates/mimid-agent/tests/fixtures/tls/PROVENANCE), as the TLS
+    /// flush test in src/conn.rs uses them.
+    const FIXTURES: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../mimid-agent/tests/fixtures/tls/"
+    );
+
+    fn server_config() -> Arc<ServerConfig> {
+        let certs = CertificateDer::pem_file_iter(format!("{FIXTURES}server.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(format!("{FIXTURES}server.key")).unwrap();
+        let mut config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        // No TLS 1.3 session tickets: the server would write them after
+        // the client's handshake ended, into a pipe nobody reads yet, and
+        // its handshake would never end (as src/conn.rs's test).
+        config.send_tls13_tickets = 0;
+        Arc::new(config)
+    }
+
+    fn client_config() -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(format!("{FIXTURES}ca.pem")).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        )
+    }
 
     /// Runs `future` on a paused clock with the log captured.
     fn captured<F: Future>(future: F) -> (F::Output, Vec<Value>) {
@@ -902,6 +995,296 @@ mod tests {
                     panic!("the pause did not end when a connection ended")
                 }
             }
+        });
+    }
+
+    /// One more connection than the handshake cap, and none of them
+    /// finishes its handshake: only the cap's handshakes are running at
+    /// the first deadline, and the rest wait in the listener's queue
+    /// until a place frees (bead mimid-hehk.152). Before the cap, every
+    /// one was spawned at once and all of them timed out here.
+    #[test]
+    fn incomplete_tls_handshakes_are_bounded() {
+        assert_eq!(crate::MAX_TLS_HANDSHAKES, CAP);
+        let dir = tempfile::tempdir().unwrap();
+        let logins =
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap();
+        let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+        options.listen_tls = Some("127.0.0.1:0".parse().unwrap());
+        options.ping_after = Duration::from_secs(3600);
+        options.pong_within = Duration::from_secs(3600);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let lines = testing::lines(|| {
+            runtime.block_on(async {
+                let (listener, local_addr, tls) =
+                    listen(&options, Some(server_config())).await.unwrap();
+                let lobby = Arc::new(Lobby::new(&options, Arc::new(logins), None));
+                let irc = IrcFrontEnd::with_users(listener, local_addr, tls, lobby, Vec::new());
+                let tls_addr = irc.tls_addr().unwrap();
+                let (_stop, stopped) = watch::channel(false);
+                let serving = tokio::spawn(irc.serve(stopped));
+                let mut clients = Vec::new();
+                for _ in 0..=CAP {
+                    clients.push(tokio::net::TcpStream::connect(tls_addr).await.unwrap());
+                }
+                // Every accept the listener will make before a handshake
+                // ends, one scheduler turn per connection.
+                for _ in 0..=CAP {
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::advance(crate::HANDSHAKE_WITHIN).await;
+                // Stop before the clock moves again: the next handshake
+                // would time out at 20 s.
+                serving.abort();
+                let _ = serving.await;
+                drop(clients);
+            });
+        });
+        let timeouts = lines
+            .iter()
+            .filter(|line| line["message"] == "IRC TLS handshake timed out")
+            .count();
+        assert_eq!(timeouts, CAP, "{lines:#?}");
+    }
+
+    /// An empty store's lobby, for a connection that only needs the
+    /// unregistered commands.
+    fn test_routes(
+        options: &crate::IrcOptions,
+        logins: Arc<mimid_agent_store::credentials::Logins>,
+    ) -> Arc<Routes> {
+        let lobby = Arc::new(Lobby::new(options, logins, None));
+        Arc::new(Routes::new(lobby, Vec::new()))
+    }
+
+    /// With the handshake places full, a TLS connection waits in the
+    /// listener's queue; a place freeing lets it be accepted (bead
+    /// mimid-hehk.152).
+    #[test]
+    fn a_tls_accept_waits_for_a_handshake_place() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let tls = (listener, addr, TlsAcceptor::from(server_config()));
+            let slots = Arc::new(Semaphore::new(1));
+            let held = Arc::clone(&slots).acquire_owned().await.unwrap();
+            let mut waiting = Box::pin(accept_tls(Some(&tls), &slots));
+            let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("accepted a TLS connection with no handshake place"),
+                () = tokio::task::yield_now() => {}
+            }
+            drop(held);
+            let (_stream, _peer, permit) = tokio::select! {
+                biased;
+                accepted = &mut waiting => accepted,
+                () = tokio::time::sleep(Duration::from_secs(1)) => { // clock is the event: the paused clock's deadline fails an accept that did not resume.
+                    panic!("the accept did not resume when a handshake place freed")
+                }
+            };
+            assert_eq!(
+                slots.available_permits(),
+                0,
+                "the accepted connection holds the place"
+            );
+            drop(permit);
+            assert_eq!(slots.available_permits(), 1);
+        });
+    }
+
+    /// A handshake that completes releases its place before the
+    /// connection's registered life starts (bead mimid-hehk.152).
+    #[test]
+    fn a_completed_tls_handshake_frees_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opened before the runtime: the write gate wants no async
+        // thread without a turn (as src/conn.rs's TLS test).
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let routes = test_routes(&options, logins);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let slots = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&slots).acquire_owned().await.unwrap();
+            let (_stop, stopped) = watch::channel(false);
+            let server = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                serve_tls(
+                    TlsAcceptor::from(server_config()),
+                    stream,
+                    peer,
+                    permit,
+                    routes,
+                    stopped,
+                )
+                .await;
+            });
+            let connector = tokio_rustls::TlsConnector::from(client_config());
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let client = connector
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    stream,
+                )
+                .await
+                .unwrap();
+            for _ in 0..100 {
+                if slots.available_permits() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                slots.available_permits(),
+                1,
+                "the place is still held after the handshake"
+            );
+            drop(client);
+            let _ = server.await;
+        });
+    }
+
+    /// A handshake the client abandons releases its place (bead
+    /// mimid-hehk.152).
+    #[test]
+    fn a_failed_tls_handshake_frees_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let routes = test_routes(&options, logins);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let slots = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&slots).acquire_owned().await.unwrap();
+            let (_stop, stopped) = watch::channel(false);
+            let server = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                serve_tls(
+                    TlsAcceptor::from(server_config()),
+                    stream,
+                    peer,
+                    permit,
+                    routes,
+                    stopped,
+                )
+                .await;
+            });
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            drop(client);
+            let _ = server.await;
+            assert_eq!(slots.available_permits(), 1);
+        });
+    }
+
+    /// A handshake that never finishes releases its place at
+    /// [`crate::HANDSHAKE_WITHIN`] (bead mimid-hehk.152).
+    #[test]
+    fn a_timed_out_tls_handshake_frees_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let routes = test_routes(&options, logins);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let slots = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&slots).acquire_owned().await.unwrap();
+            let (_stop, stopped) = watch::channel(false);
+            let server = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                serve_tls(
+                    TlsAcceptor::from(server_config()),
+                    stream,
+                    peer,
+                    permit,
+                    routes,
+                    stopped,
+                )
+                .await;
+            });
+            // Connects, then says nothing: the handshake cannot finish.
+            let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let _ = server.await;
+            assert_eq!(slots.available_permits(), 1);
+        });
+    }
+
+    /// A normal client still connects and is served over TLS (bead
+    /// mimid-hehk.152).
+    #[test]
+    fn a_tls_client_connects_through_serve() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let logins =
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap();
+        let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+        options.listen_tls = Some("127.0.0.1:0".parse().unwrap());
+        options.ping_after = Duration::from_secs(3600);
+        options.pong_within = Duration::from_secs(3600);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (listener, local_addr, tls) =
+                listen(&options, Some(server_config())).await.unwrap();
+            let lobby = Arc::new(Lobby::new(&options, Arc::new(logins), None));
+            let irc = IrcFrontEnd::with_users(listener, local_addr, tls, lobby, Vec::new());
+            let tls_addr = irc.tls_addr().unwrap();
+            let (stop, stopped) = watch::channel(false);
+            let serving = tokio::spawn(irc.serve(stopped));
+            let connector = tokio_rustls::TlsConnector::from(client_config());
+            let stream = tokio::net::TcpStream::connect(tls_addr).await.unwrap();
+            let client = connector
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    stream,
+                )
+                .await
+                .unwrap();
+            let mut client = BufReader::new(client);
+            client.write_all(b"CAP LS 302\r\n").await.unwrap();
+            client.flush().await.unwrap();
+            let mut line = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(10), client.read_line(&mut line))
+                .await
+                .expect("the server answered");
+            assert!(read.unwrap() > 0, "the server closed the connection");
+            assert!(line.starts_with(":irc.test CAP * LS"), "{line:?}");
+            stop.send_replace(true);
+            serving.await.unwrap();
         });
     }
 }
