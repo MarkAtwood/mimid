@@ -51,8 +51,10 @@
 //!   and keeps the refused edit's text as a revision; only its ID goes.
 //! - A retraction undone brings back the attachments its record named,
 //!   but not an attachment fetch the retraction stopped.
-//! - A queued change whose message was deleted here is dropped when the
-//!   hub answers, with no notice.
+//! - A queued change whose message is deleted, expires or is removed
+//!   with its room here is dropped then, with what it kept and no
+//!   notice: there is no record to undo it on. The agent's outbox still
+//!   sends it (bead mimid-hehk.26).
 
 use mimi_content::MessageId;
 use mimid_agent_core::Agent;

@@ -346,11 +346,16 @@ impl State {
     /// [`State::tombstone_generation`], so that the journal delivering it
     /// again, after a crash or a failed save, does not store it again
     /// ([`State::is_deleted`]). Its attachments waiting for a retry go
-    /// too, so no fetch stores a file for it after (bead mimid-hehk.291).
-    /// Returns the message, or `None` if there is none.
+    /// too, so no fetch stores a file for it after (bead mimid-hehk.291),
+    /// and so do this device's queued changes of it, which could only be
+    /// undone on the record that is gone, with the content a queued
+    /// retraction kept for that undo (bead mimid-hehk.26). The agent's
+    /// outbox still sends them. Returns the message, or `None` if there
+    /// is none.
     pub fn delete_message(&mut self, key: &str) -> Option<Message> {
         let message = self.messages.remove(key)?;
         self.pending_attachments.retain(|p| p.message != key);
+        self.queued_changes.retain(|q| q.message != key);
         self.tombstone_generation = self.tombstone_generation.saturating_add(1);
         let generation = self.tombstone_generation;
         let references = reference_of(&message.sender_msg_id)
@@ -375,9 +380,9 @@ impl State {
     }
 
     /// Deletes message `key` at its expiry ([`crate::expiry`]): as
-    /// [`State::delete_message`], with its tombstones and its attachments
-    /// waiting for a retry. Returns the message, or `None` if there is
-    /// none.
+    /// [`State::delete_message`], with its tombstones, its attachments
+    /// waiting for a retry, and this device's queued changes of it.
+    /// Returns the message, or `None` if there is none.
     pub fn expire_message(&mut self, key: &str) -> Option<Message> {
         self.delete_message(key)
     }
@@ -442,7 +447,9 @@ impl State {
     /// Deletes room `key` with everything the store keeps of it
     /// (docs/design/agent-frontends.md §7.9): the room record, its
     /// messages, bans and read positions, the attachments of its messages
-    /// waiting for a retry, and the tombstones of its deleted messages. A
+    /// waiting for a retry, the tombstones of its deleted messages, and
+    /// this device's queued changes of those messages, which could only
+    /// be undone on records that are gone (bead mimid-hehk.26). A
     /// [`Tombstone::Room`] takes their place, so that the journal
     /// delivering the room's events again does not store them again
     /// ([`State::is_forgotten`]). Returns what was deleted, or `None` if
@@ -522,6 +529,11 @@ impl State {
         let room = self.rooms.remove(key)?;
         let messages: BTreeMap<Key, Message> =
             self.messages.extract_if(.., |_, m| m.room == key).collect();
+        // A queued change can only be undone on its message's record;
+        // the retraction's kept content goes with the room (bead
+        // mimid-hehk.26).
+        self.queued_changes
+            .retain(|q| !messages.contains_key(&q.message));
         let bans: Vec<Key> = self
             .bans
             .extract_if(.., |_, b| b.room == key)

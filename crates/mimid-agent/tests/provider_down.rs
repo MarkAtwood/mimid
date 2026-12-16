@@ -611,6 +611,135 @@ async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once
     bob.stop().await;
 }
 
+/// Bead mimid-hehk.26: a retraction queued while the provider is out of
+/// reach is the agent outbox's to send, not the store's queued change.
+/// Deleting the message here drops the queued change and the content it
+/// kept, but the outbox still sends the retraction, and no undo is made
+/// for the message that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_retraction_of_a_deleted_message_is_still_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let Pair {
+        alice, bob, chat_a, ..
+    } = pair(&server, dir.path(), false).await;
+    let key = alice.store.new_key();
+    alice
+        .store
+        .send_message(
+            key.clone(),
+            &chat_a,
+            "deleted, then retracted",
+            &[],
+            &SendOptions::new(),
+        )
+        .await
+        .unwrap();
+    until_store("bob to have the message", &bob.store, |s| {
+        !records(s, "deleted, then retracted").is_empty()
+    })
+    .await;
+    let mimi_id = alice.store.state().messages[&key].mimi_id;
+
+    provider_down(&server).await;
+    let (_, outcome) = alice
+        .store
+        .retract(&key)
+        .await
+        .expect("a queued retraction is not an error");
+    assert_eq!(outcome, Outcome::Queued);
+    assert_eq!(alice.store.state().queued_changes.len(), 1);
+
+    assert!(alice.store.delete_message(&key).is_some());
+    alice.store.save().await.unwrap();
+    assert!(alice.store.state().queued_changes.is_empty());
+
+    provider_back(&server, &alice).await;
+    until_store("bob to see the retraction", &bob.store, |s| {
+        s.state()
+            .messages
+            .values()
+            .any(|m| m.mimi_id == mimi_id && m.deleted.is_some())
+    })
+    .await;
+    assert!(!alice.store.state().messages.contains_key(&key));
+    assert_eq!(notices(&alice.store, REFUSED), 0);
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Bead mimid-hehk.26: a retraction the hub refuses after its message
+/// was deleted here restores nothing and stores no notice: the queued
+/// change that could have been undone went with the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_retraction_of_a_deleted_message_is_not_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (chat_b, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE]).await;
+    let key = alice.store.new_key();
+    alice
+        .store
+        .send_message(
+            key.clone(),
+            &chat_a,
+            "gone before the refusal",
+            &[],
+            &SendOptions::new(),
+        )
+        .await
+        .unwrap();
+    until_store("bob to have the message", &bob.store, |s| {
+        !records(s, "gone before the refusal").is_empty()
+    })
+    .await;
+
+    provider_down(&a).await;
+    let (_, outcome) = alice
+        .store
+        .retract(&key)
+        .await
+        .expect("a queued retraction is not an error");
+    assert_eq!(outcome, Outcome::Queued);
+    assert!(alice.store.delete_message(&key).is_some());
+    alice.store.save().await.unwrap();
+    assert!(alice.store.state().queued_changes.is_empty());
+
+    let sent = alice.store.provider().requests(mimid_live::OpKind::Send);
+    refuse_on_resend(&a, &alice, &bob, &chat_b).await;
+    until_round("the queued retraction sent again", &alice.store, |s| {
+        s.provider().requests(mimid_live::OpKind::Send) > sent
+    })
+    .await;
+    let after = "bob's message after the refusal";
+    bob.store
+        .send_message(
+            bob.store.new_key(),
+            &chat_b,
+            after,
+            &[],
+            &SendOptions::new(),
+        )
+        .await
+        .unwrap();
+    until_store("alice to read bob's later message", &alice.store, |s| {
+        !records(s, after).is_empty()
+    })
+    .await;
+
+    assert!(!alice.store.state().messages.contains_key(&key));
+    assert_eq!(
+        notices(&alice.store, REFUSED),
+        0,
+        "no undo of a message deleted here"
+    );
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
 /// `Event::Unsent` end to end (beads mimid-7n7n.19, mimid-7n7n.26): a
 /// message alice's agent queued while her provider was cut, which the
 /// hub refuses when the agent sends it again, ends `Failed` under the

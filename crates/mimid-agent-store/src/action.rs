@@ -1699,6 +1699,10 @@ impl Store {
     /// names any more ([`Store::delete_blobs`]). Takes the agent lock, so
     /// it waits for a sync that is running. `None` if there is no such
     /// room.
+    ///
+    /// This device's queued changes of the room's messages go too, with
+    /// the content a queued retraction kept for its undo (bead
+    /// mimid-hehk.26); the agent's outbox still sends them.
     pub async fn forget_room(&self, key: &str) -> Option<ForgottenRoom> {
         let _agent = self.agent.lock().await;
         let removed = self.state().remove_room(key)?;
@@ -2228,6 +2232,10 @@ impl Store {
     /// nothing names them then (`Store::drop_blobs`; bead
     /// mimid-hehk.291); a retraction the agent queued keeps them until
     /// it is sent, and the sweep takes them after ([`Store::sweep_blobs`]).
+    /// If the message is deleted or expires before the hub answers, the
+    /// queued change and the content it kept go with it
+    /// ([`crate::State::delete_message`]); the agent's outbox still sends the
+    /// retraction (bead mimid-hehk.26).
     ///
     /// # Errors
     ///
@@ -2397,7 +2405,10 @@ impl Store {
 
     /// Deletes message `key` here, in every front end, with a tombstone
     /// so the journal does not bring it back ([`crate::State::delete_message`]);
-    /// nothing is sent. Its attachments' blobs go after the next save
+    /// nothing is sent. This device's queued changes of the message go
+    /// too, with the content a queued retraction kept for its undo (bead
+    /// mimid-hehk.26); the agent's outbox still sends them. Its
+    /// attachments' blobs go after the next save
     /// that writes, if nothing names them then (`Store::drop_blobs`;
     /// bead mimid-hehk.291), except that the user's own message's are the
     /// user's uploads, which go only if last stored or sent at least

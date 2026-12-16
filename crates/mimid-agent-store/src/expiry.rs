@@ -37,8 +37,10 @@
 //! The deletion ([`crate::Store::expire_due`]) is the local delete's
 //! ([`crate::State::delete_message`]): the record goes, with a tombstone
 //! of its versions that keeps a delivery of it again from storing it; its
-//! attachments waiting for a retry go, and so do its blobs that nothing
-//! else names, after the save that writes the deletion. Every front end
+//! attachments waiting for a retry go, and so does this device's queued
+//! change of it, with the content a queued retraction kept for its undo
+//! (bead mimid-hehk.26), and so do its blobs that nothing else names,
+//! after the save that writes the deletion. Every front end
 //! is told ([`crate::Change::MessageExpired`]). A received message whose
 //! deadline has passed when it arrives is not stored
 //! (draft-atwood-jmap-chat-00 §Message `senderExpiresAt`: "Servers MUST
@@ -59,6 +61,10 @@
 //!   after they were stored at the earliest.
 //! - What a front end showed before the deletion stays on the user's
 //!   screen: an IRC client keeps its lines.
+//! - A queued retraction whose message expires is dropped with the
+//!   message, with the content it kept for its undo; if the hub refuses
+//!   the retraction afterwards, nothing is restored and no notice is
+//!   stored. The agent's outbox still sends it (bead mimid-hehk.26).
 //! - With `[self_room] share_reads` off on either device (the default),
 //!   a message read on one of the user's devices is not read on the
 //!   other: a view-once message read on the phone stays on the laptop
@@ -396,7 +402,8 @@ impl Store {
     }
 
     /// Deletes message `key` now, as at its expiry ([`Store::expire_due`]):
-    /// the record, with a tombstone, and its blobs after the next save; a
+    /// the record, with a tombstone, this device's queued changes of it
+    /// (bead mimid-hehk.26), and its blobs after the next save; a
     /// [`Change::MessageExpired`]. False if there is no such message.
     pub fn expire(&self, key: &str) -> bool {
         let Some(message) = self.state().expire_message(key) else {

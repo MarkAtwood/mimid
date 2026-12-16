@@ -32,7 +32,7 @@ use mimid_agent_store::action::OutgoingFile;
 use mimid_agent_store::blobs::{BlobStore, MIN_UNREFERENCED_AGE};
 use mimid_agent_store::content::BodyType;
 use mimid_agent_store::expiry::ExpiryError;
-use mimid_agent_store::record::{Key, MessageExpiry, Tombstone};
+use mimid_agent_store::record::{Key, MessageExpiry, Octets, Tombstone};
 use mimid_agent_store::sync::now_ms;
 use mimid_agent_store::{ActionError, Change, FileError, Frontend, InvitePolicy, Store, SyncError};
 use mimid_server::config::{BaseUrl, Domain};
@@ -1005,6 +1005,164 @@ async fn a_deleted_messages_attachment_blob_goes_after_the_save() {
     assert!(pair.alice.delete_message(&key_a).is_some());
     pair.alice.save().await.unwrap();
     assert!(has_blob(&pair.alice, &upload), "an upload keeps its hour");
+}
+
+/// Queues a retraction of `key` with the content the message holds, as
+/// [`Store::retract`] does while the provider cannot be reached (bead
+/// mimid-7n7n.30), after making its body, a revision and its kept frank
+/// name `marker`, and retracting the record. The record holds nothing of
+/// the marker then: only the queued change does.
+fn queue_retraction(store: &Store, key: &Key, marker: &str) {
+    use mimid_agent_store::queued::{Content, QueuedChange, Undo};
+    use mimid_agent_store::record::Revision;
+    use mimid_agent_store::report::KeptFrank;
+
+    let mut state = store.state();
+    let message = state.messages.get_mut(key).expect("the message to retract");
+    message.body = format!("{marker} body");
+    message.edit_history = vec![Revision {
+        body: format!("{marker} history"),
+        body_type: message.body_type,
+        edited_at: 1,
+    }];
+    message.kept_frank = Some(KeptFrank {
+        room: message.room.clone(),
+        message: format!("{marker} frank"),
+        unverified: false,
+    });
+    let before = Content::of(message);
+    assert!(state.retract_message(key, 2_000));
+    state.queue_change(QueuedChange {
+        mimi_id: Octets([7; 32]),
+        message: key.clone(),
+        undo: Undo::Retraction {
+            before: Box::new(before),
+        },
+    });
+}
+
+/// How many rows of `store`'s database hold `text` in their record.
+fn rows_holding(store: &Store, text: &str) -> i64 {
+    let database = rusqlite::Connection::open(store.database_path()).unwrap();
+    let mut rows = 0;
+    for table in [
+        "meta",
+        "rooms",
+        "people",
+        "clients",
+        "messages",
+        "bans",
+        "read_positions",
+        "pending_attachments",
+        "tombstones",
+    ] {
+        rows += database
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE instr(record, ?1) > 0"),
+                [text],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+    }
+    rows
+}
+
+/// Whether `store`'s database has the meta row `key`.
+fn has_meta_row(store: &Store, key: &str) -> bool {
+    let database = rusqlite::Connection::open(store.database_path()).unwrap();
+    database
+        .query_row("SELECT count(*) FROM meta WHERE key = ?1", [key], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+        > 0
+}
+
+/// What a queued retraction's content must do once its message is gone
+/// (bead mimid-hehk.26): no queued change, no `queuedChanges` row, no
+/// body, revision or kept frank left anywhere in the database, and no
+/// attachment kept by the queue.
+fn assert_queued_retraction_gone(store: &Store, marker: &str, blob_id: &str) {
+    assert!(store.state().queued_changes.is_empty());
+    assert!(!store.referenced_blobs().contains(blob_id));
+    assert!(!has_meta_row(store, "queuedChanges"));
+    assert_eq!(rows_holding(store, marker), 0);
+}
+
+/// Bead mimid-hehk.26 (regression): a retraction queued with the
+/// message's content kept the body, edit history and kept frank in
+/// `mimid.sqlite` after the message expired. The queue entry goes with
+/// the message, and with it everything it kept.
+#[tokio::test]
+async fn a_queued_retractions_content_goes_with_its_expired_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    let (key_a, upload, _key_b, _received) = send_file(&pair, "expiring", b"expiring").await;
+    queue_retraction(&pair.alice, &key_a, "hehk26 expiring");
+    assert_eq!(pair.alice.state().queued_changes.len(), 1);
+    assert!(
+        pair.alice.referenced_blobs().contains(&upload),
+        "a queued retraction keeps its attachments' blobs"
+    );
+    pair.alice.save().await.unwrap();
+    assert!(has_meta_row(&pair.alice, "queuedChanges"));
+
+    assert!(pair.alice.expire(&key_a));
+    pair.alice.save().await.unwrap();
+    assert_queued_retraction_gone(&pair.alice, "hehk26 expiring", &upload);
+
+    // A restart reads no queued change either.
+    drop(pair);
+    let (alice, _saves) = open(&server, ALICE, dir.path()).await;
+    assert_queued_retraction_gone(&alice, "hehk26 expiring", &upload);
+}
+
+/// Bead mimid-hehk.26 (regression): the same for a message the user
+/// deletes here.
+#[tokio::test]
+async fn a_queued_retractions_content_goes_with_its_deleted_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    let (key_a, upload, _key_b, _received) = send_file(&pair, "deleted", b"deleted").await;
+    queue_retraction(&pair.alice, &key_a, "hehk26 deleted");
+    pair.alice.save().await.unwrap();
+    assert!(has_meta_row(&pair.alice, "queuedChanges"));
+
+    assert!(pair.alice.delete_message(&key_a).is_some());
+    pair.alice.save().await.unwrap();
+    assert_queued_retraction_gone(&pair.alice, "hehk26 deleted", &upload);
+
+    drop(pair);
+    let (alice, _saves) = open(&server, ALICE, dir.path()).await;
+    assert_queued_retraction_gone(&alice, "hehk26 deleted", &upload);
+}
+
+/// Bead mimid-hehk.26 (regression): the same for a chat deleted with a
+/// message whose retraction is queued.
+#[tokio::test]
+async fn a_queued_retractions_content_goes_with_its_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    let (key_a, upload, _key_b, _received) = send_file(&pair, "forgotten", b"forgotten").await;
+    queue_retraction(&pair.alice, &key_a, "hehk26 forgotten");
+    pair.alice.save().await.unwrap();
+    assert!(has_meta_row(&pair.alice, "queuedChanges"));
+
+    let forgotten = pair
+        .alice
+        .forget_room(&pair.room_a)
+        .await
+        .expect("the room");
+    assert!(forgotten.removed.messages.contains(&key_a));
+    pair.alice.save().await.unwrap();
+    assert_queued_retraction_gone(&pair.alice, "hehk26 forgotten", &upload);
+
+    drop(pair);
+    let (alice, _saves) = open(&server, ALICE, dir.path()).await;
+    assert_queued_retraction_gone(&alice, "hehk26 forgotten", &upload);
 }
 
 /// Sets the time of blob `id`'s file in the blob directory `blobs` to
