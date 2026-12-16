@@ -136,9 +136,12 @@ impl Sending {
                 delivery: Delivery::Delivered,
             }),
             Err(AgentError::Queued { message_id, cause }) => {
+                // A provider's answer text may carry control characters:
+                // record it as an escaped string value.
+                let reason = cause.to_string();
                 tracing::info!(
                     name: "store_send_queued",
-                    reason = %cause,
+                    reason = reason.as_str(),
                     "a message is queued until the provider can be reached"
                 );
                 Ok(Self {
@@ -226,10 +229,13 @@ fn update_outcome(result: Result<(), AgentError>) -> Result<Outcome, AgentError>
     match result {
         Ok(()) => Ok(Outcome::Accepted),
         Err(AgentError::UpdateQueued { what, cause }) => {
+            // The provider's answer, and the room named in `what`, may
+            // carry control characters: record both as escaped strings.
+            let reason = cause.to_string();
             tracing::info!(
                 name: "store_update_queued",
-                operation = %what,
-                reason = %cause,
+                operation = what.as_str(),
+                reason = reason.as_str(),
                 "a change is queued until the provider can be reached"
             );
             Ok(Outcome::Queued)
@@ -3121,7 +3127,87 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
     use super::*;
+
+    /// The text log `emit` writes through the format the binaries use
+    /// when `[log] format` is text.
+    fn text_log(emit: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                // A test's buffer: a panic mid-write leaves nothing to
+                // keep consistent.
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        let bytes = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Bead mimid-hehk.353: a provider's answer text in a queued send's
+    /// cause is outside text. It is logged as one quoted, escaped value,
+    /// so it cannot forge a log line or another field.
+    #[test]
+    fn queued_provider_errors_cannot_forge_log_lines() {
+        let forged = "provider down\n2026-12-16T00:00:00Z  INFO forged=yes\u{1b}[2J\u{202e}";
+        let sent = text_log(|| {
+            let cause = AgentError::Method {
+                method: "send".to_owned(),
+                kind: "unavailable".to_owned(),
+                description: forged.to_owned(),
+                retry_after: None,
+            };
+            let queued = Sending::of(Err(AgentError::Queued {
+                message_id: mimi_content::MessageId([7; 32]),
+                cause: Box::new(cause),
+            }));
+            assert!(queued.is_ok(), "the send is queued");
+        });
+        assert_eq!(sent.lines().count(), 1, "{sent}");
+        assert!(!sent.contains(forged), "{sent}");
+        assert!(!sent.contains('\u{1b}'), "{sent}");
+        assert!(!sent.contains('\u{202e}'), "{sent}");
+        assert!(sent.contains(r"provider down\n2026"), "{sent}");
+
+        let updated = text_log(|| {
+            let cause = AgentError::Refused {
+                what: "the request".to_owned(),
+                reason: forged.to_owned(),
+            };
+            let outcome = update_outcome(Err(AgentError::UpdateQueued {
+                what: format!("adding {forged}"),
+                cause: Box::new(cause),
+            }));
+            assert!(matches!(outcome, Ok(Outcome::Queued)), "{outcome:?}");
+        });
+        assert_eq!(updated.lines().count(), 1, "{updated}");
+        assert!(!updated.contains(forged), "{updated}");
+        assert!(!updated.contains('\u{1b}'), "{updated}");
+        assert!(!updated.contains('\u{202e}'), "{updated}");
+        assert!(updated.contains(r"provider down\n2026"), "{updated}");
+    }
 
     /// canBan 0x000a, canKick 0x000c, canSendMessage 0x0100,
     /// canReceiveMessage 0x0101 (room-policy-04 §10.2).

@@ -129,7 +129,7 @@ impl Hub {
         ban: bool,
         cause: Cause,
     ) -> Result<Vec<u8>, HubError> {
-        let request = {
+        let (request, user_index) = {
             let _gate = self.gate.read().await;
             let held = self.hold(room_id).await?;
             let room = held.get()?;
@@ -195,23 +195,26 @@ impl Hub {
                 .iter()
                 .map(|bytes| MLSMessage::tls_deserialize_exact(bytes).map_err(HubError::Encode));
             let first = messages.next().ok_or(HubError::NotListed)??;
-            UpdateRequest {
+            let request = UpdateRequest {
                 bundle: HandshakeBundle::Proposal {
                     proposal_or_commit: first,
                     more_proposals: messages.collect::<Result<_, _>>()?,
                 },
             }
             .tls_serialize_detached()
-            .map_err(HubError::Encode)?
+            .map_err(HubError::Encode)?;
+            (request, index)
         };
         let response = self.update(room_id, &self.domain, &request).await?;
         let accepted = UpdateRoomResponse::tls_deserialize_exact(&response[..])
             .is_ok_and(|answer| matches!(answer.result, UpdateResult::Success { .. }));
         if accepted {
+            // `user` is outside bytes (a participant-list identity):
+            // log the participant index, not the text.
             tracing::info!(
                 name: "hub_removal_proposed",
                 room_id,
-                user = %String::from_utf8_lossy(user),
+                user_index = user_index,
                 ban,
                 cause = cause.as_str(),
                 "hub proposed a user's removal"

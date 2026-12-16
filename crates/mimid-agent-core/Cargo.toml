@@ -66,3 +66,5 @@ tempfile = "=3.23.0"
 # test-util: the paused clock of the stream's timeout tests (bead
 # mimid-hehk.138).
 tokio = { workspace = true, features = ["test-util"] }
+# The text log of an x509 problem, through the format the binaries use.
+tracing-subscriber.workspace = true

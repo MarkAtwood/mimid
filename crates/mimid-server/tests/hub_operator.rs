@@ -123,6 +123,43 @@ async fn only_listed_users_in_hosted_rooms_can_be_removed() {
     close_hub(store, hub).await;
 }
 
+/// Bead mimid-hehk.353: a user's identity is bytes a peer can choose.
+/// A removal logs its participant-list index, not that text, so a
+/// newline or terminal escape in it cannot forge a log line or field.
+#[tokio::test]
+async fn a_removed_users_identity_cannot_forge_log_lines() {
+    let logs = capture_logs();
+    let forged =
+        b"mimi://b.example/u/mallory\n2026-12-16T00:00:00Z  INFO forged=yes\x1b[2J\xe2\x80\xae";
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
+    let mut spec = GroupSpec::valid_for(&hub);
+    spec.participant_list = Some(participant_list(&[ALICE, BOB, forged]));
+    let group = build_group(&spec, b"forged-user-log");
+    hub.create_room(ROOM_ID, ALICE, &group.group_info, &group.ratchet_tree)
+        .await
+        .unwrap();
+
+    let answer = hub.remove_user(ROOM_ID, forged, false).await.unwrap();
+    assert!(
+        matches!(response(&answer).0, UpdateResult::Success { .. }),
+        "the hub accepts its own proposals"
+    );
+    close_hub(store, hub).await;
+
+    let text = logs.contents();
+    let line = text
+        .lines()
+        .find(|line| line.contains("hub proposed a user's removal"))
+        .unwrap_or_else(|| panic!("the removal is logged: {text}"));
+    assert!(line.contains("user_index=2"), "{line}");
+    assert!(!line.contains("user="), "{line}");
+    assert!(!text.contains("forged=yes"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert!(!text.contains('\u{202e}'), "{text}");
+    assert!(!text.contains("mimi://b.example/u/mallory"), "{text}");
+}
+
 /// Bead mimid-hehk.301: the users of a domain who share a hosted room
 /// with a user, counted from the rooms' participant lists, which bound
 /// that domain's open consent requests for the user.

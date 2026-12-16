@@ -133,10 +133,12 @@ pub(crate) fn certificate_events(room: &str, checks: &BTreeMap<u32, LeafCheck>) 
         .iter()
         .filter_map(|(leaf, check)| {
             let (expired, problem) = check.problem.clone()?;
+            // The chain error may include certificate text the peer
+            // chose: record it as an escaped string value.
             tracing::warn!(
                 name: "x509_certificate_unverified",
                 leaf = *leaf,
-                problem = %problem,
+                problem = problem.as_str(),
                 "a member's X.509 certificate does not validate; the member stays"
             );
             Some(Event::CertificateUnverified {
@@ -148,4 +150,79 @@ pub(crate) fn certificate_events(room: &str, checks: &BTreeMap<u32, LeafCheck>) 
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::*;
+
+    /// The text log `certificate_events` writes through the format the
+    /// binaries use when `[log] format` is text.
+    fn text_log(emit: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                // A test's buffer: a panic mid-write leaves nothing to
+                // keep consistent.
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        let bytes = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Bead mimid-hehk.353: the path-validation text can come from a
+    /// certificate a peer supplied. It stays one quoted, escaped value,
+    /// so it cannot forge a log line or another field.
+    #[test]
+    fn an_x509_problem_cannot_forge_log_lines() {
+        let forged = "untrusted\n2026-12-16T00:00:00Z  INFO forged=yes\u{1b}[2J\u{202e}";
+        let check = LeafCheck::new(
+            Some("mimi://b.example/u/mallory".to_owned()),
+            [0xab; 32],
+            Some(&ChainProblem::Untrusted(forged.to_owned())),
+        );
+        let checks = BTreeMap::from([(7, check)]);
+        let mut events = Vec::new();
+        let log = text_log(|| {
+            events = certificate_events("mimi://a.example/r/x", &checks);
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(!log.contains(forged), "{log}");
+        assert!(!log.contains('\u{1b}'), "{log}");
+        assert!(!log.contains('\u{202e}'), "{log}");
+        assert!(log.contains(r"untrusted\n2026"), "{log}");
+        match &events[0] {
+            Event::CertificateUnverified { problem, .. } => {
+                assert_eq!(
+                    problem,
+                    &format!("no valid path to a configured anchor: {forged}")
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }

@@ -52,6 +52,21 @@ enum Replacement {
     Edit(String, BodyType, usize),
 }
 
+/// The problem for an edit or retraction whose authenticated MLS sender
+/// is not the original sender, or `None` when they match.
+///
+/// The sender's user URI comes from its MLS credential and is not
+/// repeated: it is outside text of unbounded length, and the problem
+/// reaches the log (bead mimid-hehk.353).
+fn other_sender_problem(room: &str, original_sender: &str, sender: &str) -> Option<String> {
+    if original_sender == sender {
+        return None;
+    }
+    Some(format!(
+        "{room}: refused an edit or retraction by another user of a message it did not send"
+    ))
+}
+
 impl Store {
     /// Applies `received`, whose `replaces` is set, in room `room`
     /// (decision mimid-1wgh.65): an edit or retraction by the original
@@ -89,11 +104,8 @@ impl Store {
         // than the original sender of a message to edit or delete that
         // message"; jmap-chat-mimi-00 §Security: verify before recording
         // the alias.
-        if original_sender != received.sender {
-            report.problems.push(format!(
-                "{uri}: refused an edit or retraction by {} of a message it did not send",
-                received.sender
-            ));
+        if let Some(problem) = other_sender_problem(uri, original_sender, &received.sender) {
+            report.problems.push(problem);
             return;
         }
         if stored.deleted.is_some() {
@@ -222,5 +234,78 @@ impl Store {
         state.add_alias(&key, &received.message_id);
         changes.push(Change::MessageChanged(key));
         report.edits += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::*;
+
+    /// The text log `emit` writes through the format the binaries use
+    /// when `[log] format` is text.
+    fn text_log(emit: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                // A test's buffer: a panic mid-write leaves nothing to
+                // keep consistent.
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        let bytes = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Bead mimid-hehk.353: the sender's MLS credential identity is
+    /// outside text of unbounded length. A refused edit or retraction
+    /// names only that another user sent it, so the sender cannot forge a
+    /// log line or another field.
+    #[test]
+    fn a_refused_senders_identity_cannot_forge_log_lines() {
+        let forged =
+            "mimi://b.example/u/mallory\n2026-12-16T00:00:00Z  INFO forged=yes\u{1b}[2J\u{202e}";
+        let problem =
+            other_sender_problem("mimi://a.example/r/x", "mimi://a.example/u/alice", forged)
+                .expect("another sender is refused");
+        assert!(!problem.contains(forged), "{problem}");
+        assert!(
+            other_sender_problem("mimi://a.example/r/x", forged, forged).is_none(),
+            "the original sender may edit"
+        );
+
+        let log = text_log(|| {
+            tracing::warn!(
+                name: "agent_sync_problem",
+                problem = problem.as_str(),
+                "the agent reported a problem"
+            );
+        });
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(!log.contains(forged), "{log}");
+        assert!(!log.contains('\u{1b}'), "{log}");
+        assert!(!log.contains('\u{202e}'), "{log}");
+        assert!(log.contains("another user"), "{log}");
     }
 }
