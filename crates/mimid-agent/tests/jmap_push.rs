@@ -36,13 +36,15 @@
 mod common;
 
 use common::webpush::{ClientKeys, FakePushService};
-use common::{ALICE, BOB, Running, config, server};
+use common::{ALICE, BOB, Running, config, config_toml, server, until_probe};
+use mimid_agent::Config;
 use serde_json::{Value, json};
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const CHAT: &str = "urn:ietf:params:jmap:chat";
 const PUSH: &str = "urn:ietf:params:jmap:chat:push";
 const SENT_AT: &str = "2026-12-04T12:00:00Z";
+const CAROL: &str = "mimi://a.example/u/carol";
 
 /// alice and bob in one group Chat, bob subscribed for pushes of it.
 struct Pushes {
@@ -54,6 +56,12 @@ struct Pushes {
     chat_a: String,
     /// bob's id of it.
     chat_b: String,
+    /// Bob's other devices, each with its client and the id its own
+    /// store gives the Chat.
+    others: Vec<(Running, common::Client, String)>,
+    /// carol's daemon, client and Chat id, when the test needs a second
+    /// sender whose ChatContact bob keeps.
+    carol: Option<(Running, common::Client, String)>,
     service: FakePushService,
     keys: ClientKeys,
     _dir: tempfile::TempDir,
@@ -61,12 +69,81 @@ struct Pushes {
 
 impl Pushes {
     async fn start() -> Self {
+        Self::start_with(0, false).await
+    }
+
+    /// [`Self::start`] with `other_devices` more of bob's daemons, each
+    /// with a state directory of its own, started before the Chat is
+    /// made so the invitation reaches them too.
+    async fn start_with_other_devices(other_devices: usize) -> Self {
+        Self::start_with(other_devices, false).await
+    }
+
+    /// [`Self::start`] with carol in the Chat as well: a second sender
+    /// whose ChatContact bob keeps after alice's is destroyed.
+    async fn start_with_carol() -> Self {
+        Self::start_with(0, true).await
+    }
+
+    async fn start_with(other_devices: usize, with_carol: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let server = server(dir.path(), &[ALICE, BOB]).await;
+        let users: &[&str] = if with_carol {
+            &[ALICE, BOB, CAROL]
+        } else {
+            &[ALICE, BOB]
+        };
+        let server = server(dir.path(), users).await;
         let alice = Running::start(&config(&server, ALICE, dir.path(), "any")).await;
         let bob = Running::start(&config(&server, BOB, dir.path(), "any")).await;
         let a = alice.client().await;
         let b = bob.client().await;
+        let carol = if with_carol {
+            let device = Running::start(&config(&server, CAROL, dir.path(), "any")).await;
+            // The invitation names every KeyPackage the server holds for
+            // its target: wait for carol's before alice makes the Chat.
+            until_probe("carol's KeyPackages", &device.store, || async {
+                (!server
+                    .store
+                    .key_packages_of_user(CAROL)
+                    .await
+                    .unwrap()
+                    .is_empty())
+                .then_some(())
+            })
+            .await;
+            Some(device)
+        } else {
+            None
+        };
+
+        let mut others = Vec::new();
+        for n in 0..other_devices {
+            let device_dir = dir.path().join(format!("bob-device-{}", n + 2));
+            std::fs::create_dir_all(&device_dir).unwrap();
+            let device = Running::start(
+                &Config::parse(&config_toml(&server, BOB, &device_dir, "any", "")).unwrap(),
+            )
+            .await;
+            let client = device.client().await;
+            others.push((device, client));
+        }
+        // The invitation names every KeyPackage the server holds for
+        // bob: wait until each device has published one, or a device
+        // started above would be left out of the room.
+        if !others.is_empty() {
+            let devices = others.len() + 1;
+            for (device, _) in &others {
+                until_probe(
+                    "bob's devices to publish their KeyPackages",
+                    &device.store,
+                    || async {
+                        (server.store.key_packages_of_user(BOB).await.unwrap().len() >= devices)
+                            .then_some(())
+                    },
+                )
+                .await;
+            }
+        }
 
         // bob subscribes through JMAP. The URL is loopback on a port
         // nothing listens on, so no push could leave the machine even
@@ -98,10 +175,15 @@ impl Pushes {
         pushes.register(&row).await.unwrap();
 
         let contact = a.create("ChatContact", json!({"identity": BOB})).await;
+        let mut member_ids = vec![contact["id"].clone()];
+        if with_carol {
+            let carol = a.create("ChatContact", json!({"identity": CAROL})).await;
+            member_ids.push(carol["id"].clone());
+        }
         let chat_a = a
             .create(
                 "Chat",
-                json!({"kind": "group", "name": "pushed", "memberIds": [contact["id"]]}),
+                json!({"kind": "group", "name": "pushed", "memberIds": member_ids}),
             )
             .await["id"]
             .as_str()
@@ -115,6 +197,39 @@ impl Pushes {
                 .map(|c| c["id"].as_str().unwrap().to_owned())
         })
         .await;
+        let mut other_chats = Vec::new();
+        for (device, client) in others {
+            let chat = until_probe(
+                "the other device's Chat of the room",
+                &device.store,
+                || async {
+                    client
+                        .get("Chat", None)
+                        .await
+                        .into_iter()
+                        .find(|c| c["kind"] == json!("group"))
+                        .map(|c| c["id"].as_str().unwrap().to_owned())
+                },
+            )
+            .await;
+            other_chats.push((device, client, chat));
+        }
+        let carol = match carol {
+            Some(device) => {
+                let client = device.client().await;
+                let chat = until_probe("carol's Chat of the room", &device.store, || async {
+                    client
+                        .get("Chat", None)
+                        .await
+                        .into_iter()
+                        .find(|c| c["kind"] == json!("group"))
+                        .map(|c| c["id"].as_str().unwrap().to_owned())
+                })
+                .await;
+                Some((device, client, chat))
+            }
+            None => None,
+        };
         Self {
             alice,
             bob,
@@ -122,6 +237,8 @@ impl Pushes {
             b,
             chat_a,
             chat_b,
+            others: other_chats,
+            carol,
             service,
             keys,
             _dir: dir,
@@ -134,6 +251,62 @@ impl Pushes {
             .create(
                 "Message",
                 json!({"chatId": self.chat_a, "body": body, "sentAt": SENT_AT}),
+            )
+            .await;
+    }
+
+    /// Adds a second subscription of bob's, with the same client keys,
+    /// pointed at the fake service's `path`.
+    async fn add_subscription(&self, device: &str, path: &str) {
+        let never = format!("https://127.0.0.1:1{path}");
+        let (status, answer) = self
+            .b
+            .post(&json!({
+                "using": [CORE, CHAT, PUSH],
+                "methodCalls": [["PushSubscription/set", {"create": {"s": {
+                    "deviceClientId": device,
+                    "url": never,
+                    "keys": self.keys.jmap_keys(),
+                    "chatPush": {self.b.account.clone(): {}},
+                }}}, "c0"]],
+            }))
+            .await;
+        assert_eq!(status, 200, "{answer}");
+        assert!(
+            answer["methodResponses"][0][1]["created"]["s"]["id"].is_string(),
+            "{answer}"
+        );
+        let pushes = self.bob.pushes.as_ref().expect("JMAP push is on");
+        let row = pushes
+            .list("jmap")
+            .unwrap()
+            .into_iter()
+            .find(|row| row.endpoint == never)
+            .expect("the new row");
+        pushes.unregister("jmap", &row.endpoint).await.unwrap();
+        let mut row = row;
+        row.endpoint = format!("http://{}{path}", self.service.addr);
+        pushes.register(&row).await.unwrap();
+    }
+
+    /// bob's other device `n` sends `body` to the Chat.
+    async fn send_from_other(&self, n: usize, body: &str) {
+        let (_, client, chat) = &self.others[n];
+        client
+            .create(
+                "Message",
+                json!({"chatId": chat, "body": body, "sentAt": SENT_AT}),
+            )
+            .await;
+    }
+
+    /// carol sends `body` to the Chat.
+    async fn send_from_carol(&self, body: &str) {
+        let (_, client, chat) = self.carol.as_ref().expect("carol is in this test");
+        client
+            .create(
+                "Message",
+                json!({"chatId": chat, "body": body, "sentAt": SENT_AT}),
             )
             .await;
     }
@@ -193,6 +366,12 @@ impl Pushes {
         drop(self.service);
         self.bob.stop().await;
         self.alice.stop().await;
+        for (device, _, _) in self.others {
+            device.stop().await;
+        }
+        if let Some((device, _, _)) = self.carol {
+            device.stop().await;
+        }
     }
 }
 
@@ -298,5 +477,115 @@ async fn an_entry_too_large_is_a_state_change() {
     p.send("small").await;
     let small = p.message_push("small").await;
     assert_eq!(small["messages"][0]["senderDisplayName"], "Alice");
+    p.stop().await;
+}
+
+/// §`PushSubscription` Extension: the owner's own messages are "still
+/// announced by a standard StateChange". One from another of the user's
+/// devices has the accountId as sender, and no ChatContact has that id,
+/// so the push loop returned before it reached the subscriptions (bead
+/// mimid-hehk.135).
+#[tokio::test]
+async fn an_own_message_from_another_device_is_a_state_change() {
+    let mut p = Pushes::start_with_other_devices(1).await;
+    p.add_subscription("bob-tablet", "/tablet").await;
+    p.send_from_other(0, "from my laptop").await;
+    // The push loop reads the change feed in order: wait for bob's store
+    // to hold the own message before alice's sentinel, so a dropped own
+    // message leaves the sentinel's ChatMessagePush as the next push
+    // rather than the test waiting for one that never comes.
+    until_probe(
+        "bob's own message from the other device",
+        &p.bob.store,
+        || async {
+            p.b.messages(&p.chat_b)
+                .await
+                .iter()
+                .any(|m| m["body"] == json!("from my laptop"))
+                .then_some(())
+        },
+    )
+    .await;
+    p.send("after").await;
+
+    let push = p.state_change("the own message from another device").await;
+    // The state it names is one `Message/changes` takes (bead
+    // mimid-hehk.119).
+    let state = &push["changed"][&p.b.account]["Message"];
+    p.b.call("Message/changes", json!({"sinceState": state}))
+        .await;
+    // Every subscription is told, not only the first.
+    p.state_change("the own message, to the second subscription")
+        .await;
+    // The sentinel is an ordinary message from someone else, so it is
+    // still a ChatMessagePush, to each subscription.
+    p.message_push("after").await;
+    p.message_push("after").await;
+    p.stop().await;
+}
+
+/// §`PushSubscription` Extension: a message whose sender's ChatContact a
+/// client destroyed has no ChatContact to build a ChatMessageEntry from,
+/// but it moved the Message state, so it is announced by a StateChange
+/// rather than dropped (bead mimid-hehk.135).
+#[tokio::test]
+async fn a_message_from_a_destroyed_contact_is_a_state_change() {
+    let mut p = Pushes::start_with_carol().await;
+    // Hold the answer to the first push, so the delivery loop is still
+    // busy with it while the next message arrives and its sender's
+    // ChatContact goes away; it then reads the next message with the
+    // ChatContact already missing, which is the race this covers.
+    p.service.hold();
+    p.send("first").await;
+    let first = p.message_push("first").await;
+    let alice = first["messages"][0]["senderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    p.send("orphaned").await;
+    until_probe(
+        "bob's message from the destroyed contact",
+        &p.bob.store,
+        || async {
+            p.b.messages(&p.chat_b)
+                .await
+                .iter()
+                .any(|m| m["body"] == json!("orphaned"))
+                .then_some(())
+        },
+    )
+    .await;
+    // ChatContact/set destroy is forbidden by the draft, so forget the
+    // person through the store, as the `contact forget` service command
+    // does; the projection drops the ChatContact.
+    assert!(
+        p.bob.store.forget_person(&alice).is_some(),
+        "alice's person record"
+    );
+    until_probe(
+        "bob's ChatContact of alice to be forgotten",
+        &p.bob.store,
+        || async {
+            p.b.get("ChatContact", Some(vec![&alice]))
+                .await
+                .is_empty()
+                .then_some(())
+        },
+    )
+    .await;
+    p.service.release();
+
+    // carol still has a ChatContact, so her message is the sentinel: if
+    // the message from the destroyed contact is dropped, her
+    // ChatMessagePush is the next push and the assertion says so.
+    p.send_from_carol("after").await;
+    let push = p
+        .state_change("the message from the destroyed contact")
+        .await;
+    let state = &push["changed"][&p.b.account]["Message"];
+    p.b.call("Message/changes", json!({"sinceState": state}))
+        .await;
+    p.message_push("after").await;
     p.stop().await;
 }

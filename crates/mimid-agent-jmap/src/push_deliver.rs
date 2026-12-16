@@ -49,6 +49,10 @@
 //!   reaction, a deletion or another type's change, and nothing to a
 //!   subscription without `chatPush`. The agent's EventSource serves a
 //!   connected client.
+//! - A new message whose sender has no ChatContact to build a
+//!   `ChatMessageEntry` from is announced the same way: the owner's own
+//!   messages, whose sender is the accountId, and one whose sender's
+//!   contact was forgotten after it was stored (bead mimid-hehk.135).
 //! - `ChatMessagePush.state` is the account's `Message` state read after
 //!   the message was stored, as §ChatMessagePush requires; it may
 //!   already cover later changes, which the draft allows for.
@@ -207,12 +211,10 @@ async fn deliver(
     };
     let sender_id = message.sender_id.clone();
     let chat_id = message.chat_id.clone();
-    let (Some(room), Some(sender)) = (
-        object::<Chat>(chat, &chat_id).await,
-        object::<ChatContact>(chat, &sender_id).await,
-    ) else {
+    let Some(room) = object::<Chat>(chat, &chat_id).await else {
         return;
     };
+    let sender = object::<ChatContact>(chat, &sender_id).await;
     // §ChatMessagePush `state`: "The server MUST set this field to the
     // post-delivery state", the account's Message state, read here,
     // after the message was stored.
@@ -242,6 +244,15 @@ async fn deliver(
     let owner = OwnerFlags::new(true, false);
 
     for (subscription, config) in configs(chat, credentials).await {
+        // The sender is the account (the user's own message, from any of
+        // their devices) or their ChatContact is gone: no
+        // ChatMessageEntry can be built, but the Message state moved.
+        // §`PushSubscription` Extension still announces it by a standard
+        // StateChange (bead mimid-hehk.135).
+        let Some(sender) = &sender else {
+            state_change(chat, client, vapid, &subscription, &state).await;
+            continue;
+        };
         let allowed = jmap_chat_server::should_push(
             chat.as_ref(),
             chat.account_id(),
@@ -280,7 +291,7 @@ async fn deliver(
             // unset because this endpoint keeps no SpaceMember
             // projection, so a channel nick falls back to the
             // ChatContact's display name (draft §ChatMessageEntry).
-            PushItem::new(&message, &room, &sender),
+            PushItem::new(&message, &room, sender),
             // The badge count needs a ReadPosition projection this
             // endpoint does not keep (bead mimid-1wgh.11.11.1).
             None,

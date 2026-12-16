@@ -17,7 +17,7 @@ use p256::{PublicKey, SecretKey};
 use sha2::Sha256;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// One request the fake service received.
 #[derive(Debug, Clone)]
@@ -33,6 +33,8 @@ pub struct Pushed {
 pub struct FakePushService {
     pub addr: SocketAddr,
     pub received: mpsc::UnboundedReceiver<Pushed>,
+    /// Whether a request that has arrived waits for its answer.
+    hold: watch::Sender<bool>,
 }
 
 impl FakePushService {
@@ -40,12 +42,15 @@ impl FakePushService {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (sender, received) = mpsc::unbounded_channel();
+        let (hold, _) = watch::channel(false);
+        let held = hold.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
                 let sender = sender.clone();
+                let mut held = held.subscribe();
                 tokio::spawn(async move {
                     let mut stream = BufReader::new(stream);
                     loop {
@@ -79,13 +84,39 @@ impl FakePushService {
                             headers,
                             body,
                         });
+                        // The request is handed over before the answer is
+                        // held, so a test can know the agent is waiting
+                        // on this request and change what it will read
+                        // next.
+                        while *held.borrow() {
+                            if held.changed().await.is_err() {
+                                return;
+                            }
+                        }
                         let answer = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
                         stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
                     }
                 });
             }
         });
-        Self { addr, received }
+        Self {
+            addr,
+            received,
+            hold,
+        }
+    }
+
+    /// Holds the answers of requests already received until
+    /// [`Self::release`]. The requests still arrive on `received`, so a
+    /// test can wait for one and change the agent's records while its
+    /// delivery loop waits for the answer.
+    pub fn hold(&self) {
+        self.hold.send_replace(true);
+    }
+
+    /// Answers the held requests.
+    pub fn release(&self) {
+        self.hold.send_replace(false);
     }
 
     /// The next request the service received.
