@@ -72,7 +72,10 @@ fn refused(state: &Path, words: &[&str]) -> EditError {
 /// must not be: a recorded command quotes what the operator typed, and
 /// what they typed may have been a secret.
 fn edits(state: &Path) -> Vec<Value> {
-    let to = state.join("edits.jsonl");
+    // A dump creates its `--to` file new and refuses one that exists,
+    // so every read gets a name of its own.
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("edits.jsonl");
     let words = [
         "edits".to_owned(),
         "--to".to_owned(),

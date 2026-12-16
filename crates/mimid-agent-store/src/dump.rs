@@ -23,9 +23,13 @@
 //! anything new. The one rule is that key material does not reach a
 //! terminal, where scrollback and shell history keep it: a table that
 //! is not in [`PLAIN`] is written to the file `--to` names, created
-//! 0600, and never to stdout. [`PLAIN`] is an allowlist and not a list
-//! of secrets, so a table this code has never heard of -- a new one of
-//! OpenMLS's, say -- needs the file until someone says otherwise.
+//! 0600, and never to stdout. `--to` must name a path that does not
+//! exist: an existing one is refused, so a dump never reuses a file
+//! with a looser mode, follows a symlink, or empties an earlier dump
+//! before the command and table are checked. [`PLAIN`] is an allowlist
+//! and not a list of secrets, so a table this code has never heard of --
+//! a new one of OpenMLS's, say -- needs the file until someone says
+//! otherwise.
 //!
 //! The connection is `query_only`, so nothing here can write. It is
 //! opened read-write all the same: a reader of a database in WAL needs
@@ -397,13 +401,14 @@ fn destination(args: &[String]) -> Result<(Vec<&str>, Option<PathBuf>), DumpErro
 }
 
 /// A new file at `path`, readable by its owner alone, since a dump may
-/// carry key material.
+/// carry key material. An existing path is refused, a symlink included:
+/// `mode` applies only to a file this call creates, and a dump must not
+/// empty a file before its command is checked.
 fn create(path: &Path) -> Result<std::fs::File, DumpError> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)
         .map_err(|source| DumpError::Io {

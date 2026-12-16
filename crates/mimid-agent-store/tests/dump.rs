@@ -183,6 +183,99 @@ fn key_material_is_not_written_to_a_terminal_but_to_a_file_only_its_owner_reads(
     assert_eq!(mode, 0o600, "0600, since a dump may carry key material");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_new_to_file_is_created_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = agent(dir.path());
+    let to = dir.path().join("credentials.jsonl");
+    let _ = ran(&path, &["credentials", "--to", &to.display().to_string()]);
+    let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "a new file is its owner's alone");
+}
+
+#[test]
+fn an_existing_to_file_is_refused_and_left_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = agent(dir.path());
+    let to = dir.path().join("credentials.jsonl");
+    std::fs::write(&to, b"an earlier dump\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let error = refused(&path, &["credentials", "--to", &to.display().to_string()]);
+    assert!(
+        error.contains("writing") && error.contains(&to.display().to_string()),
+        "the existing file is why it stopped: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&to).unwrap(),
+        b"an earlier dump\n",
+        "not truncated"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "and its mode is not changed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_to_file_is_refused_and_its_target_left_alone() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = agent(dir.path());
+    let target = dir.path().join("target.jsonl");
+    std::fs::write(&target, b"keep me\n").unwrap();
+    let to = dir.path().join("credentials.jsonl");
+    symlink(&target, &to).unwrap();
+
+    let error = refused(&path, &["credentials", "--to", &to.display().to_string()]);
+    assert!(
+        error.contains("writing") && error.contains(&to.display().to_string()),
+        "the existing path is why it stopped: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"keep me\n",
+        "the target is not truncated"
+    );
+    assert!(
+        std::fs::symlink_metadata(&to)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "and the link itself is left"
+    );
+}
+
+#[test]
+fn a_bad_table_does_not_destroy_an_existing_to_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = agent(dir.path());
+    let to = dir.path().join("backup.jsonl");
+    std::fs::write(&to, b"an earlier dump\n").unwrap();
+
+    let error = refused(&path, &["no_such_table", "--to", &to.display().to_string()]);
+    assert!(
+        error.contains("writing") && error.contains(&to.display().to_string()),
+        "the existing file is why it stopped: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&to).unwrap(),
+        b"an earlier dump\n",
+        "the bad table did not empty the earlier dump"
+    );
+}
+
 #[test]
 fn a_table_this_code_has_not_heard_of_needs_the_file_by_default() {
     // The allowlist is the whole rule: a table that is not in it needs
@@ -234,7 +327,18 @@ fn a_blob_is_written_to_a_file_alone_and_its_id_cannot_be_a_path() {
     // file's name, so this would otherwise read any file this user can.
     let secret = dir.path().join("elsewhere");
     std::fs::write(&secret, b"not a blob").unwrap();
-    let error = refused(&path, &["blob", "../elsewhere", "--to", "/dev/null"]);
+    // A path that does not exist: `dump` refuses a `--to` file that
+    // does, before it looks at the id.
+    let rejected = dir.path().join("rejected.bin");
+    let error = refused(
+        &path,
+        &[
+            "blob",
+            "../elsewhere",
+            "--to",
+            &rejected.display().to_string(),
+        ],
+    );
     assert!(error.contains("no blob"), "{error}");
     assert_eq!(
         std::fs::read(&secret).unwrap(),
