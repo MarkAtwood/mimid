@@ -70,27 +70,38 @@
 //!   leave the new connection unsubscribed until something else woke the
 //!   sync (bead mimid-1wgh.177.1.40.2).
 //! - The keepalive: the `ClientHello` states the pair the agent answers
-//!   as a responder, and the writer task probes a quiet connection on the
+//!   as a responder, and a prober task probes a quiet connection on the
 //!   pair the `ProviderHello` stated, giving up once two probes have gone
 //!   unanswered for the provider's idle tolerance
 //!   (draft-atwood-mimi-keepalive-00 §4.3, §4.4; decisions
-//!   mimid-1wgh.133, mimid-1wgh.137).
+//!   mimid-1wgh.133, mimid-1wgh.137). It runs apart from the writer, so a
+//!   blocked write does not hold it up. Each write is bounded by that
+//!   idle tolerance, or by the idle tolerance the agent offered when the
+//!   provider stated none; a write that does not finish in it ends the
+//!   connection, and a caller's wait for room in the writer's queue is part
+//!   of its own [`TIMEOUT`] (bead mimid-hehk.147).
 //!
 //! # Limitations
 //!
 //! - The reader task runs on the caller's Tokio runtime
 //!   (`tokio::spawn`).
-//! - A provider that states no keepalive pair is not probed, so a carrier
-//!   it has stopped reading is noticed only when a request times out.
+//! - A provider that states no keepalive pair is not probed; a carrier
+//!   it has stopped reading is noticed when a write or a request times
+//!   out, not by a probe.
 //! - Requests outstanding when the connection fails get an error; they
 //!   are not sent again.
 //! - A request that timed out is not withdrawn: the provider may still
 //!   act on it, and the caller learns only that it timed out. Its ID is
 //!   kept until its answer arrives, for the connection's life if none
-//!   does.
+//!   does. If its frame was never written, the connection ends instead.
 //! - A `Subscribe` whose provider keeps sending `Deliver`s is waited for
 //!   without limit; only the keepalive and the gap between `Deliver`s
 //!   bound it.
+//! - A write is bounded as a whole frame, not by its progress: a
+//!   provider whose link takes longer than the idle tolerance to carry
+//!   one frame of up to [`MAX_MESSAGE_BYTES`] is treated as gone. At the
+//!   default 120 s that is about 140 kB/s for the largest frame (bead
+//!   mimid-hehk.147).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -158,7 +169,15 @@ pub const BULK_IDLE: Duration = Duration::from_secs(30);
 
 /// What the writer task sends.
 enum Out {
-    Frame(Vec<u8>),
+    /// A binary message, and a flag the writer sets once the socket has
+    /// taken it, so a caller whose request times out can tell whether
+    /// the connection is stuck rather than the provider slow.
+    Frame {
+        bytes: Vec<u8>,
+        written: Arc<AtomicBool>,
+    },
+    /// A WebSocket Ping (the keepalive's probe).
+    Ping,
     /// A close frame, then the end of the writer.
     Close,
 }
@@ -282,6 +301,11 @@ struct Shared {
     /// The stream's notices, which `Changed` and the `Subscribe` `Ack`
     /// set.
     notices: Arc<Notices>,
+    /// Notified when the connection ends.
+    lost: Arc<Notify>,
+    /// Set by the end of the connection, so the reader and the prober
+    /// end even while the writer is stuck in a write.
+    terminate: Notify,
 }
 
 /// One open connection.
@@ -289,10 +313,20 @@ struct Connection {
     shared: Arc<Shared>,
     out: mpsc::Sender<Out>,
     next_id: AtomicU64,
-    /// The writer and reader tasks, until [`Connection::close`] takes
-    /// them.
-    tasks: Mutex<Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>>,
+    /// The writer's abort handle, so a request that timed out unwritten
+    /// can stop the writer at once (bead mimid-hehk.147).
+    writer_abort: Option<tokio::task::AbortHandle>,
+    /// The writer, reader and prober tasks, until [`Connection::close`]
+    /// takes them.
+    tasks: Mutex<Option<Tasks>>,
 }
+
+/// The writer, reader and prober tasks of one connection.
+type Tasks = (
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+);
 
 /// When the quiet period `prober` is waiting out ends, counted from
 /// `from`, or `None` for a prober that must not probe
@@ -311,6 +345,28 @@ async fn quiet(due: Option<tokio::time::Instant>) {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long one write may wait for the provider to take it before the
+/// connection ends (bead mimid-hehk.147): the idle tolerance of the
+/// keepalive pair the provider stated, or, when it stated none, the idle
+/// tolerance of the pair this agent offers, the only one there is. A
+/// provider that states no pair is not probed
+/// (draft-atwood-mimi-keepalive-00 §4.3), but a write must still be
+/// bounded, or a dead carrier is noticed only when TCP gives up.
+fn write_bound(hello: &ProviderHello) -> Duration {
+    hello
+        .keepalive
+        .map_or_else(|| Keepalive::default().max_idle(), |pair| pair.max_idle())
+}
+
+/// Ends the connection: no caller is left waiting, the other tasks are
+/// woken, and the stream is told. Idempotent.
+fn end(shared: &Shared) {
+    shared.alive.store(false, Ordering::SeqCst);
+    lock(&shared.pending).clear();
+    shared.terminate.notify_waiters();
+    shared.lost.notify_one();
 }
 
 fn stream_error(what: &str, detail: impl Into<String>) -> AgentError {
@@ -358,8 +414,8 @@ async fn connect(
 
 impl Connection {
     /// Connects and says hello. The reader notifies `wake` for what the
-    /// agent receives; the reader and the writer each notify `lost` when
-    /// they end.
+    /// agent receives; the reader, the writer and the prober each notify
+    /// `lost` when they end.
     async fn open(
         url: &str,
         tls: &ServerTls,
@@ -387,7 +443,7 @@ impl Connection {
         seed: u64,
     ) -> Result<(Self, ProviderHello), AgentError> {
         const WHAT: &str = "live stream hello";
-        let (socket, _) = tokio::time::timeout(TIMEOUT, connect(url, tls))
+        let (mut socket, _) = tokio::time::timeout(TIMEOUT, connect(url, tls))
             .await
             .map_err(|_| stream_error(WHAT, "timed out"))?
             .map_err(|e| match e {
@@ -402,7 +458,6 @@ impl Connection {
                 }
                 e => stream_error(WHAT, e.to_string()),
             })?;
-        let (mut sink, mut source) = socket.split();
         let hello = ClientMessage::Hello(ClientHello {
             versions: vec![VERSION],
             token: token.to_owned(),
@@ -412,12 +467,13 @@ impl Connection {
             keepalive: Some(Keepalive::default()),
             extra: Vec::new(),
         });
-        sink.send(Message::Binary(hello.encode().into()))
+        socket
+            .send(Message::Binary(hello.encode().into()))
             .await
             .map_err(|e| stream_error(WHAT, e.to_string()))?;
         let answer = tokio::time::timeout(TIMEOUT, async {
             loop {
-                match source.next().await {
+                match socket.next().await {
                     Some(Ok(Message::Binary(bytes))) => return Ok(bytes),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(_)) | None => return Err("the server closed".to_owned()),
@@ -441,6 +497,25 @@ impl Connection {
             }
             Err(e) => return Err(stream_error(WHAT, e.error.to_string())),
         };
+        let connection = Self::attach(socket, &hello, wake, lost, notices, seed);
+        Ok((connection, hello))
+    }
+
+    /// Takes over `socket` after its hello: starts the writer, the reader
+    /// and the keepalive's prober as separate tasks, so a write blocked on
+    /// the socket does not stop the probe (bead mimid-hehk.147).
+    fn attach<S>(
+        socket: tokio_tungstenite::WebSocketStream<S>,
+        hello: &ProviderHello,
+        wake: &Arc<Notify>,
+        lost: &Arc<Notify>,
+        notices: &Arc<Notices>,
+        seed: u64,
+    ) -> Self
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sink, source) = socket.split();
         let shared = Arc::new(Shared {
             last_heard: Mutex::new(None),
             pending: Mutex::default(),
@@ -448,124 +523,52 @@ impl Connection {
             feed: Mutex::default(),
             alive: AtomicBool::new(true),
             notices: Arc::clone(notices),
+            lost: Arc::clone(lost),
+            terminate: Notify::new(),
         });
-        let (out, mut queue) = mpsc::channel::<Out>(OUT_BUFFER);
-        let writer_shared = Arc::clone(&shared);
-        let writer_lost = Arc::clone(lost);
-        // The pacing of the pair the provider stated: the intervals of
-        // draft-atwood-mimi-keepalive-00 §4.3 and its §4.4 failure rule,
-        // jittered from a seed of this carrier's own. A provider that
-        // stated no pair is not probed at all, there being no interval it
-        // undertook to answer (decision mimid-1wgh.137).
-        let mut prober = Prober::new(hello.keepalive, seed);
-        let writer = tokio::spawn(async move {
-            // When the provider was last heard as of this writer's last
-            // look, so it can tell whether anything arrived meanwhile. A
-            // stream with nothing to say is probed on the provider's
-            // interval; one that has answered neither of two probes
-            // within the provider's idle tolerance is gone, whether the
-            // agent's carrier was reaped by a middlebox or the provider
-            // died (decision mimid-1wgh.133). The quiet period is kept
-            // across the turns of this loop: sending a frame does not start
-            // it again, since a carrier that is gone still takes frames
-            // into the kernel's buffers, and §4.4 counts the idle
-            // tolerance from when the provider was last heard (bead
-            // mimid-1wgh.177.1.35). A frame heard moves the end of the
-            // period to its own arrival plus a fresh interval, and each
-            // quiet period runs on from the end of the one before, so the
-            // provider is given up at most maxIdleSeconds plus one
-            // interval after it was last heard, as the server gives up on
-            // the agent (bead mimid-1wgh.177.1.41). The writer learns of a
-            // frame only when a period ends; that costs nothing, since a
-            // frame only ever moves the end later.
-            let mut probed = *lock(&writer_shared.last_heard);
-            let mut due = quiet_until(&prober, tokio::time::Instant::now());
-            loop {
-                tokio::select! {
-                    out = queue.recv() => {
-                        let Some(Out::Frame(frame)) = out else {
-                            break;
-                        };
-                        if sink.send(Message::Binary(frame.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    () = quiet(due) => {
-                        let heard = *lock(&writer_shared.last_heard);
-                        if let Some(at) = heard
-                            && heard != probed
-                        {
-                            probed = heard;
-                            prober.heard();
-                            due = quiet_until(&prober, at);
-                            continue;
-                        }
-                        let outcome = prober.quiet();
-                        due = due.and_then(|ended| quiet_until(&prober, ended));
-                        match outcome {
-                            Outcome::Dead => {
-                                tracing::debug!(
-                                    "the live stream answered no Ping; closing it"
-                                );
-                                break;
-                            }
-                            Outcome::Probe => {
-                                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            // A prober with no pair, whose wait is None.
-                            _ => continue,
-                        }
-                    }
-                }
-            }
-            writer_shared.alive.store(false, Ordering::SeqCst);
-            // At once: a provider that is gone may never answer the close
-            // frame, and the reader would wait for it.
-            writer_lost.notify_one();
-            // Sends the close frame.
-            let _ = sink.close().await;
-        });
-        let reader_shared = Arc::clone(&shared);
-        let wake = Arc::clone(wake);
-        let reader_lost = Arc::clone(lost);
-        let reader = tokio::spawn(async move {
-            while let Some(frame) = source.next().await {
-                // Anything at all, a Pong included, says the provider is
-                // still there: that is what the writer's probe asks.
-                *lock(&reader_shared.last_heard) = Some(tokio::time::Instant::now());
-                let Ok(Message::Binary(bytes)) = frame else {
-                    match frame {
-                        Ok(Message::Ping(_) | Message::Pong(_)) => continue,
-                        _ => break,
-                    }
-                };
-                if !read(&reader_shared, &bytes, &wake) {
-                    break;
-                }
-            }
-            reader_shared.alive.store(false, Ordering::SeqCst);
-            // Fail what is outstanding.
-            lock(&reader_shared.pending).clear();
-            reader_lost.notify_one();
-        });
-        Ok((
-            Self {
-                shared,
-                out,
-                next_id: AtomicU64::new(1),
-                tasks: Mutex::new(Some((writer, reader))),
-            },
-            hello,
-        ))
+        let (out, queue) = mpsc::channel::<Out>(OUT_BUFFER);
+        let writer = tokio::spawn(write_frames(
+            sink,
+            queue,
+            Arc::clone(&shared),
+            write_bound(hello),
+        ));
+        let writer_abort = writer.abort_handle();
+        let prober = tokio::spawn(probe(
+            Prober::new(hello.keepalive, seed),
+            out.clone(),
+            Arc::clone(&shared),
+            writer_abort.clone(),
+        ));
+        let reader = tokio::spawn(read_frames(
+            source,
+            Arc::clone(&shared),
+            Arc::clone(wake),
+            writer_abort.clone(),
+        ));
+        Self {
+            shared,
+            out,
+            next_id: AtomicU64::new(1),
+            writer_abort: Some(writer_abort),
+            tasks: Mutex::new(Some((writer, reader, prober))),
+        }
+    }
+
+    /// Ends the connection at once: callers fail, the reader and the
+    /// prober are woken, and the writer is aborted (bead mimid-hehk.147).
+    fn terminate(&self) {
+        end(&self.shared);
+        if let Some(writer) = &self.writer_abort {
+            writer.abort();
+        }
     }
 
     /// A connection that is not open and never was: the current one of
     /// a stream opened offline ([`Stream::offline`]) until the first is
-    /// opened. Its reader and writer never ran, so it notifies no `lost`;
-    /// the reconnection task sees it is not alive at once.
-    fn dead(notices: &Arc<Notices>) -> Self {
+    /// opened. Its reader, writer and prober never ran, so it notifies no
+    /// `lost`; the reconnection task sees it is not alive at once.
+    fn dead(lost: &Arc<Notify>, notices: &Arc<Notices>) -> Self {
         let (out, _) = mpsc::channel(1);
         Self {
             shared: Arc::new(Shared {
@@ -575,9 +578,12 @@ impl Connection {
                 feed: Mutex::default(),
                 alive: AtomicBool::new(false),
                 notices: Arc::clone(notices),
+                lost: Arc::clone(lost),
+                terminate: Notify::new(),
             }),
             out,
             next_id: AtomicU64::new(1),
+            writer_abort: None,
             tasks: Mutex::new(None),
         }
     }
@@ -592,37 +598,41 @@ impl Connection {
     }
 
     /// Sends a close frame, gives the writer [`CLOSE_GRACE`] to send it,
-    /// then stops both tasks and waits for them to end. Outstanding
+    /// then stops all three tasks and waits for them to end. Outstanding
     /// requests fail. A second call does nothing.
     async fn close(&self) {
-        let Some((writer, reader)) = lock(&self.tasks).take() else {
+        let Some((writer, reader, prober)) = lock(&self.tasks).take() else {
             return;
         };
-        self.shared.alive.store(false, Ordering::SeqCst);
         let _ = self.out.try_send(Out::Close);
         let writer_abort = writer.abort_handle();
         if tokio::time::timeout(CLOSE_GRACE, writer).await.is_err() {
             writer_abort.abort();
         }
+        end(&self.shared);
+        prober.abort();
         reader.abort();
+        let _ = prober.await;
         let _ = reader.await;
-        lock(&self.shared.pending).clear();
     }
 
     /// Sends `op` and waits for its answer, for at most [`TIMEOUT`]; a
     /// `Subscribe` waits on while its replay arrives, until [`TIMEOUT`]
     /// passes with no `Deliver`, the provider sending nothing else
     /// before the replay's `Ack` (bead mimid-hehk.138). A request that
-    /// times out is remembered, so its late answer is dropped.
+    /// times out is remembered, so its late answer is dropped. Waiting
+    /// for room in the writer's queue is part of that timeout; a request
+    /// whose frame was not written by then ends the connection, while
+    /// one that was written keeps it (bead mimid-hehk.147).
     async fn call(&self, what: &str, op: Op) -> Result<Answer, AgentError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let kind = op.kind();
         let (answer, mut waiting) = oneshot::channel();
         lock(&self.shared.pending).insert(id, (kind, answer));
-        // The reader marks the connection dead before it fails what is
-        // outstanding, so a request entered after that is seen here and
-        // not left for nothing to answer until the timeout (bead
-        // mimid-67e0.6).
+        // The task that ends the connection marks it dead before it
+        // fails what is outstanding, so a request entered after that is
+        // seen here and not left for nothing to answer until the timeout
+        // (bead mimid-67e0.6).
         if !self.alive() {
             lock(&self.shared.pending).remove(&id);
             return Err(stream_error(what, "the connection is closed"));
@@ -634,11 +644,30 @@ impl Connection {
             extra: Vec::new(),
         })
         .encode();
-        if self.out.send(Out::Frame(frame)).await.is_err() {
-            lock(&self.shared.pending).remove(&id);
-            return Err(stream_error(what, "the connection is closed"));
-        }
         let mut deadline = tokio::time::Instant::now() + TIMEOUT;
+        let written = Arc::new(AtomicBool::new(false));
+        let queued = tokio::time::timeout_at(
+            deadline,
+            self.out.send(Out::Frame {
+                bytes: frame,
+                written: Arc::clone(&written),
+            }),
+        )
+        .await;
+        match queued {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                lock(&self.shared.pending).remove(&id);
+                return Err(stream_error(what, "the connection is closed"));
+            }
+            Err(_) => {
+                lock(&self.shared.pending).remove(&id);
+                // Not even queued within the request's timeout: the
+                // writer is stuck, so the connection goes with it.
+                self.terminate();
+                return Err(stream_error(what, "timed out"));
+            }
+        }
         loop {
             if let Ok(answer) = tokio::time::timeout_at(deadline, &mut waiting).await {
                 return answer.map_err(|_| stream_error(what, "the connection closed"));
@@ -660,9 +689,198 @@ impl Connection {
                     .map_err(|_| stream_error(what, "the connection closed"));
             };
             lock(&self.shared.given_up).insert(id, kind);
+            if !written.load(Ordering::SeqCst) {
+                // The writer never got this request onto the socket, so
+                // the connection is stuck rather than the provider slow.
+                // End it instead of failing one request per TIMEOUT
+                // until the write's own deadline (bead mimid-hehk.147).
+                self.terminate();
+            }
             return Err(stream_error(what, "timed out"));
         }
     }
+}
+
+/// Writes what the queue holds, each frame within `write_within`
+/// (bead mimid-hehk.147). A write that does not finish in that time ends
+/// the connection: the writer stops, the queue closes, and the reader
+/// and the prober are woken. The prober is a task of its own, so a write
+/// blocked here does not hold up the keepalive.
+async fn write_frames<S>(
+    mut sink: futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    mut queue: mpsc::Receiver<Out>,
+    shared: Arc<Shared>,
+    write_within: Duration,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut graceful = false;
+    loop {
+        let next = {
+            let terminated = shared.terminate.notified();
+            tokio::pin!(terminated);
+            terminated.as_mut().enable();
+            if !shared.alive.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::select! {
+                _ = &mut terminated => None,
+                out = queue.recv() => Some(out),
+            }
+        };
+        let Some(Some(out)) = next else {
+            break;
+        };
+        let (message, written) = match out {
+            Out::Frame { bytes, written } => (Message::Binary(bytes.into()), Some(written)),
+            Out::Ping => (Message::Ping(Vec::new().into()), None),
+            Out::Close => {
+                graceful = true;
+                break;
+            }
+        };
+        match tokio::time::timeout(write_within, sink.send(message)).await {
+            Ok(Ok(())) => {
+                if let Some(written) = written {
+                    written.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(Err(_)) => break,
+            Err(_) => {
+                tracing::debug!(
+                    "the live stream's write made no progress within its bound; closing it"
+                );
+                break;
+            }
+        }
+    }
+    end(&shared);
+    if graceful {
+        // Sends the close frame.
+        let _ = tokio::time::timeout(write_within, sink.close()).await;
+    }
+}
+
+/// The keepalive's prober (draft-atwood-mimi-keepalive-00 §4.3, §4.4):
+/// a quiet connection is probed on the pair the provider stated, and
+/// one that has answered neither of two probes within the provider's
+/// idle tolerance is dead (decisions mimid-1wgh.133, mimid-1wgh.137).
+/// It runs apart from the writer so a blocked write does not stop it
+/// (bead mimid-hehk.147).
+async fn probe(
+    mut prober: Prober,
+    out: mpsc::Sender<Out>,
+    shared: Arc<Shared>,
+    writer: tokio::task::AbortHandle,
+) {
+    // When the provider was last heard as of this prober's last look,
+    // so it can tell whether anything arrived meanwhile. A stream with
+    // nothing to say is probed on the provider's interval; one that has
+    // answered neither of two probes within the provider's idle
+    // tolerance is gone, whether the agent's carrier was reaped by a
+    // middlebox or the provider died (decision mimid-1wgh.133). The quiet
+    // period is kept across the turns of this loop: sending a frame does
+    // not start it again, since a carrier that is gone still takes frames
+    // into the kernel's buffers, and §4.4 counts the idle tolerance from
+    // when the provider was last heard (bead mimid-1wgh.177.1.35). A frame
+    // heard moves the end of the period to its own arrival plus a fresh
+    // interval, and each quiet period runs on from the end of the one
+    // before, so the provider is given up at most maxIdleSeconds plus one
+    // interval after it was last heard, as the server gives up on the
+    // agent (bead mimid-1wgh.177.1.41). The prober learns of a frame only
+    // when a period ends; that costs nothing, since a frame only ever
+    // moves the end later.
+    let mut probed = *lock(&shared.last_heard);
+    let mut due = quiet_until(&prober, tokio::time::Instant::now());
+    loop {
+        let terminated = shared.terminate.notified();
+        tokio::pin!(terminated);
+        terminated.as_mut().enable();
+        if !shared.alive.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::select! {
+            _ = &mut terminated => break,
+            () = quiet(due) => {
+                let heard = *lock(&shared.last_heard);
+                if let Some(at) = heard
+                    && heard != probed
+                {
+                    probed = heard;
+                    prober.heard();
+                    due = quiet_until(&prober, at);
+                    continue;
+                }
+                let outcome = prober.quiet();
+                due = due.and_then(|ended| quiet_until(&prober, ended));
+                match outcome {
+                    Outcome::Dead => {
+                        tracing::debug!(
+                            "the live stream answered no Ping; closing it"
+                        );
+                        end(&shared);
+                        writer.abort();
+                        break;
+                    }
+                    Outcome::Probe => {
+                        // A full queue means the writer is not keeping
+                        // up; a probe would tell nothing more than that.
+                        if let Err(mpsc::error::TrySendError::Closed(_)) =
+                            out.try_send(Out::Ping)
+                        {
+                            break;
+                        }
+                    }
+                    // A prober with no pair, whose wait is None.
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Reads the provider's frames until it closes, the connection ends, or
+/// a frame is one the connection cannot go on with.
+async fn read_frames<S>(
+    mut source: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+    shared: Arc<Shared>,
+    wake: Arc<Notify>,
+    writer: tokio::task::AbortHandle,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    loop {
+        let terminated = shared.terminate.notified();
+        tokio::pin!(terminated);
+        terminated.as_mut().enable();
+        if !shared.alive.load(Ordering::SeqCst) {
+            break;
+        }
+        let frame = tokio::select! {
+            _ = &mut terminated => break,
+            frame = source.next() => frame,
+        };
+        let Some(frame) = frame else {
+            break;
+        };
+        // Anything at all, a Pong included, says the provider is still
+        // there: that is what the prober's probe asks.
+        *lock(&shared.last_heard) = Some(tokio::time::Instant::now());
+        let Ok(Message::Binary(bytes)) = frame else {
+            match frame {
+                Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+                _ => break,
+            }
+        };
+        if !read(&shared, &bytes, &wake) {
+            break;
+        }
+    }
+    end(&shared);
+    // A reader that ended has no writer to keep: a provider that closed
+    // may never answer the close frame, and a writer with nothing to
+    // send would wait on its queue for it.
+    writer.abort();
 }
 
 /// Handles one frame from the server; `false` if the connection ends.
@@ -1352,7 +1570,8 @@ impl Stream {
     ) -> Result<Self, AgentError> {
         let url = live_url(server_url)?;
         let notices = Arc::new(Notices::all());
-        let connection = Connection::dead(&notices);
+        let lost = Arc::new(Notify::new());
+        let connection = Connection::dead(&lost, &notices);
         Ok(Self::over(
             Link::new(
                 url,
@@ -1361,7 +1580,7 @@ impl Stream {
                 hello,
                 connection,
                 Arc::new(Notify::new()),
-                Arc::new(Notify::new()),
+                lost,
                 notices,
             ),
             false,
@@ -2342,7 +2561,15 @@ pub(crate) mod tests {
                     extra: Vec::new(),
                 })
                 .encode();
-                if sending.out.send(Out::Frame(frame)).await.is_err() {
+                if sending
+                    .out
+                    .send(Out::Frame {
+                        bytes: frame,
+                        written: Arc::new(AtomicBool::new(false)),
+                    })
+                    .await
+                    .is_err()
+                {
                     return id;
                 }
             }
@@ -2430,20 +2657,26 @@ pub(crate) mod tests {
                 feed: Mutex::default(),
                 alive: AtomicBool::new(true),
                 notices: Arc::new(Notices::all()),
+                lost: Arc::new(Notify::new()),
+                terminate: Notify::new(),
             }),
             out,
             next_id: AtomicU64::new(1),
+            writer_abort: None,
             tasks: Mutex::new(None),
         };
         (Arc::new(connection), sent)
     }
 
-    /// The request the agent sent next on a [`bare_connection`].
+    /// The request the agent sent next on a [`bare_connection`], marked
+    /// written so the call's timeout keeps the connection for a late
+    /// answer.
     async fn sent_request(sent: &mut mpsc::Receiver<Out>) -> Request {
-        let Some(Out::Frame(frame)) = sent.recv().await else {
+        let Some(Out::Frame { bytes, written }) = sent.recv().await else {
             panic!("the agent sent no request")
         };
-        match ClientMessage::decode(&frame) {
+        written.store(true, Ordering::SeqCst);
+        match ClientMessage::decode(&bytes) {
             Ok(ClientMessage::Request(request)) => request,
             other => panic!("not a request: {other:?}"),
         }
@@ -2595,5 +2828,262 @@ pub(crate) mod tests {
             &ack(barrier_id, AckResult::Done).encode(),
             &wake
         ));
+    }
+
+    // ---- bead mimid-hehk.147: a blocked write ----
+
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// A transport whose writes succeed until `block` is set and then
+    /// wait forever, and whose reads wait forever: a test stops the
+    /// writer at an exact moment, with no socket buffer to fill.
+    struct BlockWrites {
+        block: Arc<AtomicBool>,
+        blocked: Arc<Notify>,
+        blocked_at: Arc<Mutex<Option<tokio::time::Instant>>>,
+    }
+
+    impl AsyncRead for BlockWrites {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for BlockWrites {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.block.load(Ordering::SeqCst) {
+                let mut at = lock(&self.blocked_at);
+                if at.is_none() {
+                    *at = Some(tokio::time::Instant::now());
+                }
+                drop(at);
+                self.blocked.notify_one();
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A real [`Connection`] over a [`BlockWrites`], the handles that
+    /// block its writer and see it block, and its `lost` notification.
+    async fn blocking_connection(
+        keepalive: Option<Keepalive>,
+        seed: u64,
+    ) -> (
+        Arc<Connection>,
+        Arc<AtomicBool>,
+        Arc<Notify>,
+        Arc<Mutex<Option<tokio::time::Instant>>>,
+        Arc<Notify>,
+    ) {
+        let io = BlockWrites {
+            block: Arc::new(AtomicBool::new(false)),
+            blocked: Arc::new(Notify::new()),
+            blocked_at: Arc::new(Mutex::new(None)),
+        };
+        let (block, blocked, blocked_at) = (
+            Arc::clone(&io.block),
+            Arc::clone(&io.blocked),
+            Arc::clone(&io.blocked_at),
+        );
+        let socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            io,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let wake = Arc::new(Notify::new());
+        let lost = Arc::new(Notify::new());
+        let notices = Arc::new(Notices::all());
+        let connection = Connection::attach(
+            socket,
+            &provider_hello(keepalive),
+            &wake,
+            &lost,
+            &notices,
+            seed,
+        );
+        (Arc::new(connection), block, blocked, blocked_at, lost)
+    }
+
+    /// Blocks `connection`'s writer on its next frame and waits until it
+    /// is stuck there.
+    async fn block_writer(connection: &Connection, block: &Arc<AtomicBool>, blocked: &Arc<Notify>) {
+        block.store(true, Ordering::SeqCst);
+        connection
+            .out
+            .send(Out::Frame {
+                bytes: vec![7; 256],
+                written: Arc::new(AtomicBool::new(false)),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), blocked.notified())
+            .await
+            .expect("the writer did not block");
+    }
+
+    /// When `blocked_at` says the writer stuck.
+    fn blocked_at(at: &Arc<Mutex<Option<tokio::time::Instant>>>) -> tokio::time::Instant {
+        lock(at).expect("the writer has not blocked")
+    }
+
+    /// Bead mimid-hehk.147 (regression): a write the provider never takes
+    /// is bounded, and at the deadline the connection ends: a caller
+    /// waiting on it is woken, and the connection is dead. Before, the
+    /// writer awaited `sink.send` without a deadline, so a full socket
+    /// buffer held it, its queue and every caller until TCP gave up.
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_write_is_bounded_and_ends_the_connection() {
+        let pair = Keepalive::new(1, 5).expect("a usable pair");
+        let (connection, block, blocked, at, lost) = blocking_connection(Some(pair), 1).await;
+        block_writer(&connection, &block, &blocked).await;
+        let deadline = blocked_at(&at) + pair.max_idle();
+        let call = spawn_call(&connection, Op::ListChats);
+        tokio::time::sleep_until(deadline - Duration::from_millis(1)).await; // clock is the event: just before the write's deadline
+        assert!(connection.alive(), "the connection ended before its write");
+        tokio::time::sleep_until(deadline + Duration::from_secs(1)).await; // clock is the event: just past the write's deadline
+        assert!(
+            !connection.alive(),
+            "a blocked write did not end the connection"
+        );
+        tokio::time::timeout(Duration::from_secs(1), lost.notified())
+            .await
+            .expect("the stream was not told the connection ended");
+        let error = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .expect("the caller was not woken")
+            .expect("the call task panicked")
+            .expect_err("the call was answered");
+        assert!(error.to_string().contains("closed"), "{error}");
+        let error = connection
+            .call("test", Op::ListChats)
+            .await
+            .expect_err("a dead connection took a request");
+        assert!(error.to_string().contains("closed"), "{error}");
+    }
+
+    /// Bead mimid-hehk.147 (regression): a sink whose write blocks does
+    /// not stop the keepalive. The writer is stuck after two quiet
+    /// periods; the prober's next two periods end the connection at the
+    /// idle tolerance, before the write's own bound (measured from the
+    /// block) would. Before, the prober ran in the writer's `select!`, so
+    /// the blocked write stopped it too.
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_write_does_not_stop_the_keepalive() {
+        let pair = Keepalive::new(1, 10).expect("a usable pair");
+        let seed = 7;
+        let (connection, block, blocked, at, _lost) = blocking_connection(Some(pair), seed).await;
+        let start = tokio::time::Instant::now();
+        let mut oracle = Prober::new(Some(pair), seed);
+        let mut due = start;
+        for _ in 0..2 {
+            due += oracle.wait().expect("the provider stated a pair");
+            assert_eq!(oracle.quiet(), Outcome::Probe);
+        }
+        let mut dead_at = due;
+        loop {
+            dead_at += oracle.wait().expect("the provider stated a pair");
+            if oracle.quiet() == Outcome::Dead {
+                break;
+            }
+        }
+        tokio::time::sleep_until(due + Duration::from_millis(1)).await; // clock is the event: two probes have gone unanswered
+        block_writer(&connection, &block, &blocked).await;
+        let blocked = blocked_at(&at);
+        assert!(
+            dead_at - blocked < pair.max_idle(),
+            "the keepalive would end it after the write's own bound"
+        );
+        tokio::time::sleep_until(dead_at - Duration::from_millis(1)).await; // clock is the event: just before the keepalive gives up
+        assert!(connection.alive(), "the keepalive gave up early");
+        tokio::time::sleep_until(dead_at + Duration::from_millis(1)).await; // clock is the event: two probes unanswered for the idle tolerance
+        assert!(
+            !connection.alive(),
+            "a blocked write kept the keepalive from ending the connection"
+        );
+    }
+
+    /// Bead mimid-hehk.147 (regression): a caller that finds the
+    /// writer's queue full does not wait forever. Before, `out.send`
+    /// had no deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_writer_queue_does_not_wait_forever() {
+        let (connection, block, blocked, _at, _lost) = blocking_connection(None, 0).await;
+        block_writer(&connection, &block, &blocked).await;
+        for _ in 0..OUT_BUFFER {
+            connection
+                .out
+                .send(Out::Frame {
+                    bytes: vec![7; 8],
+                    written: Arc::new(AtomicBool::new(false)),
+                })
+                .await
+                .unwrap();
+        }
+        let start = tokio::time::Instant::now();
+        let call = spawn_call(&connection, Op::ListChats);
+        let error = tokio::time::timeout(TIMEOUT + Duration::from_secs(1), call)
+            .await
+            .expect("a full queue waited forever")
+            .expect("the call task panicked")
+            .expect_err("the call was answered");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(start.elapsed() >= TIMEOUT, "the queue did not wait");
+        assert!(
+            !connection.alive(),
+            "a queue full for the request's timeout left the connection up"
+        );
+    }
+
+    /// Bead mimid-hehk.147 (regression): a request that times out with
+    /// its frame still unwritten ends the connection, so the next call
+    /// fails at once instead of after another [`TIMEOUT`]. A request
+    /// whose frame was written keeps the connection for its late answer
+    /// (bead mimid-hehk.138).
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_times_out_unwritten_ends_the_connection() {
+        let (connection, block, blocked, _at, _lost) = blocking_connection(None, 0).await;
+        block_writer(&connection, &block, &blocked).await;
+        let start = tokio::time::Instant::now();
+        let call = spawn_call(&connection, Op::ListChats);
+        tokio::time::sleep_until(start + Duration::from_secs(1)).await; // clock is the event: the request is queued behind the write
+        tokio::time::sleep_until(start + TIMEOUT - Duration::from_millis(1)).await; // clock is the event: just before the request's timeout
+        assert!(connection.alive(), "the connection ended early");
+        tokio::time::sleep_until(start + TIMEOUT + Duration::from_millis(1)).await; // clock is the event: the request's timeout
+        let error = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .expect("the caller was not woken")
+            .expect("the call task panicked")
+            .expect_err("the call was answered");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            !connection.alive(),
+            "an unwritten request timed out and left the connection up"
+        );
+        let error = connection
+            .call("test", Op::ListChats)
+            .await
+            .expect_err("a dead connection took a request");
+        assert!(error.to_string().contains("closed"), "{error}");
     }
 }

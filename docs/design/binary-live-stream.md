@@ -731,9 +731,13 @@ ended or the request timed out, may send it again on a new connection.
 mimid's agent times out a request, and the hello, after 30 seconds; a
 `Subscribe` after 30 seconds with no `Deliver`, since its `Ack` comes
 only after the whole replay (Section 6.2). It drops a late `Ack` or
-`Error` of a request it timed out without closing the connection, and
-still takes a late `Subscribe` `Ack`'s position after the replay it
-covers (bead mimid-hehk.138).
+`Error` of a request whose frame it had written by the timeout without
+closing the connection, and still takes a late `Subscribe` `Ack`'s
+position after the replay it covers (bead mimid-hehk.138). A request
+whose frame the writer had not written by the timeout ends the
+connection instead: the write is stuck, and keeping the connection
+would fail one request after another until the write's own deadline
+(bead mimid-hehk.147).
 
 ## 6. Receiving Messages
 
@@ -2168,7 +2172,12 @@ that is not keeping up then loses its queued frames and the last
 `Error` (bead mimid-hehk.27). The bound is on one whole frame, so a
 client whose link takes longer than the idle tolerance to carry one
 frame of up to `maxMessageBytes` is closed too: at mimid's 120 seconds,
-one below about 140 kB/s for the largest frame.
+one below about 140 kB/s for the largest frame. mimid's agent bounds
+its writes the same way, by the idle tolerance of the pair the provider
+stated, or by the pair it offered when the provider stated none; a
+caller waits at most 30 seconds for room in the writer's queue, and its
+request timeout ends the connection if its frame was never written
+(bead mimid-hehk.147).
 
 ### 13.4. Who Probes on What
 
@@ -2178,8 +2187,8 @@ one below about 140 kB/s for the largest frame.
   states neither value still works.
 - A client probes the provider on the pair the provider stated. A
   client told no pair does not probe, having no interval the provider
-  undertook to answer; it then notices a dead connection only when a
-  request times out.
+  undertook to answer; it then notices a dead connection when a write
+  or a request times out (bead mimid-hehk.147).
 
 mimid states `minIntervalSeconds` 30 and `maxIdleSeconds` 120 at both
 ends (INVENTED, NOT FROM SPEC). 15 × 30 = 450 is under 4 × 120 = 480. P
@@ -2741,7 +2750,8 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Outstanding requests | 16 per connection | decision mimid-1wgh.78 |
 | Connections per account (Section 4.6) | 2 per client bound to the account's user, plus 2 (`ACCOUNT_CONNECTION_SLACK`: a device not yet bound), counted at each hello; past it the oldest is closed with `rateLimited` and a `retryAfter` drawn from `[retry_after_s, 2 × retry_after_s)` of `[admission]`. An account's requests waiting for its places are capped at that number × 16 (the outstanding requests per connection) unless `[admission] account_waiting` sets a number | bead mimid-hehk.299 (Mark, 2026-12-12: option B) |
 | Hello deadline | 10 s | decision mimid-1wgh.73 |
-| Client request timeout | 30 s (mimid's agent); for `Subscribe`, 30 s with no `Deliver` (Section 6.2); a late answer to a request that timed out is dropped, the connection kept | bead mimid-hehk.138 |
+| Client request timeout | 30 s (mimid's agent); for `Subscribe`, 30 s with no `Deliver` (Section 6.2); a late answer to a request whose frame was written by then is dropped, the connection kept; one whose frame was not written ends the connection | beads mimid-hehk.138, mimid-hehk.147 |
+| Bound on one agent write | the idle tolerance of the provider's keepalive pair, or the 120 s of the pair the agent offered when the provider stated none; a write that does not finish in it ends the connection; a caller waits at most 30 s for room in the writer's queue (mimid's agent) | bead mimid-hehk.147 |
 | Idle period of the agent's connection for attachments | 30 s (mimid's agent; Section 4.6) | decision mimid-1wgh.184 |
 | Reopening the agent's connection for attachments after a failed open | after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s with each failed open in a row; transfers meanwhile fail without opening (mimid's agent) | bead mimid-1wgh.177.1.40.8 |
 | Reopening the agent's connection after it was lost | a sync woken after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s (`RETRY_MIN`, `RETRY_MAX`) while no connection is open, back to 1 s after losing a connection the provider spoke on after its hello; a request in between opens one at once (mimid's agent) | bead mimid-1wgh.177.1.13 |
