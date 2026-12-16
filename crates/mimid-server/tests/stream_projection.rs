@@ -22,6 +22,9 @@ mod common;
 #[path = "common/notify.rs"]
 mod common_notify;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/key_packages.rs"]
+mod key_packages;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/live.rs"]
 mod live;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
@@ -46,7 +49,10 @@ use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::follower::Follower;
 use mimid_server::hub::Hub;
 use mimid_server::hub::fanout::LocalDelivery;
-use mimid_server::store::{BearerToken, FanoutKind, NewFanout, Store};
+use mimid_server::store::{
+    AcceptedKind, BearerToken, ConsentDecision, ConsentKey, FanoutKind, MetadataUpdate, NewFanout,
+    ReceivedConsent, Store,
+};
 use mimid_server::stream::{self, StreamOptions};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -949,6 +955,23 @@ async fn claims(f: &Fixture) -> Vec<(String, Vec<u8>)> {
     rows
 }
 
+/// The number of rows `query` counts for `user`.
+async fn count_for(db: &SqlitePool, query: &str, user: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
+        .bind(user)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// The number of rows in `table`.
+async fn count_all(db: &SqlitePool, table: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
 /// Bead mimid-hehk.304; decision mimid-1wgh.12.38 as amended 2026-12-12:
 /// the message sweep deletes a KeyPackage claim made longer ago than both
 /// the longest KeyPackage lifetime (RFC 9420 §7.2,
@@ -1031,6 +1054,455 @@ async fn deleting_an_account_deletes_its_claims() {
     let gone = f.store.delete_account(ALICE).await.unwrap().unwrap();
     assert_eq!(gone.claims, 2, "{gone:?}");
     assert_eq!(claims(&f).await, [(BOB.to_owned(), b"bob".to_vec())]);
+    f.close().await;
+}
+
+/// Bead mimid-hehk.57: a local user's follower, Chat, Consent and
+/// accepted-request rows are keyed by URI. Deleting the account must take
+/// them with it, or the next account created under that URI inherits the
+/// old user's rooms, retained messages, consent decisions and asset
+/// access. Hosted rooms and their follower log are provider state and
+/// stay.
+#[tokio::test]
+async fn a_recreated_account_inherits_no_chats_messages_or_asset_access() {
+    let f = fixture().await;
+    f.join(DEN, ALICE, 1, JOINED).await;
+    f.join(PATIO, ALICE, 1, JOINED).await;
+    f.append(DEN, RECEIVED, b"retained message").await;
+    let den_chat = f.chat_id(ALICE, DEN).await;
+    let written = f
+        .store
+        .update_chat_private_metadata(ALICE, &den_chat, |_| {
+            Ok::<_, ()>(Some(r#"{"mimi":{"read":true}}"#.to_owned()))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(written, MetadataUpdate::Written));
+
+    let key_request = key_packages::request(&key_packages::Ask {
+        requesting_user: ALICE,
+        credential_identity: ALICE,
+        target_user: BOB,
+        room_id: DEN,
+        required_capabilities: key_packages::NO_REQUIREMENTS,
+    });
+    // An asset of another user, which membership of DEN would let the
+    // old account fetch.
+    let mut bob = f.bob().await;
+    let url = match bob
+        .ok(Op::Upload {
+            data: b"bob's asset".to_vec(),
+            media_type: None,
+        })
+        .await
+    {
+        AckResult::Upload { url, .. } => url,
+        other => panic!("{other:?}"),
+    };
+    drop(bob);
+
+    f.store.delete_account(ALICE).await.unwrap().unwrap();
+    let account = f.store.create_account(&domain(), ALICE, 10).await.unwrap();
+    let token = f.store.issue_token(&account, 11).await.unwrap();
+    let mut new = Live::open(&f.base, &token.expose_secret()).await;
+
+    let (_, listed) = chats(&mut new).await;
+    assert!(listed.is_empty(), "{listed:?}");
+    let (replayed, _) = new.subscribe(None).await;
+    assert!(replayed.is_empty(), "{replayed:?}");
+
+    let error = new
+        .refused(Op::FetchAsset {
+            room: DEN.to_owned(),
+            url,
+        })
+        .await;
+    assert_eq!(error.code, "notFound", "{error:?}");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("not a member of a followed room"),
+        "{error:?}"
+    );
+
+    let error = new
+        .refused(Op::FetchKeyMaterial {
+            room: DEN.to_owned(),
+            request: key_request,
+        })
+        .await;
+    assert_eq!(error.code, mimid_live::code::INVALID_ARGUMENTS, "{error:?}");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("no Chat of this account is bound to roomId"),
+        "{error:?}"
+    );
+
+    // The old Chat's privateMetadata went with the Chat.
+    let db = f.db().await;
+    assert_eq!(
+        count_for(
+            &db,
+            "SELECT COUNT(*) FROM chat_private_metadata WHERE chat_id = ?",
+            &den_chat,
+        )
+        .await,
+        0
+    );
+    db.close().await;
+    f.close().await;
+}
+
+/// Bead mimid-hehk.57: the Consent rows of a deleted user go with the
+/// account, so the next account under the URI sees neither the old
+/// records nor their state. Received requests and updates addressed to
+/// the URI go too.
+#[tokio::test]
+async fn a_recreated_account_inherits_no_consent() {
+    let f = fixture().await;
+    let carol = "mimi://c.example/u/carol";
+    let outgoing = ConsentKey {
+        requester_uri: ALICE,
+        target_uri: BOB,
+        room_id: None,
+    };
+    f.store
+        .create_consent_record(ALICE, &outgoing, true, None, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let incoming = ConsentKey {
+        requester_uri: carol,
+        target_uri: ALICE,
+        room_id: Some(DEN),
+    };
+    f.store
+        .create_consent_record(ALICE, &incoming, false, Some(ConsentDecision::Revoke), 2)
+        .await
+        .unwrap()
+        .unwrap();
+    // One destroyed record, pruned: it leaves the account's floor in
+    // consent_pruned. Another destroyed later stays in consent_destroyed.
+    let dead = f
+        .store
+        .create_consent_record(
+            ALICE,
+            &ConsentKey {
+                requester_uri: carol,
+                target_uri: ALICE,
+                room_id: None,
+            },
+            false,
+            Some(ConsentDecision::Grant),
+            3,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.store
+            .destroy_consent_record(ALICE, &dead.id, 4)
+            .await
+            .unwrap()
+    );
+    assert_eq!(f.store.prune_consent_destroyed(10).await.unwrap(), 1);
+    let dead = f
+        .store
+        .create_consent_record(
+            ALICE,
+            &ConsentKey {
+                requester_uri: carol,
+                target_uri: ALICE,
+                room_id: Some(PATIO),
+            },
+            false,
+            Some(ConsentDecision::Grant),
+            5,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.store
+            .destroy_consent_record(ALICE, &dead.id, 50)
+            .await
+            .unwrap()
+    );
+    let received = ReceivedConsent {
+        entry: b"consent entry".to_vec(),
+        from_domain: "c.example".to_owned(),
+        received_at: 1,
+    };
+    f.store
+        .put_consent_request(
+            &ConsentKey {
+                requester_uri: carol,
+                target_uri: ALICE,
+                room_id: None,
+            },
+            &received,
+            10,
+        )
+        .await
+        .unwrap();
+    f.store
+        .put_consent_update(
+            &ConsentKey {
+                requester_uri: ALICE,
+                target_uri: carol,
+                room_id: None,
+            },
+            ConsentDecision::Revoke,
+            &received,
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.store.consent_records(ALICE).await.unwrap().len(), 2);
+    assert!(f.store.consent_state(ALICE).await.unwrap() > 0);
+
+    f.store.delete_account(ALICE).await.unwrap().unwrap();
+    let account = f.store.create_account(&domain(), ALICE, 10).await.unwrap();
+    let token = f.store.issue_token(&account, 11).await.unwrap();
+    let mut new = Live::open(&f.base, &token.expose_secret()).await;
+    match new.ok(Op::ListConsent).await {
+        AckResult::ListConsent { state, records } => {
+            assert_eq!(state, "0");
+            assert!(records.is_empty(), "{records:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The old target's revoke no longer answers for the new account.
+    assert_eq!(
+        f.store.consent_decision(ALICE, carol, DEN).await.unwrap(),
+        None
+    );
+
+    let db = f.db().await;
+    for (query, what) in [
+        (
+            "SELECT COUNT(*) FROM consent_record WHERE owner_uri = ?",
+            "records",
+        ),
+        (
+            "SELECT COUNT(*) FROM consent_destroyed WHERE owner_uri = ?",
+            "destroyed records",
+        ),
+        (
+            "SELECT COUNT(*) FROM consent_pruned WHERE owner_uri = ?",
+            "pruning floor",
+        ),
+        (
+            "SELECT COUNT(*) FROM consent_request WHERE target_uri = ?",
+            "received requests",
+        ),
+        (
+            "SELECT COUNT(*) FROM consent_update WHERE requester_uri = ?",
+            "received updates",
+        ),
+    ] {
+        assert_eq!(count_for(&db, query, ALICE).await, 0, "{what}");
+    }
+    db.close().await;
+    f.close().await;
+}
+
+/// Bead mimid-hehk.57: exactly the deleted user's URI-keyed rows go;
+/// another user's rows and the provider's follower log stay, and
+/// key_package_claim keeps the behaviour of bead mimid-hehk.304.
+#[tokio::test]
+async fn deleting_an_account_removes_only_that_users_uri_keyed_rows() {
+    let f = fixture().await;
+    let carol = "mimi://c.example/u/carol";
+    let mut chats_of = std::collections::BTreeMap::new();
+    for user in [ALICE, BOB] {
+        f.join(DEN, user, 1, JOINED).await;
+        let chat = f.chat_id(user, DEN).await;
+        chats_of.insert(user, chat.clone());
+        let written = f
+            .store
+            .update_chat_private_metadata(user, &chat, |_| {
+                Ok::<_, ()>(Some(r#"{"mimi":{"read":true}}"#.to_owned()))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(written, MetadataUpdate::Written));
+        let key = ConsentKey {
+            requester_uri: user,
+            target_uri: carol,
+            room_id: None,
+        };
+        f.store
+            .create_consent_record(user, &key, true, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        f.store
+            .record_accepted(
+                user,
+                DEN,
+                AcceptedKind::Send,
+                &[u8::try_from(user.len()).unwrap(); 32],
+                b"response",
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store
+                .bind_client(
+                    user,
+                    &format!("{user}/device"),
+                    format!("{user} key").as_bytes(),
+                    None,
+                )
+                .await
+                .unwrap(),
+            mimid_server::store::ClientBinding::Bound
+        );
+        assert_eq!(
+            f.store
+                .insert_key_package(&mimid_server::store::NewKeyPackage {
+                    client_id: &format!("{user}/device"),
+                    user_uri: user,
+                    signature_key: format!("{user} key").as_bytes(),
+                    reference: format!("{user} ref").as_bytes(),
+                    bytes: b"key package",
+                    last_resort: false,
+                    not_after: 9_000_000_000,
+                })
+                .await
+                .unwrap(),
+            mimid_server::store::KeyPackageInsert::Inserted
+        );
+    }
+    f.append(DEN, RECEIVED, b"shared retained message").await;
+    f.claim_by(ALICE, b"alice claim", 1).await;
+    f.claim_by(BOB, b"bob claim", 2).await;
+    let received = ReceivedConsent {
+        entry: b"consent entry".to_vec(),
+        from_domain: "c.example".to_owned(),
+        received_at: 1,
+    };
+    f.store
+        .put_consent_request(
+            &ConsentKey {
+                requester_uri: carol,
+                target_uri: BOB,
+                room_id: None,
+            },
+            &received,
+            10,
+        )
+        .await
+        .unwrap();
+    f.store
+        .put_consent_update(
+            &ConsentKey {
+                requester_uri: BOB,
+                target_uri: carol,
+                room_id: None,
+            },
+            ConsentDecision::Grant,
+            &received,
+        )
+        .await
+        .unwrap();
+
+    let db = f.db().await;
+    let provider_before = (
+        count_all(&db, "follower_room").await,
+        count_all(&db, "follower_event").await,
+    );
+    db.close().await;
+
+    let gone = f.store.delete_account(ALICE).await.unwrap().unwrap();
+    assert_eq!(gone.claims, 1, "{gone:?}");
+    let alice_hash = [u8::try_from(ALICE.len()).unwrap(); 32];
+    assert_eq!(
+        f.store
+            .accepted_response(ALICE, DEN, AcceptedKind::Send, &alice_hash, 1000)
+            .await
+            .unwrap(),
+        None,
+        "the old account's accepted answer is not replayed"
+    );
+    assert_eq!(f.store.key_package_modseq(ALICE).await.unwrap(), 0);
+    assert_eq!(f.store.client_modseq(ALICE).await.unwrap(), 0);
+
+    let db = f.db().await;
+    for (query, what) in [
+        (
+            "SELECT COUNT(*) FROM follower_member WHERE user_uri = ?",
+            "memberships",
+        ),
+        (
+            "SELECT COUNT(*) FROM follower_chat WHERE user_uri = ?",
+            "Chats",
+        ),
+        (
+            "SELECT COUNT(*) FROM consent_record WHERE owner_uri = ?",
+            "consent records",
+        ),
+        (
+            "SELECT COUNT(*) FROM accepted_request WHERE user_uri = ?",
+            "accepted requests",
+        ),
+        (
+            "SELECT COUNT(*) FROM key_package_change WHERE user_uri = ?",
+            "KeyPackage change state",
+        ),
+        (
+            "SELECT COUNT(*) FROM client_change WHERE user_uri = ?",
+            "Client change state",
+        ),
+    ] {
+        assert_eq!(count_for(&db, query, ALICE).await, 0, "alice's {what}");
+        assert_eq!(
+            count_for(&db, query, BOB).await,
+            1,
+            "bob's {what} must stay"
+        );
+    }
+    for (user, expected) in [(ALICE, 0), (BOB, 1)] {
+        assert_eq!(
+            count_for(
+                &db,
+                "SELECT COUNT(*) FROM chat_private_metadata WHERE chat_id = ?",
+                &chats_of[user],
+            )
+            .await,
+            expected,
+            "{user}'s private metadata"
+        );
+    }
+    // key_package_claim is not user state: bead mimid-hehk.304 deletes
+    // the deleted owner's claims and leaves the others'.
+    assert_eq!(
+        count_for(
+            &db,
+            "SELECT COUNT(*) FROM key_package_claim WHERE user_uri = ?",
+            ALICE,
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count_for(
+            &db,
+            "SELECT COUNT(*) FROM key_package_claim WHERE user_uri = ?",
+            BOB,
+        )
+        .await,
+        1
+    );
+    // The rooms the provider follows and their log are not the user's.
+    assert_eq!(
+        (
+            count_all(&db, "follower_room").await,
+            count_all(&db, "follower_event").await,
+        ),
+        provider_before
+    );
+    db.close().await;
     f.close().await;
 }
 

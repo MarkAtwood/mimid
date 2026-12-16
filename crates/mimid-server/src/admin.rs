@@ -55,13 +55,18 @@
 //!   `set-name <userUri> [name]` and `set-attr <userUri> <key> [value]`
 //!   set them, and leaving the value off clears the name or removes the
 //!   attribute; `delete-user <userUri>` deletes the account with its
-//!   tokens, its clients, their KeyPackages and the blobs it uploaded
-//!   (whose `/assets/` links in other members' messages then stop
-//!   working; bead mimid-1wgh.177.1.12), and its answer says what
-//!   it left -- the claims against those KeyPackages, which outlive
-//!   their owner, and the rooms this provider hosts, which a Commit and
-//!   not a delete removes a user from (bead mimid-1wgh.172.5). The name
-//!   and the attributes are INVENTED, NOT FROM SPEC;
+//!   tokens, its clients, their KeyPackages, the claims against those
+//!   KeyPackages, the blobs it uploaded (whose `/assets/` links in
+//!   other members' messages then stop working; bead
+//!   mimid-1wgh.177.1.12), and every row keyed to the user: its
+//!   follower memberships, Chats and their privateMetadata, its Consent
+//!   records and received consent entries, its accepted requests, and
+//!   its KeyPackage and Client change state (bead mimid-hehk.57). Its
+//!   answer says what it left -- the rooms this provider hosts, which a
+//!   Commit and not a delete removes a user from (bead
+//!   mimid-1wgh.172.5) -- and no other provider is told. A new account
+//!   with the same URI starts with none of the old account's rows. The
+//!   name and the attributes are INVENTED, NOT FROM SPEC;
 //! - `views room <roomId>`: that room's log by kind, the fanout
 //!   sequences retention has left, and for each destination provider
 //!   what is stored for it and the runs of sequences it took part in,
@@ -216,7 +221,8 @@ enum Command {
         value: Option<String>,
     },
     /// `delete-user <userUri>`: the account, its tokens, its clients,
-    /// their KeyPackages and its blobs. What it leaves is in the answer.
+    /// their KeyPackages and its blobs, with every row keyed to the
+    /// user. What it leaves is in the answer.
     DeleteUser(String),
     /// `peers`: each peer's observations, mode and pin (decision
     /// mimid-1wgh.371).

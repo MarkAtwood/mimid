@@ -1079,13 +1079,36 @@ impl Store {
     ///   other members' messages may carry one, so their links stop
     ///   working; the answer counts the blobs and their octets so the
     ///   operator knows what went.
+    /// - **Removed from the follower's view**: the user's memberships
+    ///   (`follower_member`), Chats (`follower_chat`) and their
+    ///   privateMetadata (`chat_private_metadata`). A Chat is the
+    ///   account's own view of a room, so it goes with the account; the
+    ///   followed room and its events stay, and a new account under the
+    ///   same URI sees none of them (bead mimid-hehk.57).
+    /// - **Removed from Consent and replay**: the user's Consent records
+    ///   and their destroyed records and pruning floor
+    ///   (`consent_record`, `consent_destroyed`, `consent_pruned`), the
+    ///   consent requests and updates received for the user
+    ///   (`consent_request`, `consent_update`), the
+    ///   accepted requests that replay an answer to the user
+    ///   (`accepted_request`), and the user's KeyPackage and Client
+    ///   change state (`key_package_change`, `client_change`).
     /// - **Left**: every room this provider hosts, because a room is an MLS group
     ///   whose members are leaves in a tree, not rows owned by an
     ///   account. Removing the user from those rooms is a Commit, which
-    ///   is `remove` and not this.
+    ///   is `remove` and not this. The followed rooms' log
+    ///   (`follower_room`, `follower_event`, `welcome_ref`) is provider
+    ///   state shared by all its users and stays; only the user's
+    ///   memberships and Chats above go. The provider-wide counters
+    ///   (`consent_modseq`, `follower_gone`) stay too.
     /// - **Not announced**: no other provider is told. There is no MIMI
     ///   operation that says a user is gone, so a peer learns it from
-    ///   the next refusal.
+    ///   the next refusal, and what a peer stored under the URI is that
+    ///   peer's own.
+    ///
+    /// A new account created with the same URI starts with none of the
+    /// old account's follower, Chat, Consent, accepted-request or key
+    /// material state (bead mimid-hehk.57).
     ///
     /// # Errors
     ///
@@ -1100,6 +1123,51 @@ impl Store {
         let Some((account_id,)) = account else {
             return Ok(None);
         };
+        // Bead mimid-hehk.57: rows keyed by the URI, not by the account.
+        // The privateMetadata goes before its Chat, whose id it
+        // references. The followed rooms and their events are shared
+        // provider state and stay.
+        sqlx::query(
+            "DELETE FROM chat_private_metadata WHERE chat_id IN \
+             (SELECT chat_id FROM follower_chat WHERE user_uri = ?1)",
+        )
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM follower_chat WHERE user_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM follower_member WHERE user_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM consent_record WHERE owner_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM consent_destroyed WHERE owner_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM consent_pruned WHERE owner_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        // A received request is for a local target; a received update is
+        // for a local requester (protocol-07 §5.7).
+        sqlx::query("DELETE FROM consent_request WHERE target_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM consent_update WHERE requester_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM accepted_request WHERE user_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
         // Bead mimid-hehk.304; decision mimid-1wgh.12.38 as amended
         // 2026-12-12.
         let claims = sqlx::query("DELETE FROM key_package_claim WHERE user_uri = ?1")
@@ -1131,6 +1199,16 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         gone.clients = done.rows_affected();
+        // The triggers on key_package and client log the removals above;
+        // those rows are the user's state too (bead mimid-hehk.57).
+        sqlx::query("DELETE FROM key_package_change WHERE user_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM client_change WHERE user_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
         let (blobs, octets): (i64, i64) = sqlx::query_as(
             "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blob WHERE account_id = ?1",
         )

@@ -859,11 +859,15 @@ async fn set_profile(
 
 /// `DELETE /local/v1/users/{user}`: delete the account, its tokens, its
 /// clients, their KeyPackages, the claims made against those (bead
-/// mimid-hehk.304) and the blobs it uploaded.
+/// mimid-hehk.304), the blobs it uploaded, and every row keyed to the
+/// user: follower memberships, Chats and privateMetadata, Consent
+/// records and received consent entries, accepted requests, and
+/// KeyPackage and Client change state (bead mimid-hehk.57).
 ///
 /// The answer says what was left as well as what went, because what it
 /// leaves is the part an operator has to act on separately: the rooms
-/// this provider hosts.
+/// this provider hosts. A new account with the same URI starts with
+/// none of the old account's rows.
 async fn delete_user(State(store): State<Store>, Path(user): Path<String>) -> Response {
     match store.delete_account(&user).await {
         Ok(Some(gone)) => {
