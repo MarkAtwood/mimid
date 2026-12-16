@@ -178,7 +178,7 @@ pub mod x509;
 #[cfg(test)]
 mod x509_tests;
 
-pub use identity::{Identity, KeyPackageKind};
+pub use identity::{CredentialSnapshot, Identity, KeyPackageKind};
 pub use mls_didwebvh;
 pub use store::{Store, StoredKeyPackage};
 pub use tls_codec;

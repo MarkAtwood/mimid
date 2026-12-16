@@ -122,10 +122,22 @@ pub struct Identity {
 
 /// An identity's `did_webvh` credential: the code points it is carried
 /// under, the credential, and its verified log.
+#[derive(Clone)]
 struct DidWebvhState {
     code_points: CodePoints,
     credential: DidWebvhCredential,
     log: VerifiedLog,
+}
+
+/// A snapshot of what an [`Identity`] presents in leaves: its MLS
+/// credential, identity bytes and `did_webvh` log. A caller that changes
+/// these and then cannot persist the change restores the snapshot with
+/// [`Identity::restore_credential`] (bead mimid-hehk.190).
+#[derive(Clone)]
+pub struct CredentialSnapshot {
+    credential_with_key: CredentialWithKey,
+    identity: Vec<u8>,
+    did_webvh: Option<DidWebvhState>,
 }
 
 /// The storage key for an identity's extra components: the signature
@@ -402,6 +414,30 @@ impl Identity {
             log,
         });
         Ok(())
+    }
+
+    /// A snapshot of the credential this identity presents in leaves:
+    /// its MLS credential, identity bytes and `did_webvh` log. A caller
+    /// that changes it and then cannot persist the change restores the
+    /// snapshot with [`Identity::restore_credential`], so memory and the
+    /// saved state agree again (bead mimid-hehk.190). The snapshot holds
+    /// public data only, not the signature key.
+    #[must_use]
+    pub fn credential_snapshot(&self) -> CredentialSnapshot {
+        CredentialSnapshot {
+            credential_with_key: self.credential_with_key.clone(),
+            identity: self.identity.clone(),
+            did_webvh: self.did_webvh.clone(),
+        }
+    }
+
+    /// Restores a snapshot made by [`Identity::credential_snapshot`].
+    /// The identity's signature key, store and other settings are not
+    /// part of the snapshot and are left as they are.
+    pub fn restore_credential(&mut self, snapshot: CredentialSnapshot) {
+        self.credential_with_key = snapshot.credential_with_key;
+        self.identity = snapshot.identity;
+        self.did_webvh = snapshot.did_webvh;
     }
 
     /// Reloads an identity whose `did_webvh` credential is `credential`, as

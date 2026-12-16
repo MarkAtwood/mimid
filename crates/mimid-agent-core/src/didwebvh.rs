@@ -35,6 +35,14 @@
 //! - A log file at [`crate::Agent::open`] older than the log the agent
 //!   holds is skipped with a warning; one that is neither older nor a
 //!   successor stops the agent from opening.
+//! - A credential change is saved before it is offered to the rooms. If
+//!   that first save fails, the identity and the state are put back as
+//!   they were, so a retry with the same log offers it rather than
+//!   reporting it unchanged; the error is
+//!   [`crate::AgentError::Database`]. If the save after the offers fails,
+//!   the saved credential and the Commits or proposals already sent stay,
+//!   and this call's events wait in memory for the next save; a restart
+//!   before it loses them (bead mimid-hehk.190).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -108,13 +108,31 @@ async fn agent(
     dir: &Path,
     name: &str,
 ) -> Agent {
+    agent_with_did_webvh(
+        &(base.clone(), tokens.clone()),
+        user,
+        dir,
+        name,
+        DidWebvhConfig::default(),
+    )
+    .await
+}
+
+/// [`agent`] with the did:webvh settings `did_webvh`.
+async fn agent_with_did_webvh(
+    (base, tokens): &(String, BTreeMap<&'static str, String>),
+    user: &'static str,
+    dir: &Path,
+    name: &str,
+    did_webvh: DidWebvhConfig,
+) -> Agent {
     Agent::open(AgentConfig {
         server_url: base.clone(),
         token: tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
-        did_webvh: DidWebvhConfig::default(),
+        did_webvh,
         world_access: Default::default(),
         server_roots: Vec::new(),
     })
@@ -329,4 +347,372 @@ async fn a_revocation_proposed_by_the_user_is_committed_by_another_member() {
         _ => None,
     })
     .await;
+}
+
+/// Bead mimid-hehk.190: the first save of a new credential fails after
+/// the identity took it. The credential and the state are put back, so a
+/// retry with the same log is not `unchanged` and commits it to the room.
+#[cfg(feature = "fail-points")]
+#[tokio::test]
+async fn a_failed_first_save_restores_the_credential_and_a_retry_offers_it() {
+    use crate::{AgentError, FailPoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = agent(&server, BOB, dir.path(), "bob").await;
+    let signer = UpdateKey::from_seed(&[0x5c; 32]);
+    let mut log = DidLog::create_also_known_as(
+        "a.example",
+        "alice",
+        "2026-11-20T12:00:01Z",
+        &Parameters {
+            update_keys: Some(vec![signer.multikey()]),
+            next_key_hashes: None,
+        },
+        &signer,
+        &[key(&alice)],
+        &[ALICE.to_owned()],
+    )
+    .unwrap();
+    alice
+        .use_did_webvh_credential(log.credential().unwrap())
+        .await
+        .unwrap();
+    alice.publish_key_packages(1).await.unwrap();
+    bob.publish_key_packages(1).await.unwrap();
+    let room = bob.host_room(&HostOptions::named("r")).await.unwrap();
+    bob.invite(&room, ALICE).await.unwrap();
+    let number = poll_until(&mut alice, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    alice.join(number).await.unwrap();
+
+    log.append(
+        "2026-11-20T12:00:02Z",
+        &Parameters::default(),
+        &signer,
+        &[key(&alice)],
+    )
+    .unwrap();
+    let credential = log.credential().unwrap();
+    let old_state = alice.state.did_webvh_credential.clone();
+    alice.fail_next(FailPoint::Save(0));
+    let error = alice
+        .use_did_webvh_credential(credential.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, AgentError::Database { what, .. } if what == "writing the state"),
+        "{error:?}"
+    );
+    // The database holds the old credential.
+    assert_eq!(
+        crate::state::read(alice.db(), ALICE)
+            .unwrap()
+            .did_webvh_credential,
+        old_state
+    );
+
+    // The same log again is a change, and the Commit carries it: the
+    // failed save did not leave the new credential in memory.
+    let epoch = bob.epoch(&room).unwrap();
+    let applied = alice
+        .use_did_webvh_credential(credential.clone())
+        .await
+        .unwrap();
+    assert!(!applied.unchanged, "{applied:?}");
+    assert_eq!(
+        applied.committed,
+        std::slice::from_ref(&room),
+        "{applied:?}"
+    );
+    assert!(applied.failed.is_empty(), "{applied:?}");
+    assert_eq!(alice.epoch(&room).unwrap(), epoch + 1);
+    let expected = Some(hex::encode(credential.encode().unwrap()));
+    assert_eq!(alice.state.did_webvh_credential, expected);
+    assert_eq!(
+        crate::state::read(alice.db(), ALICE)
+            .unwrap()
+            .did_webvh_credential,
+        expected
+    );
+    poll_until(&mut bob, |e| match e {
+        Event::MembersChanged { epoch: e, .. } if *e == epoch + 1 => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // A restart reads the new credential back.
+    drop(alice);
+    let alice = agent(&server, ALICE, dir.path(), "alice").await;
+    assert_eq!(
+        alice
+            .identity
+            .did_webvh_log()
+            .unwrap()
+            .head_version_number(),
+        2
+    );
+    assert_eq!(
+        alice.epoch_authenticator(&room).unwrap(),
+        bob.epoch_authenticator(&room).unwrap()
+    );
+}
+
+/// Bead mimid-hehk.190: the same failure through
+/// [`Agent::refresh_did_webvh_log`], which reads the configured file.
+#[cfg(feature = "fail-points")]
+#[tokio::test]
+async fn a_failed_first_save_restores_the_credential_read_from_the_log_file() {
+    use crate::{AgentError, FailPoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut bob = agent(&server, BOB, dir.path(), "bob").await;
+    let first = agent(&server, ALICE, dir.path(), "alice").await;
+    let signer = UpdateKey::from_seed(&[0x5d; 32]);
+    let mut log = DidLog::create_also_known_as(
+        "a.example",
+        "alice",
+        "2026-11-20T12:00:01Z",
+        &Parameters {
+            update_keys: Some(vec![signer.multikey()]),
+            next_key_hashes: None,
+        },
+        &signer,
+        &[key(&first)],
+        &[ALICE.to_owned()],
+    )
+    .unwrap();
+    drop(first);
+    let log_file = dir.path().join("did.jsonl");
+    std::fs::write(&log_file, log.did_log()).unwrap();
+    let config = DidWebvhConfig {
+        log_file: Some(log_file.clone()),
+        ..DidWebvhConfig::default()
+    };
+    let mut alice = agent_with_did_webvh(&server, ALICE, dir.path(), "alice", config).await;
+    alice.publish_key_packages(1).await.unwrap();
+    bob.publish_key_packages(1).await.unwrap();
+    let room = bob.host_room(&HostOptions::named("r")).await.unwrap();
+    bob.invite(&room, ALICE).await.unwrap();
+    let number = poll_until(&mut alice, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    alice.join(number).await.unwrap();
+
+    log.append(
+        "2026-11-20T12:00:02Z",
+        &Parameters::default(),
+        &signer,
+        &[key(&alice)],
+    )
+    .unwrap();
+    std::fs::write(&log_file, log.did_log()).unwrap();
+    let credential = log.credential().unwrap();
+    let old_state = alice.state.did_webvh_credential.clone();
+    alice.fail_next(FailPoint::Save(0));
+    let error = alice.refresh_did_webvh_log().await.unwrap_err();
+    assert!(
+        matches!(&error, AgentError::Database { what, .. } if what == "writing the state"),
+        "{error:?}"
+    );
+    // The database holds the old credential.
+    assert_eq!(
+        crate::state::read(alice.db(), ALICE)
+            .unwrap()
+            .did_webvh_credential,
+        old_state
+    );
+
+    // The same file again is a change, not `unchanged`.
+    let applied = alice
+        .refresh_did_webvh_log()
+        .await
+        .unwrap()
+        .expect("a log file is configured");
+    assert!(!applied.unchanged, "{applied:?}");
+    assert_eq!(
+        applied.committed,
+        std::slice::from_ref(&room),
+        "{applied:?}"
+    );
+    let expected = Some(hex::encode(credential.encode().unwrap()));
+    assert_eq!(alice.state.did_webvh_credential, expected);
+
+    // A restart reads the new credential back.
+    drop(alice);
+    let alice = agent(&server, ALICE, dir.path(), "alice").await;
+    assert_eq!(
+        alice
+            .identity
+            .did_webvh_log()
+            .unwrap()
+            .head_version_number(),
+        2
+    );
+}
+
+/// Bead mimid-hehk.190: the last save can fail after the Commits went
+/// out. The credential and the Commit stay; this call's events wait in
+/// memory for the next save, and a retry reports the credential
+/// unchanged.
+#[cfg(feature = "fail-points")]
+#[tokio::test]
+async fn a_failed_last_save_keeps_the_credential_and_the_commits() {
+    use crate::{AgentError, FailPoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = agent(&server, BOB, dir.path(), "bob").await;
+    let signer = UpdateKey::from_seed(&[0x5e; 32]);
+    let mut log = DidLog::create_also_known_as(
+        "a.example",
+        "alice",
+        "2026-11-20T12:00:01Z",
+        &Parameters {
+            update_keys: Some(vec![signer.multikey()]),
+            next_key_hashes: None,
+        },
+        &signer,
+        &[key(&alice)],
+        &[ALICE.to_owned()],
+    )
+    .unwrap();
+    alice
+        .use_did_webvh_credential(log.credential().unwrap())
+        .await
+        .unwrap();
+    alice.publish_key_packages(1).await.unwrap();
+    bob.publish_key_packages(1).await.unwrap();
+    let room = bob.host_room(&HostOptions::named("r")).await.unwrap();
+    bob.invite(&room, ALICE).await.unwrap();
+    let number = poll_until(&mut alice, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    alice.join(number).await.unwrap();
+
+    log.append(
+        "2026-11-20T12:00:02Z",
+        &Parameters::default(),
+        &signer,
+        &[key(&alice)],
+    )
+    .unwrap();
+    let credential = log.credential().unwrap();
+    let epoch = bob.epoch(&room).unwrap();
+    // The first save_now succeeds; the second, after the offers, fails.
+    alice.fail_next(FailPoint::Save(1));
+    let error = alice
+        .use_did_webvh_credential(credential.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, AgentError::Database { what, .. } if what == "writing the state"),
+        "{error:?}"
+    );
+    // The new credential is in memory and in the database, and the
+    // Commit went out.
+    assert_eq!(
+        alice
+            .identity
+            .did_webvh_log()
+            .unwrap()
+            .head_version_number(),
+        2
+    );
+    let expected = Some(hex::encode(credential.encode().unwrap()));
+    assert_eq!(alice.state.did_webvh_credential, expected);
+    assert_eq!(
+        crate::state::read(alice.db(), ALICE)
+            .unwrap()
+            .did_webvh_credential,
+        expected
+    );
+    assert_eq!(alice.epoch(&room).unwrap(), epoch + 1);
+    assert!(
+        !alice.undelivered.is_empty(),
+        "the events wait for the next save"
+    );
+    poll_until(&mut bob, |e| match e {
+        Event::MembersChanged { epoch: e, .. } if *e == epoch + 1 => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The credential is already held, so a retry changes nothing; the
+    // next save writes the events the failed one kept.
+    let again = alice.use_did_webvh_credential(credential).await.unwrap();
+    assert!(again.unchanged, "{again:?}");
+    alice.save_now().await.unwrap();
+    assert!(alice.undelivered.is_empty());
+}
+
+/// Bead mimid-hehk.190: the first credential of a BasicCredential
+/// identity, whose failed save leaves no did:webvh credential at all.
+#[cfg(feature = "fail-points")]
+#[tokio::test]
+async fn a_failed_first_credential_save_restores_the_basic_identity() {
+    use crate::{AgentError, FailPoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let mut alice = agent(&server, ALICE, dir.path(), "alice").await;
+    let signer = UpdateKey::from_seed(&[0x5f; 32]);
+    let log = DidLog::create_also_known_as(
+        "a.example",
+        "alice",
+        "2026-11-20T12:00:01Z",
+        &Parameters {
+            update_keys: Some(vec![signer.multikey()]),
+            next_key_hashes: None,
+        },
+        &signer,
+        &[key(&alice)],
+        &[ALICE.to_owned()],
+    )
+    .unwrap();
+    let credential = log.credential().unwrap();
+    assert!(alice.identity.did_webvh_credential().is_none());
+    alice.fail_next(FailPoint::Save(0));
+    let error = alice
+        .use_did_webvh_credential(credential.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, AgentError::Database { what, .. } if what == "writing the state"),
+        "{error:?}"
+    );
+    // The identity is BasicCredential again, and neither memory nor the
+    // database holds the log.
+    assert!(alice.identity.did_webvh_credential().is_none());
+    assert_eq!(alice.did_webvh_scid(), None);
+    assert_eq!(alice.state.did_webvh_credential, None);
+    assert_eq!(
+        crate::state::read(alice.db(), ALICE)
+            .unwrap()
+            .did_webvh_credential,
+        None
+    );
+
+    let applied = alice.use_did_webvh_credential(credential).await.unwrap();
+    assert!(!applied.unchanged, "{applied:?}");
+    assert_eq!(applied.version, 1);
+    assert!(applied.committed.is_empty(), "{applied:?}");
+    assert!(applied.proposed.is_empty(), "{applied:?}");
+    assert!(applied.failed.is_empty(), "{applied:?}");
+    assert_eq!(alice.did_webvh_scid(), Some(log.verified().scid()));
+
+    // A restart reads the credential back.
+    drop(alice);
+    let alice = agent(&server, ALICE, dir.path(), "alice").await;
+    assert_eq!(alice.did_webvh_scid(), Some(log.verified().scid()));
 }

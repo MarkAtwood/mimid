@@ -1365,6 +1365,10 @@ pub enum FailPoint {
     /// deliveries of a batch fails before it is journaled: it is rolled
     /// back alone, and the ones before it commit (bead mimid-vc8m.9).
     BatchFailure(usize),
+    /// In [`Agent::save_now`], before its write, after this many
+    /// `save_now` calls since [`Agent::fail_next`] (0: the next one): as
+    /// a database that cannot be written (bead mimid-hehk.190).
+    Save(usize),
 }
 
 /// Test only: what [`Agent::after_each_delivery`] calls.
@@ -2231,10 +2235,16 @@ impl Agent {
     /// # Errors
     ///
     /// [`AgentError::Invalid`] if the log names another user or the
-    /// identity is not fresh, [`AgentError::Mls`] if the credential does not
-    /// verify, authorize this device, or extend the current one, and
-    /// [`AgentError::State`] if it cannot be saved. Nothing is changed
-    /// then.
+    /// identity is not fresh, and [`AgentError::Mls`] if the credential
+    /// does not verify, authorize this device, or extend the current one.
+    /// Nothing is changed in those cases. [`AgentError::Database`] if the
+    /// state cannot be saved: a failure of the first save puts the
+    /// identity and the state back as they were, so a later call with the
+    /// same log is not [`DidWebvhApplied::unchanged`] and offers it. A
+    /// failure of the save after the rooms were offered leaves the saved
+    /// credential and the Commits or proposals already sent in place;
+    /// this call's events stay in memory for the next save, and a restart
+    /// before it loses them (bead mimid-hehk.190).
     pub async fn use_did_webvh_credential(
         &mut self,
         credential: mimi_mls::mls_didwebvh::DidWebvhCredential,
@@ -2266,11 +2276,20 @@ impl Agent {
         let encoded = credential
             .encode()
             .map_err(|e| AgentError::encoding("the did_webvh credential", e))?;
+        // The save below may fail. The identity and the state then go
+        // back to what they were, so a retry with the same log is not
+        // `unchanged` and offers it (bead mimid-hehk.190).
+        let previous_credential = self.identity.credential_snapshot();
+        let previous_state = self.state.did_webvh_credential.clone();
         self.identity
             .set_did_webvh_credential(self.did_webvh.code_points, credential)
             .map_err(|e| AgentError::mls("taking the did_webvh credential", e))?;
         self.state.did_webvh_credential = Some(hex::encode(encoded));
-        self.save_now().await?;
+        if let Err(error) = self.save_now().await {
+            self.identity.restore_credential(previous_credential);
+            self.state.did_webvh_credential = previous_state;
+            return Err(error);
+        }
         tracing::info!(
             name: "did_webvh_credential_taken",
             version = log.head_version_number(),
@@ -4963,7 +4982,8 @@ impl Agent {
     /// [`AgentError::State`] if a file cannot be read or is not a
     /// did:webvh log, [`AgentError::Invalid`] for a log older than the
     /// one held, and the errors of [`Agent::use_did_webvh_credential`].
-    /// Nothing is changed then.
+    /// A file error changes nothing; a save failure has the effects
+    /// documented there.
     pub async fn refresh_did_webvh_log(&mut self) -> Result<Option<DidWebvhApplied>, AgentError> {
         let Some(path) = self.did_webvh.log_file.clone() else {
             return Ok(None);
@@ -7989,9 +8009,26 @@ impl Agent {
     /// save to the journal: both, or neither and the events wait for the
     /// next save. Inside [`Agent::in_transaction`] they commit with it.
     fn save(&mut self) -> Result<(), AgentError> {
+        self.save_inner(false)
+    }
+
+    /// [`Agent::save`], with `direct` set when [`Agent::save_now`] asks
+    /// for it: the save fail point fires only there, so the saves inside
+    /// a transaction do not consume it (bead mimid-hehk.190).
+    fn save_inner(&mut self, _direct: bool) -> Result<(), AgentError> {
         // Within a transaction the turn is already this thread's, and
         // this is a turn within it.
         let _turn = self.gate.enter();
+        #[cfg(feature = "fail-points")]
+        if _direct && let Some(FailPoint::Save(later)) = self.fail_point {
+            if later == 0 {
+                self.fail_point = None;
+                return Err(self
+                    .dir
+                    .database_error("writing the state", rusqlite::Error::InvalidQuery));
+            }
+            self.fail_point = Some(FailPoint::Save(later - 1));
+        }
         let db = self.tenant.on(self.identity.store().connection());
         crate::state::save(db, &mut self.state, &self.undelivered)
             .map_err(|e| self.dir.database_error("writing the state", e))?;
@@ -8011,7 +8048,7 @@ impl Agent {
     /// [`Agent::save`] once the turn has come ([`Agent::turn`]).
     async fn save_now(&mut self) -> Result<(), AgentError> {
         let _turn = self.turn().await;
-        self.save()
+        self.save_inner(true)
     }
 
     /// [`Agent::in_transaction`] once the turn has come
