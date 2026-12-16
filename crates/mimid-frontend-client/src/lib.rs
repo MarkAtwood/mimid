@@ -75,6 +75,19 @@
 //!   one form the agent serves. Its `Origin` is the caller's to name.
 //! - The first connection must succeed: [`Client::connect`] fails rather
 //!   than waiting for an agent that is not there.
+//! - Every attempt to connect is bounded by [`OPEN_TIMEOUT`], and every
+//!   request by [`REQUEST_TIMEOUT`]: an agent that accepts and then says
+//!   nothing fails the attempt rather than leaving it to the operating
+//!   system's TCP timeout (bead mimid-hehk.189).
+//! - A connection that has carried no frame from the agent for
+//!   [`IDLE_PING_AFTER`] is sent a `Ping`; if no frame at all comes back
+//!   within [`IDLE_PONG_TIMEOUT`] it is ended and the client reconnects, so
+//!   a peer that vanished without a FIN is not left `Up` (bead
+//!   mimid-hehk.189). The `Ping` is the protocol's own (decision
+//!   mimid-1wgh.270), and the agent answers it only once it has taken its
+//!   lock, so an operation that holds that lock for longer than
+//!   [`IDLE_PONG_TIMEOUT`] can look like a dead peer. Any frame counts as
+//!   the answer, not only the `Ping`'s.
 //! - The user's own DID is no record, so [`StoreApi::did_of`] answers it
 //!   `None`; other users' come from their person records
 //!   (decision mimid-1wgh.286).
@@ -165,6 +178,48 @@ pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// connection up and connects again later. INVENTED, NOT FROM SPEC
 /// (decision mimid-1wgh.286).
 pub const MAX_RELOADS: usize = 3;
+
+/// How long connecting and the hello together may take before the
+/// attempt is given up (bead mimid-hehk.189). INVENTED, NOT FROM SPEC.
+///
+/// The agent lets a front end [`mimid_frontend::flow::HELLO_TIMEOUT`]
+/// (10 s) to send its hello once accepted; a client lets the agent the
+/// same for its answer, and the rest of the 30 s is for the transport's
+/// connect and, over TLS or a WebSocket, its handshake on a routed
+/// path. Without this an agent that accepts and says nothing leaves
+/// [`Client::connect`], and every reconnect, waiting for the operating
+/// system's TCP timeout.
+pub const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a request may go unanswered before its caller is told the
+/// connection was lost (bead mimid-hehk.189). INVENTED, NOT FROM SPEC.
+///
+/// The longest ordinary request is a `Send` with attachments: the agent
+/// uploads them, each through its provider's 30 s request timeout, and
+/// then holds its lock across the provider's submit, another 30 s. Five
+/// minutes covers a full set of them and the MLS and store work around
+/// them, and is a backstop for a peer that answers liveness probes but
+/// never the request at hand.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long a connection may carry no frame from the agent before the
+/// client sends a `Ping` (bead mimid-hehk.189). INVENTED, NOT FROM SPEC.
+///
+/// Half a minute is under the point at which deployed NATs and load
+/// balancers reap an idle TCP connection, as mimid-live's `PING_AFTER`,
+/// and short enough that a dead peer is noticed within
+/// [`IDLE_PING_AFTER`] plus [`IDLE_PONG_TIMEOUT`].
+pub const IDLE_PING_AFTER: Duration = Duration::from_secs(30);
+
+/// How long the client waits for any frame from the agent after it sent
+/// a `Ping` before it declares the connection dead (bead
+/// mimid-hehk.189). INVENTED, NOT FROM SPEC.
+///
+/// A `Ping` is answered only once the agent has taken its lock (decision
+/// mimid-1wgh.270), and a send may hold that lock across the provider's
+/// 30 s submit, so this is twice that: a busy agent is not mistaken for
+/// a dead one.
+pub const IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The most `Changed` frames applied to the mirror as one batch, so one
 /// call of [`ChangeHook::on_changes`] and one wake of the subscribers.
@@ -816,6 +871,10 @@ async fn serve(shared: &Arc<Shared>, session: &mut Session, stop: &mut watch::Re
                 Ok(other) => tracing::debug!(?other, "a frame for the subscription that is not TooOld"),
                 Err(_) => break,
             },
+            // After the frames and the feed, so what the reader already
+            // routed is applied before a keepalive's end of the
+            // connection is acted on (bead mimid-hehk.189).
+            () = session.link.wait_closed() => break,
         }
     }
     // Whatever ended the loop, a revocation the reader routed before
@@ -832,22 +891,16 @@ async fn reconnect(shared: &Arc<Shared>) -> Result<Session, ConnectError> {
 
 /// A new connection and its hello, of [`VERSION`]; with an agent that
 /// refuses it as `unsupportedVersion`, one more of [`OLDEST_VERSION`],
-/// logged once per client (decision mimid-1wgh.382).
+/// logged once per client (decision mimid-1wgh.382). Each attempt is
+/// bounded by [`OPEN_TIMEOUT`], so an agent that accepts and says
+/// nothing fails the attempt instead of holding it for ever (bead
+/// mimid-hehk.189).
 async fn open(
     config: &Config,
     generation: u64,
     told_old: &AtomicBool,
 ) -> Result<(Link, AgentHello, Pushed), ConnectError> {
-    let hello = |version| {
-        Link::open(
-            &config.transport,
-            &config.front_end,
-            &config.instance,
-            &config.credential,
-            (generation, version),
-        )
-    };
-    match hello(VERSION).await {
+    match open_within(config, generation, VERSION).await {
         Err(ConnectError::Refused { code, .. }) if code == "unsupportedVersion" => {
             if !told_old.swap(true, Ordering::SeqCst) {
                 tracing::warn!(
@@ -856,9 +909,31 @@ async fn open(
                     "the agent speaks an older version of the front-end protocol: it cannot be asked whether a credential is still active, so a credential revoked while this front end was not connected is not noticed"
                 );
             }
-            hello(OLDEST_VERSION).await
+            open_within(config, generation, OLDEST_VERSION).await
         }
         other => other,
+    }
+}
+
+/// [`Link::open`] with [`OPEN_TIMEOUT`] round the connect, the TLS or
+/// WebSocket handshake and the agent's answer to the hello.
+async fn open_within(
+    config: &Config,
+    generation: u64,
+    version: u64,
+) -> Result<(Link, AgentHello, Pushed), ConnectError> {
+    let attempt = Link::open(
+        &config.transport,
+        &config.front_end,
+        &config.instance,
+        &config.credential,
+        (generation, version),
+    );
+    match tokio::time::timeout(OPEN_TIMEOUT, attempt).await {
+        Ok(result) => result,
+        Err(_) => Err(ConnectError::Protocol(format!(
+            "the connection and hello to the agent timed out after {OPEN_TIMEOUT:?}"
+        ))),
     }
 }
 
@@ -884,7 +959,11 @@ async fn run(shared: Arc<Shared>, mut session: Session) {
                 () = tokio::time::sleep(wait) => {}
                 () = link::until_set(&mut stop) => return,
             }
-            match reconnect(&shared).await {
+            match tokio::select! {
+                biased;
+                () = link::until_set(&mut stop) => return,
+                result = reconnect(&shared) => result,
+            } {
                 Ok(session) => break session,
                 Err(error) => {
                     lock(&shared.link).take();

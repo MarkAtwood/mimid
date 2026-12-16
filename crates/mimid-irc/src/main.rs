@@ -6,7 +6,9 @@
 //! `MIMID_LOG_FORMAT=json` writes it as JSON lines, as the other two
 //! binaries do ([`mimid_telemetry::logging`]). SIGHUP reads the
 //! configuration file again, as `REHASH` does for a client, and logs
-//! what it found. SIGINT and SIGTERM stop it gracefully.
+//! what it found. SIGINT and SIGTERM stop it gracefully, including
+//! while it is still connecting to an agent that does not answer
+//! (bead mimid-hehk.139).
 //!
 //! # Limitations
 //!
@@ -48,9 +50,32 @@ async fn main() -> anyhow::Result<()> {
     let mut hangup = signal(SignalKind::hangup()).context("installing SIGHUP")?;
 
     let config = Config::load(&path)?;
-    let program = Program::start(&config)
-        .await
-        .context("starting mimid-irc")?;
+    // `Program::start` connects to the agent, and an agent that accepts
+    // and says nothing must not keep SIGTERM and SIGINT unread until
+    // the connect timeout (bead mimid-hehk.139): race the start, so a
+    // signal stops the program even while it is connecting. Dropping
+    // the start drops what it has opened so far.
+    let mut starting = std::pin::pin!(Program::start(&config));
+    let program = tokio::select! {
+        biased;
+        _ = terminate.recv() => {
+            tracing::info!(
+                name: "irc_program_stopping",
+                signal = "SIGTERM",
+                "stopping on a signal before the first connection"
+            );
+            return Ok(());
+        }
+        _ = interrupt.recv() => {
+            tracing::info!(
+                name: "irc_program_stopping",
+                signal = "SIGINT",
+                "stopping on a signal before the first connection"
+            );
+            return Ok(());
+        }
+        started = &mut starting => started.context("starting mimid-irc")?,
+    };
     let reload = program.reloader();
     let (stop, stopped) = watch::channel(false);
     let mut serving = tokio::spawn(program.serve(stopped));

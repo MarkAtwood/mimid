@@ -15,6 +15,7 @@
 //! [`RemoteError::Lost`], and any request after it [`RemoteError::AgentDown`].
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -27,7 +28,7 @@ use mimid_frontend::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -36,7 +37,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::{ConnectError, Transport};
+use crate::{ConnectError, IDLE_PING_AFTER, IDLE_PONG_TIMEOUT, REQUEST_TIMEOUT, Transport};
 
 /// A byte stream to the agent, whatever carries it.
 trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -99,7 +100,7 @@ pub(crate) struct Pushed {
 pub(crate) struct Link {
     frames: mpsc::Sender<Vec<u8>>,
     pending: Arc<Pending>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     slots: Arc<Semaphore>,
     closed: watch::Receiver<bool>,
     closer: Arc<watch::Sender<bool>>,
@@ -194,16 +195,19 @@ fn end(pending: &Pending, closer: &watch::Sender<bool>) {
 }
 
 /// Routes one frame body; `false` if it cannot be read, and the
-/// connection is to be dropped.
+/// connection is to be dropped. Anything that reads is the agent's sign
+/// of life, for the keepalive ([`keepalive`]).
 fn take_body(
     body: &[u8],
     pending: &Pending,
     hello: &mut Option<oneshot::Sender<AgentMessage>>,
     changes: &mpsc::UnboundedSender<Changed>,
     revoked: &mpsc::UnboundedSender<i64>,
+    activity: &Notify,
 ) -> bool {
     match AgentMessage::decode(body) {
         Ok(message) => {
+            activity.notify_one();
             route(message, pending, hello, changes, revoked);
             true
         }
@@ -233,6 +237,7 @@ async fn read_frames(
     mut hello: Option<oneshot::Sender<AgentMessage>>,
     changes: mpsc::UnboundedSender<Changed>,
     revoked: mpsc::UnboundedSender<i64>,
+    activity: Arc<Notify>,
 ) {
     match input {
         Input::Stream(mut read) => {
@@ -248,7 +253,7 @@ async fn read_frames(
                             break 'read;
                         }
                     };
-                    if !take_body(&body, &pending, &mut hello, &changes, &revoked) {
+                    if !take_body(&body, &pending, &mut hello, &changes, &revoked, &activity) {
                         break 'read;
                     }
                 }
@@ -266,8 +271,11 @@ async fn read_frames(
                     bad_frame(&error);
                     break;
                 }
-                // Answered by the library.
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                // Answered by the library; a frame from the agent all
+                // the same, so it is a sign of life.
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
+                    activity.notify_one();
+                }
                 Some(Ok(Message::Text(_))) => {
                     tracing::warn!(
                         name: "frontend_client_bad_frame",
@@ -284,7 +292,7 @@ async fn read_frames(
                         );
                         break;
                     }
-                    if !take_body(&body, &pending, &mut hello, &changes, &revoked) {
+                    if !take_body(&body, &pending, &mut hello, &changes, &revoked, &activity) {
                         break;
                     }
                 }
@@ -292,6 +300,85 @@ async fn read_frames(
         },
     }
     end(&pending, &closer);
+}
+
+/// Runs one request exchange, bounded by [`REQUEST_TIMEOUT`]. A request
+/// still unanswered then is [`RemoteError::Lost`]: the connection may
+/// still be alive, and the agent may still do it.
+async fn within<T>(future: impl Future<Output = Result<T, RemoteError>>) -> Result<T, RemoteError> {
+    match tokio::time::timeout(REQUEST_TIMEOUT, future).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                name: "frontend_client_request_timeout",
+                timeout_secs = REQUEST_TIMEOUT.as_secs(),
+                "the agent did not answer a request within the timeout; the request is lost"
+            );
+            Err(RemoteError::Lost)
+        }
+    }
+}
+
+/// The client's half of the front-end connection's liveness (bead
+/// mimid-hehk.189): after [`IDLE_PING_AFTER`] with no frame from the
+/// agent it sends a `Ping`, and after [`IDLE_PONG_TIMEOUT`] more with
+/// still nothing it ends the connection. Any frame at all answers the
+/// probe, as on the live stream (mimid-live `keepalive`), so an agent
+/// that pushes a change while a `Ping` is out is alive.
+///
+/// A probe takes a place among the outstanding requests, as the agent
+/// counts one, and is skipped while they are all taken: the requests
+/// themselves have [`REQUEST_TIMEOUT`] then. Its id comes from the
+/// connection's one counter, so a `Ping`'s answer cannot be mistaken for
+/// a request's.
+async fn keepalive(
+    frames: mpsc::Sender<Vec<u8>>,
+    slots: Arc<Semaphore>,
+    next_id: Arc<AtomicU64>,
+    pending: Arc<Pending>,
+    closer: Arc<watch::Sender<bool>>,
+    activity: Arc<Notify>,
+) {
+    let mut closed = closer.subscribe();
+    loop {
+        tokio::select! {
+            () = until_set(&mut closed) => return,
+            () = activity.notified() => continue,
+            () = tokio::time::sleep(IDLE_PING_AFTER) => {}
+        }
+        let Ok(_place) = Arc::clone(&slots).try_acquire_owned() else {
+            // Every place is a request in flight: those are bounded by
+            // REQUEST_TIMEOUT, and there is no room for a probe.
+            continue;
+        };
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        let Ok(frame) = (FrontEndMessage::Request(Request {
+            id,
+            op: Op::Ping,
+            extra: Vec::new(),
+        }))
+        .to_frame() else {
+            return;
+        };
+        if frames.send(frame).await.is_err() {
+            return;
+        }
+        let alive = tokio::select! {
+            () = until_set(&mut closed) => return,
+            () = activity.notified() => true,
+            () = tokio::time::sleep(IDLE_PONG_TIMEOUT) => false,
+        };
+        if !alive {
+            tracing::warn!(
+                name: "frontend_client_idle_timeout",
+                idle_secs = IDLE_PING_AFTER.as_secs(),
+                timeout_secs = IDLE_PONG_TIMEOUT.as_secs(),
+                "the agent answered no Ping and sent no frame; the connection is dropped"
+            );
+            end(&pending, &closer);
+            return;
+        }
+    }
 }
 
 fn route(
@@ -531,6 +618,7 @@ impl Link {
         let (changes_tx, changes) = mpsc::unbounded_channel();
         let (revoked_tx, revoked) = mpsc::unbounded_channel();
         let (frames, frames_rx) = mpsc::channel(WRITE_QUEUE);
+        let activity = Arc::new(Notify::new());
         let reader = tokio::spawn(read_frames(
             read,
             Arc::clone(&pending),
@@ -538,6 +626,7 @@ impl Link {
             Some(hello_tx),
             changes_tx,
             revoked_tx,
+            Arc::clone(&activity),
         ));
         let writer = tokio::spawn(write_frames(
             write,
@@ -548,7 +637,7 @@ impl Link {
         let link = Self {
             frames,
             pending,
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             slots: Arc::new(Semaphore::new(flow::MAX_OUTSTANDING)),
             closed,
             closer,
@@ -576,6 +665,15 @@ impl Link {
         })?;
         match answer {
             AgentMessage::Hello(hello) if hello.v == version => {
+                let prober = tokio::spawn(keepalive(
+                    link.frames.clone(),
+                    Arc::clone(&link.slots),
+                    Arc::clone(&link.next_id),
+                    Arc::clone(&link.pending),
+                    Arc::clone(&link.closer),
+                    activity,
+                ));
+                lock(&link.tasks).push(prober);
                 Ok((link, hello, Pushed { changes, revoked }))
             }
             AgentMessage::Hello(hello) => Err(ConnectError::Protocol(format!(
@@ -667,14 +765,17 @@ impl Link {
     /// refusal, and [`RemoteError::BadAnswer`] for a frame that answers
     /// no request of this kind.
     pub(crate) async fn request(&self, op: Op) -> Result<Option<Payload>, RemoteError> {
-        let mut call = self.start(op).await?;
-        match call.next().await? {
-            AgentMessage::Answer(answer) => Ok(answer.result),
-            AgentMessage::Error(error) => Err(refusal(&error)),
-            other => Err(RemoteError::BadAnswer(format!(
-                "{other:?} answers no request of this kind"
-            ))),
-        }
+        within(async move {
+            let mut call = self.start(op).await?;
+            match call.next().await? {
+                AgentMessage::Answer(answer) => Ok(answer.result),
+                AgentMessage::Error(error) => Err(refusal(&error)),
+                other => Err(RemoteError::BadAnswer(format!(
+                    "{other:?} answers no request of this kind"
+                ))),
+            }
+        })
+        .await
     }
 
     /// `Load`: the records, and the sequence number they were read at.
@@ -683,20 +784,23 @@ impl Link {
     ///
     /// As [`Link::request`].
     pub(crate) async fn load(&self) -> Result<(Vec<RecordEntry>, u64), RemoteError> {
-        let mut call = self.start(Op::Load).await?;
-        let mut records = Vec::new();
-        loop {
-            match call.next().await? {
-                AgentMessage::Records(r) => records.extend(r.records),
-                AgentMessage::Loaded(l) => return Ok((records, l.seq)),
-                AgentMessage::Error(error) => return Err(refusal(&error)),
-                other => {
-                    return Err(RemoteError::BadAnswer(format!(
-                        "{other:?} in answer to Load"
-                    )));
+        within(async {
+            let mut call = self.start(Op::Load).await?;
+            let mut records = Vec::new();
+            loop {
+                match call.next().await? {
+                    AgentMessage::Records(r) => records.extend(r.records),
+                    AgentMessage::Loaded(l) => return Ok((records, l.seq)),
+                    AgentMessage::Error(error) => return Err(refusal(&error)),
+                    other => {
+                        return Err(RemoteError::BadAnswer(format!(
+                            "{other:?} in answer to Load"
+                        )));
+                    }
                 }
             }
-        }
+        })
+        .await
     }
 
     /// `Subscribe` from `from`: the live subscription, whose next frame is
@@ -707,18 +811,21 @@ impl Link {
     ///
     /// As [`Link::request`].
     pub(crate) async fn subscribe(&self, from: u64) -> Result<Option<Call>, RemoteError> {
-        let mut call = self.start(Op::Subscribe { from }).await?;
-        match call.next().await? {
-            AgentMessage::Answer(_) => {
-                call.keep();
-                Ok(Some(call))
+        within(async move {
+            let mut call = self.start(Op::Subscribe { from }).await?;
+            match call.next().await? {
+                AgentMessage::Answer(_) => {
+                    call.keep();
+                    Ok(Some(call))
+                }
+                AgentMessage::TooOld(_) => Ok(None),
+                AgentMessage::Error(error) => Err(refusal(&error)),
+                other => Err(RemoteError::BadAnswer(format!(
+                    "{other:?} in answer to Subscribe"
+                ))),
             }
-            AgentMessage::TooOld(_) => Ok(None),
-            AgentMessage::Error(error) => Err(refusal(&error)),
-            other => Err(RemoteError::BadAnswer(format!(
-                "{other:?} in answer to Subscribe"
-            ))),
-        }
+        })
+        .await
     }
 
     /// A link with no reader or writer, for a test of what the
@@ -730,7 +837,7 @@ impl Link {
         Self {
             frames,
             pending: Arc::new(Mutex::new(Some(HashMap::new()))),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             slots: Arc::new(Semaphore::new(1)),
             closed,
             closer: Arc::new(closer),

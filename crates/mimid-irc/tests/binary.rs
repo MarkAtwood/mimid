@@ -107,3 +107,87 @@ fn an_agent_that_is_not_there_is_named_and_the_lock_let_go() {
     // The process ended, and with it the lock.
     drop(mimid_agent_core::StateLock::acquire(&state).unwrap());
 }
+
+/// An agent that accepts the front-end connection and says nothing must
+/// not keep SIGTERM unread: the signal handlers are installed before
+/// `Program::start`, and `main` races the start against them (bead
+/// mimid-hehk.139, a duplicate of mimid-hehk.189). The process exits
+/// successfully, promptly, with no answer from the agent.
+#[test]
+fn a_silent_agent_does_not_keep_sigterm_waiting() {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("frontend.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let acceptor = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accepted_tx.send(()).unwrap();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let credential = dir.path().join("credential");
+    std::fs::write(&credential, format!("{SECRET}\n")).unwrap();
+    std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let state = dir.path().join("state");
+    let path = dir.path().join("mimid-irc.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "state_dir = \"{}\"\nsocket = \"{}\"\ncredential_file = \"{}\"\n\
+             [irc]\nlisten = \"127.0.0.1:0\"\n",
+            state.display(),
+            socket.display(),
+            credential.display(),
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mimid-irc"))
+        .arg(&path)
+        .env("RUST_LOG", "off")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    if accepted_rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the program never connected to the silent agent");
+    }
+    let killed = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .unwrap();
+    assert!(killed.success(), "kill -TERM failed");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = done_tx.send(child.wait());
+    });
+    match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(status)) => assert!(status.success(), "the program failed: {status}"),
+        Ok(Err(error)) => panic!("waiting for the program: {error}"),
+        Err(_) => {
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(pid.to_string())
+                .status();
+            let _ = waiter.join();
+            panic!("the program ignored SIGTERM while connecting to a silent agent");
+        }
+    }
+    let _ = acceptor.join();
+}

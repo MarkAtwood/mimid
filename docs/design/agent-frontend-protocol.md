@@ -779,6 +779,23 @@ plain TCP, TLS with the caller's rustls `ClientConfig` and the name the
 agent's certificate must have, or a `ws:` or `wss:` URL (bead
 mimid-wmdj.1.10). `Config::new` is the Unix socket, as before.
 
+**Timeouts and liveness.** An attempt to connect, including the TLS or
+WebSocket handshake and the hello's answer, is bounded by
+`OPEN_TIMEOUT` (30 s), so an agent that accepts and says nothing fails
+the attempt; reconnects are raced against the client being dropped
+(bead mimid-hehk.189). Each request is bounded by `REQUEST_TIMEOUT`
+(5 min), which is long enough for the provider's own 30 s request
+timeout behind a send with attachments. A connection that has carried
+no frame from the agent for `IDLE_PING_AFTER` (30 s) is sent a `Ping`,
+the request of §4.3, and if no frame at all arrives within
+`IDLE_PONG_TIMEOUT` (60 s) the connection is ended and the status goes
+`Down`. Any frame answers the probe, not only the `Ping`'s `Answer`, as
+on the live stream (mimid-live's `keepalive`). A `Ping` is answered
+only once the agent's lock is taken (decision mimid-1wgh.270), so the
+60 s allows a send that holds that lock across the provider's 30 s
+submit. An agent that vanished without a FIN, which TCP alone would not
+report, is thus not left `Up` (bead mimid-hehk.189).
+
 **The mirror.** `Client::connect` says the hello, loads the records and
 subscribes from the number `Loaded` gave. Each image is typed back with
 mimid-agent-store's own record types into a `State`, so a front end
@@ -943,7 +960,9 @@ lands.
   before its answer is told apart, since it may have been done. A
   keepalive is answered at once rather than held for the agent. The
   client connects again after 1 s, doubling the wait to 30 s, and on
-  the agent's new run loads its mirror again. For IRC, what its users
+  the agent's new run loads its mirror again. An agent that stops
+  answering without closing the connection is found by the idle `Ping`
+  of §4.6, not left `Up` until TCP notices (bead mimid-hehk.189). For IRC, what its users
   are shown (a NOTICE when the agent goes and comes back, each
   command's own failure reply carrying that text, a login that cannot
   be checked said to be so) is decision mimid-1wgh.301 (bead
