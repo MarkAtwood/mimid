@@ -10,16 +10,32 @@ vector covers the rest of -01's changes (a reference to a method embedded
 outside verificationMethod, leap seconds, long base58btc text).
 
 Generator: generate.mjs (this directory), run as `node generate.mjs` with
-Node v26.13.1 (regenerated with v22.23.1 for the five -01 vectors, every
-earlier vector byte-identical), built-in crypto only, no npm packages. It
-implements JCS (RFC 8785), base58btc, multihash, did:webvh v1.0 entry
-construction (spec-v1.0 at decentralized-identity/didwebvh 91f3cba) and
-eddsa-jcs-2022 proofs itself, independently of mimid's Rust code, and
-checks its JCS and multihash against the entry-hash example in did:webvh
-v1.0 §Generate Entry Hash before writing anything. Every expected outcome
-is written in generate.mjs from the draft's text, with its section.
-Output is deterministic (keys from fixed names, fixed times).
+Node v26.13.1 (regenerated with v22.23.1 for the five -01 vectors and the
+five resolve-only DIF vectors, every earlier vector byte-identical),
+built-in crypto only, no npm packages. It implements JCS (RFC 8785),
+base58btc, multihash, did:webvh v1.0 entry construction (spec-v1.0 at
+decentralized-identity/didwebvh 91f3cba) and eddsa-jcs-2022 proofs itself,
+independently of mimid's Rust code, and checks its JCS and multihash
+against the entry-hash example in did:webvh v1.0 §Generate Entry Hash
+before writing anything. Every expected outcome is written in
+generate.mjs from the draft's text, with its section. Output is
+deterministic (keys from fixed names, fixed times).
+
+Five `negative-*` vectors reproduce the DIF suite's resolve-only
+scenarios by name. Their upstream artifacts contain no log (the suite
+gives the resolver a DID string): in the DIF fixture directory,
+`ts/did.jsonl` is empty and `rust/did.jsonl` one LF, as that directory's
+PROVENANCE records. The hostile DID suffixes are transcribed from
+`suite_literal_dids_are_invalid` in crate-jmap's
+`crate-jmap-did-types/tests/webvh.rs` at cce4362f, which identifies them
+as those DIF resolve-did cases; the invalid placeholder SCID is replaced
+by one generated over each signed log, so the hostile DID is what
+verification rejects. The upstream generator was not available offline
+and was not fetched; generate.mjs made these five logs offline with
+Node v22.23.1. Each carries the exact expected LogError in `log_error`;
+a category alone would let the refusal come from another check.
 
 SHA-256:
-63f10bdbf6e5982725ac9ab389fc84ced8033b095947882544df77a9b55b03fa  generate.mjs
-d92c4975b448d1e31d1d96dfb2eb5be5e41e7dd8b20288a3413f8b129d5a6f15  vectors.json
+aaca51b4607f6ccb5c3a54be7d26f667939850bb92a9388e336d2e3c90fbcd1b  crate-jmap-did-types/tests/webvh.rs at cce4362f
+2ff49bf5bff1931ffc633d8e2177505412e8433636d89b18ac4a04baba987271  generate.mjs
+9af4e165e6ceaf2de0434c9f5c261f762390e94d8f60db0c5f68b1fe36383afd  vectors.json

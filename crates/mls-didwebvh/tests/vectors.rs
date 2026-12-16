@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
-use jmap_did_types::{Did, verify_webvh_log};
+use jmap_did_types::{Did, WebvhError, verify_webvh_log};
 use mls_didwebvh::rules::{self, Leaf, RuleError};
 use mls_didwebvh::{DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog, verify_credential};
 use serde_json::Value;
@@ -32,6 +32,31 @@ fn str_of<'a>(v: &'a Value, field: &str) -> &'a str {
     v[field]
         .as_str()
         .unwrap_or_else(|| panic!("{field} is not a string in {v}"))
+}
+
+/// The exact `LogError` a vector with `log_error` must produce. Used for
+/// the generated logs whose hostile `state.id` a category such as
+/// "webvh" would not pin down.
+fn expected_log_error(v: &Value) -> LogError {
+    let expected = &v["log_error"];
+    let kind = str_of(expected, "kind");
+    match kind {
+        "domain" => {
+            let line = usize::try_from(expected["line"].as_u64().expect("line")).expect("line");
+            LogError::Domain { line }
+        }
+        "webvh" => {
+            let entry = usize::try_from(expected["entry"].as_u64().expect("entry")).expect("entry");
+            let source = match str_of(expected, "source") {
+                "InvalidDid" => WebvhError::InvalidDid,
+                "InvalidProof" => WebvhError::InvalidProof,
+                "InvalidVersionTime" => WebvhError::InvalidVersionTime,
+                other => panic!("unexpected WebvhError {other}"),
+            };
+            LogError::Webvh { entry, source }
+        }
+        other => panic!("unexpected log_error kind {other}"),
+    }
 }
 
 /// Decodes a vector's `credential_tls`, checks it against its fields and
@@ -67,8 +92,18 @@ fn verified_logs(vectors: &Value) -> BTreeMap<String, VerifiedLog> {
 fn log_vectors() {
     let vectors = vectors();
     let mut checked = 0;
+    let mut exact = 0;
     for vector in vectors["logs"].as_array().expect("logs") {
         let name = str_of(vector, "name");
+        let did_log = str_of(vector, "did_log");
+        if name == "empty-log" {
+            assert!(did_log.is_empty(), "{name}: must stay empty");
+        } else {
+            assert!(
+                did_log.bytes().any(|b| !b.is_ascii_whitespace()),
+                "{name}: blank did_log"
+            );
+        }
         let result = verify_credential(&credential(vector));
         if vector["valid"] == true {
             let log = result.unwrap_or_else(|e| panic!("{name}: expected valid, got {e:?}"));
@@ -96,17 +131,76 @@ fn log_vectors() {
             assert_eq!(keys, expected, "{name}: authorized keys");
         } else {
             let error = result.expect_err(&format!("{name}: expected invalid"));
-            let reason = str_of(vector, "reason");
-            let category = match error {
-                LogError::Webvh { .. } => "webvh",
-                LogError::Deactivated => "deactivated",
-                _ => "profile",
-            };
-            assert_eq!(category, reason, "{name}: {error:?}");
+            if vector.get("log_error").is_some() {
+                assert_eq!(error, expected_log_error(vector), "{name}");
+                exact += 1;
+            } else {
+                let reason = str_of(vector, "reason");
+                let category = match error {
+                    LogError::Webvh { .. } => "webvh",
+                    LogError::Deactivated => "deactivated",
+                    _ => "profile",
+                };
+                assert_eq!(category, reason, "{name}: {error:?}");
+            }
         }
         checked += 1;
     }
     assert!(checked >= 30, "only {checked} log vectors");
+    assert_eq!(exact, 5, "precise log-error vectors");
+}
+
+/// The DIF suite's resolve-only cases are named by the DIDs they pass to
+/// a resolver. The generated logs carry those same hostile suffixes, with
+/// a valid generated SCID in place of the suite's placeholder: an
+/// independent did:webvh verifier rejects the suffix, and this crate
+/// rejects it with the exact LogError recorded in the vector.
+#[test]
+fn resolve_only_vectors_match_upstream_dids_and_exact_refusals() {
+    let vectors = vectors();
+    let cases = [
+        ("negative-path-traversal-did", "example.com:..:..:admin"),
+        ("negative-lowercase-pct-port-ip", "127.0.0.1%3a8080"),
+        ("negative-fragment-leaks-into-domain", "127.0.0.1#x"),
+        ("negative-pct-encoded-traversal", "example.com:%2E%2E:admin"),
+        ("negative-pct-encoded-ip-host", "127%2E0%2E0%2E1"),
+    ];
+    let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    for (name, rest) in cases {
+        let vector = vectors["logs"]
+            .as_array()
+            .expect("logs")
+            .iter()
+            .find(|v| v["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing vector {name}"));
+        let log = str_of(vector, "did_log");
+        let first = log.lines().next().expect("a log line");
+        let entry: Value = serde_json::from_str(first).expect("entry");
+        let scid = entry["parameters"]["scid"].as_str().expect("scid");
+        let did_text = entry["state"]["id"].as_str().expect("state.id");
+        assert_eq!(
+            did_text,
+            format!("did:webvh:{scid}:{rest}"),
+            "{name}: hostile state.id"
+        );
+        if name == "negative-fragment-leaks-into-domain" {
+            // DID Core: a fragment is not part of the DID's method-specific
+            // identifier, so this does not even parse as a DID.
+            assert!(did_text.parse::<Did>().is_err(), "{name}: {did_text}");
+        } else {
+            let did = did_text.parse::<Did>().expect("DID parses");
+            assert_eq!(
+                verify_webvh_log(&did, log.as_bytes(), None, now).err(),
+                Some(WebvhError::InvalidDid),
+                "{name}: plain did:webvh refusal"
+            );
+        }
+        assert_eq!(
+            verify_credential(&credential(vector)),
+            Err(expected_log_error(vector)),
+            "{name}: exact LogError"
+        );
+    }
 }
 
 /// The `profile` vectors are valid did:webvh v1.0 logs that only the

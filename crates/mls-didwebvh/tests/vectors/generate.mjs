@@ -126,8 +126,8 @@ class Log {
   }
 
   // Create (Register): genesis entry for `path` under example.com.
-  static create({ path: didPath, time, params, devices, signer, docExtra, domain = 'example.com' }) {
-    const did = `did:webvh:{SCID}:${domain}:${didPath}`;
+  static create({ id, path: didPath, time, params, devices, signer, docExtra, domain = 'example.com' }) {
+    const did = id ?? `did:webvh:{SCID}:${domain}:${didPath}`;
     const prelim = {
       versionId: '{SCID}',
       versionTime: time,
@@ -273,7 +273,7 @@ const carolVid = carolV1.head.versionId;
 
 // ---------------------------------------------------------------- log vectors
 const logs = [];
-function addLog(name, log, { witness = '', valid, reason, keys: authorized = [], note, text }) {
+function addLog(name, log, { witness = '', valid, reason, keys: authorized = [], note, text, logError }) {
   const didLog = text ?? log.text();
   logs.push({
     name,
@@ -289,7 +289,7 @@ function addLog(name, log, { witness = '', valid, reason, keys: authorized = [],
           version_ids: log.entries.map((e) => e.versionId),
           authorized_keys: authorized.map((k) => hex(key(k).pub)).sort(),
         }
-      : { reason }),
+      : { reason, ...(logError ? { log_error: logError } : {}) }),
   });
 }
 
@@ -508,6 +508,56 @@ reject('unexpected-witness-file', bobV1, 'profile', {
   note: '§The did:webvh Credential: witness_file MUST be empty if no carried entry has active witnesses',
 });
 reject('empty-log', bobV1, 'profile', { text: '', note: '§The did:webvh Credential: did_log runs from the first entry through the head' });
+
+// The DIF suite's five resolve-only negative scenarios. Their upstream
+// did.jsonl artifacts are empty because the case is the DID string given
+// to a resolver, not a log (crate-jmap tests/webvh.rs,
+// suite_literal_dids_are_invalid). Each log below is built and signed with
+// the same hostile state.id and a SCID computed over it, so the DID check
+// is the only reason it can fail. `log_error` is the exact LogError the
+// Rust test must see, not just a category.
+const resolveOnly = [
+  {
+    name: 'negative-path-traversal-did',
+    rest: 'example.com:..:..:admin',
+    logError: { kind: 'webvh', entry: 0, source: 'InvalidDid' },
+    note: 'DIF resolve-did case: path segment ".." is forbidden by did:webvh v1.0 Method-Specific Identifier',
+  },
+  {
+    name: 'negative-lowercase-pct-port-ip',
+    rest: '127.0.0.1%3a8080',
+    logError: { kind: 'domain', line: 1 },
+    note: 'DIF resolve-did case: lowercase %3a hides a port on an IP host',
+  },
+  {
+    name: 'negative-fragment-leaks-into-domain',
+    rest: '127.0.0.1#x',
+    logError: { kind: 'domain', line: 1 },
+    note: 'DIF resolve-did case: a fragment must not leak into the domain',
+  },
+  {
+    name: 'negative-pct-encoded-traversal',
+    rest: 'example.com:%2E%2E:admin',
+    logError: { kind: 'webvh', entry: 0, source: 'InvalidDid' },
+    note: 'DIF resolve-did case: percent-encoded path segment ".." is forbidden by did:webvh v1.0 Method-Specific Identifier',
+  },
+  {
+    name: 'negative-pct-encoded-ip-host',
+    rest: '127%2E0%2E0%2E1',
+    logError: { kind: 'domain', line: 1 },
+    note: 'DIF resolve-did case: percent-encoded IPv4 host',
+  },
+];
+resolveOnly.forEach(({ name, rest, logError, note }, i) => {
+  const log = Log.create({
+    id: `did:webvh:{SCID}:${rest}`,
+    time: T(55 + i),
+    params: { updateKeys: [key('bob-u1').mk] },
+    devices: [],
+    signer: key('bob-u1'),
+  });
+  reject(name, log, 'webvh', { note, logError });
+});
 
 // ---------------------------------------------------------------- group-rule vectors
 const head = (log, devices) => ({ scid: log.scid, version_id: log.head.versionId, authorized_keys: devices.map((d) => hex(key(d).pub)).sort() });
