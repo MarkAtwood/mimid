@@ -261,12 +261,27 @@ answer_result!(
 );
 
 /// The result of `Service`: the lines the command answered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` shows the number of lines and their octets, never their
+/// content: `password add` answers with the new app password in clear,
+/// shown once (AGENTS.md "Secrets never reach logs"; bead
+/// mimid-hehk.14).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServiceReply {
     /// The lines.
     pub lines: Vec<String>,
     /// Members the CDDL does not name.
     pub extra: Extra,
+}
+
+impl std::fmt::Debug for ServiceReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes: usize = self.lines.iter().map(String::len).sum();
+        f.debug_struct("ServiceReply")
+            .field("lines", &self.lines.len())
+            .field("bytes", &bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 answer_result!(

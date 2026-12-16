@@ -46,8 +46,42 @@ fn has_non_text_key(value: &Value) -> bool {
 /// [`Payload::new`] it is checked to nest no deeper than a frame allows
 /// under its `result` member and to use text keys only, so that a frame
 /// carrying it decodes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` shows only its shape: a result can carry a credential (the
+/// answer to `Service` may hold a new app password in
+/// [`crate::result::ServiceReply::lines`]), so no content is printed
+/// (AGENTS.md "Secrets never reach logs"; bead mimid-hehk.14).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Payload(Value);
+
+impl std::fmt::Debug for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match &self.0 {
+            Value::Uint(_) => "uint",
+            Value::Nint(_) => "nint",
+            Value::Bytes(_) => "bytes",
+            Value::Text(_) => "text",
+            Value::Array(_) => "array",
+            Value::Map(_) => "map",
+            Value::Bool(_) => "bool",
+            Value::Null => "null",
+        };
+        let mut shown = f.debug_struct("Payload");
+        shown.field("kind", &kind);
+        match &self.0 {
+            Value::Array(items) => {
+                shown.field("items", &items.len());
+            }
+            Value::Map(entries) => {
+                shown.field("members", &entries.len());
+            }
+            _ => {}
+        }
+        shown
+            .field("bytes", &crate::cbor::encode(&self.0).len())
+            .finish()
+    }
+}
 
 impl Payload {
     /// `value`, if a frame can carry it as a member.
@@ -231,5 +265,26 @@ mod tests {
             RecordImage::new(deeper),
             Err(DecodeError::NotARecordImage("nests too deep"))
         );
+    }
+
+    #[test]
+    fn payload_debug_shows_its_shape_and_not_its_content() {
+        let payload = Payload::new(Value::Map(vec![
+            (
+                text("lines"),
+                Value::Array(vec![text("app password: canary")]),
+            ),
+            (text("count"), Value::Uint(300)),
+        ]))
+        .unwrap();
+        let shown = format!("{payload:?}");
+        assert_eq!(
+            shown,
+            format!(
+                "Payload {{ kind: \"map\", members: 2, bytes: {} }}",
+                crate::cbor::encode(payload.value()).len()
+            )
+        );
+        assert!(!shown.contains("canary"), "{shown}");
     }
 }

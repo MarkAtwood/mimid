@@ -4,12 +4,14 @@
 
 use mimid_frontend::cbor::{self, CborError, MAX_DEPTH, Value};
 use mimid_frontend::frame::{self, FrameError, Reader};
-use mimid_frontend::result::{ActionResult, AnswerResult, BlobChunk, HistoryEntry, HistoryPage};
+use mimid_frontend::result::{
+    ActionResult, AnswerResult, BlobChunk, HistoryEntry, HistoryPage, ServiceReply,
+};
 use mimid_frontend::{
-    AgentMessage, BLOB_CHUNK_LEN, DecodeError, ErrorCode, FRAME_PREFIX_LEN, FrontEndMessage,
-    MAX_CAPABILITY_LEN, MAX_FRAME_LEN, MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN,
-    MAX_LIST_LEN, MAX_RECORD_DEPTH, MAX_SCRAM_LEN, MAX_SECRET_LEN, OLDEST_VERSION, Op, Payload,
-    RecordEntry, Request, VERSION,
+    AgentMessage, Answer, BLOB_CHUNK_LEN, DecodeError, ErrorCode, FRAME_PREFIX_LEN,
+    FrontEndMessage, MAX_CAPABILITY_LEN, MAX_FRAME_LEN, MAX_FRONT_END_LEN, MAX_INSTANCE_LEN,
+    MAX_KEY_LEN, MAX_LIST_LEN, MAX_RECORD_DEPTH, MAX_SCRAM_LEN, MAX_SECRET_LEN, OLDEST_VERSION, Op,
+    Payload, RecordEntry, Request, VERSION,
 };
 
 fn text(t: &str) -> Value {
@@ -581,6 +583,67 @@ fn the_secret_never_reaches_debug_output() {
     for shown in [format!("{login:?}"), format!("{finish:?}")] {
         assert!(!shown.contains("canary"), "{shown}");
         assert!(!shown.contains("99, 97, 110"), "{shown}");
+    }
+}
+
+#[test]
+fn the_new_app_password_never_reaches_debug_output() {
+    let secret = "canary-app-password-0f7a";
+    let line = format!("app password canary made; it is shown once: {secret}");
+    let reply = ServiceReply {
+        lines: vec![line.clone()],
+        extra: Vec::new(),
+    };
+    let payload = reply.to_payload();
+    let answer = Answer {
+        id: 41,
+        result: Some(payload.clone()),
+        extra: Vec::new(),
+    };
+    let message = AgentMessage::Answer(answer.clone());
+
+    let shown = format!("{reply:?}");
+    assert!(!shown.contains(secret), "{shown}");
+    assert!(shown.contains("ServiceReply {"), "{shown}");
+    assert!(shown.contains("lines: 1"), "{shown}");
+    assert!(shown.contains(&format!("bytes: {}", line.len())), "{shown}");
+
+    let shown = format!("{payload:?}");
+    assert!(!shown.contains(secret), "{shown}");
+    assert!(shown.contains("Payload {"), "{shown}");
+    assert!(shown.contains("kind: \"map\""), "{shown}");
+    assert!(shown.contains("members: 1"), "{shown}");
+    assert!(shown.contains("bytes: "), "{shown}");
+
+    let shown = format!("{answer:?}");
+    assert!(!shown.contains(secret), "{shown}");
+    assert!(shown.contains("Answer {"), "{shown}");
+    assert!(shown.contains("id: 41"), "{shown}");
+    assert!(shown.contains("result: Some("), "{shown}");
+
+    let shown = format!("{message:?}");
+    assert!(!shown.contains(secret), "{shown}");
+    assert!(shown.contains("Answer("), "{shown}");
+
+    // Every payload shape may carry a credential: none of their content
+    // is printed, only the shape around it.
+    let hex: String = secret
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    for value in [
+        Value::Text(secret.to_owned()),
+        Value::Bytes(secret.as_bytes().to_vec()),
+        Value::Array(vec![Value::Text(secret.to_owned())]),
+        Value::Map(vec![(
+            text("credential"),
+            Value::Bytes(secret.as_bytes().to_vec()),
+        )]),
+    ] {
+        let shown = format!("{:?}", Payload::new(value).unwrap());
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(!shown.contains(&hex), "{shown}");
     }
 }
 

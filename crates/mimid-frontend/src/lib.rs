@@ -69,6 +69,10 @@
 //!   [`result`] read the ones this protocol defines, and the CDDL says
 //!   which request gets which. Decoding an `Answer` does not need the
 //!   request it answers.
+//! - [`Payload`] and [`result::ServiceReply`] have `Debug` output that
+//!   shows their shape (kind, counts and octets) and no content: a
+//!   `Service` answer can carry a new app password in its lines, and a
+//!   result's members are otherwise arbitrary (bead mimid-hehk.14).
 //! - A record whose image does not fit in [`MAX_FRAME_LEN`] with its
 //!   frame cannot be sent; the agent sends its [`RecordStub`] in
 //!   `Records`, in `Changed` and in a History page
