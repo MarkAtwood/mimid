@@ -22,14 +22,21 @@
 //!   per-source slowdown of §7.1 counts failed *logins*, which is after
 //!   TLS. A flood of unfinished handshakes is bounded by
 //!   [`MAX_HANDSHAKES`] and nothing else.
+//! - The listener's own accept failures are logged as
+//!   `agent_https_accept_failed`, at most one per [`Refusal`] window;
+//!   while descriptors are short, accepting waits a second, or until a
+//!   handshake ends, and a connection that ended before it was accepted
+//!   is a DEBUG line (bead mimid-hehk.338).
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mimid_telemetry::refusals::Refusal;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::server::TlsStream;
@@ -98,35 +105,33 @@ async fn accept_loop(
     mut stop: watch::Receiver<bool>,
 ) {
     let acceptor = TlsAcceptor::from(config);
-    let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
-    loop {
+    let handshake_slots = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
+    let mut handshakes = JoinSet::new();
+    'accept: loop {
         // A place for a handshake first, so a flood waits here rather
         // than in a task of its own.
         let permit = tokio::select! {
-            () = stopped(&mut stop) => return,
-            permit = Arc::clone(&handshakes).acquire_owned() => match permit {
+            () = stopped(&mut stop) => break 'accept,
+            permit = Arc::clone(&handshake_slots).acquire_owned() => match permit {
                 Ok(permit) => permit,
-                Err(_) => return,
+                Err(_) => break 'accept,
             },
         };
         let accepted = tokio::select! {
-            () = stopped(&mut stop) => return,
-            accepted = crate::tcp::accept(&listener) => accepted,
-        };
-        let (stream, peer) = match accepted {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                tracing::warn!(
-                    name: "agent_https_accept_failed",
-                    error = &error as &dyn std::error::Error,
-                    "accepting an HTTPS connection failed"
-                );
-                continue;
+            () = stopped(&mut stop) => break 'accept,
+            // A handshake ending is a connection ending, which may have
+            // freed the descriptor an accept was waiting for.
+            accepted = crate::tcp::accept_or_reap(accept_connection(&listener), &mut handshakes) => {
+                match accepted {
+                    Some(accepted) => accepted,
+                    None => continue,
+                }
             }
         };
+        let (stream, peer) = accepted;
         let acceptor = acceptor.clone();
         let sender = sender.clone();
-        tokio::spawn(async move {
+        handshakes.spawn(async move {
             let _permit = permit;
             match tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(stream)).await {
                 Ok(Ok(stream)) => {
@@ -142,5 +147,53 @@ async fn accept_loop(
                 Err(_) => tracing::debug!(peer = %peer, "an HTTPS TLS handshake timed out"),
             }
         });
+    }
+    // As before, handshakes already under way are left to finish, or
+    // time out, on their own; dropping the set would abort them.
+    handshakes.detach_all();
+}
+
+/// The next connection on `listener`, with this listener's own refusal
+/// and event name.
+async fn accept_connection(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    crate::tcp::accept(listener, Refusal::AgentHttpsAcceptFailed, log_accept_failed).await
+}
+
+/// `agent_https_accept_failed`: at most one line per window, with the
+/// failures the window suppressed.
+fn log_accept_failed(error: &io::Error, suppressed: u64) {
+    tracing::warn!(
+        name: "agent_https_accept_failed",
+        error = error as &dyn std::error::Error,
+        suppressed,
+        "accepting an HTTPS connection failed; accepting again in a second or when a connection \
+         ends"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The listener's own accept failure keeps its event name, the
+    /// refusal that rate-limits it, and the number the window suppressed
+    /// (bead mimid-hehk.338).
+    #[test]
+    fn accept_failures_are_named_and_counted() {
+        assert_eq!(
+            Refusal::AgentHttpsAcceptFailed.event(),
+            "agent_https_accept_failed"
+        );
+        let lines = mimid_telemetry::logging::testing::lines(|| {
+            log_accept_failed(&io::Error::from(io::ErrorKind::InvalidInput), 7);
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(lines[0]["event"], "agent_https_accept_failed");
+        assert_eq!(lines[0]["fields"]["suppressed"], 7);
+        assert!(
+            lines[0]["fields"].get("peer").is_none(),
+            "no peer text: {lines:?}"
+        );
     }
 }

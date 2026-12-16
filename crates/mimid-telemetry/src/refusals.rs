@@ -128,11 +128,34 @@ pub enum Refusal {
     /// attempt (`net`; bead mimid-hehk.29). Anyone who can open
     /// connections decides when, by holding enough of them open.
     AcceptFailed,
+    /// mimid-agent: the HTTPS listener's accept failing for a reason not
+    /// one connection's, out of file descriptors most often, once per
+    /// attempt (`https`; bead mimid-hehk.338). Anyone who can reach the
+    /// listener decides when, by holding enough connections open.
+    AgentHttpsAcceptFailed,
+    /// mimid-agent-irc: an IRC listener's accept failing for a reason not
+    /// one connection's, out of file descriptors most often, once per
+    /// attempt, on the plain and TLS listeners alike (`listen`; bead
+    /// mimid-hehk.338). Anyone who can reach a listener decides when, by
+    /// holding enough connections open.
+    AgentIrcAcceptFailed,
+    /// mimid-agent: the front-end TCP listener's accept failing for a
+    /// reason not one connection's, out of file descriptors most often,
+    /// once per attempt (`frontend_socket::net`; bead mimid-hehk.338).
+    /// Anyone who can reach the listener decides when, by holding enough
+    /// connections open.
+    FrontendNetAcceptFailed,
+    /// mimid-agent: the front-end Unix socket's accept failing for a
+    /// reason not one connection's, out of file descriptors most often,
+    /// once per attempt (`frontend_socket`; bead mimid-hehk.338). A
+    /// process of the agent's own user decides when, by holding enough
+    /// connections open.
+    FrontendSocketAcceptFailed,
 }
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 20] = [
         Self::AgentMessageDiscarded,
         Self::AgentSyncProblem,
         Self::AgentJmapPushTooLarge,
@@ -149,6 +172,10 @@ impl Refusal {
         Self::FanoutOutboxNearFull,
         Self::AgentConnectionCapReached,
         Self::AcceptFailed,
+        Self::AgentHttpsAcceptFailed,
+        Self::AgentIrcAcceptFailed,
+        Self::FrontendNetAcceptFailed,
+        Self::FrontendSocketAcceptFailed,
     ];
 
     /// The stable event name of the line this refusal logs, and the
@@ -172,6 +199,10 @@ impl Refusal {
             Self::FanoutOutboxNearFull => "fanout_outbox_near_full",
             Self::AgentConnectionCapReached => "agent_connection_cap_reached",
             Self::AcceptFailed => "accept_failed",
+            Self::AgentHttpsAcceptFailed => "agent_https_accept_failed",
+            Self::AgentIrcAcceptFailed => "agent_irc_accept_failed",
+            Self::FrontendNetAcceptFailed => "frontend_net_accept_failed",
+            Self::FrontendSocketAcceptFailed => "frontend_socket_accept_failed",
         }
     }
 
@@ -344,5 +375,28 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The accept-failure events keep the names the listeners' call sites
+    /// pass (beads mimid-hehk.29 and mimid-hehk.338).
+    #[test]
+    fn accept_failure_events_keep_their_names() {
+        assert_eq!(Refusal::AcceptFailed.event(), "accept_failed");
+        assert_eq!(
+            Refusal::AgentHttpsAcceptFailed.event(),
+            "agent_https_accept_failed"
+        );
+        assert_eq!(
+            Refusal::AgentIrcAcceptFailed.event(),
+            "agent_irc_accept_failed"
+        );
+        assert_eq!(
+            Refusal::FrontendNetAcceptFailed.event(),
+            "frontend_net_accept_failed"
+        );
+        assert_eq!(
+            Refusal::FrontendSocketAcceptFailed.event(),
+            "frontend_socket_accept_failed"
+        );
     }
 }

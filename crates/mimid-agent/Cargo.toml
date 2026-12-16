@@ -144,6 +144,10 @@ mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 # The two-user canary reads every user's rows to compare them
 # (tests/tenant_canary.rs; bead mimid-vc8m.4).
 rusqlite = "=0.37.0"
+# A test forces a real listener's accept to fail by shutting its socket
+# down, with no `unsafe` (bead mimid-hehk.338). Only the tests need the
+# `net` API; the daemon's own dependency uses `fs`.
+rustix = { version = "=1.1.5", features = ["net"] }
 tempfile = "=3.23.0"
 # test-util: the paused clock of the ACME retry test in src/tls.rs (bead
 # mimid-hehk.98).

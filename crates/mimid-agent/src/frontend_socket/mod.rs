@@ -155,6 +155,11 @@
 //!   logged in before have pools of their own).
 //! - The Unix socket's connections waiting for their hello are bounded
 //!   by `HELLO_TIMEOUT` alone: only the agent's own uid can make them.
+//! - A listener's own accept failures are logged through their
+//!   [`Refusal`] variant, at most one line per window, and accepting
+//!   waits a second, or until one of this loop's connections ends; a
+//!   connection that ended before it was accepted is a DEBUG line (bead
+//!   mimid-hehk.338).
 
 mod connection;
 mod net;
@@ -164,11 +169,11 @@ mod websocket;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use mimid_agent_store::Store;
 use mimid_agent_store::credentials::{Credentials, Logins};
 use mimid_frontend::flow;
+use mimid_telemetry::refusals::Refusal;
 use tokio::net::UnixListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -213,11 +218,6 @@ pub const WEBSOCKET_PATH: &str = "/mimid/frontend";
 /// only, so it is one loopback source, with the loopback threshold.
 /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.274).
 pub const SOCKET_SOURCE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-
-/// How long an accept loop waits after `accept` fails (out of file
-/// descriptors, say) before it tries again, so it does not spin.
-/// INVENTED, NOT FROM SPEC.
-const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// The most store actions that run at once over the front-end protocol,
 /// including those whose connection has closed: two pools of
@@ -627,28 +627,22 @@ impl FrontendSocket {
         loop {
             tokio::select! {
                 () = stopped(&mut stop) => break,
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                accepted = self.listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        let uid = stream.peer_cred().ok().map(|cred| cred.uid());
-                        let (read, write) = stream.into_split();
-                        connections.spawn(admit(
-                            Input::stream(read),
-                            Output::stream(write),
-                            Peer::Unix { uid, agent_uid: self.uid },
-                            Arc::clone(&self.shared),
-                            stop.clone(),
-                        ));
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            name: "frontend_socket_accept_failed",
-                            error = &error as &dyn std::error::Error,
-                            "the front-end socket could not accept a connection"
-                        );
-                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
-                    }
+                accepted = crate::tcp::accept_or_reap(
+                    accept_connection(&self.listener),
+                    &mut connections,
+                ) => if let Some(stream) = accepted {
+                    let uid = stream.peer_cred().ok().map(|cred| cred.uid());
+                    let (read, write) = stream.into_split();
+                    connections.spawn(admit(
+                        Input::stream(read),
+                        Output::stream(write),
+                        Peer::Unix { uid, agent_uid: self.uid },
+                        Arc::clone(&self.shared),
+                        stop.clone(),
+                    ));
                 },
+                // `None`: a connection ended, which ended the pause, if
+                // any; accept again at once.
             }
         }
         while connections.join_next().await.is_some() {}
@@ -658,6 +652,32 @@ impl FrontendSocket {
             "the front-end socket stopped"
         );
     }
+}
+
+/// The next connection on `listener`, counted and logged as
+/// `frontend_socket_accept_failed` when the listener itself fails.
+async fn accept_connection(listener: &UnixListener) -> tokio::net::UnixStream {
+    crate::tcp::accept_with(
+        move || {
+            let listener = listener;
+            async move { listener.accept().await.map(|(stream, _)| stream) }
+        },
+        Refusal::FrontendSocketAcceptFailed,
+        log_accept_failed,
+    )
+    .await
+}
+
+/// `frontend_socket_accept_failed`: at most one line per window, with
+/// the failures the window suppressed.
+fn log_accept_failed(error: &std::io::Error, suppressed: u64) {
+    tracing::warn!(
+        name: "frontend_socket_accept_failed",
+        error = error as &dyn std::error::Error,
+        suppressed,
+        "the front-end socket could not accept a connection; accepting again in a second or when \
+         a connection ends"
+    );
 }
 
 impl Drop for FrontendSocket {
@@ -781,5 +801,32 @@ mod tests {
         let _live = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert!(matches!(clear(&socket), Err(SocketError::InUse { .. })));
         assert!(socket.exists());
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::*;
+
+    /// The Unix socket's own accept failure keeps its event name, the
+    /// refusal that rate-limits it, and the number the window suppressed
+    /// (bead mimid-hehk.338).
+    #[test]
+    fn accept_failures_are_named_and_counted() {
+        assert_eq!(
+            Refusal::FrontendSocketAcceptFailed.event(),
+            "frontend_socket_accept_failed"
+        );
+        let lines = mimid_telemetry::logging::testing::lines(|| {
+            log_accept_failed(&std::io::Error::from(std::io::ErrorKind::InvalidInput), 7);
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(lines[0]["event"], "frontend_socket_accept_failed");
+        assert_eq!(lines[0]["fields"]["suppressed"], 7);
+        assert!(
+            lines[0]["fields"].get("peer").is_none(),
+            "no peer text: {lines:?}"
+        );
     }
 }

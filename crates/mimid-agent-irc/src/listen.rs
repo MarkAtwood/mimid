@@ -2,13 +2,16 @@
 //! end's part of every save.
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use mimid_agent_store::api::{ApiFuture, Authenticator, StoreApi};
 use mimid_agent_store::{Change, Frontend, State, Store};
 use mimid_frontend_client::{ChangeHook, Client, LoadedKeys};
+use mimid_telemetry::refusals::Refusal;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -22,6 +25,14 @@ use crate::name_store::{ExtNames, NameStore};
 use crate::names::Names;
 use crate::{IrcError, IrcOptions, WebPushError};
 use mimid_agent_store::credentials::{Credentials, Logins};
+
+/// How long an accept loop waits after the listener's own failure before
+/// accepting again. INVENTED, NOT FROM SPEC: hyper's and axum's second.
+/// The failure is out of file descriptors most often, and the connection
+/// that met it is still queued, so accepting again at once fails again
+/// at once (bead mimid-hehk.338, as on the server in mimid-hehk.29). A
+/// connection ending ends the wait early ([`accept_or_reap`]).
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_secs(1);
 
 /// The listeners [`IrcFrontEnd`] binds: the plain one, its address, and
 /// the TLS one if asked for.
@@ -313,7 +324,7 @@ async fn listen(
 /// Accepts on the TLS listener, or never without one.
 async fn accept_tls(
     tls: Option<&(TcpListener, SocketAddr, TlsAcceptor)>,
-) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+) -> (tokio::net::TcpStream, SocketAddr) {
     match tls {
         Some((listener, _, _)) => accept(listener).await,
         None => std::future::pending().await,
@@ -325,16 +336,103 @@ async fn accept_tls(
 /// often several back to back, and with it on each after the first waits
 /// for the client's delayed ACK, about 40 ms on Linux. A socket on which
 /// it cannot be set is served anyway.
-async fn accept(listener: &TcpListener) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
-    let (stream, peer) = listener.accept().await?;
-    if let Err(error) = stream.set_nodelay(true) {
-        tracing::debug!(
-            peer = %peer,
-            error = &error as &dyn std::error::Error,
-            "TCP_NODELAY could not be set"
-        );
+///
+/// An error that is one connection's is skipped at DEBUG. Any other is
+/// the listener's own, out of file descriptors most often: it is counted
+/// as [`Refusal::AgentIrcAcceptFailed`] and logged at most once per
+/// window, and [`ACCEPT_ERROR_PAUSE`] passes before the next attempt.
+async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
+    accept_with(
+        move || {
+            let listener = listener;
+            async move {
+                let (stream, peer) = listener.accept().await?;
+                if let Err(error) = stream.set_nodelay(true) {
+                    tracing::debug!(
+                        peer = %peer,
+                        error = &error as &dyn std::error::Error,
+                        "TCP_NODELAY could not be set"
+                    );
+                }
+                Ok((stream, peer))
+            }
+        },
+        Refusal::AgentIrcAcceptFailed,
+    )
+    .await
+}
+
+/// [`accept`] over an injected `next`, for a test.
+async fn accept_with<T, F, Fut>(mut next: F, refusal: Refusal) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    loop {
+        match next().await {
+            Ok(accepted) => return accepted,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "a connection ended before it was accepted"
+                );
+            }
+            Err(error) => {
+                if let Some(suppressed) = refusal.count() {
+                    tracing::warn!(
+                        name: "agent_irc_accept_failed",
+                        error = &error as &dyn std::error::Error,
+                        suppressed,
+                        "accepting an IRC connection failed; accepting again in a second or when a \
+                         connection ends"
+                    );
+                }
+                // ponytail: a fixed pause, not a wake on every descriptor
+                // the process frees; accept_or_reap ends it early when
+                // one of the caller's own connections ends.
+                tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+            }
+        }
     }
-    Ok((stream, peer))
+}
+
+/// Runs `accept`, which pauses after a listener failure, but ends that
+/// pause when one of `connections` ends: a connection that ends frees a
+/// file descriptor, so the next attempt need not wait. `None` then, and
+/// the caller accepts again.
+async fn accept_or_reap<T, F>(accept: F, connections: &mut JoinSet<()>) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    tokio::select! {
+        accepted = accept => Some(accepted),
+        Some(_) = connections.join_next(), if !connections.is_empty() => None,
+    }
+}
+
+/// The next connection on either listener.
+enum Accepted {
+    Tls(tokio::net::TcpStream, SocketAddr),
+    Plain(tokio::net::TcpStream, SocketAddr),
+}
+
+/// The next plain or TLS connection; each listener's accept ends the
+/// other's pause, as a connection ending does.
+async fn next_connection(
+    tls: Option<&(TcpListener, SocketAddr, TlsAcceptor)>,
+    plain: &TcpListener,
+) -> Accepted {
+    tokio::select! {
+        accepted = accept_tls(tls) => Accepted::Tls(accepted.0, accepted.1),
+        accepted = accept(plain) => Accepted::Plain(accepted.0, accepted.1),
+    }
 }
 
 impl IrcFrontEnd {
@@ -596,8 +694,12 @@ impl IrcFrontEnd {
         }
         loop {
             tokio::select! {
-                accepted = accept_tls(self.tls.as_ref()) => match accepted {
-                    Ok((stream, peer)) => {
+                () = stopped(&mut stop) => break,
+                accepted = accept_or_reap(
+                    next_connection(self.tls.as_ref(), &self.listener),
+                    &mut connections,
+                ) => match accepted {
+                    Some(Accepted::Tls(stream, peer)) => {
                         let Some((_, _, acceptor)) = &self.tls else { continue };
                         let acceptor = acceptor.clone();
                         let routes = Arc::clone(&self.routes);
@@ -617,15 +719,7 @@ impl IrcFrontEnd {
                             }
                         });
                     }
-                    Err(error) => tracing::warn!(
-                        name: "agent_irc_accept_failed",
-                        error = &error as &dyn std::error::Error,
-                        "accepting an IRC TLS connection failed"
-                    ),
-                },
-                () = stopped(&mut stop) => break,
-                accepted = accept(&self.listener) => match accepted {
-                    Ok((stream, peer)) => {
+                    Some(Accepted::Plain(stream, peer)) => {
                         // Any peer that can reach the address is served;
                         // the credential check before registration ends
                         // is what guards the account (decision
@@ -633,13 +727,9 @@ impl IrcFrontEnd {
                         tracing::debug!(peer = %peer, "IRC connection");
                         connections.spawn(run(Arc::clone(&self.routes), stream, peer, stop.clone()));
                     }
-                    Err(error) => tracing::warn!(
-                        name: "agent_irc_accept_failed",
-                        error = &error as &dyn std::error::Error,
-                        "accepting an IRC connection failed"
-                    ),
+                    // A connection ended: the pause, if any, ended with it.
+                    None => {}
                 },
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
         }
         while connections.join_next().await.is_some() {}
@@ -648,7 +738,29 @@ impl IrcFrontEnd {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use mimid_telemetry::logging::testing;
+    use serde_json::Value;
+
     use super::*;
+
+    /// Runs `future` on a paused clock with the log captured.
+    fn captured<F: Future>(future: F) -> (F::Output, Vec<Value>) {
+        let mut output = None;
+        let lines = testing::lines(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            output = Some(runtime.block_on(async {
+                tokio::time::pause();
+                future.await
+            }));
+        });
+        (output.expect("the future completed"), lines)
+    }
 
     /// The server's end of an IRC connection has Nagle's algorithm off.
     #[tokio::test]
@@ -657,8 +769,139 @@ mod tests {
         let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (stream, peer) = accept(&listener).await.unwrap();
+        let (stream, peer) = accept(&listener).await;
         assert_eq!(peer, client.local_addr().unwrap());
         assert!(stream.nodelay().unwrap(), "TCP_NODELAY is not set");
+    }
+
+    /// An error that is one connection's is skipped at DEBUG at once, with
+    /// no pause and no WARN (bead mimid-hehk.338).
+    #[test]
+    fn connection_errors_are_skipped_at_debug() {
+        let mut calls = 0;
+        let (accepted, lines) = captured(accept_with(
+            || {
+                calls += 1;
+                let call = calls;
+                async move {
+                    match call {
+                        1 => Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+                        2 => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+                        3 => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+                        _ => Ok(call),
+                    }
+                }
+            },
+            Refusal::AgentIrcAcceptFailed,
+        ));
+        assert_eq!(accepted, 4);
+        let debug: Vec<&Value> = lines
+            .iter()
+            .filter(|line| line["level"] == "DEBUG")
+            .collect();
+        assert_eq!(debug.len(), 3, "{lines:?}");
+        assert!(
+            debug
+                .iter()
+                .all(|line| line["message"] == "a connection ended before it was accepted"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line["level"] == "WARN"),
+            "{lines:?}"
+        );
+    }
+
+    /// A listener that keeps failing is retried once a second, not spun
+    /// on, and logs one `agent_irc_accept_failed` line however many
+    /// failures the window holds (bead mimid-hehk.338).
+    #[test]
+    fn listener_failures_pause_and_log_one_warn_per_window() {
+        let mut calls = 0;
+        let mut at = Vec::new();
+        let (accepted, lines) = captured(accept_with(
+            || {
+                calls += 1;
+                assert!(calls <= 6, "the accept loop did not pause");
+                at.push(tokio::time::Instant::now());
+                let call = calls;
+                async move {
+                    if call <= 5 {
+                        Err(io::Error::from(io::ErrorKind::InvalidInput))
+                    } else {
+                        Ok("accepted")
+                    }
+                }
+            },
+            Refusal::AcceptFailed,
+        ));
+        assert_eq!(accepted, "accepted");
+        assert_eq!(calls, 6);
+        for pair in at.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= ACCEPT_ERROR_PAUSE,
+                "accept attempts {:?} apart: the loop spins",
+                pair[1] - pair[0]
+            );
+        }
+        let warns: Vec<&Value> = lines
+            .iter()
+            .filter(|line| line["level"] == "WARN")
+            .collect();
+        assert_eq!(warns.len(), 1, "{lines:?}");
+        assert_eq!(warns[0]["event"], "agent_irc_accept_failed");
+        assert_eq!(warns[0]["fields"]["suppressed"], 0);
+        assert!(
+            warns[0]["fields"].get("peer").is_none(),
+            "no peer text: {warns:?}"
+        );
+    }
+
+    /// A connection ending ends the pause early, so the next attempt
+    /// does not wait out the second (bead mimid-hehk.338).
+    #[test]
+    fn a_connection_ending_ends_the_accept_pause() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::pause();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let mut connections: JoinSet<()> = JoinSet::new();
+            connections.spawn(async move {
+                let _ = closed_rx.await;
+            });
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let accept = {
+                let attempts = Arc::clone(&attempts);
+                accept_with(
+                    move || {
+                        let attempts = Arc::clone(&attempts);
+                        async move {
+                            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert!(attempt <= 2, "the accept loop spun");
+                            Err::<(), _>(io::Error::from(io::ErrorKind::InvalidInput))
+                        }
+                    },
+                    Refusal::FrontendSocketAcceptFailed,
+                )
+            };
+            let mut waiting = Box::pin(accept_or_reap(accept, &mut connections));
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("the accept completed"),
+                () = tokio::task::yield_now() => {}
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            closed_tx.send(()).unwrap();
+            tokio::select! {
+                biased;
+                outcome = &mut waiting => assert!(outcome.is_none(), "a connection ended"),
+                () = tokio::time::sleep(Duration::from_millis(1)) => { // clock is the event: the paused clock's deadline fails a pause that did not end.
+                    panic!("the pause did not end when a connection ended")
+                }
+            }
+        });
     }
 }

@@ -23,6 +23,9 @@ mimid-agent-store = { path = "../mimid-agent-store" }
 # over the agent's socket, and the hook that names what its mirror
 # brings (IrcFrontEnd::connect; bead mimid-wmdj.1.6).
 mimid-frontend-client = { path = "../mimid-frontend-client" }
+# The refusals whose lines are rate limited (bead mimid-hehk.338); a
+# leaf crate, like the agent's other dependencies.
+mimid-telemetry = { path = "../mimid-telemetry" }
 # The registrable label of a nick's domain (decision mimid-1wgh.285).
 psl.workspace = true
 # Names kept in a record's ext["irc"].
@@ -46,6 +49,8 @@ ulid = "=3.0.0"
 # Temporary state directories for the name store tests; the version
 # mimid-agent-store uses.
 tempfile = "=3.23.0"
+# The JSON log capture of the accept-loop tests (bead mimid-hehk.338).
+mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
 # test-util: the paused clock of the TLS flush test in src/conn.rs (bead
 # mimid-hehk.111).
 tokio = { version = "1.53.3", default-features = false, features = ["test-util"] }

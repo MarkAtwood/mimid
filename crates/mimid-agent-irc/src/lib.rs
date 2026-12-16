@@ -167,6 +167,11 @@
 //!   keeping it off the wrong network is the operator's, with a firewall
 //!   or a proxy (decision mimid-1wgh.92). A credential is still required
 //!   either way. A TLS handshake must end within [`HANDSHAKE_WITHIN`].
+//!   A listener's own accept failures (out of file descriptors most
+//!   often) are logged as `agent_irc_accept_failed`, at most one per
+//!   [`mimid_telemetry::refusals::Refusal`] window, and accepting waits a second, or until one of
+//!   the listener's connections ends; a connection that ended before it
+//!   was accepted is a DEBUG line (bead mimid-hehk.338).
 //! - A login's mark of the system notices it was shown is saved with the
 //!   store's next save, so a crash before it shows them again at the
 //!   next connect; a revoked credential's mark stays in the store.

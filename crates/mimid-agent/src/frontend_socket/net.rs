@@ -12,15 +12,17 @@
 //! [`crate::https::MAX_HANDSHAKES`] at once, each within
 //! [`crate::https::HANDSHAKE_WITHIN`].
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use mimid_telemetry::refusals::Refusal;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_rustls::rustls::ServerConfig;
 
-use super::{ACCEPT_ERROR_PAUSE, Input, Output, Peer, Shared, SocketError, admit};
+use super::{Input, Output, Peer, Shared, SocketError, admit};
 use crate::http::stopped;
 use crate::https::TlsListener;
 
@@ -130,9 +132,11 @@ impl FrontendNet {
         loop {
             tokio::select! {
                 () = stopped(&mut stop) => break,
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                accepted = accept_plain(plain.as_ref()) => match accepted {
-                    Ok((stream, peer)) => {
+                accepted = crate::tcp::accept_or_reap(
+                    next_connection(plain.as_ref(), tls.as_mut()),
+                    &mut connections,
+                ) => match accepted {
+                    Some(Accepted::Plain(stream, peer)) => {
                         let (read, write) = stream.into_split();
                         connections.spawn(admit(
                             Input::stream(read),
@@ -142,25 +146,19 @@ impl FrontendNet {
                             stop.clone(),
                         ));
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            name: "frontend_net_accept_failed",
-                            error = &error as &dyn std::error::Error,
-                            "the front-end TCP listener could not accept a connection"
-                        );
-                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                    Some(Accepted::Tls(stream, peer)) => {
+                        let (read, write) = tokio::io::split(*stream);
+                        connections.spawn(admit(
+                            Input::stream(read),
+                            Output::stream(write),
+                            Peer::Tls(peer),
+                            Arc::clone(&shared),
+                            stop.clone(),
+                        ));
                     }
+                    // A connection ended: the pause, if any, ended with it.
+                    None => {}
                 },
-                (stream, peer) = accept_tls(tls.as_mut()) => {
-                    let (read, write) = tokio::io::split(stream);
-                    connections.spawn(admit(
-                        Input::stream(read),
-                        Output::stream(write),
-                        Peer::Tls(peer),
-                        Arc::clone(&shared),
-                        stop.clone(),
-                    ));
-                }
             }
         }
         while connections.join_next().await.is_some() {}
@@ -171,12 +169,35 @@ impl FrontendNet {
     }
 }
 
+/// The next connection on either listener.
+enum Accepted {
+    Plain(TcpStream, SocketAddr),
+    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>, SocketAddr),
+}
+
+/// The next plain or TLS connection; each listener's accept ends the
+/// other's pause, as a connection ending does.
+async fn next_connection(
+    plain: Option<&(TcpListener, SocketAddr)>,
+    tls: Option<&mut TlsListener>,
+) -> Accepted {
+    tokio::select! {
+        accepted = accept_plain(plain) => Accepted::Plain(accepted.0, accepted.1),
+        accepted = accept_tls(tls) => Accepted::Tls(Box::new(accepted.0), accepted.1),
+    }
+}
+
 /// The next plain connection; never, without the listener.
-async fn accept_plain(
-    listener: Option<&(TcpListener, SocketAddr)>,
-) -> std::io::Result<(TcpStream, SocketAddr)> {
+async fn accept_plain(listener: Option<&(TcpListener, SocketAddr)>) -> (TcpStream, SocketAddr) {
     match listener {
-        Some((listener, _)) => crate::tcp::accept(listener).await,
+        Some((listener, _)) => {
+            crate::tcp::accept(
+                listener,
+                Refusal::FrontendNetAcceptFailed,
+                log_accept_failed,
+            )
+            .await
+        }
         None => std::future::pending().await,
     }
 }
@@ -189,5 +210,44 @@ async fn accept_tls(
     match listener {
         Some(listener) => axum::serve::Listener::accept(listener).await,
         None => std::future::pending().await,
+    }
+}
+
+/// `frontend_net_accept_failed`: at most one line per window, with the
+/// failures the window suppressed.
+fn log_accept_failed(error: &io::Error, suppressed: u64) {
+    tracing::warn!(
+        name: "frontend_net_accept_failed",
+        error = error as &dyn std::error::Error,
+        suppressed,
+        "the front-end TCP listener could not accept a connection; accepting again in a second or \
+         when a connection ends"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plain listener's own accept failure keeps its event name, the
+    /// refusal that rate-limits it, and the number the window suppressed
+    /// (bead mimid-hehk.338).
+    #[test]
+    fn accept_failures_are_named_and_counted() {
+        assert_eq!(
+            Refusal::FrontendNetAcceptFailed.event(),
+            "frontend_net_accept_failed"
+        );
+        let lines = mimid_telemetry::logging::testing::lines(|| {
+            log_accept_failed(&io::Error::from(io::ErrorKind::InvalidInput), 7);
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(lines[0]["event"], "frontend_net_accept_failed");
+        assert_eq!(lines[0]["fields"]["suppressed"], 7);
+        assert!(
+            lines[0]["fields"].get("peer").is_none(),
+            "no peer text: {lines:?}"
+        );
     }
 }
