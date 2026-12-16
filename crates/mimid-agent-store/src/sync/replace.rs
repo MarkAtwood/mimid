@@ -55,15 +55,17 @@ enum Replacement {
 /// The problem for an edit or retraction whose authenticated MLS sender
 /// is not the original sender, or `None` when they match.
 ///
-/// The sender's user URI comes from its MLS credential and is not
-/// repeated: it is outside text of unbounded length, and the problem
-/// reaches the log (bead mimid-hehk.353).
+/// The sender's user URI comes from its authenticated MLS credential, so
+/// it is safe to name in the user's own problem text. The log records the
+/// whole problem as an escaped string value (bead mimid-hehk.168), so
+/// its control characters cannot forge a log line (bead
+/// mimid-hehk.353).
 fn other_sender_problem(room: &str, original_sender: &str, sender: &str) -> Option<String> {
     if original_sender == sender {
         return None;
     }
     Some(format!(
-        "{room}: refused an edit or retraction by another user of a message it did not send"
+        "{room}: refused an edit or retraction by {sender} of a message it did not send"
     ))
 }
 
@@ -279,9 +281,9 @@ mod tests {
     }
 
     /// Bead mimid-hehk.353: the sender's MLS credential identity is
-    /// outside text of unbounded length. A refused edit or retraction
-    /// names only that another user sent it, so the sender cannot forge a
-    /// log line or another field.
+    /// authenticated, and the problem must name it for the user. At the
+    /// log it is outside text, so the whole problem is recorded as an
+    /// escaped string value; it cannot forge a log line or field.
     #[test]
     fn a_refused_senders_identity_cannot_forge_log_lines() {
         let forged =
@@ -289,7 +291,7 @@ mod tests {
         let problem =
             other_sender_problem("mimi://a.example/r/x", "mimi://a.example/u/alice", forged)
                 .expect("another sender is refused");
-        assert!(!problem.contains(forged), "{problem}");
+        assert!(problem.contains(forged), "{problem}");
         assert!(
             other_sender_problem("mimi://a.example/r/x", forged, forged).is_none(),
             "the original sender may edit"
@@ -306,6 +308,6 @@ mod tests {
         assert!(!log.contains(forged), "{log}");
         assert!(!log.contains('\u{1b}'), "{log}");
         assert!(!log.contains('\u{202e}'), "{log}");
-        assert!(log.contains("another user"), "{log}");
+        assert!(log.contains(r"mimi://b.example/u/mallory\n2026"), "{log}");
     }
 }
