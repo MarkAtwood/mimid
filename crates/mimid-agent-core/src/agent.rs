@@ -1158,6 +1158,25 @@ pub enum NotSent {
     Refused(String),
 }
 
+/// What the transaction of [`Agent::decline_invite`] did.
+enum JoinedDecline {
+    /// The Welcome was refused after the MLS join (bead mimid-hehk.114),
+    /// so there is no group to leave.
+    Refused(Declined),
+    /// The group was joined, and its leave is queued in the same
+    /// transaction unless the result is [`DeclinedAfterJoin::Done`].
+    Joined(DeclinedAfterJoin),
+}
+
+/// What to do after the transaction of [`Agent::decline_invite`] joined
+/// the room.
+enum DeclinedAfterJoin {
+    /// Send the leave this transaction queued.
+    Send { room: String, unplug: bool },
+    /// Nothing to send: the answer is ready.
+    Done(Declined),
+}
+
 /// The room an event is of, if any; [`Event::Problem`] counts as of none,
 /// so that it is always delivered.
 fn event_room(event: &Event) -> Option<&str> {
@@ -1349,6 +1368,11 @@ pub enum FailPoint {
     /// In [`Agent::join`], before the Welcome is used: as a Welcome that
     /// cannot be joined from, for good.
     JoinWelcome,
+    /// In [`Agent::decline_invite`], after the transaction that joins the
+    /// declined invite's group, and queues its leave, has committed,
+    /// before the leave is sent: as a crash after the join's transaction
+    /// (bead mimid-hehk.157).
+    DeclineJoined,
     /// In [`Agent::host_room`]'s transaction, after the MLS group is
     /// created and before its first Commit: as a crash in the middle of
     /// building a new room's group.
@@ -1839,7 +1863,11 @@ impl Agent {
     /// fixed-membership room the user cannot leave (room-policy-04 §5),
     /// those of [`Agent::remove_own_clients`]; a client of another user
     /// commits them (decision mimid-1wgh.214), and the other members see
-    /// it as a leave or an unplug. When a device of the user accepted the
+    /// it as a leave or an unplug. The join and the queueing of those
+    /// proposals are one transaction of the agent's database (bead
+    /// mimid-hehk.157), so a crash after the join cannot leave the room
+    /// joined with no leave to send: the next [`Agent::receive`] sends
+    /// the queued proposals. When a device of the user accepted the
     /// room already (the account's Chats as last listed; decision
     /// mimid-1wgh.63), the user stays in it on that device: this device
     /// sends a Remove of its own leaf only (room-policy-04 §8.1.2
@@ -1879,16 +1907,36 @@ impl Agent {
                 .is_some_and(|chats| chats.all().iter().any(|c| c.room == room && c.accepted))
         });
         self.require_provider("declining an invite")?;
+        // One transaction: the join and the leave it makes are durable
+        // together, so a crash cannot leave an Active room the user
+        // declined with no leave in the outbox (bead mimid-hehk.157).
+        let refused_room = chat_room.clone();
+        let joined = self
+            .transaction(|agent| {
+                match agent.join_now(number, true)? {
+                    Ok(room) => {
+                        tracing::info!(
+                            name: "invite_declining",
+                            number,
+                            room_id = room.as_str(),
+                            "joined a declined invite's group to leave it"
+                        );
+                        Ok(JoinedDecline::Joined(
+                            agent.queue_declined_leave(room, accepted)?,
+                        ))
+                    }
+                    // Refused (bead mimid-hehk.114): the invite is
+                    // dropped already.
+                    Err(why) => Ok(JoinedDecline::Refused(Declined::Kept {
+                        room: refused_room,
+                        why: NotSent::Unusable(why),
+                    })),
+                }
+            })
+            .await;
         // A failed join is rolled back whole; the invite is dropped after.
-        let room = match self.transaction(|agent| agent.join_now(number, true)).await {
-            Ok(Ok(room)) => room,
-            // Refused (bead mimid-hehk.114): the invite is dropped already.
-            Ok(Err(why)) => {
-                return Ok(Declined::Kept {
-                    room: chat_room,
-                    why: NotSent::Unusable(why),
-                });
-            }
+        let joined = match joined {
+            Ok(joined) => joined,
             Err(
                 error @ (AgentError::Mls { .. }
                 | AgentError::Encoding { .. }
@@ -1902,18 +1950,16 @@ impl Agent {
             }
             Err(error) => return Err(error),
         };
-        tracing::info!(
-            name: "invite_declining",
-            number,
-            room_id = room.as_str(),
-            "joined a declined invite's group to leave it"
-        );
-        // A Commit held for the room may have removed this device already.
-        if self.state.rooms.get(&room).map(|r| r.status) != Some(RoomStatus::Active) {
-            return Ok(Declined::Out { room });
-        }
-        let alone = participants(self.member(&room)?)?.len() <= 1;
-        let unplug = !accepted && !alone && self.is_fixed_membership(&room)?;
+        let after = match joined {
+            JoinedDecline::Refused(done) => return Ok(done),
+            JoinedDecline::Joined(after) => after,
+        };
+        #[cfg(feature = "fail-points")]
+        self.fail_at(FailPoint::DeclineJoined)?;
+        let (room, unplug) = match after {
+            DeclinedAfterJoin::Done(done) => return Ok(done),
+            DeclinedAfterJoin::Send { room, unplug } => (room, unplug),
+        };
         let sent = if accepted {
             self.remove_clients(&room, outbox::Finish::RemoveThisClient, true)
                 .await
@@ -1945,6 +1991,88 @@ impl Agent {
             Declined::Unplugging { room, queued }
         } else {
             Declined::Leaving { room, queued }
+        })
+    }
+
+    /// Inside the transaction that joined a declined invite's room:
+    /// queues the leave (or the unplug, or the removal of this device's
+    /// own leaf) in that same transaction, so the join cannot be durable
+    /// without it (bead mimid-hehk.157). `accepted` is whether another
+    /// device of the user accepted the room.
+    ///
+    /// A refusal that sends nothing drops the group here, in this
+    /// transaction too, and is [`Declined::Kept`]; a Commit that already
+    /// removed this device is [`Declined::Out`].
+    fn queue_declined_leave(
+        &mut self,
+        room: String,
+        accepted: bool,
+    ) -> Result<DeclinedAfterJoin, AgentError> {
+        // A Commit held for the room may have removed this device already.
+        if self.state.rooms.get(&room).map(|r| r.status) != Some(RoomStatus::Active) {
+            return Ok(DeclinedAfterJoin::Done(Declined::Out { room }));
+        }
+        let list = participants(self.member(&room)?)?;
+        let alone = list.len() <= 1;
+        let unplug = !accepted && !alone && self.is_fixed_membership(&room)?;
+        // A leave of an earlier join of this room may still be waiting.
+        // It is sent (or reported) as before, never queued twice.
+        if self.waiting_departure(&room)?.is_some() {
+            return Ok(DeclinedAfterJoin::Send { room, unplug });
+        }
+        let (finish, index, siblings) = if accepted {
+            (outbox::Finish::RemoveThisClient, None, false)
+        } else if unplug {
+            (outbox::Finish::RemoveOwnClients, None, true)
+        } else {
+            let index = list
+                .iter()
+                .position(|u| *u == self.me)
+                .ok_or_else(|| AgentError::Invalid(format!("not in {room}'s participant list")))
+                .and_then(|index| {
+                    u32::try_from(index)
+                        .map_err(|_| AgentError::Invalid("participant index".to_owned()))
+                });
+            let index = match index {
+                Ok(index) => Some(index),
+                Err(error) => return Ok(self.decline_kept(room, error)),
+            };
+            (outbox::Finish::Leave { alone }, index, true)
+        };
+        // RFC 9420 §12.2: no client of this user can commit the Removes,
+        // so a client of another user must be there to (room-policy-04
+        // §8.1.2). As `remove_clients` refuses it.
+        if accepted || unplug {
+            match self.has_other_users_client(&room) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let error = AgentError::Invalid(format!(
+                        "no client of another user is in {room} to commit the removal of yours"
+                    ));
+                    return Ok(self.decline_kept(room, error));
+                }
+                Err(error) => return Ok(self.decline_kept(room, error)),
+            }
+        }
+        let request = match self.leave_request(&room, index, siblings) {
+            Ok(request) => request,
+            Err(error) => return Ok(self.decline_kept(room, error)),
+        };
+        match self.queue_update(&room, outbox::Kind::Proposals, &request, Some(&finish)) {
+            Ok(_) => Ok(DeclinedAfterJoin::Send { room, unplug }),
+            Err(error) => Ok(self.decline_kept(room, error)),
+        }
+    }
+
+    /// Inside [`Agent::queue_declined_leave`]'s transaction: drops the
+    /// joined group locally and answers [`Declined::Kept`] with `error`,
+    /// as a leave or removal the provider or hub refused does (decision
+    /// mimid-1wgh.358).
+    fn decline_kept(&mut self, room: String, error: AgentError) -> DeclinedAfterJoin {
+        self.finish_leaving(&room);
+        DeclinedAfterJoin::Done(Declined::Kept {
+            room: Some(room),
+            why: NotSent::Refused(error.to_string()),
         })
     }
 

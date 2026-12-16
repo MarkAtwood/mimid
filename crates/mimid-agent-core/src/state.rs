@@ -696,10 +696,12 @@ pub(crate) struct State {
     /// the user declined the invite ([`crate::Agent::decline_invite`];
     /// decision mimid-1wgh.358), oldest first. Their events are not
     /// delivered and [`crate::Agent::rooms`] does not list them, so no
-    /// front end shows a room the user said no to. A room stays here
-    /// after it is left, so the events of the Commit that removes this
-    /// device are dropped too, until a later join of the room or the
-    /// list's bound drops it. INVENTED, NOT FROM SPEC.
+    /// front end shows a room the user said no to. The join that puts a
+    /// room here queues its leave in the same transaction (bead
+    /// mimid-hehk.157). A room stays here after it is left, so the events
+    /// of the Commit that removes this device are dropped too, until a
+    /// later join of the room or the list's bound drops it. INVENTED, NOT
+    /// FROM SPEC.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declining: Vec<String>,
     /// Rooms whose Chat the next [`crate::Agent::receive`] unbinds: a

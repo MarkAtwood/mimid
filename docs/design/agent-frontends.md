@@ -1694,7 +1694,11 @@ From docs/irc-lessons.md "Must do":
   from the Welcome without showing it (no record, no event, no
   acceptance recorded) only to send those proposals, and the inviter's
   IRC client sees the user PART the channel its invite showed them JOIN,
-  save after a single device's removal, which leaves the user in it. The
+  save after a single device's removal, which leaves the user in it.
+  The join and the queueing of those proposals are one transaction of
+  the agent's database, so a crash after the join cannot leave the
+  device in a room the user declined with nothing queued to leave it:
+  the next sync sends the queued proposals (bead mimid-hehk.157). The
   answer says what the other members see, and says the proposals are
   queued when the provider cannot be reached mid-send. Nothing is
   sent, and the answer says the device stays in the group, when the
