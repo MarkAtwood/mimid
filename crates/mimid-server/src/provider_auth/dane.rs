@@ -28,10 +28,12 @@
 //!   what the draft exists to avoid. So are unknown usages, selectors and
 //!   matching types (RFC 6698 §4.1).
 //!
-//! The TLSA parsing and matching here are mimid's own: at the crate-pkix
-//! revision mimid pins (1a02f504), `pkix-dane` is a stub. When the pin
-//! moves to a revision where it is written, mimid uses it (see the TODO on
-//! [`matches()`]).
+//! The TLSA parsing and matching here are mimid's own. DANE-TA path
+//! validation uses rustls-webpki with ring, with the matching certificate
+//! as the trust anchor and the same algorithm, key-size and leaf EKU
+//! policy as [`super::pkix`]. MIMI's checks apply to the path webpki
+//! validates below that anchor, not to presented certificates it does
+//! not use, and not to the anchor itself.
 //!
 //! # Limitations
 //!
@@ -51,12 +53,12 @@
 use std::sync::Arc;
 
 use der::{Decode, Encode};
-use pkix_identity::{ServerName, verify_dns_name};
-use pkix_path::{DefaultVerifier, TrustAnchor, ValidationPolicy, validate_path};
+use rustls::pki_types::CertificateDer;
 use sha2::{Digest, Sha256, Sha512};
 use x509_cert::Certificate;
 
 use super::dns::{DnssecStatus, TxtLookupError};
+use super::path;
 use super::pkix::{MAX_CHAIN_LEN, MIN_RSA_BITS, client_auth, leaf_key_id};
 use super::{
     AuthenticatedProvider, BoxFuture, InboundRequest, Mechanism, Outcome, ProviderAuthenticator,
@@ -121,17 +123,13 @@ pub trait TlsaResolver: Send + Sync {
 /// Whether `certificate` (DER) matches `record`'s selector, matching type
 /// and data (RFC 6698 §2.1.2, §2.1.3). `None` if the certificate does not
 /// decode.
-///
-/// TODO: replace with crate-pkix's `pkix-dane` matching when the
-/// crate-pkix pin moves past 1a02f504, where `pkix-dane` is a stub;
-/// `TlsaRecord` and this function are a stopgap for it.
 pub fn matches(record: &TlsaRecord, certificate: &[u8]) -> Option<bool> {
     let selected = match record.selector {
         FULL_CERTIFICATE => certificate.to_vec(),
         SUBJECT_PUBLIC_KEY_INFO => Certificate::from_der(certificate)
             .ok()?
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .to_der()
             .ok()?,
         _ => return Some(false),
@@ -240,31 +238,34 @@ fn validate_to(
     now: i64,
 ) -> Result<(), Refusal> {
     let not_x509 = || Refusal::Certificate("not X.509");
-    let path = chain[..anchor_at]
+    let cert_path = chain[..anchor_at]
         .iter()
         .map(|der| Certificate::from_der(der))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| not_x509())?;
-    let anchor = Certificate::from_der(&chain[anchor_at]).map_err(|_| not_x509())?;
-    let mut policy = ValidationPolicy::new(u64::try_from(now).unwrap_or(0));
-    policy.min_rsa_key_bits = Some(MIN_RSA_BITS);
-    policy.max_path_len = u8::try_from(MAX_CHAIN_LEN).unwrap_or(u8::MAX);
-    validate_path(
-        &path,
-        &[TrustAnchor::from_cert(anchor)],
-        &policy,
-        &DefaultVerifier,
-    )
-    .map_err(|error| Refusal::CertificatePath(error.to_string()))?;
-    let leaf = &path[0];
+    let anchor_der = CertificateDer::from_slice(&chain[anchor_at]);
+    let cert_ders: Vec<CertificateDer<'_>> = chain[..anchor_at]
+        .iter()
+        .map(|der| CertificateDer::from_slice(der))
+        .collect();
+    let validated = path::validate(&cert_ders, &[&anchor_der], now)
+        .map_err(|error| Refusal::CertificatePath(path::error_string(&error, &cert_ders)))?;
+    if let Some(problem) = path::rsa_size_problem(&validated.certificates, MIN_RSA_BITS) {
+        return Err(Refusal::CertificatePath(problem));
+    }
+    if let Some(problem) = path::ca_key_usage_problem(&validated.certificates) {
+        return Err(Refusal::CertificatePath(problem));
+    }
+    let leaf = &cert_path[0];
     match client_auth(leaf) {
         Ok(true) => {}
         Ok(false) => return Err(Refusal::Certificate("no clientAuth")),
         Err(()) => return Err(Refusal::Certificate("malformed extKeyUsage")),
     }
-    let name = ServerName::dns_name(from.as_str())
-        .map_err(|_| Refusal::Certificate("domain is not a DNS-ID"))?;
-    verify_dns_name(leaf, &name).map_err(|_| Refusal::Certificate("no dNSName for the domain"))
+    let name = path::dns_name(from.as_str())
+        .map_err(|()| Refusal::Certificate("domain is not a DNS-ID"))?;
+    path::verify_dns_name(&cert_ders[0], &name)
+        .map_err(|()| Refusal::Certificate("no dNSName for the domain"))
 }
 
 impl ProviderAuthenticator for DaneCertificates {

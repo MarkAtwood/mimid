@@ -23,6 +23,9 @@ const NOW: i64 = 1_794_787_200;
 const BEFORE_HAVEN: i64 = 1_794_758_400;
 /// 2130-01-01: after every test certificate's notAfter.
 const LATER: i64 = 5_049_129_600;
+/// 2027-01-01: inside the KeyUsage fixtures' validity (they were made
+/// 2026-12-16, after NOW).
+const KU_NOW: i64 = 1_798_761_600;
 
 const HAVEN: &str = "mimi.havenmessenger.com";
 /// SHA-256 of haven-client.pem's DER.
@@ -177,6 +180,43 @@ fn path_validation_refuses_wrong_anchors_weak_keys_and_expiry() {
         refused(auth.check(&chain(&["tls/client.pem"]), &a, LATER)),
         "certificate path refused: validity period check failed at chain index 0"
     );
+}
+
+#[test]
+fn path_checks_use_only_the_path_webpki_validated() {
+    let auth = pkix(&["tls/ca.pem"], &[]);
+    let a = domain("a.example");
+    // webpki validates tls/client.pem directly to tls/ca.pem. The RSA-1024
+    // and bad-KeyUsage certificates are presented as extra intermediates,
+    // but are not on that path, so MIMI's checks must not refuse them.
+    let unused = chain(&[
+        "tls/client.pem",
+        "pkix/rsa1024.pem",
+        "pkix/ku-int-no-cert-sign.pem",
+    ]);
+    authenticated(auth.check(&unused, &a, KU_NOW));
+    // A presented intermediate webpki does use is checked: KeyUsage is
+    // present without keyCertSign.
+    let used = chain(&[
+        "pkix/ku-leaf-no-cert-sign.pem",
+        "pkix/ku-int-no-cert-sign.pem",
+    ]);
+    assert_eq!(
+        refused(auth.check(&used, &a, KU_NOW)),
+        "certificate path refused: keyCertSign missing at chain index 1"
+    );
+    // No KeyUsage extension is accepted, and the end entity's own
+    // KeyUsage is not a CA's.
+    let no_ku = chain(&["pkix/ku-leaf-no-ku.pem", "pkix/ku-int-no-ku.pem"]);
+    authenticated(auth.check(&no_ku, &a, KU_NOW));
+}
+
+#[test]
+fn a_malformed_key_purpose_id_fails_the_path_closed() {
+    let auth = pkix(&["pkix/eku-ku-root.pem"], &[]);
+    let chain = chain(&["pkix/eku-ku-leaf-bad-eku.pem", "pkix/eku-ku-int-no-ku.pem"]);
+    let reason = refused(auth.check(&chain, &domain("a.example"), KU_NOW));
+    assert!(reason.starts_with("certificate path refused:"), "{reason}");
 }
 
 #[test]

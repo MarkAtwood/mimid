@@ -13,7 +13,7 @@
 //! - an extended key usage extension, if the leaf has one, includes
 //!   id-kp-clientAuth (§7); and
 //! - a subjectAltName dNSName of the leaf matches the `From` domain as a
-//!   DNS-ID (RFC 9525, through pkix-identity); the subject common name is
+//!   DNS-ID (RFC 9525, through rustls-webpki); the subject common name is
 //!   never used.
 //!
 //! The check runs on every request, against that request's `From`, so a
@@ -29,7 +29,15 @@
 //!   `initial-policy-set` is any policy).
 //! - A wildcard dNSName matches one leftmost label, as RFC 9525 §6.3
 //!   allows, but not over a single-label suffix (`*.example`;
-//!   pkix-identity). The draft does not say whether MIMI allows wildcards.
+//!   rustls-webpki requires at least two labels after the wildcard). The
+//!   draft does not say whether MIMI allows wildcards.
+//! - RSA keys are verified by ring for moduli of 2048 through 8192 bits:
+//!   an RSA key above 8192 bits is refused although [`MIN_RSA_BITS`] names
+//!   no maximum.
+//! - A CA certificate on the path webpki validated whose KeyUsage
+//!   extension is present must include keyCertSign; webpki ignores
+//!   KeyUsage, so mimid checks it. Presented certificates webpki does not
+//!   put on that path are not checked.
 //! - Through a proxy only the leaf arrives, so an intermediate CA must be
 //!   configured as an anchor itself.
 
@@ -39,14 +47,14 @@ use std::path::{Path, PathBuf};
 
 use der::Decode;
 use der::asn1::ObjectIdentifier;
-use pkix_identity::{ServerName, verify_dns_name};
-use pkix_path::{DefaultVerifier, TrustAnchor, ValidationPolicy, validate_path};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use sha2::{Digest, Sha256};
+use webpki::anchor_from_trusted_cert;
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::ExtendedKeyUsage;
 
+use super::path;
 use super::{
     AuthenticatedProvider, BoxFuture, InboundRequest, Mechanism, Outcome, ProviderAuthConfig,
     ProviderAuthenticator, Refusal,
@@ -86,13 +94,21 @@ pub enum PkixConfigError {
         #[source]
         source: der::Error,
     },
+    /// A certificate in the file cannot be read as a trust anchor.
+    #[error("{} holds a certificate that cannot be a trust anchor: {reason}", path.display())]
+    Anchor {
+        /// The file.
+        path: PathBuf,
+        /// What webpki said.
+        reason: String,
+    },
 }
 
 /// One configured anchor: its DER, to recognize it in a presented chain,
-/// and its parsed form.
+/// and the certificate webpki derives the anchor from.
 struct Anchor {
     der: Vec<u8>,
-    anchor: TrustAnchor,
+    certificate: CertificateDer<'static>,
 }
 
 /// Mechanism 3: client certificates checked against configured anchors.
@@ -123,14 +139,17 @@ fn load(path: &Path) -> Result<Vec<Anchor>, PkixConfigError> {
     }
     ders.into_iter()
         .map(|der| {
-            let cert =
-                Certificate::from_der(&der).map_err(|source| PkixConfigError::Certificate {
-                    path: path.to_owned(),
-                    source,
-                })?;
+            Certificate::from_der(&der).map_err(|source| PkixConfigError::Certificate {
+                path: path.to_owned(),
+                source,
+            })?;
+            anchor_from_trusted_cert(&der).map_err(|reason| PkixConfigError::Anchor {
+                path: path.to_owned(),
+                reason: reason.to_string(),
+            })?;
             Ok(Anchor {
                 der: der.to_vec(),
-                anchor: TrustAnchor::from_cert(cert),
+                certificate: der,
             })
         })
         .collect()
@@ -194,12 +213,25 @@ impl PkixCertificates {
         else {
             return Outcome::Refused(Refusal::Certificate("not X.509"));
         };
-        let mut policy = ValidationPolicy::new(u64::try_from(now).unwrap_or(0));
-        policy.min_rsa_key_bits = Some(MIN_RSA_BITS);
-        policy.max_path_len = u8::try_from(MAX_CHAIN_LEN).unwrap_or(u8::MAX);
-        let trust: Vec<TrustAnchor> = anchors.iter().map(|a| a.anchor.clone()).collect();
-        if let Err(error) = validate_path(&certs, &trust, &policy, &DefaultVerifier) {
-            return Outcome::Refused(Refusal::CertificatePath(error.to_string()));
+        let cert_ders: Vec<CertificateDer<'_>> = presented
+            .iter()
+            .map(|der| CertificateDer::from_slice(der))
+            .collect();
+        let anchor_ders: Vec<&CertificateDer<'_>> =
+            anchors.iter().map(|anchor| &anchor.certificate).collect();
+        let validated = match path::validate(&cert_ders, &anchor_ders, now) {
+            Ok(validated) => validated,
+            Err(error) => {
+                return Outcome::Refused(Refusal::CertificatePath(path::error_string(
+                    &error, &cert_ders,
+                )));
+            }
+        };
+        if let Some(problem) = path::rsa_size_problem(&validated.certificates, MIN_RSA_BITS) {
+            return Outcome::Refused(Refusal::CertificatePath(problem));
+        }
+        if let Some(problem) = path::ca_key_usage_problem(&validated.certificates) {
+            return Outcome::Refused(Refusal::CertificatePath(problem));
         }
         let leaf = &certs[0];
         match client_auth(leaf) {
@@ -207,11 +239,11 @@ impl PkixCertificates {
             Ok(false) => return Outcome::Refused(Refusal::Certificate("no clientAuth")),
             Err(()) => return Outcome::Refused(Refusal::Certificate("malformed extKeyUsage")),
         }
-        let name = match ServerName::dns_name(from.as_str()) {
+        let name = match path::dns_name(from.as_str()) {
             Ok(name) => name,
-            Err(_) => return Outcome::Refused(Refusal::Certificate("domain is not a DNS-ID")),
+            Err(()) => return Outcome::Refused(Refusal::Certificate("domain is not a DNS-ID")),
         };
-        if verify_dns_name(leaf, &name).is_err() {
+        if path::verify_dns_name(&cert_ders[0], &name).is_err() {
             return Outcome::Refused(Refusal::Certificate("no dNSName for the domain"));
         }
         Outcome::Authenticated(AuthenticatedProvider {
@@ -238,9 +270,9 @@ pub(super) fn leaf_key_id(leaf: &[u8]) -> String {
 /// extension does not decode.
 pub(super) fn client_auth(leaf: &Certificate) -> Result<bool, ()> {
     let Some(ext) = leaf
-        .tbs_certificate
-        .extensions
-        .iter()
+        .tbs_certificate()
+        .extensions()
+        .into_iter()
         .flatten()
         .find(|e| e.extn_id == EXT_KEY_USAGE)
     else {

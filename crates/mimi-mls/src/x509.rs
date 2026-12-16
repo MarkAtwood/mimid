@@ -51,10 +51,14 @@
 //!   mimid-1wgh.188). Where revocation matters, `did_webvh`, whose log is
 //!   its own revocation mechanism, is the credential to use.
 //! - Certificates are signed with RSA PKCS #1 v1.5 (SHA-256, -384, -512;
-//!   moduli of at least [`MIN_RSA_BITS`] bits) or ECDSA P-256 or P-384,
-//!   the algorithms crate-pkix's pkix-path verifies. A CA that signs with
-//!   Ed25519 or RSA-PSS does not validate. The end entity's own key is
-//!   Ed25519, the signature scheme of the one suite mimid supports.
+//!   moduli of at least [`MIN_RSA_BITS`] bits) or ECDSA P-256/SHA-256 or
+//!   P-384/SHA-384, the algorithms MIMI's rustls-webpki configuration
+//!   verifies with ring. A CA that signs with Ed25519, RSA-PSS, P-521 or
+//!   another curve or digest does not validate. The end entity's own key
+//!   is Ed25519, the signature scheme of the one suite mimid supports.
+//! - ring names its RSA algorithms for moduli of 2048 through 8192 bits,
+//!   so an RSA key above 8192 bits is refused although [`MIN_RSA_BITS`]
+//!   names no maximum. `rsa_modulus_bits` reports it explicitly.
 //! - A URI SAN names the member only when it is the end entity's only MIMI
 //!   user URI SAN (other URI SANs, such as a client URI, are ignored),
 //!   and only as the octets it holds: matching it to a user URI (mimid's URI
@@ -66,14 +70,32 @@
 //! - Path building is a bounded depth-first search by issuer name: at most
 //!   [`MAX_PATH_ATTEMPTS`] candidate paths are validated, so a store with
 //!   many cross-certified intermediates of one name may miss a path.
+//! - webpki refuses an empty EKU extension before the accepting validator
+//!   runs, and the validator rejects a malformed KeyPurposeId, although
+//!   MIMI has no EKU requirement of its own.
+//! - An intermediate CA's KeyUsage, when present, must include
+//!   keyCertSign (the previous `enforce_key_usage` policy). webpki ignores
+//!   KeyUsage, so MIMI checks it on the path webpki validated, below the
+//!   end entity and excluding the separately supplied anchors. If webpki
+//!   itself refuses a key first (for example an RSA modulus below its
+//!   2048-bit floor), MIMI's check does not run and the reason is
+//!   webpki's.
+//! - `ChainProblem::Untrusted` carries webpki's wording for errors other
+//!   than validity and MIMI's own key checks.
 
-use der::asn1::ObjectIdentifier;
-use der::{Decode, DecodePem, Encode};
-use pkix_path::{DefaultVerifier, TrustAnchor, ValidationPolicy, names_match, validate_path};
+use std::borrow::Cow;
+use std::cell::RefCell;
+
+use der::asn1::{ObjectIdentifier, UintRef};
+use der::{Any, Decode, DecodePem, Encode, Tag};
+use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
 use sha2::{Digest, Sha256};
+use webpki::{ExtendedKeyUsageValidator, KeyPurposeIdIter, anchor_from_trusted_cert};
 use x509_cert::Certificate as X509Certificate;
+use x509_cert::ext::pkix::KeyUsage;
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::name::Name;
 
 /// The RFC 9420 §17.4 credential type `x509`.
 pub const CREDENTIAL_TYPE_X509: u16 = 0x0002;
@@ -106,6 +128,239 @@ const ID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112")
 
 /// RFC 5280 §4.2.1.6 id-ce-subjectAltName.
 const ID_CE_SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
+
+/// RFC 5280 §4.2.1.3 id-ce-keyUsage.
+const ID_CE_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+
+/// RFC 8017 §A.1 rsaEncryption.
+const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+
+/// The signature algorithms MIMI accepts: RSA PKCS#1 v1.5 with SHA-256,
+/// SHA-384 or SHA-512, and ECDSA P-256/SHA-256 or P-384/SHA-384. Both the
+/// parameters-present and parameters-absent RSA AlgorithmIdentifiers are
+/// here (RFC 4055 §5). No Ed25519, RSA-PSS or P-521: the suite's own
+/// algorithms and the ones the previous pkix-path configuration accepted.
+const MIMI_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+    webpki::ring::ECDSA_P256_SHA256,
+    webpki::ring::ECDSA_P384_SHA384,
+];
+
+/// webpki applies its EKU validator to every certificate of a path; MIMI
+/// has no EKU requirement for an X.509 credential (the caller decides what
+/// the credential names), so accept every well-formed EKU and an absent
+/// one. A malformed KeyPurposeId is rejected, and webpki rejects an empty
+/// EKU extension before this validator runs.
+struct AcceptAnyEku;
+
+impl ExtendedKeyUsageValidator for AcceptAnyEku {
+    fn validate(&self, iter: KeyPurposeIdIter<'_, '_>) -> Result<(), webpki::Error> {
+        for purpose in iter {
+            purpose?;
+        }
+        Ok(())
+    }
+}
+
+/// RFC 8017 §A.1.1 RSAPublicKey, for the modulus size check.
+#[derive(der::Sequence)]
+struct RsaPublicKey<'a> {
+    modulus: UintRef<'a>,
+    _public_exponent: UintRef<'a>,
+}
+
+/// The modulus size in bits of `spki` when it is an RSA public key:
+/// `Ok(None)` for a non-RSA key, `Err(())` for a malformed RSA public key.
+fn rsa_modulus_bits(spki: &x509_cert::SubjectPublicKeyInfo) -> Result<Option<u32>, ()> {
+    if spki.algorithm.oid != RSA_ENCRYPTION {
+        return Ok(None);
+    }
+    let key_bytes = spki.subject_public_key.as_bytes().ok_or(())?;
+    let key = RsaPublicKey::from_der(key_bytes).map_err(|_der| ())?;
+    let bytes = key.modulus.as_bytes();
+    let first = *bytes.first().ok_or(())?;
+    Ok(Some(
+        u32::try_from(bytes.len()).unwrap_or(u32::MAX) * 8 - first.leading_zeros(),
+    ))
+}
+
+/// MIMI's RSA size policy over the path webpki actually validated, which
+/// webpki does not check for keys it does not use (notably the end
+/// entity's own key). `None` if every RSA key is in range.
+fn rsa_size_problem(path: &[X509Certificate], min_bits: u32) -> Option<String> {
+    for (index, cert) in path.iter().enumerate() {
+        match rsa_modulus_bits(cert.tbs_certificate().subject_public_key_info()) {
+            Ok(None) => continue,
+            Ok(Some(bits)) if bits < min_bits => {
+                return Some(format!("RSA key too small at chain index {index}"));
+            }
+            Ok(Some(bits)) if bits > 8192 => {
+                return Some(format!(
+                    "RSA key of {bits} bits at chain index {index} exceeds ring's 8192-bit limit"
+                ));
+            }
+            Ok(Some(_)) => {}
+            Err(()) => {
+                return Some(format!("malformed RSA public key at chain index {index}"));
+            }
+        }
+    }
+    None
+}
+
+/// MIMI's previous `enforce_key_usage = true`: an intermediate CA whose
+/// KeyUsage extension is present must include keyCertSign. webpki ignores
+/// KeyUsage, so apply this to the path webpki validated, below the end
+/// entity and excluding the separately supplied anchor.
+fn ca_key_usage_problem(path: &[X509Certificate]) -> Option<String> {
+    for (index, cert) in path.iter().enumerate().skip(1) {
+        let extensions = cert
+            .tbs_certificate()
+            .extensions()
+            .map_or(&[][..], Vec::as_slice);
+        let Some(extension) = extensions.iter().find(|e| e.extn_id == ID_CE_KEY_USAGE) else {
+            continue;
+        };
+        let Ok(usage) = KeyUsage::from_der(extension.extn_value.as_bytes()) else {
+            return Some(format!("malformed key usage at chain index {index}"));
+        };
+        if !usage.key_cert_sign() {
+            return Some(format!("keyCertSign missing at chain index {index}"));
+        }
+    }
+    None
+}
+
+/// Whether two distinguished names match, the rule path building uses to
+/// decide that one certificate may issue another. This is the RFC 4518
+/// subset (ASCII case and insignificant spaces, BMPString transcoded to
+/// UTF-8, other string types by their octets) of the names_match in the
+/// pkix-path revision MIMI used before rustls-webpki, so a path that
+/// candidate generation found then is still found now.
+fn names_match(a: &Name, b: &Name) -> bool {
+    let a_rdns: Vec<_> = a.iter_rdn().collect();
+    let b_rdns: Vec<_> = b.iter_rdn().collect();
+    if a_rdns.len() != b_rdns.len() {
+        return false;
+    }
+    for (a_rdn, b_rdn) in a_rdns.iter().zip(&b_rdns) {
+        let a_avas: Vec<_> = a_rdn.iter().collect();
+        let b_avas: Vec<_> = b_rdn.iter().collect();
+        if a_avas.len() != b_avas.len() {
+            return false;
+        }
+        // Bijective AVA matching, as an RDN is a set: every AVA of each
+        // side matches some AVA of the other.
+        for a_ava in &a_avas {
+            if !b_avas
+                .iter()
+                .any(|b_ava| b_ava.oid == a_ava.oid && ava_values_match(&a_ava.value, &b_ava.value))
+            {
+                return false;
+            }
+        }
+        for b_ava in &b_avas {
+            if !a_avas
+                .iter()
+                .any(|a_ava| a_ava.oid == b_ava.oid && ava_values_match(&a_ava.value, &b_ava.value))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Compare two `AttributeTypeAndValue` values after RFC 4518
+/// normalization, as the previous pkix-path did.
+fn ava_values_match(a: &Any, b: &Any) -> bool {
+    match (any_to_str_bytes(a), any_to_str_bytes(b)) {
+        (Some(a), Some(b)) => normalized_eq(&a, &b),
+        (None, None) => a.header().tag() == b.header().tag() && a.value() == b.value(),
+        _ => false,
+    }
+}
+
+/// The string content bytes of a `DirectoryString` value, transcoding
+/// BMPString from UCS-2-BE to UTF-8. TeletexString and non-string types
+/// are compared by tag and raw content.
+fn any_to_str_bytes(a: &Any) -> Option<Cow<'_, [u8]>> {
+    match a.header().tag() {
+        Tag::Utf8String | Tag::PrintableString | Tag::Ia5String | Tag::VisibleString => {
+            Some(Cow::Borrowed(a.value()))
+        }
+        Tag::BmpString => bmp_string_to_utf8(a.value()).map(Cow::Owned),
+        _ => None,
+    }
+}
+
+/// UCS-2 big-endian (the encoding of a BMPString) to UTF-8. Surrogates
+/// and an odd octet count are malformed and match nothing.
+fn bmp_string_to_utf8(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 2) * 3);
+    let mut buf = [0u8; 4];
+    for chunk in bytes.as_chunks::<2>().0 {
+        let ch = char::from_u32(u32::from(u16::from_be_bytes([chunk[0], chunk[1]])))?;
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+    Some(out)
+}
+
+/// Compare after ASCII case folding and collapsing insignificant spaces
+/// (the RFC 4518 §2.4 step 6 subset the previous pkix-path applied).
+fn normalized_eq(a: &[u8], b: &[u8]) -> bool {
+    NormalizedIter::new(a).eq(NormalizedIter::new(b))
+}
+
+struct NormalizedIter<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    pending_space: bool,
+}
+
+impl<'a> NormalizedIter<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        let start = bytes.iter().position(|&b| b != b' ').unwrap_or(bytes.len());
+        let end = bytes[start..]
+            .iter()
+            .rposition(|&b| b != b' ')
+            .map_or(start, |i| start + i + 1);
+        Self {
+            bytes: &bytes[start..end],
+            pos: 0,
+            pending_space: false,
+        }
+    }
+}
+
+impl Iterator for NormalizedIter<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        if self.pending_space {
+            self.pending_space = false;
+            while self.pos < self.bytes.len() && self.bytes[self.pos] == b' ' {
+                self.pos += 1;
+            }
+        }
+        let b = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        if b == b' ' {
+            self.pending_space = true;
+            Some(b' ')
+        } else {
+            Some(b.to_ascii_lowercase())
+        }
+    }
+}
 
 /// Why an `x509` credential is invalid, or a [`TrustStore`] cannot be
 /// built.
@@ -372,8 +627,8 @@ impl X509Credential {
         let spki = &self
             .end_entity()
             .ok_or(X509Error::Empty)?
-            .tbs_certificate
-            .subject_public_key_info;
+            .tbs_certificate()
+            .subject_public_key_info();
         if spki.algorithm.oid != ID_ED25519 || spki.algorithm.parameters.is_some() {
             return Err(X509Error::NotEd25519);
         }
@@ -396,10 +651,9 @@ impl X509Credential {
     fn uri_sans(&self) -> Option<Vec<String>> {
         let extensions = self
             .end_entity()?
-            .tbs_certificate
-            .extensions
-            .as_deref()
-            .unwrap_or_default();
+            .tbs_certificate()
+            .extensions()
+            .map_or(&[][..], Vec::as_slice);
         let mut sans = extensions
             .iter()
             .filter(|e| e.extn_id == ID_CE_SUBJECT_ALT_NAME);
@@ -473,15 +727,27 @@ impl X509Credential {
                 "no end-entity certificate".to_owned(),
             ));
         };
+        let anchor_ders = trust
+            .anchors
+            .iter()
+            .map(|cert| {
+                cert.to_der()
+                    .map(CertificateDer::from)
+                    .map_err(|_| ChainProblem::Untrusted("a trust anchor does not encode".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let anchors = anchor_ders
+            .iter()
+            .map(anchor_from_trusted_cert)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ChainProblem::Untrusted(error.to_string()))?;
         let mut pool: Vec<&X509Certificate> = self.decoded.iter().skip(1).collect();
         pool.extend(trust.intermediates.iter());
-        let mut policy = ValidationPolicy::new(now);
-        policy.min_rsa_key_bits = Some(MIN_RSA_BITS);
-        policy.max_path_len = u8::try_from(MAX_CERTIFICATES - 1).unwrap_or(u8::MAX);
         let mut search = PathSearch {
             trust,
+            anchors: &anchors,
             pool: &pool,
-            policy: &policy,
+            now,
             attempts: 0,
             first_problem: None,
         };
@@ -491,6 +757,11 @@ impl X509Credential {
                 ChainProblem::Untrusted("no path to a configured anchor".into())
             }));
         }
+        if self.uri_sans().is_none() {
+            return Err(ChainProblem::Untrusted(
+                "the subjectAltName extension is malformed or repeated".into(),
+            ));
+        }
         if self.user_uri().is_none() {
             return Err(ChainProblem::NoUserUri);
         }
@@ -499,37 +770,49 @@ impl X509Credential {
 }
 
 /// A bounded depth-first search for a path that validates.
-struct PathSearch<'a> {
+struct PathSearch<'a, 'b> {
     trust: &'a TrustStore,
+    anchors: &'a [TrustAnchor<'b>],
     pool: &'a [&'a X509Certificate],
-    policy: &'a ValidationPolicy,
+    now: u64,
     attempts: usize,
     first_problem: Option<ChainProblem>,
 }
 
-impl PathSearch<'_> {
+impl PathSearch<'_, '_> {
     /// Whether `path` (end entity first) can be completed to a path that
     /// validates. `path` is left as it was given.
     fn extend(&mut self, path: &mut Vec<X509Certificate>) -> bool {
         let Some(tip) = path.last() else {
             return false;
         };
-        let issuer = tip.tbs_certificate.issuer.clone();
+        let issuer = tip.tbs_certificate().issuer().clone();
         if self
             .trust
             .anchors
             .iter()
-            .any(|anchor| names_match(&anchor.subject, &issuer))
+            .any(|anchor| names_match(anchor.tbs_certificate().subject(), &issuer))
         {
             if self.attempts >= MAX_PATH_ATTEMPTS {
                 return false;
             }
             self.attempts += 1;
-            match validate_path(path, &self.trust.anchors, self.policy, &DefaultVerifier) {
-                Ok(_) => return true,
+            match validate_webpki(path, self.anchors, self.now) {
+                Ok(validated) => {
+                    let problem = rsa_size_problem(&validated, MIN_RSA_BITS)
+                        .or_else(|| ca_key_usage_problem(&validated));
+                    match problem {
+                        None => return true,
+                        Some(problem) => {
+                            if self.first_problem.is_none() {
+                                self.first_problem = Some(ChainProblem::Untrusted(problem));
+                            }
+                        }
+                    }
+                }
                 Err(error) => {
                     if self.first_problem.is_none() {
-                        self.first_problem = Some(problem(path, self.policy, &error));
+                        self.first_problem = Some(problem(path, &error));
                     }
                 }
             }
@@ -541,7 +824,7 @@ impl PathSearch<'_> {
             if self.attempts >= MAX_PATH_ATTEMPTS {
                 return false;
             }
-            if !names_match(&candidate.tbs_certificate.subject, &issuer)
+            if !names_match(candidate.tbs_certificate().subject(), &issuer)
                 || path.iter().any(|c| c == *candidate)
             {
                 continue;
@@ -557,29 +840,95 @@ impl PathSearch<'_> {
     }
 }
 
-/// The [`ChainProblem`] of `error` from validating `path` under `policy`.
-fn problem(
+/// Validates `path` (end entity first, anchor excluded) under MIMI's
+/// algorithm and EKU policy, with `anchors` as the trust anchors. Returns
+/// the path webpki actually selected, which may be a subset of `path`.
+fn validate_webpki(
     path: &[X509Certificate],
-    policy: &ValidationPolicy,
-    error: &pkix_path::Error,
-) -> ChainProblem {
-    if let pkix_path::Error::ValidityPeriod { index } = error {
-        let index = *index;
-        let expired = path.get(index).is_some_and(|c| {
-            c.tbs_certificate
-                .validity
-                .not_after
-                .to_unix_duration()
-                .as_secs()
-                < policy.current_time_unix
-        });
-        return if expired {
-            ChainProblem::Expired { index }
-        } else {
-            ChainProblem::NotYetValid { index }
+    anchors: &[TrustAnchor<'_>],
+    now: u64,
+) -> Result<Vec<X509Certificate>, webpki::Error> {
+    let Some((end, _)) = path.split_first() else {
+        return Err(webpki::Error::UnknownIssuer);
+    };
+    let end_der = CertificateDer::from(end.to_der().map_err(|_| webpki::Error::BadDer)?);
+    let intermediate_ders = path[1..]
+        .iter()
+        .map(|cert| {
+            cert.to_der()
+                .map(CertificateDer::from)
+                .map_err(|_| webpki::Error::BadDer)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let end_entity = webpki::EndEntityCert::try_from(&end_der)?;
+    let observed = RefCell::new(None);
+    {
+        let observed = &observed;
+        let verify = |verified: &webpki::VerifiedPath<'_>| -> Result<(), webpki::Error> {
+            let mut certificates = Vec::new();
+            certificates.push(verified.end_entity().der().into_owned());
+            certificates.extend(
+                verified
+                    .intermediate_certificates()
+                    .map(|certificate| certificate.der().into_owned()),
+            );
+            *observed.borrow_mut() = Some(certificates);
+            Ok(())
         };
+        end_entity.verify_for_usage(
+            MIMI_SIG_ALGS,
+            anchors,
+            &intermediate_ders,
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(now)),
+            AcceptAnyEku,
+            None,
+            Some(&verify),
+        )?;
     }
-    ChainProblem::Untrusted(error.to_string())
+    let actual_ders = observed.into_inner().ok_or(webpki::Error::UnknownIssuer)?;
+    let mut actual = Vec::with_capacity(actual_ders.len());
+    for der in actual_ders {
+        let bytes = der.as_ref();
+        let Some(cert) = path.iter().find(|candidate| {
+            candidate
+                .to_der()
+                .is_ok_and(|encoded| encoded.as_slice() == bytes)
+        }) else {
+            return Err(webpki::Error::BadDer);
+        };
+        actual.push(cert.clone());
+    }
+    Ok(actual)
+}
+
+/// The [`ChainProblem`] of `error` from validating `path`.
+///
+/// webpki reports an expired or not-yet-valid certificate without its
+/// index, so find the certificate whose matching validity boundary is the
+/// one in the error.
+fn problem(path: &[X509Certificate], error: &webpki::Error) -> ChainProblem {
+    let find = |at: u64, not_after: bool| {
+        path.iter()
+            .position(|cert| {
+                let validity = cert.tbs_certificate().validity();
+                let boundary = if not_after {
+                    validity.not_after
+                } else {
+                    validity.not_before
+                };
+                boundary.to_unix_duration().as_secs() == at
+            })
+            .unwrap_or(0)
+    };
+    match *error {
+        webpki::Error::CertExpired { not_after, .. } => ChainProblem::Expired {
+            index: find(not_after.as_secs(), true),
+        },
+        webpki::Error::CertNotValidYet { not_before, .. } => ChainProblem::NotYetValid {
+            index: find(not_before.as_secs(), false),
+        },
+        _ => ChainProblem::Untrusted(error.to_string()),
+    }
 }
 
 /// RFC 9420 §5.3.1: whether `new`, an Update or UpdatePath leaf's
@@ -619,7 +968,7 @@ pub fn check_successor(old: (u16, &[u8]), new: (u16, &[u8])) -> Result<(), X509E
 /// (RFC 5280 §6.1.1(d)); intermediates are only candidates for a path.
 #[derive(Clone)]
 pub struct TrustStore {
-    anchors: Vec<TrustAnchor>,
+    anchors: Vec<X509Certificate>,
     intermediates: Vec<X509Certificate>,
 }
 
@@ -653,10 +1002,7 @@ impl TrustStore {
             X509Certificate::from_der(der).map_err(|_| X509Error::TrustStore("not DER X.509"))
         };
         Ok(Self {
-            anchors: anchors
-                .iter()
-                .map(|der| decode(der).map(TrustAnchor::from_cert))
-                .collect::<Result<_, _>>()?,
+            anchors: anchors.iter().map(decode).collect::<Result<_, _>>()?,
             intermediates: intermediates.iter().map(decode).collect::<Result<_, _>>()?,
         })
     }
@@ -797,5 +1143,30 @@ fn decode_certificate(index: usize, cert_data: &[u8]) -> Result<X509Certificate,
     match certificate.to_der() {
         Ok(again) if again == cert_data => Ok(certificate),
         _ => Err(X509Error::NonCanonicalDer { index }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_path_is_refused_without_panicking() {
+        assert!(matches!(
+            validate_webpki(&[], &[], 0),
+            Err(webpki::Error::UnknownIssuer)
+        ));
+    }
+
+    #[test]
+    fn a_malformed_rsa_public_key_is_a_problem_not_a_non_rsa_key() {
+        let spki = x509_cert::SubjectPublicKeyInfo {
+            algorithm: x509_cert::AlgorithmIdentifier {
+                oid: RSA_ENCRYPTION,
+                parameters: Some(der::Any::null()),
+            },
+            subject_public_key: der::asn1::BitString::from_bytes(&[0x30, 0x00]).unwrap(),
+        };
+        assert!(matches!(rsa_modulus_bits(&spki), Err(())));
     }
 }

@@ -1177,7 +1177,7 @@ async fn pkix_refuses_missing_wrong_domain_untrusted_and_expired_certificates() 
         );
     }
     let reasons = refusal_reasons(&a, 4).await;
-    // The path errors are pkix-path's (RFC 5280 §6.1).
+    // The path errors are webpki's, mapped to MIMI's reasons (RFC 5280 §6.1).
     assert_eq!(
         reasons,
         [

@@ -46,13 +46,13 @@ rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_r
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "=0.5.2", features = ["util"] }
 # PKIX client certificates (bead mimid-75nk.5): RFC 5280 path validation
-# and RFC 9525 DNS-ID matching from crate-pkix, exact rev pin (decision of
-# mimid-75nk: git, pinned rev), with its RustCrypto RSA and ECDSA
-# verifiers; x509-cert and der at the versions crate-pkix uses.
-pkix-path = { git = "https://github.com/MarkAtwood/crate-pkix", rev = "1a02f504db1640c916f670081be64c5eddf3ce9d", default-features = false, features = ["std", "rsa", "p256", "p384"] }
-pkix-identity = { git = "https://github.com/MarkAtwood/crate-pkix", rev = "1a02f504db1640c916f670081be64c5eddf3ce9d", features = ["std"] }
-x509-cert = { version = "=0.2.5", default-features = false, features = ["std"] }
-der = { version = "=0.7.10", features = ["std"] }
+# and RFC 9525 DNS-ID matching from rustls-webpki with ring, and the
+# latest RustCrypto format crates. For now: a future switch back to
+# pkix-path and pkix-identity will use their crates.io releases, never a
+# local filesystem/path dependency on a PKIX checkout (Mark 2026-12-16).
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "ring"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+der = { version = "0.8", features = ["std"] }
 # The metrics API for this binary's own instruments (src/metrics.rs);
 # the SDK and the exporters are mimid-telemetry's.
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["metrics"] }

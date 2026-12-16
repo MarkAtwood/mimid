@@ -17,12 +17,15 @@ mls-didwebvh = { path = "../mls-didwebvh" }
 mimid-telemetry = { path = "../mimid-telemetry" }
 tracing.workspace = true
 # RFC 9420 §5.3 X.509 credentials (module x509, bead mimid-7yn7.4.1.2):
-# RFC 5280 path validation from crate-pkix at the rev and features
-# mimid-server pins, with no TLS stack; x509-cert and der at the versions
-# crate-pkix uses, x509-cert's pem for anchor files the caller has read.
-pkix-path = { git = "https://github.com/MarkAtwood/crate-pkix", rev = "1a02f504db1640c916f670081be64c5eddf3ce9d", default-features = false, features = ["std", "rsa", "p256", "p384"] }
-x509-cert = { version = "=0.2.5", default-features = false, features = ["std", "pem"] }
-der = { version = "=0.7.10", features = ["std"] }
+# RFC 5280 path validation from rustls-webpki with ring, no TLS stack;
+# x509-cert and der at the latest RustCrypto format versions, x509-cert's
+# pem for anchor files the caller has read. For now: a future switch back
+# to pkix-path will use its crates.io release, never a local
+# filesystem/path dependency on a PKIX checkout (Mark 2026-12-16).
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "ring"] }
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std", "pem"] }
+der = { version = "0.8", features = ["std"] }
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

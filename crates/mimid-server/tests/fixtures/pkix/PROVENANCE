@@ -6,3 +6,15 @@ RSA 4096, sha256WithRSAEncryption; client valid from 2026-11-15T16:28:43Z
 to 2029-02-17T16:28:43Z, SAN DNS:mimi.havenmessenger.com, EKU clientAuth.
 
 Everything else: made by make.sh in this directory with OpenSSL 3.0.
+
+ku-int-no-cert-sign.pem, ku-int-no-ku.pem, ku-leaf-no-cert-sign.pem,
+ku-leaf-no-ku.pem: made by make-key-usage.sh in this directory with
+OpenSSL 3.0 on 2026-12-16. The first intermediate has a critical KeyUsage
+without keyCertSign, the second has none, and the leaves each have a
+KeyUsage without keyCertSign, EKU clientAuth, and SAN DNS:a.example. They
+are the RFC 5280 §6.1.4(n) cases for the path webpki validates.
+
+eku-ku-root.pem, eku-ku-int-no-ku.pem, eku-ku-leaf-bad-eku.pem: PEM
+conversions of mimi-mls's tests/fixtures/x509/ku-root.der,
+ku-int-no-ku.der and ku-leaf-bad-eku.der (generate_key_usage.py), copied
+here for the provider's fail-closed EKU test on 2026-12-16.

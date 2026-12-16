@@ -403,7 +403,7 @@ fn the_user_uri_is_the_one_mimi_user_uri_among_the_uri_sans() {
         user("zwsp-pct").as_deref(),
         Some("mimi://a.example/u/ali%E2%80%8Bce")
     );
-    // pkix-path itself finds the undecodable SAN malformed.
+    // The path verifier finds the undecodable SAN malformed.
     let bidi = X509Credential::new(vec![fixture("bidi-raw.der")]).expect("decode");
     assert!(matches!(
         bidi.validate(&ec_trust(true), NOW),
@@ -485,6 +485,43 @@ fn a_successor_presents_the_same_uri_sans_and_stays_x509() {
         Err(X509Error::NotASuccessor)
     );
     assert_eq!(check_successor((basic, identity), (basic, b"x")), Ok(()));
+}
+
+#[test]
+fn an_intermediate_key_usage_must_allow_certificate_signing_when_present() {
+    let trust = TrustStore::new(&[fixture("ku-root.der")], &[]).expect("trust");
+    // The end entity also carries a KeyUsage without keyCertSign; the
+    // RFC 5280 §6.1.4(n) rule is for the intermediate CA, not the leaf.
+    let no_ku = X509Credential::new(vec![
+        fixture("ku-leaf-no-ku.der"),
+        fixture("ku-int-no-ku.der"),
+    ])
+    .expect("decode");
+    assert_eq!(no_ku.validate(&trust, NOW), Ok(()));
+    let no_cert_sign = X509Credential::new(vec![
+        fixture("ku-leaf-no-cert-sign.der"),
+        fixture("ku-int-no-cert-sign.der"),
+    ])
+    .expect("decode");
+    assert!(
+        matches!(
+            no_cert_sign.validate(&trust, NOW),
+            Err(ChainProblem::Untrusted(reason))
+                if reason.contains("keyCertSign missing at chain index 1")
+        ),
+        "{:?}",
+        no_cert_sign.validate(&trust, NOW)
+    );
+    // A malformed KeyPurposeId is rejected, not accepted as "no EKU".
+    let bad_eku = X509Credential::new(vec![
+        fixture("ku-leaf-bad-eku.der"),
+        fixture("ku-int-no-ku.der"),
+    ])
+    .expect("decode");
+    assert!(matches!(
+        bad_eku.validate(&trust, NOW),
+        Err(ChainProblem::Untrusted(_))
+    ));
 }
 
 #[test]

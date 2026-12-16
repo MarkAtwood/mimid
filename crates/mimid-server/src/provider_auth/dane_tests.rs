@@ -25,6 +25,9 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const NOW: i64 = 1_794_787_200;
 /// 2130-01-01: after every test certificate's notAfter.
 const LATER: i64 = 5_049_129_600;
+/// 2027-01-01: inside the KeyUsage fixtures' validity (they were made
+/// 2026-12-16, after NOW).
+const KU_NOW: i64 = 1_798_761_600;
 
 /// SHA-256 of noeku.pem's DER (openssl).
 const LEAF_SHA256: &str = "d1a9887cfc015d073982d96577619212ec9593a98dc91adf5147e8684749729c";
@@ -203,6 +206,56 @@ fn dane_ta_validates_the_path_to_the_matching_certificate_and_the_domain() {
     );
     let wrong = vec![der("pkix/noeku.pem"), der("pkix/other-ca.pem")];
     assert!(verdict(run(&auth, &wrong, "a.example", NOW)).starts_with("certificate path refused"));
+}
+
+#[test]
+fn dane_ta_checks_only_the_path_webpki_validated() {
+    let leaf = der("pkix/noeku.pem");
+    let ca = der("tls/ca.pem");
+    let rsa = der("pkix/rsa1024.pem");
+    let ta = vec![record(2, 0, 1, CA_SHA256)];
+    // The RSA-1024 certificate is presented between leaf and anchor, but
+    // webpki validates the leaf directly to the anchor: it is not on the
+    // path MIMI checks.
+    let (auth, _) = dane("a.example", ta.clone(), DnssecStatus::Secure);
+    let chain = vec![leaf, rsa.clone(), ca.clone()];
+    assert_eq!(
+        verdict(run(&auth, &chain, "a.example", NOW)),
+        leaf_ok("a.example")
+    );
+    // The same certificate as the end entity is on the path and is
+    // refused for its size.
+    let (auth, _) = dane("a.example", ta.clone(), DnssecStatus::Secure);
+    let chain = vec![rsa, ca.clone()];
+    assert_eq!(
+        verdict(run(&auth, &chain, "a.example", NOW)),
+        "certificate path refused: RSA key too small at chain index 0"
+    );
+    // A KeyUsage without keyCertSign is checked on an intermediate webpki
+    // used, but not on the trust anchor at the chain boundary.
+    let (auth, _) = dane("a.example", ta, DnssecStatus::Secure);
+    let chain = vec![
+        der("pkix/ku-leaf-no-cert-sign.pem"),
+        der("pkix/ku-int-no-cert-sign.pem"),
+        ca,
+    ];
+    assert_eq!(
+        verdict(run(&auth, &chain, "a.example", KU_NOW)),
+        "certificate path refused: keyCertSign missing at chain index 1"
+    );
+    let anchor = der("pkix/ku-int-no-cert-sign.pem");
+    let record = TlsaRecord {
+        usage: 2,
+        selector: 0,
+        matching: 1,
+        data: Sha256::digest(&anchor).to_vec(),
+    };
+    let (auth, _) = dane("a.example", vec![record], DnssecStatus::Secure);
+    let chain = vec![der("pkix/ku-leaf-no-cert-sign.pem"), anchor];
+    assert!(
+        verdict(run(&auth, &chain, "a.example", KU_NOW))
+            .starts_with("authenticated a.example by dane as sha256:")
+    );
 }
 
 #[test]

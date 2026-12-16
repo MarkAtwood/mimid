@@ -1271,6 +1271,7 @@ impl RequestSigner {
 pub mod dane;
 pub mod dns;
 pub mod nonce;
+mod path;
 pub mod pkix;
 pub use dane::{DaneCertificates, TlsaRecord, TlsaResolver};
 pub use pkix::{PkixCertificates, PkixConfigError};

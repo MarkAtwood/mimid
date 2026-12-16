@@ -404,7 +404,7 @@ fn lacks_exclusions(ca_der: &[u8], names: &[String]) -> bool {
     });
     let Some(nc) = x509_cert::Certificate::from_der(ca_der)
         .ok()
-        .and_then(|cert| cert.tbs_certificate.extensions)
+        .and_then(|cert| cert.tbs_certificate().extensions().cloned())
         .and_then(|exts| {
             exts.into_iter()
                 .find(|e| e.extn_id == x509_cert::der::oid::db::rfc5280::ID_CE_NAME_CONSTRAINTS)
@@ -1003,10 +1003,10 @@ mod tests {
             let ca = ensure(dir.path(), &names).unwrap();
             let cert = x509_cert::Certificate::from_pem(&ca.ca_pem).unwrap();
             let ext = cert
-                .tbs_certificate
-                .extensions
+                .tbs_certificate()
+                .extensions()
                 .unwrap()
-                .into_iter()
+                .iter()
                 .find(|e| e.extn_id == x509_cert::der::oid::db::rfc5280::ID_CE_NAME_CONSTRAINTS)
                 .expect("the CA carries name constraints");
             assert!(ext.critical, "the name constraints are critical");
@@ -1056,8 +1056,9 @@ mod tests {
         use x509_cert::der::Decode;
         let der = rustls::pki_types::CertificateDer::from_pem_slice(pem).unwrap();
         let cert = x509_cert::Certificate::from_der(&der).unwrap();
-        cert.tbs_certificate
-            .extensions
+        cert.tbs_certificate()
+            .extensions()
+            .cloned()
             .unwrap_or_default()
             .into_iter()
             .find(|e| e.extn_id == x509_cert::der::oid::db::rfc5280::ID_CE_EXT_KEY_USAGE)
