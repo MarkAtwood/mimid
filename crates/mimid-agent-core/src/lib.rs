@@ -204,6 +204,13 @@
 //!   list. The refused change is not made again; the user's next one is.
 //!   A list with a proposal that is not a PublicMessage of the epoch
 //!   discards nothing.
+//! - A proposal this device sent that the hub refuses is discarded from
+//!   the group when the refusal ends its outbox entry, so that no peer
+//!   Commit could cover it and it must not stop the user's next message
+//!   (bead mimid-hehk.167). A proposal another outbox entry still waits
+//!   on is kept, and so is every proposal another member sent. While the
+//!   refused entry waits for its answer, OpenMLS refuses to send in that
+//!   room, as it does with any stored proposal.
 //! - [`Agent::leave`] removes every device of the user (room-policy-04
 //!   §8.1.2); there is no leaving on one device only. The Removes of the
 //!   other devices are proposals of this device, so a room whose roles

@@ -103,7 +103,10 @@
 //!   been merged (OpenMLS keeps no past epoch secrets by default).
 //! - While a proposal received through [`Member::process`] or sent with
 //!   [`Member::propose_app_data_update`] is pending, OpenMLS refuses to
-//!   [`send`](Member::send) until a Commit covers it.
+//!   [`send`](Member::send) until a Commit covers it. One no Commit will
+//!   cover, such as this member's proposal the hub refused, must be
+//!   removed with [`Member::discard_own_proposals`] first (bead
+//!   mimid-hehk.167).
 //! - [`Member::commit`] covers every stored proposal. If a stored
 //!   AppDataUpdate proposal is invalid (mls-extensions-11 §4.7), or `apply`
 //!   rejects it, every Commit this member tries in that epoch fails. It does
@@ -162,6 +165,7 @@
 
 use std::collections::BTreeSet;
 
+use openmls::ciphersuite::hash_ref::make_proposal_ref;
 use openmls::component::{ComponentData, ComponentId, ComponentsList};
 use openmls::framing::SafeAadItem;
 use openmls::grease::random_grease_value;
@@ -178,10 +182,11 @@ use openmls::prelude::{
     GroupContext, GroupId, KeyPackageIn, LeafNode, LeafNodeIndex, LeafNodeParameters,
     MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider, ProcessMessageError, ProcessedMessage,
     ProcessedMessageContent, ProposalStore, ProtocolMessage, ProtocolVersion, PublicGroup,
-    RatchetTreeIn, WelcomeError,
+    RatchetTreeIn, Sender as OpenMlsSender, WelcomeError, WireFormat,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
-use tls_codec::{Deserialize, Serialize};
+use openmls_traits::{crypto::OpenMlsCrypto, types::Ciphersuite};
+use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
@@ -2334,6 +2339,85 @@ impl Member {
         Ok(dropped.len())
     }
 
+    /// Removes this member's own stored proposals that were sent in
+    /// `sent`, except those that `still_pending` also carries, and returns
+    /// how many were removed (bead mimid-hehk.167). A caller whose
+    /// proposal the hub refused uses it: no other member has that
+    /// proposal, so no Commit will ever cover it, and OpenMLS refuses to
+    /// [`send`](Member::send) while it is stored.
+    ///
+    /// `sent` holds the TLS-encoded `MLSMessage`s of the refused outbox
+    /// entry's proposal bundle, and `still_pending` those of the same
+    /// room's other outbox entries, so a proposal two entries share is
+    /// removed only with the last of them. Each must carry a
+    /// PublicMessage proposal sent by this member's leaf. The proposals
+    /// are found by their RFC 9420 §5.2 ProposalRef without being
+    /// processed against the group. Only stored proposals whose
+    /// sender is this member's own leaf are considered, so a proposal
+    /// another member sent is never removed here, even if `sent` names
+    /// it. One already gone, because a Commit covered it, is not an
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::WrongIdentity`] if `identity` does not own
+    /// this member, [`MemberError::Decode`] or
+    /// [`MemberError::UnexpectedMessage`] for an entry of `sent` or
+    /// `still_pending` that is not a PublicMessage proposal of this
+    /// group sent by this member's leaf, [`MemberError::Merge`] if the
+    /// proposal store cannot be written, and [`MemberError::OutOfSync`]
+    /// if the member is out of sync.
+    pub fn discard_own_proposals(
+        &mut self,
+        identity: &Identity,
+        sent: &[&[u8]],
+        still_pending: &[&[u8]],
+    ) -> Result<usize, MemberError> {
+        self.check_identity(identity)?;
+        self.check_in_sync()?;
+        let ciphersuite = self.group.ciphersuite();
+        let provider = identity.provider();
+        let own = OpenMlsSender::Member(self.group.own_leaf_index());
+        let reference = |bytes: &[u8]| {
+            let message = MlsMessageIn::tls_deserialize_exact(bytes)
+                .map_err(|e| MemberError::Decode(e.into()))?;
+            let MlsMessageBodyIn::PublicMessage(public) = message.extract() else {
+                return Err(MemberError::UnexpectedMessage);
+            };
+            if public.content_type() != ContentType::Proposal
+                || public.sender() != &own
+                || public.group_id() != self.group.group_id()
+            {
+                return Err(MemberError::UnexpectedMessage);
+            }
+            proposal_reference(&public, ciphersuite, provider.crypto())
+        };
+        let mut keep = Vec::with_capacity(still_pending.len());
+        for bytes in still_pending {
+            keep.push(reference(bytes)?);
+        }
+        let mut refs = Vec::with_capacity(sent.len());
+        for bytes in sent {
+            let reference = reference(bytes)?;
+            if !keep.contains(&reference) {
+                refs.push(reference);
+            }
+        }
+        let dropped: Vec<_> = self
+            .group
+            .pending_proposals()
+            .filter(|stored| stored.sender() == &own)
+            .filter(|stored| refs.contains(stored.proposal_reference_ref()))
+            .map(|stored| stored.proposal_reference_ref().clone())
+            .collect();
+        for reference in &dropped {
+            self.group
+                .remove_pending_proposal(provider.storage(), reference)
+                .map_err(|e| MemberError::Merge(e.into()))?;
+        }
+        Ok(dropped.len())
+    }
+
     /// Processes one TLS-encoded `MLSMessage` carrying a PublicMessage or
     /// PrivateMessage for this group.
     ///
@@ -3662,6 +3746,34 @@ pub(crate) fn member_leaf(sender: &Sender) -> Option<LeafNodeIndex> {
         Sender::Member(index) => Some(LeafNodeIndex::new(*index)),
         _ => None,
     }
+}
+
+/// The RFC 9420 §5.2 ProposalRef of `public`, a PublicMessage proposal
+/// sent by a member. The reference hashes the AuthenticatedContent, whose
+/// encoding is the PublicMessage without its trailing membership tag
+/// behind the wire format; OpenMLS exposes no conversion for it, so the
+/// tag is taken off here. The tag is a `MAC<V>` (a `VLBytes`), its length
+/// the ciphersuite's hash size.
+fn proposal_reference(
+    public: &openmls::prelude::PublicMessageIn,
+    ciphersuite: Ciphersuite,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<openmls::ciphersuite::hash_ref::ProposalRef, MemberError> {
+    let mut content = public
+        .tls_serialize_detached()
+        .map_err(|e| MemberError::Encode(e.into()))?;
+    let tag_len = VLBytes::new(vec![0; ciphersuite.hash_algorithm().size()]).tls_serialized_len();
+    let content_len = content
+        .len()
+        .checked_sub(tag_len)
+        .ok_or(MemberError::UnexpectedMessage)?;
+    content.truncate(content_len);
+    let mut authenticated = WireFormat::PublicMessage
+        .tls_serialize_detached()
+        .map_err(|e| MemberError::Encode(e.into()))?;
+    authenticated.extend_from_slice(&content);
+    make_proposal_ref(&authenticated, ciphersuite, crypto)
+        .map_err(|e| MemberError::Process(e.into()))
 }
 
 pub(crate) fn convert_sender(sender: &openmls::prelude::Sender) -> Result<Sender, SharedError> {

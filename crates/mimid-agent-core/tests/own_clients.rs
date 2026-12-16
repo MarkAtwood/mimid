@@ -29,7 +29,11 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::{ALICE, BOB, Server, catch_up, device, leaves, poll_until, sends, server};
+use mimi_mls::member::{Member, PendingProposal};
+use mimi_mls::{Identity, Store};
 use mimid_agent_core::{Agent, AgentError, Declined, Event, HostOptions, NotSent, RoomStatus};
 
 /// `agent` joins `room` from the invite it got.
@@ -63,6 +67,37 @@ async fn left(agent: &mut Agent, server: &Server, room: &str) {
         _ => None,
     })
     .await;
+}
+
+/// The proposals stored in `agent`'s group of `room` in its database.
+/// The agent is dropped first, so nothing else writes the database
+/// meanwhile; the caller opens the device again to go on.
+fn stored_proposals(agent: Agent, room: &str) -> Vec<PendingProposal> {
+    let path = agent.database_path().to_owned();
+    let user = agent.user().to_owned();
+    let key = agent.signature_public_key().to_vec();
+    let owner = agent.user_id().mls_owner();
+    drop(agent);
+    let group_id = group_id(&path, room);
+    let store =
+        Store::from_connection_for(rusqlite::Connection::open(&path).unwrap(), owner).unwrap();
+    let identity = Identity::load(user.as_bytes(), &key, store).unwrap();
+    Member::load(&identity, &group_id)
+        .unwrap()
+        .pending_proposals()
+        .unwrap()
+}
+
+fn group_id(path: &Path, room: &str) -> Vec<u8> {
+    let groups = mimid_agent_core::groups::describe_groups(path, None).unwrap();
+    let id = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["room"] == room)
+        .and_then(|group| group["groupId"].as_str())
+        .unwrap_or_else(|| panic!("no group of {room} in {groups}"));
+    hex::decode(id).unwrap()
 }
 
 /// alice hosts a room with `options` and adds bob; bob has a second
@@ -589,4 +624,85 @@ async fn declining_on_one_device_in_a_room_refusing_it_drops_it_here() {
     let mut tablet = device(&server, BOB, dir.path(), "tablet").await;
     let own = tablet.join_own_rooms().await.unwrap();
     assert_eq!(own.joined, std::slice::from_ref(&room), "{own:?}");
+}
+
+/// The hub refuses bob's leave in a room whose roles let nobody leave
+/// (room-policy-04 §8.1.2). His proposals stay in his group, and no
+/// other member has them to commit, so they must go when the refusal
+/// ends the outbox entry: otherwise OpenMLS refuses his next message
+/// with PendingProposal for good (bead mimid-hehk.167).
+#[tokio::test]
+async fn a_refused_leave_leaves_no_proposal_that_blocks_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    bob.publish_key_packages(1).await.unwrap();
+    let options = HostOptions {
+        roles: Some(common::roles_without_leaving()),
+        ..HostOptions::named("no exit")
+    };
+    let room = alice.host_room(&options).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    accept(&mut bob, &server, &room).await;
+    catch_up(&mut bob, &alice, &server, &room).await;
+
+    let refused = bob.leave(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Refused { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(bob.rooms()[0].status, RoomStatus::Active);
+    drop(bob);
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    sends(
+        &mut bob,
+        &server,
+        &room,
+        "still here",
+        BOB,
+        &mut [&mut alice],
+    )
+    .await;
+    assert!(stored_proposals(bob, &room).is_empty());
+}
+
+/// The same for the other way out: the hub refuses the Remove of this
+/// user's clients (room-policy-04 §8.1.2 `canRemoveOwnClient`), and the
+/// refused proposals must not stop the user's next message (bead
+/// mimid-hehk.167).
+#[tokio::test]
+async fn a_refused_own_client_removal_leaves_no_proposal_that_blocks_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    bob.publish_key_packages(1).await.unwrap();
+    let options = HostOptions {
+        roles: Some(common::roles_without_leaving()),
+        ..HostOptions::named("no exit")
+    };
+    let room = alice.host_room(&options).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    accept(&mut bob, &server, &room).await;
+    catch_up(&mut bob, &alice, &server, &room).await;
+
+    let refused = bob.remove_own_clients(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Refused { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(bob.rooms()[0].status, RoomStatus::Active);
+    drop(bob);
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    sends(
+        &mut bob,
+        &server,
+        &room,
+        "still here",
+        BOB,
+        &mut [&mut alice],
+    )
+    .await;
+    assert!(stored_proposals(bob, &room).is_empty());
 }

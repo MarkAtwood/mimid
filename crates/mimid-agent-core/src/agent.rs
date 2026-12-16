@@ -6146,7 +6146,9 @@ impl Agent {
     /// transaction, and the room goes `Leaving` in the transaction that
     /// handles the hub's answer. Without an answer the room stays active
     /// and the next [`Agent::receive`], or the next call of this, sends the
-    /// same proposals again.
+    /// same proposals again. A refusal leaves the room active and removes
+    /// this device's proposals from its group, so the user can write in
+    /// the room again (bead mimid-hehk.167).
     ///
     /// # Errors
     ///
@@ -6221,7 +6223,9 @@ impl Agent {
     /// The rest is as for [`Agent::leave`]: the proposals go through the
     /// outbox, the room is `Leaving` from the hub's acceptance, when this
     /// device stops following later epochs, until a client of another
-    /// user commits them ([`Event::Left`]; decision mimid-1wgh.214). From
+    /// user commits them ([`Event::Left`]; decision mimid-1wgh.214). A
+    /// refusal removes them from this device's group, so it can write in
+    /// the room again (bead mimid-hehk.167). From
     /// that acceptance the room is withdrawn from the record of the
     /// user's acceptance (decision mimid-1wgh.63 item 6), so
     /// [`Agent::join_own_rooms`] on no device of the user brings it back,
@@ -9142,10 +9146,14 @@ impl Agent {
     /// Inside a transaction: the hub refused the Room/update of outbox
     /// entry `entry`, or it cannot be sent, for `reason`. A Commit is
     /// cleared from its group, and the group an external Commit made is
-    /// deleted; proposals leave nothing to undo here. The entry leaves the
-    /// outbox. That group is the one the join made: the external join
-    /// refuses a group ID the MLS store holds, and a rejoin deletes its
-    /// room's old group first (bead mimid-hehk.122).
+    /// deleted; the proposals of a refused proposals entry that this
+    /// device stored for it are removed from the group, except those
+    /// another outbox entry still waits on (bead mimid-hehk.167). No other
+    /// member has them, so no Commit would ever cover them, and OpenMLS
+    /// refuses to send while one is stored. The entry leaves the outbox.
+    /// That group is the one the join made: the external join refuses a
+    /// group ID the MLS store holds, and a rejoin deletes its room's old
+    /// group first (bead mimid-hehk.122).
     ///
     /// The external Commit of a rejoin ([`Agent::resync`],
     /// [`Agent::recover_gaps`]) replaced the room's old group when it was
@@ -9199,10 +9207,83 @@ impl Agent {
             ) if self.is_declining(&entry.room) => {
                 self.finish_leaving(&entry.room);
             }
+            (outbox::Kind::Proposals, _) => {
+                self.discard_refused_proposals(entry);
+            }
             _ => {}
         }
         self.drop_outbox(entry.id)?;
         Ok(rejoin)
+    }
+
+    /// Removes this device's stored proposals of the refused proposals
+    /// entry `entry` from its room's group, so that they do not stop the
+    /// user's next message (bead mimid-hehk.167; [`Member::
+    /// discard_own_proposals`]). A proposal another outbox entry of the
+    /// room still carries is left for that entry. Best effort: the
+    /// refusal already ends the entry, and a group that cannot be
+    /// written is not made to hold up the outbox.
+    fn discard_refused_proposals(&mut self, entry: &outbox::Pending) {
+        let room = entry.room.as_str();
+        let Some(sent) = proposal_wires(entry) else {
+            tracing::warn!(
+                name: "agent_refused_proposals_unreadable",
+                room_id = room,
+                "the refused proposals cannot be read; their stored copies are kept"
+            );
+            return;
+        };
+        let mut still_pending = Vec::new();
+        let entries = match outbox::all(self.db()) {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::warn!(
+                    name: "agent_refused_proposals_unknown",
+                    room_id = room,
+                    error = &e as &dyn std::error::Error,
+                    "the outbox cannot be read; the refused proposals' stored copies are kept"
+                );
+                return;
+            }
+        };
+        for other in entries
+            .iter()
+            .filter(|other| other.id != entry.id && other.room == entry.room)
+        {
+            if other.kind != outbox::Kind::Proposals {
+                continue;
+            }
+            let Some(wires) = proposal_wires(other) else {
+                tracing::warn!(
+                    name: "agent_refused_proposals_unreadable",
+                    room_id = room,
+                    "another outbox entry's proposals cannot be read; the refused proposals' \
+                     stored copies are kept"
+                );
+                return;
+            };
+            still_pending.extend(wires);
+        }
+        let Some(member) = self.members.get_mut(room) else {
+            return;
+        };
+        let sent: Vec<&[u8]> = sent.iter().map(Vec::as_slice).collect();
+        let still_pending: Vec<&[u8]> = still_pending.iter().map(Vec::as_slice).collect();
+        match member.discard_own_proposals(&self.identity, &sent, &still_pending) {
+            Ok(0) => {}
+            Ok(removed) => tracing::debug!(
+                name: "agent_refused_proposals_discarded",
+                room_id = room,
+                count = removed,
+                "this device's refused proposals were removed from the group"
+            ),
+            Err(e) => tracing::warn!(
+                name: "agent_refused_proposals_kept",
+                room_id = room,
+                error = &e as &dyn std::error::Error,
+                "this device's refused proposals could not be removed from the group"
+            ),
+        }
     }
 
     /// Inside a transaction: the external Commit of a rejoin of `room`,
@@ -10481,6 +10562,28 @@ fn received(
         sender_key: Vec::new(),
         sender_binding: None,
     })
+}
+
+/// The TLS-encoded `MLSMessage`s of the proposal bundle of outbox entry
+/// `entry`, or `None` if it is not a proposals entry or does not decode.
+fn proposal_wires(entry: &outbox::Pending) -> Option<Vec<Vec<u8>>> {
+    if entry.kind != outbox::Kind::Proposals {
+        return None;
+    }
+    let request = UpdateRequest::tls_deserialize_exact(&entry.wire[..]).ok()?;
+    let HandshakeBundle::Proposal {
+        proposal_or_commit,
+        more_proposals,
+    } = request.bundle
+    else {
+        return None;
+    };
+    let mut messages = vec![proposal_or_commit];
+    messages.extend(more_proposals);
+    messages
+        .into_iter()
+        .map(|message| encode(&message).ok())
+        .collect()
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, AgentError> {

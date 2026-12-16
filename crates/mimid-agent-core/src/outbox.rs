@@ -19,7 +19,9 @@
 //! message, a Commit is merged and its events journaled, a leave marks
 //! the room as being left, an external Commit's room is joined, or a
 //! refused one is dropped (a refused Commit cleared, the group of a
-//! refused external Commit deleted). A refusal is the hub's, or any
+//! refused external Commit deleted, and this device's stored proposals
+//! of a refused proposals entry removed unless another entry still
+//! waits on them; bead mimid-hehk.167). A refusal is the hub's, or any
 //! method error of the provider's but `serverFail`, `serverUnavailable`,
 //! `rateLimited` and `unauthorized` (decision mimid-1wgh.349; bead
 //! mimid-xqh1; [`crate::AgentError::request_outcome`]). An entry still

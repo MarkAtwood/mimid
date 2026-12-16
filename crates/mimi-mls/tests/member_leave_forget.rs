@@ -356,3 +356,78 @@ fn an_unreadable_entry_discards_nothing() {
         "{result:?}"
     );
 }
+
+/// Bob sent two proposals in one outbox entry, and another member's
+/// proposal is stored beside them. Only the proposals of the refused
+/// entry go; a proposal another outbox entry still waits on stays; a
+/// proposal another member sent is never touched (bead
+/// mimid-hehk.167).
+#[test]
+fn own_proposals_are_discarded_only_for_the_refused_entry() {
+    let mut group = group();
+    let (bob, bob_group) = &mut group.bob;
+    let own_remove = bob_group.propose_self_remove(bob).expect("own Remove");
+    let own_update = bob_group
+        .propose_credential_update(bob)
+        .expect("own Update");
+    let carol_leave = carol_leaves(&mut group, false);
+    let (bob, bob_group) = &mut group.bob;
+    bob_group
+        .process(bob, &carol_leave, no_components)
+        .expect("bob stores carol's leave");
+    assert_eq!(bob_group.pending_proposals().unwrap().len(), 3);
+
+    // The refused entry also waits in another outbox entry: it stays.
+    assert_eq!(
+        bob_group
+            .discard_own_proposals(bob, &[&own_remove], &[&own_remove])
+            .unwrap(),
+        0
+    );
+    assert_eq!(bob_group.pending_proposals().unwrap().len(), 3);
+
+    // The refused entry alone: its two proposals go, carol's stays.
+    assert_eq!(
+        bob_group
+            .discard_own_proposals(bob, &[&own_remove, &own_update], &[])
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        bob_group.pending_proposals().unwrap(),
+        [PendingProposal {
+            sender: Sender::Member(2),
+            removes: Some(2),
+        }]
+    );
+    // Already gone.
+    assert_eq!(
+        bob_group
+            .discard_own_proposals(bob, &[&own_remove, &own_update], &[])
+            .unwrap(),
+        0
+    );
+}
+
+/// A proposal in the refused entry that another member sent is not this
+/// member's to discard, and nothing changes (bead mimid-hehk.167).
+#[test]
+fn a_refused_entry_does_not_discard_another_members_proposal() {
+    let mut group = group();
+    let carol_leave = carol_leaves(&mut group, false);
+    let (bob, bob_group) = &mut group.bob;
+    bob_group
+        .process(bob, &carol_leave, no_components)
+        .expect("bob stores carol's leave");
+    let result = bob_group.discard_own_proposals(bob, &[&carol_leave], &[]);
+    assert!(
+        matches!(result, Err(MemberError::UnexpectedMessage)),
+        "{result:?}"
+    );
+    assert_eq!(bob_group.pending_proposals().unwrap().len(), 1);
+    let result = group.bob.1.discard_own_proposals(&group.alice.0, &[], &[]);
+    assert!(
+        matches!(result, Err(MemberError::WrongIdentity)),
+        "{result:?}"
+    );
+}
