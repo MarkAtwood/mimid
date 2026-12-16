@@ -190,9 +190,10 @@ use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
-    APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, SAFE_AAD,
-    leaf_capabilities, leaf_extensions,
+    APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, LAST_RESORT_KEY_PACKAGE,
+    SAFE_AAD, leaf_capabilities, leaf_extensions,
 };
+use crate::store::Provider;
 use crate::wire::check_safe_aad;
 use crate::x509::{ChainProblem, TrustStore, X509Credential, X509Error};
 use crate::{ErrorSource, Identity};
@@ -973,7 +974,11 @@ impl Member {
     /// refused, again before anything is stored (decisions mimid-krmn.7,
     /// mimid-krmn.10). A one-time KeyPackage is consumed only by an
     /// accepted join, so a refused Welcome leaves it usable (bead
-    /// mimid-1wgh.4.73).
+    /// mimid-1wgh.4.73). A last-resort KeyPackage, marked with the
+    /// mls-extensions-11 §6.4 component, is not consumed: OpenMLS's
+    /// `into_group` recognizes only its own pre-standard type-10 marker,
+    /// so the stored bundle is put back after a successful join (decision
+    /// mimid-1wgh.12.16; bug mimid-hehk.313).
     ///
     /// # Errors
     ///
@@ -997,7 +1002,7 @@ impl Member {
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<WelcomeJoin, MemberError> {
-        let (staged, tree) = stage_welcome(identity, welcome, ratchet_tree)?;
+        let (staged, tree, key_package) = stage_welcome(identity, welcome, ratchet_tree)?;
         let provider = &identity.provider();
         let inviter = welcome_signer(identity, &staged)?;
         // Decoded before into_group stores the group; fails closed
@@ -1038,7 +1043,24 @@ impl Member {
             )
             .map_err(MemberError::DidWebvh)?;
         }
+        // OpenMLS keeps a KeyPackage through into_group only when it
+        // carries OpenMLS's pre-standard type-10 last-resort marker.
+        // mimid marks a last-resort KeyPackage with the mls-extensions-11
+        // §6.4 component instead, so its bundle is saved here and put back
+        // after a successful join (decision mimid-1wgh.12.16; bug
+        // mimid-hehk.313).
+        let last_resort = last_resort_bundle(provider, key_package.as_ref())?;
         let group = staged.into_group(provider).map_err(welcome_error)?;
+        if let Some((reference, bundle)) = last_resort {
+            use openmls_traits::storage::StorageProvider as _;
+
+            // Same connection as into_group: a caller's transaction covers
+            // the delete OpenMLS just did and this write together.
+            provider
+                .storage()
+                .write_key_package(&reference, &bundle)
+                .map_err(|e| MemberError::Storage(e.into()))?;
+        }
         // The Welcome was decrypted with this identity's KeyPackage, so the
         // new leaf belongs to it.
         let member = Self::from_group(group, identity);
@@ -1078,7 +1100,7 @@ impl Member {
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<Vec<u8>, MemberError> {
-        let (staged, _) = stage_welcome(identity, welcome, ratchet_tree)?;
+        let (staged, _, _) = stage_welcome(identity, welcome, ratchet_tree)?;
         welcome_signer(identity, &staged)
     }
 
@@ -1094,7 +1116,7 @@ impl Member {
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<Vec<u8>, MemberError> {
-        let (staged, _) = stage_welcome(identity, welcome, ratchet_tree)?;
+        let (staged, _, _) = stage_welcome(identity, welcome, ratchet_tree)?;
         Ok(staged.group_context().group_id().as_slice().to_vec())
     }
 
@@ -1114,7 +1136,7 @@ impl Member {
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<WelcomeDetails, MemberError> {
-        let (staged, _) = stage_welcome(identity, welcome, ratchet_tree)?;
+        let (staged, _, _) = stage_welcome(identity, welcome, ratchet_tree)?;
         Ok(WelcomeDetails {
             sender: welcome_signer(identity, &staged)?,
             group: group_of_context(staged.group_context()),
@@ -1196,6 +1218,49 @@ fn welcome_signer(identity: &Identity, staged: &StagedWelcome) -> Result<Vec<u8>
     Ok(presented_identity(leaf.credential()))
 }
 
+/// The stored bundle of the KeyPackage a staged Welcome was built with,
+/// when mimid marked it last-resort: its KeyPackage extensions carry an
+/// `app_data_dictionary` with an empty `last_resort_key_package` component
+/// (mls-extensions-11 §6.4). `StagedWelcome::into_group` deletes such a
+/// KeyPackage because it checks only OpenMLS's pre-standard type-10
+/// marker, so the caller re-stores the bundle after a successful join.
+/// Returns nothing for a KeyPackage OpenMLS keeps by itself (type 10) or
+/// for an ordinary one-time KeyPackage.
+fn last_resort_bundle(
+    provider: &Provider<'_>,
+    key_package: Option<&openmls::prelude::KeyPackage>,
+) -> Result<
+    Option<(
+        openmls::prelude::KeyPackageRef,
+        openmls::prelude::KeyPackageBundle,
+    )>,
+    MemberError,
+> {
+    use openmls::prelude::{KeyPackageBundle, KeyPackageRef};
+    use openmls_traits::storage::StorageProvider as _;
+
+    let Some(key_package) = key_package else {
+        return Ok(None);
+    };
+    if key_package.last_resort()
+        || !key_package
+            .extensions()
+            .app_data_dictionary()
+            .and_then(|extension| extension.dictionary().get(&LAST_RESORT_KEY_PACKAGE))
+            .is_some_and(<[u8]>::is_empty)
+    {
+        return Ok(None);
+    }
+    let reference = key_package
+        .hash_ref(provider.crypto())
+        .map_err(|e| MemberError::Storage(e.into()))?;
+    let bundle = provider
+        .storage()
+        .key_package::<KeyPackageRef, KeyPackageBundle>(&reference)
+        .map_err(|e| MemberError::Storage(e.into()))?;
+    Ok(bundle.map(|bundle| (reference, bundle)))
+}
+
 /// Stages a TLS-encoded Welcome `MLSMessage` for `identity` (RFC 9420
 /// §12.4.3.1) and returns it with the ratchet tree the build used: the
 /// GroupInfo's `ratchet_tree` extension, else `ratchet_tree`. Stores
@@ -1204,7 +1269,14 @@ fn stage_welcome(
     identity: &Identity,
     welcome: &[u8],
     ratchet_tree: Option<&[u8]>,
-) -> Result<(StagedWelcome, Option<RatchetTreeIn>), MemberError> {
+) -> Result<
+    (
+        StagedWelcome,
+        Option<RatchetTreeIn>,
+        Option<openmls::prelude::KeyPackage>,
+    ),
+    MemberError,
+> {
     let message =
         MlsMessageIn::tls_deserialize_exact(welcome).map_err(|e| MemberError::Decode(e.into()))?;
     let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
@@ -1234,8 +1306,12 @@ fn stage_welcome(
     if let Some(ratchet_tree) = ratchet_tree {
         builder = builder.with_ratchet_tree(ratchet_tree);
     }
+    // Only a Welcome staged for a join needs the KeyPackage back: joining
+    // consumes it (see last_resort_bundle). Read it from the processed
+    // Welcome, which owns the stored bundle until into_group.
+    let key_package = builder.processed_welcome().own_key_package().cloned();
     let staged = builder.build().map_err(welcome_error)?;
-    Ok((staged, tree))
+    Ok((staged, tree, key_package))
 }
 
 /// An OpenMLS Welcome error as a [`MemberError`]: [`MemberError::Storage`]

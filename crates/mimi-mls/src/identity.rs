@@ -45,7 +45,7 @@ pub(crate) const COMPONENT_GREASE: [ComponentId; 8] = [
 ];
 
 /// mls-extensions-11 §7.5 component registry: `last_resort_key_package`.
-const LAST_RESORT_KEY_PACKAGE: ComponentId = 0x0004;
+pub(crate) const LAST_RESORT_KEY_PACKAGE: ComponentId = 0x0004;
 
 /// protocol-07 §5.4.1 and §10.1: `frank_aad`, the Safe AAD component that
 /// carries a message's franking tag. It is a MIMI component, not an MLS

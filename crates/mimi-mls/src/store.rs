@@ -367,6 +367,48 @@ mod tests {
         }
     }
 
+    /// A KeyPackage of `kind` just minted for `identity`, and what
+    /// [`Store::key_packages`] reports for it.
+    fn minted(identity: &Identity, kind: crate::KeyPackageKind) -> (Vec<u8>, StoredKeyPackage) {
+        use tls_codec::Deserialize as _;
+
+        let bytes = identity.key_package(kind).unwrap();
+        let info = crate::wire::KeyPackage::tls_deserialize_exact(&bytes)
+            .unwrap()
+            .verify(std::time::SystemTime::now())
+            .unwrap();
+        (
+            bytes,
+            StoredKeyPackage {
+                reference: info.reference().clone(),
+                not_before: info.not_before(),
+                not_after: info.not_after(),
+            },
+        )
+    }
+
+    /// A Welcome from `adder`'s fresh one-member group in `group_id`,
+    /// which adds `key_package`, and the ratchet tree to join it with.
+    fn welcome_adding(adder: &Identity, group_id: &[u8], key_package: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        use crate::member::ComponentOp;
+
+        let mut group = Member::create(adder, group_id, &[], &[]).unwrap();
+        let bundle = group
+            .commit(
+                adder,
+                &[key_package],
+                &[],
+                &[],
+                |id, _: Option<&[u8]>, _: ComponentOp<'_>| {
+                    Err::<Option<Vec<u8>>, crate::ErrorSource>(format!("{id:#06x}").into())
+                },
+            )
+            .unwrap();
+        group.merge_pending_commit(adder).unwrap();
+        let tree = group.ratchet_tree().unwrap();
+        (bundle.welcome.unwrap(), tree)
+    }
+
     /// Two owners in one database, both members of a group with the same
     /// id: each loads its own group and identity, and neither sees the
     /// other's (docs/design/multi-user-agent.md §2.1).
@@ -478,16 +520,7 @@ mod tests {
         use crate::member::ComponentOp;
 
         fn verified(identity: &Identity, kind: KeyPackageKind) -> StoredKeyPackage {
-            let bytes = identity.key_package(kind).unwrap();
-            let info = crate::wire::KeyPackage::tls_deserialize_exact(&bytes)
-                .unwrap()
-                .verify(std::time::SystemTime::now())
-                .unwrap();
-            StoredKeyPackage {
-                reference: info.reference().clone(),
-                not_before: info.not_before(),
-                not_after: info.not_after(),
-            }
+            minted(identity, kind).1
         }
         fn sorted(mut held: Vec<StoredKeyPackage>) -> Vec<StoredKeyPackage> {
             held.sort_by(|a, b| a.reference.as_bytes().cmp(b.reference.as_bytes()));
@@ -551,6 +584,52 @@ mod tests {
         bob.store()
             .delete_key_package(&last_resort.reference)
             .unwrap();
+        assert!(bob.store().key_packages().unwrap().is_empty());
+    }
+
+    /// A last-resort KeyPackage is marked with the mls-extensions-11 §6.4
+    /// component, which OpenMLS's `StagedWelcome::into_group` does not know:
+    /// it deletes the KeyPackage unless OpenMLS's pre-standard type-10
+    /// marker is set. `Member::join_welcome` therefore puts the bundle back
+    /// after a successful join, so the same KeyPackage joins further
+    /// Welcomes (decision mimid-1wgh.12.16; bug mimid-hehk.313).
+    #[test]
+    fn last_resort_key_package_survives_joins() {
+        let db = TempDb::new("last-resort-join");
+        let alice = Identity::generate(b"alice", db.store_for(b"alice")).unwrap();
+        let bob = Identity::generate(b"bob", db.store_for(b"bob")).unwrap();
+        let (key_package, stored) = minted(&bob, crate::KeyPackageKind::LastResort);
+        assert_eq!(
+            bob.store().key_packages().unwrap(),
+            std::slice::from_ref(&stored)
+        );
+
+        for group_id in [b"first-room".as_slice(), b"second-room".as_slice()] {
+            let (welcome, tree) = welcome_adding(&alice, group_id, &key_package);
+            Member::join_welcome(&bob, &welcome, Some(&tree)).unwrap();
+            assert_eq!(
+                bob.store().key_packages().unwrap(),
+                std::slice::from_ref(&stored),
+                "joining {group_id:?} consumed the last-resort KeyPackage"
+            );
+        }
+    }
+
+    /// A one-time KeyPackage is still consumed by the join that accepts it
+    /// (bead mimid-1wgh.4.73): the last-resort repair must not keep it.
+    #[test]
+    fn one_time_key_package_is_consumed_by_a_join() {
+        let db = TempDb::new("one-time-join");
+        let alice = Identity::generate(b"alice", db.store_for(b"alice")).unwrap();
+        let bob = Identity::generate(b"bob", db.store_for(b"bob")).unwrap();
+        let (key_package, stored) = minted(&bob, crate::KeyPackageKind::OneTime);
+        assert_eq!(
+            bob.store().key_packages().unwrap(),
+            std::slice::from_ref(&stored)
+        );
+
+        let (welcome, tree) = welcome_adding(&alice, b"one-room", &key_package);
+        Member::join_welcome(&bob, &welcome, Some(&tree)).unwrap();
         assert!(bob.store().key_packages().unwrap().is_empty());
     }
 
