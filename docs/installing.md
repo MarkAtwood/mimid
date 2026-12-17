@@ -6,7 +6,7 @@ This guide builds the three binaries from source and gets a minimal system runni
 - the provider's operator follows [operating.md](operating.md) for every server setting, federation, TLS, retention and the admin commands;
 - a developer starts at [development.md](development.md).
 
-The repository ships no prebuilt packages, installer or service units. There is no minimum supported Rust version: mimid builds with the latest stable Rust only.
+The supported distribution is OCI images for the three programs; no native OS packages, installer or service units are planned. The images are not published yet: until they are, build from source as below. There is no minimum supported Rust version: mimid builds with the latest stable Rust only.
 
 ## Build and install the binaries
 
