@@ -115,6 +115,15 @@
 //! (by `Login` or `ScramFinish`) is sent `CredentialRevoked` and the
 //! connection stays.
 //!
+//! A request's id leaves `outstanding` before its answer is written
+//! (`request::Ctx::finish`), so a front end that reads answers may
+//! pipeline at once. A front end that does not read would otherwise
+//! leave the agent accepting requests, each task holding its answer
+//! while the writer is stuck (bead mimid-hehk.115). The connection stops
+//! reading requests while it has [`MAX_REQUEST_TASKS`] request tasks,
+//! and reads on once they drain; the writer's queue is bounded, so the
+//! answers held are too.
+//!
 //! # Limitations
 //!
 //! - Unix only, as the whole workspace is (mimid-agent-core uses
@@ -141,6 +150,15 @@
 //!   for before it. Every other request (`Load`, `Subscribe`, the reads,
 //!   logins and blob transfers) ends with the connection. An action's
 //!   answer is written only if the connection is still there to write it.
+//! - A connection that does not read stops being served new requests
+//!   once [`MAX_REQUEST_TASKS`] of its request tasks are alive: a
+//!   request already read may finish and leave `outstanding` before its
+//!   answer is written, so `MAX_OUTSTANDING` alone bounds neither the
+//!   tasks nor the answers they hold (bead mimid-hehk.115). The bound
+//!   counts a long-lived `Subscribe` and store actions, including an
+//!   action that outlives the connection, which keeps its own
+//!   [`MAX_ACTIONS`] place. It resumes when the tasks drain; a front end
+//!   that never reads holds its own connection, not the agent.
 //! - A request whose task panics is logged as `agent_task_panicked`
 //!   and, if it had not answered already, answered `serverFail`, with
 //!   its id taken out of outstanding, so the connection stays usable
@@ -232,6 +250,175 @@ pub const SOCKET_SOURCE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4A
 /// reconnecting cannot leave an unbounded number running (bead
 /// mimid-hehk.241). INVENTED, NOT FROM SPEC.
 pub const MAX_ACTIONS: usize = 2 * flow::MAX_CONNECTIONS * flow::MAX_OUTSTANDING;
+
+/// The most request tasks one connection may have alive, so that a front
+/// end that does not read cannot make the agent accept requests, and
+/// hold their answers, without limit (bead mimid-hehk.115). Twice
+/// [`flow::MAX_OUTSTANDING`]: an answer leaves its request outstanding
+/// before it is written, so a reading front end may pipeline at once,
+/// and the second set is the room its answers take to drain. A
+/// long-lived `Subscribe` and store actions count too. INVENTED, NOT
+/// FROM SPEC: a fixed multiple of the protocol's outstanding limit, not
+/// a limit the protocol defines.
+pub const MAX_REQUEST_TASKS: usize = 2 * flow::MAX_OUTSTANDING;
+
+/// A message on its way to the writer. In a `test-flow` build it carries
+/// the count of the octets it holds from the sending task until the
+/// writer has written it; in every other build it is the message alone.
+#[cfg(not(feature = "test-flow"))]
+pub(crate) type OutMessage = mimid_frontend::AgentMessage;
+
+/// [`OutMessage`] from `message`.
+#[cfg(not(feature = "test-flow"))]
+pub(crate) fn out_message(message: mimid_frontend::AgentMessage) -> OutMessage {
+    message
+}
+
+/// A message on its way to the writer. In a `test-flow` build it carries
+/// the count of the octets it holds from the sending task until the
+/// writer has written it; in every other build it is the message alone.
+#[cfg(feature = "test-flow")]
+pub(crate) struct OutMessage {
+    message: mimid_frontend::AgentMessage,
+    _charge: testing::AnswerBytes,
+}
+
+#[cfg(feature = "test-flow")]
+impl OutMessage {
+    /// The message, and the charge the writer holds until it has written
+    /// it.
+    pub(crate) fn into_parts(self) -> (mimid_frontend::AgentMessage, testing::AnswerBytes) {
+        (self.message, self._charge)
+    }
+}
+
+/// [`OutMessage`] from `message`, charged for its frame's octets.
+#[cfg(feature = "test-flow")]
+pub(crate) fn out_message(message: mimid_frontend::AgentMessage) -> OutMessage {
+    let bytes = message.to_frame().map_or(0, |frame| frame.len());
+    OutMessage {
+        message,
+        _charge: testing::AnswerBytes::new(bytes),
+    }
+}
+
+/// What a `test-flow` build shows a test of the connection's flow: the
+/// request tasks, the tasks waiting to write an answer, the octets of
+/// answers held from then until written, and the frames read. It exists
+/// for bead mimid-hehk.115's regression test, which needs the agent's
+/// side of a front end that does not read without a guessed delay. No
+/// build that ships has it.
+#[cfg(feature = "test-flow")]
+pub mod testing {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
+
+    static REQUEST_TASKS: AtomicUsize = AtomicUsize::new(0);
+    static SENDING_TASKS: AtomicUsize = AtomicUsize::new(0);
+    static QUEUED_ANSWER_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static INPUT_FRAMES: AtomicUsize = AtomicUsize::new(0);
+    static FINISHED_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    static CHANGED: Notify = Notify::const_new();
+
+    /// [`super::MAX_REQUEST_TASKS`].
+    pub const MAX_REQUEST_TASKS: usize = super::MAX_REQUEST_TASKS;
+    /// The most answers waiting for one connection's writer.
+    pub const OUT_QUEUE: usize = super::connection::OUT_QUEUE;
+
+    /// The request tasks alive on the connection, as the bound counts
+    /// them: the local requests and the store actions.
+    #[must_use]
+    pub fn request_tasks() -> usize {
+        REQUEST_TASKS.load(Ordering::SeqCst)
+    }
+
+    /// The request tasks waiting to hand an answer to the writer.
+    #[must_use]
+    pub fn sending_tasks() -> usize {
+        SENDING_TASKS.load(Ordering::SeqCst)
+    }
+
+    /// The octets of answers held by a task waiting to send, in the
+    /// writer's queue and being written.
+    #[must_use]
+    pub fn queued_answer_bytes() -> usize {
+        QUEUED_ANSWER_BYTES.load(Ordering::SeqCst)
+    }
+
+    /// The frames the connection's request loop has read.
+    #[must_use]
+    pub fn input_frames() -> usize {
+        INPUT_FRAMES.load(Ordering::SeqCst)
+    }
+
+    /// The requests whose answers have left `outstanding` and are on
+    /// their way to the writer.
+    #[must_use]
+    pub fn finished_requests() -> usize {
+        FINISHED_REQUESTS.load(Ordering::SeqCst)
+    }
+
+    /// Resolves after the next change to any of the counts. The counts
+    /// are checked before and after taking this future, so a change that
+    /// happened before it is awaited leaves a permit.
+    pub async fn changed() {
+        CHANGED.notified().await;
+    }
+
+    fn changed_now() {
+        CHANGED.notify_one();
+    }
+
+    pub(crate) fn set_request_tasks(count: usize) {
+        REQUEST_TASKS.store(count, Ordering::SeqCst);
+        changed_now();
+    }
+
+    pub(crate) fn frame_read() {
+        INPUT_FRAMES.fetch_add(1, Ordering::SeqCst);
+        changed_now();
+    }
+
+    pub(crate) fn request_finished() {
+        FINISHED_REQUESTS.fetch_add(1, Ordering::SeqCst);
+        changed_now();
+    }
+
+    /// One request task waiting to hand its answer to the writer.
+    pub(crate) struct Sending;
+
+    impl Sending {
+        pub(crate) fn new() -> Self {
+            SENDING_TASKS.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for Sending {
+        fn drop(&mut self) {
+            SENDING_TASKS.fetch_sub(1, Ordering::SeqCst);
+            changed_now();
+        }
+    }
+
+    /// The octets of one answer, from its task's send until its write.
+    pub(crate) struct AnswerBytes(usize);
+
+    impl AnswerBytes {
+        pub(crate) fn new(bytes: usize) -> Self {
+            QUEUED_ANSWER_BYTES.fetch_add(bytes, Ordering::SeqCst);
+            Self(bytes)
+        }
+    }
+
+    impl Drop for AnswerBytes {
+        fn drop(&mut self) {
+            QUEUED_ANSWER_BYTES.fetch_sub(self.0, Ordering::SeqCst);
+            changed_now();
+        }
+    }
+}
 
 /// Why a front-end transport could not be set up.
 #[derive(Debug, thiserror::Error)]

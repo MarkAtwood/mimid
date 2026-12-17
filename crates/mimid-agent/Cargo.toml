@@ -15,10 +15,18 @@ path = "src/main.rs"
 # task's panic can be driven without a production bug (bead
 # mimid-hehk.140). Never enabled by a build that ships.
 test-panics = []
+# Tests only: the counters of one front-end connection's flow, so the
+# bound on request tasks can be driven without a guessed delay (bead
+# mimid-hehk.115). Never enabled by a build that ships.
+test-flow = []
 
 [[test]]
 name = "frontend_request_panic"
 required-features = ["test-panics"]
+
+[[test]]
+name = "frontend_socket_flow"
+required-features = ["test-flow"]
 
 # The daemon of bead mimid-1wgh.13.10: serves mimid-agent-jmap's
 # dispatcher on a loopback listener and drives its sync. It must not

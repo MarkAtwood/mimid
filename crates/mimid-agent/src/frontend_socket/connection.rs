@@ -29,13 +29,13 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::request::{self, Ctx};
-use super::{SOCKET_SOURCE, Shared};
+use super::{OutMessage, SOCKET_SOURCE, Shared, out_message};
 use crate::http::stopped;
 
 /// Frames waiting for the writer, per connection: a front end that does
 /// not read holds up its own connection's senders and nothing else.
 /// INVENTED, NOT FROM SPEC.
-const OUT_QUEUE: usize = 64;
+pub(super) const OUT_QUEUE: usize = 64;
 
 /// The most octets read from a byte stream at once.
 const READ_CHUNK: usize = 64 * 1024;
@@ -251,9 +251,9 @@ fn error(id: Option<u64>, code: ErrorCode, text: impl Into<String>) -> AgentMess
     })
 }
 
-async fn send(tx: &mpsc::Sender<AgentMessage>, message: AgentMessage) {
+async fn send(tx: &mpsc::Sender<OutMessage>, message: AgentMessage) {
     // A closed channel means the writer is gone with the connection.
-    let _ = tx.send(message).await;
+    let _ = tx.send(out_message(message)).await;
 }
 
 /// Writes one message; `false` once the peer is gone.
@@ -281,7 +281,7 @@ async fn write_frame(output: &mut Output, message: AgentMessage) -> bool {
 /// runs.
 async fn write_frames(
     mut output: Output,
-    mut rx: mpsc::Receiver<AgentMessage>,
+    mut rx: mpsc::Receiver<OutMessage>,
     done: oneshot::Receiver<()>,
 ) -> Output {
     let mut done = done;
@@ -290,6 +290,8 @@ async fn write_frames(
             biased;
             message = rx.recv() => match message {
                 Some(message) => {
+                    #[cfg(feature = "test-flow")]
+                    let (message, _charge) = message.into_parts();
                     if !write_frame(&mut output, message).await {
                         break;
                     }
@@ -302,6 +304,8 @@ async fn write_frames(
                 for _ in 0..rx.len() {
                     match rx.try_recv() {
                         Ok(message) => {
+                            #[cfg(feature = "test-flow")]
+                            let (message, _charge) = message.into_parts();
                             if !write_frame(&mut output, message).await {
                                 break;
                             }
@@ -358,6 +362,20 @@ impl RequestTasks {
         self.local.is_empty() && self.actions.is_empty()
     }
 
+    /// How many request tasks are alive: `local` and `actions` both
+    /// count toward the connection's input bound, and an action that
+    /// outlives its connection keeps its `MAX_ACTIONS` place (bead
+    /// mimid-hehk.115).
+    fn len(&self) -> usize {
+        self.local.len() + self.actions.len()
+    }
+
+    /// The bound's count, for a `test-flow` build's test.
+    fn note(&self) {
+        #[cfg(feature = "test-flow")]
+        super::testing::set_request_tasks(self.len());
+    }
+
     /// Starts request `id`'s `task`, for a request that is a store
     /// action or not.
     fn spawn(
@@ -373,6 +391,7 @@ impl RequestTasks {
             self.local.spawn(task).id()
         };
         self.ids.insert(task_id, RequestTask { request: id, name });
+        self.note();
     }
 
     /// Records the request of the task `joined`.
@@ -408,7 +427,9 @@ impl RequestTasks {
                 joined = action_tasks.join_next_with_id(), if actions => joined,
             }
         };
-        joined.map(|joined| Self::record(&mut self.ids, joined))
+        let joined = joined.map(|joined| Self::record(&mut self.ids, joined));
+        self.note();
+        joined
     }
 
     /// The connection is over: aborts and reaps its `local` requests,
@@ -416,7 +437,12 @@ impl RequestTasks {
     async fn close(mut self) -> JoinSet<()> {
         self.local.abort_all();
         mimid_agent_store::runner::reap_tasks(&mut self.local, "front-end request").await;
-        self.actions
+        let actions = self.actions;
+        // The connection's input bound no longer counts the actions it
+        // leaves running; their `MAX_ACTIONS` places still do.
+        #[cfg(feature = "test-flow")]
+        super::testing::set_request_tasks(0);
+        actions
     }
 }
 
@@ -641,7 +667,7 @@ fn is_credential_error(error: &DecodeError) -> bool {
 /// a network connection, is given back once the credential has passed.
 async fn hello(
     input: &mut Input,
-    tx: &mpsc::Sender<AgentMessage>,
+    tx: &mpsc::Sender<OutMessage>,
     shared: &Arc<Shared>,
     peer: Peer,
     unauthenticated: Option<Unauthenticated>,
@@ -896,7 +922,13 @@ async fn serve(
                     break;
                 }
             }
-            frame = input.next() => {
+            // Input stops while the request tasks are at their bound
+            // (bead mimid-hehk.115). A finished task may have left
+            // `outstanding` and still be waiting for the writer, so
+            // `MAX_OUTSTANDING` alone does not bound the answers held.
+            // The `join_next` arm keeps reaping, and the front end's
+            // reading drains the writer, so this resumes.
+            frame = input.next(), if tasks.len() < super::MAX_REQUEST_TASKS => {
                 let body = match frame {
                     Ok(Some(body)) => body,
                     Ok(None) => break,
@@ -905,6 +937,8 @@ async fn serve(
                         break;
                     }
                 };
+                #[cfg(feature = "test-flow")]
+                super::testing::frame_read();
                 match FrontEndMessage::decode(&body) {
                     Ok(FrontEndMessage::Request(request)) => {
                         if !dispatch(&ctx, &mut tasks, request).await {
@@ -1071,12 +1105,15 @@ mod tests {
             });
             flags.push(flag);
         }
+        // Both lifetimes count toward the connection's input bound,
+        // the long-lived Subscribe among them (bead mimid-hehk.115).
+        assert_eq!(tasks.len(), 3);
         let mut actions = tasks.close().await;
         assert!(flags[0].load(Ordering::SeqCst), "Load is aborted");
         assert!(flags[1].load(Ordering::SeqCst), "Subscribe is aborted");
         assert!(!flags[2].load(Ordering::SeqCst), "the store action runs on");
         // Let the action end; the JoinSet holds it until then.
-        assert!(!actions.is_empty());
+        assert_eq!(actions.len(), 1);
         actions.abort_all();
         while actions.join_next().await.is_some() {}
         assert!(flags[2].load(Ordering::SeqCst));

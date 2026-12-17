@@ -53,7 +53,7 @@ use mimid_frontend::{
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
-use super::Shared;
+use super::{OutMessage, Shared, out_message};
 
 /// Octets of a frame that are not its records or messages: the frame's
 /// own map, `t`, `id` and the array's head, with room to spare. INVENTED,
@@ -190,7 +190,7 @@ pub(super) struct Ctx {
     pub(super) store: Arc<Store>,
     /// That user's credentials.
     pub(super) credentials: Arc<Credentials>,
-    pub(super) tx: mpsc::Sender<AgentMessage>,
+    pub(super) tx: mpsc::Sender<OutMessage>,
     /// The credential the hello presented.
     pub(super) login: Login,
     pub(super) front_end: String,
@@ -233,7 +233,7 @@ impl Ctx {
     pub(super) fn new(
         shared: Arc<Shared>,
         (store, credentials): (Arc<Store>, Arc<Credentials>),
-        tx: mpsc::Sender<AgentMessage>,
+        tx: mpsc::Sender<OutMessage>,
         login: Login,
         front_end: String,
         instance: String,
@@ -267,11 +267,13 @@ impl Ctx {
         // A closed channel means the writer is gone with the connection.
         // So does the connection's own end, which a store action running
         // on past it must not wait for (bead mimid-hehk.241).
+        #[cfg(feature = "test-flow")]
+        let _sending = super::testing::Sending::new();
         let mut closed = self.closed.clone();
         tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => {}
-            _ = self.tx.send(message) => {}
+            _ = self.tx.send(out_message(message)) => {}
         }
     }
 
@@ -280,6 +282,8 @@ impl Ctx {
     /// another request at once.
     async fn finish(&self, id: u64, reply: Reply) {
         lock(&self.outstanding).remove(&id);
+        #[cfg(feature = "test-flow")]
+        super::testing::request_finished();
         let message = match reply {
             Ok(result) => AgentMessage::Answer(Answer {
                 id,
