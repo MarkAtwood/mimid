@@ -1135,3 +1135,48 @@ fn a_refusal_says_its_reason_once() {
         assert_eq!(chain.matches(reason).count(), 1, "{chain}");
     }
 }
+
+/// Adds one signature under `label` to `headers`, signed by `seed` with
+/// `keyid` as its key id, covering what a provider signature must.
+fn append_signature(headers: &mut HeaderMap, label: &str, seed: u8, keyid: &str) {
+    let params = params_for(&["@method", "@target-uri", "from"], Some(keyid));
+    httpsig::sign_headers(
+        &Method::POST,
+        &URI.parse().unwrap(),
+        headers,
+        label,
+        &params,
+        &SigningKey::from_seed(&[seed; 32]),
+    )
+    .unwrap();
+}
+
+/// Only MAX_SIGNATURES_TRIED signatures are tried, so a valid one after
+/// that many does not authenticate.
+#[test]
+fn only_the_signature_limit_is_tried() {
+    let trusted = signer(7, "b1");
+    let auth = auth(&config_trusting(&trusted));
+    let mut headers = HeaderMap::new();
+    headers.insert(header::FROM, HeaderValue::from_static("mimi@b.example"));
+    for (label, seed) in [("s1", 9), ("s2", 9), ("s3", 9)] {
+        append_signature(&mut headers, label, seed, "b1");
+    }
+    append_signature(&mut headers, "s4", 7, "b1");
+    assert!(
+        check_with(&auth, &headers, b"", "b.example").is_ok(),
+        "the fourth signature is tried"
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::FROM, HeaderValue::from_static("mimi@b.example"));
+    for label in ["s1", "s2", "s3", "s4"] {
+        append_signature(&mut headers, label, 9, "b1");
+    }
+    append_signature(&mut headers, "s5", 7, "b1");
+    assert_eq!(
+        check_with(&auth, &headers, b"", "b.example"),
+        Err(Refusal::Signature(httpsig::Error::BadSignature)),
+        "the fifth signature is not tried"
+    );
+}

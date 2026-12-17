@@ -263,3 +263,183 @@ fn earliest_hint(peer: &Domain, answer: &[u8], extensions: &[ReceivedExtensions]
     }
     earliest
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use mimi_mls::label::SignatureKeyPair;
+    use mimi_mls::tls_codec::Deserialize as _;
+    use mimi_mls::wire::{CipherSuite, Credential, RequiredCapabilities, SignaturePublicKey};
+    use mimi_protocol::{IdentifierUri, KeyMaterialRequestTbs, KeyMaterialUserCode, Protocol};
+
+    use super::*;
+
+    const T0: u64 = 1_700_000_000_000;
+    const CATHY: &str = "mimi://c.example/u/cathy";
+
+    #[derive(Debug)]
+    struct TestClock(AtomicU64);
+
+    impl TestClock {
+        fn new(now_ms: u64) -> Self {
+            Self(AtomicU64::new(now_ms))
+        }
+
+        fn set(&self, now_ms: u64) {
+            self.0.store(now_ms, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn domain(name: &str) -> Domain {
+        Domain::try_from(name.to_owned()).unwrap()
+    }
+
+    fn uri(text: &str) -> IdentifierUri {
+        IdentifierUri::new(text).unwrap()
+    }
+
+    /// A signed request from alice for cathy in `room`. `record` reads
+    /// only its TBS, so the key is fresh.
+    fn request(room: &str) -> KeyMaterialRequest {
+        let requester = b"mimi://a.example/u/alice";
+        let pair = SignatureKeyPair::generate().unwrap();
+        let opaque =
+            |bytes: &[u8]| [vec![u8::try_from(bytes.len()).unwrap()], bytes.to_vec()].concat();
+        let key =
+            SignaturePublicKey::tls_deserialize_exact(opaque(pair.verification_key())).unwrap();
+        let credential =
+            Credential::tls_deserialize_exact([&[0x00, 0x01][..], &opaque(requester)].concat())
+                .unwrap();
+        KeyMaterialRequestTbs {
+            protocol: Protocol::Mls10,
+            requesting_user: uri(std::str::from_utf8(requester).unwrap()),
+            target_user: uri(CATHY),
+            room_id: uri(room),
+            acceptable_ciphersuites: vec![
+                CipherSuite::tls_deserialize_exact([0x00, 0x01]).unwrap(),
+            ],
+            required_capabilities: RequiredCapabilities::tls_deserialize_exact([0, 0, 0]).unwrap(),
+            requester_signature_key: key,
+            requester_credential: credential,
+        }
+        .sign(&pair)
+        .unwrap()
+    }
+
+    /// A protocol-07 answer whose one client is exhausted, with its URI
+    /// padded by `padding` octets.
+    fn answer_with_padding(padding: usize) -> Vec<u8> {
+        let response = KeyMaterialResponse {
+            protocol: Protocol::Mls10,
+            user_status: KeyMaterialUserCode::NoCompatibleMaterial,
+            user_uri: uri(CATHY),
+            clients: vec![ClientKeyMaterial::KeyMaterialExhausted {
+                client_uri: uri(&format!("mimi://c.example/u/{}", "a".repeat(padding))),
+            }],
+        };
+        response.encode(WireProfile::Draft07, &[]).unwrap()
+    }
+
+    /// A valid answer of exactly `target` octets.
+    fn answer_of_len(target: usize) -> Vec<u8> {
+        for padding in target.saturating_sub(128)..=target {
+            let answer = answer_with_padding(padding);
+            if answer.len() == target {
+                return answer;
+            }
+        }
+        panic!("no valid {target}-octet answer found");
+    }
+
+    fn hints(seconds: u32) -> Vec<ReceivedExtensions> {
+        vec![
+            RetryHint::new(seconds)
+                .unwrap()
+                .to_dictionary()
+                .unwrap()
+                .into(),
+        ]
+    }
+
+    #[test]
+    fn an_answer_at_the_length_limit_is_held_and_a_longer_one_is_not() {
+        let holds = RetryHolds::new(Arc::new(TestClock::new(T0)));
+        let request = request("mimi://a.example/r/one");
+        let peer = domain("b.example");
+
+        let at = answer_of_len(MAX_HELD_ANSWER_LEN);
+        assert!(KeyMaterialResponse::decode_for_requester(&at).is_ok());
+        assert_eq!(holds.record(&peer, &request, &at, &hints(60)), Some(60));
+        assert_eq!(holds.held(&peer, &request), Some(at));
+
+        let past = answer_of_len(MAX_HELD_ANSWER_LEN + 1);
+        assert!(KeyMaterialResponse::decode_for_requester(&past).is_ok());
+        assert_eq!(holds.record(&peer, &request, &past, &hints(60)), None);
+        assert!(holds.held(&peer, &request).is_none());
+        assert!(holds.holds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_full_hold_table_refuses_a_new_answer_and_keeps_the_old_ones() {
+        let holds = RetryHolds::new(Arc::new(TestClock::new(T0)));
+        let request = request("mimi://a.example/r/one");
+        let answer = answer_with_padding(100);
+        for i in 0..MAX_HELD_RETRY_HINTS {
+            let peer = domain(&format!("p{i}.example"));
+            assert_eq!(holds.record(&peer, &request, &answer, &hints(60)), Some(60));
+        }
+        assert_eq!(holds.holds.lock().unwrap().len(), MAX_HELD_RETRY_HINTS);
+
+        let extra = domain("extra.example");
+        assert_eq!(holds.record(&extra, &request, &answer, &hints(60)), None);
+        assert_eq!(holds.holds.lock().unwrap().len(), MAX_HELD_RETRY_HINTS);
+        assert!(holds.held(&extra, &request).is_none());
+        assert!(
+            holds.held(&domain("p0.example"), &request).is_some(),
+            "an unexpired hold is not evicted"
+        );
+    }
+
+    #[test]
+    fn expired_holds_are_dropped_before_a_new_answer_is_refused() {
+        let clock = Arc::new(TestClock::new(T0));
+        let holds = RetryHolds::new(clock.clone());
+        let request = request("mimi://a.example/r/one");
+        let answer = answer_with_padding(100);
+        assert_eq!(
+            holds.record(&domain("p0.example"), &request, &answer, &hints(1)),
+            Some(1)
+        );
+        for i in 1..MAX_HELD_RETRY_HINTS {
+            let peer = domain(&format!("p{i}.example"));
+            assert_eq!(holds.record(&peer, &request, &answer, &hints(60)), Some(60));
+        }
+        assert_eq!(holds.holds.lock().unwrap().len(), MAX_HELD_RETRY_HINTS);
+
+        // p0's one-second hint has run out; the rest have not.
+        clock.set(T0 + 1_000);
+        let extra = domain("extra.example");
+        assert_eq!(
+            holds.record(&extra, &request, &answer, &hints(60)),
+            Some(60),
+            "the expired hold is dropped and the new one fits"
+        );
+        assert_eq!(holds.holds.lock().unwrap().len(), MAX_HELD_RETRY_HINTS);
+        assert!(holds.held(&domain("p0.example"), &request).is_none());
+        assert!(holds.held(&domain("p1.example"), &request).is_some());
+        assert!(holds.held(&extra, &request).is_some());
+
+        // Still full of unexpired holds: another new one is refused.
+        let another = domain("another.example");
+        assert_eq!(holds.record(&another, &request, &answer, &hints(60)), None);
+        assert_eq!(holds.holds.lock().unwrap().len(), MAX_HELD_RETRY_HINTS);
+        assert!(holds.held(&another, &request).is_none());
+    }
+}

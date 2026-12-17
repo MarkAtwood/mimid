@@ -852,4 +852,31 @@ mod tests {
         drop(one);
         assert!(!connections.peer_connections().contains_key("b.example"));
     }
+
+    /// At MAX_TRACKED_SOURCES an idle source is dropped for a new one;
+    /// a source with a connection open is not.
+    #[test]
+    fn the_source_table_evicts_an_idle_entry_at_the_limit() {
+        let connections = Arc::new(Connections::new(ConnectionLimits::default()));
+        let active_ip = ip("192.0.2.1");
+        let active = connections.open(active_ip).unwrap();
+        let mut first_idle = None;
+        for i in 0..MAX_TRACKED_SOURCES - 1 {
+            let source = IpAddr::V4(std::net::Ipv4Addr::from(u32::try_from(i).unwrap() + 2));
+            first_idle.get_or_insert(SourceAddr::of(source));
+            drop(connections.open(source).unwrap());
+        }
+        assert_eq!(connections.state().sources.len(), MAX_TRACKED_SOURCES);
+
+        let new_ip = ip("198.51.100.1");
+        let new = connections.open(new_ip).unwrap();
+        let state = connections.state();
+        assert_eq!(state.sources.len(), 2);
+        assert!(state.sources.contains_key(&SourceAddr::of(active_ip)));
+        assert!(state.sources.contains_key(&SourceAddr::of(new_ip)));
+        assert!(!state.sources.contains_key(&first_idle.unwrap()));
+        assert!(state.sources.values().all(|entry| entry.open > 0));
+        drop(state);
+        drop((active, new));
+    }
 }

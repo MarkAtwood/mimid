@@ -383,3 +383,28 @@ fn without_a_certificate_the_mechanism_does_not_apply() {
         leaf_ok("a.example")
     );
 }
+
+#[test]
+fn only_the_tlsa_record_limit_is_tried() {
+    let leaf = vec![der("pkix/noeku.pem")];
+    let wrong = record(3, 1, 1, LEAF_SHA256);
+    let good = record(3, 1, 1, LEAF_SPKI_SHA256);
+
+    let mut at_limit = vec![wrong.clone(); MAX_TLSA_RECORDS - 1];
+    at_limit.push(good.clone());
+    let (auth, _) = dane("a.example", at_limit, DnssecStatus::Secure);
+    assert_eq!(
+        verdict(run(&auth, &leaf, "a.example", NOW)),
+        leaf_ok("a.example"),
+        "the eighth record is tried"
+    );
+
+    let mut past = vec![wrong; MAX_TLSA_RECORDS];
+    past.push(good);
+    let (auth, _) = dane("a.example", past, DnssecStatus::Secure);
+    assert_eq!(
+        verdict(run(&auth, &leaf, "a.example", NOW)),
+        "certificate refused: no TLSA record matches",
+        "the ninth record is not tried"
+    );
+}

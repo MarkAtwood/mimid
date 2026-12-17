@@ -1169,4 +1169,129 @@ mod tests {
         };
         assert!(matches!(rsa_modulus_bits(&spki), Err(())));
     }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = format!("{}/tests/fixtures/x509/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+
+    /// A fixture of mimid-server's, whose PKIX tests already carry an
+    /// RSA-1024 certificate (bead mimid-hehk.246).
+    fn server_fixture(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../mimid-server/tests/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+
+    #[test]
+    fn rsa_moduli_below_the_minimum_are_refused_and_2048_bits_is_accepted() {
+        let small = X509Certificate::from_pem(server_fixture("pkix/rsa1024.pem")).unwrap();
+        assert_eq!(
+            rsa_modulus_bits(small.tbs_certificate().subject_public_key_info()),
+            Ok(Some(1024))
+        );
+        assert_eq!(
+            rsa_size_problem(std::slice::from_ref(&small), MIN_RSA_BITS).as_deref(),
+            Some("RSA key too small at chain index 0")
+        );
+        // The public path: a 1024-bit end entity is refused for its size.
+        let ca = TrustStore::pem_certificates(&server_fixture("tls/ca.pem")).unwrap();
+        let trust = TrustStore::new(&ca, &[]).unwrap();
+        let credential = X509Credential::new(vec![small.to_der().unwrap()]).unwrap();
+        assert_eq!(
+            credential.validate(&trust, 1_794_787_200),
+            Err(ChainProblem::Untrusted(
+                "RSA key too small at chain index 0".to_owned()
+            ))
+        );
+
+        // Exactly MIN_RSA_BITS: the RSA-2048 intermediate of the sizing
+        // chain is accepted.
+        let at = X509Certificate::from_der(&fixture("rsa-int.der")).unwrap();
+        assert_eq!(
+            rsa_modulus_bits(at.tbs_certificate().subject_public_key_info()),
+            Ok(Some(MIN_RSA_BITS))
+        );
+        assert_eq!(rsa_size_problem(&[at], MIN_RSA_BITS), None);
+    }
+
+    /// `count` distinct, invalidly signed certificates with ec-int's
+    /// subject and issuer: flipping a signature octet keeps the DER
+    /// canonical and the names, and changes what path validation tries.
+    fn fake_intermediates(real: &[u8], count: usize) -> Vec<Vec<u8>> {
+        (1..=count)
+            .map(|mask| {
+                let mut fake = real.to_vec();
+                let last = fake.len() - 1;
+                fake[last] ^= u8::try_from(mask).unwrap();
+                X509Certificate::from_der(&fake).expect("canonical DER");
+                fake
+            })
+            .collect()
+    }
+
+    #[test]
+    fn path_search_stops_at_the_attempt_limit() {
+        const NOW: u64 = 1_780_272_000; // 2026-06-01, inside every fixture
+        let leaf = fixture("alice.der");
+        let int = fixture("ec-int.der");
+        let credential = X509Credential::new(vec![leaf]).unwrap();
+        let trust_with = |mut intermediates: Vec<Vec<u8>>| {
+            intermediates.push(int.clone());
+            TrustStore::new(&[fixture("ec-root.der")], &intermediates).unwrap()
+        };
+
+        // MAX_PATH_ATTEMPTS - 1 failed candidates and the real
+        // intermediate: the 16th path tried validates.
+        let trust = trust_with(fake_intermediates(&int, MAX_PATH_ATTEMPTS - 1));
+        assert_eq!(credential.validate(&trust, NOW), Ok(()));
+
+        // One more failed candidate: the real intermediate is the 17th
+        // path, which the bound does not reach.
+        let trust = trust_with(fake_intermediates(&int, MAX_PATH_ATTEMPTS));
+        assert!(matches!(
+            credential.validate(&trust, NOW),
+            Err(ChainProblem::Untrusted(_))
+        ));
+    }
+
+    #[test]
+    fn a_trust_store_holds_at_most_the_limit_of_each_kind() {
+        let root = fixture("ec-root.der");
+        let int = fixture("ec-int.der");
+        let at_anchors = TrustStore::new(&vec![root.clone(); MAX_TRUST_STORE_CERTIFICATES], &[])
+            .expect("MAX_TRUST_STORE_CERTIFICATES anchors");
+        assert_eq!(at_anchors.anchor_count(), MAX_TRUST_STORE_CERTIFICATES);
+        assert!(matches!(
+            TrustStore::new(&vec![root.clone(); MAX_TRUST_STORE_CERTIFICATES + 1], &[]),
+            Err(X509Error::TrustStore("too many certificates"))
+        ));
+        let at_intermediates = TrustStore::new(
+            std::slice::from_ref(&root),
+            &vec![int.clone(); MAX_TRUST_STORE_CERTIFICATES],
+        )
+        .expect("MAX_TRUST_STORE_CERTIFICATES intermediates");
+        assert_eq!(
+            at_intermediates.intermediate_count(),
+            MAX_TRUST_STORE_CERTIFICATES
+        );
+        assert!(matches!(
+            TrustStore::new(
+                std::slice::from_ref(&root),
+                &vec![int; MAX_TRUST_STORE_CERTIFICATES + 1]
+            ),
+            Err(X509Error::TrustStore("too many certificates"))
+        ));
+
+        let pem = fixture("ec-root.pem");
+        let at = TrustStore::pem_certificates(&pem.repeat(MAX_TRUST_STORE_CERTIFICATES))
+            .expect("MAX_TRUST_STORE_CERTIFICATES PEM certificates");
+        assert_eq!(at.len(), MAX_TRUST_STORE_CERTIFICATES);
+        assert!(matches!(
+            TrustStore::pem_certificates(&pem.repeat(MAX_TRUST_STORE_CERTIFICATES + 1)),
+            Err(X509Error::TrustStore("too many certificates"))
+        ));
+    }
 }

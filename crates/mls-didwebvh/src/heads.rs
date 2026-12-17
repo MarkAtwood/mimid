@@ -370,4 +370,113 @@ mod tests {
         assert_eq!(heads.get("Qb").unwrap().version_id(), "2-y");
         assert!(DidWebvhHeads::decode(&heads.encode().unwrap()).is_ok());
     }
+
+    /// A head whose `scid` and `version_id` have exactly the given
+    /// lengths. The version id starts with the version number "1-".
+    fn head_with_lengths(scid_len: usize, version_id_len: usize) -> Vec<u8> {
+        let scid = vec![b'Q'; scid_len];
+        let mut version_id = vec![b'x'; version_id_len];
+        version_id[..2].copy_from_slice(b"1-");
+        let mut body = Vec::new();
+        write_vector(&mut body, &scid).unwrap();
+        write_vector(&mut body, &version_id).unwrap();
+        write_vector(&mut body, &[]).unwrap(); // no authorized keys
+        let mut out = Vec::new();
+        write_vector(&mut out, &body).unwrap();
+        out
+    }
+
+    #[test]
+    fn scid_and_version_id_limits_hold_at_and_past_the_value() {
+        let at = head_with_lengths(MAX_SCID_LENGTH, MAX_VERSION_ID_LENGTH);
+        let heads = DidWebvhHeads::decode(&at).unwrap();
+        assert_eq!(heads.heads()[0].scid().len(), MAX_SCID_LENGTH);
+        assert_eq!(heads.heads()[0].version_id().len(), MAX_VERSION_ID_LENGTH);
+        assert_eq!(heads.encode().unwrap(), at);
+
+        assert_eq!(
+            DidWebvhHeads::decode(&head_with_lengths(
+                MAX_SCID_LENGTH + 1,
+                MAX_VERSION_ID_LENGTH
+            )),
+            Err(DecodeError::TooLong {
+                length: MAX_SCID_LENGTH + 1,
+                limit: MAX_SCID_LENGTH,
+            })
+        );
+        assert_eq!(
+            DidWebvhHeads::decode(&head_with_lengths(
+                MAX_SCID_LENGTH,
+                MAX_VERSION_ID_LENGTH + 1
+            )),
+            Err(DecodeError::TooLong {
+                length: MAX_VERSION_ID_LENGTH + 1,
+                limit: MAX_VERSION_ID_LENGTH,
+            })
+        );
+    }
+
+    /// `count` heads with distinct SCIDs in ascending byte order.
+    fn heads_with_count(count: usize) -> DidWebvhHeads {
+        let mut heads = DidWebvhHeads::new();
+        for i in 0..count {
+            heads.heads.push(DidWebvhHead {
+                scid: format!("Q{i:08}"),
+                version_id: "1-x".to_owned(),
+                authorized_keys: BTreeSet::new(),
+            });
+        }
+        heads
+    }
+
+    #[test]
+    fn the_head_count_limit_holds_at_and_past_the_value() {
+        let at = heads_with_count(MAX_HEADS);
+        let bytes = at.encode().unwrap();
+        let decoded = DidWebvhHeads::decode(&bytes).unwrap();
+        assert_eq!(decoded.heads().len(), MAX_HEADS);
+        assert_eq!(decoded.encode().unwrap(), bytes);
+
+        let past = heads_with_count(MAX_HEADS + 1);
+        assert_eq!(
+            DidWebvhHeads::decode(&past.encode().unwrap()),
+            Err(DecodeError::Invalid("more than MAX_HEADS entries"))
+        );
+    }
+
+    /// The 32-byte key whose first eight octets are `i` big-endian: the
+    /// keys of `0..count` are distinct and in ascending byte order.
+    fn numbered_key(i: usize) -> PublicKey {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
+        key
+    }
+
+    fn head_with_keys(count: usize) -> DidWebvhHeads {
+        let mut heads = DidWebvhHeads::new();
+        heads.heads.push(DidWebvhHead {
+            scid: "Qa".to_owned(),
+            version_id: "1-x".to_owned(),
+            authorized_keys: (0..count).map(numbered_key).collect(),
+        });
+        heads
+    }
+
+    #[test]
+    fn the_authorized_key_limit_holds_at_and_past_the_value() {
+        let at = head_with_keys(MAX_AUTHORIZED_KEYS);
+        let bytes = at.encode().unwrap();
+        let decoded = DidWebvhHeads::decode(&bytes).unwrap();
+        assert_eq!(
+            decoded.heads()[0].authorized_keys().len(),
+            MAX_AUTHORIZED_KEYS
+        );
+        assert_eq!(decoded.encode().unwrap(), bytes);
+
+        let past = head_with_keys(MAX_AUTHORIZED_KEYS + 1);
+        assert_eq!(
+            DidWebvhHeads::decode(&past.encode().unwrap()),
+            Err(DecodeError::Invalid("more than MAX_AUTHORIZED_KEYS keys"))
+        );
+    }
 }

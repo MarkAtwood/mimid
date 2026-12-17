@@ -262,6 +262,21 @@ mod tests {
         assert!(cache.is_empty());
     }
 
+    #[test]
+    fn a_nonce_at_the_length_limit_is_kept() {
+        let cache = NonceCache::new(360);
+        let nonce = "x".repeat(MAX_NONCE_LEN);
+        assert_eq!(
+            cache.check_and_record(&domain("b.example"), "k1", &nonce, T, T),
+            Ok(())
+        );
+        assert_eq!(
+            cache.check_and_record(&domain("b.example"), "k1", &nonce, T, T),
+            Err(NonceRefusal::Replayed)
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
     /// Records `count` distinct nonces from `provider`, created at
     /// `created` and seen at `now`.
     fn fill(cache: &NonceCache, provider: &Domain, count: usize, created: i64, now: i64) {

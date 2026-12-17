@@ -1681,3 +1681,60 @@ fn proposal_kind(proposal: &MlsProposal) -> Result<ProposalKind, Refused> {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use mimi_protocol::UpdateRoomResponse;
+
+    use super::*;
+
+    fn description_of(bytes: Vec<u8>) -> String {
+        UpdateRoomResponse::tls_deserialize_exact(bytes)
+            .unwrap()
+            .error_description
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn error_descriptions_are_cut_at_a_character_boundary() {
+        let at = "a".repeat(MAX_ERROR_DESCRIPTION_LEN);
+        assert_eq!(
+            description_of(respond_with(UpdateResult::NotAllowed, at.clone()).unwrap()),
+            at
+        );
+
+        let past = "a".repeat(MAX_ERROR_DESCRIPTION_LEN + 1);
+        assert_eq!(
+            description_of(respond_with(UpdateResult::NotAllowed, past).unwrap()),
+            at
+        );
+
+        // A two-byte character is three octets: 1021 ASCII octets and the
+        // character fill the limit exactly; one more ASCII octet before it
+        // puts the limit inside the character.
+        let exact = format!("{}€", "a".repeat(MAX_ERROR_DESCRIPTION_LEN - 3));
+        assert_eq!(exact.len(), MAX_ERROR_DESCRIPTION_LEN);
+        assert_eq!(
+            description_of(respond_with(UpdateResult::NotAllowed, exact.clone()).unwrap()),
+            exact
+        );
+        let crossing = format!("{}€b", "a".repeat(MAX_ERROR_DESCRIPTION_LEN - 2));
+        assert_eq!(
+            description_of(respond_with(UpdateResult::NotAllowed, crossing).unwrap()),
+            "a".repeat(MAX_ERROR_DESCRIPTION_LEN - 2)
+        );
+        let crossing = format!("{}€", "a".repeat(MAX_ERROR_DESCRIPTION_LEN - 1));
+        assert_eq!(
+            description_of(respond_with(UpdateResult::NotAllowed, crossing).unwrap()),
+            "a".repeat(MAX_ERROR_DESCRIPTION_LEN - 1)
+        );
+
+        // The same for a four-octet character.
+        let crossing = format!("{}😀", "a".repeat(MAX_ERROR_DESCRIPTION_LEN - 2));
+        assert_eq!(
+            description_of(respond_with(UpdateResult::NotAllowed, crossing).unwrap()),
+            "a".repeat(MAX_ERROR_DESCRIPTION_LEN - 2)
+        );
+    }
+}

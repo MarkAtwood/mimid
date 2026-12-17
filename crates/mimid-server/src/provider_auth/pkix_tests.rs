@@ -245,6 +245,12 @@ fn malformed_and_oversized_chains_are_refused() {
         refused(auth.check(&[], &a, NOW)),
         "certificate refused: chain length"
     );
+    let at_limit = vec![der("tls/client.pem")[0].clone(); MAX_CHAIN_LEN];
+    assert_ne!(
+        refused(auth.check(&at_limit, &a, NOW)),
+        "certificate refused: chain length",
+        "a chain of MAX_CHAIN_LEN is read"
+    );
     let long = vec![der("tls/client.pem")[0].clone(); MAX_CHAIN_LEN + 1];
     assert_eq!(
         refused(auth.check(&long, &a, NOW)),

@@ -1167,4 +1167,54 @@ mod tests {
         let fresh = queue.arrive(100, &limits).unwrap();
         fresh.admitted(&limits).unwrap();
     }
+
+    /// At MAX_TRACKED_PEERS, gate_of drops the idle gates and keeps one
+    /// a caller still holds.
+    #[test]
+    fn the_gate_table_evicts_an_idle_entry_at_the_limit() {
+        let cap = u32::try_from(MAX_TRACKED_PEERS).unwrap();
+        let gates: Mutex<HashMap<u32, Arc<Gate>>> = Mutex::new(HashMap::new());
+        let active = gate_of(&gates, 0, || 1);
+        for i in 1..cap {
+            drop(gate_of(&gates, i, || 1));
+        }
+        assert_eq!(gates.lock().unwrap().len(), MAX_TRACKED_PEERS);
+
+        let new = gate_of(&gates, cap, || 1);
+        let held = gates.lock().unwrap();
+        assert_eq!(held.len(), 2);
+        assert!(held.contains_key(&0), "the active gate is kept");
+        assert!(held.contains_key(&cap), "the new gate is inserted");
+        assert!(!held.contains_key(&1), "an idle gate is dropped");
+        drop(held);
+        drop((active, new));
+    }
+
+    /// At MAX_TRACKED_PEERS, the penalty box drops the idle standings
+    /// for a newly refused peer and keeps one with a violation.
+    #[test]
+    fn the_penalty_box_evicts_an_idle_entry_at_the_limit() {
+        let peers = Peers::new(AdmissionLimits::default());
+        {
+            let mut standings = peers.standings();
+            for i in 0..MAX_TRACKED_PEERS - 1 {
+                standings.insert(format!("idle{i}.example"), Standing::default());
+            }
+            standings.insert(
+                "active.example".to_owned(),
+                Standing {
+                    violations: 1,
+                    ..Standing::default()
+                },
+            );
+        }
+        assert_eq!(peers.standings().len(), MAX_TRACKED_PEERS);
+
+        peers.told("new.example", Refused::after(2), None);
+        let standings = peers.standings();
+        assert_eq!(standings.len(), 2);
+        assert!(standings.contains_key("active.example"));
+        assert!(standings.contains_key("new.example"));
+        assert!(!standings.contains_key("idle0.example"));
+    }
 }

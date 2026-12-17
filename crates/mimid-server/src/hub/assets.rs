@@ -404,6 +404,31 @@ mod tests {
         );
     }
 
+    /// Exactly MAX_ASSET_LEN octets is still an asset.
+    #[tokio::test]
+    async fn the_asset_limit_accepts_a_body_at_the_limit() {
+        let app = Router::new().route(
+            "/at-limit",
+            get(|| async {
+                let chunks =
+                    (0..64).map(|_| Ok::<_, std::io::Error>(vec![0_u8; MAX_ASSET_LEN / 64]));
+                Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        );
+        let mut config = server_config();
+        Arc::get_mut(&mut config).unwrap().alpn_protocols = vec![b"http/1.1".to_vec()];
+        let (listener, addr) = bind().await;
+        serve(listener, config, app);
+
+        let url = reqwest::Url::parse(&format!(
+            "https://assets.b.example:{}/at-limit",
+            addr.port()
+        ))
+        .unwrap();
+        let fetched = fetch(Some(&client(addr)), url).await.unwrap();
+        assert_eq!(fetched.body.len(), MAX_ASSET_LEN);
+    }
+
     #[test]
     fn only_peers_may_ask_for_peer_hosted_https_assets() {
         let peers = peers();
