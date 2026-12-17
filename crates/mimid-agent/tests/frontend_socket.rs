@@ -10,11 +10,12 @@
 //! system (`lstat`), not from the daemon. The self room's absence is
 //! checked on the raw frame bytes, so no decoder can hide it.
 //!
-//! The wrong-uid refusal is not driven end to end: a test cannot connect
-//! as another user without privileges it does not have. The check is
-//! `frontend_socket::peer_allowed`, unit-tested with fake peers in its
-//! module, and every connection passes through it before anything else
-//! is read.
+//! The wrong-uid refusal is driven in-crate on `admit` over
+//! `tokio::io::duplex`, with a synthetic peer uid: a real Unix socket
+//! cannot be connected to as another user without privileges the test
+//! does not have. The accept loop passes the kernel's uid to `admit`,
+//! whose peer check runs before anything is read; `peer_allowed` has its
+//! own unit tests.
 
 #![forbid(unsafe_code)]
 

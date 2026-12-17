@@ -25,8 +25,9 @@
 //! - `users password` through the daemon: the old password fails, the
 //!   new one works;
 //! - the endpoint's one check: no credential, a wrong token, an app
-//!   password (even its own user's) and the operator token on the TLS
-//!   listener are each refused, and nothing changes; the status request
+//!   password (even its own user's), a wrong Host with the right operator
+//!   token, and the operator token on the TLS listener are each refused,
+//!   and nothing changes; the status request
 //!   (`GET /mimid/users/status`, bead mimid-hehk.266) the same.
 //!
 //! Oracles: the bead's description and note §6 for what each command
@@ -414,6 +415,19 @@ async fn only_the_operator_token_on_the_loopback_listener_is_let_in() {
     assert_eq!(ask(Some("not-the-token".to_owned())).await, 401);
     assert_eq!(ask(Some(passwords[0].clone())).await, 401);
     assert_eq!(ask(Some(passwords[1].clone())).await, 401);
+    // The right operator token on a Host the listener does not answer
+    // to: 421, before the credential is looked at, and no change.
+    let wrong_host = plain
+        .post(disable(&daemon.base()))
+        .header(reqwest::header::HOST, "attacker.example")
+        .header("content-type", "application/json")
+        .bearer_auth(daemon.token().trim())
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_host.status().as_u16(), 421);
+    assert_eq!(session_status(&daemon.base(), &passwords[0]).await, 200);
     // The operator token on the TLS listener: the path is not there.
     let ca = std::fs::read(fixture("ca.pem")).unwrap();
     let https = reqwest::Client::builder()

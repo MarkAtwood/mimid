@@ -6,8 +6,7 @@ use super::test_hooks::BeforeStore;
 use super::*;
 use std::sync::PoisonError;
 
-#[path = "../../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 #[derive(Clone, Copy, Debug)]
 enum Start {

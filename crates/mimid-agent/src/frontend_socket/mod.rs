@@ -679,6 +679,14 @@ pub fn peer_allowed(peer: Option<u32>, agent: u32) -> bool {
     peer == Some(agent)
 }
 
+/// Whether the socket's directory, owned by `owner`, may hold the socket
+/// an agent running as `agent` made: only the agent's own uid. The socket
+/// just made is that user's, so the two must agree.
+#[must_use]
+fn dir_owner_allowed(owner: u32, agent: u32) -> bool {
+    owner == agent
+}
+
 /// The kind of file `metadata` describes, for [`SocketError::NotASocket`].
 fn kind_of(metadata: &std::fs::Metadata) -> &'static str {
     let kind = metadata.file_type();
@@ -801,7 +809,7 @@ impl FrontendSocket {
             let agent = std::fs::symlink_metadata(&temp)
                 .map_err(|e| io("inspect", &temp, e))?
                 .uid();
-            if dir_metadata.uid() != agent {
+            if !dir_owner_allowed(dir_metadata.uid(), agent) {
                 return Err(SocketError::DirOwner {
                     path: dir.clone(),
                     owner: dir_metadata.uid(),
@@ -948,6 +956,16 @@ mod tests {
         assert!(!peer_allowed(Some(1001), 1000));
         assert!(!peer_allowed(Some(0), 1000), "not even root");
         assert!(!peer_allowed(None, 1000));
+    }
+
+    /// Oracle: the socket's directory must belong to the uid that owns
+    /// the socket just made. A real foreign-owned directory needs a
+    /// privileged test, so the comparison is tested directly.
+    #[test]
+    fn only_the_agents_own_uid_may_own_the_socket_directory() {
+        assert!(dir_owner_allowed(1000, 1000));
+        assert!(!dir_owner_allowed(1001, 1000));
+        assert!(!dir_owner_allowed(0, 1000), "not even root");
     }
 
     /// A path of `SUN_PATH_MAX - 1` octets binds, and one of

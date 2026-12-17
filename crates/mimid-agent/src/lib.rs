@@ -312,6 +312,10 @@
 #[cfg(test)]
 extern crate self as mimid_agent;
 
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+pub(crate) mod test_common;
+
 pub mod acme;
 pub mod app_password;
 pub mod cli;

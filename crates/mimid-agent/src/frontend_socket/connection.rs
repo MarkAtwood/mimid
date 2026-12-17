@@ -1091,6 +1091,10 @@ async fn dispatch(ctx: &Arc<Ctx>, tasks: &mut RequestTasks, request: Request) ->
 }
 
 #[cfg(test)]
+#[path = "uid_tests.rs"]
+mod uid_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mimid_frontend::Op;
