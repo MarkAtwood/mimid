@@ -183,6 +183,23 @@ struct ScramSessions {
     next: u64,
 }
 
+impl ScramSessions {
+    /// Drops exchanges whose [`flow::SCRAM_SESSION_LIFETIME`] has passed
+    /// at `now`.
+    fn retain_live(&mut self, now: Instant) {
+        self.open.retain(|_, session| {
+            now.duration_since(session.started) < flow::SCRAM_SESSION_LIFETIME
+        });
+    }
+
+    /// Takes exchange `session` if it is still live at `now`.
+    fn take_live(&mut self, session: u64, now: Instant) -> Option<ScramSession> {
+        self.open
+            .remove(&session)
+            .filter(|session| now.duration_since(session.started) < flow::SCRAM_SESSION_LIFETIME)
+    }
+}
+
 /// What a connection's requests share once its hello has passed.
 pub(super) struct Ctx {
     pub(super) shared: Arc<Shared>,
@@ -1273,9 +1290,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             let source = source_of(ctx.source, source.as_deref())?;
             let session = {
                 let mut scram = lock(&ctx.scram);
-                scram
-                    .open
-                    .retain(|_, s| s.started.elapsed() < flow::SCRAM_SESSION_LIFETIME);
+                scram.retain_live(Instant::now());
                 if scram.open.len() >= flow::MAX_SCRAM_SESSIONS {
                     return Err(refused(
                         ErrorCode::RateLimited,
@@ -1313,9 +1328,8 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             session,
             client_final,
         } => {
-            let open = lock(&ctx.scram).open.remove(&session);
-            let Some(open) = open.filter(|s| s.started.elapsed() < flow::SCRAM_SESSION_LIFETIME)
-            else {
+            let open = lock(&ctx.scram).take_live(session, Instant::now());
+            let Some(open) = open else {
                 return Err(not_found("SCRAM exchange"));
             };
             match ctx
@@ -1977,5 +1991,105 @@ mod tests {
         assert_eq!(lines.len(), 1, "only the failure is logged: {log}");
         assert_eq!(lines[0]["event"], "agent_blob_store_failed", "{log}");
         assert_eq!(lines[0]["fields"]["operation"], "BlobInfo", "{log}");
+    }
+
+    /// Four SCRAM exchanges may be open on one connection; a fifth is
+    /// rate limited. Open exchanges stop counting, and an exchange can
+    /// no longer be finished, once their minute has passed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scram_exchanges_are_capped_and_expire() {
+        use super::{Ctx, answer, lock};
+        use crate::Config;
+        use crate::frontend_socket::Shared;
+        use crate::test_common as common;
+        use common::{ALICE, Running, config_toml, server};
+        use mimid_frontend::result::{AnswerResult, ScramChallenge};
+        use mimid_frontend::{ErrorCode, Op, VERSION};
+        use std::time::{Duration, Instant};
+        use tokio::sync::{mpsc, watch};
+
+        async fn start(ctx: &Ctx, nonce: u64) -> super::Reply {
+            answer(
+                ctx,
+                Op::ScramStart {
+                    client_first: format!("n,,n=alice,r=nonce-{nonce}").into_bytes(),
+                    source: None,
+                },
+            )
+            .await
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = Config::parse(&config_toml(&server, ALICE, dir.path(), "never", "")).unwrap();
+        let running = Running::start(&config).await;
+        let shared = Shared::new(Arc::clone(running.credentials.logins()));
+        shared.add_user(Arc::clone(&running.store), Arc::clone(&running.credentials));
+        let login = shared
+            .logins
+            .check_hello(running.token().as_bytes())
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let (_closed_tx, closed) = watch::channel(false);
+        let (_stop_tx, stop) = watch::channel(false);
+        let (_user_stopped_tx, user_stopped) = watch::channel(false);
+        let ctx = Ctx::new(
+            Arc::clone(&shared),
+            (Arc::clone(&running.store), Arc::clone(&running.credentials)),
+            tx,
+            login,
+            "test".to_owned(),
+            "one".to_owned(),
+            "127.0.0.1".parse().unwrap(),
+            VERSION,
+            closed,
+            stop,
+            user_stopped,
+        );
+
+        let mut nonce = 0;
+        for _ in 0..4 {
+            assert!(start(&ctx, nonce).await.is_ok());
+            nonce += 1;
+        }
+        let limited = start(&ctx, nonce).await.unwrap_err();
+        assert_eq!(limited.code, ErrorCode::RateLimited);
+        nonce += 1;
+
+        // At 59 s the four exchanges are live; at 61 s none is.
+        let now = Instant::now();
+        {
+            let mut scram = lock(&ctx.scram);
+            for session in scram.open.values_mut() {
+                session.started = now - Duration::from_secs(59);
+            }
+            scram.retain_live(now);
+            assert_eq!(scram.open.len(), 4);
+            for session in scram.open.values_mut() {
+                session.started = now - Duration::from_secs(61);
+            }
+            scram.retain_live(now);
+            assert!(scram.open.is_empty());
+        }
+
+        // The same boundary for finishing an exchange.
+        let challenge = start(&ctx, nonce).await.unwrap().unwrap();
+        let challenge = ScramChallenge::from_payload(challenge).unwrap();
+        {
+            let mut scram = lock(&ctx.scram);
+            let mut session = scram.open.remove(&challenge.session).unwrap();
+            session.started = now - Duration::from_secs(59);
+            scram.open.insert(challenge.session, session);
+            let mut session = scram
+                .take_live(challenge.session, now)
+                .expect("an exchange 59 s old is live");
+            session.started = now - Duration::from_secs(61);
+            scram.open.insert(challenge.session, session);
+            assert!(
+                scram.take_live(challenge.session, now).is_none(),
+                "an exchange 61 s old is past its lifetime"
+            );
+        }
+        running.stop().await;
     }
 }

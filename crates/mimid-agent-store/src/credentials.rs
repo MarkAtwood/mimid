@@ -838,6 +838,11 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; KEY_LEN] {
 /// so a revoked row ends by one of those or by its count (bead
 /// mimid-hehk.293). Walks the user's rows only (`credentials_user_id`).
 fn purge_revoked(connection: &Connection, user: UserId) -> rusqlite::Result<usize> {
+    purge_revoked_at(connection, user, now_ms())
+}
+
+/// [`purge_revoked`] with the clock given, for a test of its cutoff.
+fn purge_revoked_at(connection: &Connection, user: UserId, at_ms: u64) -> rusqlite::Result<usize> {
     connection.execute(
         "DELETE FROM credentials
          WHERE user_id = ?1 AND revoked_at IS NOT NULL
@@ -847,7 +852,7 @@ fn purge_revoked(connection: &Connection, user: UserId) -> rusqlite::Result<usiz
                               ORDER BY revoked_at DESC, id DESC LIMIT ?3))",
         params![
             user,
-            to_i64(now_ms().saturating_sub(REVOKED_KEPT_MS)),
+            to_i64(at_ms.saturating_sub(REVOKED_KEPT_MS)),
             to_i64(MAX_REVOKED as u64)
         ],
     )
@@ -1675,7 +1680,15 @@ impl Logins {
         if id.0 < 0 {
             return;
         }
-        let now = now_ms();
+        self.note_used_at(id, by, now_ms());
+    }
+
+    /// [`Logins::note_used`] with the clock given, for a test of its
+    /// once-a-minute boundary.
+    fn note_used_at(&self, id: CredentialId, by: &str, now: u64) {
+        if id.0 < 0 {
+            return;
+        }
         {
             let mut written = lock(&self.last_written);
             if written
@@ -3085,6 +3098,25 @@ mod tests {
         assert!(listed[0].last_used_at.is_some());
     }
 
+    /// The one-minute limit is not a once-per-run limit: a use at the
+    /// boundary is written, while one a millisecond before it is not.
+    #[test]
+    fn last_use_is_written_again_at_the_minute_boundary() {
+        let (_dir, credentials) = open();
+        let (info, _) = now(credentials.add("phone", "cli")).unwrap();
+        let logins = credentials.logins();
+        let first = 1_000_000;
+        logins.note_used_at(info.id, "first", first);
+        logins.note_used_at(info.id, "too soon", first + 60_000 - 1);
+        let listed = credentials.list();
+        assert_eq!(listed[0].last_used_by.as_deref(), Some("first"));
+        assert_eq!(listed[0].last_used_at, Some(first));
+        logins.note_used_at(info.id, "at the boundary", first + 60_000);
+        let listed = credentials.list();
+        assert_eq!(listed[0].last_used_by.as_deref(), Some("at the boundary"));
+        assert_eq!(listed[0].last_used_at, Some(first + 60_000));
+    }
+
     /// §7.2 (bead mimid-hehk.186): each credential's first login of the
     /// run, counted across every front end of one `Logins`, and only
     /// that one.
@@ -3226,6 +3258,45 @@ mod tests {
             .execute("UPDATE credentials SET revoked_at = 1", [])
             .unwrap();
         assert!(open_at(&path).list().is_empty());
+    }
+
+    /// The retention cutoff is strict: a row exactly 30 days old stays,
+    /// one a minute older goes, and one a minute newer stays too.
+    #[test]
+    fn revoked_rows_are_purged_only_past_thirty_days() {
+        let thirty_days_ms = 30 * 24 * 60 * 60 * 1000;
+        let at_now = 2 * thirty_days_ms;
+        let (dir, credentials) = open();
+        for name in ["expired", "edge", "inside"] {
+            now(credentials.add(name, "cli")).unwrap();
+            now(credentials.revoke(name, "cli")).unwrap();
+        }
+        let connection = Connection::open(dir.path().join("state/mimid.sqlite")).unwrap();
+        for (name, at) in [
+            ("expired", at_now - thirty_days_ms - 60_000),
+            ("edge", at_now - thirty_days_ms),
+            ("inside", at_now - thirty_days_ms + 60_000),
+        ] {
+            connection
+                .execute(
+                    "UPDATE credentials SET revoked_at = ?1 WHERE name = ?2",
+                    params![to_i64(at), name],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            purge_revoked_at(&connection, credentials.tenant().user_id(), at_now).unwrap(),
+            1
+        );
+        let mut statement = connection
+            .prepare("SELECT name FROM credentials WHERE revoked_at IS NOT NULL ORDER BY name")
+            .unwrap();
+        let names: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, ["edge", "inside"]);
     }
 
     /// Bead mimid-hehk.293: an expired revoked row goes at the user's next

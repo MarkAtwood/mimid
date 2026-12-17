@@ -667,6 +667,88 @@ mod tests {
         assert_eq!(limiter.reserve(ip, Some("alice")).delay(), Duration::ZERO);
     }
 
+    /// The count in a window is still there at its far edge and starts
+    /// again only once the window has passed.
+    #[test]
+    fn a_failure_count_expires_only_past_the_window() {
+        let window = Duration::from_secs(10 * 60);
+        let start = Instant::now();
+        let key = Source::of("192.0.2.1".parse().unwrap());
+        let mut map = HashMap::new();
+        assert_eq!(count(&mut map, &key, MAX_SOURCES, start), 1);
+        assert_eq!(
+            count(
+                &mut map,
+                &key,
+                MAX_SOURCES,
+                start + window - Duration::from_millis(1)
+            ),
+            2
+        );
+        assert_eq!(
+            count(&mut map, &key, MAX_SOURCES, start + window),
+            3,
+            "an entry exactly one window old is still counted"
+        );
+        assert_eq!(count_in(&map, &key, start + window), 3);
+        assert_eq!(
+            count(
+                &mut map,
+                &key,
+                MAX_SOURCES,
+                start + window + Duration::from_millis(1)
+            ),
+            1,
+            "past the window the count starts again"
+        );
+        assert_eq!(
+            count_in(&map, &key, start + window + Duration::from_millis(1)),
+            1
+        );
+    }
+
+    /// At either cap a new key makes room by dropping the oldest window;
+    /// a key already tracked does not.
+    #[test]
+    fn full_failure_maps_evict_the_oldest_window() {
+        const CAP: usize = 4096;
+        assert_eq!(MAX_SOURCES, CAP);
+        assert_eq!(MAX_NAMES, CAP);
+        for cap in [MAX_SOURCES, MAX_NAMES] {
+            let start = Instant::now();
+            let mut map = HashMap::new();
+            for i in 0..cap {
+                count(
+                    &mut map,
+                    &i,
+                    cap,
+                    start + Duration::from_millis(u64::try_from(i).unwrap()),
+                );
+            }
+            assert_eq!(map.len(), cap);
+            let existing = cap - 1;
+            count(
+                &mut map,
+                &existing,
+                cap,
+                start + Duration::from_millis(u64::try_from(cap).unwrap()),
+            );
+            assert!(map.contains_key(&0), "a key already tracked is not new");
+            assert_eq!(map.len(), cap);
+            let added = cap;
+            count(
+                &mut map,
+                &added,
+                cap,
+                start + Duration::from_millis(u64::try_from(cap).unwrap() + 1),
+            );
+            assert_eq!(map.len(), cap);
+            assert!(!map.contains_key(&0), "the oldest window is evicted first");
+            assert!(map.contains_key(&existing));
+            assert!(map.contains_key(&added));
+        }
+    }
+
     #[test]
     fn loopback_gets_twenty_and_ipv6_counts_per_slash_64() {
         let limiter = Limiter::new();

@@ -1387,6 +1387,56 @@ mod tests {
         Arc::new(crate::lobby::Routes::new(lobby, Vec::new()))
     }
 
+    /// A connection that sends nothing still has a login deadline: a
+    /// millisecond before 30 s it holds its place, and at 30 s the
+    /// registration timeout closes it and releases the place.
+    #[test]
+    fn a_silent_connection_is_closed_at_the_login_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opened before the runtime: the write gate wants no async thread
+        // without a turn.
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let limiter = Arc::clone(logins.limiter());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+            // Later than LOGIN_WITHIN, so the login timer is the 30 s one.
+            options.ping_after = Duration::from_secs(3600);
+            options.pong_within = Duration::from_secs(3600);
+            let routes = test_routes(&options, logins);
+            let (mut client, server) = tokio::io::duplex(4096);
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            let peer = "127.0.0.1:6697".parse().unwrap();
+            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(30) - Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+            assert_eq!(limiter.unauthenticated(), 1);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let mut received = String::new();
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_string(&mut received))
+                .await
+                .expect("the registration timeout did not close the connection")
+                .unwrap();
+            assert!(
+                received.contains("Registration timeout"),
+                "no registration timeout: {received:?}"
+            );
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("the connection did not finish after its timeout")
+                .unwrap();
+            assert_eq!(limiter.unauthenticated(), 0);
+        });
+    }
+
     /// Bead mimid-hehk.194: a credential revoked while registration is
     /// held back gets no burst, and a live one gets only the burst. The
     /// handoff is the whole ordering; a log as the session shows which

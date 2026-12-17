@@ -1190,4 +1190,63 @@ mod tests {
         assert_eq!(seen, [(7, "Ping"), (9, "Service")]);
         assert!(tasks.join_next().await.is_none());
     }
+
+    /// A network front end that sends no hello holds an unauthenticated
+    /// place until `HELLO_TIMEOUT`: a millisecond before 10 s it is
+    /// still there, and at 10 s the connection is closed unanswered.
+    #[test]
+    fn a_silent_front_end_is_closed_at_the_hello_timeout() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        use tokio::sync::watch;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Opened before the runtime: the write gate wants no async thread
+        // without a turn.
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let limiter = Arc::clone(logins.limiter());
+        let shared = crate::frontend_socket::Shared::new(logins);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (client, server) = tokio::io::duplex(4096);
+            let (server_read, server_write) = tokio::io::split(server);
+            let (mut client_read, _client_write) = tokio::io::split(client);
+            let (_stop, stopped) = watch::channel(false);
+            let peer = Peer::Tcp("192.0.2.1:5000".parse().unwrap());
+            let task = tokio::spawn(admit(
+                Input::stream(server_read),
+                Output::stream(server_write),
+                peer,
+                Arc::clone(&shared),
+                stopped,
+            ));
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(10) - Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+            assert_eq!(limiter.unauthenticated(), 1);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            let mut received = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                client_read.read_to_end(&mut received),
+            )
+            .await
+            .expect("the hello timeout did not close the connection")
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("the connection did not finish after its timeout")
+                .unwrap();
+            assert!(received.is_empty(), "an unanswered hello got a reply");
+            assert_eq!(limiter.unauthenticated(), 0);
+        });
+    }
 }
