@@ -499,6 +499,16 @@ impl Unregistered {
     /// the name its PASS carried, not a later SASL attempt's
     /// (bead mimid-hehk.162).
     async fn login_failed_named(&mut self, mechanism: &str, reason: &str, name: Option<&str>) {
+        // While the agent cannot be reached no credential check can be
+        // made, so a failure that would otherwise be read as a verdict
+        // on the credential is the agent's absence instead (decision
+        // mimid-1wgh.301). It still counts below, exactly as before.
+        let reason =
+            if self.lobby.agent_is_down() && matches!(reason, "no-such-credential" | "bad-proof") {
+                "agent-unreachable"
+            } else {
+                reason
+            };
         let failure = self
             .lobby
             .credentials
@@ -1294,6 +1304,120 @@ mod tests {
             "counted once, not once at registration and again at close"
         );
         assert_eq!(events.0.load(Ordering::SeqCst), 1, "logged once");
+    }
+
+    /// A login the agent could not check is not a wrong credential (bead
+    /// mimid-hehk.193): its event says `agent-unreachable`, and the
+    /// failure still counts against the source and name exactly as
+    /// before (decision mimid-1wgh.301). A wrong credential, with the
+    /// agent there, is still `no-such-credential`.
+    #[test]
+    fn a_login_the_agent_cannot_check_is_not_a_wrong_credential() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        fn failures(lines: &[serde_json::Value]) -> Vec<(&str, &str)> {
+            lines
+                .iter()
+                .filter(|line| line["event"] == "agent_login_failed")
+                .map(|line| {
+                    (
+                        line["fields"]["mechanism"].as_str().unwrap_or_default(),
+                        line["fields"]["reason"].as_str().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        }
+
+        // The agent is down: the check cannot be made.
+        let auth = Arc::new(FakeAuth::new());
+        let limiter = Arc::clone(&auth.limiter);
+        let down_auth = Arc::clone(&auth);
+        let lines = mimid_telemetry::logging::testing::lines(|| {
+            runtime().block_on(async {
+                let (_, status) = tokio::sync::watch::channel(mimid_frontend_client::Status::Down);
+                let lobby = Arc::new(Lobby::new(
+                    &options(),
+                    Arc::clone(&down_auth) as _,
+                    Some(status),
+                ));
+                let routes = Arc::new(Routes::new(lobby, Vec::new()));
+                let place = down_auth.limiter.admit(peer().ip()).unwrap();
+                let mut pre = Unregistered::new(routes, peer(), place);
+                line(&mut pre, "PASS victim.guess").await;
+                line(&mut pre, "NICK visitor").await;
+                line(&mut pre, "USER visitor 0 * :a visitor").await;
+                assert!(pre.closing, "a failed login closes the connection");
+            });
+        });
+        assert_eq!(
+            failures(&lines),
+            [("PASS", "agent-unreachable")],
+            "{lines:?}"
+        );
+        assert_eq!(
+            name_slowed_at(&limiter, "victim"),
+            Some(10),
+            "the failure is counted as it was"
+        );
+
+        // The agent is there: a credential that does not match is still
+        // the rejection it was.
+        let auth = Arc::new(FakeAuth::new());
+        let limiter = Arc::clone(&auth.limiter);
+        let up_auth = Arc::clone(&auth);
+        let lines = mimid_telemetry::logging::testing::lines(|| {
+            runtime().block_on(async {
+                let lobby = Arc::new(Lobby::new(&options(), Arc::clone(&up_auth) as _, None));
+                let routes = Arc::new(Routes::new(lobby, Vec::new()));
+                let place = up_auth.limiter.admit(peer().ip()).unwrap();
+                let mut pre = Unregistered::new(routes, peer(), place);
+                line(&mut pre, "PASS victim.guess").await;
+                line(&mut pre, "NICK visitor").await;
+                line(&mut pre, "USER visitor 0 * :a visitor").await;
+                assert!(pre.closing, "a wrong credential closes the connection");
+            });
+        });
+        assert_eq!(
+            failures(&lines),
+            [("PASS", "no-such-credential")],
+            "{lines:?}"
+        );
+        assert_eq!(
+            name_slowed_at(&limiter, "victim"),
+            Some(10),
+            "the failure is counted as it was"
+        );
+
+        // SASL PLAIN while the agent is down is the same: the check
+        // cannot be made, and the reason is not a verdict on it.
+        let auth = Arc::new(FakeAuth::new());
+        let down_auth = Arc::clone(&auth);
+        let lines = mimid_telemetry::logging::testing::lines(|| {
+            runtime().block_on(async {
+                let (_, status) = tokio::sync::watch::channel(mimid_frontend_client::Status::Down);
+                let lobby = Arc::new(Lobby::new(
+                    &options(),
+                    Arc::clone(&down_auth) as _,
+                    Some(status),
+                ));
+                let routes = Arc::new(Routes::new(lobby, Vec::new()));
+                let place = down_auth.limiter.admit(peer().ip()).unwrap();
+                let mut pre = Unregistered::new(routes, peer(), place);
+                line(&mut pre, "AUTHENTICATE PLAIN").await;
+                use base64::Engine;
+                let payload = base64::engine::general_purpose::STANDARD.encode(b"\0victim\0guess");
+                line(&mut pre, &format!("AUTHENTICATE {payload}")).await;
+            });
+        });
+        assert_eq!(
+            failures(&lines),
+            [("SASL", "agent-unreachable")],
+            "{lines:?}"
+        );
     }
 
     /// Oracles: the capability name each of

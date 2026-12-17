@@ -414,7 +414,16 @@ impl Ctx {
 
     /// Counts a failed login of a front end's user from `source` and
     /// waits the source's delay (docs/design/frontend-auth.md §7.1).
-    async fn login_failed(&self, source: IpAddr, mechanism: &'static str, name: Option<&str>) {
+    /// `reason` is `no-such-credential` for a credential that does not
+    /// match, and `check-failed` when the check itself could not be made
+    /// (bead mimid-hehk.193).
+    async fn login_failed(
+        &self,
+        source: IpAddr,
+        mechanism: &'static str,
+        reason: &'static str,
+        name: Option<&str>,
+    ) {
         let failure = self.credentials.limiter().failed(source, name);
         if failure.slowing_starts {
             tracing::warn!(
@@ -430,11 +439,11 @@ impl Ctx {
                 front_end = %self.front_end,
                 peer = %source,
                 mechanism,
-                reason = "no-such-credential",
+                reason,
                 "login through the front-end socket failed"
             );
         } else {
-            tracing::debug!(peer = %source, mechanism, "login through the front-end socket failed");
+            tracing::debug!(peer = %source, mechanism, reason, "login through the front-end socket failed");
         }
         if !failure.delay.is_zero() {
             tokio::time::sleep(failure.delay).await;
@@ -1223,12 +1232,21 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             let logins = Arc::clone(ctx.credentials.logins());
             let name =
                 mimid_agent_store::credentials::login_name(secret.expose()).map(str::to_owned);
-            let login =
-                tokio::task::spawn_blocking(move || logins.check_plain(secret.expose(), None))
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|login| ctx.bound(login));
+            let check = super::check_credential(
+                move || {
+                    #[cfg(feature = "test-panics")]
+                    super::test_credential_check(secret.expose());
+                    logins.check_plain(secret.expose(), None)
+                },
+                &ctx.front_end,
+                source,
+                "plain",
+            )
+            .await;
+            let (login, reason) = match check {
+                Ok(login) => (login.filter(|login| ctx.bound(login)), "no-such-credential"),
+                Err(_) => (None, "check-failed"),
+            };
             match login {
                 Some(login) => {
                     ctx.note_login(&login, "plain", source);
@@ -1242,7 +1260,8 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                     ))
                 }
                 None => {
-                    ctx.login_failed(source, "plain", name.as_deref()).await;
+                    ctx.login_failed(source, "plain", reason, name.as_deref())
+                        .await;
                     Err(refused(ErrorCode::Unauthorized, "no such credential"))
                 }
             }
@@ -1326,8 +1345,13 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                     ))
                 }
                 Err(error @ (ScramError::Proof | ScramError::Nonce)) => {
-                    ctx.login_failed(open.source, "scram-sha-256", Some(open.first.username()))
-                        .await;
+                    ctx.login_failed(
+                        open.source,
+                        "scram-sha-256",
+                        "no-such-credential",
+                        Some(open.first.username()),
+                    )
+                    .await;
                     Err(refused(ErrorCode::Unauthorized, error.to_string()))
                 }
                 Err(error) => Err(refused(ErrorCode::InvalidArguments, error.to_string())),

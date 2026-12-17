@@ -25,6 +25,10 @@ name = "frontend_request_panic"
 required-features = ["test-panics"]
 
 [[test]]
+name = "frontend_login_check_panic"
+required-features = ["test-panics"]
+
+[[test]]
 name = "frontend_socket_flow"
 required-features = ["test-flow"]
 

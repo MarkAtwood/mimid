@@ -38,5 +38,7 @@ tracing.workspace = true
 ulid = "=3.0.0"
 
 [dev-dependencies]
+# The JSON log capture of the login-check test (bead mimid-hehk.193).
+mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
 # test-util: the paused clock of the timeout tests (bead mimid-hehk.189).
 tokio = { workspace = true, features = ["test-util"] }

@@ -144,6 +144,9 @@ impl Unregistered {
                             None => self.sasl_failed("bad-proof").await,
                         }
                     }
+                    Err(_) if self.lobby().agent_is_down() => {
+                        self.sasl_failed("agent-unreachable").await;
+                    }
                     Err(_) => self.sasl_failed("bad-proof").await,
                 }
             }
@@ -164,6 +167,9 @@ impl Unregistered {
                 let message = exchange.message().as_bytes().to_vec();
                 self.sasl = Sasl::ScramFinal(Box::new(exchange), String::new());
                 self.send_payload(&message);
+            }
+            Err(_) if self.lobby().agent_is_down() => {
+                self.sasl_failed("agent-unreachable").await;
             }
             Err(_) => self.sasl_failed("malformed").await,
         }

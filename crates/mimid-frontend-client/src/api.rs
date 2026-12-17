@@ -146,7 +146,7 @@ impl Client {
             },
             Err(RemoteError::Refused { code, .. }) if code == "unauthorized" => None,
             Err(error) => {
-                tracing::info!(
+                tracing::warn!(
                     name: "frontend_client_login_unchecked",
                     error = &error as &dyn std::error::Error,
                     "a login could not be checked at the agent"

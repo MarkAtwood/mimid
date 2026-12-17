@@ -798,14 +798,27 @@ async fn hello(
     let logins = Arc::clone(&shared.logins);
     let presented = hello.credential.clone();
     let tenant = store.tenant().clone();
-    let login = tokio::task::spawn_blocking(move || logins.check_hello(presented.expose()))
-        .await
-        .ok()
-        .flatten()
-        .filter(|login| login.is_operator() || login.tenant() == Some(&tenant));
+    let check = super::check_credential(
+        move || {
+            #[cfg(feature = "test-panics")]
+            super::test_credential_check(presented.expose());
+            logins.check_hello(presented.expose())
+        },
+        peer.transport(),
+        peer.source(),
+        "hello",
+    )
+    .await;
+    let (login, failure_reason) = match check {
+        Ok(login) => (
+            login.filter(|login| login.is_operator() || login.tenant() == Some(&tenant)),
+            "no-such-credential",
+        ),
+        Err(_) => (None, "check-failed"),
+    };
     let Some(login) = login else {
         let name = mimid_agent_store::credentials::login_name(hello.credential.expose());
-        hello_failed(shared, peer, "no-such-credential", name).await;
+        hello_failed(shared, peer, failure_reason, name).await;
         send(
             tx,
             error(None, ErrorCode::Unauthorized, "no such credential"),

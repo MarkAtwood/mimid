@@ -1178,7 +1178,9 @@ Following AGENTS.md's "secrets never reach logs":
 | The operator's users endpoint called (`/mimid/users/...`) | INFO, `agent_login`, each call | front end `operator`, method, operation (the path), credential name, peer address |
 | Login refused after its credential checked out, because the front end no longer serves its user (IRC) | as a failed login, reason `user-not-served`; no `agent_login` | front end, mechanism, peer address |
 | A JMAP request authenticated from the Bearer cache | TRACE (`bearer credential from the cache`) | credential name |
-| Login failed | INFO for the first failure from a source in 10 minutes, then DEBUG | front end, mechanism, peer address, reason (`no-such-credential`, `bad-proof`, `username-mismatch` for XMPP, `revoked`) |
+| Login failed | INFO for the first failure from a source in 10 minutes, then DEBUG | front end, mechanism, peer address, reason (`no-such-credential`, `check-failed`, `bad-proof`, `username-mismatch` for XMPP, `revoked`; IRC out of process while the agent is unreachable: `agent-unreachable`) |
+| A credential check could not be made: its blocking task ended abnormally | ERROR `agent_login_check_failed`, with the error and its source chain; the failed login's reason is `check-failed` | front end, mechanism, peer address |
+| IRC out of process while the agent cannot be reached | as a failed login, reason `agent-unreachable`; no `agent_login` | front end, mechanism, peer address |
 | A source starts being slowed | WARN | peer address, failures counted |
 | A name starts being slowed (as built, bead mimid-vc8m.5) | WARN | none: the name is a username, never logged |
 | Credential added, revoked, token replaced | INFO | name, by which credential and front end |

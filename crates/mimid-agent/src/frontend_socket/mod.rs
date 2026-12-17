@@ -219,6 +219,47 @@ pub const SUN_PATH_MAX: usize = 108;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub const SUN_PATH_MAX: usize = 104;
 
+/// Runs a credential check on the blocking pool, where a miss costs one
+/// PBKDF2 derivation. A check that cannot be made is a failure of the
+/// authentication system, not a credential that does not match: its
+/// `JoinError` is logged at ERROR with its source chain, and the caller
+/// keeps it apart from a `None` answer (bead mimid-hehk.193).
+pub(crate) async fn check_credential<T>(
+    check: impl FnOnce() -> T + Send + 'static,
+    front_end: &str,
+    peer: std::net::IpAddr,
+    mechanism: &'static str,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(check).await {
+        Ok(answer) => Ok(answer),
+        Err(error) => {
+            tracing::error!(
+                name: "agent_login_check_failed",
+                front_end,
+                peer = %peer,
+                mechanism,
+                error = &error as &dyn std::error::Error,
+                "the credential check failed"
+            );
+            Err(error)
+        }
+    }
+}
+
+/// Tests only: panics in the blocking task of a credential check given
+/// this exact credential, so a failure of the check itself can be driven
+/// apart from a wrong credential (bead mimid-hehk.193). Never compiled
+/// into a build that ships.
+#[cfg(feature = "test-panics")]
+pub(crate) fn test_credential_check(presented: &[u8]) {
+    if presented == b"mimid-test-only: panic" {
+        panic!("a test-only credential check panicked");
+    }
+}
+
 /// The name the socket is bound at before it is made 0600 and renamed to
 /// [`flow::SOCKET_NAME`]: shorter than that name, so a path that fits
 /// fits here too. INVENTED, NOT FROM SPEC (decision mimid-1wgh.273). A
