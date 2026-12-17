@@ -1009,6 +1009,7 @@ fn every_op() -> Vec<Op> {
         },
         Op::BlobPut {
             upload: Some(3),
+            size: None,
             data: vec![1, 2, 3],
             last: false,
         },

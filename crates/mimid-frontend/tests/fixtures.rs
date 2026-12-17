@@ -198,6 +198,7 @@ fn blob_put() {
             10,
             Op::BlobPut {
                 upload: None,
+                size: None,
                 data: vec![0, 1, 2],
                 last: true,
             },

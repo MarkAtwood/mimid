@@ -418,6 +418,7 @@ History = {t: "History", room: key, ? (message: key // time: uint),
 AttachmentLink = {t: "AttachmentLink", message: key, blobId: key,
                   lifetime: uint, req}             ; seconds
 BlobPut = {t: "BlobPut", ? upload: uint,           ; absent on the first chunk
+           ? size: uint,                            ; total octets, on the first chunk
            data: bstr .size (0..262144),           ; BLOB_CHUNK_LEN
            last: bool, req}
 BlobGet = {t: "BlobGet", blobId: key, offset: uint, req}
@@ -437,6 +438,15 @@ CredentialActive = {t: "CredentialActive", credential: int, req}
 
 The request `PeerIdentify` and the result `PeerName` were removed before
 any release (decision mimid-1wgh.384).
+
+A `BlobPut` that starts an upload may declare its total `size`. The
+agent uses it to set the upload's idle bound: `SCRAM_SESSION_LIFETIME`
+plus the size at a 64 KiB/s floor rate, so a larger upload has longer
+between chunks before it is abandoned (bead mimid-hehk.288). An upload
+that declares no size is given the bound of the largest blob. The field
+is optional so that a front end of either version may send it; an
+agent that does not know it keeps the upload until the connection ends,
+as before. A continuation may repeat it, and the agent ignores it.
 
 ; The user's actions, one per mimid_agent_store::Store method. A request
 ; that makes a record names its key, which the front end makes (a ULID,
@@ -760,7 +770,11 @@ logged (decision mimid-1wgh.275 item 4, as Mark changed it on
 mimid-wmdj.1.13); an answer's `record` holds an image only, so there it
 is still left out, and its `Changed` carries the stub.
 A request that names the user's self room, or a record of it,
-is `notFound` like an unknown key (decision mimid-1wgh.276). `Login`
+is `notFound` like an unknown key (decision mimid-1wgh.276). An open
+`BlobPut` is dropped by the request loop when its idle deadline passes,
+and every upload still open is dropped when the connection ends, so an
+abandoned upload holds its bytes for at most that deadline rather than
+for the connection's life (bead mimid-hehk.288). `Login`
 and the SCRAM steps are checked by the credential table with the
 front end's `source` given to the limiter; the credentials a
 connection was told of (the hello's, those `Login` and `ScramFinish`

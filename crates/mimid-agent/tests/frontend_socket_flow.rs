@@ -384,6 +384,7 @@ async fn a_front_end_that_does_not_read_is_bounded_and_then_resumes() {
     let beyond = fe
         .request(Op::BlobPut {
             upload: None,
+            size: None,
             data: b"past the bound".to_vec(),
             last: true,
         })

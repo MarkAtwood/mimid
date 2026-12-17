@@ -141,7 +141,12 @@
 //! - `BlobGet` reads the whole blob for each chunk, and a `BlobPut` is
 //!   held in memory until its last chunk, at most
 //!   [`crate::MAX_SIZE_UPLOAD`] octets in [`crate::MAX_CONCURRENT_UPLOAD`]
-//!   uploads per connection.
+//!   uploads per connection. An open upload expires after an idle time
+//!   computed from its declared `size` and a 64 KiB/s floor rate, with
+//!   the largest blob's bound when it declares none; each non-empty
+//!   chunk re-arms that time. The connection's request loop drops an
+//!   expired upload's bytes then, and drops every upload still open
+//!   when the connection ends (bead mimid-hehk.288).
 //! - A front end's store actions are not cancelled when its connection
 //!   closes: one already handed to the store runs to its end, on a task
 //!   of its own, holding a guard that a user's stop waits for. The stop

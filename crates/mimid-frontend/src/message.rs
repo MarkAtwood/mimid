@@ -300,6 +300,10 @@ pub enum Op {
         /// The upload this continues, from the answer to the chunk
         /// before; absent for the first.
         upload: Option<u64>,
+        /// The total octets of the upload, on its first chunk; absent
+        /// when the front end declares no size. The agent then allows
+        /// for the largest blob (bead mimid-hehk.288).
+        size: Option<u64>,
         /// At most [`BLOB_CHUNK_LEN`] octets.
         data: Vec<u8>,
         /// Whether this is the last chunk.
@@ -815,6 +819,7 @@ impl Op {
             },
             "BlobPut" => {
                 let upload = f.opt_uint("upload")?;
+                let size = f.opt_uint("size")?;
                 let data = f.bytes("data")?;
                 if data.len() > BLOB_CHUNK_LEN {
                     return Err(DecodeError::BadLength {
@@ -824,6 +829,7 @@ impl Op {
                 }
                 Self::BlobPut {
                     upload,
+                    size,
                     data,
                     last: f.bool("last")?,
                 }
@@ -1056,8 +1062,14 @@ impl Op {
                     .text("blobId", blob_id)
                     .uint("lifetime", *lifetime);
             }
-            Self::BlobPut { upload, data, last } => {
+            Self::BlobPut {
+                upload,
+                size,
+                data,
+                last,
+            } => {
                 w.opt_uint("upload", *upload)
+                    .opt_uint("size", *size)
                     .bytes("data", data)
                     .bool("last", *last);
             }

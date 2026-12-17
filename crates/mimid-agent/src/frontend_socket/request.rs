@@ -20,6 +20,13 @@
 //!
 //! A request naming a room no front end is shown (the user's self room),
 //! or a record of one, is answered `notFound` as an unknown key is.
+//!
+//! A `BlobPut` that starts an upload may declare its total `size`. The
+//! upload's idle deadline is then [`flow::SCRAM_SESSION_LIFETIME`] plus
+//! that size at [`UPLOAD_FLOOR_RATE`], or the same for
+//! [`crate::MAX_SIZE_UPLOAD`] when it declares none. The connection's
+//! request loop drops an upload at that deadline, and each non-empty
+//! chunk moves it (bead mimid-hehk.288).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -51,7 +58,8 @@ use mimid_frontend::{
     ErrorMessage, Loaded, MAX_FRAME_LEN, MAX_KEY_LEN, Op, Payload, Record, RecordEntry,
     RecordImage, RecordStub, RecordType, Records, Role, SignalKind, TooOld, Topic, flow,
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::time::Instant as TokioInstant;
 
 use super::{OutMessage, Shared, out_message};
 use crate::http::stopped;
@@ -163,11 +171,93 @@ fn action_refused(error: &ActionError) -> Refused {
     }
 }
 
-/// A blob upload in progress (`BlobPut` not `last`).
+/// How fast an open upload is allowed to make progress, in octets per
+/// second: its idle time is [`flow::SCRAM_SESSION_LIFETIME`] plus its
+/// declared size at this rate. An upload that declares no size gets the
+/// time for the largest blob. INVENTED, NOT FROM SPEC (bead
+/// mimid-hehk.288).
+pub(super) const UPLOAD_FLOOR_RATE: u64 = 64 * 1024;
+
+/// An open upload's idle bound: time for its declared size at
+/// [`UPLOAD_FLOOR_RATE`], on top of the time a SCRAM exchange has.
+pub(super) fn upload_idle_lifetime(declared: Option<u64>) -> Duration {
+    let most = u64::try_from(crate::MAX_SIZE_UPLOAD).unwrap_or(u64::MAX);
+    let size = declared.unwrap_or(most).min(most);
+    flow::SCRAM_SESSION_LIFETIME + Duration::from_secs(size.div_ceil(UPLOAD_FLOOR_RATE))
+}
+
+/// One open upload: its bytes, and when it expires if no more arrive.
+#[derive(Debug)]
+struct OpenUpload {
+    content: Vec<u8>,
+    idle: Duration,
+    expires_at: TokioInstant,
+}
+
+impl OpenUpload {
+    fn new(declared: Option<u64>, now: TokioInstant) -> Self {
+        let idle = upload_idle_lifetime(declared);
+        Self {
+            content: Vec::new(),
+            idle,
+            expires_at: now + idle,
+        }
+    }
+
+    /// A non-empty chunk arrived: the upload is not idle.
+    fn touch(&mut self, now: TokioInstant) {
+        self.expires_at = now + self.idle;
+    }
+}
+
+/// The blob uploads open on one connection (`BlobPut` not `last`).
 #[derive(Debug, Default)]
 struct Uploads {
-    open: HashMap<u64, Vec<u8>>,
+    open: HashMap<u64, OpenUpload>,
     next: u64,
+}
+
+impl Uploads {
+    /// Starts upload `number`, its idle bound from `declared` (or the
+    /// largest blob when there is none).
+    fn insert(&mut self, number: u64, declared: Option<u64>, now: TokioInstant) {
+        self.open.insert(number, OpenUpload::new(declared, now));
+    }
+
+    /// Drops uploads idle at `now`; returns how many and how many octets
+    /// of their content they held.
+    fn expire(&mut self, now: TokioInstant) -> (usize, usize) {
+        let mut uploads = 0;
+        let mut octets = 0;
+        self.open.retain(|_, upload| {
+            let live = upload.expires_at > now;
+            if !live {
+                uploads += 1;
+                octets += upload.content.len();
+            }
+            live
+        });
+        (uploads, octets)
+    }
+
+    /// The upload `number` if it is still live at `now`, removing it if
+    /// its idle deadline has passed.
+    fn live_mut(&mut self, number: u64, now: TokioInstant) -> Option<&mut OpenUpload> {
+        if self
+            .open
+            .get(&number)
+            .is_some_and(|upload| upload.expires_at <= now)
+        {
+            self.open.remove(&number);
+            return None;
+        }
+        self.open.get_mut(&number)
+    }
+
+    /// When the first upload expires, if any is open.
+    fn next_expiry(&self) -> Option<TokioInstant> {
+        self.open.values().map(|upload| upload.expires_at).min()
+    }
 }
 
 /// A SCRAM exchange between `ScramStart` and `ScramFinish`.
@@ -242,6 +332,14 @@ pub(super) struct Ctx {
     /// Whether a `Subscribe` is live.
     pub(super) subscribed: AtomicBool,
     uploads: Mutex<Uploads>,
+    /// Wakes the connection's request loop when an upload is opened,
+    /// progresses, finishes or is discarded, so it can arm the next
+    /// expiry.
+    uploads_changed: Notify,
+    /// Wakes a test waiting for the connection's timer to expire an
+    /// upload.
+    #[cfg(test)]
+    uploads_expired: Notify,
     scram: Mutex<ScramSessions>,
 }
 
@@ -287,8 +385,65 @@ impl Ctx {
             seen: Mutex::new(seen),
             subscribed: AtomicBool::new(false),
             uploads: Mutex::default(),
+            uploads_changed: Notify::new(),
+            #[cfg(test)]
+            uploads_expired: Notify::new(),
             scram: Mutex::default(),
         }
+    }
+
+    /// The first open upload's idle deadline, if one is open.
+    pub(super) fn next_upload_expiry(&self) -> Option<TokioInstant> {
+        lock(&self.uploads).next_expiry()
+    }
+
+    /// Drops every upload that has been idle past its computed deadline.
+    /// Returns how many and how many octets of content they held.
+    pub(super) fn expire_uploads(&self) -> (usize, usize) {
+        let (uploads, octets) = lock(&self.uploads).expire(TokioInstant::now());
+        if uploads > 0 {
+            tracing::debug!(
+                uploads,
+                octets,
+                "open front-end blob uploads expired while idle"
+            );
+            #[cfg(test)]
+            self.uploads_expired.notify_one();
+        }
+        (uploads, octets)
+    }
+
+    /// Drops every upload still open. The connection is over, so what
+    /// they held is no longer needed, even if a store action outlives
+    /// it and keeps this `Ctx` alive.
+    pub(super) fn clear_uploads(&self) {
+        lock(&self.uploads).open.clear();
+    }
+
+    /// A change to the open uploads, for the connection's timer.
+    pub(super) fn uploads_changed(&self) -> &Notify {
+        &self.uploads_changed
+    }
+
+    /// How many uploads are open and how many octets of content they
+    /// hold, for a test.
+    #[cfg(test)]
+    pub(super) fn open_uploads(&self) -> (usize, usize) {
+        let uploads = lock(&self.uploads);
+        (
+            uploads.open.len(),
+            uploads
+                .open
+                .values()
+                .map(|upload| upload.content.len())
+                .sum(),
+        )
+    }
+
+    /// Raised when the connection's timer expires an upload, for a test.
+    #[cfg(test)]
+    pub(super) fn uploads_expired(&self) -> &Notify {
+        &self.uploads_expired
     }
 
     pub(super) async fn send(&self, message: AgentMessage) {
@@ -1183,7 +1338,12 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             )),
             None => Err(not_found("attachment")),
         },
-        Op::BlobPut { upload, data, last } => blob_put(ctx, upload, data, last).await,
+        Op::BlobPut {
+            upload,
+            size,
+            data,
+            last,
+        } => blob_put(ctx, upload, size, data, last).await,
         Op::BlobGet { blob_id, offset } => match StoreApi::blob_get(&**store, &blob_id).await {
             Ok(Some(content)) => {
                 let size = content.len() as u64;
@@ -1869,13 +2029,26 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
 }
 
 /// `BlobPut`: a chunk of an upload, kept until its last (decision
-/// mimid-1wgh.276).
-async fn blob_put(ctx: &Ctx, upload: Option<u64>, data: Vec<u8>, last: bool) -> Reply {
+/// mimid-1wgh.276), and until it has been idle past its computed
+/// deadline (bead mimid-hehk.288).
+async fn blob_put(
+    ctx: &Ctx,
+    upload: Option<u64>,
+    size: Option<u64>,
+    data: Vec<u8>,
+    last: bool,
+) -> Reply {
+    let now = TokioInstant::now();
     let content = {
         let mut uploads = lock(&ctx.uploads);
+        // A new chunk is also a chance to drop uploads whose deadline
+        // passed before the connection's timer was polled.
+        let (expired, _) = uploads.expire(now);
+        if expired > 0 {
+            ctx.uploads_changed.notify_one();
+        }
         let number = match upload {
-            Some(number) if uploads.open.contains_key(&number) => number,
-            Some(_) => return Err(not_found("upload")),
+            Some(number) => number,
             None => {
                 if uploads.open.len() >= crate::MAX_CONCURRENT_UPLOAD {
                     return Err(refused(
@@ -1885,32 +2058,45 @@ async fn blob_put(ctx: &Ctx, upload: Option<u64>, data: Vec<u8>, last: bool) -> 
                 }
                 uploads.next += 1;
                 let number = uploads.next;
-                uploads.open.insert(number, Vec::new());
+                uploads.insert(number, size, now);
                 number
             }
         };
-        let Some(content) = uploads.open.get_mut(&number) else {
+        let Some(open) = uploads.live_mut(number, now) else {
+            // An unknown upload, or an idle one the connection's timer
+            // has not reaped yet: both are notFound.
+            ctx.uploads_changed.notify_one();
             return Err(not_found("upload"));
         };
-        if content.len() + data.len() > crate::MAX_SIZE_UPLOAD {
+        if open.content.len() + data.len() > crate::MAX_SIZE_UPLOAD {
             uploads.open.remove(&number);
+            ctx.uploads_changed.notify_one();
             return Err(refused(
                 ErrorCode::TooLarge,
                 format!("a blob is at most {} octets", crate::MAX_SIZE_UPLOAD),
             ));
         }
-        content.extend_from_slice(&data);
-        if !last {
-            return Ok(Some(
-                BlobUpload {
-                    upload: number,
-                    extra: Vec::new(),
-                }
-                .to_payload(),
-            ));
+        // Empty chunks are not progress: they must not keep an
+        // abandoned upload's bytes alive (bead mimid-hehk.288).
+        if !data.is_empty() {
+            open.content.extend_from_slice(&data);
+            open.touch(now);
         }
-        uploads.open.remove(&number).unwrap_or_default()
+        if !last {
+            let reply = BlobUpload {
+                upload: number,
+                extra: Vec::new(),
+            }
+            .to_payload();
+            ctx.uploads_changed.notify_one();
+            return Ok(Some(reply));
+        }
+        let Some(open) = uploads.open.remove(&number) else {
+            return Err(not_found("upload"));
+        };
+        open.content
     };
+    ctx.uploads_changed.notify_one();
     match StoreApi::blob_put(&*ctx.store, &content).await {
         Ok(info) => Ok(Some(
             BlobInfo {
@@ -2091,5 +2277,78 @@ mod tests {
             );
         }
         running.stop().await;
+    }
+
+    /// An upload's idle bound is not a flat constant: it grows with the
+    /// declared size, and an undeclared size gets the largest bound.
+    #[test]
+    fn an_uploads_idle_bound_is_computed_from_its_declared_size() {
+        use super::{UPLOAD_FLOOR_RATE, upload_idle_lifetime};
+        use mimid_frontend::flow;
+        use std::time::Duration;
+
+        let base = flow::SCRAM_SESSION_LIFETIME;
+        let one_unit = upload_idle_lifetime(Some(UPLOAD_FLOOR_RATE));
+        let two_units = upload_idle_lifetime(Some(2 * UPLOAD_FLOOR_RATE));
+        assert_eq!(one_unit, base + Duration::from_secs(1));
+        assert_eq!(two_units, base + Duration::from_secs(2));
+        assert!(two_units > one_unit);
+
+        let largest = upload_idle_lifetime(None);
+        assert_eq!(
+            largest,
+            upload_idle_lifetime(Some(
+                u64::try_from(crate::MAX_SIZE_UPLOAD).unwrap_or(u64::MAX)
+            )),
+            "an undeclared size is the largest blob"
+        );
+        assert!(
+            largest > two_units,
+            "the bound grows with the declared size"
+        );
+        assert_eq!(
+            upload_idle_lifetime(Some(u64::MAX)),
+            largest,
+            "a declared size past the largest blob is capped at it"
+        );
+    }
+
+    /// An upload idle past its computed deadline is dropped with its
+    /// bytes; one that keeps receiving octets is not.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_upload_expires_and_a_progressing_one_does_not() {
+        use super::{UPLOAD_FLOOR_RATE, Uploads, upload_idle_lifetime};
+        use tokio::time::{Duration, Instant};
+
+        let mut uploads = Uploads::default();
+        let declared = 4 * UPLOAD_FLOOR_RATE;
+        let lifetime = upload_idle_lifetime(Some(declared));
+        uploads.insert(1, Some(declared), Instant::now());
+        uploads
+            .open
+            .get_mut(&1)
+            .unwrap()
+            .content
+            .extend_from_slice(&[0x5a; 32]);
+
+        // One millisecond before the deadline it is still open.
+        tokio::time::advance(lifetime - Duration::from_millis(1)).await;
+        assert_eq!(uploads.expire(Instant::now()), (0, 0));
+        assert_eq!(uploads.open[&1].content.len(), 32);
+
+        // Progress re-arms it, so the same wait again still leaves it.
+        let now = Instant::now();
+        let open = uploads.open.get_mut(&1).unwrap();
+        open.content.extend_from_slice(&[0x5a; 32]);
+        open.touch(now);
+        tokio::time::advance(lifetime - Duration::from_millis(1)).await;
+        assert_eq!(uploads.expire(Instant::now()), (0, 0));
+        assert_eq!(uploads.open[&1].content.len(), 64);
+
+        // Idle from the last progress, it is gone at the deadline, and
+        // its bytes are counted as released.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(uploads.expire(Instant::now()), (1, 64));
+        assert!(uploads.open.is_empty());
     }
 }

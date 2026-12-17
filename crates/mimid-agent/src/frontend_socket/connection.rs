@@ -552,7 +552,7 @@ pub(crate) async fn admit(
                 user_stopped_for_writer = Some(user_stopped.clone());
                 serve(
                     input,
-                    Ctx::new(
+                    Arc::new(Ctx::new(
                         Arc::clone(&shared),
                         user,
                         tx.clone(),
@@ -564,7 +564,7 @@ pub(crate) async fn admit(
                         closed_rx,
                         stop.clone(),
                         user_stopped.clone(),
-                    ),
+                    )),
                     stop.clone(),
                     user_stopped,
                 )
@@ -916,14 +916,20 @@ async fn hello(
 /// no request, its hello's credential is revoked, or `stop` is raised.
 async fn serve(
     mut input: Input,
-    ctx: Ctx,
+    ctx: Arc<Ctx>,
     mut stop: watch::Receiver<bool>,
     mut user_stopped: watch::Receiver<bool>,
 ) {
-    let ctx = Arc::new(ctx);
     let mut revocations = ctx.shared.logins.changes();
     let mut tasks = RequestTasks::default();
     loop {
+        // The next upload's idle deadline. An upload task says when it
+        // changes through `uploads_changed`, which wakes this loop to
+        // recompute it (bead mimid-hehk.288).
+        let next_upload = ctx.next_upload_expiry();
+        let upload_timer =
+            tokio::time::sleep_until(next_upload.unwrap_or_else(tokio::time::Instant::now));
+        tokio::pin!(upload_timer);
         tokio::select! {
             () = stopped(&mut stop) => break,
             // Bead mimid-vc8m.7.2: the daemon stopped the user.
@@ -959,6 +965,15 @@ async fn serve(
                     );
                     break;
                 }
+            }
+            _ = ctx.uploads_changed().notified() => {
+                // The loop's top reads the new earliest deadline.
+            }
+            () = &mut upload_timer, if next_upload.is_some() => {
+                // An open BlobPut sat idle past the time its declared
+                // size allows; its bytes go now, not when the
+                // connection ends (bead mimid-hehk.288).
+                ctx.expire_uploads();
             }
             // Input stops while the request tasks are at their bound
             // (bead mimid-hehk.115). A finished task may have left
@@ -1001,6 +1016,10 @@ async fn serve(
     // the connection. A store action does not: it runs to its end, on a
     // task of its own, so that a multi-step action is not cut in half.
     let mut actions = tasks.close().await;
+    // The local request tasks are gone, so nothing will touch an open
+    // upload again. Release what they held even if a store action keeps
+    // this Ctx alive (bead mimid-hehk.288).
+    ctx.clear_uploads();
     if !actions.is_empty() {
         tokio::spawn(async move {
             mimid_agent_store::runner::reap_tasks(&mut actions, "front-end action").await;
@@ -1248,5 +1267,197 @@ mod tests {
             assert!(received.is_empty(), "an unanswered hello got a reply");
             assert_eq!(limiter.unauthenticated(), 0);
         });
+    }
+
+    /// An open `BlobPut` is expired by the connection's own timer while
+    /// the connection stays open. A continuation that arrives before the
+    /// deadline re-arms it; an upload idle past it is `notFound`, and
+    /// its bytes are gone (bead mimid-hehk.288).
+    #[tokio::test]
+    async fn an_idle_upload_expires_on_the_connection_timer() {
+        use crate::Config;
+        use crate::frontend_socket::{Shared, request};
+        use crate::test_common as common;
+        use common::{ALICE, Running, config_toml, server};
+        use mimid_frontend::result::{AnswerResult, BlobUpload};
+        use mimid_frontend::{FrontEndMessage, Request};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::{mpsc, watch};
+
+        async fn send_request(client: &mut tokio::io::DuplexStream, id: u64, op: Op) {
+            let message = FrontEndMessage::Request(Request {
+                id,
+                op,
+                extra: Vec::new(),
+            });
+            client
+                .write_all(&message.to_frame().unwrap())
+                .await
+                .unwrap();
+        }
+
+        async fn next_message(rx: &mut mpsc::Receiver<OutMessage>) -> AgentMessage {
+            let out = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("the connection answers")
+                .expect("the connection is open");
+            #[cfg(feature = "test-flow")]
+            {
+                out.into_parts().0
+            }
+            #[cfg(not(feature = "test-flow"))]
+            {
+                out
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = Config::parse(&config_toml(&server, ALICE, dir.path(), "never", "")).unwrap();
+        let running = Running::start(&config).await;
+        // Pausing first would make the daemon's own database pool time
+        // out during startup; its clock is paused only once it runs.
+        tokio::time::pause();
+        let shared = Shared::new(Arc::clone(running.credentials.logins()));
+        shared.add_user(Arc::clone(&running.store), Arc::clone(&running.credentials));
+        let login = shared
+            .logins
+            .check_hello(running.token().as_bytes())
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_closed_tx, closed) = watch::channel(false);
+        let (stop_tx, stop) = watch::channel(false);
+        let (_user_stopped_tx, user_stopped) = watch::channel(false);
+        let ctx = Arc::new(Ctx::new(
+            Arc::clone(&shared),
+            (Arc::clone(&running.store), Arc::clone(&running.credentials)),
+            tx,
+            login,
+            "test".to_owned(),
+            "one".to_owned(),
+            "127.0.0.1".parse().unwrap(),
+            VERSION,
+            closed,
+            stop.clone(),
+            user_stopped.clone(),
+        ));
+        let inspect = Arc::clone(&ctx);
+        let (mut client, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, _server_write) = tokio::io::split(server_io);
+        let task = tokio::spawn(serve(Input::stream(server_read), ctx, stop, user_stopped));
+
+        let declared = 4 * request::UPLOAD_FLOOR_RATE;
+        let lifetime = request::upload_idle_lifetime(Some(declared));
+        send_request(
+            &mut client,
+            1,
+            Op::BlobPut {
+                upload: None,
+                size: Some(declared),
+                data: vec![0x5a; 1024],
+                last: false,
+            },
+        )
+        .await;
+        let payload = match next_message(&mut rx).await {
+            AgentMessage::Answer(answer) => answer.result.expect("an upload number"),
+            other => panic!("the first chunk was refused: {other:?}"),
+        };
+        let upload = BlobUpload::from_payload(payload).unwrap().upload;
+        assert_eq!(inspect.open_uploads(), (1, 1024));
+
+        // One millisecond before the deadline, a chunk arrives and
+        // re-arms the upload. At the old deadline it is still live.
+        tokio::time::advance(lifetime - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        send_request(
+            &mut client,
+            2,
+            Op::BlobPut {
+                upload: Some(upload),
+                size: None,
+                data: vec![0x5a; 1024],
+                last: false,
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_message(&mut rx).await, AgentMessage::Answer(_)),
+            "a chunk before the deadline keeps the upload"
+        );
+        assert_eq!(inspect.open_uploads(), (1, 2048));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        send_request(
+            &mut client,
+            3,
+            Op::BlobPut {
+                upload: Some(upload),
+                size: None,
+                data: Vec::new(),
+                last: false,
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_message(&mut rx).await, AgentMessage::Answer(_)),
+            "the upload survived its old deadline after progress"
+        );
+        assert_eq!(inspect.open_uploads(), (1, 2048));
+
+        // Past the deadline measured from the last non-empty chunk, the
+        // connection's timer has dropped it and released its octets.
+        let expired = inspect.uploads_expired().notified();
+        tokio::pin!(expired);
+        tokio::time::advance(lifetime).await;
+        tokio::time::timeout(Duration::from_secs(1), &mut expired)
+            .await
+            .expect("the connection's timer did not expire the idle upload");
+        assert_eq!(inspect.open_uploads(), (0, 0));
+        send_request(
+            &mut client,
+            4,
+            Op::BlobPut {
+                upload: Some(upload),
+                size: None,
+                data: vec![0x5a],
+                last: false,
+            },
+        )
+        .await;
+        match next_message(&mut rx).await {
+            AgentMessage::Error(error) => assert_eq!(error.code, ErrorCode::NotFound),
+            other => panic!("an expired upload was still open: {other:?}"),
+        }
+
+        // Closing the connection drops an upload still open, as before,
+        // even if a store action keeps its Ctx alive.
+        send_request(
+            &mut client,
+            5,
+            Op::BlobPut {
+                upload: None,
+                size: None,
+                data: vec![0x5a],
+                last: false,
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_message(&mut rx).await, AgentMessage::Answer(_)),
+            "a new upload starts"
+        );
+        assert_eq!(inspect.open_uploads(), (1, 1));
+
+        drop(client);
+        tokio::time::resume();
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the connection stops")
+            .unwrap();
+        assert_eq!(inspect.open_uploads(), (0, 0));
+        running.stop().await;
     }
 }

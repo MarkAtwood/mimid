@@ -63,6 +63,7 @@ fn ops() -> Vec<Op> {
         },
         Op::BlobPut {
             upload: Some(4),
+            size: Some(10),
             data: vec![9; 10],
             last: false,
         },

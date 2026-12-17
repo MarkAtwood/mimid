@@ -920,9 +920,15 @@ impl StoreApi for Client {
             loop {
                 let data = chunks.next().unwrap_or_default();
                 let last = chunks.peek().is_none();
+                // A first chunk that leaves the upload open declares the
+                // whole size, so the agent can bound how long it may sit
+                // idle (bead mimid-hehk.288).
+                let size = (upload.is_none() && !last)
+                    .then(|| u64::try_from(content.len()).unwrap_or(u64::MAX));
                 let payload = self
                     .request(Op::BlobPut {
                         upload,
+                        size,
                         data: data.to_vec(),
                         last,
                     })
