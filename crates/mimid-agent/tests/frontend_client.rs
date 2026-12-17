@@ -915,6 +915,67 @@ async fn the_store_api_through_the_client_is_the_stores() {
     alice.stop().await;
 }
 
+/// A blob the agent cannot read is not one it no longer keeps: the
+/// front-end client sees the agent's `serverFail` instead of `Ok(None)`
+/// (decision mimid-1wgh.276 item 2), while a missing or malformed id is
+/// still `Ok(None)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blob_read_failure_is_not_a_missing_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let seen = Arc::new(Seen::default());
+    let client = connect(&socket_path(&config), &alice.token(), &seen).await;
+
+    let put = client.blob_put(b"the blob's content").await.unwrap();
+    let id = put.id.as_str().to_owned();
+    let path = config.state_dir.join(mimid_agent::BLOBS_DIR).join(&id);
+
+    // Unsafe: the bytes no longer hash to their id, which is a read
+    // failure and not a missing blob.
+    std::fs::write(&path, b"corrupted").unwrap();
+    let error = client.blob_get(&id).await.unwrap_err();
+    assert!(
+        matches!(&error, BlobAccessError::Remote(RemoteError::Refused { code, .. }) if code == "serverFail"),
+        "BlobGet: {error:?}"
+    );
+
+    // I/O: a symlink loop is one both metadata and open fail on, even
+    // for a privileged test process. BlobInfo does not read the content,
+    // so the corrupt file above cannot exercise its error arm.
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&id, &path).unwrap();
+    for result in [
+        client.blob_get(&id).await,
+        client
+            .blob_info(&id)
+            .await
+            .map(|info| info.map(|_| Vec::new())),
+    ] {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, BlobAccessError::Remote(RemoteError::Refused { code, .. }) if code == "serverFail"),
+            "{error:?}"
+        );
+    }
+
+    // Missing and malformed ids are still `Ok(None)`.
+    for missing in [
+        "s0000000000000000000000000000000000000000000000000000000000000000",
+        "not-a-blob-id",
+    ] {
+        assert_eq!(client.blob_get(missing).await.unwrap(), None);
+        assert_eq!(client.blob_info(missing).await.unwrap(), None);
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(client.blob_get(&id).await.unwrap(), None);
+    assert_eq!(client.blob_info(&id).await.unwrap(), None);
+
+    drop(client);
+    alice.stop().await;
+}
+
 /// Waits, on the store's change feed, until the sync has read the
 /// scenario's subject back into room `key`'s record.
 ///

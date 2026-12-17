@@ -151,8 +151,8 @@ impl Client {
         value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
     }
 
-    /// One method call, with `using` naming core and the push capability.
-    async fn call(&self, method: &str, mut args: Value) -> Value {
+    /// One method call as the raw JMAP response.
+    async fn call_response(&self, method: &str, mut args: Value) -> Value {
         args["accountId"] = json!(self.chat.account_id().as_ref());
         let request: JmapRequest = serde_json::from_value(json!({
             "using": [CORE, "urn:ietf:params:jmap:chat", PUSH],
@@ -163,7 +163,12 @@ impl Client {
             .dispatcher
             .dispatch(request, self.chat.account_id().clone(), State::from("0"))
             .await;
-        let response = serde_json::to_value(response).unwrap();
+        serde_json::to_value(response).unwrap()
+    }
+
+    /// One method call, with `using` naming core and the push capability.
+    async fn call(&self, method: &str, args: Value) -> Value {
+        let response = self.call_response(method, args).await;
         let [name, args, _] = &response["methodResponses"][0].as_array().unwrap()[..] else {
             panic!("{response}");
         };
@@ -278,6 +283,31 @@ async fn a_bad_chat_push_config_is_refused_and_stores_nothing() {
     assert!(refused["created"].get("s1").is_none(), "{refused}");
     let after = alice.call("PushSubscription/get", json!({})).await;
     assert_eq!(after["list"], json!([]), "nothing was stored: {after}");
+}
+
+/// A read of the subscription table that fails is a method-level
+/// `serverFail`, not a successful `/get` with no subscriptions (RFC 8620
+/// §3.6.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_read_failure_is_server_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, token) = server(dir.path()).await;
+    let alice = Client::new(&base, &token, dir.path()).await;
+
+    let database = dir
+        .path()
+        .join("alice")
+        .join(mimid_agent_core::DATABASE_FILE);
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute_batch("DROP TABLE push_subscriptions")
+        .unwrap();
+    drop(connection);
+
+    let response = alice.call_response("PushSubscription/get", json!({})).await;
+    let call = response["methodResponses"][0].as_array().unwrap();
+    assert_eq!(call[0], "error", "{response}");
+    assert_eq!(call[1]["type"], "serverFail", "{response}");
 }
 
 /// JMAP's subscriptions and the IRC front end's share one database and do

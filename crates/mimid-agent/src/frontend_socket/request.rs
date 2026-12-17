@@ -32,7 +32,7 @@ use mimid_agent_store::action::{
     ActionError, MemberChanges, Outcome as StoreOutcome, OutgoingFile as StoreFile,
     Role as StoreRole, RoomAccess, SendOptions, Topic as StoreTopic,
 };
-use mimid_agent_store::api::StoreApi;
+use mimid_agent_store::api::{BlobAccessError, StoreApi};
 use mimid_agent_store::catalogue::CatalogueRecord;
 use mimid_agent_store::credentials::scram::{ScramError, ServerFirst};
 use mimid_agent_store::credentials::{CredentialId, Credentials, Login};
@@ -1031,6 +1031,26 @@ fn not_found(what: &str) -> Refused {
     refused(ErrorCode::NotFound, format!("no such {what}"))
 }
 
+/// A failed read of the blob store for a front-end request. A missing
+/// blob and an agent with no blob store are `notFound` (decision
+/// mimid-1wgh.276 item 2); anything else is `serverFail`, logged as
+/// HTTP's blob failures are (`http::blob_store_failed`).
+fn blob_access_failed(operation: &'static str, error: BlobAccessError) -> Refused {
+    let code = match &error {
+        BlobAccessError::NoBlobStore => ErrorCode::NotFound,
+        _ => {
+            tracing::error!(
+                name: "agent_blob_store_failed",
+                operation,
+                error = &error as &dyn std::error::Error,
+                "the blob store failed"
+            );
+            ErrorCode::ServerFail
+        }
+    };
+    refused(code, error.to_string())
+}
+
 /// A page of history cut to fit one frame, keeping the messages nearest
 /// the point (decision mimid-1wgh.275).
 fn fit(messages: Vec<HistoryEntry>, direction: Direction) -> (Vec<HistoryEntry>, bool) {
@@ -1139,7 +1159,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 ))
             }
             Ok(None) => Err(not_found("blob")),
-            Err(e) => Err(refused(ErrorCode::NotFound, e.to_string())),
+            Err(e) => Err(blob_access_failed("BlobGet", e)),
         },
         Op::BlobInfo { blob_id } => match StoreApi::blob_info(&**store, &blob_id).await {
             Ok(Some(info)) => Ok(Some(
@@ -1152,7 +1172,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 .to_payload(),
             )),
             Ok(None) => Err(not_found("blob")),
-            Err(e) => Err(refused(ErrorCode::NotFound, e.to_string())),
+            Err(e) => Err(blob_access_failed("BlobInfo", e)),
         },
         Op::Service { text } => {
             let lines = mimid_agent_store::service::run_for_socket(
@@ -1852,5 +1872,67 @@ async fn blob_put(ctx: &Ctx, upload: Option<u64>, data: Vec<u8>, last: bool) -> 
             ),
         ) => Err(refused(ErrorCode::Forbidden, e.to_string())),
         Err(e) => Err(refused(ErrorCode::ServerFail, e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::{BlobAccessError, ErrorCode, blob_access_failed};
+    use mimid_agent_store::blobs::BlobError;
+
+    /// A `tracing` writer into a shared buffer.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Only the absence of a blob store stays `notFound`; the store's
+    /// own failures are `serverFail`, and the one that is a failure is
+    /// logged by name (decision mimid-1wgh.276 item 2).
+    #[test]
+    fn only_no_blob_store_stays_not_found() {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = mimid_telemetry::logging::json_subscriber(
+            tracing_subscriber::EnvFilter::new("mimid_agent=error"),
+            move || writer.clone(),
+        );
+        let failed = tracing::subscriber::with_default(subscriber, || {
+            let no_store = blob_access_failed("BlobGet", BlobAccessError::NoBlobStore);
+            assert_eq!(no_store.code, ErrorCode::NotFound);
+            assert!(
+                no_store
+                    .text
+                    .is_some_and(|text| text.contains("no blob store")),
+                "the caller is told why"
+            );
+
+            blob_access_failed("BlobInfo", BlobAccessError::Blob(BlobError::OverQuota))
+        });
+        assert_eq!(failed.code, ErrorCode::ServerFail);
+
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "only the failure is logged: {log}");
+        assert_eq!(lines[0]["event"], "agent_blob_store_failed", "{log}");
+        assert_eq!(lines[0]["fields"]["operation"], "BlobInfo", "{log}");
     }
 }

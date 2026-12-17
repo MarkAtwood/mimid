@@ -613,7 +613,17 @@ fn blob(blobs: &Path, id: &str, to_file: bool, out: &mut dyn Write) -> Result<()
         return Err(DumpError::NoBlob { id: id.to_owned() });
     }
     let path = blobs.join(id);
-    let bytes = std::fs::read(&path).map_err(|_| DumpError::NoBlob { id: id.to_owned() })?;
+    let bytes = std::fs::read(&path).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            DumpError::NoBlob { id: id.to_owned() }
+        } else {
+            DumpError::Io {
+                doing: "reading",
+                path: path.clone(),
+                source,
+            }
+        }
+    })?;
     out.write_all(&bytes).map_err(|source| DumpError::Io {
         doing: "writing",
         path,
@@ -778,4 +788,42 @@ fn write(out: &mut dyn Write, value: &Value) -> Result<(), DumpError> {
         .map_err(std::io::Error::other)
         .map_err(io)?;
     out.write_all(b"\n").map_err(io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `dump blob` tells a missing blob from one the filesystem will
+    /// not give us (decision mimid-1wgh.276's distinction at the
+    /// operator's diagnostic command).
+    #[test]
+    fn a_blob_that_cannot_be_read_is_not_a_missing_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "sabc";
+        let path = dir.path().join(id);
+        std::fs::create_dir(&path).unwrap();
+        let mut out = Vec::new();
+        let error = blob(dir.path(), id, true, &mut out).unwrap_err();
+        match &error {
+            DumpError::Io {
+                doing,
+                path: failed,
+                source,
+            } => {
+                assert_eq!(*doing, "reading", "{error}");
+                assert_eq!(failed, &path, "{error}");
+                assert_ne!(source.kind(), std::io::ErrorKind::NotFound, "{error}");
+            }
+            other => panic!("an unreadable blob was reported as {other}"),
+        }
+        assert!(out.is_empty(), "nothing was written");
+
+        let missing = "s0000000000000000000000000000000000000000000000000000000000000000";
+        let error = blob(dir.path(), missing, true, &mut out).unwrap_err();
+        assert!(
+            matches!(&error, DumpError::NoBlob { id } if id.as_str() == missing),
+            "{error}"
+        );
+    }
 }

@@ -392,21 +392,17 @@ impl PushSubscriptionBackend for PushBackend {
         &self,
         _caller: &Self::CallerCtx,
     ) -> Result<Vec<StoredPushSubscription>, Self::Error> {
-        // A store failure is not a MemoryError, and /get has no
-        // SetError to carry it, so an unreadable row set is reported
-        // as no subscriptions rather than as a broken account. The
-        // failure is logged.
-        let rows = self
-            .chat
-            .push_rows(self.credential)
-            .unwrap_or_else(|error| {
-                tracing::warn!(
-                    name: "agent_push_subscriptions_unreadable",
-                    error = &error as &dyn std::error::Error,
-                    "the push subscriptions could not be read"
-                );
-                Vec::new()
-            });
+        // A store failure is not an empty subscription list: give it to the
+        // handler, which answers serverFail (RFC 8620 §3.6.2), rather
+        // than telling the client it may register again.
+        let rows = self.chat.push_rows(self.credential).map_err(|error| {
+            tracing::warn!(
+                name: "agent_push_subscriptions_unreadable",
+                error = &error as &dyn std::error::Error,
+                "the push subscriptions could not be read"
+            );
+            MemoryError::new(error.to_string())
+        })?;
         // A row that is no PushSubscription is left out, as push_rows
         // leaves out one whose ext is not ours, and logged.
         Ok(rows

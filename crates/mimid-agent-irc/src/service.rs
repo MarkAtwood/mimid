@@ -697,9 +697,8 @@ impl Session {
         };
         let size = match self.shared.store.blob_info(&pack.blob_id).await {
             Ok(Some(info)) => format!("{} bytes", info.size),
-            // The agent could not be asked: that, not "not kept".
-            Err(BlobAccessError::Remote(error)) => error.to_string(),
-            Ok(None) | Err(_) => "not kept here any more".to_owned(),
+            Ok(None) => "not kept here any more".to_owned(),
+            Err(error) => blob_failed("that attachment could not be read", &error),
         };
         self.service_says(&format!(
             "#{n} {}: {size}, attachment {} of {}",
@@ -842,7 +841,10 @@ impl Session {
                         std::io::ErrorKind::NotFound,
                         "no blob store",
                     )),
-                    Err(error) => Err(std::io::Error::other(error.to_string())),
+                    Err(error) => Err(std::io::Error::other(blob_failed(
+                        "that attachment could not be read",
+                        &error,
+                    ))),
                 }
             };
             if let Err(error) = offer.give(read).await {

@@ -2813,5 +2813,31 @@ async fn xdcc_numbers_the_attachments_and_sends_one() {
         .unwrap();
     assert_eq!(got, content, "the file the pack named");
 
+    // `xdcc info` distinguishes a blob that cannot be read from one
+    // that is no longer kept: a symlink loop is an I/O failure, and
+    // removing the file altogether is the missing case.
+    let path = alice.state_dir.join(mimid_agent::BLOBS_DIR).join(&blob);
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&blob, &path).unwrap();
+    a.send("MIMID xdcc info #1").await;
+    let info = a
+        .until("the unreadable pack's details", |m| {
+            m.command == "NOTICE" && m.text().contains("#1")
+        })
+        .await;
+    assert!(
+        info.text().contains("could not be read"),
+        "an I/O failure is not reported as a missing blob: {info:#?}"
+    );
+    assert!(!info.text().contains("not kept here any more"), "{info:#?}");
+    std::fs::remove_file(&path).unwrap();
+    a.send("MIMID xdcc info #1").await;
+    let info = a
+        .until("the missing pack's details", |m| {
+            m.command == "NOTICE" && m.text().contains("#1")
+        })
+        .await;
+    assert!(info.text().contains("not kept here any more"), "{info:#?}");
+
     alice.stop().await;
 }
