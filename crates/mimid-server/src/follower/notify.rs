@@ -663,7 +663,7 @@ impl Follower {
                 if let Err(error) = follower.probe_all().await {
                     tracing::warn!(
                         name: "catch_up_probe_sweep_failed",
-                        %error,
+                        error = &error as &dyn std::error::Error,
                         "could not list the rooms to probe; the next tick tries again"
                     );
                 }
@@ -831,7 +831,7 @@ impl Follower {
                         tracing::warn!(
                             name: "catch_up_failed",
                             room_id,
-                            %error,
+                            error = &error as &dyn std::error::Error,
                             "could not fill the gap in this room's fanout; it stays \
                              recorded and the next probe tries again"
                         );
@@ -846,7 +846,7 @@ impl Follower {
                         tracing::warn!(
                             name: "catch_up_probe_failed",
                             room_id,
-                            %error,
+                            error = &error as &dyn std::error::Error,
                             "could not probe this room's hub; the next probe tries again"
                         );
                     }
@@ -894,7 +894,7 @@ impl Follower {
                 Err(error) => tracing::warn!(
                     name: "catch_up_failed",
                     room_id,
-                    %error,
+                    error = &error as &dyn std::error::Error,
                     "could not fill the gap in this room's fanout; it stays \
                      recorded and the next probe tries again"
                 ),

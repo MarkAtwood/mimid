@@ -964,6 +964,49 @@ impl Server {
     }
 }
 
+/// A SIGUSR1 whose database count fails puts the cause in
+/// `query_error.sources`, not only `StoreError::Sqlx`'s "database error"
+/// (bead mimid-hehk.120).
+#[tokio::test]
+async fn state_dump_query_error_carries_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, _) = Server::start(
+        dir.path(),
+        &[("RUST_LOG", "info"), ("MIMID_LOG_FORMAT", "json")],
+        one_provider(dir.path()),
+    )
+    .await;
+
+    // The first count the dump asks for reads `account`.
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("mimid.sqlite")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE account")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    server.send("-USR1");
+    let dump = server.wait_for_event("state_dump", 1).await;
+    let dump = server.json_lines()[dump].clone();
+    let fields = &dump["fields"];
+    assert_eq!(fields["query_error"], "database error", "{dump}");
+    let sources = fields["query_error.sources"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no source chain: {dump}"));
+    assert!(
+        sources.iter().any(|source| source
+            .as_str()
+            .is_some_and(|source| source.contains("no such table") && source.contains("account"))),
+        "the query's cause is missing: {dump}"
+    );
+
+    assert!(server.interrupt().await.success());
+}
+
 /// SIGUSR1 logs one `state_dump` event of counts and leaves the server
 /// running; SIGUSR2 turns DEBUG events on (`log_level_changed`, level
 /// `debug`) and the next one turns them off again (bead mimid-1wgh.196).

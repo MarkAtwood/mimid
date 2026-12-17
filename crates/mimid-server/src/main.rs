@@ -236,7 +236,7 @@ async fn main() -> anyhow::Result<()> {
             store
                 .provider_signing_seed_or_insert(|| {
                     mimi_mls::label::random_array::<32>()
-                        .map_err(|e| anyhow::anyhow!("generating the request-signing key: {e}"))
+                        .context("generating the request-signing key")
                 })
                 .await?
         }
@@ -776,14 +776,14 @@ async fn next(signal: &mut Option<Signal>) {
 /// local accounts, the rooms hosted here, and the events of the hub's
 /// and the follower's logs. The database counts are absent while it is
 /// still opening (`serving` false); a query that fails leaves its count
-/// out and puts its error in `query_error`. Counts only: no secret, no
-/// user, no room.
+/// out and puts its error in `query_error`, with its source chain in
+/// `query_error.sources`. Counts only: no secret, no user, no room.
 async fn log_state(started: Instant, serving: Arc<OnceLock<DumpSources>>, peers: Arc<Vec<Domain>>) {
-    let mut query_error: Option<String> = None;
+    let mut query_error: Option<mimid_server::store::StoreError> = None;
     let mut keep = |result: Result<_, mimid_server::store::StoreError>| match result {
         Ok(value) => Some(value),
         Err(error) => {
-            query_error.get_or_insert_with(|| error.to_string());
+            query_error.get_or_insert(error);
             None
         }
     };
@@ -803,7 +803,7 @@ async fn log_state(started: Instant, serving: Arc<OnceLock<DumpSources>>, peers:
             .event_counts()
             .await
             .map_err(|error| {
-                query_error.get_or_insert_with(|| error.to_string());
+                query_error.get_or_insert(error);
             })
             .ok();
     }
@@ -818,7 +818,7 @@ async fn log_state(started: Instant, serving: Arc<OnceLock<DumpSources>>, peers:
         hub_rooms = rooms,
         hub_events = events.as_ref().map(|e| e.hub),
         follower_events = events.as_ref().map(|e| e.follower),
-        query_error,
+        query_error = query_error.as_ref().map(|error| error as &dyn std::error::Error),
         "state dump"
     );
 }

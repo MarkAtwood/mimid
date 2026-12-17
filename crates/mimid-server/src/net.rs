@@ -565,7 +565,11 @@ async fn serve_http<I>(
         }
     };
     if let Err(error) = result {
-        tracing::debug!(peer = %peer, error = %error, "connection ended with an error");
+        tracing::debug!(
+            peer = %peer,
+            error = error.as_ref() as &dyn std::error::Error,
+            "connection ended with an error"
+        );
     }
 }
 

@@ -28,6 +28,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use common::capture_logs;
 use common_notify::*;
 use mimi_protocol::tls_codec::Deserialize;
 use mimi_protocol::{CatchUpEntry, CatchUpRequest, CatchUpResponse, FanoutMessage};
@@ -852,6 +853,63 @@ async fn a_failed_fill_is_retried_by_the_probe() {
     );
     let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
     assert_eq!((at.highest, at.gap_from), (3, None));
+}
+
+/// A failed fill is logged with its whole source chain, so an operator
+/// can tell a 503 from a timeout or a TLS failure rather than only that
+/// the hub refused or failed the request (bead mimid-hehk.120).
+#[tokio::test]
+async fn a_failed_catch_up_logs_its_source() {
+    let logs = capture_logs();
+    let hub = MockHub::start(true, Vec::new()).await;
+    let p = follower_of(&hub).await;
+    with_a_gap(&p).await;
+    hub.fail_next(1);
+
+    p.follower.probe_all().await.unwrap();
+
+    let text = logs.contents();
+    let failures: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(ROOM) && line.contains("could not fill the gap"))
+        .collect();
+    assert!(!failures.is_empty(), "the failed fill was logged:\n{text}");
+    for line in failures {
+        assert!(line.contains("error.sources"), "no source: {line}");
+        assert!(line.contains("peer answered 503"), "no cause: {line}");
+    }
+}
+
+/// A failed probe logs its source chain as a failed fill does (bead
+/// mimid-hehk.120).
+#[tokio::test]
+async fn a_failed_probe_logs_its_source() {
+    let logs = capture_logs();
+    let hub = MockHub::start(true, Vec::new()).await;
+    let p = follower_of(&hub).await;
+    p.follower
+        .accept_fanout_at(
+            ROOM,
+            &domain_of("a.example"),
+            &application_fanout(T1, APPLICATION_1),
+            1,
+        )
+        .await
+        .unwrap();
+    hub.fail_next(1);
+
+    p.follower.probe_all().await.unwrap();
+
+    let text = logs.contents();
+    let failures: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(ROOM) && line.contains("could not probe this room"))
+        .collect();
+    assert!(!failures.is_empty(), "the failed probe was logged:\n{text}");
+    for line in failures {
+        assert!(line.contains("error.sources"), "no source: {line}");
+        assert!(line.contains("peer answered 503"), "no cause: {line}");
+    }
 }
 
 /// A jump that arrives while a fill is in flight is not forgotten when
