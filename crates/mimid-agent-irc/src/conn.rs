@@ -482,7 +482,9 @@ pub(crate) trait Wire {
 
     /// Queues `out` with its last parameter cut, on a UTF-8 boundary, to
     /// fit the line limit: for peer text that is not split over lines
-    /// (a topic).
+    /// (a topic). Never for a TAGMSG, whose last parameter is its target
+    /// and not text: a reaction uses [`crate::render::send_tagmsg`],
+    /// which leaves optional tags off instead (bead mimid-hehk.172).
     fn send_cut(&mut self, mut out: Out) {
         out.cut_to_room(self.room_for(&out));
         self.send(&out);

@@ -127,6 +127,38 @@ const SHED_TAGS: [&str; 5] = [
     "msgid",
 ];
 
+/// `out`, a reaction's TAGMSG, if it can be written whole: with the
+/// optional tags of [`SHED_TAGS`] left off, in that order, until the
+/// line fits [`crate::line::MAX_LINE`]; `None` if it cannot.
+///
+/// A TAGMSG's last parameter is its target, so
+/// [`Out::cut_to_room`] would cut the target and not the reaction: with
+/// long tags, `#lobby` became `#lob` or an empty parameter (bead
+/// mimid-hehk.172). The target is never cut here. A line that already
+/// fits is returned untouched, so an ordinary reaction is byte for
+/// byte what it was.
+pub(crate) fn tagmsg_that_fits(wire: &impl Wire, mut out: Out) -> Option<Out> {
+    let fits = |out: &Out| wire.wire_len(out) <= crate::line::MAX_LINE;
+    if fits(&out) {
+        return Some(out);
+    }
+    for shed in SHED_TAGS {
+        out.tags.retain(|(key, _)| key != shed);
+        if fits(&out) {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Queues a reaction's TAGMSG, or nothing where it cannot be written
+/// whole ([`tagmsg_that_fits`]).
+pub(crate) fn send_tagmsg(wire: &mut impl Wire, out: Out) {
+    if let Some(out) = tagmsg_that_fits(wire, out) {
+        wire.send(&out);
+    }
+}
+
 /// Milliseconds since the UNIX epoch, now.
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1400,7 +1432,7 @@ impl Session {
                 out = out.tag("time", &time);
             }
             out.tags.extend(account_tag(&who, self.caps.account_tag));
-            self.send_cut(out);
+            send_tagmsg(self, out);
         }
     }
 
@@ -2336,5 +2368,151 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Oracle: bead mimid-hehk.172: a TAGMSG that fits is written exactly
+    /// as before, its target the only parameter.
+    #[test]
+    fn an_ordinary_reaction_tagmsg_is_byte_for_byte_unchanged() {
+        let c = client(crate::conn::Caps {
+            message_tags: true,
+            account_tag: true,
+            server_time: true,
+            ..crate::conn::Caps::default()
+        });
+        let who = bob();
+        let mut out = Out::new(&who.mask(), "TAGMSG", vec!["#lobby".to_owned()]);
+        out.tags = vec![
+            (crate::identity::TRUST_TAG.to_owned(), "provider".to_owned()),
+            ("+draft/react".to_owned(), "👍".to_owned()),
+            ("+draft/reply".to_owned(), "0".repeat(26)),
+            ("time".to_owned(), "2026-12-17T00:00:00.000Z".to_owned()),
+            ("account".to_owned(), "mimi://a.example/u/bob".to_owned()),
+        ];
+        let before = out.to_wire(true);
+        assert_eq!(
+            before,
+            format!(
+                "@reviewcommit.com/trust=provider;time=2026-12-17T00:00:00.000Z;\
+             account=mimi://a.example/u/bob;+draft/react=👍;+draft/reply={} \
+             :bob-a!bob@a.example TAGMSG #lobby\r\n",
+                "0".repeat(26)
+            )
+        );
+        let fit = tagmsg_that_fits(&c, out.clone()).expect("an ordinary line fits");
+        assert_eq!(fit, out);
+        assert_eq!(fit.to_wire(true), before);
+    }
+
+    /// Oracle: bead mimid-hehk.172: a TAGMSG's last parameter is its target.
+    /// A reaction too long for [`crate::line::MAX_LINE`] therefore loses its
+    /// optional tags in [`SHED_TAGS`] order, account first, and never its
+    /// target. A `batch` tag is not optional and stays on.
+    #[test]
+    fn a_long_reaction_tagmsg_sheds_tags_in_order_and_keeps_its_target() {
+        let c = client(crate::conn::Caps {
+            message_tags: true,
+            account_tag: true,
+            server_time: true,
+            batch: true,
+            ..crate::conn::Caps::default()
+        });
+        let who = Identity {
+            uri: String::new(),
+            nick: "n".repeat(NICKLEN),
+            user: "u".repeat(64),
+            host: "h".repeat(64),
+        };
+        let target = format!("#{}", "c".repeat(CHANNELLEN - 1));
+        // 96 octets, the most an account tag can carry, every octet past
+        // `mimi://` and `/u/` escaped from `;` to `\:`.
+        let account = format!("mimi://{}/u/{}", ";".repeat(64), ";".repeat(22));
+        assert_eq!(account.len(), MAX_ACCOUNT);
+        let mut base = Out::new(&who.mask(), "TAGMSG", vec![target.clone()]);
+        base.tags = vec![
+            (
+                crate::identity::TRUST_TAG.to_owned(),
+                "certificateUnverified".to_owned(),
+            ),
+            ("+draft/react".to_owned(), String::new()),
+            ("+draft/reply".to_owned(), "0".repeat(26)),
+            ("time".to_owned(), "2026-12-17T00:00:00.000Z".to_owned()),
+            ("account".to_owned(), account),
+            // Not optional: a line out of its CHATHISTORY batch would read
+            // as a live one. Long here so that every optional tag has to go.
+            ("batch".to_owned(), "b".repeat(60)),
+        ];
+        let optional: Vec<&str> = [
+            "account",
+            "+draft/reply",
+            crate::identity::TRUST_TAG,
+            "time",
+        ]
+        .into_iter()
+        .filter(|key| base.tags.iter().any(|(k, _)| k == key))
+        .collect();
+        let mut all_shed = false;
+        for n in 1..=mimid_agent_core::MAX_REACTION_LEN {
+            let mut out = base.clone();
+            // one_line_data turns each \x01 into U+2401, three octets, so
+            // the tag value grows past the reaction's own 64.
+            out.tags[1].1 = one_line_data(&"\u{1}".repeat(n));
+            let fit = tagmsg_that_fits(&c, out).expect("batch alone still fits");
+            assert_eq!(
+                fit.params.as_slice(),
+                std::slice::from_ref(&target),
+                "target cut at {n}"
+            );
+            let wire = fit.to_wire(true);
+            assert!(
+                wire.len() <= crate::line::MAX_LINE,
+                "{n}: {} octets: {wire}",
+                wire.len()
+            );
+            assert!(
+                fit.tags.iter().any(|(k, _)| k == "+draft/react"),
+                "the reaction itself is not optional: {wire}"
+            );
+            assert!(
+                fit.tags.iter().any(|(k, _)| k == "batch"),
+                "batch is not optional: {wire}"
+            );
+            // What is left of the optional tags is a suffix of their order:
+            // each one shed was shed after everything before it.
+            let kept: Vec<&str> = optional
+                .iter()
+                .copied()
+                .filter(|key| fit.tags.iter().any(|(k, _)| k == key))
+                .collect();
+            assert!(
+                optional.ends_with(&kept),
+                "{n}: {optional:?} became {kept:?}: {wire}"
+            );
+            all_shed |= kept.is_empty();
+        }
+        assert!(all_shed, "the longest reaction sheds every optional tag");
+    }
+
+    /// Oracle: bead mimid-hehk.172: where no shedding makes the line fit,
+    /// the TAGMSG is dropped whole. Cutting its target instead would send
+    /// the reaction to another channel, or to no channel at all.
+    #[test]
+    fn a_tagmsg_that_cannot_fit_is_dropped_never_cut() {
+        let c = client(crate::conn::Caps {
+            message_tags: true,
+            ..crate::conn::Caps::default()
+        });
+        // A target too long for any line.
+        let mut out = Out::new(
+            "n!u@h",
+            "TAGMSG",
+            vec![format!("#{}", "c".repeat(crate::line::MAX_LINE))],
+        );
+        out.tags = vec![("+draft/react".to_owned(), "👍".to_owned())];
+        assert_eq!(tagmsg_that_fits(&c, out), None);
+        // Or a reaction tag no line could carry.
+        let mut out = Out::new("n!u@h", "TAGMSG", vec!["#lobby".to_owned()]);
+        out.tags = vec![("+draft/react".to_owned(), "x".repeat(crate::line::MAX_LINE))];
+        assert_eq!(tagmsg_that_fits(&c, out), None);
     }
 }

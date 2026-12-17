@@ -308,7 +308,7 @@ impl Session {
                     if self.caps.server_time {
                         out = out.tag("time", &server_time(r.accepted_at));
                     }
-                    self.send_cut(out);
+                    crate::render::send_tagmsg(self, out);
                 }
             }
         }

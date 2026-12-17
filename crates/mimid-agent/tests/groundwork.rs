@@ -212,6 +212,14 @@ async fn reactions_through_jmap_and_irc() {
     assert_eq!(tagged.params, ["#lobby"]);
     assert_eq!(tagged.tags["+draft/react"], "👍");
     assert_eq!(tagged.tags["+draft/reply"], msgid);
+    assert_eq!(
+        tagged.raw,
+        format!(
+            "@reviewcommit.com/trust=provider;time={};+draft/react=👍;\
+             +draft/reply={msgid} :{BOB_MASK} TAGMSG #lobby",
+            tagged.tags["time"]
+        )
+    );
     let action = plain
         .until("bob's reaction as ACTION", |m| {
             m.command == "PRIVMSG" && m.source == BOB_MASK

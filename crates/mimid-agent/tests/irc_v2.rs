@@ -29,6 +29,24 @@ const BOB_MASK: &str = "bob-a-s5ov!bob@a.example";
 /// The caps every test asks for.
 const CAPS: [&str; 3] = ["message-tags", "server-time", "echo-message"];
 
+/// An 83-octet user URI whose account tag is 147 octets escaped: every
+/// octet of its local part, 64 at most, is `;`, which tag escaping
+/// doubles.
+const LONG_ACCOUNT: &str =
+    "mimi://a.example/u/;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;";
+const _: () = assert!(LONG_ACCOUNT.len() == 83);
+
+/// Another 83-octet user URI, its local part 64 `u`: a 64-octet user
+/// part and a nick at [`mimid_agent_irc::names::NICKLEN`] in the
+/// hostmask.
+const LONG_MASK: &str =
+    "mimi://a.example/u/uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu";
+const _: () = assert!(LONG_MASK.len() == 83);
+
+/// A channel name at [`mimid_agent_irc::names::CHANNELLEN`].
+const LONG_CHANNEL: &str = "#ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const _: () = assert!(LONG_CHANNEL.len() == 64);
+
 /// `config` with `[irc]` on a free loopback port.
 fn with_irc(mut config: Config) -> Config {
     config.irc = Some(IrcSetting {
@@ -51,6 +69,47 @@ async fn privmsg_from(irc: &mut Irc, mask: &str) -> Msg {
         m.command == "PRIVMSG" && m.source == mask
     })
     .await
+}
+
+/// The next reaction TAGMSG from `mask` with `reacted`, as the front
+/// end shows it (`one_line_data` of the stored reaction).
+async fn reaction_from(irc: &mut Irc, mask: &str, reacted: &str) -> Msg {
+    irc.until("a reaction TAGMSG", |m| {
+        m.command == "TAGMSG"
+            && m.source == mask
+            && m.tags.get("+draft/react").map(String::as_str) == Some(reacted)
+    })
+    .await
+}
+
+/// Checks a reaction TAGMSG against the `ordinary` one from the same
+/// sender: its target whole, within 512 octets, and its optional tags a
+/// suffix of the ordinary line's, because a line that does not fit
+/// leaves them off in `SHED_TAGS` order (bead mimid-hehk.172).
+fn assert_reaction_whole(m: &Msg, ordinary: &Msg, channel: &str) {
+    assert_eq!(m.params, [channel], "the target was cut: {}", m.raw);
+    assert!(
+        m.raw.len() + 2 <= 512,
+        "{} octets: {}",
+        m.raw.len() + 2,
+        m.raw
+    );
+    assert!(m.tags.contains_key("+draft/react"), "{}", m.raw);
+    let order = ["account", "+draft/reply", "reviewcommit.com/trust", "time"];
+    let had: Vec<&str> = order
+        .into_iter()
+        .filter(|key| ordinary.tags.contains_key(*key))
+        .collect();
+    let kept: Vec<&str> = had
+        .iter()
+        .copied()
+        .filter(|key| m.tags.contains_key(*key))
+        .collect();
+    assert!(
+        had.ends_with(&kept),
+        "optional tags left {had:?}, not a suffix with {kept:?}: {}",
+        m.raw
+    );
 }
 
 /// The caps Goguma asks for, each in a `CAP REQ` of its own, whether
@@ -665,6 +724,211 @@ async fn chathistory_pages_channels_and_queries() {
 
     alice.stop().await;
     bob.stop().await;
+}
+
+/// Oracle: IRCv3 message-tags' 512-octet line and the rule that a
+/// TAGMSG's parameter is a target, not text (bead mimid-hehk.172); the
+/// store's reaction record and the lines the front end sends. A peer
+/// with an 83-octet URI of `;` in its local part (an account tag of
+/// 147 escaped octets) and one with a 64-octet user part each react with 64
+/// `\x01`, which `one_line_data` shows as 192 octets of U+2401, to a
+/// channel at CHANNELLEN. Live and in CHATHISTORY the target stays the
+/// channel and the account tag, the first optional tag, is left off;
+/// `batch` is never one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reaction_tagmsgs_never_cut_their_target_live_or_in_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, LONG_ACCOUNT, LONG_MASK]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let long_account =
+        Running::start(&with_irc(config(&server, LONG_ACCOUNT, dir.path(), "any"))).await;
+    let long_mask = Running::start(&with_irc(config(&server, LONG_MASK, dir.path(), "any"))).await;
+    let caps = [
+        "message-tags",
+        "server-time",
+        "account-tag",
+        "echo-message",
+        "batch",
+        "draft/chathistory",
+        "draft/event-playback",
+    ];
+    let mut a = register(&alice, &caps).await;
+    let mut la = register(&long_account, &["message-tags"]).await;
+    let mut lm = register(&long_mask, &["message-tags"]).await;
+
+    a.send(&format!("JOIN {LONG_CHANNEL}")).await;
+    a.until_command("366").await;
+    for (uri, irc) in [(LONG_ACCOUNT, &mut la), (LONG_MASK, &mut lm)] {
+        a.send(&format!("INVITE {uri} {LONG_CHANNEL}")).await;
+        a.until_command("341").await;
+        let join = irc
+            .until("the invited user's JOIN", |m| m.command == "JOIN")
+            .await;
+        assert_eq!(join.params, [LONG_CHANNEL], "{}", join.raw);
+        let mask = join.source.clone();
+        irc.until_command("366").await;
+        a.until("the invited user's JOIN", |m| {
+            m.command == "JOIN" && m.source == mask
+        })
+        .await;
+    }
+    let la_mask = la
+        .seen
+        .iter()
+        .find(|m| m.command == "JOIN")
+        .map(|m| m.source.clone())
+        .expect("the JOIN");
+    let lm_mask = lm
+        .seen
+        .iter()
+        .find(|m| m.command == "JOIN")
+        .map(|m| m.source.clone())
+        .expect("the JOIN");
+
+    // An ordinary reaction first: its tags are the ones a line that
+    // fits keeps, and the baseline for what the long ones shed.
+    a.send(&format!("PRIVMSG {LONG_CHANNEL} :ordinary")).await;
+    let echo = a
+        .until("the echo", |m| {
+            m.command == "PRIVMSG" && m.text() == "ordinary"
+        })
+        .await;
+    let ordinary_msgid = echo.tags["msgid"].clone();
+    for irc in [&mut la, &mut lm] {
+        irc.until("the ordinary message", |m| {
+            m.command == "PRIVMSG" && m.text() == "ordinary"
+        })
+        .await;
+    }
+    let ordinary = |reacted: &str| {
+        format!("@+draft/react={reacted};+draft/reply={ordinary_msgid} TAGMSG {LONG_CHANNEL}")
+    };
+    la.send(&ordinary("👍")).await;
+    let ordinary_la = reaction_from(&mut a, &la_mask, "👍").await;
+    assert_reaction_whole(&ordinary_la, &ordinary_la, LONG_CHANNEL);
+    assert!(
+        ordinary_la.tags.contains_key("account"),
+        "{}",
+        ordinary_la.raw
+    );
+    assert!(
+        ordinary_la.tags.contains_key("+draft/reply"),
+        "{}",
+        ordinary_la.raw
+    );
+    lm.send(&ordinary("👍")).await;
+    let ordinary_lm = reaction_from(&mut a, &lm_mask, "👍").await;
+    assert_reaction_whole(&ordinary_lm, &ordinary_lm, LONG_CHANNEL);
+    assert!(
+        ordinary_lm.tags.contains_key("account"),
+        "{}",
+        ordinary_lm.raw
+    );
+
+    // The worst case: 64 `\x01`, shown as 192 octets, to the longest
+    // channel, from the longest mask.
+    a.send(&format!("PRIVMSG {LONG_CHANNEL} :worst")).await;
+    let echo = a
+        .until("the echo", |m| {
+            m.command == "PRIVMSG" && m.text() == "worst"
+        })
+        .await;
+    let worst_msgid = echo.tags["msgid"].clone();
+    for irc in [&mut la, &mut lm] {
+        irc.until("the worst-case message", |m| {
+            m.command == "PRIVMSG" && m.text() == "worst"
+        })
+        .await;
+    }
+    let reaction = "\u{1}".repeat(64);
+    let shown = "\u{2401}".repeat(64);
+    for (irc, mask) in [(&mut la, &la_mask), (&mut lm, &lm_mask)] {
+        irc.send(&format!(
+            "@+draft/react={reaction};+draft/reply={worst_msgid} TAGMSG {LONG_CHANNEL}"
+        ))
+        .await;
+        let got = reaction_from(&mut a, mask, &shown).await;
+        let ordinary = if *mask == la_mask {
+            &ordinary_la
+        } else {
+            &ordinary_lm
+        };
+        assert_reaction_whole(&got, ordinary, LONG_CHANNEL);
+        assert!(
+            !got.tags.contains_key("account"),
+            "account first: {}",
+            got.raw
+        );
+        assert_eq!(
+            got.tags.len(),
+            ordinary.tags.len() - 1,
+            "only account is left off: {}",
+            got.raw
+        );
+        for key in ordinary.tags.keys().filter(|key| *key != "account") {
+            assert!(
+                got.tags.contains_key(key),
+                "{key} is shed out of order: {}",
+                got.raw
+            );
+        }
+    }
+
+    // CHATHISTORY plays the same reactions back, with `batch`, which is
+    // never shed.
+    a.send(&format!("CHATHISTORY LATEST {LONG_CHANNEL} * 10"))
+        .await;
+    let (_, lines) = batch(&mut a, "chathistory").await;
+    let tagmsgs: Vec<&Msg> = lines.iter().filter(|m| m.command == "TAGMSG").collect();
+    assert_eq!(tagmsgs.len(), 4, "{lines:#?}");
+    for got in tagmsgs {
+        assert!(got.tags.contains_key("batch"), "{}", got.raw);
+        let ordinary = if got.source == la_mask {
+            &ordinary_la
+        } else {
+            assert_eq!(got.source, lm_mask, "{}", got.raw);
+            &ordinary_lm
+        };
+        if got.tags["+draft/react"] == "👍" {
+            // An ordinary line is byte for byte what it was: every tag
+            // it had live, and only `batch` besides.
+            assert_eq!(
+                got.tags.len(),
+                ordinary.tags.len() + 1,
+                "only batch is added: {}",
+                got.raw
+            );
+            for (key, value) in &ordinary.tags {
+                assert_eq!(got.tags.get(key), Some(value), "{}", got.raw);
+            }
+            assert_reaction_whole(got, ordinary, LONG_CHANNEL);
+        } else {
+            assert_eq!(got.tags["+draft/react"], shown, "{}", got.raw);
+            assert_reaction_whole(got, ordinary, LONG_CHANNEL);
+            assert!(
+                !got.tags.contains_key("account"),
+                "account first: {}",
+                got.raw
+            );
+            assert_eq!(
+                got.tags.len(),
+                ordinary.tags.len(),
+                "account shed, batch added: {}",
+                got.raw
+            );
+            for key in ordinary.tags.keys().filter(|key| *key != "account") {
+                assert!(
+                    got.tags.contains_key(key),
+                    "{key} is shed out of order: {}",
+                    got.raw
+                );
+            }
+        }
+    }
+
+    alice.stop().await;
+    long_account.stop().await;
+    long_mask.stop().await;
 }
 
 /// mimid-agent-irc's `MAX_MESSAGE_LINES`, private to that crate.
