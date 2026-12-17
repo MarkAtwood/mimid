@@ -15,9 +15,11 @@
 //! # Limitations
 //!
 //! - Requests are signed with RFC 9421 when the client has a signer
-//!   ([`PeerClient::with_signer`]; bead mimid-75nk.1), but there is no
-//!   mutually authenticated TLS yet (mimid-75nk.5), and `http` base URLs
-//!   are accepted (decision mimid-1wgh.34).
+//!   ([`PeerClient::with_signer`]; bead mimid-75nk.1), and a client
+//!   certificate is presented only to peers configured for one
+//!   ([`crate::tls::PeerTlsConfig::identity_for`]; beads mimid-75nk.5 and
+//!   mimid-75nk.14). `http` base URLs are accepted (decision
+//!   mimid-1wgh.34).
 //! - The endpoint URLs in a peer's directory are used as given (decision
 //!   mimid-1wgh.6.48). A misconfigured or hostile peer can therefore direct
 //!   every POST to arbitrary hosts, including ones on this provider's

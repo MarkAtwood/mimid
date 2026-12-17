@@ -337,8 +337,10 @@
 //! - Unreferenced blobs are deleted when an upload needs room or by the
 //!   store's sweep, each user's uploads are held to their own share, and
 //!   referenced ones have no quota (see [`BlobStore`]; decision
-//!   mimid-1wgh.68). Attachments are fetched one at a time, by `sync`
-//!   between the two phases of a round, without the agent. Updating a
+//!   mimid-1wgh.68). Attachments are fetched one at a time, without the
+//!   agent except for one the round's first phase did not foresee,
+//!   fetched under the agent in the second phase (`mimid-agent-store`'s
+//!   `sync::attachments`). Updating a
 //!   Message's `mentions` or `broadcastMentions` is `forbidden`. See [`edits`] for the limits of edits
 //!   and retractions.
 //! - Received messages from rooms without franking are reported

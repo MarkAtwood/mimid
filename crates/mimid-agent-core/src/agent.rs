@@ -8258,7 +8258,7 @@ impl Agent {
     /// the first write of a poll changed the record, and the other
     /// asserts a difference between two counts that both lose the same
     /// write. A test for it would need a fail point after the commit and
-    /// a reopen, which is bead mimid-604m.9's remaining suggestion.
+    /// a reopen: neither existing test fails if this save is removed.
     fn in_transaction<R>(
         &mut self,
         step: impl FnOnce(&mut Self) -> Result<R, AgentError>,

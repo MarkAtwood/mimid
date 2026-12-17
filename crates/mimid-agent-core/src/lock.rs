@@ -20,14 +20,10 @@
 //! clone. The admin tool takes it the same way for a write of its own
 //! (`mimid-agent-store`'s `edit`, bead mimid-1wgh.172.2): a write
 //! underneath a running daemon would be overwritten at the next sync,
-//! and two writers of one directory are what this lock is for. Taking over an account from another
-//! process (a handshake that asks the holder to let go) is the
-//! embedder's: this module only refuses.
-//!
-//! Taking over a directory from another process -- a handshake that asks
-//! the holder to let go -- was designed for a libpurple plugin that was
-//! dropped (purple-mimi.md §6.3) and is not built: this module only
-//! refuses.
+//! and two writers of one directory are what this lock is for. Taking
+//! over a directory from another process (a handshake that asks the
+//! holder to let go) is not built here; an embedder that needs it
+//! decides for itself (docs/design/agent-frontends.md §10).
 //!
 //! A holder that has finished with the directory but cannot be sure every
 //! clone of the handle is gone calls [`StateLock::release`], which drops

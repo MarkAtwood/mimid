@@ -48,7 +48,11 @@
 //!   blob is deleted a fixed lifetime after
 //!   upload (30 days by default, `blob_lifetime_secs`; decision
 //!   mimid-1wgh.67), whether or not a message still names it, and the
-//!   ExternalPart does not say so. room-policy-04's `asset_policy` is not
+//!   sending agent sets the ExternalPart's `expires` from the
+//!   `assetLifetime` in the provider's hello, or to 0 if it states none
+//!   (mimi-content-10 §4.5; `mimid-agent-core`'s
+//!   `ProviderHandle::upload_attachment`). room-policy-04's
+//!   `asset_policy` is not
 //!   consulted ([`hub::assets`]).
 //! - The follower runs no MLS Observer: it checks decoding and envelope
 //!   consistency only (decision mimid-1wgh.7.2). Its other limitations are
@@ -93,9 +97,10 @@
 //!     as `open_room_kept`). Rooms other providers host follow their
 //!     hub's policy: the follower relays them whatever they carry, and a
 //!     local user may join a policy-less room hosted elsewhere.
-//!   - Only BasicCredential is supported, and it carries no claims, so
-//!     preauthorization matches only `preauth_list` entries with an empty
-//!     `claimset` (room-policy-04 §4; decision mimid-1wgh.3.47).
+//!   - The hub supplies no claims from the requester's credential, of
+//!     any type, so preauthorization matches only `preauth_list` entries
+//!     with an empty `claimset` (room-policy-04 §4; decision
+//!     mimid-1wgh.3.47).
 //!   - Join codes are not supported: `canUseJoinCode` never authorizes
 //!     anything, and a GroupInfo request with a joining code is refused
 //!     (decision mimid-1wgh.6.13).

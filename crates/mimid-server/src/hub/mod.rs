@@ -11,8 +11,9 @@
 //! # Limitations
 //!
 //! - [`Hub::group_info`] has the limitations listed in `group_info.rs`:
-//!   with BasicCredential, anyone claiming a participant's identity gets
-//!   the GroupInfo, and join codes are not supported.
+//!   a BasicCredential's identity rests on the authenticated provider
+//!   (with the exceptions listed there), and join codes are not
+//!   supported.
 //! - [`Hub::key_material`] proxies requests for users of other providers
 //!   only if [`Hub::with_peers`] gave the hub a peer client, and serves
 //!   users of this provider only if [`Hub::with_local_key_material`] gave

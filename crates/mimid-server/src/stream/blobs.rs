@@ -49,9 +49,6 @@
 //!   decision mimid-1wgh.67), whether or not a message still names it. An
 //!   expired blob may be served for up to [`BLOB_SWEEP_INTERVAL`] longer,
 //!   and counts against the quota until then.
-//! - The sending agent does not set the ExternalPart's `expires`
-//!   (mimi-content-10 §4.5) to the server's lifetime, so a recipient is
-//!   not told when an attachment will be gone.
 //! - `/assets` sets no caching headers and has no rate limit; anyone who
 //!   learns an asset URL can fetch it.
 //! - `FetchAsset` checks room membership from the follower's records only,

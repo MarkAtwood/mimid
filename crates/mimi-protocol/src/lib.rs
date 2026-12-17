@@ -17,9 +17,10 @@
 //!
 //! # Limitations
 //!
-//! - There is no authentication between providers. This crate does not
-//!   protect against a malicious or impersonated provider, and mimid does not
-//!   conform to protocol-07's mutually authenticated TLS transport.
+//! - This crate defines wire types only: it authenticates no provider and
+//!   establishes no transport identity. `mimid-server`'s `provider_auth`
+//!   module does that with RFC 9421 request signatures, PKIX client
+//!   certificates and DANE (protocol-07 §4.1).
 //! - Implemented so far: the primitives ([`Protocol`], [`IdentifierUri`],
 //!   [`Utf8String`]), the directory ([`Directory`], [`UriTemplate`]), the
 //!   keyMaterial endpoint ([`KeyMaterialRequest`], with

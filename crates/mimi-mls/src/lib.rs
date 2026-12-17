@@ -161,9 +161,8 @@
 //!   members' PublicMessages (RFC 9420 §6.2): it has no `membership_key`.
 //!   Signatures are verified. It does not check the `lifetime` of received
 //!   leaves (RFC 9420 §7.3, decision mimid-1wgh.4.38). It cannot process
-//!   PrivateMessages, accepts
-//!   external proposals only of the types OpenMLS supports (not
-//!   AppDataUpdate), and cannot be reloaded after a restart.
+//!   PrivateMessages, accepts the external proposal types listed in
+//!   [`observer`], and cannot be reloaded after a restart.
 #![forbid(unsafe_code)]
 
 pub mod didwebvh;
