@@ -485,3 +485,78 @@ fn a_refused_entry_does_not_discard_another_members_proposal() {
         "{result:?}"
     );
 }
+
+/// Regression test for bead mimid-hehk.92: the proposal queue is stored in
+/// arrival order, but without an ORDER BY SQLite reads it back in
+/// proposal_ref order, a hash. The reloaded member keeps the arrival order.
+#[test]
+fn pending_proposals_survive_a_reload_oldest_first() {
+    let mut group = group();
+    let bob_leave = {
+        let (bob, bob_group) = &mut group.bob;
+        bob_group.propose_self_remove(bob).expect("bob leaves")
+    };
+    let carol_leave = carol_leaves(&mut group, false);
+    let (alice, alice_group) = &mut group.alice;
+    for proposal in [&bob_leave, &carol_leave] {
+        alice_group
+            .process(alice, proposal, no_components)
+            .expect("alice stores it");
+    }
+
+    // The rows come back in arrival order; the refs decide how the primary
+    // key would order them.
+    let refs = {
+        let mut statement = alice
+            .store()
+            .connection()
+            .prepare("SELECT proposal_ref FROM openmls_proposals ORDER BY rowid")
+            .expect("read proposal refs");
+        let rows = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .expect("query proposal refs");
+        rows.collect::<Result<Vec<_>, _>>()
+            .expect("decode proposal refs")
+    };
+    assert_eq!(refs.len(), 2);
+    let mut arrivals = [
+        (
+            &bob_leave,
+            PendingProposal {
+                sender: Sender::Member(1),
+                removes: Some(1),
+            },
+        ),
+        (
+            &carol_leave,
+            PendingProposal {
+                sender: Sender::Member(2),
+                removes: Some(2),
+            },
+        ),
+    ];
+    // Store them in the order the refs sort against, then reload.
+    if refs[0] < refs[1] {
+        arrivals.reverse();
+    }
+    assert_eq!(
+        alice_group
+            .discard_proposals_not_held(alice, &[])
+            .expect("clear"),
+        2
+    );
+    for (proposal, _) in &arrivals {
+        alice_group
+            .process(alice, proposal, no_components)
+            .expect("alice stores it again");
+    }
+    let expected: Vec<PendingProposal> = arrivals.iter().map(|(_, pending)| *pending).collect();
+    assert_eq!(alice_group.pending_proposals().unwrap(), expected);
+
+    let reloaded = Member::load(alice, alice_group.group_id()).expect("reload");
+    assert_eq!(
+        reloaded.pending_proposals().unwrap(),
+        expected,
+        "the reloaded queue is oldest first, not proposal_ref order"
+    );
+}
