@@ -228,8 +228,12 @@ peer_observation(
   PRIMARY KEY (peer, kind))
 ```
 
-Rows are written only for authenticated peers, so their number is
-bounded by the configured peers times the catalogue. Agent: the same
+Rows are written only for authenticated peers, but with DNS keys a peer
+can be any domain owner, so their number is bounded by
+`MAX_OBSERVED_PEERS` (INVENTED, 1024), not by the configured peers. One
+slot per configured peer is kept from strangers, and a configured peer
+is written even when the table is full: a stranger's rows go first, so
+an honest configured peer's pin survives a restart. Agent: the same
 shape in its own database, bounded by `MAX_OBSERVED_DOMAINS` (INVENTED,
 1024); past it the least recently seen domain that has no pin goes,
 with all its rows, since the bound counts domains. A pin is never
@@ -315,7 +319,9 @@ mimid-1wgh.6.3, not an edit of it.
   within the window is not, and the next after it carries `suppressed`;
   another peer's same kind is logged at once.
 - The table's bound in the agent evicts the least recently seen domain
-  and never a pin.
+  and never a pin; on the server one slot per configured peer is kept
+  from strangers, and a configured peer takes a stranger's slot when
+  the table is full.
 - Hostile: a peer that sends ten thousand unfranked messages writes one
   row, one `new` line, and a line per window.
 - Fixtures: the unfranked message is a real one from the other

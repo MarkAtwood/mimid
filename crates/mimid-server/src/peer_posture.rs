@@ -23,6 +23,12 @@
 //! update a window, not ten thousand. A pin is written once, the first
 //! time it is seen in the process.
 //!
+//! The table holds at most [`crate::store::MAX_OBSERVED_PEERS`] peers,
+//! and a provider with a DNS key can be anyone. One slot per configured
+//! peer is kept from strangers, and a configured peer takes a stranger's
+//! slot when the table is full, so a stranger cannot fill it and lose an
+//! honest configured peer's pin across a restart (bead mimid-hehk.63).
+//!
 //! `mimid admin peers` reads the table with each peer's mode; `mimid admin
 //! peers forget <domain> [<kind>]` clears rows, a pin included
 //! ([`PeerPosture::forget`]).
@@ -143,6 +149,10 @@ pub struct PeerPosture {
     default: FrankingMode,
     modes: BTreeMap<Domain, FrankingMode>,
     pins: Mutex<BTreeSet<String>>,
+    /// The peers whose observation rows are always kept: the operator's
+    /// configured peers, so a stranger cannot fill the table and lose
+    /// one's franking pin (bead mimid-hehk.63).
+    reserved: BTreeSet<String>,
     deviations: Deviations,
 }
 
@@ -161,7 +171,9 @@ impl PeerPosture {
     /// modes, each of `legacy_allow` (`unfranked_peers`) as `allow` unless
     /// `franking` names it, and the pins the table holds. `configured` are
     /// the operator's peers: the counter's `peer` label takes their names
-    /// and no other.
+    /// and no other, and their observation rows are reserved in the
+    /// table, along with those of peers `franking` or `legacy_allow`
+    /// names.
     ///
     /// # Errors
     ///
@@ -185,6 +197,14 @@ impl PeerPosture {
                 .map(|(peer, setting)| (peer.clone(), setting.mode)),
         );
         let pins = store.peers_observed(PIN_KIND).await?.into_iter().collect();
+        // Configured peers keep their rows even when the table is full:
+        // a stranger's rows go first, so an honest peer's franking pin
+        // survives a restart (bead mimid-hehk.63).
+        let reserved: BTreeSet<String> = configured
+            .iter()
+            .cloned()
+            .chain(modes.keys().map(|peer| peer.as_str().to_owned()))
+            .collect();
         Ok(Self {
             store,
             own,
@@ -192,6 +212,7 @@ impl PeerPosture {
             default: franking.default,
             modes,
             pins: Mutex::new(pins),
+            reserved,
             deviations: Deviations::new(PeerLabel::Configured(configured), MAX_WINDOWS),
         })
     }
@@ -267,7 +288,7 @@ impl PeerPosture {
         let now = self.clock.now_ms();
         match self
             .store
-            .record_peer_observation(peer.as_str(), PIN_KIND, PIN_CLASS, now, 1)
+            .record_peer_observation(peer.as_str(), PIN_KIND, PIN_CLASS, now, 1, &self.reserved)
             .await
         {
             Ok(Some(_)) => tracing::info!(
@@ -310,6 +331,7 @@ impl PeerPosture {
                 class.as_str(),
                 now,
                 suppressed.saturating_add(1),
+                &self.reserved,
             )
             .await
         {
@@ -471,6 +493,15 @@ mod tests {
         franking: &FrankingConfig,
         legacy: &[Domain],
     ) -> PeerPosture {
+        posture_for(dir, franking, legacy, BTreeSet::new()).await
+    }
+
+    async fn posture_for(
+        dir: &tempfile::TempDir,
+        franking: &FrankingConfig,
+        legacy: &[Domain],
+        configured: BTreeSet<String>,
+    ) -> PeerPosture {
         let store = Store::open(&dir.path().join("db.sqlite"), &domain("hub.example"))
             .await
             .unwrap();
@@ -480,7 +511,7 @@ mod tests {
             Arc::new(SystemClock),
             franking,
             legacy,
-            BTreeSet::new(),
+            configured,
         )
         .await
         .unwrap()
@@ -547,6 +578,44 @@ mod tests {
         assert!(p.unfranked(&peer).accepted);
         let p = posture(&dir, &FrankingConfig::default(), &[]).await;
         assert!(!p.is_pinned(&peer), "gone from the table too");
+    }
+
+    /// A configured peer's pin is written even when strangers fill the
+    /// table, so it survives a restart.
+    #[tokio::test]
+    async fn a_configured_peers_pin_survives_a_table_full_of_strangers() {
+        let dir = tempfile::tempdir().unwrap();
+        let honest = domain("honest.example");
+        {
+            let store =
+                Store::open_without_fsync(&dir.path().join("db.sqlite"), &domain("hub.example"))
+                    .await
+                    .unwrap();
+            for i in 0..crate::store::MAX_OBSERVED_PEERS {
+                store
+                    .record_peer_observation(
+                        &format!("p{i}.example"),
+                        "franks",
+                        "pin",
+                        1,
+                        1,
+                        &BTreeSet::new(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+        let configured: BTreeSet<String> = [honest.as_str().to_owned()].into();
+        let p = posture_for(&dir, &FrankingConfig::default(), &[], configured.clone()).await;
+        p.pin(&honest).await;
+        assert!(p.is_pinned(&honest));
+        // Restart: read the pin back from the table.
+        let p = posture_for(&dir, &FrankingConfig::default(), &[], configured).await;
+        assert!(
+            p.is_pinned(&honest),
+            "the pin was written despite the full table"
+        );
     }
 
     /// Ten thousand unfranked messages from one peer write one row, and

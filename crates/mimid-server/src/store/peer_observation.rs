@@ -4,12 +4,14 @@
 //! INVENTED, NOT FROM SPEC.
 
 use super::{Store, StoreError, from_sql_int, to_sql_int};
+use std::collections::BTreeSet;
 
 /// The most peers the table holds rows for. INVENTED VALUE, NOT FROM
-/// SPEC: rows are written only for authenticated peers, so their number
-/// is the configured peers times the catalogue; this bounds it whatever
-/// authenticates. An observation of a peer past it is not written (the
-/// caller still logs and counts it).
+/// SPEC: rows are written only for authenticated peers, but a provider
+/// with a DNS key can be anyone, so the table is bounded whatever
+/// authenticates. `reserved` (the operator's configured peers) are
+/// always admitted; a stranger's rows are evicted to make room for one,
+/// and strangers cannot take the slots kept for them.
 pub const MAX_OBSERVED_PEERS: usize = 1024;
 
 /// One row.
@@ -42,9 +44,15 @@ pub struct RecordedObservation {
 impl Store {
     /// Adds `n` observations of `kind`, of class `class`, by `peer` at
     /// `at_ms`: a new row, or the existing one's count raised, its class
-    /// and last sighting replaced. `None` when `peer` has no row and the
-    /// table already holds [`MAX_OBSERVED_PEERS`] peers: nothing is
-    /// written.
+    /// and last sighting replaced.
+    ///
+    /// `reserved` are the operator's configured peers. One of them is
+    /// always written: when the table is full, a peer not in `reserved`
+    /// loses its rows to make room. A peer not in `reserved` is written
+    /// only while the table holds fewer than [`MAX_OBSERVED_PEERS`] and
+    /// its non-reserved peers fewer than the capacity left after
+    /// reserving one slot per configured peer. Returns `None` when
+    /// nothing is written.
     ///
     /// # Errors
     ///
@@ -57,6 +65,7 @@ impl Store {
         class: &str,
         at_ms: u64,
         n: u64,
+        reserved: &BTreeSet<String>,
     ) -> Result<Option<RecordedObservation>, StoreError> {
         let at = to_sql_int(at_ms)?;
         let n = to_sql_int(n.max(1))?;
@@ -68,15 +77,39 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
         if existing.is_none() {
-            let (known, peers): (i64, i64) = sqlx::query_as(
-                "SELECT EXISTS (SELECT 1 FROM peer_observation WHERE peer = ?), \
-                 (SELECT count(DISTINCT peer) FROM peer_observation)",
-            )
-            .bind(peer)
-            .fetch_one(&mut *tx)
-            .await?;
-            if known == 0 && usize::try_from(peers).unwrap_or(usize::MAX) >= MAX_OBSERVED_PEERS {
-                return Ok(None);
+            let peers: Vec<(String,)> =
+                sqlx::query_as("SELECT DISTINCT peer FROM peer_observation ORDER BY peer")
+                    .fetch_all(&mut *tx)
+                    .await?;
+            if !peers.iter().any(|(known,)| known == peer) {
+                let is_reserved = reserved.contains(peer);
+                if peers.len() >= MAX_OBSERVED_PEERS {
+                    if !is_reserved {
+                        return Ok(None);
+                    }
+                    // The table is full: a configured peer takes a
+                    // stranger's slot, and a stranger never takes a
+                    // configured peer's.
+                    let Some((stranger,)) = peers.iter().find(|(known,)| !reserved.contains(known))
+                    else {
+                        return Ok(None);
+                    };
+                    sqlx::query("DELETE FROM peer_observation WHERE peer = ?")
+                        .bind(stranger)
+                        .execute(&mut *tx)
+                        .await?;
+                } else if !is_reserved {
+                    // Leave one slot for every configured peer, whether
+                    // or not it has been seen yet.
+                    let reserved_slots = reserved.len().min(MAX_OBSERVED_PEERS);
+                    let strangers = peers
+                        .iter()
+                        .filter(|(known,)| !reserved.contains(known))
+                        .count();
+                    if strangers >= MAX_OBSERVED_PEERS - reserved_slots {
+                        return Ok(None);
+                    }
+                }
             }
         }
         let (count,): (i64,) = sqlx::query_as(
@@ -176,16 +209,22 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use crate::config::Domain;
     use crate::store::Store;
 
     async fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let domain = Domain::try_from("hub.example".to_owned()).unwrap();
-        let store = Store::open(&dir.path().join("db.sqlite"), &domain)
+        let store = Store::open_without_fsync(&dir.path().join("db.sqlite"), &domain)
             .await
             .unwrap();
         (dir, store)
+    }
+
+    fn reserved(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
     }
 
     /// The first write of a (peer, kind) is new; later ones add to its
@@ -194,14 +233,28 @@ mod tests {
     async fn a_row_is_new_once_and_counts_after() {
         let (_dir, store) = store().await;
         let first = store
-            .record_peer_observation("a.example", "unfranked_in_franked_room", "wrong", 10, 1)
+            .record_peer_observation(
+                "a.example",
+                "unfranked_in_franked_room",
+                "wrong",
+                10,
+                1,
+                &BTreeSet::new(),
+            )
             .await
             .unwrap()
             .unwrap();
         assert!(first.new);
         assert_eq!(first.count, 1);
         let again = store
-            .record_peer_observation("a.example", "unfranked_in_franked_room", "downgrade", 20, 4)
+            .record_peer_observation(
+                "a.example",
+                "unfranked_in_franked_room",
+                "downgrade",
+                20,
+                4,
+                &BTreeSet::new(),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -221,7 +274,7 @@ mod tests {
         let (_dir, store) = store().await;
         for kind in ["franks", "refused_malformed"] {
             store
-                .record_peer_observation("a.example", kind, "wrong", 1, 1)
+                .record_peer_observation("a.example", kind, "wrong", 1, 1, &BTreeSet::new())
                 .await
                 .unwrap();
         }
@@ -242,7 +295,7 @@ mod tests {
             1
         );
         let again = store
-            .record_peer_observation("a.example", "franks", "pin", 2, 1)
+            .record_peer_observation("a.example", "franks", "pin", 2, 1, &BTreeSet::new())
             .await
             .unwrap()
             .unwrap();
@@ -255,25 +308,129 @@ mod tests {
         let (_dir, store) = store().await;
         for i in 0..super::MAX_OBSERVED_PEERS {
             store
-                .record_peer_observation(&format!("p{i}.example"), "franks", "pin", 1, 1)
+                .record_peer_observation(
+                    &format!("p{i}.example"),
+                    "franks",
+                    "pin",
+                    1,
+                    1,
+                    &BTreeSet::new(),
+                )
                 .await
                 .unwrap()
                 .unwrap();
         }
         assert_eq!(
             store
-                .record_peer_observation("late.example", "franks", "pin", 1, 1)
+                .record_peer_observation("late.example", "franks", "pin", 1, 1, &BTreeSet::new())
                 .await
                 .unwrap(),
             None
         );
         assert!(
             store
-                .record_peer_observation("p0.example", "refused_malformed", "wrong", 1, 1)
+                .record_peer_observation(
+                    "p0.example",
+                    "refused_malformed",
+                    "wrong",
+                    1,
+                    1,
+                    &BTreeSet::new()
+                )
                 .await
                 .unwrap()
                 .is_some(),
             "a peer with rows is still written"
+        );
+    }
+
+    /// Strangers fill the table; a configured peer still gets a row,
+    /// and a stranger cannot take it afterwards. The total stays bounded.
+    #[tokio::test]
+    async fn a_configured_peer_is_written_when_strangers_fill_the_table() {
+        let (_dir, store) = store().await;
+        for i in 0..super::MAX_OBSERVED_PEERS {
+            store
+                .record_peer_observation(
+                    &format!("p{i}.example"),
+                    "franks",
+                    "pin",
+                    1,
+                    1,
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let configured = reserved(&["honest.example"]);
+        assert!(
+            store
+                .record_peer_observation("honest.example", "franks", "pin", 1, 1, &configured)
+                .await
+                .unwrap()
+                .is_some(),
+            "the configured peer takes a stranger's slot"
+        );
+        let peers = store.peers_observed("franks").await.unwrap();
+        assert_eq!(
+            peers.len(),
+            super::MAX_OBSERVED_PEERS,
+            "the total stays bounded"
+        );
+        assert!(peers.iter().any(|peer| peer == "honest.example"));
+        assert_eq!(
+            store
+                .record_peer_observation("late.example", "franks", "pin", 1, 1, &configured)
+                .await
+                .unwrap(),
+            None,
+            "a stranger does not evict the configured peer"
+        );
+        let peers = store.peers_observed("franks").await.unwrap();
+        assert_eq!(peers.len(), super::MAX_OBSERVED_PEERS);
+        assert!(peers.iter().any(|peer| peer == "honest.example"));
+    }
+
+    /// One slot per configured peer is kept from strangers, so its first
+    /// observation is written even if the table is full of strangers.
+    #[tokio::test]
+    async fn configured_peers_have_reserved_room() {
+        let (_dir, store) = store().await;
+        let configured = reserved(&["a.example", "b.example"]);
+        for i in 0..super::MAX_OBSERVED_PEERS {
+            let written = store
+                .record_peer_observation(
+                    &format!("p{i}.example"),
+                    "franks",
+                    "pin",
+                    1,
+                    1,
+                    &configured,
+                )
+                .await
+                .unwrap();
+            if i < super::MAX_OBSERVED_PEERS - configured.len() {
+                assert!(written.is_some(), "stranger {i} fits");
+            } else {
+                assert!(written.is_none(), "stranger {i} takes a reserved slot");
+            }
+        }
+        for peer in &configured {
+            assert!(
+                store
+                    .record_peer_observation(peer, "franks", "pin", 1, 1, &configured)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{peer} has a reserved slot"
+            );
+        }
+        let peers = store.peers_observed("franks").await.unwrap();
+        assert_eq!(
+            peers.len(),
+            super::MAX_OBSERVED_PEERS,
+            "the total stays bounded"
         );
     }
 }
