@@ -476,9 +476,11 @@ out by its own connection on the old one, which the keepalive (Section
 13) has not yet found dead. It closes the oldest with a
 connection-level `Error` `rateLimited`, with `retryAfter` and a
 `detail` naming the connection cap. A client that receives it SHOULD
-wait `retryAfter` before it opens a connection again (Section 5.6);
-mimid's agent does not yet, and reopens as after any lost connection
-(Appendix B).
+wait `retryAfter` before it opens a connection again (Section 5.6).
+mimid's agent waits the longer of its usual jittered backoff and
+`retryAfter`, with `retryAfter` capped at the maximum backoff, 60 s
+(`RETRY_MAX`); after that wait its usual backoff continues. An absent
+or zero `retryAfter` leaves the usual backoff unchanged (Appendix B).
 mimid caps an account at two connections per client bound to its user
 (the subscribed and the bulk connection below), plus one more device's
 two, computed at each hello from the clients bound then (Appendix B;
@@ -2754,7 +2756,8 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Bound on one agent write | the idle tolerance of the provider's keepalive pair, or the 120 s of the pair the agent offered when the provider stated none; a write that does not finish in it ends the connection; a caller waits at most 30 s for room in the writer's queue (mimid's agent) | bead mimid-hehk.147 |
 | Idle period of the agent's connection for attachments | 30 s (mimid's agent; Section 4.6) | decision mimid-1wgh.184 |
 | Reopening the agent's connection for attachments after a failed open | after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s with each failed open in a row; transfers meanwhile fail without opening (mimid's agent) | bead mimid-1wgh.177.1.40.8 |
-| Reopening the agent's connection after it was lost | a sync woken after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s (`RETRY_MIN`, `RETRY_MAX`) while no connection is open, back to 1 s after losing a connection the provider spoke on after its hello; a request in between opens one at once (mimid's agent) | bead mimid-1wgh.177.1.13 |
+| Reopening the agent's connection after it was lost | a sync woken after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s (`RETRY_MIN`, `RETRY_MAX`) while no connection is open, back to 1 s after losing a connection the provider spoke on after its hello; a request in between opens one at once, except during the `rateLimited` wait in the next row (mimid's agent) | bead mimid-1wgh.177.1.13 |
+| Waiting to reopen the agent's connection after a connection-level `rateLimited` (Section 4.6) | the longer of the usual reconnection delay and `retryAfter`, with `retryAfter` capped at `RETRY_MAX` (60 s); an absent or zero `retryAfter` changes nothing, and the usual doubling continues afterwards (mimid's agent) | bead mimid-hehk.333 |
 | Waiting after `rateLimited` (Section 5.6) | a delay drawn from `[c / 2, c]`, `c` doubling from 1 s, or `retryAfter` if longer; at most 3 waits; a `retryAfter` over 30 s is the caller's error at once (mimid's agent) | beads mimid-e64f.21, mimid-1wgh.177.1.40.8 |
 | Holding an outbox entry after a `rateLimited` the stream gave up on (Section 5.6) | its room's entries are not sent again until `retryAfter` (at least the first wait above) has passed, by a not-before kept in memory; other rooms go on (mimid's agent) | bead mimid-xqh1 |
 | Retrying a received attachment whose `FetchAsset` failed for a reason that may pass | at a later sync, after a delay drawn from `[c / 2, c]`, `c` doubling from 30 s to 1 hour, or `retryAfter` if longer; given up after 12 attempts; at most 256 kept and 8 tried per sync (mimid's agent) | beads mimid-1wgh.14.5, mimid-1wgh.177.1.40.8 |

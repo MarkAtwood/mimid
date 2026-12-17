@@ -36,11 +36,14 @@
 //!   [`RETRY_MIN`] to [`RETRY_MAX`], with equal jitter
 //!   ([`crate::backoff`]), for as long as no
 //!   connection is open, so the caller's sync opens it again; a call in
-//!   between still opens one at once. The delay goes back to
-//!   [`RETRY_MIN`] when a connection that the provider spoke on after its
-//!   `ProviderHello` is lost, so one the provider refuses at the upgrade
-//!   or at the hello (`unauthorized`), or closes at once, is tried again
-//!   no faster than once every [`RETRY_MAX`].
+//!   between still opens one at once, except while a connection-level
+//!   `rateLimited`'s `retryAfter` wait runs. That wait is at least
+//!   `retryAfter`, capped at [`RETRY_MAX`], and the usual delay when it
+//!   is longer; an absent or zero `retryAfter` changes nothing. The delay
+//!   goes back to [`RETRY_MIN`] when a connection that the provider
+//!   spoke on after its `ProviderHello` is lost, so one the provider
+//!   refuses at the upgrade or at the hello (`unauthorized`), or closes
+//!   at once, is tried again no faster than once every [`RETRY_MAX`].
 //! - Receiving: [`Stream::messages_since`] subscribes from the agent's
 //!   saved Message state (decision mimid-1wgh.75). The `Deliver`s that
 //!   arrive are kept until the next `Position` (or the `Subscribe` `Ack`);
@@ -288,6 +291,10 @@ struct Shared {
     /// that moment, as §4.4 of draft-atwood-mimi-keepalive-00 counts
     /// the idle tolerance (bead mimid-1wgh.177.1.41).
     last_heard: Mutex<Option<tokio::time::Instant>>,
+    /// When a connection-level `rateLimited` asks for this connection
+    /// not to be reopened before, if it carried a nonzero `retryAfter`
+    /// (capped at [`RETRY_MAX`]).
+    reconnect_not_before: Mutex<Option<tokio::time::Instant>>,
     pending: Mutex<HashMap<u64, (OpKind, oneshot::Sender<Answer>)>>,
     /// The requests that timed out, by ID, so their late `Ack` or
     /// `Error` is recognised and dropped rather than ending the
@@ -518,6 +525,7 @@ impl Connection {
         let (sink, source) = socket.split();
         let shared = Arc::new(Shared {
             last_heard: Mutex::new(None),
+            reconnect_not_before: Mutex::new(None),
             pending: Mutex::default(),
             given_up: Mutex::default(),
             feed: Mutex::default(),
@@ -573,6 +581,7 @@ impl Connection {
         Self {
             shared: Arc::new(Shared {
                 last_heard: Mutex::new(None),
+                reconnect_not_before: Mutex::new(None),
                 pending: Mutex::default(),
                 given_up: Mutex::default(),
                 feed: Mutex::default(),
@@ -595,6 +604,12 @@ impl Connection {
     /// Whether the provider sent anything after its `ProviderHello`.
     fn heard(&self) -> bool {
         lock(&self.shared.last_heard).is_some()
+    }
+
+    /// When a connection-level `rateLimited` asks for this connection
+    /// not to be reopened before, if it carried a nonzero `retryAfter`.
+    fn reconnect_not_before(&self) -> Option<tokio::time::Instant> {
+        *lock(&self.shared.reconnect_not_before)
     }
 
     /// Sends a close frame, gives the writer [`CLOSE_GRACE`] to send it,
@@ -953,6 +968,16 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
                 true
             }
             None => {
+                if error.code == code::RATE_LIMITED
+                    && let Some(seconds) = error.retry_after.filter(|seconds| *seconds > 0)
+                {
+                    // The wait starts when the Error arrives, not when
+                    // the reconnection task gets to the loss, and is
+                    // capped at the longest reconnection delay. A call
+                    // made in between waits for the same instant.
+                    let wait = Duration::from_secs(seconds).min(RETRY_MAX);
+                    *lock(&shared.reconnect_not_before) = Some(tokio::time::Instant::now() + wait);
+                }
                 tracing::debug!(code = error.code, "the live stream connection was refused");
                 false
             }
@@ -1479,8 +1504,15 @@ async fn keep(link: Arc<Link>) {
             if current.heard() {
                 failures = 1;
             }
-            let wait = RECONNECT.delay(failures, None);
             let now = tokio::time::Instant::now();
+            // A connection-level `rateLimited` asks for a wait of its
+            // own. It started when the Error arrived, so only what is
+            // left of it is added to the usual schedule's choice.
+            let retry_after = current
+                .reconnect_not_before()
+                .map(|until| until.saturating_duration_since(now))
+                .filter(|wait| !wait.is_zero());
+            let wait = RECONNECT.delay(failures, retry_after);
             due = now + wait;
             #[cfg(feature = "fail-points")]
             link.points.reconnected(Reconnection::Lost {
@@ -1634,16 +1666,31 @@ impl Stream {
     async fn connection(&self) -> Result<Arc<Connection>, AgentError> {
         let link = &self.link;
         let mut current = link.connection.lock().await;
-        if link.closed.load(Ordering::SeqCst) {
-            return Err(link.closed_error());
+        loop {
+            if link.closed.load(Ordering::SeqCst) {
+                return Err(link.closed_error());
+            }
+            if current.alive() {
+                return Ok(Arc::clone(&current));
+            }
+            let Some(until) = current.reconnect_not_before() else {
+                break;
+            };
+            if until <= tokio::time::Instant::now() {
+                break;
+            }
+            // A call in between waits for the same `retryAfter` as the
+            // reconnection task. Do not hold the lock while waiting: the
+            // reconnection task needs it to see the loss.
+            drop(current);
+            tokio::time::sleep_until(until).await;
+            current = link.connection.lock().await;
         }
-        if !current.alive() {
-            let connection = link.open_connection(&link.lost).await?;
-            *current = Arc::new(connection);
-            // The new connection is not subscribed: the sync subscribes it
-            // (module documentation).
-            link.wake.notify_one();
-        }
+        let connection = link.open_connection(&link.lost).await?;
+        *current = Arc::new(connection);
+        // The new connection is not subscribed: the sync subscribes it
+        // (module documentation).
+        link.wake.notify_one();
         Ok(Arc::clone(&current))
     }
 
@@ -1651,8 +1698,19 @@ impl Stream {
     async fn reconnect(&self) -> Result<Arc<Connection>, AgentError> {
         let link = &self.link;
         let mut current = link.connection.lock().await;
-        if link.closed.load(Ordering::SeqCst) {
-            return Err(link.closed_error());
+        loop {
+            if link.closed.load(Ordering::SeqCst) {
+                return Err(link.closed_error());
+            }
+            let Some(until) = current.reconnect_not_before() else {
+                break;
+            };
+            if until <= tokio::time::Instant::now() {
+                break;
+            }
+            drop(current);
+            tokio::time::sleep_until(until).await;
+            current = link.connection.lock().await;
         }
         let connection = link.open_connection(&link.lost).await?;
         *current = Arc::new(connection);
@@ -1673,6 +1731,14 @@ impl Stream {
             Some(connection) => connection,
             None => {
                 if let Some(dead) = slot.take() {
+                    // A connection-level `rateLimited` on the
+                    // attachment connection holds its reopen to the
+                    // same wait (Section 4.6).
+                    if let Some(until) = dead.reconnect_not_before() {
+                        let mut reopen = lock(&bulk.reopen);
+                        reopen.not_before =
+                            Some(reopen.not_before.map_or(until, |at| at.max(until)));
+                    }
                     dead.close().await;
                 }
                 // After a failed open, the transfers until the backoff
@@ -2433,6 +2499,237 @@ pub(crate) mod tests {
         stream.close().await;
     }
 
+    /// A task that opens the stream again whenever its reconnection delay
+    /// wakes it, so a test can watch the provider's accepted connections.
+    #[cfg(feature = "fail-points")]
+    async fn reconnect_on_wake(stream: Arc<Stream>) {
+        let wake = stream.wake();
+        loop {
+            wake.notified().await;
+            if stream.connection().await.is_ok() {
+                return;
+            }
+        }
+    }
+
+    /// Sends the connection-level `error` and closes `socket`.
+    #[cfg(feature = "fail-points")]
+    async fn close_with(mut socket: Socket, error: ErrorMessage) {
+        send(&mut socket, ProviderMessage::Error(error)).await;
+        drop(socket);
+    }
+
+    /// The delay the reconnection task drew for the first lost
+    /// connection, once it has seen it.
+    #[cfg(feature = "fail-points")]
+    async fn first_reconnect_delay(stream: &Stream) -> Duration {
+        let steps = stream.reconnections(1).await;
+        match steps[0] {
+            Reconnection::Lost { delay, .. } => delay,
+            other => panic!("not a loss: {other:?}"),
+        }
+    }
+
+    /// Bead mimid-hehk.333: a connection-level `rateLimited` with a
+    /// `retryAfter` is waited out before a new connection is opened.
+    #[cfg(feature = "fail-points")]
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_close_waits_retry_after_before_reconnecting() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(
+            Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                .await
+                .unwrap(),
+        );
+        let socket = accepted.recv().await.unwrap();
+        close_with(
+            socket,
+            ErrorMessage {
+                retry_after: Some(5),
+                ..ErrorMessage::new(None, code::RATE_LIMITED)
+            },
+        )
+        .await;
+        assert_eq!(first_reconnect_delay(&stream).await, Duration::from_secs(5));
+        let reconnecting = tokio::spawn(reconnect_on_wake(Arc::clone(&stream)));
+
+        tokio::time::advance(Duration::from_secs(5) - Duration::from_millis(1)).await; // clock is the event: just before retryAfter
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                accepted.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "reconnected before retryAfter"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await; // clock is the event: retryAfter has passed
+        let reconnected = tokio::time::timeout(Duration::from_secs(1), accepted.recv())
+            .await
+            .expect("no reconnect after retryAfter");
+        assert!(reconnected.is_some(), "the provider stopped accepting");
+        reconnecting.await.unwrap();
+        stream.close().await;
+    }
+
+    /// Bead mimid-hehk.333: a `retryAfter` over the reconnection
+    /// schedule's maximum is capped at that maximum.
+    #[cfg(feature = "fail-points")]
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_close_caps_retry_after_at_the_maximum_backoff() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(
+            Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                .await
+                .unwrap(),
+        );
+        let socket = accepted.recv().await.unwrap();
+        close_with(
+            socket,
+            ErrorMessage {
+                retry_after: Some(RETRY_MAX.as_secs() * 2),
+                ..ErrorMessage::new(None, code::RATE_LIMITED)
+            },
+        )
+        .await;
+        assert_eq!(first_reconnect_delay(&stream).await, RETRY_MAX);
+        let reconnecting = tokio::spawn(reconnect_on_wake(Arc::clone(&stream)));
+
+        tokio::time::advance(RETRY_MAX - Duration::from_millis(1)).await; // clock is the event: just before the cap
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                accepted.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "reconnected before the cap"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await; // clock is the event: the cap has passed
+        let reconnected = tokio::time::timeout(Duration::from_secs(1), accepted.recv())
+            .await
+            .expect("no reconnect at the cap");
+        assert!(reconnected.is_some(), "the provider stopped accepting");
+        reconnecting.await.unwrap();
+        stream.close().await;
+    }
+
+    /// Bead mimid-hehk.333: a `rateLimited` without `retryAfter`, or with
+    /// zero, keeps the usual backoff.
+    #[cfg(feature = "fail-points")]
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_close_without_retry_after_keeps_the_usual_backoff() {
+        for retry_after in [None, Some(0)] {
+            let (base, mut accepted) = fake_provider().await;
+            let stream = Arc::new(
+                Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                    .await
+                    .unwrap(),
+            );
+            let socket = accepted.recv().await.unwrap();
+            close_with(
+                socket,
+                ErrorMessage {
+                    retry_after,
+                    ..ErrorMessage::new(None, code::RATE_LIMITED)
+                },
+            )
+            .await;
+            let delay = first_reconnect_delay(&stream).await;
+            assert!(
+                delay >= RETRY_MIN / 2 && delay <= RETRY_MIN,
+                "{retry_after:?}: {delay:?}"
+            );
+            stream.close().await;
+        }
+    }
+
+    /// Bead mimid-hehk.333: a connection-level error other than
+    /// `rateLimited` keeps the usual backoff, whatever `retryAfter` it
+    /// carries.
+    #[cfg(feature = "fail-points")]
+    #[tokio::test(start_paused = true)]
+    async fn another_connection_level_error_keeps_the_usual_backoff() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(
+            Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                .await
+                .unwrap(),
+        );
+        let socket = accepted.recv().await.unwrap();
+        close_with(
+            socket,
+            ErrorMessage {
+                retry_after: Some(30),
+                ..ErrorMessage::new(None, code::SERVER_FAIL)
+            },
+        )
+        .await;
+        let delay = first_reconnect_delay(&stream).await;
+        assert!(delay >= RETRY_MIN / 2 && delay <= RETRY_MIN, "{delay:?}");
+        let reconnecting = tokio::spawn(reconnect_on_wake(Arc::clone(&stream)));
+
+        tokio::time::advance(RETRY_MIN / 2 - Duration::from_millis(1)).await; // clock is the event: just before the shortest first backoff
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                accepted.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "reconnected before the usual backoff"
+        );
+        tokio::time::advance(RETRY_MIN).await; // clock is the event: the longest first backoff has passed
+        let reconnected = tokio::time::timeout(Duration::from_secs(1), accepted.recv())
+            .await
+            .expect("the usual backoff was not used");
+        assert!(reconnected.is_some(), "the provider stopped accepting");
+        reconnecting.await.unwrap();
+        stream.close().await;
+    }
+
+    /// Bead mimid-hehk.333: a call made while a connection-level
+    /// `rateLimited`'s wait runs waits for it too, rather than opening a
+    /// connection behind the reconnection task's back.
+    #[cfg(feature = "fail-points")]
+    #[tokio::test(start_paused = true)]
+    async fn a_call_during_the_rate_limited_wait_does_not_open_early() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(
+            Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                .await
+                .unwrap(),
+        );
+        let socket = accepted.recv().await.unwrap();
+        close_with(
+            socket,
+            ErrorMessage {
+                retry_after: Some(5),
+                ..ErrorMessage::new(None, code::RATE_LIMITED)
+            },
+        )
+        .await;
+        assert_eq!(first_reconnect_delay(&stream).await, Duration::from_secs(5));
+        let calling = {
+            let stream = Arc::clone(&stream);
+            tokio::spawn(async move { stream.connection().await.map(drop) })
+        };
+
+        tokio::time::advance(Duration::from_secs(5) - Duration::from_millis(1)).await; // clock is the event: just before retryAfter
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                accepted.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "a call opened a connection before retryAfter"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await; // clock is the event: retryAfter has passed
+        let reconnected = tokio::time::timeout(Duration::from_secs(1), accepted.recv())
+            .await
+            .expect("the call did not open a connection after retryAfter");
+        assert!(reconnected.is_some(), "the provider stopped accepting");
+        calling.await.unwrap().unwrap();
+        stream.close().await;
+    }
+
     /// Bead mimid-67e0.6: a request made on a connection whose reader
     /// has already ended fails at once. Its reader failed what was
     /// outstanding when it ended, so nothing would answer this one, and
@@ -2652,6 +2949,7 @@ pub(crate) mod tests {
         let connection = Connection {
             shared: Arc::new(Shared {
                 last_heard: Mutex::new(None),
+                reconnect_not_before: Mutex::new(None),
                 pending: Mutex::default(),
                 given_up: Mutex::default(),
                 feed: Mutex::default(),
