@@ -189,7 +189,6 @@ pub(crate) async fn create_core(
         Ok(()) => {}
         Err(error @ HubError::OverQuota { .. }) => {
             tracing::debug!(
-                name: "room_create_over_quota",
                 user,
                 error = &error as &dyn std::error::Error,
                 "Room/create refused: the account is alone in too many rooms"

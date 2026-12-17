@@ -477,7 +477,7 @@ impl Follower {
                         destroyed = swept.destroyed,
                         "expired consent requests and destroyed records ended"
                     ),
-                    Ok(_) => tracing::debug!(name: "consent_sweep", "nothing expired"),
+                    Ok(_) => tracing::debug!("nothing expired"),
                     Err(error) => tracing::warn!(
                         name: "consent_sweep_failed",
                         error = &error as &dyn std::error::Error,

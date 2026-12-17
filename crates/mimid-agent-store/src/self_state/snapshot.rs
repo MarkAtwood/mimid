@@ -433,7 +433,6 @@ impl Store {
         let due = *due;
         drop(state);
         tracing::debug!(
-            name: "self_state_snapshot_scheduled",
             in_ms = due.saturating_sub(now_ms()),
             "a new leaf in the self room; a snapshot is due"
         );

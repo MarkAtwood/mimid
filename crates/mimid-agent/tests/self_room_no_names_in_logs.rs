@@ -258,11 +258,16 @@ async fn no_blocked_user_or_contact_name_reaches_the_log() {
     for event in [
         "self_state_migrated",
         "self_state_snapshot_sent",
-        "self_state_merged",
         "self_state_name_replaced",
     ] {
         assert!(log.contains(event), "the exchange logged {event}");
     }
+    // A DEBUG event has no name (mimid-telemetry's policy), so the
+    // merge is found by its message.
+    assert!(
+        log.contains("merged a self-state message"),
+        "the exchange logged the merge"
+    );
     let lower = log.to_lowercase();
     for secret in SECRETS {
         let secret = secret.to_lowercase();

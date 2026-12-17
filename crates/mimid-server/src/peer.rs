@@ -395,7 +395,6 @@ fn log_refusal_reason(
     match mimi_protocol::RefusalReason::from_dictionary(extensions.dictionary()) {
         None => {}
         Some(Ok(reason)) => tracing::debug!(
-            name: "peer_update_refusal_reason",
             peer = %peer,
             room_id,
             response_code = ?response.result.response_code(),
@@ -403,7 +402,6 @@ fn log_refusal_reason(
             "peer hub gave a refusal reason"
         ),
         Some(Err(error)) => tracing::debug!(
-            name: "peer_update_refusal_reason_malformed",
             peer = %peer,
             room_id,
             error = &error as &dyn std::error::Error,
@@ -914,7 +912,6 @@ impl PeerClient {
         // The peer said when to ask again (decision mimid-1wgh.356).
         if let Some(held) = self.retry_holds.held(domain, &request) {
             tracing::debug!(
-                name: "peer_key_material_held",
                 "keyMaterial answered from the peer's last answer until its retry hint runs out"
             );
             return Ok(held);
@@ -938,7 +935,6 @@ impl PeerClient {
             .record(domain, &request, &answer, &extensions)
         {
             tracing::debug!(
-                name: "peer_key_material_retry_hint",
                 retry_after_s = seconds,
                 "peer's clients are all exhausted; not asking again until its retry hint runs out"
             );

@@ -242,8 +242,8 @@ fn span_level_does_not_export_secret_bearing_trace_events() {
             None,
         )
         .with_span_level(span_level);
-        // The shape both binaries install: a filtered text log beside the
-        // telemetry layers. With the text log at `info`, its filter is what
+        // The shape mimid and mimid-agent install: a filtered text log beside
+        // the telemetry layers. With the text log at `info`, its filter is what
         // keeps the trace callsite alive; without a second layer the
         // tracing fast path would drop the TRACE event before the
         // telemetry layer's own filter saw it, and this test would prove

@@ -157,7 +157,6 @@ impl Store {
         // settle (decisions mimid-1wgh.258, mimid-1wgh.259).
         self.apply_merged(&merged, &message.message_id);
         tracing::debug!(
-            name: "self_state_merged",
             applied = merged.applied.len(),
             stale = merged.stale,
             below_watermark = merged.below_watermark,
@@ -184,11 +183,7 @@ fn self_state_body(part: &Part) -> Option<&[u8]> {
 
 /// Logs a self-room message dropped unmerged, by why.
 fn dropped(reason: &'static str) {
-    tracing::debug!(
-        name: "self_room_message_dropped",
-        reason,
-        "a message in the self room was dropped unmerged"
-    );
+    tracing::debug!(reason, "a message in the self room was dropped unmerged");
 }
 
 #[cfg(test)]

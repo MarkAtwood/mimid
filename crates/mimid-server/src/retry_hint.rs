@@ -200,7 +200,6 @@ impl RetryHolds {
         if answer.len() > MAX_HELD_ANSWER_LEN {
             holds.remove(&key);
             tracing::debug!(
-                name: "key_material_hold_too_long",
                 peer = %peer,
                 answer_len = answer.len(),
                 max = MAX_HELD_ANSWER_LEN,
@@ -213,7 +212,6 @@ impl RetryHolds {
             holds.retain(|_, hold| now < hold.until_ms);
             if holds.len() >= MAX_HELD_RETRY_HINTS {
                 tracing::debug!(
-                    name: "key_material_holds_full",
                     peer = %peer,
                     max = MAX_HELD_RETRY_HINTS,
                     "too many keyMaterial answers held; not held"
@@ -249,7 +247,6 @@ fn earliest_hint(peer: &Domain, answer: &[u8], extensions: &[ReceivedExtensions]
             Some(Ok(hint)) => Some(hint),
             Some(Err(error)) => {
                 tracing::debug!(
-                    name: "peer_key_material_retry_hint_malformed",
                     peer = %peer,
                     client_uri = client.client_uri().as_str(),
                     error = &error as &dyn std::error::Error,

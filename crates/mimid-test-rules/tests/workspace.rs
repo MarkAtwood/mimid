@@ -1,7 +1,10 @@
-//! AGENTS.md "Tests wait on events, never on clocks" over the whole
-//! workspace: every `sleep` in test code carries
-//! `// clock is the event: <why>` on its line, or this fails and names
-//! each one by file and line.
+//! The rules no compiler checks, over the whole workspace:
+//! AGENTS.md's "Tests wait on events, never on clocks" (bead
+//! mimid-67e0), and mimid-telemetry's event-identity policy (bead
+//! mimid-hehk.207): a `sleep` in test code carries
+//! `// clock is the event: <why>` on its line; an INFO, WARN or ERROR
+//! event has a `name:`, and a DEBUG or TRACE event has none unless it is
+//! one of the named sweeps. Each failure names its file and line.
 //!
 //! Reads the sources under `crates/` only; offline, and nothing is
 //! built or run.
@@ -10,8 +13,9 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use mimid_test_rules::{MARKER, module_file, scan, test_file_name};
+use mimid_test_rules::{MARKER, NAMED_DEBUG_SWEEPS, module_file, scan, test_file_name};
 
 /// The workspace root: two levels above this crate.
 fn root() -> PathBuf {
@@ -45,9 +49,26 @@ fn rust_files(root: &Path, dir: &Path, into: &mut Vec<String>) {
     }
 }
 
-#[test]
-fn every_sleep_in_test_code_says_the_clock_is_the_event() {
-    let root = root();
+/// What the workspace's sources break.
+#[derive(Default)]
+struct Report {
+    /// Sleeps in test code without a marker and a reason.
+    sleeps: Vec<String>,
+    /// Events outside test code that break the identity policy.
+    events: Vec<String>,
+}
+
+/// The one scan both tests read.
+fn report() -> &'static Report {
+    static REPORT: OnceLock<Report> = OnceLock::new();
+    REPORT.get_or_init(|| check(&root()))
+}
+
+/// Scans the workspace once, as `sleep_test` always did: whole files of
+/// test code, and the rest of `src/` for its test items. Events are
+/// collected from `src/`, then dropped for any file found to be test
+/// code as a whole (a test module of a test file is one too).
+fn check(root: &Path) -> Report {
     let mut crates: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -60,16 +81,14 @@ fn every_sleep_in_test_code_says_the_clock_is_the_event() {
         crates.len()
     );
 
-    // Whole files of test code, and the rest of src/, scanned for its
-    // test items; a whole file's out-of-line modules are whole files too.
     let mut whole: VecDeque<String> = VecDeque::new();
     let mut src: Vec<String> = Vec::new();
     for krate in &crates {
         let mut tests = Vec::new();
-        rust_files(&root, &krate.join("tests"), &mut tests);
+        rust_files(root, &krate.join("tests"), &mut tests);
         whole.extend(tests);
         let mut files = Vec::new();
-        rust_files(&root, &krate.join("src"), &mut files);
+        rust_files(root, &krate.join("src"), &mut files);
         for file in files {
             if test_file_name(file.rsplit('/').next().unwrap_or_default()) {
                 whole.push_back(file);
@@ -79,46 +98,104 @@ fn every_sleep_in_test_code_says_the_clock_is_the_event() {
         }
     }
     let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
-    let mut findings = Vec::new();
-    let mut handle = |file: &str, scanned: mimid_test_rules::Scan, whole: &mut VecDeque<String>| {
-        for unmarked in scanned.unmarked {
-            findings.push(format!("{file}:{}: {}", unmarked.line, unmarked.text));
-        }
-        for declared in scanned.test_modules {
-            if let Some(found) = module_file(file, &declared)
-                .into_iter()
-                .find(|candidate| root.join(candidate).is_file())
-            {
-                whole.push_back(found);
+    let mut report = Report::default();
+    let mut test_files: BTreeSet<String> = whole.iter().cloned().collect();
+    let mut src_events: Vec<(String, String)> = Vec::new();
+    let mut note_modules =
+        |file: &str, scanned: &mimid_test_rules::Scan, whole: &mut VecDeque<String>| {
+            for declared in &scanned.test_modules {
+                if let Some(found) = module_file(file, declared)
+                    .into_iter()
+                    .find(|candidate| root.join(candidate).is_file())
+                {
+                    test_files.insert(found.clone());
+                    whole.push_back(found);
+                }
             }
-        }
-    };
-    let mut scanned_whole = BTreeSet::new();
+        };
     let mut files_scanned = 0usize;
     for file in &src {
         files_scanned += 1;
         let source = read(file);
-        handle(file, scan(&source, false), &mut whole);
+        let scanned = scan(&source, false);
+        for unmarked in &scanned.unmarked {
+            report
+                .sleeps
+                .push(format!("{file}:{}: {}", unmarked.line, unmarked.text));
+        }
+        for named in &scanned.named_debug {
+            let name = named.name.as_deref().unwrap_or("<not a literal>");
+            src_events.push((
+                file.clone(),
+                format!(
+                    "{file}:{}: {} event `{}` is named `{name}`; a DEBUG or TRACE \
+                     event has no name except a sweep ({})",
+                    named.line,
+                    named.level,
+                    named.text,
+                    NAMED_DEBUG_SWEEPS.join(", "),
+                ),
+            ));
+        }
+        for unnamed in &scanned.unnamed_events {
+            src_events.push((
+                file.clone(),
+                format!(
+                    "{file}:{}: {} event `{}` has no name; an INFO, WARN or ERROR \
+                     event has one",
+                    unnamed.line, unnamed.level, unnamed.text
+                ),
+            ));
+        }
+        note_modules(file, &scanned, &mut whole);
     }
+    let mut scanned_whole = BTreeSet::new();
     while let Some(file) = whole.pop_front() {
         if !scanned_whole.insert(file.clone()) {
             continue;
         }
         files_scanned += 1;
         let source = read(&file);
-        handle(&file, scan(&source, true), &mut whole);
+        let scanned = scan(&source, true);
+        note_modules(&file, &scanned, &mut whole);
+    }
+    for (file, finding) in src_events {
+        if !test_files.contains(&file) {
+            report.events.push(finding);
+        }
     }
     // A src/ file scanned for its test items and then found to be a
     // test module is reported twice; once is enough.
-    findings.sort();
-    findings.dedup();
+    report.sleeps.sort();
+    report.sleeps.dedup();
+    report.events.sort();
+    report.events.dedup();
     assert!(files_scanned > 100, "scanned only {files_scanned} files");
+    report
+}
+
+#[test]
+fn every_sleep_in_test_code_says_the_clock_is_the_event() {
+    let report = &report().sleeps;
     assert!(
-        findings.is_empty(),
+        report.is_empty(),
         "{} sleep(s) in test code without `{MARKER} <why>` on the line \
          (AGENTS.md: tests wait on events, never on clocks; wait on the \
          event, or say why the clock is it):\n{}",
-        findings.len(),
-        findings.join("\n")
+        report.len(),
+        report.join("\n")
+    );
+}
+
+#[test]
+fn every_event_follows_the_identity_policy() {
+    let report = &report().events;
+    assert!(
+        report.is_empty(),
+        "{} event(s) outside test code break mimid-telemetry's \
+         event-identity policy (INFO, WARN and ERROR events are named; \
+         DEBUG and TRACE events are not, except a sweep):\n{}",
+        report.len(),
+        report.join("\n")
     );
 }

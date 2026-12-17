@@ -469,6 +469,7 @@ async fn json_log_format_writes_named_events() {
         [
             "did_webvh_cache_sized",
             "hub_rooms_rebuilt",
+            "connection_budget",
             "provider_auth_configured",
             "server_listening",
             "shutdown_requested",

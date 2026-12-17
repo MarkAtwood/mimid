@@ -216,7 +216,6 @@ impl Store {
             let _ = self.contact_merged(contact, entry.version());
         }
         tracing::debug!(
-            name: "self_state_entry_held",
             kind = SelfStateKey::of(&entry.entry).kind(),
             "a merged self-state entry was not applied: this device's own op for its key \
              has not come back yet"

@@ -277,7 +277,6 @@ impl Store {
             self.coalesce_self_state_queue(budget);
         }
         tracing::debug!(
-            name: "self_state_reads_released",
             rooms = reads.len(),
             messages = count,
             "held reads queued for the self room"

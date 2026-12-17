@@ -1,18 +1,23 @@
-//! The rules mimid's test code keeps that no compiler checks, checked by
-//! reading the sources.
+//! The rules mimid's test code and events keep that no compiler checks,
+//! checked by reading the sources.
 //!
-//! One rule so far, AGENTS.md's "Tests wait on events, never on clocks"
-//! (bead mimid-67e0): no `sleep` in test code unless the clock is the
-//! event, and then the call's line says so with
-//! `// clock is the event: <why>`. A sleep standing in for "it has
-//! happened by now" is a guess that a loaded machine overruns, and a
-//! sleep in a loop is a poll; both have an event to wait on instead.
+//! Two rules so far:
+//!
+//! - AGENTS.md's "Tests wait on events, never on clocks" (bead
+//!   mimid-67e0): no `sleep` in test code unless the clock is the event,
+//!   and then the call's line says so with
+//!   `// clock is the event: <why>`. A sleep standing in for "it has
+//!   happened by now" is a guess that a loaded machine overruns, and a
+//!   sleep in a loop is a poll; both have an event to wait on instead.
+//! - mimid-telemetry's event-identity policy (bead mimid-hehk.207): an
+//!   INFO, WARN or ERROR event has a `name:`, and a DEBUG or TRACE event
+//!   has none, except the named sweeps in [`NAMED_DEBUG_SWEEPS`].
 //!
 //! The library is pure: it reads the text of a file it is given and says
-//! which lines break the rule and which other files are test code. The
-//! test in `tests/workspace.rs` walks the workspace and applies it, so
-//! `cargo test --workspace` fails on a new unmarked sleep and names its
-//! file and line.
+//! which lines break a rule and which other files are test code. The
+//! tests in `tests/workspace.rs` walk the workspace and apply it, so
+//! `cargo test --workspace` fails on a new unmarked sleep or a misnamed
+//! event and names its file and line.
 //!
 //! What counts as test code: every file under a crate's `tests/`; in
 //! `src/`, a file named `tests.rs` or `*_tests.rs`, a file a test module
@@ -46,6 +51,19 @@
 //!   string literal (normally blanked), the cfg is skipped as it was
 //!   when any `not(` was skipped: test code can be missed, never
 //!   reported falsely.
+//! - Events are found as `LEVEL!(...)` macros (`trace`, `debug`, `info`,
+//!   `warn`, `error`, with or without the `tracing::` path) and as
+//!   `tracing::event!(Level::LEVEL, ...)`. An event made by another
+//!   macro, a wrapper, or a `log` crate call is not seen, and a
+//!   `tracing::event!` whose level is an expression is not classified.
+//! - Only a top-level `name:` argument names an event. A `name = value`
+//!   field, a `name` field shorthand, or a `name:` inside a value does
+//!   not. A name that is not a string literal counts as named for INFO,
+//!   WARN and ERROR, but not as one of [`NAMED_DEBUG_SWEEPS`].
+//! - Nothing checks that INFO, WARN and ERROR names are lower snake case,
+//!   unique or stable, or that a DEBUG name is the INFO name of the same
+//!   sweep; the policy's three sweeps are listed in
+//!   [`NAMED_DEBUG_SWEEPS`].
 
 #![forbid(unsafe_code)]
 
@@ -61,6 +79,11 @@ pub const MARKER: &str = "// clock is the event:";
 /// `std::thread::sleep_ms`.
 pub const SLEEPS: &[&str] = &["sleep", "sleep_until", "sleep_ms"];
 
+/// The DEBUG events mimid-telemetry's policy lets keep a name: a sweep
+/// that found nothing to do, named as the INFO event it would otherwise
+/// have been, so one query shows those sweeps.
+pub const NAMED_DEBUG_SWEEPS: &[&str] = &["blob_sweep", "client_idle_sweep", "message_sweep"];
+
 /// One sleep that breaks the rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unmarked {
@@ -68,6 +91,20 @@ pub struct Unmarked {
     pub line: usize,
     /// That line, trimmed.
     pub text: String,
+}
+
+/// One event that breaks the event-identity policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Misnamed {
+    /// The line of the event macro, from 1.
+    pub line: usize,
+    /// That line, trimmed.
+    pub text: String,
+    /// The macro's level, as `DEBUG`, `TRACE`, `INFO`, `WARN` or
+    /// `ERROR`.
+    pub level: &'static str,
+    /// The `name:` value when it is a string literal.
+    pub name: Option<String>,
 }
 
 /// What [`scan`] found in one file.
@@ -79,6 +116,11 @@ pub struct Scan {
     /// The out-of-line modules the file declares that are test code: as
     /// the `#[path]` given, or as the name, for [`module_file`].
     pub test_modules: Vec<Declared>,
+    /// DEBUG and TRACE events outside test code that carry a `name:`
+    /// other than one of [`NAMED_DEBUG_SWEEPS`].
+    pub named_debug: Vec<Misnamed>,
+    /// INFO, WARN and ERROR events outside test code with no `name:`.
+    pub unnamed_events: Vec<Misnamed>,
 }
 
 /// An out-of-line module a file declares (`mod name;`).
@@ -131,9 +173,12 @@ pub fn scan(source: &str, whole_file: bool) -> Scan {
             });
         }
     }
+    let (named_debug, unnamed_events) = event_names(source, &code, &starts, &regions);
     Scan {
         unmarked,
         test_modules,
+        named_debug,
+        unnamed_events,
     }
 }
 
@@ -348,6 +393,286 @@ fn sleep_calls(code: &[u8]) -> Vec<usize> {
         }
     }
     found
+}
+
+/// A level an event macro can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn of(word: &[u8]) -> Option<Self> {
+        match word {
+            b"trace" => Some(Self::Trace),
+            b"debug" => Some(Self::Debug),
+            b"info" => Some(Self::Info),
+            b"warn" => Some(Self::Warn),
+            b"error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    fn of_tracing(word: &[u8]) -> Option<Self> {
+        match word {
+            b"TRACE" => Some(Self::Trace),
+            b"DEBUG" => Some(Self::Debug),
+            b"INFO" => Some(Self::Info),
+            b"WARN" => Some(Self::Warn),
+            b"ERROR" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "TRACE",
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+
+    fn diagnostic(self) -> bool {
+        matches!(self, Self::Trace | Self::Debug)
+    }
+}
+
+/// Each `LEVEL!(...)` or `tracing::event!(Level::LEVEL, ...)` in `code`:
+/// its offset, level, and `name:` argument. `None` is no `name:`;
+/// `Some(None)` is a `name:` whose value is not a string literal.
+fn event_calls(source: &str, code: &[u8]) -> Vec<(usize, Level, Option<Option<String>>)> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        if !ident_start(code[i]) || ident_continue_before(code, i) {
+            i += 1;
+            continue;
+        }
+        let end = i + code[i..].iter().take_while(|&&b| ident_continue(b)).count();
+        let word = &code[i..end];
+        let level = Level::of(word);
+        if (level.is_some() || word == b"event")
+            && let Some(open) = macro_open(code, end)
+            && let Some(close) = matching_paren(code, open)
+        {
+            let level = level.or_else(|| event_macro_level(code, open + 1, close));
+            if let Some(level) = level {
+                found.push((i, level, name_argument(source, code, open + 1, close)));
+            }
+        }
+        i = end;
+    }
+    found
+}
+
+/// The `(` of a macro call whose name ends at `from`, if there is one.
+fn macro_open(code: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while code.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    if code.get(i) != Some(&b'!') {
+        return None;
+    }
+    i += 1;
+    while code.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    (code.get(i) == Some(&b'(')).then_some(i)
+}
+
+/// The offset of the `)` matching the `(` at `open`.
+fn matching_paren(code: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (j, &b) in code.iter().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The level of `tracing::event!(Level::LEVEL, ...)` among its top-level
+/// arguments.
+fn event_macro_level(code: &[u8], from: usize, to: usize) -> Option<Level> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = from;
+    while i < to {
+        match code[i] {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            _ if paren == 0
+                && bracket == 0
+                && brace == 0
+                && ident_start(code[i])
+                && !ident_continue_before(code, i) =>
+            {
+                let end = i + code[i..].iter().take_while(|&&b| ident_continue(b)).count();
+                if &code[i..end] == b"Level" {
+                    let mut j = end;
+                    while code.get(j).is_some_and(u8::is_ascii_whitespace) {
+                        j += 1;
+                    }
+                    if code.get(j..j + 2) == Some(b"::") {
+                        j += 2;
+                        while code.get(j).is_some_and(u8::is_ascii_whitespace) {
+                            j += 1;
+                        }
+                        let level_end =
+                            j + code[j..].iter().take_while(|&&b| ident_continue(b)).count();
+                        return Level::of_tracing(&code[j..level_end]);
+                    }
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The top-level `name:` argument of a macro call, as
+/// [`event_calls`] describes.
+fn name_argument(source: &str, code: &[u8], from: usize, to: usize) -> Option<Option<String>> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = from;
+    while i < to {
+        match code[i] {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            _ if paren == 0
+                && bracket == 0
+                && brace == 0
+                && ident_start(code[i])
+                && !ident_continue_before(code, i) =>
+            {
+                let end = i + code[i..].iter().take_while(|&&b| ident_continue(b)).count();
+                if &code[i..end] == b"name" {
+                    let mut j = end;
+                    while code.get(j).is_some_and(u8::is_ascii_whitespace) {
+                        j += 1;
+                    }
+                    if code.get(j) == Some(&b':') {
+                        return Some(string_literal_at(source, j + 1));
+                    }
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The string literal starting after `from` whitespace, if there is one.
+/// Escapes are kept as written: none of [`NAMED_DEBUG_SWEEPS`] has one.
+fn string_literal_at(source: &str, from: usize) -> Option<String> {
+    let s = source.as_bytes();
+    let mut i = from;
+    while s.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    if s.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let mut out = Vec::new();
+    while i < s.len() {
+        match s[i] {
+            b'"' => return String::from_utf8(out).ok(),
+            b'\\' => {
+                out.push(b'\\');
+                if let Some(&next) = s.get(i + 1) {
+                    out.push(next);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// The events in `source` that break the identity policy, with those
+/// inside `regions` (test code) left out.
+fn event_names(
+    source: &str,
+    code: &[u8],
+    starts: &[usize],
+    regions: &[Range<usize>],
+) -> (Vec<Misnamed>, Vec<Misnamed>) {
+    let mut named_debug = Vec::new();
+    let mut unnamed_events = Vec::new();
+    for (at, level, name) in event_calls(source, code) {
+        if regions.iter().any(|r| r.contains(&at)) {
+            continue;
+        }
+        let line = line_of(starts, at);
+        let text = source
+            .lines()
+            .nth(line - 1)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if level.diagnostic() {
+            if let Some(name) = name {
+                let allowed = level == Level::Debug
+                    && name
+                        .as_deref()
+                        .is_some_and(|n| NAMED_DEBUG_SWEEPS.contains(&n));
+                if !allowed {
+                    named_debug.push(Misnamed {
+                        line,
+                        text,
+                        level: level.as_str(),
+                        name,
+                    });
+                }
+            }
+        } else if name.is_none() {
+            unnamed_events.push(Misnamed {
+                line,
+                text,
+                level: level.as_str(),
+                name: None,
+            });
+        }
+    }
+    (named_debug, unnamed_events)
 }
 
 /// The attribute starting at the `#` at `i`: its end, and its text with
@@ -869,5 +1194,105 @@ pub(crate) mod fixtures;
         assert!(test_file_name("tests.rs"));
         assert!(test_file_name("agent_didwebvh_tests.rs"));
         assert!(!test_file_name("attests.rs"));
+    }
+
+    #[test]
+    fn info_warn_and_error_events_must_have_a_name() {
+        let source = r#"
+fn events() {
+    tracing::info!("unnamed");
+    tracing::warn!(name: "named", "named");
+    tracing::error!(target: "t", name: "named", "named");
+    tracing::info!(name: name, "an expression is still a name");
+    tracing::info!(name, "shorthand is a field, not the event's name");
+    tracing::warn!(name = "a field", "a field is not the event's name");
+}
+"#;
+        let found: Vec<usize> = scan(source, false)
+            .unnamed_events
+            .iter()
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(found, [3, 7, 8]);
+    }
+
+    #[test]
+    fn debug_events_may_only_keep_a_sweep_name() {
+        let source = r#"
+fn events() {
+    tracing::debug!("unnamed");
+    tracing::debug!(name: "agent_outbox_not_yet", "a name");
+    tracing::debug!(name: "blob_sweep", "an allowed sweep");
+    tracing::trace!(name: "client_idle_sweep", "not a DEBUG sweep");
+    tracing::debug!(name: which, "an expression is not a listed sweep");
+}
+"#;
+        let found: Vec<(usize, Option<String>)> = scan(source, false)
+            .named_debug
+            .into_iter()
+            .map(|m| (m.line, m.name))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (4, Some("agent_outbox_not_yet".to_owned())),
+                (6, Some("client_idle_sweep".to_owned())),
+                (7, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_inside_a_field_value_does_not_name_an_event() {
+        let source = r#"
+fn events() {
+    tracing::info!(payload = Wrapper { name: "x" }, "nested");
+    tracing::info!(payload = wrap(name: "x"), "nested");
+    tracing::info!(target: "name: blanked", "name: blanked");
+    tracing::info!(name: "real", payload = Wrapper { name: "x" }, "named");
+}
+"#;
+        let scanned = scan(source, false);
+        let found: Vec<usize> = scanned.unnamed_events.iter().map(|m| m.line).collect();
+        assert_eq!(found, [3, 4, 5]);
+        assert!(scanned.named_debug.is_empty());
+    }
+
+    #[test]
+    fn the_event_macro_is_read() {
+        let source = r#"
+fn events() {
+    tracing::event!(Level::DEBUG, name: "blob_sweep", "allowed");
+    tracing::event!(Level::DEBUG, name: "other", "named");
+    tracing::event!(target: "t", Level::WARN, "unnamed");
+    tracing::event!(Level::INFO, name: "named", "named");
+}
+"#;
+        let scanned = scan(source, false);
+        let debug: Vec<usize> = scanned.named_debug.iter().map(|m| m.line).collect();
+        let high: Vec<usize> = scanned.unnamed_events.iter().map(|m| m.line).collect();
+        assert_eq!(debug, [4]);
+        assert_eq!(high, [5]);
+    }
+
+    #[test]
+    fn events_in_test_code_are_not_checked() {
+        let source = r#"
+#[cfg(test)]
+mod tests {
+    fn f() {
+        tracing::debug!(name: "a_test_event", "test");
+        tracing::info!("unnamed in test");
+    }
+}
+
+fn production() {
+    tracing::debug!(name: "a_production_event", "production");
+}
+"#;
+        let scanned = scan(source, false);
+        let found: Vec<usize> = scanned.named_debug.iter().map(|m| m.line).collect();
+        assert_eq!(found, [11]);
+        assert!(scanned.unnamed_events.is_empty());
     }
 }

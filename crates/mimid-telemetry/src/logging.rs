@@ -1,8 +1,7 @@
-//! The `tracing` subscriber either binary installs, and its JSON output
-//! (beads mimid-bfzm, mimid-c90r).
+//! The `tracing` subscriber the three binaries install, and its JSON
+//! output (beads mimid-bfzm, mimid-c90r).
 //!
-//! `RUST_LOG` filters events and spans; both binaries default it to
-//! `info`.
+//! `RUST_LOG` filters events and spans; all three default it to `info`.
 //! [`LOG_FORMAT_VAR`] (`MIMID_LOG_FORMAT`) selects the output on standard
 //! output:
 //!
@@ -22,22 +21,23 @@
 //!             "fields": {"endpoint": "keyMaterial", "peer": "b.example"}}]}
 //! ```
 //!
-//! `event` is the event's stable name. Every INFO, WARN and ERROR event of
-//! either binary has one (`name: "..."` at the call site, lower snake
-//! case). A DEBUG or TRACE event has none, with one exception: one of
-//! mimid-server's sweeps that found nothing to do carries the name of the
-//! INFO event it would otherwise have been (`blob_sweep`,
-//! `message_sweep`, `client_idle_sweep`), so that one query over the name
-//! shows every sweep and not only the sweeps that deleted something. An
-//! error field holds the error's message, and
+//! `event` is the event's stable name. Every INFO, WARN and ERROR event
+//! of the three binaries has one (`name: "..."` at the call site, lower
+//! snake case). A DEBUG or TRACE event has none, with one exception:
+//! the three named sweeps that found nothing to do carry the name of
+//! the INFO event they would otherwise have been (`blob_sweep`,
+//! `message_sweep`, `client_idle_sweep`), so that one query over the
+//! name shows those sweeps and not only the runs that deleted
+//! something. An error field holds the error's message, and
 //! `<field>.sources` the messages of its source chain, as the text format
 //! shows them.
 //!
-//! [`log_layer`] builds the writing layer either binary installs, in
+//! [`log_layer`] builds the writing layer all three binaries install, in
 //! either format, together with the [`LogLevel`] that switches its filter
-//! to `debug` and back while the process runs (both binaries do it on
-//! SIGUSR2; bead mimid-1wgh.196). Only the writing layer's filter
-//! changes: the OpenTelemetry layers keep their own.
+//! to `debug` and back while the process runs (`mimid` and `mimid-agent`
+//! do it on SIGUSR2; `mimid-irc` has no such switch; bead
+//! mimid-1wgh.196). Only the writing layer's filter changes: the
+//! OpenTelemetry layers keep their own.
 //!
 //! # Limitations
 //!
@@ -78,9 +78,9 @@ pub const SECRET_BEARING_TARGETS: [&str; 2] = ["tungstenite", "tokio_tungstenite
 /// `tungstenite::protocol=trace`) is not overridden, and is the
 /// operator's explicit choice.
 ///
-/// Both binaries apply this to `RUST_LOG` before building the text log,
-/// and [`crate::Telemetry::layers`] applies it again to the directives it
-/// is given for the exported spans and log records. The second
+/// All three binaries apply this to `RUST_LOG` before building the text
+/// log, and [`crate::Telemetry::layers`] applies it again to the
+/// directives it is given for the exported spans and log records. The second
 /// application is what keeps a `span_level` of `trace` from exporting
 /// the `ClientHello` frame, so a caller that passes an uncapped `RUST_LOG`
 /// cannot bypass it either; applying it twice is harmless, since the
@@ -169,7 +169,7 @@ where
     )
 }
 
-/// The layer that writes the log, as either binary installs it on a
+/// The layer that writes the log, as the three binaries install it on a
 /// [`Registry`]: boxed, because the two [`LogFormat`]s are two types.
 pub type LogLayer = Box<dyn Layer<Registry> + Send + Sync + 'static>;
 

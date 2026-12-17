@@ -4,10 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "mimid's log format, OpenTelemetry export and refusal counters, shared by the server and the agent"
+description = "mimid's log format, OpenTelemetry export and refusal counters, shared by its three binaries"
 
-# A leaf crate: it depends on no other mimid crate, so both binaries and
-# the libraries under them can depend on it (bead mimid-c90r).
+# A leaf crate: it depends on no other mimid crate, so all three binaries
+# and the libraries under them can depend on it (bead mimid-c90r).
 [dependencies]
 # The metrics API, not the SDK: counting a refusal is the API crate's
 # job, exporting it the SDK's, and a library crate that only counts does
@@ -30,8 +30,8 @@ thiserror = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["json"], optional = true }
 
 [features]
-# The subscriber side: the JSON log format and the OTLP exporters. The
-# two binaries turn it on; a library crate that only counts refusals
+# The subscriber side: the JSON log format and the OTLP exporters. All
+# three binaries turn it on; a library crate that only counts refusals
 # leaves it off.
 export = [
     "dep:tracing",

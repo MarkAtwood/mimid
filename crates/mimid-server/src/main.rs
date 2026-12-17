@@ -858,7 +858,6 @@ fn read_mem_available() -> Option<u64> {
         .as_deref()
         .and_then(mimi_mls::didwebvh::mem_available);
     tracing::debug!(
-        name: "did_webvh_cache_memory_read",
         available,
         "available memory read for the did:webvh log cache"
     );

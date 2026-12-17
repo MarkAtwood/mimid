@@ -205,7 +205,7 @@ impl ConnectionBudget {
         let source: RlimitSource = Arc::new(|| getrlimit(Resource::Nofile));
         let rlimit = source();
         let (limit, reserved) = Self::limits_for(rlimit, peers);
-        log_budget("connection_budget", rlimit, limit, reserved, peers);
+        log_budget(false, rlimit, limit, reserved, peers);
         Arc::new(Self {
             state: Mutex::new(BudgetState::new(limit, reserved)),
             changed: Notify::new(),
@@ -292,13 +292,7 @@ impl ConnectionBudget {
         let rlimit = source();
         let (limit, reserved) = Self::limits_for(rlimit, self.extra_reserve);
         if (state.limit, state.reserved) != (limit, reserved) {
-            log_budget(
-                "connection_budget_changed",
-                rlimit,
-                limit,
-                reserved,
-                self.extra_reserve,
-            );
+            log_budget(true, rlimit, limit, reserved, self.extra_reserve);
             state.limit = limit;
             state.reserved = reserved;
         }
@@ -470,20 +464,30 @@ impl Drop for ConnectionPermit {
     }
 }
 
-/// Logs the budget at startup or after a change.
-fn log_budget(name: &'static str, rlimit: Rlimit, limit: usize, reserved: usize, peers: usize) {
+/// Logs the budget at startup (`changed` false) or after a change.
+fn log_budget(changed: bool, rlimit: Rlimit, limit: usize, reserved: usize, peers: usize) {
     let limit_text = rlimit
         .current
         .map_or_else(|| "infinity".to_owned(), |soft| soft.to_string());
-    tracing::info!(
-        name,
-        rlimit = limit_text,
-        reserved,
-        connections = limit,
-        local_reserved = ConnectionBudget::local_reserved_for(limit),
-        peers,
-        "accepted connection budget computed from RLIMIT_NOFILE"
-    );
+    macro_rules! log {
+        ($event:literal) => {
+            tracing::info!(
+                name: $event,
+                name = $event,
+                rlimit = limit_text,
+                reserved,
+                connections = limit,
+                local_reserved = ConnectionBudget::local_reserved_for(limit),
+                peers,
+                "accepted connection budget computed from RLIMIT_NOFILE"
+            )
+        };
+    }
+    if changed {
+        log!("connection_budget_changed");
+    } else {
+        log!("connection_budget");
+    }
 }
 
 #[cfg(test)]

@@ -160,19 +160,16 @@ impl IdleClientSweeper {
     ///
     /// A sweep that changed something is INFO, because a client losing
     /// its binding or KeyPackages is visible to it; one that found
-    /// nothing is DEBUG. Each event carries its name, as `blob_sweep`
-    /// and `message_sweep` do, so one query shows every sweep.
+    /// nothing is DEBUG. The INFO event carries its name, as `blob_sweep`
+    /// and `message_sweep` do, so one query shows every sweep that
+    /// deleted something.
     ///
     /// # Errors
     ///
     /// Returns the store's error, already logged; the next sweep goes on.
     pub async fn sweep(&self) -> Result<u64, StoreError> {
         match self.key_packages.delete_expired_key_packages().await {
-            Ok(0) => tracing::debug!(
-                name: "key_package_expiry_sweep",
-                users = 0,
-                "no expired KeyPackages"
-            ),
+            Ok(0) => tracing::debug!(users = 0, "no expired KeyPackages"),
             Ok(users) => tracing::info!(
                 name: "key_package_expiry_sweep",
                 users,

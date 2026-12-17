@@ -110,8 +110,8 @@
 //!   none while the breaker is closed or probing, none for a peer
 //!   without rows, and none in a pause whose failure carried a
 //!   `Retry-After`, which a check would otherwise cut short. Each check
-//!   is logged at DEBUG (`fanout_reachability_checked`), and one that
-//!   brings the probe forward at INFO (`fanout_destination_reachable`).
+//!   is logged at DEBUG, and one that brings the probe forward at INFO
+//!   (`fanout_destination_reachable`).
 //! - A window: the most rows one request to a peer named in
 //!   [`Batching::peers`] may carry, within [`BatchLimits::max_messages`].
 //!   It starts at the limit, halves (to at least one) on each failure,
@@ -1080,7 +1080,6 @@ impl<L: LocalDelivery> Shared<L> {
             .get_mut(domain)
             .is_some_and(|health| health.end_check(now, result.is_ok()));
         tracing::debug!(
-            name: "fanout_reachability_checked",
             %domain,
             reachable = result.is_ok(),
             error = result.as_ref().err().map(|error| error as &dyn Error),

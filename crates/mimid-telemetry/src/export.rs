@@ -1,5 +1,5 @@
-//! OpenTelemetry export (beads mimid-ndov, mimid-c90r), for either
-//! binary.
+//! OpenTelemetry export (beads mimid-ndov, mimid-c90r), for `mimid` and
+//! `mimid-agent`; `mimid-irc` has no telemetry configuration.
 //!
 //! `tracing` stays the instrumentation API (the logging rule: keep the
 //! established facility, change exporters, not call sites). When
@@ -47,8 +47,8 @@
 //! - Metrics labels are bounded on purpose: the route, the configured peer,
 //!   the authentication mechanism, a fixed refusal reason. Nothing is
 //!   labelled by a domain an unauthenticated request names. This binds
-//!   every instrument either binary builds, not only the ones that
-//!   existed when the rule was written.
+//!   every instrument any of the three binaries builds, not only the
+//!   ones that existed when the rule was written.
 //! - `service.instance.id` says which process this is, so a collector
 //!   holding both a provider's and a user's exports can tell them
 //!   apart: for mimid-agent that is the user's own URI.

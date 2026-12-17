@@ -8840,7 +8840,6 @@ impl Agent {
             Err(failure) => {
                 let error = failure.into_error();
                 tracing::debug!(
-                    name: "agent_pending_proposals_unknown",
                     room_id = room,
                     error = &error as &dyn std::error::Error,
                     "the hub's pending proposals could not be fetched; the stored ones are kept"
@@ -8870,7 +8869,6 @@ impl Agent {
                 "stored proposals the hub no longer holds were discarded"
             ),
             Err(error) => tracing::debug!(
-                name: "agent_pending_proposals_unknown",
                 room_id = room,
                 error = &error as &dyn std::error::Error,
                 "the hub's pending proposals could not be read; the stored ones are kept"
@@ -8927,7 +8925,6 @@ impl Agent {
             // (binary-live-stream.md §5.6; bead mimid-xqh1).
             if self.outbox_not_before.contains_key(&entry.room) {
                 tracing::debug!(
-                    name: "agent_outbox_not_yet",
                     room_id = entry.room,
                     "the room's outbox entries wait for the provider's retryAfter"
                 );
@@ -9508,7 +9505,6 @@ impl Agent {
         match member.discard_own_proposals(&self.identity, &sent, &still_pending) {
             Ok(0) => {}
             Ok(removed) => tracing::debug!(
-                name: "agent_refused_proposals_discarded",
                 room_id = room,
                 count = removed,
                 "this device's refused proposals were removed from the group"

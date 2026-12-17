@@ -148,7 +148,6 @@ impl Store {
             }
             if let Err(e) = sight(&mut state, new, &mut changes) {
                 tracing::debug!(
-                    name: "catalogue_sighting_refused",
                     invite = number,
                     reason = %e,
                     "an invite's room was not kept in the catalogue"

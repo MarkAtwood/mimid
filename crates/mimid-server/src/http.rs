@@ -874,7 +874,6 @@ fn required_components(extensions: &mimi_protocol::ReceivedExtensions) -> Vec<u1
         Some(Ok(required)) => required.components().to_vec(),
         Some(Err(error)) => {
             tracing::debug!(
-                name: "key_material_required_components_malformed",
                 error = &error as &dyn std::error::Error,
                 "request's required components are malformed; ignored"
             );
