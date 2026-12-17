@@ -129,6 +129,34 @@ use tokio::sync::watch;
 use scram::{ClientFirst, ITERATIONS, KEY_LEN, SALT_LEN, ScramError, ServerFirst, Verifier};
 use tickets::{Ticket, TicketError};
 
+/// Test only: makes [`os_random`] fail, so a test can see how a caller
+/// reports an OS RNG failure without an OS that fails.
+#[cfg(test)]
+mod rng_hook {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn fails() -> bool {
+        FAILS.with(Cell::get)
+    }
+
+    pub(super) fn set(fail: bool) {
+        FAILS.with(|fails| fails.set(fail));
+    }
+}
+
+/// `octets` from the OS RNG.
+fn os_random(octets: &mut [u8]) -> Result<(), getrandom::Error> {
+    #[cfg(test)]
+    if rng_hook::fails() {
+        return Err(getrandom::Error::UNSUPPORTED);
+    }
+    getrandom::fill(octets)
+}
+
 /// This part's row in `schema_version`.
 const SCHEMA_PART: &str = "credentials";
 
@@ -1499,12 +1527,12 @@ impl Logins {
     /// # Errors
     ///
     /// [`ScramError`] for a malformed message or a channel-binding
-    /// request, and [`ScramError::Malformed`] if the OS RNG fails.
+    /// request, and [`ScramError::Unavailable`] if the OS RNG fails.
     pub fn scram_start(&self, client_first: &[u8]) -> Result<ServerFirst, ScramError> {
         self.refresh_quietly();
         let client = ClientFirst::parse(client_first)?;
         let mut octets = [0u8; 18];
-        getrandom::fill(&mut octets).map_err(|_| ScramError::Malformed)?;
+        os_random(&mut octets).map_err(|_| ScramError::Unavailable)?;
         let nonce = {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD.encode(octets)
@@ -2727,6 +2755,18 @@ mod tests {
         assert!(!username_may_present(Some(b"alice"), b"bob.not-a-secret"));
         assert!(username_may_present(None, shown));
         assert!(username_may_present(Some(b"anyone"), b"token"));
+    }
+
+    /// An OS RNG failure is RFC 5802 §7's `other-error`, not the client's
+    /// `invalid-encoding`: the nonce cannot be made, and the exchange is
+    /// unavailable rather than malformed.
+    #[test]
+    fn an_os_rng_failure_is_not_a_malformed_scram_message() {
+        let two = two();
+        rng_hook::set(true);
+        let result = two.logins.scram_start(b"n,,n=bob,r=abcdefghijklmnop");
+        rng_hook::set(false);
+        assert!(matches!(result, Err(ScramError::Unavailable)), "{result:?}");
     }
 
     /// Oracle: RFC 5802 §3 and RFC 7677, through a client written here

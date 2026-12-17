@@ -82,7 +82,7 @@ use crate::render::{JMAP, Render, laid_over, not_rendered};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PersistError {
-    /// Reading or writing the file failed.
+    /// Reading or writing the file failed, or SQLite did.
     #[error("the plaintext store {path}")]
     Io {
         /// The file.
@@ -788,5 +788,41 @@ mod blob_name_tests {
             &mut ids,
         );
         assert_eq!(ids, BTreeSet::from(["sA", "sT", "sT2"].map(String::from)));
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    /// A SQLite failure reaches the caller as the I/O failure it is,
+    /// with the SQLite error kept, not as a malformed store (bead
+    /// mimid-hehk.150).
+    #[test]
+    fn a_database_failure_keeps_its_sqlite_error() {
+        let sqlite = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            Some("database or disk is full".to_owned()),
+        );
+        let error = file_error(
+            Path::new("mimid.sqlite"),
+            FileError::Database {
+                path: PathBuf::from("mimid.sqlite"),
+                source: sqlite,
+            },
+        );
+        let PersistError::Io { path, source } = &error else {
+            panic!("not PersistError::Io: {error:?}");
+        };
+        assert_eq!(path.as_path(), Path::new("mimid.sqlite"));
+        let sqlite = source
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<rusqlite::Error>())
+            .expect("the SQLite error is the I/O error's payload");
+        assert_eq!(
+            sqlite.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        assert!(std::error::Error::source(&error).is_some());
     }
 }

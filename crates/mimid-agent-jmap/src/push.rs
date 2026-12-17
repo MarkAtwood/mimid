@@ -133,10 +133,38 @@ fn fresh_id() -> Result<String, BackendSetError<MemoryError>> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Test only: makes [`os_random`] fail, so the mapping is tested
+/// without an OS that fails.
+#[cfg(test)]
+mod rng_hook {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn fails() -> bool {
+        FAILS.with(Cell::get)
+    }
+
+    pub(super) fn set(fail: bool) {
+        FAILS.with(|fails| fails.set(fail));
+    }
+}
+
+/// `bytes` from the OS RNG.
+fn os_random(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    #[cfg(test)]
+    if rng_hook::fails() {
+        return Err(getrandom::Error::UNSUPPORTED);
+    }
+    getrandom::fill(bytes)
+}
+
 /// A verification code of [`CODE_OCTETS`] from the system CSPRNG, hex.
 fn code() -> Result<String, PushError> {
     let mut bytes = [0u8; CODE_OCTETS];
-    getrandom::fill(&mut bytes).map_err(|e| PushError::Malformed(e.to_string()))?;
+    os_random(&mut bytes).map_err(|_| PushError::Random)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -513,5 +541,20 @@ impl PushSubscriptionBackend for PushBackend {
             .await
             .map_err(set_error)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An OS RNG failure is not the client's malformed subscription: no
+    /// verification code can be made, so the push is unavailable.
+    #[test]
+    fn an_os_rng_failure_is_not_a_malformed_push() {
+        rng_hook::set(true);
+        let result = code();
+        rng_hook::set(false);
+        assert!(matches!(result, Err(PushError::Random)), "{result:?}");
     }
 }

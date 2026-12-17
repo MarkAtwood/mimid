@@ -613,14 +613,14 @@ impl Store {
         // delivery comes again, to merge again (self_state::receive).
         let mut self_state = self.self_state();
         match delivered {
-            Some((agent, receipt)) => file.save_with(prepared, |tx| {
-                crate::db::write_self_state(tx, user, &self_state)?;
+            Some((agent, receipt)) => file.save_with(prepared, |tx, path| {
+                crate::db::write_self_state(tx, path, user, &self_state)?;
                 agent
                     .acknowledge_in(receipt, tx)
                     .map_err(FileError::Acknowledge)
             }),
-            None => file.save_with(prepared, |tx| {
-                crate::db::write_self_state(tx, user, &self_state).map(|_| ())
+            None => file.save_with(prepared, |tx, path| {
+                crate::db::write_self_state(tx, path, user, &self_state).map(|_| ())
             }),
         }
         .map(|_| self_state.written())

@@ -180,6 +180,9 @@ pub enum PushError {
     /// The endpoint is longer than [`MAX_ENDPOINT_LEN`].
     #[error("the push endpoint is too long (at most {MAX_ENDPOINT_LEN} octets)")]
     TooLong,
+    /// The OS RNG failed.
+    #[error("the OS random number generator failed")]
+    Random,
 }
 
 /// One Web Push subscription (RFC 8030 §4, RFC 8291 §2).

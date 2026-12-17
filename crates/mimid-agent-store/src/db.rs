@@ -125,7 +125,7 @@ pub enum FileError {
         #[source]
         source: std::io::Error,
     },
-    /// SQLite failed.
+    /// SQLite failed, as when the disk is full or the file is read-only.
     #[error("the plaintext store database {path}")]
     Database {
         /// The database file.
@@ -788,7 +788,7 @@ impl Database {
     /// [`FileError::Malformed`] if a record cannot be encoded. Nothing is
     /// then written.
     pub fn save(&mut self, state: &State) -> Result<usize, FileError> {
-        self.save_with(Prepared::of(state)?, |_| Ok(()))
+        self.save_with(Prepared::of(state)?, |_, _| Ok(()))
     }
 
     /// Whether `prepared` and the blobs set last
@@ -806,7 +806,8 @@ impl Database {
     /// rows are written and before the commit (the agent's
     /// acknowledgement, `Agent::acknowledge_in`). Crate-private: `also` is
     /// handed the transaction, a connection to every user's rows
-    /// (docs/design/multi-user-agent.md §3).
+    /// (docs/design/multi-user-agent.md §3), and the database's path, so
+    /// what it writes reports [`FileError::Database`] with it.
     ///
     /// # Errors
     ///
@@ -815,7 +816,7 @@ impl Database {
     pub(crate) fn save_with(
         &mut self,
         prepared: Prepared,
-        also: impl FnOnce(&Transaction<'_>) -> Result<(), FileError>,
+        also: impl FnOnce(&Transaction<'_>, &Path) -> Result<(), FileError>,
     ) -> Result<usize, FileError> {
         let Prepared { rows, catalogue } = prepared;
         let empty = BTreeMap::new();
@@ -864,9 +865,21 @@ impl Database {
                 }
             }
         }
-        written += write_catalogue(&tx, self.user, &self.saved_catalogue, &catalogue)?;
-        written += write_blob_refs(&tx, self.user, &self.saved_blob_refs, &self.blob_refs)?;
-        also(&tx)?;
+        written += write_catalogue(
+            &tx,
+            &self.path,
+            self.user,
+            &self.saved_catalogue,
+            &catalogue,
+        )?;
+        written += write_blob_refs(
+            &tx,
+            &self.path,
+            self.user,
+            &self.saved_blob_refs,
+            &self.blob_refs,
+        )?;
+        also(&tx, &self.path)?;
         tx.commit().map_err(database)?;
         self.saved = rows;
         self.saved_catalogue = catalogue;
@@ -953,13 +966,21 @@ fn blob_hash(id: &str) -> Option<&str> {
 
 /// Writes in `tx` `user`'s `blob_refs` rows that differ between `before`
 /// and `now`, and returns how many it wrote or deleted.
+///
+/// # Errors
+///
+/// [`FileError::Database`] if SQLite fails.
 fn write_blob_refs(
     tx: &Transaction<'_>,
+    path: &Path,
     user: UserId,
     before: &BTreeSet<String>,
     now: &BTreeSet<String>,
 ) -> Result<usize, FileError> {
-    let sql = |e: rusqlite::Error| malformed(format!("writing the blob references: {e}"));
+    let database = |source| FileError::Database {
+        path: path.to_owned(),
+        source,
+    };
     let mut written = 0;
     for id in before.difference(now) {
         if let Some(hash) = blob_hash(id) {
@@ -968,7 +989,7 @@ fn write_blob_refs(
                     "DELETE FROM blob_refs WHERE user_id = ?1 AND hash = ?2",
                     params![user, hash],
                 )
-                .map_err(sql)?;
+                .map_err(database)?;
         }
     }
     for id in now.difference(before) {
@@ -978,7 +999,7 @@ fn write_blob_refs(
                     "INSERT OR IGNORE INTO blob_refs (user_id, hash) VALUES (?1, ?2)",
                     params![user, hash],
                 )
-                .map_err(sql)?;
+                .map_err(database)?;
         }
     }
     Ok(written)
@@ -1068,7 +1089,7 @@ impl Database {
             source,
         };
         let tx = self.gate.begin(&mut self.connection).map_err(database)?;
-        let written = write_self_state(&tx, self.user, table)?;
+        let written = write_self_state(&tx, &self.path, self.user, table)?;
         tx.commit().map_err(database)?;
         table.written();
         Ok(written)
@@ -1083,14 +1104,19 @@ impl Database {
 ///
 /// # Errors
 ///
-/// [`FileError::Malformed`] if SQLite fails or an entry cannot be
-/// encoded; the transaction should then be dropped.
+/// [`FileError::Database`] if SQLite fails, and
+/// [`FileError::Malformed`] if an entry cannot be encoded; the
+/// transaction should then be dropped.
 pub(crate) fn write_self_state(
     tx: &Transaction<'_>,
+    path: &Path,
     user: UserId,
     table: &SelfStateTable,
 ) -> Result<usize, FileError> {
-    let sql = |e: rusqlite::Error| malformed(format!("writing self-state: {e}"));
+    let database = |source| FileError::Database {
+        path: path.to_owned(),
+        source,
+    };
     let (changed, watermark_changed) = table.changes();
     let mut written = 0;
     for key in changed {
@@ -1116,14 +1142,14 @@ pub(crate) fn write_self_state(
                         encoded
                     ],
                 )
-                .map_err(sql)?;
+                .map_err(database)?;
             }
             None => {
                 tx.execute(
                     "DELETE FROM self_state WHERE user_id = ?1 AND kind = ?2 AND key = ?3",
                     params![user, kind, key.as_bytes()],
                 )
-                .map_err(sql)?;
+                .map_err(database)?;
             }
         }
         written += 1;
@@ -1140,7 +1166,7 @@ pub(crate) fn write_self_state(
                 [user],
             ),
         }
-        .map_err(sql)?;
+        .map_err(database)?;
         written += 1;
     }
     Ok(written)
@@ -1268,11 +1294,15 @@ impl Database {
 /// details row is replaced. A room gone takes its rows with it.
 fn write_catalogue(
     tx: &Transaction<'_>,
+    path: &Path,
     user: UserId,
     before: &Catalogue,
     now: &Catalogue,
 ) -> Result<usize, FileError> {
-    let sql = |e: rusqlite::Error| malformed(format!("writing the catalogue: {e}"));
+    let database = |source| FileError::Database {
+        path: path.to_owned(),
+        source,
+    };
     let (before, now) = (before.rows(), now.rows());
     let mut written = 0;
     for uri in before.keys().filter(|uri| !now.contains_key(*uri)) {
@@ -1286,7 +1316,7 @@ fn write_catalogue(
                     &format!("DELETE FROM {table} WHERE user_id = ?1 AND uri = ?2"),
                     params![user, uri],
                 )
-                .map_err(sql)?;
+                .map_err(database)?;
         }
     }
     for (uri, entry) in now {
@@ -1306,7 +1336,7 @@ fn write_catalogue(
                     json(&entry.room.ext)?
                 ],
             )
-            .map_err(sql)?;
+            .map_err(database)?;
             written += 1;
         }
         let old_sightings: BTreeMap<u64, &Sighting> = old
@@ -1320,7 +1350,7 @@ fn write_catalogue(
                     "DELETE FROM catalogue_sightings WHERE user_id = ?1 AND id = ?2",
                     params![user, id.cast_signed()],
                 )
-                .map_err(sql)?;
+                .map_err(database)?;
         }
         for s in &entry.sightings {
             if old_sightings.get(&s.id) == Some(&s) {
@@ -1341,7 +1371,7 @@ fn write_catalogue(
                     s.name
                 ],
             )
-            .map_err(sql)?;
+            .map_err(database)?;
             written += 1;
         }
         if old.and_then(|o| o.details.as_ref()) != entry.details.as_ref() {
@@ -1350,7 +1380,7 @@ fn write_catalogue(
                     "DELETE FROM catalogue_details WHERE user_id = ?1 AND uri = ?2",
                     params![user, uri],
                 )
-                .map_err(sql)?;
+                .map_err(database)?;
             if let Some(d) = &entry.details {
                 tx.execute(
                     "INSERT INTO catalogue_details \
@@ -1365,7 +1395,7 @@ fn write_catalogue(
                         json(&d.record)?
                     ],
                 )
-                .map_err(sql)?;
+                .map_err(database)?;
                 written += 1;
             }
         }
@@ -1409,6 +1439,8 @@ fn keyed<R: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::self_state::codec::{Block, Op, Version};
+    use crate::self_state::merge::SelfStateTable;
 
     /// Every connection the agent opens on its database commits without
     /// waiting for the device: `synchronous` is NORMAL, not SQLite's
@@ -1451,15 +1483,15 @@ mod tests {
                 base: None,
             })],
         );
-        let failed = db.save_with(Prepared::of(&state).unwrap(), |tx| {
-            write_self_state(tx, user, &table)?;
+        let failed = db.save_with(Prepared::of(&state).unwrap(), |tx, path| {
+            write_self_state(tx, path, user, &table)?;
             Err(FileError::Malformed("the caller's own failure".to_owned()))
         });
         assert!(matches!(failed, Err(FileError::Malformed(_))));
         assert!(db.load_self_state().unwrap().is_empty());
         assert_eq!(table.changes().0.len(), 1);
-        db.save_with(Prepared::of(&state).unwrap(), |tx| {
-            write_self_state(tx, user, &table).map(|_| ())
+        db.save_with(Prepared::of(&state).unwrap(), |tx, path| {
+            write_self_state(tx, path, user, &table).map(|_| ())
         })
         .unwrap();
         table.written();
@@ -1486,5 +1518,214 @@ mod tests {
             .query_row("PRAGMA synchronous", [], |row| row.get(0))
             .unwrap();
         assert_eq!(synchronous, 1, "NORMAL (1), not FULL (2)");
+    }
+
+    const BOB: &str = "mimi://a.example/u/bob";
+
+    /// Bob's rows of a new database in `dir`.
+    fn open_db(dir: &tempfile::TempDir) -> Database {
+        let path = dir.path().join("mimid.sqlite");
+        let tenant =
+            mimid_agent_core::users::ensure(&Connection::open(&path).unwrap(), BOB, "t").unwrap();
+        Database::open(&path, &tenant).unwrap()
+    }
+
+    /// `count` blob ids, each a prefix and a 64-digit hex SHA-256.
+    fn blob_ids(count: usize) -> BTreeSet<String> {
+        (0..count).map(|n| format!("s{n:064x}")).collect()
+    }
+
+    /// `count` block registers, each of a user of its own.
+    fn self_state_entries(count: usize) -> SelfStateTable {
+        let mut table = SelfStateTable::new();
+        let ops: Vec<Op> = (0..count)
+            .map(|n| {
+                Op::Block(Block {
+                    user: format!("mimi://a.example/u/{n}"),
+                    blocked: true,
+                    base: None,
+                })
+            })
+            .collect();
+        let _ = table.apply_ops(
+            Version {
+                accepted_at: 1,
+                message_id: mimi_content::MessageId([1; 32]),
+            },
+            &ops,
+        );
+        table
+    }
+
+    /// `rooms` catalogue rooms of `sightings` sightings each, every name
+    /// at the catalogue's bound, so writing them takes many pages.
+    fn filled_catalogue(rooms: usize, sightings: usize) -> Catalogue {
+        let mut catalogue = Catalogue::default();
+        let joined = BTreeSet::new();
+        for room in 0..rooms {
+            for sighting in 0..sightings {
+                let _ = catalogue.add_sighting(
+                    crate::catalogue::NewSighting {
+                        uri: format!("mimi://hub.example/r/room{room}"),
+                        kind: crate::record::SightingKind::Message,
+                        at: sighting as u64 + 1,
+                        by: Some("mimi://a.example/u/alice".to_owned()),
+                        message: Some(format!("M{room}-{sighting}")),
+                        name: Some("x".repeat(crate::catalogue::MAX_CATALOGUE_NAME)),
+                    },
+                    &joined,
+                );
+            }
+        }
+        catalogue
+    }
+
+    /// Makes `db`'s next write need a page it may not add, so SQLite
+    /// answers `SQLITE_FULL`: a full disk without filling one.
+    fn full(db: &Database) {
+        db.connection
+            .pragma_update(None, "max_page_count", 1)
+            .unwrap();
+    }
+
+    /// Makes the next write of `tx` fail `SQLITE_READONLY`.
+    fn read_only(tx: &Transaction<'_>) {
+        tx.pragma_update(None, "query_only", true).unwrap();
+    }
+
+    /// `error` is the SQLite failure `code` with its message, not a
+    /// [`FileError::Malformed`], and its source is the rusqlite error.
+    fn assert_sqlite_error(error: &FileError, code: rusqlite::ErrorCode, text: &str) {
+        match error {
+            FileError::Database { source, .. } => {
+                match source {
+                    rusqlite::Error::SqliteFailure(sqlite, _) => {
+                        assert_eq!(sqlite.code, code, "{source}");
+                    }
+                    other => panic!("not a SQLite failure: {other:?}"),
+                }
+                assert!(source.to_string().contains(text), "{source}");
+            }
+            other => panic!("not FileError::Database: {other:?}"),
+        }
+        assert!(
+            std::error::Error::source(error).is_some_and(|source| source.is::<rusqlite::Error>())
+        );
+    }
+
+    #[test]
+    fn a_full_disk_writing_blob_references_is_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let user = db.user();
+        full(&db);
+        let tx = db.gate.begin(&mut db.connection).unwrap();
+        let error =
+            write_blob_refs(&tx, &db.path, user, &BTreeSet::new(), &blob_ids(10_000)).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
+    }
+
+    #[test]
+    fn a_read_only_database_writing_blob_references_is_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let user = db.user();
+        let tx = db.gate.begin(&mut db.connection).unwrap();
+        read_only(&tx);
+        let error =
+            write_blob_refs(&tx, &db.path, user, &BTreeSet::new(), &blob_ids(1)).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::ReadOnly, "readonly");
+    }
+
+    #[test]
+    fn a_full_disk_writing_self_state_is_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let user = db.user();
+        let table = self_state_entries(5_000);
+        full(&db);
+        let tx = db.gate.begin(&mut db.connection).unwrap();
+        let error = write_self_state(&tx, &db.path, user, &table).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
+    }
+
+    #[test]
+    fn a_read_only_database_writing_self_state_is_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let user = db.user();
+        let table = self_state_entries(1);
+        let tx = db.gate.begin(&mut db.connection).unwrap();
+        read_only(&tx);
+        let error = write_self_state(&tx, &db.path, user, &table).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::ReadOnly, "readonly");
+    }
+
+    #[test]
+    fn a_full_disk_writing_the_catalogue_is_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let user = db.user();
+        let now = filled_catalogue(
+            crate::catalogue::MAX_CATALOGUE_ROOMS,
+            crate::catalogue::MAX_SIGHTINGS_PER_ROOM,
+        );
+        full(&db);
+        let tx = db.gate.begin(&mut db.connection).unwrap();
+        let error = write_catalogue(&tx, &db.path, user, &Catalogue::default(), &now).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
+    }
+
+    #[test]
+    fn a_read_only_database_writing_the_catalogue_is_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let user = db.user();
+        let now = filled_catalogue(1, 1);
+        let tx = db.gate.begin(&mut db.connection).unwrap();
+        read_only(&tx);
+        let error = write_catalogue(&tx, &db.path, user, &Catalogue::default(), &now).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::ReadOnly, "readonly");
+    }
+
+    /// The blob-reference write through the call a store makes, so the path
+    /// of the database reaches its error.
+    #[test]
+    fn a_save_reports_a_full_disk_writing_blob_references_as_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let state = State::new(BOB);
+        db.save(&state).unwrap();
+        db.set_blob_refs(blob_ids(10_000));
+        full(&db);
+        let error = db.save(&state).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
+    }
+
+    /// The catalogue write through the call a store makes, so the path of
+    /// the database reaches its error.
+    #[test]
+    fn a_save_reports_a_full_disk_writing_the_catalogue_as_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        db.save(&State::new(BOB)).unwrap();
+        let mut state = State::new(BOB);
+        state.catalogue = filled_catalogue(
+            crate::catalogue::MAX_CATALOGUE_ROOMS,
+            crate::catalogue::MAX_SIGHTINGS_PER_ROOM,
+        );
+        full(&db);
+        let error = db.save(&state).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
+    }
+
+    #[test]
+    fn saving_self_state_reports_a_full_disk_as_a_database_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let mut table = self_state_entries(5_000);
+        full(&db);
+        let error = db.save_self_state(&mut table).unwrap_err();
+        assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
     }
 }
