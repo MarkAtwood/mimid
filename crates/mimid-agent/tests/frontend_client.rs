@@ -39,7 +39,9 @@ use mimid_frontend::flow;
 use mimid_frontend_client::{ChangeHook, Client, Config as ClientConfig, Status};
 use tokio::sync::broadcast;
 
-/// The longest any one wait here takes before the test fails.
+/// The hang bound for any wait here: a wait that should end on a signal
+/// fails after this long, while a loaded machine is not held to a short
+/// deadline.
 const WAIT: Duration = Duration::from_secs(60);
 
 fn socket_config(server: &common::Server, dir: &Path) -> Config {
@@ -475,7 +477,7 @@ async fn agent_stopped_reads_answer_writes_are_refused_and_nothing_is_queued() {
     // Writes, each refused at once.
     let lost_room = client.new_key();
     let lost_message = client.new_key();
-    let refused = tokio::time::timeout(Duration::from_secs(5), async {
+    let refused = tokio::time::timeout(WAIT, async {
         is_agent_down(
             client
                 .create_room(lost_room.clone(), "while down", &[])

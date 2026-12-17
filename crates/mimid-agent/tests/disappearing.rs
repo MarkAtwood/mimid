@@ -60,6 +60,25 @@ async fn message(client: &Client, store: &Store, chat: &str, body: &str) -> Valu
     .await
 }
 
+/// The Message with `body` in `chat`, once there, failing at `expires_at`
+/// rather than waiting for a message that its sender's time then keeps
+/// from being stored.
+async fn message_before(
+    client: &Client,
+    store: &Store,
+    chat: &str,
+    body: &str,
+    expires_at: &str,
+) -> Value {
+    let deadline = mimid_agent_store::convert::parse_utc_date(expires_at).unwrap();
+    let wait = Duration::from_millis(deadline.saturating_sub(now_ms()) + 1);
+    tokio::time::timeout(wait, message(client, store, chat, body))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{body:?} did not reach its reader before its expiry {expires_at}")
+        })
+}
+
 /// Waits until Message `id` is gone: `notFound` in `Message/get`.
 async fn gone(client: &Client, store: &Store, id: &str) {
     common::until_probe(&format!("{id} gone"), store, || async {
@@ -149,12 +168,12 @@ async fn senders_time_read_rules_and_policy_over_jmap() {
         "{refused}"
     );
 
-    let timed_at = from_now(6_000);
+    let timed_at = from_now(300_000);
     let timed_a = post(&a, &chat_a, "timed", json!({"senderExpiresAt": timed_at})).await;
     let burn_a = post(&a, &chat_a, "burn", json!({"burnOnRead": true})).await;
     let after_a = post(&a, &chat_a, "after", json!({"expiresAfterReadSeconds": 1})).await;
 
-    let timed_b = message(&b, &bob.store, &chat_b, "timed").await;
+    let timed_b = message_before(&b, &bob.store, &chat_b, "timed", &timed_at).await;
     let burn_b = message(&b, &bob.store, &chat_b, "burn").await;
     let after_b = message(&b, &bob.store, &chat_b, "after").await;
     assert_eq!(timed_b["senderExpiresAt"], json!(timed_at), "{timed_b}");
@@ -185,13 +204,17 @@ async fn senders_time_read_rules_and_policy_over_jmap() {
     gone(&b, &bob.store, &id(&after_b)).await;
     assert!(there(&a, &id(&burn_a)).await && there(&a, &id(&after_a)).await);
 
-    // The sender's time: both copies go.
+    // The sender's time: both copies go. The time is far ahead so that
+    // delivery cannot race it, and the deletion is driven at exactly that
+    // time instead of waited out.
+    let expires = mimid_agent_store::convert::parse_utc_date(&timed_at).unwrap();
+    for (store, key) in [(&bob.store, id(&timed_b)), (&alice.store, id(&timed_a))] {
+        assert!(store.expire_due(expires - 1).is_empty(), "not before");
+        assert_eq!(store.expire_due(expires), [key]);
+        store.save().await.unwrap();
+    }
     gone(&b, &bob.store, &id(&timed_b)).await;
     gone(&a, &alice.store, &id(&timed_a)).await;
-    assert!(
-        now_ms() >= mimid_agent_store::convert::parse_utc_date(&timed_at).unwrap(),
-        "not before its time"
-    );
     let destroyed = destroyed_since(&b, &since).await;
     for m in [&burn_b, &after_b, &timed_b] {
         assert!(destroyed.contains(&id(m)), "{destroyed:?} has {}", id(m));
@@ -241,11 +264,16 @@ async fn a_deletion_due_while_stopped_happens_at_start() {
     let bob = Running::start(&bob_config).await;
     let (a, b) = (alice.client().await, bob.client().await);
     let (chat_a, chat_b) = chat(&a, &b, &bob.store, BOB).await;
-    let at = from_now(4_000);
-    post(&a, &chat_a, "while away", json!({"senderExpiresAt": at})).await;
+    // Measure one whole posting and delivery, then give the timed message
+    // four of those, at least 4 s, cut to the whole second that is sent.
+    // A loaded machine must not make it late before bob is even stopped.
+    let started = now_ms();
     post(&a, &chat_a, "kept", json!({})).await;
-    let away = message(&b, &bob.store, &chat_b, "while away").await;
     message(&b, &bob.store, &chat_b, "kept").await;
+    let took = now_ms().saturating_sub(started);
+    let at = from_now((4 * took).max(4_000));
+    post(&a, &chat_a, "while away", json!({"senderExpiresAt": at})).await;
+    let away = message_before(&b, &bob.store, &chat_b, "while away", &at).await;
     bob.stop().await;
     // Here the clock is the event: the message is due at `at`, and
     // bob's daemon is stopped, so nothing will be published until it
@@ -273,11 +301,16 @@ async fn across_two_providers() {
     let bob = Running::start(&config(&b_server, BOB_B, dir.path(), "any")).await;
     let (a, b) = (alice.client().await, bob.client().await);
     let (chat_a, chat_b) = chat(&a, &b, &bob.store, BOB_B).await;
-    let at = from_now(5_000);
-    let timed_a = post(&a, &chat_a, "timed", json!({"senderExpiresAt": at})).await;
+    // Measure a whole posting and delivery across the two providers, then
+    // give the timed message four of those, at least 5 s, cut to the whole
+    // second that is sent.
+    let started = now_ms();
     let burn_a = post(&a, &chat_a, "burn", json!({"burnOnRead": true})).await;
-    let timed_b = message(&b, &bob.store, &chat_b, "timed").await;
     let burn_b = message(&b, &bob.store, &chat_b, "burn").await;
+    let took = now_ms().saturating_sub(started);
+    let at = from_now((4 * took).max(5_000));
+    let timed_a = post(&a, &chat_a, "timed", json!({"senderExpiresAt": at})).await;
+    let timed_b = message_before(&b, &bob.store, &chat_b, "timed", &at).await;
     assert_eq!(timed_b["senderExpiresAt"], json!(at));
     assert_eq!(burn_b["burnOnRead"], json!(true));
     b.call(

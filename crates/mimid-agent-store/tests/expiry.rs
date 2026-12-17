@@ -949,8 +949,16 @@ async fn a_wait_for_a_message_past_its_time_fails() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let pair = pair(&server, dir.path()).await;
     // The clock is the event, as in
-    // `a_message_past_its_time_is_not_stored_or_restored`.
-    let due = now_ms() + 1_200;
+    // `a_message_past_its_time_is_not_stored_or_restored`: alice must
+    // still send the message before its time, so measure a send of hers
+    // first and give this one four of those, at least two seconds, rounded
+    // up to the whole second that is sent. A fixed 1.2 s left as little as
+    // 0.2 s after that rounding, which a loaded machine overran (bead
+    // mimid-1wgh.177.1.36).
+    let started = now_ms();
+    send(&pair, "first", MessageExpiry::default()).await;
+    let took = now_ms().saturating_sub(started);
+    let due = (now_ms() + (4 * took).max(2_000)).div_ceil(1000) * 1000;
     send(&pair, "late", at(due)).await;
     let wait = Duration::from_millis(due.saturating_sub(now_ms()) + 1);
     tokio::time::sleep(wait).await; // clock is the event: "late" falls due at `due`

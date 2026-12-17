@@ -82,6 +82,8 @@ mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 # features mimid-agent has.
 rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
 tempfile = "=3.23.0"
-tokio.workspace = true
+# The runner tests pause Tokio's clock so a 60 s grace is virtual
+# (tests/groundwork.rs).
+tokio = { workspace = true, features = ["test-util"] }
 # The log as the text format writes it (runner's log_report test).
 tracing-subscriber.workspace = true

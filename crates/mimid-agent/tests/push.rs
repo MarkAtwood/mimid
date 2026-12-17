@@ -33,6 +33,11 @@ use tokio::time::Instant;
 /// A poll interval no test waits out.
 const HOUR_MS: u64 = 3_600_000;
 
+/// A hang bound, not a latency assertion: a wait that should end on an
+/// event fails after this long, while a loaded machine is not held to a
+/// short deadline.
+const HANG_BOUND: Duration = Duration::from_secs(60);
+
 const SENT_AT: &str = "2026-11-20T12:00:00Z";
 
 /// alice's and bob's daemons on `server`, polling every `interval_ms`;
@@ -221,13 +226,14 @@ async fn a_refused_stream_is_tried_again_after_growing_delays() {
     server.push.refuse(true);
     let (lost, lost_at, delay) = cut_during_a_sync(&alice, &server).await;
     // Bounded, unlike the waits of the other tests: an agent that waits
-    // for its poll would otherwise hang here for the hour, and the
-    // bound, at least four times the sum of the three delays, is what
-    // this test is about.
-    let steps = tokio::time::timeout(Duration::from_secs(30), provider.reconnections(lost + 4))
+    // for its poll would otherwise hang here for the hour. The bound is
+    // only a hang bound, not part of the delay schedule asserted below.
+    let steps = tokio::time::timeout(HANG_BOUND, provider.reconnections(lost + 4))
         .await
         .unwrap_or_else(|_| {
-            panic!("not woken three times in 30 s after the loss, with the poll an hour away")
+            panic!(
+                "not woken three times in {HANG_BOUND:?} after the loss, with the poll an hour away"
+            )
         });
     let woke: Vec<(Instant, Duration)> = steps[lost + 1..]
         .iter()
@@ -280,15 +286,14 @@ async fn a_refused_stream_is_tried_again_after_growing_delays() {
     // long before the poll.
     let opened = server.push.opened();
     server.push.refuse(false);
-    server
-        .push
-        .until("the stream let in", opened + 1, |p| p.opened())
-        .await;
-    assert!(
-        lost_at.elapsed() < Duration::from_secs(30),
-        "{:?}",
-        lost_at.elapsed()
-    );
+    tokio::time::timeout(
+        HANG_BOUND,
+        server
+            .push
+            .until("the stream let in", opened + 1, |p| p.opened()),
+    )
+    .await
+    .expect("the next delay did not let the stream in");
 
     // The provider speaks on the new connection (the Ack of a request
     // of the test's own), which is then lost: the delay drawn is the

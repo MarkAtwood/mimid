@@ -21,39 +21,41 @@ use std::time::Duration;
 use common::{ALICE, device, server};
 use mimid_agent_core::{AgentError, ProviderHandle};
 
-/// Long enough for any call to the in-process server to answer.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+/// A hang bound, not a latency assertion: a call that never answers
+/// fails after this long, while a loaded machine is not held to a short
+/// deadline.
+const HANG_BOUND: Duration = Duration::from_secs(60);
 
-/// Every read the handle offers, each within [`ANSWERS_WITHIN`].
+/// Every read the handle offers, each within [`HANG_BOUND`].
 async fn every_read(handle: &ProviderHandle) {
     for (what, done) in [
         (
             "ListChats",
-            tokio::time::timeout(ANSWERS_WITHIN, handle.chats())
+            tokio::time::timeout(HANG_BOUND, handle.chats())
                 .await
                 .map(|r| r.map(drop)),
         ),
         (
             "ListKeyPackages",
-            tokio::time::timeout(ANSWERS_WITHIN, handle.key_package_ids())
+            tokio::time::timeout(HANG_BOUND, handle.key_package_ids())
                 .await
                 .map(|r| r.map(drop)),
         ),
         (
             "ListConsent",
-            tokio::time::timeout(ANSWERS_WITHIN, handle.consents())
+            tokio::time::timeout(HANG_BOUND, handle.consents())
                 .await
                 .map(|r| r.map(drop)),
         ),
         (
             "ListClients",
-            tokio::time::timeout(ANSWERS_WITHIN, handle.clients())
+            tokio::time::timeout(HANG_BOUND, handle.clients())
                 .await
                 .map(|r| r.map(drop)),
         ),
         (
             "Barrier",
-            tokio::time::timeout(ANSWERS_WITHIN, handle.barrier()).await,
+            tokio::time::timeout(HANG_BOUND, handle.barrier()).await,
         ),
     ] {
         done.unwrap_or_else(|_| panic!("{what} did not answer"))
@@ -157,11 +159,11 @@ async fn a_held_request_waits_for_its_release_and_every_request_is_counted() {
         let handle = handle.clone();
         tokio::spawn(async move { handle.chats().await })
     };
-    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+    tokio::time::timeout(HANG_BOUND, held.reached())
         .await
         .expect("the request never came");
     // Other kinds go on meanwhile.
-    tokio::time::timeout(ANSWERS_WITHIN, handle.key_package_ids())
+    tokio::time::timeout(HANG_BOUND, handle.key_package_ids())
         .await
         .expect("ListKeyPackages did not answer")
         .unwrap();
@@ -175,7 +177,7 @@ async fn a_held_request_waits_for_its_release_and_every_request_is_counted() {
     tokio::time::sleep(Duration::from_millis(100)).await; // clock is the event: a bounded negative, argued above
     assert!(!call.is_finished(), "the held request was answered");
     held.release();
-    tokio::time::timeout(ANSWERS_WITHIN, call)
+    tokio::time::timeout(HANG_BOUND, call)
         .await
         .expect("the released request was not answered")
         .unwrap()

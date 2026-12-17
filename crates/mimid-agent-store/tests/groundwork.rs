@@ -38,6 +38,11 @@ const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
 const CAROL: &str = "mimi://a.example/u/carol";
 
+/// A hang bound, not a latency assertion: a wait that should end on an
+/// event fails after this long, while a loaded machine is not held to a
+/// short deadline.
+const HANG_BOUND: Duration = Duration::from_secs(60);
+
 /// A running server: its base URL and a token per user.
 struct Server {
     base: String,
@@ -1705,8 +1710,13 @@ async fn a_loop_past_the_grace_period_is_aborted_and_named() {
     stop.send_replace(true);
     // `join_within` is what is under test: it waits its grace period
     // out and then aborts, so it returns on its own and needs no outer
-    // deadline.
-    let outcome = runner.join_within(Duration::from_millis(200)).await;
+    // deadline. The grace is a hang bound, not the short scheduling
+    // window the expiry loop used to have to fit into. Time is paused, so
+    // the bound is virtual: Tokio runs the expiry loop before advancing
+    // to the deadline, and the test does not wait 60 s on the wall clock.
+    tokio::time::pause();
+    let outcome = runner.join_within(HANG_BOUND).await;
+    tokio::time::resume();
     assert_eq!(
         outcome.aborted,
         vec!["sync loop"],
@@ -1726,7 +1736,7 @@ async fn a_loop_past_the_grace_period_is_aborted_and_named() {
         RunnerHooks::new(),
     );
     stop.send_replace(true);
-    let outcome = runner.join_within(Duration::from_secs(5)).await;
+    let outcome = runner.join_within(HANG_BOUND).await;
     assert!(outcome.clean(), "{outcome:?}");
 }
 
@@ -2471,12 +2481,11 @@ async fn the_provider_handle_answers_while_the_agent_is_locked() {
     let server = server(dir.path(), &[ALICE]).await;
     let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
     let held = alice.agent().lock().await;
-    let within = Duration::from_secs(10);
-    tokio::time::timeout(within, alice.provider().chats())
+    tokio::time::timeout(HANG_BOUND, alice.provider().chats())
         .await
         .expect("ListChats did not answer")
         .unwrap();
-    tokio::time::timeout(within, alice.provider().key_package_ids())
+    tokio::time::timeout(HANG_BOUND, alice.provider().key_package_ids())
         .await
         .expect("ListKeyPackages did not answer")
         .unwrap();

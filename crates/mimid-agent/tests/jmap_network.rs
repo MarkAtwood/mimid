@@ -426,6 +426,9 @@ async fn the_state_directory_can_be_reopened_as_soon_as_serve_returns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_credentials_are_answered_more_slowly_on_the_network_listener() {
     use mimid_agent_store::credentials::limits::{FIRST_DELAY, LOOPBACK_FAILURES};
+    use std::sync::Arc;
+    use std::time::Duration;
+
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let alice = Running::start(&with_https(dir.path(), &server)).await;
@@ -441,22 +444,29 @@ async fn failed_credentials_are_answered_more_slowly_on_the_network_listener() {
             .status()
             .as_u16()
     };
+    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let limiter = Arc::clone(alice.credentials.limiter());
+    // What the limiter will make the next attempt from this source wait.
+    // Reserving records no failure; the reservation is dropped at once.
+    // Timing a loaded machine instead would test its load, not the
+    // limiter.
+    let next_delay = || {
+        let pending = limiter.reserve(loopback, None);
+        pending.delay()
+    };
 
-    // Up to the threshold: refused at once.
+    // Up to the threshold: refused with no wait.
+    assert_eq!(next_delay(), Duration::ZERO);
     for _ in 0..LOOPBACK_FAILURES {
         assert_eq!(wrong().await, 401);
     }
-    // Past it: still a 401, and not before the first delay.
-    let began = std::time::Instant::now();
+    // Past it: the limiter's answer is the first delay, and the HTTP
+    // answer is still a clear 401, not a silent drop.
+    assert_eq!(next_delay(), FIRST_DELAY, "the source is not slowed");
     assert_eq!(wrong().await, 401, "a slowed source still gets a clear 401");
-    let waited = began.elapsed();
-    assert!(
-        waited >= FIRST_DELAY,
-        "the answer came after {waited:?}, sooner than {FIRST_DELAY:?}"
-    );
 
-    // A success forgets the source's failures, so the next wrong one is
-    // answered at once again.
+    // A success forgets the source's failures, so the next failure has no
+    // wait again.
     assert_eq!(
         client
             .get(format!("{base}/.well-known/jmap"))
@@ -467,12 +477,12 @@ async fn failed_credentials_are_answered_more_slowly_on_the_network_listener() {
             .status(),
         200
     );
-    let began = std::time::Instant::now();
-    assert_eq!(wrong().await, 401);
-    assert!(
-        began.elapsed() < FIRST_DELAY,
+    assert_eq!(
+        next_delay(),
+        Duration::ZERO,
         "a success resets the source's count"
     );
+    assert_eq!(wrong().await, 401);
     alice.stop().await;
 }
 

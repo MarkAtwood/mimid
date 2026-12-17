@@ -365,9 +365,10 @@ async fn a_reconnect_lists_the_chats_again() {
     }
 }
 
-/// Long enough for anything the in-process server answers; a send that
-/// takes longer is waiting for something else.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+/// A hang bound, not a latency assertion: the in-process server answers
+/// when it answers, and a wait that should end on an event fails after
+/// this long, while a loaded machine is not held to a short deadline.
+const HANG_BOUND: Duration = Duration::from_secs(60);
 
 /// The runner turns whose top-ups are counted: those after the hook of
 /// turn [`QUIET_FROM`], up to the hook of turn [`QUIET_FROM`] +
@@ -430,7 +431,7 @@ async fn idle_runner_turns_list_no_key_packages() {
         &stopping,
         hooks,
     );
-    tokio::time::timeout(Duration::from_secs(60), finished)
+    tokio::time::timeout(HANG_BOUND, finished)
         .await
         .expect("the runner's turns")
         .unwrap();
@@ -473,10 +474,10 @@ async fn a_send_completes_while_a_key_package_publish_is_held() {
         &stopping,
         RunnerHooks::new(),
     );
-    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+    tokio::time::timeout(HANG_BOUND, held.reached())
         .await
         .expect("the top-up to publish");
-    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+    tokio::time::timeout(HANG_BOUND, bob.send(bob.new_key(), &room, "now", &[]))
         .await
         .expect("the send waited for the held publish")
         .unwrap();
@@ -519,15 +520,15 @@ async fn a_send_completes_while_an_upload_is_held() {
             bob.send(bob.new_key(), &room, "", &[file]).await
         }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+    tokio::time::timeout(HANG_BOUND, held.reached())
         .await
         .expect("the send to upload");
-    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+    tokio::time::timeout(HANG_BOUND, bob.send(bob.new_key(), &room, "now", &[]))
         .await
         .expect("the send waited for the held upload")
         .unwrap();
     held.release();
-    let sent = tokio::time::timeout(ANSWERS_WITHIN, uploading)
+    let sent = tokio::time::timeout(HANG_BOUND, uploading)
         .await
         .expect("the send with the file")
         .unwrap()
@@ -690,10 +691,10 @@ async fn a_send_completes_while_a_consent_list_is_held() {
         let bob = Arc::clone(&bob);
         async move { bob.sync().await.map(drop) }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+    tokio::time::timeout(HANG_BOUND, held.reached())
         .await
         .expect("the sync to list the Consent records");
-    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &own, "now", &[]))
+    tokio::time::timeout(HANG_BOUND, bob.send(bob.new_key(), &own, "now", &[]))
         .await
         .expect("the send waited for the held ListConsent")
         .unwrap();
@@ -728,10 +729,10 @@ async fn consents_and_devices_do_not_hold_the_agent() {
                 }
             }
         });
-        tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        tokio::time::timeout(HANG_BOUND, held.reached())
             .await
             .unwrap_or_else(|_| panic!("{call} to ask the provider"));
-        tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &own, call, &[]))
+        tokio::time::timeout(HANG_BOUND, bob.send(bob.new_key(), &own, call, &[]))
             .await
             .unwrap_or_else(|_| panic!("the send waited for {call}"))
             .unwrap();

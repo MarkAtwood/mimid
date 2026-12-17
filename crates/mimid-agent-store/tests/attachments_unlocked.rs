@@ -46,9 +46,10 @@ use mimid_server::stream::{self, StreamOptions};
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
 
-/// Long enough for anything the in-process server answers; a send that
-/// takes longer is waiting for something else.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+/// A hang bound, not a latency assertion: the in-process server answers
+/// when it answers, and a wait that should end on an event fails after
+/// this long, while a loaded machine is not held to a short deadline.
+const HANG_BOUND: Duration = Duration::from_secs(60);
 
 struct Server {
     base: String,
@@ -249,15 +250,15 @@ async fn a_send_completes_while_a_retry_fetch_is_held() {
         let bob = Arc::clone(&bob);
         async move { bob.sync().await }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+    tokio::time::timeout(HANG_BOUND, held.reached())
         .await
         .expect("the sync to fetch the attachment again");
-    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+    tokio::time::timeout(HANG_BOUND, bob.send(bob.new_key(), &room, "now", &[]))
         .await
         .expect("the send waited for the held retry")
         .unwrap();
     held.release();
-    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+    let report = tokio::time::timeout(HANG_BOUND, syncing)
         .await
         .expect("the sync")
         .unwrap()
@@ -307,7 +308,7 @@ async fn sync_held_at_the_fetch(
             }
         }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+    tokio::time::timeout(HANG_BOUND, held.reached())
         .await
         .expect("the sync to fetch the attachment");
     (syncing, held)
@@ -328,12 +329,12 @@ async fn a_send_completes_while_a_received_attachment_fetch_is_held() {
     let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
     let (syncing, held) =
         sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "with a file", b"a file").await;
-    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+    tokio::time::timeout(HANG_BOUND, bob.send(bob.new_key(), &room, "now", &[]))
         .await
         .expect("the send waited for the held fetch")
         .unwrap();
     held.release();
-    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+    let report = tokio::time::timeout(HANG_BOUND, syncing)
         .await
         .expect("the sync")
         .unwrap()
@@ -397,13 +398,13 @@ async fn a_message_sent_and_deleted_while_a_fetch_is_held_stays_deleted() {
     let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
     let (syncing, held) =
         sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "with a file", b"a file").await;
-    let mine = tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "mine", &[]))
+    let mine = tokio::time::timeout(HANG_BOUND, bob.send(bob.new_key(), &room, "mine", &[]))
         .await
         .expect("the send waited for the held fetch")
         .unwrap();
     bob.delete_message(&mine.key).expect("the message sent");
     held.release();
-    tokio::time::timeout(ANSWERS_WITHIN, syncing)
+    tokio::time::timeout(HANG_BOUND, syncing)
         .await
         .expect("the sync")
         .unwrap()
@@ -524,7 +525,7 @@ async fn a_crash_between_the_phases_redelivers_without_a_second_blob() {
     // The kernel says when the blob's file is renamed into place. The
     // sync ending is the other outcome: held at the agent before its
     // second phase, it can only end by failing.
-    tokio::time::timeout(ANSWERS_WITHIN, async {
+    tokio::time::timeout(HANG_BOUND, async {
         loop {
             tokio::select! {
                 name = appearing.recv() => {
@@ -618,12 +619,12 @@ async fn a_blob_fetched_and_not_yet_saved_outlives_a_deleted_chat_that_held_it()
             }
         }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, first.reached())
+    tokio::time::timeout(HANG_BOUND, first.reached())
         .await
         .expect("the sync to fetch the shared file");
     let mut second = bob.provider().hold_next(OpKind::FetchAsset);
     first.release();
-    tokio::time::timeout(ANSWERS_WITHIN, second.reached())
+    tokio::time::timeout(HANG_BOUND, second.reached())
         .await
         .expect("the sync to fetch the other file");
 
@@ -636,7 +637,7 @@ async fn a_blob_fetched_and_not_yet_saved_outlives_a_deleted_chat_that_held_it()
     );
 
     second.release();
-    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+    let report = tokio::time::timeout(HANG_BOUND, syncing)
         .await
         .expect("the sync")
         .unwrap()
@@ -730,7 +731,7 @@ async fn a_sync_dropped_in_its_save_still_publishes_the_message() {
             }
         }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, reached)
+    tokio::time::timeout(HANG_BOUND, reached)
         .await
         .expect("the save to hand over the MessageAdded")
         .unwrap();
@@ -773,12 +774,12 @@ async fn a_sync_dropped_in_a_retry_still_publishes_what_it_fetched() {
         let bob = Arc::clone(&bob);
         async move { bob.sync().await }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, first.reached())
+    tokio::time::timeout(HANG_BOUND, first.reached())
         .await
         .expect("the first retry");
     let mut second = bob.provider().hold_next(OpKind::FetchAsset);
     first.release();
-    tokio::time::timeout(ANSWERS_WITHIN, second.reached())
+    tokio::time::timeout(HANG_BOUND, second.reached())
         .await
         .expect("the second retry");
     syncing.abort();
@@ -817,15 +818,15 @@ async fn a_message_retracted_while_a_retry_fetch_is_held_stays_without_the_file(
         let bob = Arc::clone(&bob);
         async move { bob.sync().await }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+    tokio::time::timeout(HANG_BOUND, held.reached())
         .await
         .expect("the sync to fetch the attachment again");
-    tokio::time::timeout(ANSWERS_WITHIN, bob.retract(&mine.key))
+    tokio::time::timeout(HANG_BOUND, bob.retract(&mine.key))
         .await
         .expect("the retraction waited for the held retry")
         .unwrap();
     held.release();
-    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+    let report = tokio::time::timeout(HANG_BOUND, syncing)
         .await
         .expect("the sync")
         .unwrap()
@@ -876,7 +877,7 @@ async fn an_undone_queued_retraction_restores_the_pending_attachment_it_took() {
         let bob = Arc::clone(&bob);
         async move { bob.sync().await }
     });
-    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+    tokio::time::timeout(HANG_BOUND, held.reached())
         .await
         .expect("the undo to restore the entry and the retry to claim it");
     {
@@ -888,7 +889,7 @@ async fn an_undone_queued_retraction_restores_the_pending_attachment_it_took() {
         assert_eq!(state.pending_attachments.len(), 1, "the entry is back");
     }
     held.release();
-    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+    let report = tokio::time::timeout(HANG_BOUND, syncing)
         .await
         .expect("the sync")
         .unwrap()
@@ -903,7 +904,7 @@ async fn an_undone_queued_retraction_restores_the_pending_attachment_it_took() {
 
     // Nothing fetches it a second time.
     let held = bob.provider().hold_next(OpKind::FetchAsset);
-    let again = tokio::time::timeout(ANSWERS_WITHIN, bob.sync()).await;
+    let again = tokio::time::timeout(HANG_BOUND, bob.sync()).await;
     assert!(again.is_ok(), "the attachment was fetched again");
     again.unwrap().unwrap();
     drop(held);
@@ -941,7 +942,7 @@ async fn an_undone_queued_retraction_does_not_fetch_an_attachment_again() {
     advance_epoch(&server, &mut alice, &uri, &bob).await;
 
     let held = bob.provider().hold_next(OpKind::FetchAsset);
-    let synced = tokio::time::timeout(ANSWERS_WITHIN, bob.sync()).await;
+    let synced = tokio::time::timeout(HANG_BOUND, bob.sync()).await;
     assert!(synced.is_ok(), "the fetched attachment was fetched again");
     synced.unwrap().unwrap();
     drop(held);
