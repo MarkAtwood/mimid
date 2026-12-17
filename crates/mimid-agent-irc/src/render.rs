@@ -1241,6 +1241,20 @@ impl Session {
             return;
         };
         let since = self.shown.get(key).cloned();
+        // A send of the user's that is still queued is not shown on
+        // their other connections until it reaches the hub (bead
+        // mimid-7n7n.19). A change of it made meanwhile (a reaction, a
+        // local deletion from another front end) has no line to belong
+        // to here, and recording it in `shown` would make `settled`
+        // treat the message as shown, so its delivery would never be
+        // displayed (bead mimid-hehk.180). Leave both to the delivery's
+        // own change, which shows the message as it is then.
+        if since.is_none()
+            && matches!(&m.record.sender, Sender::User(uri) if uri == self.shared.store.user())
+            && !m.record.delivery.is_delivered()
+        {
+            return;
+        }
         let mut seen = since.clone().unwrap_or_default();
         self.show_reactions(&m, since.is_some(), &mut seen);
         let after = |at: u64| at >= self.connected_at;

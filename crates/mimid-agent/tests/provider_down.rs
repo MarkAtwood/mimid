@@ -293,6 +293,132 @@ async fn a_privmsg_with_the_provider_down_is_queued_then_shown_once() {
     bob.stop().await;
 }
 
+/// Regression test for bead mimid-hehk.180: a message queued on one of
+/// the user's IRC connections, then changed by another front end before
+/// the provider takes it, is not shown on the user's other IRC
+/// connections while it is queued, and is shown there once it is
+/// delivered. A message already shown still shows a change at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_message_changed_before_delivery_is_shown_on_other_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let Pair { alice, bob, a, .. } = pair(&server, dir.path(), true).await;
+    let (mut sender, _) =
+        Irc::register(alice.irc.unwrap(), alice.token().trim(), "sender", &CAPS).await;
+    let channel = sender.until_command("JOIN").await.params[0].clone();
+    let (mut other, _) =
+        Irc::register(alice.irc.unwrap(), alice.token().trim(), "other", &CAPS).await;
+    other
+        .until("its JOIN", |m| {
+            m.command == "JOIN" && m.params[0] == channel
+        })
+        .await;
+
+    provider_down(&server).await;
+
+    let text = "queued while the provider is away";
+    sender.send(&format!("PRIVMSG {channel} :{text}")).await;
+    let answers = sender.sync().await;
+    assert!(
+        answers
+            .iter()
+            .any(|m| m.command == "NOTICE" && m.text().contains("queued")),
+        "{answers:#?}"
+    );
+    assert!(
+        !answers.iter().any(|m| m.command == "PRIVMSG"),
+        "not shown before it is sent: {answers:#?}"
+    );
+    until_store("the queued message", &alice.store, |s| {
+        s.state()
+            .messages
+            .values()
+            .any(|m| m.body == text && m.delivery == Delivery::Pending)
+    })
+    .await;
+    let key = alice
+        .store
+        .state()
+        .messages
+        .values()
+        .find(|m| m.body == text)
+        .unwrap()
+        .key
+        .clone();
+    let quiet = other.sync().await;
+    assert!(
+        !quiet
+            .iter()
+            .any(|m| m.command == "PRIVMSG" && m.text() == text),
+        "not shown on another connection before it is sent: {quiet:#?}"
+    );
+
+    // Another front end reacts to the queued message.
+    let reaction = "reactions/queued-reaction";
+    let before = alice.store.last_seq();
+    let answer = a
+        .call(
+            "Message/set",
+            json!({"update": {&key: {reaction: {"emoji": "👍"}}}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&key).is_some(), "{answer}");
+    until_store("the reaction on the queued message", &alice.store, |s| {
+        s.last_seq() > before
+            && s.state()
+                .messages
+                .get(&key)
+                .is_some_and(|m| m.reactions.iter().any(|r| r.key == "queued-reaction"))
+    })
+    .await;
+    let quiet = other.sync().await;
+    assert!(
+        !quiet.iter().any(|m| m.command == "TAGMSG"),
+        "a change of a message not shown is not shown: {quiet:#?}"
+    );
+
+    let before = alice.store.last_seq();
+    provider_back(&server, &alice).await;
+    until_store("the queued message delivered", &alice.store, |s| {
+        s.state()
+            .messages
+            .get(&key)
+            .is_some_and(|m| m.delivery.is_delivered())
+            && s.changes_since(before).is_ok_and(|changes| {
+                changes.iter().any(|(_, change)| {
+                    matches!(change, mimid_agent_store::Change::MessageChanged(k) if k == &key)
+                })
+            })
+    })
+    .await;
+    let shown = other.sync().await;
+    assert!(
+        shown
+            .iter()
+            .any(|m| m.command == "PRIVMSG" && m.text() == text),
+        "shown on the other connection once delivered: {shown:#?}"
+    );
+
+    // The message is shown there now, so a later change is shown at once.
+    let answer = a
+        .call(
+            "Message/set",
+            json!({"update": {&key: {"reactions/later-reaction": {"emoji": "🎉"}}}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&key).is_some(), "{answer}");
+    let reaction = other
+        .until("the later reaction", |m| {
+            m.command == "TAGMSG" && m.tags.get("+draft/react").is_some_and(|r| r == "🎉")
+        })
+        .await;
+    let msgid = alice.store.state().messages[&key].sender_msg_id.clone();
+    assert_eq!(reaction.tags.get("+draft/reply"), Some(&msgid));
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
 /// Words of the agent's notice that the provider cannot be reached (bead
 /// mimid-7n7n.20), as both front ends show them.
 const UNREACHABLE: &str = "your provider can't be reached";
