@@ -9,12 +9,10 @@
 //!
 //! - **traces**: `tracing-opentelemetry` turns the existing spans into
 //!   OTel spans. mimid-server has them per request (`http_request`,
-//!   `protocol_request`, `peer_call` and the handler spans); mimid-agent
-//!   has none yet, so its traces are empty until its sync loop opens one
-//!   (bead mimid-604m);
+//!   `protocol_request`, `peer_call` and the handler spans);
 //! - **logs**: `opentelemetry-appender-tracing` sends the events that pass
-//!   `RUST_LOG` as OTel log records: an event's `name` becomes the record's
-//!   event name and its fields attributes.
+//!   `RUST_LOG` and the exporter deny list as OTel log records: an event's
+//!   `name` becomes the record's event name and its fields attributes.
 //!
 //! Both layers carry their own filter rather than sharing one with the text
 //! log, which is what lets `[telemetry] span_level` ask the collector for
@@ -299,8 +297,12 @@ impl Telemetry {
     /// it (decision mimid-1wgh.46.20.1.2).
     ///
     /// The spans follow `span_level` when it is set and `log_directives`
-    /// otherwise. The log records always follow `log_directives`, and
-    /// additionally only mimid's own targets, as `exported` decides.
+    /// otherwise. The log records follow `log_directives`, and so `RUST_LOG`,
+    /// except for the deny list in `exported`: it filters out the HTTP and
+    /// OpenTelemetry crate families the exporters use themselves
+    /// (`opentelemetry`, `hyper`, `h2`, `reqwest`, `tonic`, `tower`), so
+    /// their events cannot make more exports. Events from any other
+    /// dependency are exported when `log_directives` enables them.
     ///
     /// Both sets are capped at DEBUG for the WebSocket layer here
     /// ([`crate::logging::cap_secret_bearing`]), so no caller can pass a
