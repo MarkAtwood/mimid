@@ -4,15 +4,16 @@
 //! and with the token mistyped as `OPER`'s password, sync, the live
 //! stream to the server opened, lost, refused and opened again (its hello
 //! carries the server token), and shutdown,
-//! contains neither the local token nor the user's token at the server,
-//! nor an app password `<name>.<secret>` in any spelling it was used in
-//! (as PASS and as a bearer token), nor its secret alone, nor any SCRAM
-//! value, nor the server secret the fake SCRAM salts are made with or a
-//! fake salt (an unknown name's SCRAM exchange and PLAIN login, and a
-//! valid password under another username, are among the logins; bead
-//! mimid-vc8m.5), nor a WebSocket ticket used and then refused as spent,
-//! and has the start event with both listen addresses and the accepted
-//! JMAP and IRC logins of the app password.
+//! contains none of the local token, the user's token at the server,
+//! the server secret the fake SCRAM salts are made with or a fake salt,
+//! a WebSocket ticket used and then refused as spent, any SCRAM value,
+//! an app password `<name>.<secret>` in any spelling it was used in,
+//! its secret alone, an HTTP Basic value `base64("alice:<password>")` of
+//! a successful or a failed login, or a successful or failed SASL PLAIN
+//! payload exactly as sent (an unknown name's SCRAM exchange and PLAIN
+//! login, and a valid password under another username, are among the
+//! logins; bead mimid-vc8m.5); and has the start event with both listen
+//! addresses and the accepted JMAP and IRC logins of the app password.
 
 #![forbid(unsafe_code)]
 
@@ -129,6 +130,10 @@ async fn no_token_reaches_the_log() {
         .expect("an app password names its user")
         .to_owned();
     let loud = format!("alice.{}", secret.to_ascii_uppercase());
+    // Every encoded credential this test sends, in the exact form sent:
+    // HTTP Basic's base64 of `username:secret` for success and failure,
+    // then SASL PLAIN's base64 for success and failure.
+    let mut encoded_credentials: Vec<String> = Vec::new();
     let bearer = reqwest::Client::new()
         .get(format!("{}/.well-known/jmap", alice.base()))
         .bearer_auth(&password)
@@ -137,19 +142,22 @@ async fn no_token_reaches_the_log() {
         .unwrap();
     assert_eq!(bearer.status(), 200);
     // The same app password as HTTP Basic, right and wrong, which puts
-    // base64 of `user:secret` through the guard (§7.2 asks for it).
-    for secret in [&password, &format!("{password}x")] {
+    // base64 of `user:secret` through the guard (§7.2 asks for it). The
+    // alignment of this payload differs from SASL PLAIN's, so each exact
+    // value goes into `encoded_credentials`.
+    let wrong = format!("{password}x");
+    for (secret, expected) in [(&password, 200), (&wrong, 401)] {
         use base64::Engine;
-        let header = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("alice:{secret}"))
-        );
-        reqwest::Client::new()
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("alice:{secret}"));
+        encoded_credentials.push(encoded.clone());
+        let header = format!("Basic {encoded}");
+        let response = reqwest::Client::new()
             .get(format!("{}/.well-known/jmap", alice.base()))
             .header(reqwest::header::AUTHORIZATION, header)
             .send()
             .await
             .unwrap();
+        assert_eq!(response.status(), expected);
     }
     let (mut by_password, _) = Irc::register(alice.irc.unwrap(), &loud, "alice", &[]).await;
     by_password.send("QUIT").await;
@@ -159,21 +167,16 @@ async fn no_token_reaches_the_log() {
     sasl.send("CAP REQ :sasl").await;
     sasl.send("AUTHENTICATE PLAIN").await;
     sasl.until_command("AUTHENTICATE").await;
-    sasl.send(&format!(
-        "AUTHENTICATE {}",
-        b64(format!("\0alice\0{password}").as_bytes())
-    ))
-    .await;
+    let plain = b64(format!("\0alice\0{password}").as_bytes());
+    encoded_credentials.push(plain.clone());
+    sasl.send(&format!("AUTHENTICATE {plain}")).await;
     sasl.until_command("903").await;
     let mut failed = Irc::connect(alice.irc.unwrap()).await;
     failed.send("AUTHENTICATE PLAIN").await;
     failed.until_command("AUTHENTICATE").await;
-    failed
-        .send(&format!(
-            "AUTHENTICATE {}",
-            b64(format!("\0{password}\0{loud}x").as_bytes())
-        ))
-        .await;
+    let failed_plain = b64(format!("\0{password}\0{loud}x").as_bytes());
+    encoded_credentials.push(failed_plain.clone());
+    failed.send(&format!("AUTHENTICATE {failed_plain}")).await;
     failed.until_command("904").await;
     let mut scram = Irc::connect(alice.irc.unwrap()).await;
     scram.send("AUTHENTICATE SCRAM-SHA-256").await;
@@ -344,12 +347,9 @@ async fn no_token_reaches_the_log() {
         let mut plain = Irc::connect(irc_addr).await;
         plain.send("AUTHENTICATE PLAIN").await;
         plain.until_command("AUTHENTICATE").await;
-        plain
-            .send(&format!(
-                "AUTHENTICATE {}",
-                b64(format!("\0{authcid}\0{presented}").as_bytes())
-            ))
-            .await;
+        let failed_plain = b64(format!("\0{authcid}\0{presented}").as_bytes());
+        encoded_credentials.push(failed_plain.clone());
+        plain.send(&format!("AUTHENTICATE {failed_plain}")).await;
         plain.until_command("904").await;
     }
     let addr = alice.addr;
@@ -434,8 +434,12 @@ async fn no_token_reaches_the_log() {
             "a SCRAM value is in the log: {part}"
         );
     }
-    let plain = b64(format!("\0alice\0{password}").as_bytes());
-    assert!(!log.contains(&plain), "a SASL payload is in the log");
+    for encoded in &encoded_credentials {
+        assert!(
+            !log.contains(encoded),
+            "an encoded credential is in the log: {encoded}"
+        );
+    }
     for scram in ["r=", "s=", "p=", "v="] {
         assert!(
             !log.lines().any(|l| l.contains(&format!(",{scram}"))),

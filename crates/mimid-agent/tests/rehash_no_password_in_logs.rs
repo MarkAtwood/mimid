@@ -59,10 +59,11 @@ fn tls_with_the_password() -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_acme_dns_password_reaches_the_client_or_the_log() {
-    // The JSON format, because that is the one that writes an error
-    // field's source chain (`<field>.sources`, mimid-telemetry's
-    // `logging`): the leak this guards against is invisible in the text
-    // format, which prints the error's own Display alone.
+    // The JSON format, which writes an error field's source chain
+    // (`<field>.sources`). The text format writes the chain too
+    // (`<field>.sources=`, tracing-subscriber 0.3.22's
+    // `DefaultVisitor::record_error`), as mimid-telemetry's `logging`
+    // documentation says; this canary checks the JSON representation.
     let capture = Capture::default();
     let writer = capture.clone();
     let subscriber = mimid_telemetry::logging::json_subscriber(
