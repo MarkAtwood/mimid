@@ -447,6 +447,62 @@ async fn the_websocket_requires_an_allowed_origin_and_host() {
     alice.stop().await;
 }
 
+/// Bead mimid-hehk.315: the agent answers a WebSocket hello whose frame
+/// header announces more than `flow::MAX_HELLO_LEN` (8 KiB, the cap of
+/// bead mimid-hehk.277) `tooLarge` before its payload arrives, so an
+/// unauthenticated peer cannot make it buffer a 1 MiB frame. The body is
+/// never sent: an agent waiting for it would reach its hello timeout
+/// instead. A normal hello on a new connection still gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_websocket_hello_past_its_limit_is_refused_before_its_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = every_transport(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let token = alice.token();
+    let addr = alice.frontend_ws.unwrap();
+    let url = format!("wss://localhost:{}{WEBSOCKET_PATH}", addr.port());
+
+    let stream: Box<dyn Io> = Box::new(common::tls_connect(addr, "localhost").await.unwrap());
+    let mut socket = handshake(request(&url, &[("origin", ALLOWED_ORIGIN)]), stream)
+        .await
+        .unwrap();
+    let limit = mimid_frontend::flow::MAX_HELLO_LEN as u64;
+    assert_eq!(limit, 8 * 1024);
+    // A masked client binary frame header (RFC 6455 §5.2) with the
+    // 64-bit length form, announcing one octet past the cap, and no body.
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend_from_slice(&(limit + 1).to_be_bytes());
+    header.extend_from_slice(&[0; 4]);
+    socket.get_mut().write_all(&header).await.unwrap();
+    let answer = match tokio::time::timeout(WAIT, socket.next()).await.unwrap() {
+        Some(Ok(Message::Binary(body))) => AgentMessage::decode(&body).unwrap(),
+        other => panic!("the agent answers the header without the body: {other:?}"),
+    };
+    match answer {
+        AgentMessage::Error(error) => assert_eq!(error.code, ErrorCode::TooLarge),
+        other => panic!("an oversized hello is tooLarge: {other:?}"),
+    }
+    assert!(
+        matches!(
+            tokio::time::timeout(WAIT, socket.next()).await.unwrap(),
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ),
+        "the agent closes after the refusal"
+    );
+
+    let client = connect(wss(addr, ALLOWED_ORIGIN), "guard-valid", &token)
+        .await
+        .unwrap();
+    assert_eq!(client.state().user, ALICE);
+    let pong = tokio::time::timeout(WAIT, client.request(Op::Ping))
+        .await
+        .unwrap();
+    assert!(pong.is_ok(), "{pong:?}");
+    drop(client);
+    alice.stop().await;
+}
+
 /// Oracle: decision mimid-1wgh.334 item 7 as Mark revised it (choice B).
 /// With `[jmap] enabled = false`, so no JMAP and no `[jmap] listen_tls`,
 /// `websocket` serves the protocol on its own TLS listener: the hello is

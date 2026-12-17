@@ -11,9 +11,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use axum::extract::ws::{Message, WebSocket};
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use mimid_agent_store::Store;
 use mimid_agent_store::connections::ConnectionGuard;
 use mimid_agent_store::credentials::limits::Unauthenticated;
@@ -27,6 +25,7 @@ use mimid_frontend::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio_tungstenite::tungstenite::Message;
 
 use super::request::{self, Ctx};
 use super::{OutMessage, SOCKET_SOURCE, Shared, out_message};
@@ -95,7 +94,7 @@ pub(crate) enum Input {
         buffer: Vec<u8>,
     },
     /// A WebSocket: one body to a binary message.
-    WebSocket(SplitStream<WebSocket>),
+    WebSocket(Box<dyn Stream<Item = Result<Message, axum::Error>> + Send + Unpin>),
 }
 
 /// Why no more frames can be read.
@@ -148,7 +147,7 @@ impl Input {
                     None | Some(Ok(Message::Close(_))) => return Ok(None),
                     Some(Err(error)) => return Err(error.into()),
                     // Answered by the library.
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                     Some(Ok(Message::Text(_))) => {
                         return Err(InputError::Message("a text message is no frame"));
                     }
@@ -174,7 +173,7 @@ pub(crate) enum Output {
     /// A byte stream: each frame with its length.
     Stream(Box<dyn AsyncWrite + Send + Unpin>),
     /// A WebSocket: each body as one binary message.
-    WebSocket(SplitSink<WebSocket, Message>),
+    WebSocket(Box<dyn Sink<Message, Error = axum::Error> + Send + Unpin>),
 }
 
 impl Output {

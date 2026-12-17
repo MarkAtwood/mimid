@@ -130,6 +130,11 @@ subtle = "=2.6.1"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
+# The front-end WebSocket transport, after the upgrade (bead
+# mimid-hehk.315): the agent frames its WebSocket itself so the hello is
+# held to flow::MAX_HELLO_LEN before its payload is read. The transport
+# tests use it too.
+tokio-tungstenite = "=0.29.0"
 # The Stream and Sink adapters the JMAP WebSocket needs to put axum's
 # frames through the crate's Connection (src/http.rs).
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
@@ -180,11 +185,6 @@ tempfile = "=3.23.0"
 # test-util: the paused clock of the ACME retry test in src/tls.rs (bead
 # mimid-hehk.98).
 tokio = { workspace = true, features = ["test-util"] }
-# A JMAP WebSocket client for the call-negotiation test (bead
-# mimid-1wgh.114.10): the agent's `/jmap/ws` is the only way an ephemeral
-# VTCCallSignal reaches a client, so a test of a call has to speak it. The
-# version mimid-server's live-stream tests already use.
-tokio-tungstenite = "=0.29.0"
 # The local CA's name constraint is the security property of bead
 # mimid-e13m.9, so a real path verifier checks it rather than a look at
 # the DER. The version rustls already pulls in.
