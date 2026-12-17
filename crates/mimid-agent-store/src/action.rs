@@ -2351,7 +2351,9 @@ impl Store {
     ///
     /// [`ActionError::NoSuchMessage`], [`ActionError::NoSuchReaction`] if
     /// the message holds no reaction of that key that the user sent,
-    /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`].
+    /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`]. A take-back
+    /// the agent queued is applied to the record at once, at the time it
+    /// was queued, and is [`Outcome::Queued`] (module documentation).
     pub async fn unreact(
         &self,
         message: &str,

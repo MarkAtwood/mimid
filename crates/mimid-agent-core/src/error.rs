@@ -7,6 +7,14 @@ use std::path::PathBuf;
 pub type Source = Box<dyn StdError + Send + Sync + 'static>;
 
 /// Why an [`crate::Agent`] operation failed.
+///
+/// Not every error means that what was asked was not done:
+/// [`AgentError::Queued`] and [`AgentError::UpdateQueued`] mean that the
+/// message, Commit or proposals are kept in the outbox and the next
+/// [`crate::Agent::receive`] sends them, so the caller must not make them
+/// again. [`AgentError::NotReached`] means that nothing was done, because
+/// the operation needs a provider the agent has not reached since it
+/// started from its saved hello.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AgentError {

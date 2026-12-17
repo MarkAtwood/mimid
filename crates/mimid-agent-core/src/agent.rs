@@ -2857,10 +2857,12 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::NoSuchRoom`], [`AgentError::Invalid`] for a room
-    /// without `room_metadata` or a subject that is no `Utf8String`,
-    /// [`AgentError::NotPermitted`] if the user's role lacks
-    /// `canChangeRoomSubject`, [`AgentError::Refused`] if the hub refuses,
+    /// [`AgentError::NotReached`] if the provider has not been reached since
+    /// the agent started without it, [`AgentError::NoSuchRoom`],
+    /// [`AgentError::Invalid`] for a room without `room_metadata` or a
+    /// subject that is no `Utf8String`, [`AgentError::NotPermitted`] if
+    /// the user's role lacks `canChangeRoomSubject`,
+    /// [`AgentError::Refused`] if the hub refuses,
     /// [`AgentError::UpdateQueued`] if the Commit is queued, and the
     /// errors of building it.
     pub async fn set_room_subject(&mut self, room: &str, subject: &str) -> Result<(), AgentError> {
@@ -2945,17 +2947,19 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::NoSuchRoom`]; [`AgentError::Invalid`] if neither
-    /// flag is given, for a self room, a one-to-one room or a call
-    /// (decision mimid-1wgh.320), for a room without the component the
-    /// change is in (an open room has neither), and for opening a room
-    /// whose role 0 has no entry from role 0 to a non-zero role, unless
-    /// the other roles are this agent's default roles and role 0 has no
-    /// entry from role 0 at all (decisions mimid-1wgh.326,
-    /// mimid-1wgh.341); [`AgentError::NotPermitted`] naming the missing
-    /// capability, with nothing sent; [`AgentError::Refused`] if the hub
-    /// refuses; [`AgentError::UpdateQueued`] if the Commit is queued; and
-    /// the errors of building it.
+    /// [`AgentError::NotReached`] if the provider has not been reached since
+    /// the agent started without it; [`AgentError::NoSuchRoom`];
+    /// [`AgentError::Invalid`] if neither flag is given, for a self room, a
+    /// one-to-one room or a call (decision mimid-1wgh.320), for a room
+    /// without the component the change is in (an open room has neither),
+    /// and for opening a room whose role 0 has no entry from role 0 to a
+    /// non-zero role, unless the other roles are this agent's default roles
+    /// and role 0 has no entry from role 0 at all (decisions
+    /// mimid-1wgh.326, mimid-1wgh.341);
+    /// [`AgentError::NotPermitted`] naming the missing capability, with
+    /// nothing sent; [`AgentError::Refused`] if the hub refuses;
+    /// [`AgentError::UpdateQueued`] if the Commit is queued; and the
+    /// errors of building it.
     pub async fn set_room_access(
         &mut self,
         room: &str,
@@ -3197,6 +3201,8 @@ impl Agent {
     ///
     /// # Errors
     ///
+    /// [`AgentError::NotReached`] when `n` is not 0 and the provider has not
+    /// been reached since the agent started without it,
     /// [`AgentError::CredentialTypeNotAccepted`] as above, before anything
     /// is published; otherwise the first failure, those published before
     /// it staying published.
@@ -3222,6 +3228,8 @@ impl Agent {
     ///
     /// # Errors
     ///
+    /// [`AgentError::NotReached`] when `n` is not 0 and the provider has not
+    /// been reached since the agent started without it,
     /// [`AgentError::CredentialTypeNotAccepted`] when `n` is not 0 and the
     /// provider does not accept this identity's credential type (see
     /// [`Agent::publish_key_packages`]), before anything is minted, and
@@ -3415,10 +3423,14 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::Invalid`] for a name of more than 255 octets or for
-    /// options that contradict each other (each field of [`HostOptions`]
-    /// says which it is refused with), the errors of building the group,
-    /// and the server's refusal.
+    /// [`AgentError::NotReached`] if the provider has not been reached since
+    /// the agent started without it,
+    /// [`AgentError::CredentialTypeNotAccepted`] if the first KeyPackage
+    /// must be published and the provider does not accept this identity's
+    /// credential type, [`AgentError::Invalid`] for a name of more than
+    /// 255 octets or for options that contradict each other (each field of
+    /// [`HostOptions`] says which it is refused with), the errors of
+    /// building the group, and the server's refusal.
     #[tracing::instrument(
         level = "debug",
         name = "agent_host_room",
@@ -3713,7 +3725,7 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::State`] if the state cannot be saved.
+    /// [`AgentError::Database`] if the state cannot be saved.
     async fn take_up_created(
         &mut self,
         chats: &[crate::provider::OwnChat],
@@ -3763,8 +3775,14 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::Invalid`], before any KeyPackage is fetched, while an
-    /// entry of `room` waits in the outbox (bead mimid-hehk.90);
+    /// [`AgentError::NotReached`] if the provider has not been reached since
+    /// the agent started without it; [`AgentError::Invalid`] for a `user`
+    /// that is not a user URI or is already a participant, for an X.509
+    /// KeyPackage that does not validate, for a KeyPackage that presents
+    /// another SCID than the one `user` is pinned to, or none where one is
+    /// pinned (a security refusal a front end should show), and, before
+    /// any KeyPackage is fetched, while an entry of `room` waits in the
+    /// outbox (bead mimid-hehk.90);
     /// [`AgentError::NoKeyMaterial`] if the user has not consented or has
     /// no usable KeyPackage, [`AgentError::Refused`] if the hub refuses the
     /// Commit, [`AgentError::UpdateQueued`] if it is queued, and the
@@ -4121,8 +4139,10 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::NoSuchInvite`], the MLS error of joining (the invite
-    /// stays pending), or [`AgentError::Invalid`] for a refused Welcome.
+    /// [`AgentError::NotReached`] if the provider has not been reached since
+    /// the agent started without it, [`AgentError::NoSuchInvite`], the MLS
+    /// error of joining (the invite stays pending), or
+    /// [`AgentError::Invalid`] for a refused Welcome.
     pub async fn join(&mut self, number: u64) -> Result<String, AgentError> {
         self.require_provider("joining a room")?;
         // One transaction: the held messages the join decrypts leave the
@@ -4372,7 +4392,7 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of reading the account's Chats, and
-    /// [`AgentError::State`] if the state cannot be saved. A room that
+    /// [`AgentError::Database`] if the state cannot be saved. A room that
     /// is not joined is in [`OwnRoomsJoined::failed`] or
     /// [`OwnRoomsJoined::skipped`], not an error.
     pub async fn join_own_rooms(&mut self) -> Result<OwnRoomsJoined, AgentError> {
@@ -4581,7 +4601,7 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::State`] if the state cannot be saved.
+    /// [`AgentError::Database`] if the state cannot be saved.
     async fn record_acceptance(
         &mut self,
         chats: &[crate::provider::OwnChat],
@@ -4657,7 +4677,7 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::State`] if the state cannot be saved.
+    /// [`AgentError::Database`] if the state cannot be saved.
     async fn send_unbinds(&mut self) -> Result<(), AgentError> {
         if self.state.unbind.is_empty() {
             return Ok(());
@@ -5676,7 +5696,7 @@ impl Agent {
     ///
     /// [`AgentError::Invalid`] if the SDP is empty or over
     /// [`call_signal::MAX_SDP_LEN`](crate::call_signal::MAX_SDP_LEN),
-    /// and the errors of sending a message.
+    /// and the errors of [`Agent::send_content`].
     pub async fn send_call_signal(
         &mut self,
         room: &str,
@@ -6116,17 +6136,17 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::NoSuchRoom`], encoding or MLS errors, and the hub's
-    /// refusal. An error reaching the server leaves the message in the
-    /// outbox: the next [`Agent::receive`] sends the same bytes again, and
-    /// the message then arrives through the journal. While an earlier
-    /// outbox entry of `room` waits, or the provider's `retryAfter` holds
-    /// it, the message is not sent but kept behind that entry as
-    /// plaintext, [`AgentError::Queued`] with
-    /// [`AgentError::HeldBehind`]. The sync that sends the earlier entry
-    /// encrypts it then, in the epoch an accepted Commit among those
-    /// entries has made, and sends it (decision mimid-1wgh.349; beads
-    /// mimid-hehk.314, mimid-hehk.185).
+    /// - [`AgentError::Queued`] if the provider was not reached, its answer
+    ///   was lost or it asked for the message later, or while an earlier
+    ///   outbox entry of `room` waits, or the provider's `retryAfter` holds
+    ///   the room. The message is in the outbox and the next
+    ///   [`Agent::receive`] sends it: do not send it again. When an earlier
+    ///   entry holds it, `cause` is [`AgentError::HeldBehind`]; the sync
+    ///   that sends that entry encrypts this message then, in the epoch an
+    ///   accepted Commit among those entries has made (decision
+    ///   mimid-1wgh.349; beads mimid-hehk.314, mimid-hehk.185).
+    /// - [`AgentError::NoSuchRoom`], an encoding or MLS error, or the
+    ///   provider's or hub's refusal: the message is not sent.
     pub async fn send_content(
         &mut self,
         room: &str,
@@ -6300,10 +6320,16 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::NoSuchRoom`] if the room is not active, the hub's
-    /// refusal, [`AgentError::UpdateQueued`] if the proposals are queued
-    /// (the room stays active until they are sent), and the errors of
-    /// reaching the server.
+    /// [`AgentError::NoSuchRoom`] if the room is not active;
+    /// [`AgentError::Invalid`] if a removal of your clients from `room` is
+    /// still being sent, the user is not in the room's participant list,
+    /// or the room has fixed membership and another participant
+    /// (room-policy-04 §5); [`AgentError::NotReached`] if a new leave
+    /// needs the provider and it has not been reached since the agent
+    /// started without it; the hub's refusal;
+    /// [`AgentError::UpdateQueued`] if the proposals are queued (the room
+    /// stays active until they are sent), and the errors of reaching the
+    /// server.
     pub async fn leave(&mut self, room: &str) -> Result<(), AgentError> {
         if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
             return Err(AgentError::NoSuchRoom(room.to_owned()));
@@ -6385,7 +6411,9 @@ impl Agent {
     /// [`AgentError::NoSuchRoom`] if the room is not active,
     /// [`AgentError::Invalid`] if no client of another user is in the
     /// group to commit the removal, or a leave of the room is still being
-    /// sent, the hub's refusal (the room policy),
+    /// sent, [`AgentError::NotReached`] if a new removal needs the
+    /// provider and it has not been reached since the agent started
+    /// without it, the hub's refusal (the room policy),
     /// [`AgentError::UpdateQueued`] if the proposals are queued, and the
     /// errors of reaching the server.
     pub async fn remove_own_clients(&mut self, room: &str) -> Result<(), AgentError> {
@@ -6844,7 +6872,7 @@ impl Agent {
     ///
     /// [`AgentError::NoSuchRoom`] if `room` is not active,
     /// [`AgentError::Invalid`] if it is not a self room or is the kept
-    /// one, the errors of reading the outbox, and [`AgentError::State`]
+    /// one, the errors of reading the outbox, and [`AgentError::Database`]
     /// if the state cannot be saved.
     pub async fn abandon_self_room(&mut self, room: &str) -> Result<bool, AgentError> {
         if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
@@ -7013,11 +7041,13 @@ impl Agent {
     ///
     /// # Errors
     ///
+    /// [`AgentError::NoSuchRoom`] if the room is not active,
     /// [`AgentError::Invalid`] for this user itself, a user not in the
     /// participant list or one with no client in the group,
-    /// [`AgentError::Refused`] if the hub refuses (the room policy),
-    /// [`AgentError::UpdateQueued`] if the Commit is queued, and the
-    /// errors of building it.
+    /// [`AgentError::NotReached`] if the provider has not been reached
+    /// since the agent started without it, [`AgentError::Refused`] if the
+    /// hub refuses (the room policy), [`AgentError::UpdateQueued`] if the
+    /// Commit is queued, and the errors of building it.
     pub async fn kick(&mut self, room: &str, user: &str) -> Result<(), AgentError> {
         let target = self.moderation_target(room, user)?;
         if target.leaves.is_empty() {
@@ -7205,7 +7235,7 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// The server's refusal.
+    /// The errors of reaching the server, and its refusal.
     pub async fn allow(&mut self, requester: &str) -> Result<(), AgentError> {
         self.decide(requester, "grant").await
     }
@@ -7214,7 +7244,7 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// The server's refusal.
+    /// The errors of reaching the server, and its refusal.
     pub async fn deny(&mut self, requester: &str) -> Result<(), AgentError> {
         self.decide(requester, "revoke").await
     }
@@ -7224,7 +7254,7 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// The server's refusal.
+    /// The errors of reaching the server, and its refusal.
     pub async fn request_consent(&mut self, target: &str) -> Result<(), AgentError> {
         match Self::consent_id(&self.provider, &self.me, target).await? {
             Some(id) => self.provider.update_consent(&id, Some(true), None).await,
@@ -7236,7 +7266,8 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::Invalid`] if there is none, and the server's refusal.
+    /// [`AgentError::Invalid`] if there is none, the errors of reaching the
+    /// server, and its refusal.
     pub async fn cancel_consent(&mut self, target: &str) -> Result<(), AgentError> {
         let id = Self::consent_id(&self.provider, &self.me, target)
             .await?
@@ -8105,8 +8136,11 @@ impl Agent {
     /// # Errors
     ///
     /// [`AgentError::NoSuchRoom`] if the agent holds no group for `room`,
-    /// and the errors of any Commit: the room's policy may not let this
-    /// member commit, and the hub may refuse or race it.
+    /// [`AgentError::NotReached`] if the provider has not been reached
+    /// since the agent started without it,
+    /// [`AgentError::UpdateQueued`] if the Commit is queued, and the
+    /// errors of any Commit: the room's policy may not let this member
+    /// commit, and the hub may refuse or race it.
     pub async fn rekey(&mut self, room: &str) -> Result<(), AgentError> {
         // Checked first so a room this agent does not hold is not a
         // Commit attempt.

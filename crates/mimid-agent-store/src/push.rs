@@ -524,7 +524,8 @@ impl PushSubscriptions {
     /// # Errors
     ///
     /// [`PushError::TooLong`], [`PushError::TooMany`] if its front end has
-    /// [`MAX_SUBSCRIPTIONS`] others, and [`PushError::Database`].
+    /// [`MAX_SUBSCRIPTIONS`] others, [`PushError::Malformed`] if the
+    /// subscription cannot be encoded as JSON, and [`PushError::Database`].
     pub async fn register(&self, subscription: &Subscription) -> Result<(), PushError> {
         if subscription.endpoint.len() > MAX_ENDPOINT_LEN {
             return Err(PushError::TooLong);

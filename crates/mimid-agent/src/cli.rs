@@ -108,6 +108,8 @@ fn finish<F: std::future::Future>(future: F) -> Result<F::Output, CliError> {
 ///
 /// # Errors
 ///
+/// [`CliError::NoConfiguredUser`] when the configuration names no
+/// `user_uri` and the agent runs every user of its users table,
 /// [`CliError::Agent`] if the database's user cannot be had (another
 /// user's database, an old one, an unreadable `token_file`), and
 /// [`CliError::Credentials`].
