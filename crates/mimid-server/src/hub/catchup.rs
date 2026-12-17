@@ -18,7 +18,11 @@
 //! 1. Decode the request and look up the room.
 //! 2. Refuse DISTINCTLY if it reaches further back than the hub holds
 //!    (§5.1, a MUST). Never a short answer: that looks complete and
-//!    hides the loss.
+//!    hides the loss. The refusal's `oldest_held` is the room's oldest
+//!    only for a requester that still has fanout rows of its own; a
+//!    requester with none -- never a destination, or all its rows
+//!    pruned -- is told 0, so the refusal does not disclose the room's
+//!    traffic to a stranger (§8.2; bead mimid-hehk.237).
 //! 3. Refuse if the requester was never a destination of this room's
 //!    fanout (§8), rather than answering emptily: an empty answer
 //!    carries a sequence number and would tell a stranger how much
@@ -39,6 +43,8 @@
 //! Step 2 comes before step 3 so that a requester whose own fanouts have
 //! all been pruned is told its request is too old, which is true and
 //! actionable, rather than that it was never entitled, which is not.
+//! It has no rows left, so its answer is `oldest_held: 0`, not the
+//! room's oldest (bead mimid-hehk.237).
 //!
 //! # What this hub cannot tell
 //!
@@ -49,6 +55,15 @@
 //! refused even if the requester was never a destination of the pruned
 //! part. That errs towards refusing, which is the safe direction, since
 //! the failure §5.1 exists to prevent is a short answer that looks whole.
+//!
+//! The refusal used to name the room's oldest to that requester too,
+//! which told a provider that had never been a destination the room's
+//! sequence: how much traffic it had, and, repeated, at what rate. It
+//! now names the room's oldest only when `Store::fanout_window_for` has
+//! a row for the requester, and 0 otherwise -- never a destination and
+//! all rows pruned are one answer (bead mimid-hehk.237). A follower
+//! acts on the response code; the number only tells it where it may
+//! resume, and 0 leaves it nothing to resume from.
 //!
 //! # Limitations
 //!
@@ -105,28 +120,41 @@ pub(super) async fn catch_up(
     // sequence it is asking for.
     let wanted = request.from.saturating_add(1);
     let (room_oldest, assigned) = hub.store.fanout_window(room_id).await?;
+    // Read once, for both §5.1's refusal and §8's entitlement check:
+    // the same rows answer whether this requester has fanout of its own.
+    let requester_window = hub.store.fanout_window_for(room_id, from.as_str()).await?;
 
     // §5.1, before the entitlement check. `assigned` is the counter, so
     // it still names a fanout whose events are gone: that is what
     // separates "I no longer have what you want" from "you are asking
     // for something that never happened", and only the first is a gap.
     if wanted <= assigned && room_oldest.is_none_or(|oldest| wanted < oldest) {
+        // The room's oldest is a sequence in the room. A requester with
+        // no fanout rows of its own -- never a destination, or all of
+        // them pruned -- must not learn it, so the answer says 0, the
+        // same as a room that holds nothing. A requester that has rows
+        // still gets the real window (docs/design/mimi-catchup.md §8.2;
+        // bead mimid-hehk.237).
+        let oldest_held = if requester_window.is_some() {
+            room_oldest.unwrap_or(0)
+        } else {
+            0
+        };
         tracing::info!(
             name: "catch_up_out_of_window",
             room_id,
             %from,
             wanted,
             oldest = room_oldest,
+            oldest_held,
             "refusing catch-up: the range asked for is older than this hub holds"
         );
-        return refuse(CatchUpResult::OutOfWindow {
-            oldest_held: room_oldest.unwrap_or(0),
-        });
+        return refuse(CatchUpResult::OutOfWindow { oldest_held });
     }
 
     // §8: what this requester was a destination of, read off the
     // deliveries themselves.
-    let Some((_, entitled_to)) = hub.store.fanout_window_for(room_id, from.as_str()).await? else {
+    let Some((_, entitled_to)) = requester_window else {
         return refuse(CatchUpResult::NotAuthorized);
     };
 

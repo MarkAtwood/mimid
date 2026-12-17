@@ -324,6 +324,23 @@ requirement, not an interoperability one, and the keyword should say so.
 So the SHOULD is worth following, and mimid follows it. It is not a
 thing to fail a peer over.
 
+The refusal has a second direction. A hub that answers `outOfWindow`
+before it checks §8 tells a requester with no fanout rows of its own
+-- one that was never a destination, or whose rows retention has
+pruned -- the room's oldest held sequence in `oldestHeld`. For a
+provider that was never in the room that is the traffic shape this
+section says it should not learn, and asking again measures the room's
+rate (bead mimid-hehk.237).
+
+mimid zeroes the field for that requester: `oldestHeld` is 0 when
+`Store::fanout_window_for` has no row for it, and the room's oldest when
+it has one. Never a destination and all pruned are the same answer,
+because the rows are the only record of either (§8.3). The response
+code is unchanged: the follower acts on `outOfWindow`, and uses the
+number only to decide where a gap it may resume from starts, so a zero
+costs a requester with no rows a number it could not use, and tells a
+stranger nothing (`follower/notify.rs`).
+
 ### 8.3 The state it needs
 
 A hub bounding the window has to know, per room and per provider, the

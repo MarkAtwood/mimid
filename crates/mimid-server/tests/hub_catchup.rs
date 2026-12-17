@@ -12,7 +12,10 @@
 //!   would look complete and hide the loss.
 //! - §8: a provider may be served the sequences it was a destination of.
 //!   One that was never a destination is refused rather than answered
-//!   emptily, because an empty answer carries a sequence number.
+//!   emptily, because an empty answer carries a sequence number. The
+//!   refusal carries `oldest_held: 0` for a requester with no fanout
+//!   rows of its own, so it does not disclose the room's sequence
+//!   (bead mimid-hehk.237).
 
 #![forbid(unsafe_code)]
 
@@ -38,7 +41,7 @@ fn highest(response: &CatchUpResponse) -> u64 {
 use mimid_server::config::Domain;
 use mimid_server::http::MAX_BODY_LEN;
 use mimid_server::hub::{Hub, HubError};
-use mimid_server::store::Store;
+use mimid_server::store::{EventKind, NewEvent, OutboxEntry, Store};
 use submit::*;
 
 const START_MS: u64 = 1_800_000_000_000;
@@ -86,6 +89,36 @@ async fn hub_with_messages_of(
         sent.push(message);
     }
     (store, hub, sent)
+}
+
+/// Appends one event for ROOM_ID with fanout rows for `destinations`,
+/// at `accepted_at`, through the store as the hub's accept path does
+/// (`Store::append_event`). The bytes are opaque here: these tests only
+/// read the rows' sequences.
+async fn append_fanout(store: &Store, n: u8, accepted_at: u64, destinations: &[&str]) {
+    let mut hash = [0u8; 32];
+    hash[0] = n;
+    let body = [n];
+    let outbox: Vec<OutboxEntry<'_>> = destinations
+        .iter()
+        .map(|domain| OutboxEntry {
+            domain,
+            body: &body,
+        })
+        .collect();
+    store
+        .append_event(
+            &NewEvent {
+                room_id: ROOM_ID,
+                epoch: 1,
+                accepted_at,
+                kind: EventKind::Application,
+                hash: &hash,
+            },
+            &outbox,
+        )
+        .await
+        .unwrap();
 }
 
 fn answer(body: &[u8]) -> CatchUpResponse {
@@ -300,6 +333,146 @@ async fn an_out_of_window_request_is_refused_and_not_served_short() {
     );
     assert!(!served.entries().is_empty(), "in window, so served");
     assert!(assigned > 0);
+}
+
+/// Oracle: §8.2 and bead mimid-hehk.237. A provider that was never a
+/// destination is refused distinctly, but the refusal must not carry
+/// the room's oldest sequence to it.
+#[tokio::test]
+async fn an_out_of_window_refusal_does_not_disclose_the_rooms_oldest_to_a_stranger() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = hub_with_messages(&dir, 3).await;
+    store
+        .delete_expired_events(START_MS + 2_000, 1)
+        .await
+        .unwrap();
+    let (room_oldest, assigned) = store.fanout_window(ROOM_ID).await.unwrap();
+    let room_oldest = room_oldest.expect("the room still holds fanout");
+    assert!(room_oldest > 1, "the sweep moved the room's window");
+    assert!(assigned >= 3);
+    assert_eq!(
+        store.fanout_window_for(ROOM_ID, "z.example").await.unwrap(),
+        None,
+        "the requester was never a destination"
+    );
+
+    let refused = answer(
+        &hub.catch_up(ROOM_ID, &from("z.example"), &ask(0, 256))
+            .await
+            .expect("a refusal is an answer, not an error"),
+    );
+    match refused.result {
+        CatchUpResult::OutOfWindow { oldest_held } => assert_eq!(
+            oldest_held, 0,
+            "the room's oldest ({room_oldest}) is not disclosed"
+        ),
+        other => panic!("not the distinct refusal: {other:?}"),
+    }
+    assert!(refused.entries().is_empty());
+}
+
+/// Oracle: §8.2 and bead mimid-hehk.237. The zero is only for a
+/// requester with no fanout rows of its own; one with rows is still
+/// told the room's real oldest.
+#[tokio::test]
+async fn an_out_of_window_refusal_still_names_the_rooms_oldest_to_a_requester_with_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = hub_with_messages(&dir, 3).await;
+    store
+        .delete_expired_events(START_MS + 2_000, 1)
+        .await
+        .unwrap();
+    let (room_oldest, _) = store.fanout_window(ROOM_ID).await.unwrap();
+    let room_oldest = room_oldest.expect("the room still holds fanout");
+    assert!(room_oldest > 1, "the sweep moved the room's window");
+    assert!(
+        store
+            .fanout_window_for(ROOM_ID, "b.example")
+            .await
+            .unwrap()
+            .is_some(),
+        "the requester still has fanout of its own"
+    );
+
+    let refused = answer(
+        &hub.catch_up(ROOM_ID, &from("b.example"), &ask(0, 256))
+            .await
+            .expect("a refusal is an answer, not an error"),
+    );
+    match refused.result {
+        CatchUpResult::OutOfWindow { oldest_held } => assert_eq!(
+            oldest_held, room_oldest,
+            "the room's real oldest, not a zero"
+        ),
+        other => panic!("not the distinct refusal: {other:?}"),
+    }
+    assert!(refused.entries().is_empty());
+}
+
+/// Oracle: §8.2, §8.3 and bead mimid-hehk.237. A requester whose own
+/// fanout rows were all pruned is indistinguishable from one that was
+/// never a destination, so it gets the same zero; a requester with a
+/// surviving row in the same room still gets the room's oldest.
+#[tokio::test]
+async fn a_pruned_requester_is_not_told_the_rooms_oldest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = open_stepping_hub(&dir.path().join("mimid.sqlite"), START_MS).await;
+    create_room(&hub, ROOM_ID, b"group-catchup-pruned").await;
+
+    // b.example is a destination of the first two fanouts only, and
+    // retention takes those events; c.example's third fanout survives.
+    append_fanout(&store, 1, START_MS + 1, &["b.example"]).await;
+    append_fanout(&store, 2, START_MS + 2, &["b.example"]).await;
+    append_fanout(&store, 3, START_MS + 10_000, &["c.example"]).await;
+    let pruned = store
+        .delete_expired_events(START_MS + 5_000, 10)
+        .await
+        .unwrap();
+    assert!(pruned.hub >= 2, "retention pruned b's events: {pruned:?}");
+
+    let (room_oldest, assigned) = store.fanout_window(ROOM_ID).await.unwrap();
+    assert_eq!(room_oldest, Some(3), "the room still holds c's fanout");
+    assert_eq!(assigned, 3);
+    assert_eq!(
+        store.fanout_window_for(ROOM_ID, "b.example").await.unwrap(),
+        None,
+        "b's rows were pruned with their events"
+    );
+    assert!(
+        store
+            .fanout_window_for(ROOM_ID, "c.example")
+            .await
+            .unwrap()
+            .is_some(),
+        "c still has its row"
+    );
+
+    let refused = answer(
+        &hub.catch_up(ROOM_ID, &from("b.example"), &ask(0, 256))
+            .await
+            .expect("a refusal is an answer, not an error"),
+    );
+    match refused.result {
+        CatchUpResult::OutOfWindow { oldest_held } => assert_eq!(
+            oldest_held, 0,
+            "not the room's oldest (3), which b has no rows to justify"
+        ),
+        other => panic!("not the distinct refusal: {other:?}"),
+    }
+
+    // The same room and the same refusal, but c has a row: it is told
+    // the truth.
+    let refused = answer(
+        &hub.catch_up(ROOM_ID, &from("c.example"), &ask(0, 256))
+            .await
+            .expect("a refusal is an answer, not an error"),
+    );
+    match refused.result {
+        CatchUpResult::OutOfWindow { oldest_held } => {
+            assert_eq!(oldest_held, 3, "the room's real oldest");
+        }
+        other => panic!("not the distinct refusal: {other:?}"),
+    }
 }
 
 /// Oracle: §8. A provider that was never a destination is refused, not

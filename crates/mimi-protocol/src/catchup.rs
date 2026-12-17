@@ -198,7 +198,10 @@ pub enum CatchUpResult {
     /// `case outOfWindow`.
     OutOfWindow {
         /// `uint64 oldestHeld`: the oldest sequence the hub still holds
-        /// for the room, or 0 if it holds none.
+        /// for the room, or 0 if it holds none. A hub may also send 0
+        /// rather than disclose a room's sequence to a requester for
+        /// which it holds no fanout, so the requester cannot tell that
+        /// case from an empty room (docs/design/mimi-catchup.md §8.2).
         oldest_held: u64,
     },
     /// `notAuthorized`, which has no arm and carries nothing.
@@ -318,7 +321,9 @@ impl CatchUpResponse {
     }
 
     /// The §5.1 refusal: the range asked for is older than the hub
-    /// holds. `oldest_held` is the oldest sequence it still has, or 0.
+    /// holds. `oldest_held` is the oldest sequence it still has, or 0
+    /// when it holds none or will not disclose one to a requester with
+    /// no fanout of its own (docs/design/mimi-catchup.md §8.2).
     #[must_use]
     pub fn out_of_window(oldest_held: u64) -> Self {
         Self {
