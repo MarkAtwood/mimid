@@ -921,6 +921,28 @@ pub(crate) fn looks_like_http(bytes: &[u8]) -> bool {
     HTTP.iter().any(|m| bytes.starts_with(m))
 }
 
+/// Shuts `write` down, waiting at most [`crate::SHUTDOWN_WITHIN`] for
+/// the transport to finish. A TLS shutdown first writes the session's
+/// pending records and close_notify, which a peer that does not read
+/// can block for ever (bead mimid-hehk.134).
+///
+/// `held` is what the connection still owes a place under a connection
+/// cap (the pre-registration limiter's guard, or a registered
+/// connection's [`mimid_agent_store::connections::ConnectionGuard`]);
+/// it is dropped only once the shutdown has settled, so the connection
+/// counts until its transport is gone. `reader` is aborted and waited
+/// for, so no task of the connection outlives it.
+async fn shut_down<H>(
+    write: &mut (impl AsyncWrite + Unpin),
+    held: H,
+    reader: tokio::task::JoinHandle<()>,
+) {
+    let _ = tokio::time::timeout(crate::SHUTDOWN_WITHIN, write.shutdown()).await;
+    drop(held);
+    reader.abort();
+    let _ = reader.await;
+}
+
 /// Resolves once `stop` is true (or its sender is gone).
 pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
@@ -955,8 +977,7 @@ pub(crate) async fn run<S>(
         let _ = write
             .write_all(b"ERROR :Closing Link (too many connections)\r\n")
             .await;
-        let _ = write.shutdown().await;
-        reader.abort();
+        shut_down(&mut write, (), reader).await;
         return;
     };
     let mut pre = crate::register::Unregistered::new(routes, peer, unauthenticated);
@@ -988,18 +1009,25 @@ pub(crate) async fn run<S>(
             break Some(registration);
         }
     };
-    // The connection leaves the limiter's count of connections not
-    // logged in before its peer sees the end. A PASS that never reached
-    // registration is accounted for first (bead mimid-hehk.162).
+    // A PASS that never reached registration is accounted for first
+    // (bead mimid-hehk.162). When the connection never registered, its
+    // limiter place is held until the shutdown below has settled, so a
+    // peer that does not read cannot free it early (bead
+    // mimid-hehk.134).
     if registration.is_none() {
         pre.finish().await;
     }
-    drop(pre);
     let Some(registration) = registration else {
-        let _ = write.shutdown().await;
-        reader.abort();
+        // The limiter's place is held, and nothing else of the
+        // pre-registration state, until the shutdown has settled: a peer
+        // that does not read must not free it early (bead
+        // mimid-hehk.134).
+        let unauthenticated = pre.take_unauthenticated();
+        drop(pre);
+        shut_down(&mut write, unauthenticated, reader).await;
         return;
     };
+    drop(pre);
 
     let asked = registration.client_nick.clone();
     let mut session = Session::new(registration, peer);
@@ -1110,13 +1138,13 @@ pub(crate) async fn run<S>(
     }
     // The session leaves the registry before its peer sees the end, so a
     // client that has read the close knows LUSERS no longer counts it.
-    // Its place last, after everything of the user's it held: a daemon
-    // stopping the user waits for the place (bead mimid-vc8m.7.2).
+    // Its place is held until the shutdown has settled, last of
+    // everything of the user's it held: a daemon stopping the user waits
+    // for the place (bead mimid-vc8m.7.2), and a peer that does not read
+    // must not free it early (bead mimid-hehk.134).
     let place = session.place.take();
     drop(session);
-    drop(place);
-    let _ = write.shutdown().await;
-    reader.abort();
+    shut_down(&mut write, place, reader).await;
 }
 
 /// Writes what `out` holds, flushed to the transport, and empties it;
@@ -1187,10 +1215,17 @@ async fn read_lines(read: impl AsyncRead + Unpin + Send, lines: mpsc::Sender<Inc
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use mimid_agent_store::credentials::limits::MAX_UNAUTHENTICATED_PER_SOURCE;
+    use tokio::io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+    };
+    use tokio::sync::Notify;
     use tokio_rustls::rustls;
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -1237,6 +1272,318 @@ mod tests {
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
+    }
+
+    /// A transport whose writes work and whose shutdown never completes,
+    /// as a TLS peer that does not read can make it: polling shutdown
+    /// notifies `started` and stays pending. Deterministic, so a test
+    /// needs no socket buffers filled (bead mimid-hehk.134).
+    struct BlockedShutdown<S> {
+        inner: S,
+        started: Arc<Notify>,
+    }
+
+    impl<S> BlockedShutdown<S> {
+        fn new(inner: S) -> (Self, Arc<Notify>) {
+            let started = Arc::new(Notify::new());
+            (
+                Self {
+                    inner,
+                    started: Arc::clone(&started),
+                },
+                started,
+            )
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for BlockedShutdown<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for BlockedShutdown<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.started.notify_one();
+            Poll::Pending
+        }
+    }
+
+    /// `options`' lobby with no users, for a connection that never logs
+    /// in.
+    fn test_routes(
+        options: &crate::IrcOptions,
+        logins: Arc<mimid_agent_store::credentials::Logins>,
+    ) -> Arc<crate::lobby::Routes> {
+        let lobby = Arc::new(crate::lobby::Lobby::new(options, logins, None));
+        Arc::new(crate::lobby::Routes::new(lobby, Vec::new()))
+    }
+
+    /// Bead mimid-hehk.134: a TLS peer that stops reading leaves the
+    /// server's shutdown writing into a full pipe for ever. The flush
+    /// times out and the loop ends, but the shutdown that follows must
+    /// be bounded too, or the connection's task never ends.
+    #[test]
+    fn a_tls_peer_that_stops_reading_does_not_hang_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opened before the runtime: the write gate wants no async
+        // thread without a turn.
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+            options.ping_after = Duration::from_secs(3600);
+            // The flush gives up well before the registration timeout,
+            // leaving the TLS session with answers still to write.
+            options.pong_within = Duration::from_secs(1);
+            let routes = test_routes(&options, logins);
+            // Smaller than the CAP reply, so the answers cannot all
+            // reach the client's side of the pipe.
+            let (client, server) = tokio::io::duplex(64);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config());
+            let connector = tokio_rustls::TlsConnector::from(client_config());
+            let server = async move { acceptor.accept(server).await.unwrap() };
+            let client = connector.connect(ServerName::try_from("localhost").unwrap(), client);
+            let (server, client) = tokio::join!(server, client);
+            let client = client.unwrap();
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            let peer = "127.0.0.1:6697".parse().unwrap();
+            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let mut client = BufReader::new(client);
+            client.write_all(b"CAP LS 302\r\n").await.unwrap();
+            client.flush().await.unwrap();
+            // Never read again: the server's flush times out, then its
+            // shutdown must too.
+            let ended = tokio::time::timeout(Duration::from_secs(10), task).await;
+            assert!(
+                ended.is_ok(),
+                "the connection did not end after its peer stopped reading"
+            );
+            ended.unwrap().unwrap();
+        });
+    }
+
+    /// Bead mimid-hehk.134: the connection refused by the
+    /// unauthenticated cap writes its ERROR, then shuts down. That
+    /// shutdown must be bounded too, although this path holds no
+    /// limiter place.
+    #[test]
+    fn a_refused_connections_shutdown_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let limiter = Arc::clone(logins.limiter());
+        let peer: std::net::SocketAddr = "127.0.0.1:6697".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_UNAUTHENTICATED_PER_SOURCE {
+            held.push(limiter.admit(peer.ip()).unwrap());
+        }
+        assert_eq!(limiter.unauthenticated(), MAX_UNAUTHENTICATED_PER_SOURCE);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let counted = Arc::clone(&limiter);
+        runtime.block_on(async move {
+            let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+            options.ping_after = Duration::from_secs(3600);
+            options.pong_within = Duration::from_secs(3600);
+            let routes = test_routes(&options, logins);
+            let (client, server) = tokio::io::duplex(4096);
+            let (server, started) = BlockedShutdown::new(server);
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let _client = client;
+            tokio::time::timeout(Duration::from_secs(1), started.notified())
+                .await
+                .expect("the refused connection started shutting down");
+            assert!(
+                !task.is_finished(),
+                "the refused connection's shutdown returned at once"
+            );
+            tokio::time::advance(crate::SHUTDOWN_WITHIN).await;
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("the refused connection's shutdown was not bounded")
+                .unwrap();
+            assert_eq!(
+                counted.unauthenticated(),
+                MAX_UNAUTHENTICATED_PER_SOURCE,
+                "the refused connection took a place it was never given"
+            );
+        });
+        drop(held);
+        assert_eq!(limiter.unauthenticated(), 0);
+    }
+
+    /// Bead mimid-hehk.134: the unauthenticated connection's place must
+    /// still count while its shutdown is in progress, and be released
+    /// once the shutdown has settled, by completion or by timeout.
+    #[test]
+    fn an_unauthenticated_place_is_held_until_shutdown_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let limiter = Arc::clone(logins.limiter());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+            options.ping_after = Duration::from_secs(3600);
+            options.pong_within = Duration::from_secs(3600);
+            let routes = test_routes(&options, logins);
+            let (client, server) = tokio::io::duplex(4096);
+            let (server, started) = BlockedShutdown::new(server);
+            // Stopping ends the lobby loop before registration.
+            let (stop, stopped) = tokio::sync::watch::channel(true);
+            let peer = "127.0.0.1:6697".parse().unwrap();
+            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let _client = client;
+            tokio::time::timeout(Duration::from_secs(1), started.notified())
+                .await
+                .expect("the connection started shutting down");
+            assert_eq!(
+                limiter.unauthenticated(),
+                1,
+                "the limiter place was released before the shutdown settled"
+            );
+            assert!(!task.is_finished(), "the shutdown did not wait");
+            tokio::time::advance(crate::SHUTDOWN_WITHIN).await;
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("the shutdown was not bounded")
+                .unwrap();
+            assert_eq!(
+                limiter.unauthenticated(),
+                0,
+                "the limiter place was not released with the connection"
+            );
+            drop(stop);
+        });
+    }
+
+    /// Bead mimid-hehk.134: a client that keeps reading still sees the
+    /// server's closing line and a clean end, and the server's task
+    /// ends.
+    #[test]
+    fn a_tls_client_that_reads_quits_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = Arc::new(
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+            options.ping_after = Duration::from_secs(3600);
+            options.pong_within = Duration::from_secs(3600);
+            let routes = test_routes(&options, logins);
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config());
+            let connector = tokio_rustls::TlsConnector::from(client_config());
+            let server = async move { acceptor.accept(server).await.unwrap() };
+            let client = connector.connect(ServerName::try_from("localhost").unwrap(), client);
+            let (server, client) = tokio::join!(server, client);
+            let client = client.unwrap();
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            let peer = "127.0.0.1:6697".parse().unwrap();
+            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let mut client = BufReader::new(client);
+            client.write_all(b"QUIT\r\n").await.unwrap();
+            client.flush().await.unwrap();
+            let mut received = String::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut received))
+                    .await;
+            assert!(
+                matches!(read, Ok(Ok(_))),
+                "the client did not see a clean end: {received:?}"
+            );
+            assert!(
+                received.contains("ERROR :Closing Link"),
+                "no closing line: {received:?}"
+            );
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the server did not finish after the client read the close")
+                .unwrap();
+        });
+    }
+
+    /// Bead mimid-hehk.134: the one shutdown helper holds every place the
+    /// connection owes until the transport's shutdown has settled, and
+    /// releases it then, whether the shutdown completed or timed out.
+    /// This is the helper all three of `run`'s closing paths use.
+    #[test]
+    fn the_shutdown_helper_holds_places_until_it_settles() {
+        use mimid_agent_store::connections::{Connections, Kind};
+        use mimid_agent_store::credentials::limits::Limiter;
+
+        let limiter = Arc::new(Limiter::new());
+        let connections = Arc::new(Connections::new());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let limiter_in = Arc::clone(&limiter);
+        let connections_in = Arc::clone(&connections);
+        runtime.block_on(async move {
+            let unauthenticated = limiter_in.admit("127.0.0.1".parse().unwrap()).unwrap();
+            let place = connections_in
+                .admit(Kind::Irc, "mimi://a.example/u/alice")
+                .unwrap();
+            let (_client, server) = tokio::io::duplex(64);
+            let (mut server, started) = BlockedShutdown::new(server);
+            let reader = tokio::spawn(std::future::pending::<()>());
+            let task = tokio::spawn(async move {
+                super::shut_down(&mut server, (unauthenticated, place), reader).await;
+            });
+            tokio::time::timeout(Duration::from_secs(1), started.notified())
+                .await
+                .expect("the shutdown started");
+            assert_eq!(limiter_in.unauthenticated(), 1);
+            assert_eq!(connections_in.open(), 1);
+            assert!(!task.is_finished(), "the shutdown did not wait");
+            tokio::time::advance(crate::SHUTDOWN_WITHIN).await;
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("the shutdown was not bounded")
+                .unwrap();
+            assert_eq!(limiter_in.unauthenticated(), 0);
+            assert_eq!(connections_in.open(), 0);
+        });
     }
 
     /// Regression, bead mimid-hehk.111: over TLS a line the server wrote

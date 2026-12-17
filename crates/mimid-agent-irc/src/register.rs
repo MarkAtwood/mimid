@@ -585,6 +585,15 @@ impl Unregistered {
         }
     }
 
+    /// Takes the connection's place under the caps on connections not
+    /// logged in, for the caller to hold until the transport is gone
+    /// (bead mimid-hehk.134).
+    pub(crate) fn take_unauthenticated(
+        &mut self,
+    ) -> Option<mimid_agent_store::credentials::limits::Unauthenticated> {
+        self.unauthenticated.take()
+    }
+
     /// Ends registration if it can: NICK and USER came, CAP is not being
     /// negotiated and no SASL exchange is under way. The login is SASL's
     /// if it succeeded; else, unless a SASL exchange failed, the PASS's

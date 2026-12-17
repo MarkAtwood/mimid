@@ -432,6 +432,14 @@ where
     }
 }
 
+/// Waits for every connection `serve` spawned, once it has stopped
+/// accepting. A connection whose transport does not finish shutting
+/// down must not keep this loop, and so the daemon's stop, waiting for
+/// ever (bead mimid-hehk.134).
+async fn join_connections(connections: &mut JoinSet<()>) {
+    while connections.join_next().await.is_some() {}
+}
+
 /// The next connection on either listener.
 enum Accepted {
     Tls(tokio::net::TcpStream, SocketAddr, OwnedSemaphorePermit),
@@ -773,7 +781,7 @@ impl IrcFrontEnd {
                 },
             }
         }
-        while connections.join_next().await.is_some() {}
+        join_connections(&mut connections).await;
     }
 }
 
@@ -1285,6 +1293,60 @@ mod tests {
             assert!(line.starts_with(":irc.test CAP * LS"), "{line:?}");
             stop.send_replace(true);
             serving.await.unwrap();
+        });
+    }
+
+    /// Bead mimid-hehk.134: once `serve` stops accepting, it waits for
+    /// every connection task. A TLS peer that does not read must not keep
+    /// that join loop, and so the daemon's stop, waiting for ever.
+    #[test]
+    fn the_join_loop_ends_with_a_tls_peer_that_does_not_read() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let logins =
+            mimid_agent_store::credentials::Logins::open(&dir.path().join("mimid.sqlite")).unwrap();
+        let mut options = crate::IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+        options.ping_after = Duration::from_secs(3600);
+        // The flush gives up with answers still queued, and the
+        // shutdown that follows must be bounded too.
+        options.pong_within = Duration::from_secs(1);
+        let routes = test_routes(&options, Arc::new(logins));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            // A transport smaller than any TLS record, so the answers
+            // cannot all reach a client that does not read.
+            let (client, server) = tokio::io::duplex(64);
+            let acceptor = TlsAcceptor::from(server_config());
+            let connector = tokio_rustls::TlsConnector::from(client_config());
+            let server = async move { acceptor.accept(server).await.unwrap() };
+            let client = connector.connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                client,
+            );
+            let (server, client) = tokio::join!(server, client);
+            let client = client.unwrap();
+            let (stop, stopped) = watch::channel(false);
+            let mut connections = JoinSet::new();
+            let peer = "127.0.0.1:6697".parse().unwrap();
+            connections.spawn(crate::conn::run(routes, server, peer, stopped));
+            let mut client = BufReader::new(client);
+            client.write_all(b"CAP LS 302\r\n").await.unwrap();
+            client.flush().await.unwrap();
+            // Never read again, and stop the daemon.
+            stop.send_replace(true);
+            let joined =
+                tokio::time::timeout(Duration::from_secs(10), join_connections(&mut connections))
+                    .await;
+            assert!(
+                joined.is_ok(),
+                "the join loop waited for a TLS peer that did not read"
+            );
+            drop(client);
         });
     }
 }

@@ -175,7 +175,13 @@
 //!   `agent_irc_accept_failed`, at most one per
 //!   [`mimid_telemetry::refusals::Refusal`] window, and accepting waits a second, or until one of
 //!   the listener's connections ends; a connection that ended before it
-//!   was accepted is a DEBUG line (bead mimid-hehk.338).
+//!   was accepted is a DEBUG line (bead mimid-hehk.338). Once a
+//!   connection ends, its transport's shutdown is bounded by
+//!   [`SHUTDOWN_WITHIN`], because a TLS shutdown writes the session's
+//!   pending records and close_notify and a peer that does not read can
+//!   block that write indefinitely; the connection's places under the
+//!   unauthenticated and per-user connection caps are held until that
+//!   shutdown settles (bead mimid-hehk.134).
 //! - A login's mark of the system notices it was shown is saved with the
 //!   store's next save, so a crash before it shows them again at the
 //!   next connect; a revoked credential's mark stays in the store.
@@ -359,6 +365,16 @@ pub const DEFAULT_PONG_WITHIN: Duration = Duration::from_secs(90);
 /// How long a client has to finish the TLS handshake. INVENTED VALUE, NOT
 /// FROM SPEC.
 pub const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a connection's transport may take to shut down once its
+/// session has ended. INVENTED VALUE, NOT FROM SPEC: a TLS shutdown
+/// writes the session's pending records and close_notify first, and a
+/// peer that does not read can block that write for as long as it keeps
+/// the connection open (bead mimid-hehk.134). A second is far beyond one
+/// round trip for the few octets of a close_notify, and short enough
+/// that a closing connection's places under the connection caps are
+/// held only briefly.
+pub const SHUTDOWN_WITHIN: Duration = Duration::from_secs(1);
 
 /// The most TLS handshakes in progress at once. INVENTED VALUE, NOT FROM
 /// SPEC: the same bound as mimid-agent's HTTPS listener
