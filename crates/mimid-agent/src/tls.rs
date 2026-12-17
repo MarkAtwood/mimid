@@ -427,9 +427,12 @@ pub struct Tls {
     certificates: Arc<Certificates>,
     config: Arc<ServerConfig>,
     /// With `source = "local-ca"`: the authority, for the setup page
-    /// (§6.6). Its leaf is renewed while the agent runs; the CA itself
-    /// does not change, because its name constraints are the configured
-    /// names and those are read once.
+    /// (§6.6), as it was when the daemon started. Its leaf is renewed
+    /// while the agent runs. The authority itself is replaced at a
+    /// restart when `[tls] names` changes, and when its `notAfter` has
+    /// passed ([`crate::local_ca::ensure`]); the setup page is built once
+    /// from this value, so a running agent that replaces an expired
+    /// authority serves the old one there until it restarts.
     local_ca: Option<crate::local_ca::LocalCa>,
     /// The state directory, for making a leaf again.
     state_dir: PathBuf,
@@ -605,15 +608,16 @@ impl Tls {
         })
     }
 
-    /// Looks for a new certificate until `stop` is true: the files when
-    /// they change, and the local CA and the ACME authority every
-    /// [`RELOAD_EVERY`]. A failure is logged and the certificate in use
-    /// kept; for files it is tried again at the next tick whether or not
-    /// their times moved. A failed ACME order is tried again
-    /// [`crate::acme::RETRY_AFTER`] later, as is one that failed at
-    /// [`Tls::start`] (bead mimid-hehk.98); each further failure in a row
-    /// doubles the wait up to a day, and a success resets it
-    /// ([`crate::acme::RETRY`]; bead mimid-hehk.267).
+    /// The background certificate loop, until `stop` is true.
+    ///
+    /// Looks for a new certificate: the files when they change, and the
+    /// local CA and the ACME authority every [`RELOAD_EVERY`]. A failure
+    /// is logged and the certificate in use kept; for files it is tried
+    /// again at the next tick whether or not their times moved. A failed
+    /// ACME order is tried again [`crate::acme::RETRY_AFTER`] later, as is
+    /// one that failed at [`Tls::start`] (bead mimid-hehk.98); each further
+    /// failure in a row doubles the wait up to a day, and a success resets
+    /// it ([`crate::acme::RETRY`]; bead mimid-hehk.267).
     ///
     /// On its own cadence ([`EXPIRY_CHECK_EVERY`]) it also complains
     /// about a certificate that is near expiry or past it, which §5.4

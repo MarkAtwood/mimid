@@ -69,8 +69,9 @@
 //! - The key is ECDSA P-256, as rcgen's default and what every client in
 //!   §5.1 accepts; there is no option for RSA, which an old client might
 //!   want.
-//! - The CA lasts [`CA_VALID_DAYS`] days and nothing renews it: at that
-//!   point the agent makes a new one and the user installs it again.
+//! - The CA lasts [`CA_VALID_DAYS`] days and is not renewed: once its own
+//!   `notAfter` has passed, [`ensure`] makes a new CA and leaf, and the
+//!   user installs the new authority on each device.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -173,7 +174,8 @@ impl LocalCa {
 }
 
 /// Loads the CA and leaf for `names` from `state_dir`, making either when
-/// it is missing, older than it should be, or for other names.
+/// it is missing, older than it should be, for other names, or when the
+/// CA's own `notAfter` has passed.
 ///
 /// # Errors
 ///
@@ -193,8 +195,13 @@ pub fn ensure(state_dir: &Path, names: &[String]) -> Result<LocalCa, TlsError> {
         .is_some_and(|text| text.trim() == wanted);
 
     // The CA first: a leaf is only as good as the CA that signed it, so a
-    // new CA always means a new leaf.
-    let have_ca = same_names && at(CA_KEY_FILE).exists() && at(CA_CERT_FILE).exists();
+    // new CA always means a new leaf. An expired CA is not kept, because
+    // every leaf it signs is one clients reject too.
+    let ca_expired = same_names
+        && certificate_validity(&at(CA_CERT_FILE))
+            .is_some_and(|validity| validity.not_after <= SystemTime::now());
+    let have_ca =
+        same_names && !ca_expired && at(CA_KEY_FILE).exists() && at(CA_CERT_FILE).exists();
     let (ca_key_pem, ca_pem) = if have_ca {
         (read(&at(CA_KEY_FILE))?, read(&at(CA_CERT_FILE))?)
     } else {
@@ -247,6 +254,17 @@ pub fn ensure(state_dir: &Path, names: &[String]) -> Result<LocalCa, TlsError> {
 /// key usage), allowed to sign certificates and nothing else, with a path
 /// length of 0 so it cannot make another CA.
 fn make_ca(names: &[String]) -> Result<(String, String), TlsError> {
+    let (not_before, not_after) = validity(CA_VALID_DAYS)?;
+    make_ca_with_validity(names, not_before, not_after)
+}
+
+/// [`make_ca`] with an explicit validity period, so a test can make the
+/// CA that is at the end of its life.
+fn make_ca_with_validity(
+    names: &[String],
+    not_before: time::OffsetDateTime,
+    not_after: time::OffsetDateTime,
+) -> Result<(String, String), TlsError> {
     let key = KeyPair::generate().map_err(ca_failed)?;
     let mut params = CertificateParams::default();
     params.distinguished_name = {
@@ -277,7 +295,6 @@ fn make_ca(names: &[String]) -> Result<(String, String), TlsError> {
     // (bead mimid-hehk.265). webpki ignores it on a trust anchor.
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.use_authority_key_identifier_extension = false;
-    let (not_before, not_after) = validity(CA_VALID_DAYS)?;
     params.not_before = not_before;
     params.not_after = not_after;
     let cert = params.self_signed(&key).map_err(ca_failed)?;
@@ -670,7 +687,7 @@ fn needs_renewal(path: &Path, days: u64) -> bool {
     // what it says rather than by its file (the `validity` module). A
     // leaf with less than `LEAF_VALID_DAYS - days` left is as old as one
     // whose file is `days` old.
-    if let Some(validity) = leaf_validity(path) {
+    if let Some(validity) = certificate_validity(path) {
         return !validity
             .not_after
             .duration_since(SystemTime::now())
@@ -684,9 +701,9 @@ fn needs_renewal(path: &Path, days: u64) -> bool {
         .is_ok_and(|age| age > Duration::from_secs(days * 24 * 60 * 60))
 }
 
-/// The validity of the leaf in the PEM file at `path`, or `None` if the
-/// file or the certificate cannot be read.
-fn leaf_validity(path: &Path) -> Option<crate::validity::Validity> {
+/// The validity of the first certificate in the PEM file at `path`, or
+/// `None` if the file or the certificate cannot be read.
+fn certificate_validity(path: &Path) -> Option<crate::validity::Validity> {
     use rustls::pki_types::pem::PemObject;
 
     let pem = std::fs::read(path).ok()?;
@@ -1267,6 +1284,51 @@ mod tests {
         let one = mobileconfig(&[0], "x").unwrap();
         let two = mobileconfig(&[0], "x").unwrap();
         assert_ne!(one, two);
+    }
+
+    /// Oracle: the module's limitation and `docs/agent.md`: a CA lasts
+    /// [`CA_VALID_DAYS`] days; once its own `notAfter` has passed, `ensure`
+    /// makes a new authority and a leaf under it. The old leaf can still be
+    /// fresh, but a client cannot accept its chain while the authority
+    /// that signed it is expired.
+    #[test]
+    fn an_expired_authority_is_made_again_with_its_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["chat.example.org".to_owned()];
+        let at = |file: &str| dir.path().join(file);
+        let now = time::OffsetDateTime::now_utc();
+        let (ca_key, ca_pem) = make_ca_with_validity(
+            &names,
+            now - time::Duration::days(2),
+            now - time::Duration::days(1),
+        )
+        .unwrap();
+        let (leaf_key, leaf_pem) = make_leaf(&names, ca_key.as_bytes(), ca_pem.as_bytes()).unwrap();
+        std::fs::write(at(CA_KEY_FILE), &ca_key).unwrap();
+        std::fs::write(at(CA_CERT_FILE), &ca_pem).unwrap();
+        std::fs::write(at(LEAF_KEY_FILE), &leaf_key).unwrap();
+        std::fs::write(at(LEAF_CERT_FILE), &leaf_pem).unwrap();
+        std::fs::write(at(NAMES_FILE), names.join("\n")).unwrap();
+        let old_ca = ca_pem.into_bytes();
+        let old_leaf = leaf_pem.into_bytes();
+
+        let made = ensure(dir.path(), &names).unwrap();
+        assert_ne!(made.ca_pem, old_ca, "the expired CA was replaced");
+        assert_ne!(
+            std::fs::read(at(LEAF_CERT_FILE)).unwrap(),
+            old_leaf,
+            "the fresh leaf under the expired CA was replaced too"
+        );
+        assert_eq!(made.ca_pem, std::fs::read(at(CA_CERT_FILE)).unwrap());
+        assert!(
+            verifies(&made.ca_pem, &made.chain_pem, "chat.example.org"),
+            "the new leaf chains to the new authority"
+        );
+        let valid = crate::validity::validity(&made.ca_der).unwrap();
+        assert!(
+            valid.not_after > SystemTime::now(),
+            "the replacement authority is not expired"
+        );
     }
 
     /// Oracle: §5.2 rank 3's renewal, and the limitation this replaced:

@@ -121,6 +121,13 @@
 //!   confirm, so a hook that exits before its provider has published
 //!   leaves the authority to fail the challenge, and the order is retried
 //!   from the start.
+//! - **No DNS-01 record is removed by the agent.** The hook is only ever
+//!   called with a record's name and value, never to remove one, and it
+//!   is not called again after validation. With `dns = "hook"` the
+//!   operator must therefore remove old records from the zone, or arrange
+//!   for the hook to do so after validation. With `acme-dns` an update
+//!   replaces the value on its subdomain; the agent makes no delete call,
+//!   and the CNAME the operator made stays until they remove it.
 //! - **One certificate for every name**, as the other sources do; there is
 //!   no per-listener certificate and no SNI routing.
 //! - **A stored pair must load as a pair.** The certificate and key are
@@ -567,7 +574,9 @@ async fn order(
         .map_err(|error| failed("the order could not be made", &error))?;
 
     // Each authorization's DNS-01 challenge, written and then readied.
-    // The records are kept so they can be taken down afterwards.
+    // `written` holds their names for the error below. Nothing removes
+    // the records from DNS: the hook is only called to write one, so
+    // cleanup is the operator's (module Limitations).
     let mut written: Vec<(String, String)> = Vec::new();
     let mut authorizations = order.authorizations();
     while let Some(handle) = authorizations.next().await {
@@ -990,16 +999,12 @@ mod tests {
             .expect("the certificate sidecar");
     }
 
-    /// Oracle: §5.2 rank 1 and §5.4: renewal at [`RENEW_AFTER`] of the
-    /// certificate's **own** lifetime. Measured against
-    /// [`ASSUMED_LIFETIME`] instead, a short-lived certificate would be
-    /// renewed long after it had expired, which is the bug this reads
-    /// the dates to avoid: Let's Encrypt's six-day profile needs renewing
-    /// after four days, not after sixty.
     /// Oracle: Mark's decision of 2026-12-12 (bead mimid-hehk.267): an
-    /// hour, doubling, at most a day.
+    /// hour, doubling, at most a day. The first wait is
+    /// [`RETRY_AFTER`], not the loop's daily tick.
     #[test]
     fn failed_orders_wait_an_hour_doubling_up_to_a_day() {
+        assert_eq!(RETRY.ceiling(1), RETRY_AFTER, "the first wait");
         let hours: Vec<u64> = (1..=7)
             .map(|failures| RETRY.ceiling(failures).as_secs() / 3600)
             .collect();
@@ -1007,6 +1012,12 @@ mod tests {
         assert_eq!(RETRY.ceiling(u32::MAX), RETRY_MAX);
     }
 
+    /// Oracle: §5.2 rank 1 and §5.4: renewal at [`RENEW_AFTER`] of the
+    /// certificate's **own** lifetime. Measured against
+    /// [`ASSUMED_LIFETIME`] instead, a short-lived certificate would be
+    /// renewed long after it had expired, which is the bug this reads
+    /// the dates to avoid: Let's Encrypt's six-day profile needs renewing
+    /// after four days, not after sixty.
     #[test]
     fn renewal_is_two_thirds_through_the_certificate_s_own_lifetime() {
         let dir = tempfile::tempdir().unwrap();
