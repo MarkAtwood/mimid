@@ -649,9 +649,9 @@ impl PeerClient {
     /// template cannot be expanded, [`PeerError::Http`] if the request
     /// fails, and [`PeerError::Rejected`] for any status but `200`.
     ///
-    /// A refusal is an answer, not a failed request: the hub sends a `200`
-    /// carrying a `CatchUpResponse` whose result says why. In particular,
-    /// §5.1's out-of-window refusal is
+    /// A catch-up refusal is not an HTTP error but an answer: the hub sends
+    /// a `200` carrying a `CatchUpResponse` whose result is the response
+    /// code. In particular, §5.1's out-of-window refusal is
     /// [`CatchUpResult::OutOfWindow`](mimi_protocol::CatchUpResult::OutOfWindow)
     /// with `oldest_held`, so it comes back as `Ok(Some(body))` for the
     /// caller to decode, not as [`PeerError::Rejected`] (decision

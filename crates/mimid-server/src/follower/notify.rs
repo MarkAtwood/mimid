@@ -411,12 +411,6 @@ impl Follower {
     /// held; a fill that fails, gets nothing, or is given nothing new
     /// leaves it recorded for [`Follower::probe_all`] to try again.
     ///
-    /// A hub's `outOfWindow` answer (§5.1) is not an error: the range
-    /// before its `oldestHeld` is counted as lost and given up, never
-    /// asked for again, and the part of the gap from `oldestHeld` on is
-    /// asked for in the same fill (bead mimid-hehk.48; decision
-    /// mimid-1wgh.37.104.10).
-    ///
     /// NOT CALLED FROM `/notify`. A peer's queue is head-of-line
     /// blocked (decision mimid-1wgh.6.19), so making a delivery wait on
     /// this round trip would let a slow fill stall that peer's whole
@@ -428,8 +422,17 @@ impl Follower {
     /// [`FollowerError::Store`] if the store fails,
     /// [`FollowerError::InvalidRequest`] if the hub's answer does not
     /// decode, [`FollowerError::Relay`] if this provider's own hub fails
-    /// the request, and [`FollowerError::Peer`] for a failed or refused
-    /// request.
+    /// the request, and [`FollowerError::Peer`] if the request to the hub
+    /// fails or is refused at the transport.
+    ///
+    /// A catch-up refusal is not an HTTP error but an answer: the hub
+    /// sends a `200` carrying a `CatchUpResponse` whose result is the
+    /// response code. In particular, §5.1's out-of-window refusal is
+    /// [`CatchUpResult::OutOfWindow`] with `oldest_held`: the unfillable
+    /// range before `oldest_held` is recorded as lost and never asked for
+    /// again, the part of the gap from `oldest_held` on is asked for in
+    /// the same fill, and the call returns `Ok` with what was recovered
+    /// (bead mimid-hehk.48; decision mimid-1wgh.37.104.10).
     pub async fn fill_gap(&self, room_id: &str) -> Result<usize, FollowerError> {
         let filled = self.fill_gap_inner(room_id).await;
         // Whatever the attempt did, the position is worth looking at
