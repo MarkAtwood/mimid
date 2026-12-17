@@ -227,7 +227,7 @@ and says nothing about declining to relay.
 
 | Piece | Provenance | How it works |
 |---|---|---|
-| the agent offers an attachment | `ircdocs-dcc.md` "DCC SEND" | `/msg *mimid dcc <channel> <msgid> [<n>]` listens on loopback and sends `DCC SEND <name> <host> <port>`; the bytes are read from the blob store only when the client accepts |
+| the agent offers an attachment | `ircdocs-dcc.md` "DCC SEND" | `/msg *mimid dcc <channel> <msgid> [<n>]` listens on loopback and sends `DCC SEND <name> <host> <port>`; the bytes are read from the blob store only when the client accepts, the transfer must finish within `TRANSFER_TIMEOUT`, and it ends with its IRC connection, so a client that stops reading keeps neither the bytes nor the user's store. At most `MAX_DCC_TRANSFERS_PER_CONNECTION` offers are outstanding per connection; a further one is refused with a service notice before a listener is bound, and a finished transfer's entry is reaped for the next offer (bead mimid-hehk.131) |
 | a client offers a file | the same | `DCC SEND` to a channel or contact becomes an attachment; the address must be this connection's own peer or loopback, so nothing dials an address a message named |
 | the size bound | `blobs::MAX_ATTACHMENT_LEN` | the blob's size on disk is checked, not the sender's claim; an inbound transfer is read to `limit + 1` octets and refused past it |
 | `XDCC LIST`/`INFO`/`SEND` | practice, in no registry | a room's attachments as a numbered pack list, per connection, newest first, bounded |

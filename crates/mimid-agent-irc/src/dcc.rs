@@ -33,15 +33,23 @@
 //!
 //! - One accept and one file per listener, and no `RESUME` or `ACCEPT`:
 //!   the document has not written those sections.
+//! - A client that accepts a transfer must take it within
+//!   [`TRANSFER_TIMEOUT`], read from disk and written; one that stops
+//!   reading is dropped then, and the listener's task ends with it.
+//! - A connection has at most [`MAX_DCC_TRANSFERS_PER_CONNECTION`]
+//!   offers outstanding, unaccepted or in flight; a further one is
+//!   refused with a service notice until one ends.
 //! - DCC CHAT is not here. It could be proxied onto a direct room, but a
 //!   query window already is that.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 
 /// How long a listener waits to be accepted before giving up.
 ///
@@ -51,6 +59,77 @@ use tokio::net::TcpListener;
 /// open: DCC carries no credential, so the listener's own lifetime is
 /// what stands in for one (bead mimid-jphx).
 pub(crate) const OFFER_LIFETIME: Duration = Duration::from_secs(120);
+
+/// How long a client that accepted an offer has to take the file, from
+/// the accept to the last octet written.
+///
+/// One file is at most [`mimid_agent_store::blobs::MAX_ATTACHMENT_LEN`]
+/// (16 MiB), read from this host's disk and written to a client on this
+/// host; a client that stops reading for this long is not taking it.
+/// The transfer's task, and the store and bytes it holds, are then let
+/// go (bead mimid-hehk.131). INVENTED VALUE, NOT FROM SPEC.
+pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The most DCC transfers one IRC connection may have offered and not
+/// finished, unaccepted and in flight alike.
+///
+/// A connection is one user's interactive IRC session, where a few
+/// simultaneous file transfers are ordinary and dozens are not. Each
+/// outstanding offer holds a listener or a socket and a task until it
+/// is accepted or times out, and an accepted one holds up to
+/// [`mimid_agent_store::blobs::MAX_ATTACHMENT_LEN`] of plaintext, so
+/// four bounds a connection's listeners and its plaintext to about
+/// 64 MiB. INVENTED, NOT FROM SPEC.
+pub const MAX_DCC_TRANSFERS_PER_CONNECTION: usize = 4;
+
+/// The DCC transfers one IRC connection has offered and not finished:
+/// the tasks and their listeners or sockets, at most
+/// [`MAX_DCC_TRANSFERS_PER_CONNECTION`]. Owned by the connection's
+/// [`crate::conn::Session`] and aborted with it (bead mimid-hehk.131).
+#[derive(Default)]
+pub(crate) struct Transfers {
+    tasks: JoinSet<()>,
+}
+
+impl Transfers {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reaps the transfers that have finished and says whether this
+    /// connection may offer another. Called before a listener is bound
+    /// or a DCC line is sent, so a refused offer leaves neither.
+    pub(crate) fn admit(&mut self) -> bool {
+        self.reap();
+        self.tasks.len() < MAX_DCC_TRANSFERS_PER_CONNECTION
+    }
+
+    /// Starts `transfer`, to end at the connection's end or its own
+    /// timeout.
+    pub(crate) fn spawn(
+        &mut self,
+        transfer: impl Future<Output = ()> + std::marker::Send + 'static,
+    ) {
+        self.tasks.spawn(transfer);
+    }
+
+    /// Aborts every transfer and waits for it, so none outlives the
+    /// connection.
+    pub(crate) async fn shutdown(mut self) {
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+    }
+
+    /// Drops the entries of transfers that have finished.
+    fn reap(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.tasks.len()
+    }
+}
 
 /// `<host>` as a DCC query carries it.
 ///
@@ -193,11 +272,16 @@ impl Offer {
     /// from multiplying into memory (Mark 2026-11-29: "make sure nobody
     /// gets fucked by a huuuge dcc").
     ///
+    /// The read and the write together are bounded by
+    /// [`TRANSFER_TIMEOUT`], so a client that accepts and does not read
+    /// does not keep the bytes, or the store the caller reads them
+    /// from, for as long as it holds the connection.
+    ///
     /// # Errors
     ///
-    /// [`io::ErrorKind::TimedOut`] if nobody accepted, whatever
-    /// `bytes` failed with, and whatever accepting or writing failed
-    /// with.
+    /// [`io::ErrorKind::TimedOut`] if nobody accepted or the client did
+    /// not take the transfer in time, whatever `bytes` failed with, and
+    /// whatever accepting or writing failed with.
     pub(crate) async fn give<F, R>(self, bytes: F) -> io::Result<usize>
     where
         F: FnOnce() -> R,
@@ -213,10 +297,19 @@ impl Offer {
                 ));
             }
         };
-        let bytes = bytes().await?;
-        stream.write_all(&bytes).await?;
-        stream.flush().await?;
-        Ok(bytes.len())
+        let transfer = async {
+            let bytes = bytes().await?;
+            stream.write_all(&bytes).await?;
+            stream.flush().await?;
+            Ok::<usize, io::Error>(bytes.len())
+        };
+        match tokio::time::timeout(TRANSFER_TIMEOUT, transfer).await {
+            Ok(written) => written,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the client did not read the transfer",
+            )),
+        }
     }
 }
 
@@ -296,6 +389,88 @@ mod tests {
                 Err(error) => assert_eq!(error.kind(), io::ErrorKind::FileTooLarge),
             }
         }
+    }
+
+    /// Bead mimid-hehk.131: finished transfers are reaped when the
+    /// next offer is handled, and the cap counts unaccepted and
+    /// in-flight transfers alike, so a finished one frees a slot.
+    #[tokio::test]
+    async fn transfers_are_reaped_and_a_finished_one_frees_a_slot() {
+        let mut transfers = Transfers::new();
+        let mut finish = Vec::new();
+        for _ in 0..MAX_DCC_TRANSFERS_PER_CONNECTION {
+            assert!(transfers.admit(), "a slot is free below the cap");
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            finish.push(tx);
+            transfers.spawn(async move {
+                let _ = rx.await;
+            });
+        }
+        assert_eq!(transfers.len(), MAX_DCC_TRANSFERS_PER_CONNECTION);
+        assert!(!transfers.admit(), "the cap is full");
+
+        // One finishes. Its entry is still counted until the next
+        // offer reaps it, and then its slot is free.
+        finish.remove(0).send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            transfers.len(),
+            MAX_DCC_TRANSFERS_PER_CONNECTION,
+            "a finished transfer was dropped from the set before it was reaped"
+        );
+        assert!(transfers.admit(), "a finished transfer frees a slot");
+        assert_eq!(transfers.len(), MAX_DCC_TRANSFERS_PER_CONNECTION - 1);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        finish.push(tx);
+        transfers.spawn(async move {
+            let _ = rx.await;
+        });
+        assert_eq!(transfers.len(), MAX_DCC_TRANSFERS_PER_CONNECTION);
+        assert!(!transfers.admit(), "the replacement filled the slot");
+        transfers.shutdown().await;
+    }
+
+    /// Bead mimid-hehk.131: a client that accepts an offer and then
+    /// does not read is dropped at [`TRANSFER_TIMEOUT`], and the bytes
+    /// it was keeping are let go then, not when it closes.
+    #[tokio::test(start_paused = true)]
+    async fn an_accepted_transfer_that_is_not_read_times_out() {
+        let offer = Offer::bind(IpAddr::V4(Ipv4Addr::LOCALHOST)).await.unwrap();
+        let address = offer.address();
+        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let reading = std::sync::Arc::clone(&accepted);
+        let held = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&held);
+        let give = tokio::spawn(async move {
+            offer
+                .give(|| {
+                    reading.notify_one();
+                    let _kept = std::sync::Arc::clone(&held);
+                    std::future::ready(Ok(vec![b'x'; 16 * 1024 * 1024]))
+                })
+                .await
+        });
+        let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+        accepted.notified().await;
+        let at = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(TRANSFER_TIMEOUT + Duration::from_secs(1), give)
+            .await
+            .expect("the transfer was not bounded");
+        let error = ended
+            .unwrap()
+            .expect_err("a client that did not read was served");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            at.elapsed() >= TRANSFER_TIMEOUT,
+            "the transfer ended before its bound: {:?}",
+            at.elapsed()
+        );
+        drop(_client);
+        assert!(
+            weak.upgrade().is_none(),
+            "the transfer kept its bytes after it ended"
+        );
     }
 
     /// The listener gives its bytes to the one connection it accepts.

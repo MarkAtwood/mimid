@@ -47,7 +47,11 @@
 //! - A mention is the user's nick as a whole word, ASCII case folded; the
 //!   user's display name or URI is not looked for.
 //! - Pushes are not retried; a line a push service refused is lost to
-//!   that device until it reads history.
+//!   that device until it reads history. Each subscription has one
+//!   sender and a queue of at most [`QUEUED_ROUNDS_PER_SUBSCRIPTION`]
+//!   round waiting for it, so a slow push service delays its later
+//!   pushes in order rather than running them side by side or piling
+//!   them up, and the delivery loop waits for room in the queue.
 //! - A revoked credential's subscriptions are dropped at the front end's
 //!   start, on each change of the credential table and before each round
 //!   of pushes. Out of process (the `mimid-irc` program) the front end
@@ -58,6 +62,9 @@
 //!   while the front end was not connected still gets pushes
 //!   ([`mimid_agent_store::push`]'s limitations).
 
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,7 +73,8 @@ use mimid_agent_store::push::{PushError, PushSubscriptions, Subscription};
 use mimid_agent_store::record::{Message, Reply, RoomStatus, Sender};
 
 use serde_json::json;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinSet;
 
 use crate::conn::{Agent, Session, Shared, Wire, stopped};
 use crate::line::{Line, Out, unescape_tag_value};
@@ -97,6 +105,11 @@ pub const MAX_PUSHES_PER_ROUND: usize = 20;
 
 /// How long one push may take.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most rounds of pushes waiting for one subscription while its
+/// push service is slow: one is being sent, and this many wait. A round
+/// is at most [`MAX_PUSHES_PER_ROUND`] lines. INVENTED, NOT FROM SPEC.
+const QUEUED_ROUNDS_PER_SUBSCRIPTION: usize = 1;
 
 /// The most text of a message a push carries, in octets.
 const MAX_TEXT: usize = 400;
@@ -647,6 +660,156 @@ async fn reconnected(status: &mut Option<watch::Receiver<mimid_frontend_client::
     }
 }
 
+/// One round of lines for one subscription, as its worker takes them.
+struct Delivery {
+    subscription: Subscription,
+    lines: Vec<(String, &'static str)>,
+}
+
+/// One subscription's worker: its bounded queue and how to stop it.
+struct Worker {
+    queue: mpsc::Sender<Delivery>,
+    abort: tokio::task::AbortHandle,
+}
+
+/// What a worker does with one subscription's lines: [`WebPush::push`]
+/// in [`run`], a fake push service in the tests.
+type PushFn = dyn Fn(Subscription, Vec<(String, &'static str)>) -> Pin<Box<dyn Future<Output = ()> + Send>>
+    + Send
+    + Sync;
+
+/// The Web Push senders [`run`] owns: one worker per subscription, each
+/// fed by a bounded queue, so a slow push service cannot reorder or
+/// accumulate a user's pushes. [`Pushers::shutdown`] aborts every worker
+/// and waits for it, so no worker writes after `run`.
+struct Pushers {
+    push: Arc<PushFn>,
+    workers: HashMap<String, Worker>,
+    tasks: JoinSet<()>,
+}
+
+impl Pushers {
+    fn new(push: Arc<PushFn>) -> Self {
+        Self {
+            push,
+            workers: HashMap::new(),
+            tasks: JoinSet::new(),
+        }
+    }
+
+    /// Reaps the workers that have ended.
+    fn reap(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
+    }
+
+    /// Stops the workers of subscriptions no longer in `subscriptions`.
+    fn keep(&mut self, subscriptions: &[Subscription]) {
+        let active: BTreeSet<&str> = subscriptions
+            .iter()
+            .map(|subscription| subscription.endpoint.as_str())
+            .collect();
+        let gone: Vec<String> = self
+            .workers
+            .keys()
+            .filter(|endpoint| !active.contains(endpoint.as_str()))
+            .cloned()
+            .collect();
+        for endpoint in gone {
+            if let Some(worker) = self.workers.remove(&endpoint) {
+                worker.abort.abort();
+            }
+        }
+        self.reap();
+    }
+
+    /// Queues `lines` for each of `subscriptions`, in order, and waits
+    /// for every queue to take them; false if `stop` came first. A queue
+    /// that is full waits, so a slow service holds up the rounds rather
+    /// than accumulating them. Within a round the queues are filled
+    /// side by side; a later round waits for every queue to take this
+    /// one, which is the bound.
+    async fn send_round(
+        &mut self,
+        subscriptions: Vec<Subscription>,
+        lines: &[Pushed],
+        stop: &mut watch::Receiver<bool>,
+    ) -> bool {
+        self.keep(&subscriptions);
+        let mut sends: JoinSet<(String, bool)> = JoinSet::new();
+        for subscription in subscriptions {
+            let endpoint = subscription.endpoint.clone();
+            let queue = match self.workers.get(&endpoint) {
+                Some(worker) => worker.queue.clone(),
+                None => {
+                    let (queue, deliveries) = mpsc::channel(QUEUED_ROUNDS_PER_SUBSCRIPTION);
+                    let abort = self
+                        .tasks
+                        .spawn(deliver(Arc::clone(&self.push), deliveries));
+                    self.workers.insert(
+                        endpoint.clone(),
+                        Worker {
+                            queue: queue.clone(),
+                            abort,
+                        },
+                    );
+                    queue
+                }
+            };
+            let delivery = Delivery {
+                lines: lines
+                    .iter()
+                    .map(|line| (line.wire(&subscription.ext), line.urgency))
+                    .collect(),
+                subscription,
+            };
+            sends.spawn(async move {
+                let sent = queue.send(delivery).await;
+                (endpoint, sent.is_ok())
+            });
+        }
+        loop {
+            tokio::select! {
+                biased;
+                () = stopped(stop) => {
+                    sends.abort_all();
+                    while sends.join_next().await.is_some() {}
+                    return false;
+                }
+                done = sends.join_next() => match done {
+                    // The worker ended (or panicked): its queue is
+                    // closed. Drop it; the next round starts a new one.
+                    Some(Ok((endpoint, false))) => {
+                        if let Some(worker) = self.workers.remove(&endpoint) {
+                            worker.abort.abort();
+                        }
+                    }
+                    Some(_) => {}
+                    None => return true,
+                },
+            }
+        }
+    }
+
+    /// Aborts every worker and waits for it, so no push, and no
+    /// unregister its answer would have made, happens after this.
+    async fn shutdown(mut self) {
+        self.tasks.abort_all();
+        self.workers.clear();
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+/// Sends one subscription's deliveries in the order they were queued.
+async fn deliver(push: Arc<PushFn>, mut queue: mpsc::Receiver<Delivery>) {
+    while let Some(Delivery {
+        subscription,
+        lines,
+    }) = queue.recv().await
+    {
+        push(subscription, lines).await;
+    }
+}
+
 /// Follows the store's change feed until `stop`, pushing what
 /// [`lines_of`] gives to every subscription whose credential is active.
 /// A revoked credential's subscriptions are dropped at the start, on
@@ -655,7 +818,34 @@ async fn reconnected(status: &mut Option<watch::Receiver<mimid_frontend_client::
 /// agent's process the agent is asked about every subscription's
 /// credential first, at the start and at each reconnection, before
 /// anything that connection brings is pushed ([`ask_agent`]).
+///
+/// The sends are owned here: one worker per subscription, each fed by a
+/// bounded queue, and all of them are aborted and reaped before this
+/// returns (bead mimid-hehk.131).
 pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch::Receiver<bool>) {
+    let push_fn: Arc<PushFn> = {
+        let push = Arc::clone(&push);
+        Arc::new(move |subscription, lines| {
+            let push = Arc::clone(&push);
+            Box::pin(async move {
+                for (wire, urgency) in lines {
+                    push.push(&subscription, &wire, urgency).await;
+                }
+            })
+        })
+    };
+    let mut pushers = Pushers::new(push_fn);
+    follow(&shared, &push, &mut stop, &mut pushers).await;
+    pushers.shutdown().await;
+}
+
+/// [`run`]'s loop; [`run`] stops the senders when this returns.
+async fn follow(
+    shared: &Arc<Shared>,
+    push: &Arc<WebPush>,
+    stop: &mut watch::Receiver<bool>,
+    pushers: &mut Pushers,
+) {
     let store = Arc::clone(&shared.store);
     let mut feed = store.subscribe();
     let mut mark = store.last_seq();
@@ -676,18 +866,19 @@ pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch
         status
     });
     if let Some(client) = remote {
-        ask_agent(client, &push).await;
+        ask_agent(client, push).await;
     }
-    active(&shared, &push).await;
+    active(shared, push).await;
     loop {
+        pushers.reap();
         tokio::select! {
             biased;
-            () = stopped(&mut stop) => return,
+            () = stopped(stop) => return,
             () = reconnected(&mut status) => {
                 if let Some(client) = remote {
-                    ask_agent(client, &push).await;
+                    ask_agent(client, push).await;
                 }
-                active(&shared, &push).await;
+                active(shared, push).await;
                 continue;
             }
             changed = credentials.changed(), if watching => {
@@ -695,7 +886,7 @@ pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch
                 // before each round still runs.
                 watching = changed.is_ok();
                 if watching {
-                    active(&shared, &push).await;
+                    active(shared, push).await;
                 }
                 continue;
             }
@@ -714,7 +905,7 @@ pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch
         let mut lines = Vec::new();
         for (seq, change) in changes {
             mark = seq;
-            if let Some(line) = lines_of(&shared, &change) {
+            if let Some(line) = lines_of(shared, &change) {
                 lines.push(line);
             }
         }
@@ -723,21 +914,11 @@ pub(crate) async fn run(shared: Arc<Shared>, push: Arc<WebPush>, mut stop: watch
         }
         let from = lines.len().saturating_sub(MAX_PUSHES_PER_ROUND);
         let lines = &lines[from..];
-        let Some(subscriptions) = active(&shared, &push).await else {
+        let Some(subscriptions) = active(shared, push).await else {
             continue;
         };
-        for subscription in subscriptions {
-            let wires: Vec<(String, &'static str)> = lines
-                .iter()
-                .map(|l| (l.wire(&subscription.ext), l.urgency))
-                .collect();
-            let push = Arc::clone(&push);
-            // In order, per subscription; subscriptions side by side.
-            tokio::spawn(async move {
-                for (wire, urgency) in wires {
-                    push.push(&subscription, &wire, urgency).await;
-                }
-            });
+        if !pushers.send_round(subscriptions, lines, stop).await {
+            return;
         }
     }
 }
@@ -756,6 +937,200 @@ mod tests {
         assert!(!mentions("alice-ab: hi", "alice-a"));
         assert!(!mentions("xalice-a", "alice-a"));
         assert!(!mentions("hello", "alice-a"));
+    }
+
+    fn subscription(endpoint: &str) -> Subscription {
+        Subscription::new(
+            FRONT_END,
+            endpoint,
+            Default::default(),
+            json!({}),
+            mimid_agent_store::credentials::CredentialId(1),
+        )
+    }
+
+    fn pushed(text: &str) -> Pushed {
+        Pushed {
+            out: Out::new(
+                "alice!a@a.example",
+                "PRIVMSG",
+                vec!["bob".to_owned(), text.to_owned()],
+            ),
+            msgid: None,
+            time: None,
+            urgency: "high",
+        }
+    }
+
+    /// Bead mimid-hehk.131: a push service slower than the rounds keeps
+    /// one delivery in flight and at most one waiting; the rounds reach
+    /// it in order, never side by side.
+    #[tokio::test]
+    async fn a_slow_subscription_takes_rounds_in_order_with_one_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let most_active = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let push: Arc<PushFn> = {
+            let seen = Arc::clone(&seen);
+            let active = Arc::clone(&active);
+            let most_active = Arc::clone(&most_active);
+            let release = Arc::clone(&release);
+            Arc::new(move |_subscription, lines| {
+                let seen = Arc::clone(&seen);
+                let active = Arc::clone(&active);
+                let most_active = Arc::clone(&most_active);
+                let release = Arc::clone(&release);
+                let started = started_tx.clone();
+                Box::pin(async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    most_active.fetch_max(now, Ordering::SeqCst);
+                    for (line, _) in lines {
+                        let text = line.rsplit(' ').next().unwrap_or(&line).to_owned();
+                        seen.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(text);
+                        let _ = started.send(());
+                        release
+                            .acquire()
+                            .await
+                            .expect("the test holds the permits")
+                            .forget();
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+        };
+        let (commands_tx, mut commands_rx) = mpsc::unbounded_channel::<(Vec<Pushed>, usize)>();
+        let (trying_tx, mut trying_rx) = mpsc::unbounded_channel();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let driver = tokio::spawn(async move {
+            let mut pushers = Pushers::new(push);
+            while let Some((lines, round)) = commands_rx.recv().await {
+                let _ = trying_tx.send(round);
+                if !pushers
+                    .send_round(
+                        vec![subscription("https://push.example/phone")],
+                        &lines,
+                        &mut stop_rx,
+                    )
+                    .await
+                {
+                    break;
+                }
+                let _ = done_tx.send(round);
+            }
+            pushers.shutdown().await;
+        });
+
+        commands_tx.send((vec![pushed("one")], 1)).unwrap();
+        assert_eq!(trying_rx.recv().await, Some(1));
+        assert_eq!(done_rx.recv().await, Some(1));
+        started_rx.recv().await.expect("the first delivery started");
+
+        commands_tx.send((vec![pushed("two")], 2)).unwrap();
+        assert_eq!(trying_rx.recv().await, Some(2));
+        assert_eq!(done_rx.recv().await, Some(2));
+        commands_tx.send((vec![pushed("three")], 3)).unwrap();
+        assert_eq!(trying_rx.recv().await, Some(3));
+        // The driver is now offering the third round to a full queue:
+        // one delivery is in flight and one waits. It cannot queue more.
+        tokio::task::yield_now().await;
+        assert!(
+            done_rx.try_recv().is_err(),
+            "a round was queued past the bound"
+        );
+        assert!(
+            started_rx.try_recv().is_err(),
+            "a second round reached the push service side by side"
+        );
+
+        release.add_permits(3);
+        assert_eq!(done_rx.recv().await, Some(3));
+        started_rx
+            .recv()
+            .await
+            .expect("the second delivery started");
+        started_rx.recv().await.expect("the third delivery started");
+        drop(commands_tx);
+        stop_tx.send_replace(true);
+        driver.await.unwrap();
+
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .join(" "),
+            "one two three"
+        );
+        assert_eq!(
+            most_active.load(Ordering::SeqCst),
+            1,
+            "two deliveries of one subscription ran at once"
+        );
+    }
+
+    /// Bead mimid-hehk.131: `run`'s shutdown aborts and reaps a send
+    /// that is still waiting for its push service, so it cannot go on
+    /// to write the subscription's row after the user's stop.
+    #[tokio::test]
+    async fn shutdown_aborts_a_send_before_it_can_write() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct OnDrop(Arc<AtomicBool>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let push: Arc<PushFn> = {
+            let entered = Arc::clone(&entered);
+            let proceed = Arc::clone(&proceed);
+            let dropped = Arc::clone(&dropped);
+            let wrote = Arc::clone(&wrote);
+            Arc::new(move |_subscription, _lines| {
+                let entered = Arc::clone(&entered);
+                let proceed = Arc::clone(&proceed);
+                let on_drop = OnDrop(Arc::clone(&dropped));
+                let wrote = Arc::clone(&wrote);
+                Box::pin(async move {
+                    let _on_drop = on_drop;
+                    entered.notify_one();
+                    proceed.notified().await;
+                    wrote.store(true, Ordering::SeqCst);
+                })
+            })
+        };
+        let mut pushers = Pushers::new(push);
+        let (_stop_tx, mut stop) = watch::channel(false);
+        assert!(
+            pushers
+                .send_round(
+                    vec![subscription("https://push.example/phone")],
+                    &[pushed("one")],
+                    &mut stop
+                )
+                .await
+        );
+        entered.notified().await;
+        pushers.shutdown().await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the send was not reaped by shutdown"
+        );
+        // The answer that would have made the push unregister arrives
+        // after the stop: the send is gone, so nothing writes.
+        proceed.notify_waiters();
+        tokio::task::yield_now().await;
+        assert!(!wrote.load(Ordering::SeqCst), "a send wrote after shutdown");
     }
 
     /// Oracle: §7.35's rule: https anywhere, http only to loopback.

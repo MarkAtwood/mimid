@@ -102,6 +102,9 @@ pub struct Multi {
     pub irc: Option<SocketAddr>,
     pub state_dir: PathBuf,
     pub alice: Arc<Store>,
+    /// The first user's push subscriptions, with a front end that
+    /// pushes: what a test of that user's pushes reads.
+    pub pushes: Option<Arc<mimid_agent_store::push::PushSubscriptions>>,
     pub bob: Option<Arc<Store>>,
     pub users: usize,
     /// The daemon's credential checks, and with them its limiter.
@@ -117,6 +120,7 @@ impl Multi {
         crate::common::logs();
         let daemon = Daemon::start(config).await.unwrap();
         let alice = Arc::clone(daemon.store_of(ALICE).expect("alice runs"));
+        let pushes = daemon.push_subscriptions().cloned();
         let bob = daemon.store_of(BOB).map(Arc::clone);
         let users = daemon.stores().count();
         let logins = Arc::clone(daemon.logins());
@@ -134,6 +138,7 @@ impl Multi {
             irc,
             state_dir: config.state_dir.clone(),
             alice,
+            pushes,
             bob,
             users,
             logins,

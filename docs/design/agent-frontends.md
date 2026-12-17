@@ -3125,6 +3125,14 @@ Added on 2026-11-20:
     - **Failures.** 404 or 410 drops the subscription (RFC 8030 §7.3);
       anything else is logged by host only (the endpoint's path is a
       capability) and not retried.
+    - **Delivery.** Each subscription has one sending task, fed by a
+      queue of at most one round (20 lines) waiting beside the round
+      being sent, so a slow push service delays its later rounds in
+      order instead of running them side by side or accumulating them;
+      the loop waits for room in the queue. The loop owns the tasks and
+      aborts and reaps them when it ends at the user's stop, so a push
+      answered afterwards cannot unregister its subscription (bead
+      mimid-hehk.131).
     - **Revocation.** A subscription keeps the credential the
       connection logged in with and ends with it: once that credential
       is no longer active it is dropped and nothing more is pushed to it
@@ -3144,13 +3152,18 @@ Added on 2026-11-20:
       device without revoking its password, which `WEBPUSH UNREGISTER`
       gives only to a client that knows the endpoint.
     - Tests: mimid-agent-store `push_crypto::tests` (RFC 8291 §5, padding,
-      key checks, a VAPID token verified), `webpush::tests`;
-      mimid-agent-store `push::tests`; mimid-agent `tests/irc_v2.rs`
-      `web_push_reaches_a_fake_push_service` (Goguma's registration, a
-      query push and a mention decrypted by the test's own RFC 8291 code,
-      VAPID verified under the ISUPPORT key, MARKREAD, UNREGISTER, a 410
-      dropping the subscription), `web_push_can_be_switched_off`,
-      `web_push_across_two_providers`; `tests/no_token_in_logs.rs`
+      key checks, a VAPID token verified), `webpush::tests` (a slow
+      subscription's rounds in order with bounded work, and shutdown
+      aborting a send before it writes); mimid-agent-store `push::tests`;
+      mimid-agent `tests/irc_v2.rs` `web_push_reaches_a_fake_push_service`
+      (Goguma's registration, a query push and a mention decrypted by
+      the test's own RFC 8291 code, VAPID verified under the ISUPPORT
+      key, MARKREAD, UNREGISTER, a 410 dropping the subscription),
+      `a_slow_push_service_gets_the_rounds_in_order_with_bounded_work`,
+      `web_push_can_be_switched_off`, `web_push_across_two_providers`;
+      `tests/users_live.rs`
+      `a_user_stop_leaves_no_push_to_unregister` (a user stopped while
+      its push is unanswered); `tests/no_token_in_logs.rs`
       (neither the endpoint's path nor the keys reach the log);
       `push` and `push drop`: mimid-agent-store `service::push::tests`,
       mimid-agent `tests/system_chat.rs`

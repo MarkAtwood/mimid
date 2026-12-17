@@ -49,7 +49,7 @@ use common::{ALICE, BOB, Client, fixture, server};
 use futures_util::StreamExt;
 use mimid_agent::Config;
 use mimid_agent::users::{UsersError, users};
-use multi::{Multi, irc_answer, rows_of, serve_admin, session_status, table_config, websocket};
+use multi::{Multi, irc_answer, rows_of, serve_admin, session_status, websocket};
 
 /// `users <words>`, as `main` runs it: what it printed.
 async fn run(config: &Config, words: &[&str]) -> Result<String, UsersError> {
@@ -77,16 +77,30 @@ async fn start(
     names: &[&str],
     extra: &str,
 ) -> (common::Server, Multi, Config, Vec<String>) {
+    start_with_invites(dir, names, "never", extra).await
+}
+
+/// [`start`] with the invite policy `invites`, for a test whose message
+/// must reach its recipient's store.
+async fn start_with_invites(
+    dir: &Path,
+    names: &[&str],
+    invites: &str,
+    extra: &str,
+) -> (common::Server, Multi, Config, Vec<String>) {
     let server = server(dir, &[]).await;
     let admin = serve_admin(&server, None).await;
-    let config = table_config(
+    let config = Config::parse(&multi::table_toml(
         &server,
         dir,
+        "127.0.0.1:0",
+        invites,
         &format!(
             "{extra}\n[irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"irc.live\"\n\
              [provider]\nadmin = \"{admin}\"\n"
         ),
-    );
+    ))
+    .unwrap();
     let mut passwords = Vec::new();
     for name in names {
         passwords.push(shown(&run(&config, &["add", name]).await.unwrap()));
@@ -524,5 +538,248 @@ async fn a_user_stop_sends_the_signal_before_it_waits_for_connection_guards() {
         request.await.unwrap(),
         "the user's stop was not sent before its connections were closed"
     );
+    daemon.stop().await;
+}
+
+/// Bead mimid-hehk.131: a Web Push send still waiting for its push
+/// service when the user is stopped is aborted with the user's tasks,
+/// so the service's 410 cannot unregister the subscription after the
+/// stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_stop_leaves_no_push_to_unregister() {
+    use common::webpush::{ClientKeys, FakePushService};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, live, passwords) =
+        start_with_invites(dir.path(), &["alice", "bob"], "any", "").await;
+    let [alice_pw, bob_pw] = <[String; 2]>::try_from(passwords).unwrap();
+    let irc = daemon.irc.unwrap();
+    let mut service = FakePushService::start(410).await;
+    service.hold();
+    let pushes = Arc::clone(
+        daemon
+            .pushes
+            .as_ref()
+            .expect("a front end pushes, so the daemon has subscriptions"),
+    );
+    assert_eq!(
+        pushes.user(),
+        daemon.alice.tenant().user_id(),
+        "the first user's subscriptions are alice's"
+    );
+
+    // alice's subscription, made with her app password.
+    let (mut alice_irc, _) = Irc::register(
+        irc,
+        &alice_pw,
+        "alice",
+        &["message-tags", "server-time", "soju.im/webpush"],
+    )
+    .await;
+    let endpoint = format!("http://{}/push/alice", service.addr);
+    alice_irc
+        .send(&format!(
+            "WEBPUSH REGISTER {endpoint} {}",
+            ClientKeys::new().register_keys()
+        ))
+        .await;
+    assert_eq!(
+        alice_irc.until_command("WEBPUSH").await.params,
+        ["REGISTER", endpoint.as_str()]
+    );
+    drop(alice_irc);
+
+    // bob's message pushes; the fake service holds its answer.
+    let (mut bob_irc, _) = Irc::register(irc, &bob_pw, "bob", &[]).await;
+    bob_irc.send("PRIVMSG alice@a.example :wake up").await;
+    service.next().await;
+    assert_eq!(pushes.list("irc").unwrap().len(), 1);
+
+    // Registered before the release, so an unregister after the stop
+    // is an event this test sees.
+    let changed = pushes.changed().notified();
+    tokio::pin!(changed);
+    changed.as_mut().enable();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run(&live, &["disable", "alice"]),
+    )
+    .await
+    .expect("the user's stop waited for a push")
+    .unwrap();
+    assert!(
+        out.contains("stopped it and closed its connections"),
+        "{out}"
+    );
+    service.release();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), changed)
+            .await
+            .is_err(),
+        "a push unregistered the subscription after the user's stop"
+    );
+    assert_eq!(
+        pushes.list("irc").unwrap().len(),
+        1,
+        "the push service's 410 was answered after the stop"
+    );
+    drop(bob_irc);
+    daemon.stop().await;
+}
+
+/// The inode of the socket bound to loopback `port` in /proc/net/tcp.
+#[cfg(target_os = "linux")]
+fn tcp_inode_on(port: u16) -> Option<u64> {
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let local = fields.get(1)?;
+        let hex_port = local.rsplit(':').next()?;
+        if u16::from_str_radix(hex_port, 16).ok()? != port {
+            return None;
+        }
+        fields.get(9)?.parse().ok()
+    })
+}
+
+/// Bead mimid-hehk.131: a client that accepts a DCC offer and does not
+/// read does not keep the user's store or its connection past
+/// `users disable`, and the stop does not wait for the transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_stop_does_not_wait_for_a_stalled_dcc_transfer() {
+    use tokio::io::AsyncReadExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, live, passwords) = start(dir.path(), &["alice", "bob"], "").await;
+    let [alice_pw, _bob_pw] = <[String; 2]>::try_from(passwords).unwrap();
+    let jmap = Client::connect(&daemon.base(), &alice_pw).await;
+    let (mut alice_irc, _) = Irc::register(
+        daemon.irc.unwrap(),
+        &alice_pw,
+        "alice",
+        &["message-tags", "server-time", "echo-message"],
+    )
+    .await;
+
+    // A room with an attachment of the largest size the agent hands
+    // out, made the way attachments are made.
+    let chat = jmap
+        .create(
+            "Chat",
+            serde_json::json!({"kind": "group", "name": "files", "memberIds": []}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let content = vec![b'x'; mimid_agent_store::blobs::MAX_ATTACHMENT_LEN];
+    let url = jmap.session["uploadUrl"]
+        .as_str()
+        .unwrap()
+        .replace("{accountId}", &jmap.account);
+    let uploaded: serde_json::Value = serde_json::from_slice(
+        &jmap
+            .http
+            .post(url)
+            .bearer_auth(&alice_pw)
+            .header("content-type", "application/octet-stream")
+            .body(content.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let blob = uploaded["blobId"].as_str().unwrap().to_owned();
+    jmap.create(
+        "Message",
+        serde_json::json!({"chatId": chat, "body": "here it is",
+            "sentAt": "2026-11-29T12:00:00Z",
+            "attachments": [{"blobId": blob, "filename": "big.bin",
+            "contentType": "application/octet-stream", "size": content.len(),
+            "sha256": blob.strip_prefix('s').unwrap()}]}),
+    )
+    .await;
+    alice_irc.send("JOIN #files").await;
+    let shown = alice_irc
+        .until("the message with the attachment", |m| {
+            m.command == "PRIVMSG" && m.text().contains("here it is")
+        })
+        .await;
+    let msgid = shown.tags["msgid"].clone();
+    alice_irc.send(&format!("MIMID dcc #files {msgid}")).await;
+    let offer = loop {
+        let msg = alice_irc.line().await;
+        if msg.command == "PRIVMSG" && msg.text().contains("DCC SEND") {
+            break msg;
+        }
+        assert!(
+            !(msg.command == "NOTICE" && msg.source.starts_with("*mimid!")),
+            "the service answered instead of offering: {msg:#?}"
+        );
+    };
+    let body = offer.text().trim_matches('\x01').to_owned();
+    let mut parts = body.split_whitespace();
+    assert_eq!(parts.next(), Some("DCC"));
+    assert_eq!(parts.next(), Some("SEND"));
+    let _name = parts.next();
+    let host: u32 = parts.next().unwrap().parse().unwrap();
+    let port: u16 = parts.next().unwrap().parse().unwrap();
+    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::from(host), port));
+    assert!(address.ip().is_loopback(), "local to this host: {address}");
+
+    // Accept and take one octet, so the transfer is in flight, then
+    // stop reading and keep the connection open.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(16 * 1024).unwrap();
+    let mut stream = socket.connect(address).await.unwrap();
+    let mut octet = [0u8; 1];
+    stream.read_exact(&mut octet).await.unwrap();
+    // The transfer is still on its way: the server has not closed.
+    match stream.try_read(&mut octet) {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(0) => panic!("the transfer ended before the user's stop"),
+        Ok(_) => {}
+        Err(error) => panic!("the transfer failed before the user's stop: {error}"),
+    }
+    // The accepted socket the transfer is writing to, by its inode: a
+    // task that outlives the stop still holds it, and reading the
+    // client's side would only let that task finish.
+    #[cfg(target_os = "linux")]
+    let transfer_socket = {
+        let inode = tcp_inode_on(port).expect("the accepted DCC socket");
+        assert!(
+            common::socket_inodes().contains(&inode),
+            "the accepted DCC socket is not this process's"
+        );
+        inode
+    };
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run(&live, &["disable", "alice"]),
+    )
+    .await
+    .expect("the user's stop waited for the stalled transfer");
+    let out = out.unwrap();
+    assert!(
+        out.contains("stopped it and closed its connections"),
+        "{out}"
+    );
+    assert_eq!(
+        Arc::strong_count(&daemon.alice),
+        1,
+        "the stalled DCC transfer kept alice's store after her stop"
+    );
+    // And the transfer's socket is gone with it: the task does not
+    // outlive the user's stop.
+    #[cfg(target_os = "linux")]
+    assert!(
+        !common::socket_inodes().contains(&transfer_socket),
+        "the DCC transfer's socket outlived the user's stop"
+    );
+    drop(stream);
     daemon.stop().await;
 }

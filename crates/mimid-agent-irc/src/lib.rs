@@ -348,6 +348,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 pub use command::MAX_LIST_CATALOGUE;
+pub use dcc::MAX_DCC_TRANSFERS_PER_CONNECTION;
 pub use listen::{IrcFrontEnd, IrcRoster};
 pub use monitor::MAX_MONITOR;
 pub use sasl::MECHANISMS as SASL_MECHANISMS;

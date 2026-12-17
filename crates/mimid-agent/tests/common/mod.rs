@@ -8,6 +8,67 @@
 pub mod irc;
 pub mod webpush;
 
+/// The socket inodes this process holds (Linux's `/proc`; empty
+/// elsewhere), for a test that a refused operation leaves no socket.
+pub fn socket_inodes() -> Vec<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut inodes = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return inodes;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            let text = target.to_string_lossy();
+            if let Some(inode) = text
+                .strip_prefix("socket:[")
+                .and_then(|rest| rest.strip_suffix(']'))
+                && let Ok(inode) = inode.parse()
+            {
+                inodes.push(inode);
+            }
+        }
+        inodes
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The listening TCP sockets this process holds, by inode (Linux's
+/// `/proc`; empty elsewhere), for a test that a refused operation
+/// binds no listener. Only this process's are counted, so other tests
+/// and daemons on the host do not move the number.
+pub fn listening_sockets() -> std::collections::BTreeSet<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let held: std::collections::BTreeSet<u64> = socket_inodes().into_iter().collect();
+        let mut listening = std::collections::BTreeSet::new();
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            let Ok(table) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            for line in table.lines().skip(1) {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.get(3) != Some(&"0A") {
+                    continue;
+                }
+                if let Some(inode) = fields.get(9).and_then(|field| field.parse().ok()) {
+                    listening.insert(inode);
+                }
+            }
+        }
+        listening.intersection(&held).copied().collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::collections::BTreeSet::new()
+    }
+}
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

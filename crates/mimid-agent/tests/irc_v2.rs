@@ -1248,6 +1248,63 @@ async fn web_push_reaches_a_fake_push_service() {
     bob.stop().await;
 }
 
+/// Bead mimid-hehk.131: a push service slower than the rounds gets one
+/// request at a time per subscription, and the rounds in order. The
+/// first answer is held while two more rounds are made: the delivery
+/// loop queues them, one in flight and one waiting, rather than running
+/// a task per round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_push_service_gets_the_rounds_in_order_with_bounded_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Running::start(&with_irc(config(&server, BOB, dir.path(), "any"))).await;
+    let mut service = FakePushService::start(201).await;
+    service.hold();
+    let endpoint = format!("http://{}/push/bob-phone", service.addr);
+    let keys = ClientKeys::new();
+    let (mut g, _) = goguma(&bob, "bob").await;
+    g.send(&format!(
+        "WEBPUSH REGISTER {endpoint} {}",
+        keys.register_keys()
+    ))
+    .await;
+    g.until_command("WEBPUSH").await;
+    drop(g);
+
+    let mut a = register(&alice, &CAPS).await;
+    a.send("PRIVMSG bob@a.example :one").await;
+    privmsg_from(&mut a, ALICE_MASK).await;
+    let first = service.next().await;
+    a.send("PRIVMSG bob@a.example :two").await;
+    privmsg_from(&mut a, ALICE_MASK).await;
+    a.send("PRIVMSG bob@a.example :three").await;
+    privmsg_from(&mut a, ALICE_MASK).await;
+
+    // One delivery is in flight, held; one round may wait. No third
+    // request reaches the service until the first is answered.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), service.next())
+            .await
+            .is_err(),
+        "rounds piled up at the push service while the first was unanswered"
+    );
+
+    service.release();
+    let second = service.next().await;
+    let third = service.next().await;
+    let line = |pushed: common::webpush::Pushed| {
+        let line = String::from_utf8(keys.decrypt(&pushed.body)).unwrap();
+        Msg::parse(&line).params
+    };
+    assert_eq!(line(first), [BOB_NICK, "one"]);
+    assert_eq!(line(second), [BOB_NICK, "two"]);
+    assert_eq!(line(third), [BOB_NICK, "three"]);
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
 /// A peer's DCC is inert in the line a Web Push carries too: the push
 /// path takes the body's first line directly, without the length split
 /// of [`crate::render::text_lines`] (decision mimid-1wgh.169; bead
@@ -2428,6 +2485,145 @@ async fn the_service_offers_an_attachment_over_dcc() {
         .await
         .unwrap();
     assert_eq!(got, content, "the file that was attached");
+
+    alice.stop().await;
+}
+
+/// Asks for `msgid` over DCC; the next DCC SEND, or `None` if the
+/// service refuses because the connection's transfers are full.
+async fn next_offer(a: &mut Irc, msgid: &str) -> Option<Msg> {
+    a.send(&format!("MIMID dcc #files {msgid}")).await;
+    loop {
+        let msg = a.line().await;
+        if msg.command == "PRIVMSG" && msg.text().contains("DCC SEND") {
+            return Some(msg);
+        }
+        if msg.command == "NOTICE"
+            && msg.source.starts_with("*mimid!")
+            && msg.text().contains("too many DCC transfers")
+        {
+            return None;
+        }
+    }
+}
+
+/// The address a DCC SEND offer names.
+fn offer_address(offer: &Msg) -> std::net::SocketAddr {
+    let body = offer.text().trim_matches('\x01').to_owned();
+    let mut parts = body.split_whitespace();
+    assert_eq!(parts.next(), Some("DCC"));
+    assert_eq!(parts.next(), Some("SEND"));
+    let _name = parts.next();
+    let host: u32 = parts.next().unwrap().parse().unwrap();
+    let port: u16 = parts.next().unwrap().parse().unwrap();
+    std::net::SocketAddr::from((std::net::Ipv4Addr::from(host), port))
+}
+
+/// Bead mimid-hehk.131: a connection's DCC offers are capped, refused
+/// before a listener is bound or a DCC line is sent, and the slot of a
+/// finished transfer is free for the next offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dcc_offers_are_capped_per_connection_and_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let jmap = alice.client().await;
+    let mut a = register(&alice, &CAPS).await;
+
+    // A room with an attachment, made the way attachments are.
+    let chat = jmap
+        .create(
+            "Chat",
+            serde_json::json!({"kind": "group", "name": "files", "memberIds": []}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let content = b"the bytes of the file, and nothing else".to_vec();
+    let url = jmap.session["uploadUrl"]
+        .as_str()
+        .unwrap()
+        .replace("{accountId}", &jmap.account);
+    let uploaded: serde_json::Value = serde_json::from_slice(
+        &jmap
+            .http
+            .post(url)
+            .bearer_auth(alice.token())
+            .header("content-type", "application/octet-stream")
+            .body(content.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let blob = uploaded["blobId"].as_str().unwrap().to_owned();
+    jmap.create(
+        "Message",
+        serde_json::json!({"chatId": chat, "body": "here it is",
+               "sentAt": "2026-11-29T12:00:00Z",
+               "attachments": [{"blobId": blob, "filename": "a.bin",
+               "contentType": "application/octet-stream", "size": content.len(),
+               "sha256": blob.strip_prefix('s').unwrap()}]}),
+    )
+    .await;
+    a.send("JOIN #files").await;
+    let shown = a
+        .until("the message with the attachment", |m| {
+            m.command == "PRIVMSG" && m.text().contains("here it is")
+        })
+        .await;
+    let msgid = shown.tags["msgid"].clone();
+
+    // Every offer within the cap gets its listener and its line.
+    let mut addresses = Vec::new();
+    for _ in 0..mimid_agent_irc::MAX_DCC_TRANSFERS_PER_CONNECTION {
+        let offer = next_offer(&mut a, &msgid)
+            .await
+            .expect("an offer within the cap");
+        addresses.push(offer_address(&offer));
+    }
+    let listeners = common::listening_sockets();
+
+    // Past it: a service notice, no DCC line and no listener, however
+    // often the client asks.
+    for _ in 0..3 {
+        assert!(
+            next_offer(&mut a, &msgid).await.is_none(),
+            "an offer past the cap was made"
+        );
+        let after = a.sync().await;
+        assert!(
+            !after.iter().any(|m| m.text().contains("DCC SEND")),
+            "a refused offer was sent: {after:#?}"
+        );
+    }
+    assert_eq!(
+        common::listening_sockets(),
+        listeners,
+        "a refused offer left a listener behind"
+    );
+
+    // One finishes: its slot is free for the next offer.
+    let mut stream = tokio::net::TcpStream::connect(addresses[0]).await.unwrap();
+    let mut got = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut got)
+        .await
+        .unwrap();
+    assert_eq!(got, content, "the file that was attached");
+    let mut freed = None;
+    for _ in 0..100 {
+        if let Some(offer) = next_offer(&mut a, &msgid).await {
+            freed = Some(offer);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let offer = freed.expect("a finished transfer did not free its slot");
+    assert!(offer.text().contains("DCC SEND"), "{offer:#?}");
 
     alice.stop().await;
 }

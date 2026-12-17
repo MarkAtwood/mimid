@@ -757,6 +757,13 @@ impl Session {
     /// blob was named: by a message and an index, or by a pack number
     /// (bead mimid-kcea).
     async fn offer_over_dcc(&mut self, blob_id: &str, file_name: &str) {
+        // Reap finished transfers and refuse past the per-connection
+        // cap before a listener is bound or a DCC line is sent, so a
+        // refused offer leaves neither (bead mimid-hehk.131).
+        if !self.transfers.admit() {
+            self.service_says("too many DCC transfers in progress; wait for one to finish");
+            return;
+        }
         // The size from the blob on disk, not `attachment.size`, which
         // came with the message and is therefore a sender's claim. The
         // number told to the user, and the one checked below, is the
@@ -820,7 +827,10 @@ impl Session {
         // memory. `get` verifies the content against its id as it reads.
         let store = std::sync::Arc::clone(&self.shared.store);
         let blob = blob_id.to_owned();
-        tokio::spawn(async move {
+        // The transfer belongs to this connection: it ends when the
+        // connection does, at the user's stop, and otherwise at
+        // `TRANSFER_TIMEOUT` (bead mimid-hehk.131).
+        self.transfers.spawn(async move {
             let read = || async move {
                 match store.blob_get(&blob).await {
                     Ok(Some(bytes)) => Ok(bytes),

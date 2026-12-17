@@ -621,6 +621,12 @@ pub(crate) struct Session {
     /// Messages this connection said were too large to show
     /// ([`Session::show_too_large`]), so each is said once.
     pub(crate) too_large_shown: HashSet<Key>,
+    /// The DCC transfers this connection offered (bead mimid-hehk.131),
+    /// at most [`crate::dcc::MAX_DCC_TRANSFERS_PER_CONNECTION`]. Each
+    /// ends at the connection's end or its own timeout; the set is
+    /// aborted and reaped before the connection's place is let go, so
+    /// no transfer keeps the user's store after the user's stop.
+    pub(crate) transfers: crate::dcc::Transfers,
     /// The pack list the last `xdcc list` built, which `xdcc send` and
     /// `xdcc info` number into (bead mimid-kcea). Per connection and per
     /// list, as a file-serving bot's pack list is: a later list
@@ -696,6 +702,7 @@ impl Session {
             own_sends: HashSet::new(),
             own_msgids: HashSet::new(),
             too_large_shown: HashSet::new(),
+            transfers: crate::dcc::Transfers::new(),
             packs: Vec::new(),
             catalogue_numbers: Vec::new(),
             lookup_warned: false,
@@ -1141,9 +1148,14 @@ pub(crate) async fn run<S>(
     // Its place is held until the shutdown has settled, last of
     // everything of the user's it held: a daemon stopping the user waits
     // for the place (bead mimid-vc8m.7.2), and a peer that does not read
-    // must not free it early (bead mimid-hehk.134).
+    // must not free it early (bead mimid-hehk.134). The DCC transfers
+    // this connection offered end first, aborted and reaped, so one
+    // whose client stopped reading holds the user's store no longer
+    // (bead mimid-hehk.131).
+    let transfers = std::mem::take(&mut session.transfers);
     let place = session.place.take();
     drop(session);
+    transfers.shutdown().await;
     shut_down(&mut write, place, reader).await;
 }
 
