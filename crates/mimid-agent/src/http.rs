@@ -3,6 +3,7 @@
 //! - `GET /.well-known/jmap`: the Session (RFC 8620 §2);
 //! - `POST /jmap/api`: the API (RFC 8620 §3);
 //! - `GET /jmap/eventsource`: EventSource push (RFC 8620 §7.3);
+//! - `GET /jmap/ws`: the JMAP WebSocket subprotocol (RFC 8887);
 //! - `POST /jmap/upload/{accountId}/`: upload (RFC 8620 §6.1) to the
 //!   account's blob store (mimid-agent-jmap's `BlobStore`);
 //! - `GET /jmap/download/{accountId}/{blobId}/{name}?accept={type}`:
@@ -23,6 +24,16 @@
 //! - `POST /mimid/ws-ticket`: a single-use ticket for opening `/jmap/ws`
 //!   from a browser (INVENTED, NOT FROM SPEC; decision mimid-1wgh.195;
 //!   [`post_ws_ticket`]).
+//! - `GET /mimid/ca`, `/mimid/ca/mimid-local-ca.crt` and
+//!   `/mimid/ca/mimid-local-ca.mobileconfig`, with `[tls] source =
+//!   "local-ca"`: the local CA setup page and its downloads (decision
+//!   mimid-1wgh.127; the [`local_ca`] module), with no credential; on the
+//!   bootstrap listener they are all it serves;
+//! - `POST /mimid/users/{add,disable,enable,password}` and
+//!   `GET /mimid/users/status`: the operator's users endpoint, on the
+//!   plain loopback listener only, behind [`operator_guard`] rather than
+//!   [`guard`] (docs/design/multi-user-agent.md §6;
+//!   the [`users`](crate::users) module);
 //! - `GET /mimid/frontend`, with `[frontend] websocket`: the
 //!   front-end protocol over a WebSocket (INVENTED, NOT FROM SPEC; beads
 //!   mimid-wmdj.1.10, mimid-wmdj.1.15; decisions mimid-1wgh.334,
@@ -30,11 +41,16 @@
 //!   route, checks and handler are `frontend_socket::websocket`'s, the
 //!   same that serve it on its own listener, and [`guard`] is not on it.
 //!
-//! With `[jmap] enabled = false` there is no JMAP account: every route but
-//! the did:webvh log and the state answer `404` with an RFC 7807 body,
-//! after the checks below (docs/design/agent-frontends.md §5).
+//! With `[jmap] enabled = false` there is no JMAP account: the JMAP routes
+//! (`/.well-known/jmap`, `/jmap/api`, `/jmap/eventsource`, `/jmap/ws`,
+//! upload, download and `/mimid/ws-ticket`) answer `404` with an RFC 7807
+//! body, after the checks below (docs/design/agent-frontends.md §5).
+//! The other routes listed above stay: the did:webvh log, `/mimid/state`,
+//! `/mimid/sync`, `/mimid/do`, attachment links, the CA setup page, the
+//! operator's users endpoint and, on its own TLS listener, the front-end
+//! WebSocket.
 //!
-//! Every request goes through [`guard`], in this order:
+//! Every request the guard sees goes through these checks, in this order:
 //!
 //! 1. **Host.** Against DNS rebinding (a web page on another origin whose
 //!    name an attacker points at 127.0.0.1), the request's authority (its
@@ -55,18 +71,20 @@
 //!    bearer token (a browser sends none on a preflight). Never `*`, and no
 //!    `Access-Control-Allow-Credentials`: authentication is a bearer
 //!    header, not cookies.
-//! 3. **The credential**: every other request, on every path but an
-//!    attachment link's, must carry `Authorization: Bearer <secret>` or
-//!    `Authorization: Basic <base64(username:secret)>`, where the
-//!    secret is an active credential: an app password `<name>.<secret>`,
-//!    or the agent token while the agent has one user
-//!    (`mimid_agent_store::credentials`, `Logins::check_bearer`,
-//!    docs/design/frontend-auth.md §4.2, docs/design/multi-user-agent.md
-//!    §4), of this endpoint's user, or it is `401` with an RFC 7807 body.
-//!    Basic is there for the "username and password" clients
-//!    (Pidgin-shaped, purple-mimi) that cannot send a bearer header; its
-//!    username, unless empty, must be the credential's user's name. The
-//!    `401` carries `WWW-Authenticate: Bearer`, and
+//! 3. **The credential**: every request that reaches this step, on every
+//!    path but an attachment link's and the local CA's, must carry
+//!    `Authorization: Bearer <secret>` or `Authorization: Basic
+//!    <base64(username:secret)>`, where the secret is an active
+//!    credential: an app password `<name>.<secret>`, or the agent token
+//!    while the agent has one user (`mimid_agent_store::credentials`,
+//!    `Logins::check_bearer`, docs/design/frontend-auth.md §3.4, §4.2,
+//!    docs/design/multi-user-agent.md §4), of this endpoint's user, or it
+//!    is `401` with an RFC 7807 body. Basic is there for the "username and
+//!    password" clients (Pidgin-shaped, purple-mimi) that cannot send a
+//!    bearer header; with an app password its username, unless empty,
+//!    must be that user's name, and with the agent token, which names no
+//!    user, it is not compared. The `401` carries
+//!    `WWW-Authenticate: Bearer`, and
 //!    `Basic realm="mimid"` as well only when the request used Basic, so
 //!    a browser that did not is not given its own login box. An
 //!    attachment link (`GET /attachment/...`) is authorized by its own
@@ -74,6 +92,13 @@
 //!    (`mimid_agent_store::links::AttachmentLinks::check`). Once that
 //!    check passes, the route releases the connection's place in the
 //!    unauthenticated caps; a bad MAC is refused without releasing it.
+//!    The local CA setup page and its downloads (`GET /mimid/ca...`,
+//!    with `[tls] source = "local-ca"`) carry no credential either
+//!    (decision mimid-1wgh.127): their content is the CA certificate,
+//!    which the listener already sends in every handshake, and a device
+//!    that does not trust it yet cannot complete one to send a
+//!    credential. AGENTS.md's boundary table has all these exceptions;
+//!    `Logins::check_bearer` is the one check.
 //!
 //!    The WebSocket upgrade (`GET /jmap/ws`) with no `Authorization`
 //!    header at all may instead carry a ticket, `?ticket=<ticket>`, which

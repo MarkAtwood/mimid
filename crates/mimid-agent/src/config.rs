@@ -191,15 +191,18 @@
 //! daemon builds no JMAP Chat account: the HTTP listener at `listen` still
 //! serves the did:webvh log endpoint, and answers `404` on the JMAP paths
 //! (the Session, the API, EventSource, upload and download) once the
-//! request has passed the Host check and the local token. `listen` may be
+//! request has passed the Host check and a credential. `listen` may be
 //! left out with JMAP off: then there is no HTTP listener at all, and no
 //! did:webvh log endpoint (the log file is still watched).
 //!
 //! `[irc]` configures the IRC front end: an IRC server on `listen`
 //! (any address, default `127.0.0.1:6667`, a port browsers refuse to
-//! connect to) whose clients give the agent's local token
-//! (`<state_dir>/agent-token`) as the server password (`PASS`).
-//! `server_name` is the name the server gives itself, at most
+//! connect to) whose clients authenticate with an app password, or with
+//! the agent's local token while the agent has one user
+//! (`<state_dir>/agent-token`), by SASL PLAIN or as the server password
+//! (`PASS`); SASL SCRAM-SHA-256 takes an app password
+//! (docs/design/frontend-auth.md §3.4, §4.1). `server_name` is the name
+//! the server gives itself, at most
 //! [`MAX_IRC_SERVER_NAME_LEN`] letters, digits, `-` and `.`, with at least
 //! one dot so that clients do not read it as a nick (mimid-agent-irc).
 //!
@@ -512,7 +515,8 @@ impl Default for JmapSetting {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IrcSetting {
-    /// The loopback address the IRC server listens on.
+    /// The address the IRC server listens on, loopback by default; any
+    /// address is allowed (decision mimid-1wgh.92).
     #[serde(default = "default_irc_listen")]
     pub listen: SocketAddr,
     /// The name the IRC server gives itself.

@@ -3,16 +3,21 @@
 //! "Commands in v1").
 //!
 //! - Nothing is sent before the client's first line.
-//! - `CAP LS [302]` lists [`CAPS`]; a `CAP REQ` is acknowledged or refused
-//!   as a whole; `CAP LS` or `CAP REQ` before registration holds it until
-//!   `CAP END`. The CAP target is `*` until registered, then the nick.
+//! - `CAP LS [302]` lists [`CAPS`], less `soju.im/webpush` while push is
+//!   off; a `CAP REQ` is acknowledged or refused as a whole; `CAP LS` or
+//!   `CAP REQ` before registration holds it until `CAP END`. The CAP
+//!   target is `*` until registered, then the nick.
 //! - Registration ends once NICK and USER came and CAP is not being
-//!   negotiated. The last PASS must have been a credential the nick may
-//!   use, or the client gets 464 and `ERROR`, and the connection closes.
-//!   PASS is not checked when it arrives: its parameter is kept, the
-//!   last one is checked once at the end of registration, and a client
-//!   that leaves before then has a wrong PASS counted, slowed and logged
-//!   at close (bead mimid-hehk.162).
+//!   negotiated. A successful SASL login decides, and a failed SASL
+//!   exchange is not answered by trying PASS. Without either outcome,
+//!   the last PASS must be a credential the nick may use -- the agent
+//!   token while the agent has one user, or an app password whose user's
+//!   name the nick is -- or the client gets 464 (or
+//!   `FAIL * ACCOUNT_REQUIRED` if it turned `sasl` on and sent no
+//!   credential at all) and `ERROR`, and the connection closes. PASS is not checked when it arrives: its parameter is kept,
+//!   the last one is checked once at the end of registration, and a
+//!   client that leaves before then has a wrong PASS counted, slowed and
+//!   logged at close (bead mimid-hehk.162).
 //! - The burst: 001 (`Welcome to the mimid IRC Network nick!user@host`,
 //!   to the user's own nick), a NICK change from the client's nick if it
 //!   differs, 002 to 004, 005 ([`isupport`]), 900 with the user URI, 422.

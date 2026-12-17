@@ -1,12 +1,12 @@
-//! The `mimid-agent` daemon (bead mimid-1wgh.13.10): one user's MIMI rooms
-//! as a JMAP Chat endpoint on the loopback interface, and with
+//! The `mimid-agent` daemon (bead mimid-1wgh.13.10): every enabled user's
+//! MIMI rooms as a JMAP Chat endpoint on the loopback interface, and with
 //! `[jmap] listen_tls` over TLS on any address, so a standard JMAP
 //! Chat client can be a MIMI client (decision mimid-1wgh.38: mimid ships
-//! no UI of its own), and with `[irc]` as a loopback IRC server, so a
-//! stock IRC client can be one too (mimid-agent-irc).
+//! no UI of its own), and with `[irc]` as an IRC server, so a stock IRC
+//! client can be one too (mimid-agent-irc).
 //!
-//! The daemon opens a [`mimid_agent_core::Agent`] for the user against
-//! their mimid server, keeps one-time KeyPackages published, and serves
+//! The daemon opens a [`mimid_agent_core::Agent`] for each enabled user
+//! against their mimid server, keeps one-time KeyPackages published, and serves
 //! the [`mimid_agent_jmap::AgentChat`] dispatcher over HTTP: the Session at
 //! `GET /.well-known/jmap`, the API at `POST /jmap/api` and EventSource
 //! push at `GET /jmap/eventsource`, and upload and download at
@@ -19,15 +19,20 @@
 //! database `<state_dir>/mimid.sqlite`, the blob store, the change feed), then puts
 //! the JMAP front end over it ([`mimid_agent_jmap::AgentChat::over`]),
 //! unless the configuration has `[jmap] enabled = false`: then the store
-//! syncs as ever, the HTTP listener serves only the did:webvh log endpoint
-//! below, and the JMAP paths answer `404`; once JMAP is on again, what the
-//! store recorded meanwhile is shown as JMAP objects made new from the
-//! records (docs/design/agent-frontends.md §7.11). Without `listen` there
-//! is no HTTP listener. With `[irc]` the IRC front end
+//! syncs as ever, the HTTP listener still serves the routes that are not
+//! JMAP's -- the did:webvh log endpoint, `/mimid/state`, `/mimid/sync`,
+//! `/mimid/do`, attachment links, the CA setup page with `[tls] source =
+//! "local-ca"`, and the operator's users endpoint -- and only the JMAP
+//! paths answer `404`; once JMAP is on again, what the store recorded
+//! meanwhile is shown as JMAP objects made new from the records
+//! (docs/design/agent-frontends.md §7.11; the `http` module). Without
+//! `listen` there is no HTTP listener. With `[irc]` the IRC front end
 //! ([`mimid_agent_irc::IrcFrontEnd`]) serves the same store on
-//! `[irc].listen`: its clients give the local token as the server password
-//! (`PASS`), checked in constant time like the bearer token. A
-//! background loop calls [`mimid_agent_store::Store::sync`], the agent's
+//! `[irc].listen`: its clients authenticate with an app password, or
+//! with the local token while the agent has one user, by SASL PLAIN or
+//! as the server password (`PASS`), or with an app password by SASL
+//! SCRAM-SHA-256 (mimid-agent-irc; docs/design/frontend-auth.md §4.1).
+//! A background loop calls [`mimid_agent_store::Store::sync`], the agent's
 //! only journal consumer, at once after a client's `Chat/set` or
 //! `Message/set` and after any write the agent acts on
 //! ([`mimid_agent_store::Store::sync_wanted`]), whenever the server's
@@ -45,7 +50,7 @@
 //! a timer while a wedged agent is the reason no change has come
 //! (decision mimid-1wgh.132).
 //!
-//! The Session has one account, the user's, with the capabilities
+//! Each user's Session has one account, that user's, with the
 //! `urn:ietf:params:jmap:core` and `urn:ietf:params:jmap:chat`, the URNs
 //! mimid-server advertises for them. Its `urn:ietf:params:jmap:chat`
 //! account capability states what mimid-agent-jmap accepts: `text/plain`
@@ -71,8 +76,8 @@
 //! (draft-atwood-mls-didwebvh-credential-01; bead mimid-1wgh.4.81.28) in
 //! two ways, through one check-and-apply path: `POST /mimid/did-webvh/log`
 //! ([`didwebvh::DID_WEBVH_LOG_PATH`]) with the log in a JSON body, behind
-//! the same Host check, CORS rules and local token as the JMAP endpoint;
-//! and by watching `[did_webvh].log_file`. The log must name this user and
+//! the same Host check, CORS rules and credential check as the JMAP
+//! endpoint; and by watching `[did_webvh].log_file`. The log must name this user and
 //! extend the one the agent holds; it is then committed to every active
 //! room (a revocation removes the revoked devices), or proposed as an
 //! Update where the Commit cannot be built. The endpoint answers what
@@ -89,13 +94,17 @@
 //! `[irc] listen_tls` for IRC — with the certificate `[tls]` names
 //! ([`tls`]; client-survey.md decision S1). On first start the daemon
 //! makes a random local bearer token in `<state_dir>/agent-token`
-//! ([`token::TOKEN_FILE`], mode 0600) and reuses it afterwards; every
-//! request, on every path, must carry a credential — that token or an app
-//! password, as `Authorization: Bearer <secret>` or
-//! `Authorization: Basic <base64(any-username:secret)>` — and is
-//! otherwise `401`. Clients running as the user read the token from the
-//! file; a client on another device is given an app password
-//! (docs/design/frontend-auth.md §3, §4.2).
+//! ([`token::TOKEN_FILE`], mode 0600) and reuses it afterwards. Every
+//! request must carry a credential, except where the `http` module's
+//! steps 2 and 3 say it need not; that module holds the rule and its
+//! exceptions. For the HTTP endpoint the credential is an app password,
+//! or that token while it is a user's login (the database has exactly
+//! one user, enabled), as `Authorization: Bearer <secret>` or
+//! `Authorization: Basic <base64(username:secret)>`. The Basic
+//! username, unless empty, must be the app password's user's name; the token names no user, so it is not
+//! compared (docs/design/frontend-auth.md §3.4, §3.5, §4.2). Clients
+//! running as the user read the token from the file; a client on another
+//! device is given an app password.
 //!
 //! # The front-end socket
 //!
@@ -118,9 +127,9 @@
 //!
 //! # Browsers: the Host check and CORS
 //!
-//! Against DNS rebinding, a request whose `Host` is not `127.0.0.1:<port>`,
-//! `[::1]:<port>` or `localhost:<port>` for the listening port is refused
-//! with `421`, before anything else. On the HTTPS listener the `[tls]
+//! Against DNS rebinding, the HTTP guard refuses a request whose `Host`
+//! is not `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>` for
+//! the listening port with `421`, before anything else. On the HTTPS listener the `[tls]
 //! names` and the listener's own address are accepted at its port as
 //! well: they are what its certificate covers, which is what a rebinding
 //! page cannot present. A browser client on another origin
@@ -225,9 +234,10 @@
 //!   only, as `users disable` does but with its row left enabled, logged
 //!   as `agent_user_stopping_wrong_user` (bead mimid-hehk.278); nothing
 //!   tries it again until `users enable <name>`.
-//! - The JMAP client is authenticated by the local token alone, not by
-//!   peer credentials on a Unix socket: any process that can read the
-//!   token file can act as the user. The front-end socket of
+//! - The JMAP endpoint authenticates the credential a client presents
+//!   (an app password, or the local token while it is a user's login),
+//!   not peer credentials on a Unix socket: any process that can read
+//!   the token file can present it. The front-end socket of
 //!   `[frontend]` (the [`frontend_socket`] module, off by
 //!   default) checks both: the peer's uid, and a credential in its hello.
 //! - The endpoint is plain HTTP on `listen`, which is loopback only.
@@ -286,9 +296,11 @@
 //! - Exported telemetry carries `service.instance.id` = `user_uri`, so
 //!   the collector learns which user this agent is. A user who does not
 //!   want that leaves `[telemetry]` out, which is the default.
-//! - The IRC front end has its own limits (mimid-agent-irc): channels
-//!   only, no attachments and no history (docs/design/agent-frontends.md
-//!   §7).
+//! - The IRC front end has its own limits (mimid-agent-irc): rooms are
+//!   channels and one-to-one rooms private queries, the `ADMIN`, `LUSERS`
+//!   and `LINKS` server queries answer the agent's own facts, attachments
+//!   are not shown, and no history is played unless the client asks with
+//!   `draft/chathistory` (docs/design/agent-frontends.md §7).
 //! - The KeyPackages are topped up after each sync, and a hand-out
 //!   (the KeyPackage StateChange, findings log F17) wakes a sync; between
 //!   a hand-out and that sync, others may find none left.

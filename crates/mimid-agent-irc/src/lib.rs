@@ -9,48 +9,51 @@
 //! (docs/design/agent-frontend-protocol.md §5 step 4). It is not a JMAP
 //! client of the agent, and it uses no IRC library.
 //!
-//! [`IrcFrontEnd::bind`] listens on a loopback address and registers the
-//! front end's part of every save ([`mimid_agent_store::Frontend`]: it
-//! gives each person a nick and each room a channel name, kept in the
-//! record's `ext["irc"]`). [`IrcFrontEnd::bind_with_names`] keeps them
-//! instead in another [`name_store::NameStore`], such as the IRC
-//! process's own `irc.sqlite` ([`names_db::DbNames`]) for a front end out
-//! of process. [`IrcFrontEnd::connect`] is that front end: it connects
-//! to the agent's socket and names what the client's mirror brings
-//! ([`mimid_frontend_client::ChangeHook`]). [`IrcFrontEnd::serve`] runs one task per
-//! connection until told to stop. Each connection is the same user, as
-//! with a bouncer, and sees every change: it follows the store's change
-//! feed ([`mimid_agent_store::Store::subscribe`]).
+//! [`IrcFrontEnd::bind`] listens on the address it is given, of any
+//! kind, and registers the front end's part of every save
+//! ([`mimid_agent_store::Frontend`]: it gives each person a nick and
+//! each room a channel name, kept in the record's `ext["irc"]`).
+//! [`IrcFrontEnd::bind_with_names`] keeps them instead in another
+//! [`name_store::NameStore`], such as the IRC process's own `irc.sqlite`
+//! ([`names_db::DbNames`]) for a front end out of process.
+//! [`IrcFrontEnd::connect`] is that front end: it connects to the
+//! agent's socket and names what the client's mirror brings
+//! ([`mimid_frontend_client::ChangeHook`]). [`IrcFrontEnd::serve`] runs
+//! one task per connection until told to stop. A connection is served
+//! by the user its login names, for its life, and sees that user's
+//! changes: it follows the store's change feed
+//! ([`mimid_agent_store::Store::subscribe`]).
 //!
 //! # The server
 //!
 //! - **Authentication** (docs/design/frontend-auth.md §4.1): the client
-//!   sends a credential, the agent token or an app password, with SASL
-//!   PLAIN or SCRAM-SHA-256 (`sasl=PLAIN,SCRAM-SHA-256`, decision A3) or as
-//!   its server password (`PASS`); the daemon hands the front end its
-//!   credential table ([`mimid_agent_store::credentials::Credentials`]),
-//!   whose check is the one at this boundary. A wrong or missing one gets
-//!   464 (or `FAIL * ACCOUNT_REQUIRED` to a client that turned `sasl` on
-//!   and sent nothing) and `ERROR :Closing Link`. If both PASS and SASL
-//!   come, SASL decides. The connection keeps which credential it logged
-//!   in with, and closes when that credential is revoked. Failed logins
-//!   are answered more slowly per source, and connections not logged in
-//!   are capped and must log in within 30 s
-//!   (`mimid_agent_store::credentials::limits`). The `soju.im/account-required`
-//!   capability and ISUPPORT `draft/ACCOUNTREQUIRED` say a login is needed.
-//!   Before registration only `CAP`, `PASS`, `NICK`, `USER`, `PING`,
-//!   `PONG` and `QUIT` are read, and a first line that looks like HTTP
-//!   closes the connection. No line is ever logged.
-//! - **Registration**: `CAP LS 302` (`message-tags`, `server-time`,
-//!   `echo-message`, `sasl`, `soju.im/account-required`, `batch`,
-//!   `draft/chathistory`, `draft/event-playback`, `draft/read-marker`,
-//!   `draft/message-redaction`, `multi-prefix`, `account-tag`,
-//!   `extended-join`, `standard-replies`, `soju.im/webpush` when
-//!   push is on),
-//!   `CAP REQ`
-//!   acknowledged or refused as a whole; the
-//!   client's nick is replaced by the user's own (`<local>-<label>`), 001
-//!   to 005, 900 with the user URI, 422.
+//!   sends an app password, or the agent token while the agent has one
+//!   user, with SASL PLAIN or as its server password (`PASS`); SASL
+//!   SCRAM-SHA-256 takes an app password (`sasl=PLAIN,SCRAM-SHA-256`,
+//!   decision A3). The daemon hands the front end its credential table
+//!   ([`mimid_agent_store::credentials::Credentials`]), whose check is
+//!   the one at this boundary. A wrong or missing one gets 464 (or
+//!   `FAIL * ACCOUNT_REQUIRED` to a client that turned `sasl` on and sent
+//!   nothing) and `ERROR :Closing Link`. If both PASS and SASL come, SASL
+//!   decides. The connection keeps which credential it logged in with,
+//!   and closes when that credential is revoked. Failed logins are
+//!   answered more slowly per source, and connections not logged in are
+//!   capped and must log in within 30 s
+//!   (`mimid_agent_store::credentials::limits`). The
+//!   `soju.im/account-required` capability and ISUPPORT
+//!   `draft/ACCOUNTREQUIRED` say a login is needed. Before registration
+//!   only `CAP`, `PASS`, `NICK`, `USER`, `PING`, `PONG` and `QUIT` are
+//!   read, and a first line that looks like HTTP closes the connection.
+//!   No line is ever logged.
+//! - **Registration**: `CAP LS 302` (`account-tag`, `batch`,
+//!   `draft/chathistory`, `draft/event-playback`,
+//!   `draft/message-redaction`, `draft/metadata-2`, `draft/read-marker`,
+//!   `echo-message`, `extended-join`, `message-tags`, `multi-prefix`,
+//!   `sasl`, `server-time`, `soju.im/account-required`, `soju.im/webpush`
+//!   when push is on, `standard-replies`, `userhost-in-names`),
+//!   `CAP REQ` acknowledged or refused as a whole; the client's nick is
+//!   replaced by the user's own (`<local>-<label>`), 001 to 005, 900 with
+//!   the user URI, 422.
 //! - **Which MIMI user a nick is** (§7.40): with `extended-join` the
 //!   JOIN carries the user URI as the account and the realname, the
 //!   string 311 and 330 send; with `account-tag` every line from a user
