@@ -2317,6 +2317,30 @@ impl Member {
         self.group.pending_commit().is_some()
     }
 
+    /// The member identities the pending Commit adds, in the order of its
+    /// Add proposals, as [`Member::members`] gives them: the
+    /// BasicCredential identity, a `did_webvh` leaf's user URI, or an
+    /// `x509` leaf's URI SAN. Empty if no Commit is pending.
+    ///
+    /// This reads the pending Commit OpenMLS keeps with the group, which
+    /// [`Member::load`] loads again, so it names the users a Commit that
+    /// is still waiting after a restart adds. It touches no storage.
+    #[must_use]
+    pub fn pending_commit_added(&self) -> Vec<Vec<u8>> {
+        let Some(staged) = self.group.pending_commit() else {
+            return Vec::new();
+        };
+        staged
+            .add_proposals()
+            .map(|add| {
+                member_identity(
+                    self.code_points,
+                    add.add_proposal().key_package().leaf_node().credential(),
+                )
+            })
+            .collect()
+    }
+
     /// Merges this member's pending Commit, after the hub accepted it.
     ///
     /// # Errors

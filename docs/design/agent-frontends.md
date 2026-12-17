@@ -2836,9 +2836,10 @@ Added on 2026-11-20:
       its tombstone in both places. A room hosted here whose add of the
       user the agent queued (bead mimid-hehk.65) has a record without
       them until the sync has sent the Commit; `Store::open_direct` finds
-      it, while the add waits in the outbox, from a list of such rooms
-      kept in memory, so after a restart a second room can be hosted
-      before the sync sends the add.
+      it while the add waits from the users the pending Commit adds
+      (`Agent::pending_commit_users`, read from the pending Commit
+      mimi-mls keeps in the group's store), so a restart before the sync
+      sends the add hosts no second room (bead mimid-hehk.257).
     - **PART and destroy on a fixed room.** §5 lets a user "remove all
       its clients from the associated MLS group" but not leave the
       participant list, so §7.1's "PART leaves the room for real" cannot
@@ -2874,7 +2875,8 @@ Added on 2026-11-20:
       `open_direct_does_not_host_a_second_room_over_a_sync`,
       `open_direct_finds_an_accepted_room_the_records_do_not_have` and
       `open_direct_adopts_a_one_to_one_room_deleted_here`; mimid-agent-store
-      `tests/outbox_answers.rs` `a_direct_room_whose_invite_is_queued_is_made_once`;
+      `tests/outbox_answers.rs` `a_direct_room_whose_invite_is_queued_is_made_once`
+      and `a_queued_direct_room_is_found_after_a_restart`;
       mimid-agent `tests/groundwork.rs` `direct_chats_over_jmap` and
       `destroying_a_direct_chat_hides_it_until_the_next_message`;
       mimid-agent-store `tests/groundwork.rs`

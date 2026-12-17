@@ -50,6 +50,41 @@ fn pending_ratchet_tree_is_the_tree_after_the_commit() {
     assert_eq!(group.ratchet_tree().expect("tree after"), pending);
 }
 
+/// The users a pending Commit adds are read from the group's store: after
+/// a reload, the member names them still (bead mimid-hehk.257).
+#[test]
+fn pending_commit_added_survives_a_reload() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("member-pending-added.sqlite");
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("cannot remove stale {}: {e}", path.display()),
+    }
+    let alice =
+        Identity::generate(b"alice", Store::open(&path).expect("open store")).expect("identity");
+    let mut group = Member::create(&alice, b"room-pending-added", &[], &[]).expect("create");
+    assert!(group.pending_commit_added().is_empty());
+    let bob = identity(b"bob");
+    let bob_key_package = bob
+        .key_package(KeyPackageKind::OneTime)
+        .expect("KeyPackage");
+    group
+        .commit(&alice, &[&bob_key_package], &[], &[], no_components)
+        .expect("commit");
+    assert_eq!(group.pending_commit_added(), vec![b"bob".to_vec()]);
+    let group_id = group.group_id().to_vec();
+    drop(group);
+
+    let group = Member::load(&alice, &group_id).expect("load member");
+    assert!(group.has_pending_commit());
+    assert_eq!(
+        group.pending_commit_added(),
+        vec![b"bob".to_vec()],
+        "the pending Commit is in the store"
+    );
+}
+
 #[test]
 fn pending_ratchet_tree_needs_a_pending_commit() {
     let alice = identity(b"alice");

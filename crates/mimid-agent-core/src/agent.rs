@@ -2833,6 +2833,26 @@ impl Agent {
         participants(self.member(room)?)
     }
 
+    /// The users a waiting Commit of `room` adds, each once, as user URIs:
+    /// the member identities of the pending Commit's Add proposals
+    /// (mimi-mls [`Member::pending_commit_added`]). Empty if no Commit is
+    /// pending. The pending Commit is in the group's store, so this names
+    /// them after a restart as well.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`] if the agent holds no group for `room`.
+    pub fn pending_commit_users(&self, room: &str) -> Result<Vec<String>, AgentError> {
+        let mut users = Vec::new();
+        for identity in self.member(room)?.pending_commit_added() {
+            let user = String::from_utf8_lossy(&identity).into_owned();
+            if !users.contains(&user) {
+                users.push(user);
+            }
+        }
+        Ok(users)
+    }
+
     /// The `room_name` of an active room's `room_metadata` (protocol-07
     /// §7.6), or `None` if the room has no metadata or it does not decode.
     ///

@@ -852,6 +852,59 @@ async fn a_direct_room_whose_invite_is_queued_is_made_once() {
     same_epoch(&bob, &mut alice, &server, &room.uri).await;
 }
 
+/// Regression test for bead mimid-hehk.257: the answer to the Commit that
+/// invites alice into bob's new one-to-one room is lost, then bob's store
+/// and agent restart before the sync sends it again. The pending Commit is
+/// in the MLS group's store; `Store::open_direct` finds its room from the
+/// users that Commit adds, not from the in-memory list of the run that
+/// hosted it (bead mimid-hehk.65), so a second room is not hosted.
+#[tokio::test]
+async fn a_queued_direct_room_is_found_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    alice.publish_key_packages(2).await.unwrap();
+    let bob = open_bob(&server, dir.path()).await;
+
+    bob.provider().fail_next_request(OpKind::Update);
+    let (room, new) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
+    assert!(new);
+    assert_eq!(updates(&bob, &room.uri).len(), 1, "the invite was sent");
+    assert_eq!(
+        direct_rooms(&bob),
+        std::slice::from_ref(&room.uri),
+        "the queued invite's room is recorded"
+    );
+    // As a front end does after the write: what the restart sees is what
+    // was saved.
+    bob.save().await.unwrap();
+
+    // A restart: a new store and agent over the same state directory.
+    // The in-memory queue of the run that hosted the room is gone.
+    drop(bob);
+    let bob = open_bob(&server, dir.path()).await;
+
+    let (again, new) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
+    assert!(
+        !new,
+        "the room whose invite waits is found, not hosted again"
+    );
+    assert_eq!(again.uri, room.uri);
+    assert_eq!(again.key, room.key);
+    assert_eq!(
+        direct_rooms(&bob),
+        std::slice::from_ref(&room.uri),
+        "one room for the pair"
+    );
+
+    quiet_sync(&bob).await;
+    assert_eq!(join_invite(&mut alice, &server).await, room.uri);
+    quiet_sync(&bob).await;
+    assert_eq!(direct_rooms(&bob), std::slice::from_ref(&room.uri));
+    assert_eq!(bob.direct_room(ALICE), Some(room.key));
+    same_epoch(&bob, &mut alice, &server, &room.uri).await;
+}
+
 /// Regression test for bead mimid-hehk.65: `Store::create_room` with two
 /// invitees, the first invite's answer lost. The room is made and
 /// recorded; as in `Store::change_members`, the invite after the queued

@@ -79,9 +79,9 @@
 //!   the invitee, who is added when the sync reads the Commit back (bead
 //!   mimid-hehk.65); the invites after it are not made, and the call says
 //!   who was not invited. A one-to-one room so made is found again by
-//!   [`Store::open_direct`] from a list kept in memory only, so after a
-//!   restart and before the sync sends the invite a second call hosts a
-//!   second room.
+//!   [`Store::open_direct`] from the users its waiting Commit adds, read
+//!   from the pending Commit in the group's store, so a restart does not
+//!   lose it (bead mimid-hehk.257).
 //! - Each method locks the agent for its own calls only; a front end that
 //!   needs several in a row ([`Store::change_members`]) gets them under
 //!   one lock, as [`Store::open_direct`] holds it over its look for the
@@ -935,12 +935,6 @@ impl Store {
         self.record([Change::RoomAdded(room.key.clone())]);
         self.want_sync();
         if let Some(index) = queued {
-            if room.direct {
-                self.queued_direct
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(room.uri.clone(), invite[index].clone());
-            }
             let rest = &invite[index + 1..];
             if !rest.is_empty() {
                 return Err(ActionError::Agent(AgentError::Invalid(format!(
@@ -1159,9 +1153,9 @@ impl Store {
     /// fails, the room is abandoned as [`Store::create_room`] does; an
     /// add the agent queued is not a failure, and until the sync has sent
     /// it, which is when the record gets `user`, a second call finds the
-    /// room by the queued add (bead mimid-hehk.65). That is kept in
-    /// memory: after a restart, until the sync sends the add, a second
-    /// call hosts a second room.
+    /// room by the user its waiting Commit adds, read from the pending
+    /// Commit in the group's store (bead mimid-hehk.65; bead
+    /// mimid-hehk.257, which made this survive a restart).
     ///
     /// A one-to-one room with `user` that the agent is in and the
     /// records do not have is that room: it comes back as a new record,
@@ -1213,10 +1207,7 @@ impl Store {
             span.record("hosted", false);
             return Ok((room, false));
         }
-        if let Some(room) = self
-            .reveal_direct(&agent, user)
-            .or_else(|| self.queued_direct(&agent, user))
-        {
+        if let Some(room) = self.reveal_direct(&agent, user) {
             span.record("room", room.uri.as_str());
             span.record("hosted", false);
             return Ok((room, false));
@@ -1234,10 +1225,14 @@ impl Store {
         Ok((room, true))
     }
 
-    /// The one-to-one room with `user` the agent is in that the records
-    /// do not have, brought back as a new record: one `agent` is active
-    /// in, direct, with `user` among its participants, that has no
-    /// record here. `None` if there is none.
+    /// The one-to-one room with `user` the agent is in, for
+    /// [`Store::open_direct`]: one the records do not have, brought back
+    /// as a new record, or one whose record does not have `user` yet
+    /// because the Commit adding them is still waiting in the outbox.
+    /// `None` if there is neither.
+    ///
+    /// The first is one `agent` is active in, direct, with `user` among
+    /// its participants, that has no record here.
     ///
     /// The agent is asked, not the `hiddenRoom` tombstones, because a
     /// room hidden here ([`Store::hide_room`]) is not the only room the
@@ -1260,27 +1255,58 @@ impl Store {
     /// is leaving is left out here as it is there, by the `Active`
     /// filter.
     ///
-    /// A room with a record is left out whatever that record's status: a
-    /// record that is leaving or left while the agent is active in the
-    /// room is [`Store::sync`]'s `reconcile_rooms` to make active again.
+    /// A room with a record that has `user` is left out whatever that
+    /// record's status: a record that is leaving or left while the agent
+    /// is active in the room is [`Store::sync`]'s `reconcile_rooms` to
+    /// make active again. So is one whose record does not have `user`,
+    /// except when that record is active and a pending Commit adds
+    /// `user`: the room hosted here whose invite is still queued (bead
+    /// mimid-hehk.65), found from the pending Commit the group's store
+    /// keeps, so also after a restart (bead mimid-hehk.257).
     ///
     /// Takes the agent its caller holds, so that the look and the
     /// hosting that follows it are one critical section
     /// ([`Store::open_direct`]).
     fn reveal_direct(&self, agent: &mimid_agent_core::Agent, user: &str) -> Option<Room> {
         // One look at the records, since room_for takes the lock again.
-        let recorded: BTreeSet<String> = {
+        let (recorded, active): (BTreeSet<String>, BTreeSet<String>) = {
             let state = self.state();
-            state.rooms.values().map(|r| r.uri.clone()).collect()
+            (
+                state.rooms.values().map(|r| r.uri.clone()).collect(),
+                state
+                    .rooms
+                    .values()
+                    .filter(|room| room.status == Status::Active)
+                    .map(|room| room.uri.clone())
+                    .collect(),
+            )
         };
+        let wanted = mimid_agent_core::uri::normalized_uri(user);
         let uri = agent
             .rooms()
             .into_iter()
             .filter(|room| room.status == RoomStatus::Active)
             .map(|room| room.uri)
             .find(|uri| {
+                if !agent.is_direct(uri).unwrap_or(false) {
+                    return false;
+                }
+                // A user whose add is still in a pending Commit is not in
+                // the participant list yet: read them from the Commit the
+                // group's store keeps, so a restart does not lose the room
+                // (bead mimid-hehk.257).
+                let added = agent.pending_commit_users(uri).is_ok_and(|users| {
+                    users.iter().any(|u| {
+                        mimid_agent_core::uri::normalized_uri(u).as_ref() == wanted.as_ref()
+                    })
+                });
+                if added {
+                    // A record that is leaving or left while the agent is
+                    // active in the room is sync's reconcile_rooms to make
+                    // active again, as for the rooms below.
+                    return !recorded.contains(uri) || active.contains(uri);
+                }
                 !recorded.contains(uri)
-                    && agent.is_direct(uri).unwrap_or(false)
                     && agent
                         .participants(uri)
                         .is_ok_and(|p| p.iter().any(|u| u == user))
@@ -1294,41 +1320,6 @@ impl Store {
         let key = self.room_for(agent, &uri, &mut changes)?;
         self.record(changes);
         self.state().rooms.get(&key).cloned()
-    }
-
-    /// The one-to-one room hosted here whose invite of `user` the agent
-    /// still holds in its outbox (`Store::host`; bead mimid-hehk.65): its
-    /// record does not have `user` until the sync has sent the invite, so
-    /// [`Store::direct_room`] does not find it. `None` if there is none;
-    /// the rooms whose invite has gone, or whose record is gone or no
-    /// longer active, are dropped from the list.
-    fn queued_direct(&self, agent: &mimid_agent_core::Agent, user: &str) -> Option<Room> {
-        let waiting: BTreeSet<String> = agent
-            .backlog()
-            .ok()?
-            .outbox
-            .into_iter()
-            .map(|room| room.room)
-            .collect();
-        let state = self.state();
-        let mut queued = self
-            .queued_direct
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queued.retain(|uri, _| {
-            waiting.contains(uri)
-                && state.room_of_uri(uri).is_some_and(|key| {
-                    state
-                        .rooms
-                        .get(key)
-                        .is_some_and(|room| room.status == Status::Active)
-                })
-        });
-        let (uri, _) = queued.iter().find(|(_, peer)| *peer == user)?;
-        state
-            .room_of_uri(uri)
-            .and_then(|key| state.rooms.get(key))
-            .cloned()
     }
 
     /// Makes `changes` in room `key` under one lock of the agent, in the

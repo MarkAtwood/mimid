@@ -149,15 +149,6 @@ pub struct Store {
     /// Each active room's leaves at the epoch they were read
     /// ([`crate::sync::leaves`]).
     pub(crate) leaf_cache: Mutex<crate::sync::leaves::LeafCache>,
-    /// The one-to-one rooms hosted here whose invite is queued in the
-    /// agent's outbox, by room URI, each with the user it invites, so a
-    /// second [`Store::open_direct`] for that user finds the room before
-    /// its record has them (bead mimid-hehk.65).
-    // ponytail: in memory, so after a restart and until the sync sends the
-    // queued invite, a second open_direct for that user hosts a second
-    // room; the upgrade is the agent naming the users its waiting Commit
-    // adds.
-    pub(crate) queued_direct: Mutex<BTreeMap<String, String>>,
     keys: Mutex<ulid::Generator>,
     /// The database, once opened.
     file: Mutex<Option<Database>>,
@@ -336,7 +327,6 @@ impl Store {
             invites: Mutex::new(invites),
             blobs: OnceLock::new(),
             did_epochs: Mutex::new(BTreeMap::new()),
-            queued_direct: Mutex::new(BTreeMap::new()),
             leaf_cache: Mutex::new(crate::sync::leaves::LeafCache::default()),
             keys: Mutex::new(ulid::Generator::new()),
             file: Mutex::new(None),
