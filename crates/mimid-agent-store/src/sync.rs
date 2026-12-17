@@ -2146,9 +2146,15 @@ impl Store {
     /// `room` that its `inReplyTo` names (mimi-content-10 §5.3), keyed by
     /// the reaction message's `senderMsgId` ([`Reaction::key`]). A
     /// reaction to a message not stored here, or to one retracted, is
-    /// listed in `report.skipped`, and one past
-    /// [`MAX_REACTIONS_PER_MESSAGE`] in `report.problems`. Each keeps its
-    /// device's trust ([`Reaction::sender_trust`]), none when `sent_here`.
+    /// listed in `report.skipped`, and one past the room's reaction
+    /// limits in `report.problems`. Each keeps its device's trust
+    /// ([`Reaction::sender_trust`]), none when `sent_here`.
+    ///
+    /// The limits are [`MAX_REACTIONS_PER_SENDER`] per sender and
+    /// [`reaction_caps`] for the message: its room's members times that
+    /// per-sender cap, at most [`MAX_REACTIONS_PER_MESSAGE`], so one
+    /// member cannot fill every other member's reactions (bead
+    /// mimid-hehk.296).
     fn store_reactions(
         &self,
         room: &str,
@@ -2208,12 +2214,29 @@ impl Store {
             .1
         };
         let mut added = false;
+        let caps = reaction_caps(state.rooms.get(room));
         for (n, reaction) in reactions.into_iter().enumerate() {
-            let held = state.messages.get(&target).map_or(0, |m| m.reactions.len());
-            if held >= MAX_REACTIONS_PER_MESSAGE {
-                report.problems.push(format!(
-                    "{uri}: a reaction past the first {MAX_REACTIONS_PER_MESSAGE} of a message left out"
-                ));
+            let (held, from_sender) = state.messages.get(&target).map_or((0, 0), |m| {
+                (
+                    m.reactions.len(),
+                    m.reactions
+                        .iter()
+                        .filter(|r| r.sender == received.sender)
+                        .count(),
+                )
+            });
+            if !caps.admits(held, from_sender) {
+                if from_sender >= caps.per_sender {
+                    report.problems.push(format!(
+                        "{uri}: a reaction past the first {} of one sender left out",
+                        caps.per_sender
+                    ));
+                } else {
+                    report.problems.push(format!(
+                        "{uri}: a reaction past the first {} of a message left out",
+                        caps.total
+                    ));
+                }
                 break;
             }
             let key = if n == 0 {
@@ -2281,9 +2304,51 @@ impl Store {
     }
 }
 
-/// The most reactions one message keeps; a received reaction past it is
-/// left out. INVENTED, NOT FROM SPEC.
+/// The most reactions one sender keeps on one message. INVENTED, NOT
+/// FROM SPEC (bead mimid-hehk.296).
+pub const MAX_REACTIONS_PER_SENDER: usize = 16;
+
+/// The most reactions one message keeps, before its room's size is
+/// known: the ceiling the per-room reaction cap applies. INVENTED, NOT
+/// FROM SPEC.
 pub const MAX_REACTIONS_PER_MESSAGE: usize = 1024;
+
+/// A message's reaction limits (bead mimid-hehk.296): a small share for
+/// each sender, and for the message the room's members times that share,
+/// never more than the existing [`MAX_REACTIONS_PER_MESSAGE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReactionCaps {
+    per_sender: usize,
+    total: usize,
+}
+
+impl ReactionCaps {
+    /// Whether a message holding `held` reactions, `from_sender` of them
+    /// the new reaction's sender's, takes one more.
+    fn admits(self, held: usize, from_sender: usize) -> bool {
+        held < self.total && from_sender < self.per_sender
+    }
+}
+
+/// The reaction limits for the message of `room`: [`MAX_REACTIONS_PER_SENDER`]
+/// for each sender, and that times the room's members in all, at least
+/// one member's share and at most [`MAX_REACTIONS_PER_MESSAGE`]. A room
+/// without participants, or no room record, counts as one member, so the
+/// per-sender limit still holds. Banned participants are not members
+/// ([`Room::is_banned`]).
+fn reaction_caps(room: Option<&Room>) -> ReactionCaps {
+    let members = room.map_or(1, |room| {
+        room.participants
+            .iter()
+            .filter(|p| !room.is_banned(p))
+            .count()
+            .max(1)
+    });
+    ReactionCaps {
+        per_sender: MAX_REACTIONS_PER_SENDER,
+        total: MAX_REACTIONS_PER_MESSAGE.min(members.saturating_mul(MAX_REACTIONS_PER_SENDER)),
+    }
+}
 
 /// The calls to join of `received` ([`crate::content::call_of`]), at most
 /// [`crate::content::MAX_CALLS_PER_MESSAGE`]; a session part that names
@@ -2351,8 +2416,12 @@ pub(crate) fn keep_reportable(
 }
 
 /// Keeps `failed`, attachments of message `message` in room `room`, each
-/// with the server's `retryAfter` if it gave one, for retry; past
-/// [`crate::retry::MAX_PENDING`] they are given up.
+/// with the server's `retryAfter` if it gave one, for retry. The most
+/// kept is [`crate::retry::max_pending`] for the rooms the user is in;
+/// past it a failed fetch of a room holding fewer entries than another
+/// takes the newest entry of the room holding the most, and one of a
+/// room holding the most is given up, as it is in a single room (bead
+/// mimid-hehk.296).
 fn keep_for_retry(
     state: &mut State,
     message: &str,
@@ -2361,12 +2430,6 @@ fn keep_for_retry(
     report: &mut SyncReport,
 ) {
     for (number, part, retry_after) in failed {
-        if state.pending_attachments.len() >= crate::retry::MAX_PENDING {
-            report.problems.push(format!(
-                "{room}: attachment {number} left out: too many attachments waiting for retry"
-            ));
-            continue;
-        }
         let mut entry = crate::retry::PendingAttachment::new(
             message.to_owned(),
             room.to_owned(),
@@ -2375,8 +2438,62 @@ fn keep_for_retry(
         );
         entry.next_try = crate::retry::now_secs()
             .saturating_add(crate::retry::delay_after(entry.attempts, retry_after));
-        state.pending_attachments.push(entry);
+        if !admit_pending(state, entry) {
+            report.problems.push(format!(
+                "{room}: attachment {number} left out: too many attachments waiting for retry"
+            ));
+        }
     }
+}
+
+/// Puts `entry` on the pending list if the room-fair limit allows, and
+/// says whether it did (bead mimid-hehk.296). At the limit, a new entry
+/// of a room that is not holding the most replaces the newest entry of
+/// the room holding the most, so one room cannot make another's failed
+/// fetch be given up. An entry of a room holding the most is given up
+/// instead: with one room that is exactly the old behaviour, and with
+/// several it leaves the other rooms their share.
+fn admit_pending(state: &mut State, entry: crate::retry::PendingAttachment) -> bool {
+    let rooms = state.joined_room_uris().len().max(1);
+    let cap = crate::retry::max_pending(rooms);
+    while state.pending_attachments.len() >= cap {
+        let counts: BTreeMap<&str, usize> =
+            state
+                .pending_attachments
+                .iter()
+                .fold(BTreeMap::new(), |mut counts, pending| {
+                    *counts.entry(pending.room.as_str()).or_insert(0) += 1;
+                    counts
+                });
+        let Some(most) = counts.values().copied().max() else {
+            break;
+        };
+        let target_is_most = counts.get(entry.room.as_str()).copied() == Some(most);
+        if target_is_most && state.pending_attachments.len() <= cap {
+            return false;
+        }
+        let victim = if target_is_most {
+            entry.room.clone()
+        } else {
+            counts
+                .iter()
+                .find(|(_, count)| **count == most)
+                .map(|(room, _)| (*room).to_owned())
+                .unwrap_or_else(|| entry.room.clone())
+        };
+        // The newest entry is the last one added, so the oldest retry
+        // progress of that room is the last to go.
+        let Some(index) = state
+            .pending_attachments
+            .iter()
+            .rposition(|pending| pending.room == victim)
+        else {
+            break;
+        };
+        state.pending_attachments.remove(index);
+    }
+    state.pending_attachments.push(entry);
+    true
 }
 
 #[cfg(test)]
@@ -2396,5 +2513,203 @@ mod tests {
             store.sync()
         }
         let _ = sync_of;
+    }
+
+    fn room(key: &str, uri: &str, participants: &[&str]) -> Room {
+        serde_json::from_value(serde_json::json!({
+            "key": key,
+            "uri": uri,
+            "status": "active",
+            "participants": participants
+                .iter()
+                .map(|user| serde_json::json!({"user": user}))
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    fn retry_part() -> ExternalPart {
+        ExternalPart {
+            content_type: "text/plain".to_owned(),
+            url: "https://a.example/assets/x".to_owned(),
+            expires: 0,
+            size: 1,
+            enc_alg: 1,
+            key: vec![0x11; 16],
+            nonce: vec![0x22; 12],
+            aad: Vec::new(),
+            hash_alg: 1,
+            content_hash: vec![0x33; 32],
+            description: String::new(),
+            filename: "x.txt".to_owned(),
+        }
+    }
+
+    /// Adds one failed attachment of `message` in `room`, returning
+    /// whether it was kept.
+    fn fails(state: &mut State, room: &str, message: &str, report: &mut SyncReport) -> bool {
+        keep_for_retry(state, message, room, vec![(1, retry_part(), None)], report);
+        state
+            .pending_attachments
+            .iter()
+            .any(|pending| pending.message == message)
+    }
+
+    /// Bead mimid-hehk.296 (regression): one room's failed attachments
+    /// filled the one list of 256, so a second room's first failed fetch
+    /// was given up at once. The list is now fair: the second room's
+    /// fetch is kept by dropping the newest entry of the room holding
+    /// the most, and the total stays at the limit.
+    #[test]
+    fn one_rooms_retries_do_not_give_up_another_rooms_fetch() {
+        let mut state = State::new("mimi://a.example/u/me");
+        state.insert_room(room("R1", "mimi://a.example/r/one", &["a", "b"]));
+        state.insert_room(room("R2", "mimi://a.example/r/two", &["a", "c"]));
+        let mut report = SyncReport::default();
+        for n in 0..crate::retry::MAX_PENDING {
+            assert!(fails(
+                &mut state,
+                "mimi://a.example/r/one",
+                &format!("A{n}"),
+                &mut report
+            ));
+        }
+        assert_eq!(state.pending_attachments.len(), 256);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+        assert!(fails(
+            &mut state,
+            "mimi://a.example/r/two",
+            "B0",
+            &mut report
+        ));
+        let in_room = |state: &State, room: &str| {
+            state
+                .pending_attachments
+                .iter()
+                .filter(|p| p.room == room)
+                .count()
+        };
+        assert_eq!(in_room(&state, "mimi://a.example/r/one"), 255);
+        assert_eq!(in_room(&state, "mimi://a.example/r/two"), 1);
+        assert_eq!(state.pending_attachments.len(), 256);
+        // The newest of the largest room went, not the new room's.
+        assert!(
+            !state
+                .pending_attachments
+                .iter()
+                .any(|p| p.message == "A255"),
+            "the newest entry of room one is dropped"
+        );
+        assert!(
+            state.pending_attachments.iter().any(|p| p.message == "B0"),
+            "the other room's fetch is kept"
+        );
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+        // Room two's own flood is held to its fair share; room one keeps
+        // the rest, and the total never passes the limit.
+        for n in 1..4 * crate::retry::MAX_PENDING {
+            fails(
+                &mut state,
+                "mimi://a.example/r/two",
+                &format!("B{n}"),
+                &mut report,
+            );
+        }
+        assert_eq!(state.pending_attachments.len(), 256);
+        assert_eq!(in_room(&state, "mimi://a.example/r/one"), 128);
+        assert_eq!(in_room(&state, "mimi://a.example/r/two"), 128);
+    }
+
+    /// Bead mimid-hehk.296: with one room the cap and the old behaviour
+    /// are exactly what they were: a failed fetch past 256 is given up,
+    /// and no entry already waiting is dropped.
+    #[test]
+    fn a_single_rooms_retries_keep_the_old_limit_and_entries() {
+        let mut state = State::new("mimi://a.example/u/me");
+        state.insert_room(room("R1", "mimi://a.example/r/one", &["a", "b"]));
+        let mut report = SyncReport::default();
+        for n in 0..crate::retry::MAX_PENDING {
+            assert!(fails(
+                &mut state,
+                "mimi://a.example/r/one",
+                &format!("A{n}"),
+                &mut report
+            ));
+        }
+        let before: Vec<String> = state
+            .pending_attachments
+            .iter()
+            .map(|p| p.message.clone())
+            .collect();
+        assert!(!fails(
+            &mut state,
+            "mimi://a.example/r/one",
+            "A256",
+            &mut report
+        ));
+        let after: Vec<String> = state
+            .pending_attachments
+            .iter()
+            .map(|p| p.message.clone())
+            .collect();
+        assert_eq!(after, before, "no waiting entry was dropped");
+        assert_eq!(state.pending_attachments.len(), crate::retry::MAX_PENDING);
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+    }
+
+    /// Bead mimid-hehk.296: the reaction limits are a small cap per
+    /// sender and a total of the room's members times it, with the old
+    /// total as the ceiling for a large room.
+    #[test]
+    fn a_senders_reactions_do_not_fill_the_rooms_limit() {
+        let two = reaction_caps(Some(&room(
+            "R1",
+            "mimi://a.example/r/one",
+            &["mimi://a.example/u/a", "mimi://a.example/u/b"],
+        )));
+        assert_eq!(two.per_sender, MAX_REACTIONS_PER_SENDER);
+        assert_eq!(two.total, 2 * MAX_REACTIONS_PER_SENDER);
+
+        // Sender A fills their cap; sender B's first reaction still fits.
+        let (held, from_a) = (MAX_REACTIONS_PER_SENDER, MAX_REACTIONS_PER_SENDER);
+        assert!(!two.admits(held, from_a), "A is at their own cap");
+        assert!(two.admits(held, 0), "B is not");
+        let held = held + 1;
+        assert!(!two.admits(two.total, 0), "the total is bounded");
+        assert_eq!(held, MAX_REACTIONS_PER_SENDER + 1);
+
+        // A large room is held to the existing total, where that is
+        // tighter, and a room with no participants still has one share.
+        assert_eq!(
+            reaction_caps(Some(&room(
+                "R2",
+                "mimi://a.example/r/two",
+                &vec!["mimi://a.example/u/member"; 1024],
+            )))
+            .total,
+            MAX_REACTIONS_PER_MESSAGE
+        );
+        assert_eq!(reaction_caps(None).total, MAX_REACTIONS_PER_SENDER);
+        assert_eq!(
+            reaction_caps(Some(&room("R3", "mimi://a.example/r/three", &[]))).total,
+            MAX_REACTIONS_PER_SENDER
+        );
+    }
+
+    /// The computed retry shares keep one room's limit and divide the
+    /// same total among the user's rooms.
+    #[test]
+    fn retry_shares_are_computed_from_the_users_rooms() {
+        assert_eq!(crate::retry::per_room(1), crate::retry::MAX_PENDING);
+        assert_eq!(crate::retry::max_pending(1), crate::retry::MAX_PENDING);
+        assert_eq!(crate::retry::per_room(2), crate::retry::MAX_PENDING / 2);
+        assert_eq!(crate::retry::max_pending(2), crate::retry::MAX_PENDING);
+        assert_eq!(crate::retry::per_room(3), 86);
+        assert_eq!(crate::retry::max_pending(3), crate::retry::MAX_PENDING);
+        assert_eq!(crate::retry::per_room(10_000), 1);
+        assert_eq!(crate::retry::max_pending(10_000), crate::retry::MAX_PENDING);
+        assert_eq!(crate::retry::max_pending(0), crate::retry::MAX_PENDING);
     }
 }

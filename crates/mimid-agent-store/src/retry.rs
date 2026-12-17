@@ -28,12 +28,23 @@
 //! lives only in the 0600 plaintext store, which already holds the
 //! messages it decrypts.
 //!
+//! The entries are bounded per room as well as in all (bead
+//! mimid-hehk.296): one room's share is [`per_room`] of the rooms the
+//! user is in, and the total is at most [`MAX_PENDING`]. When a failed
+//! fetch of another room would pass the total, the newest entry of the
+//! room holding the most is dropped instead of the new one, so a room
+//! whose members keep failing cannot make every other room's fetches be
+//! given up. A room holding the most keeps its entries and its own new
+//! failures are given up, which is the one-room behaviour.
+//!
 //! # Limitations
 //!
 //! - Retries happen only when the agent syncs: an idle agent does not
 //!   retry.
-//! - At most [`MAX_PENDING`] are kept; past that a failed fetch is given
-//!   up at once.
+//! - At most [`MAX_PENDING`] are kept, each room's fair share
+//!   ([`per_room`]) computed from the rooms the user is in; past that a
+//!   failed fetch is given up at once, unless another room holds more,
+//!   whose newest entry it replaces.
 //! - A retried attachment is appended to its message's attachments, so
 //!   the order can differ from the sender's.
 
@@ -63,6 +74,26 @@ const BACKOFF: Backoff = Backoff::new(
 
 /// The most attachments kept for retry. INVENTED, NOT FROM SPEC.
 pub const MAX_PENDING: usize = 256;
+
+/// One room's fair share of [`MAX_PENDING`] when the user is in `rooms`
+/// rooms: the total divided by the rooms, rounded up so that the shares
+/// cover it, at least one, and never more than the single-room limit.
+/// INVENTED, NOT FROM SPEC (bead mimid-hehk.296).
+#[must_use]
+pub fn per_room(rooms: usize) -> usize {
+    MAX_PENDING.div_ceil(rooms.max(1))
+}
+
+/// The most attachments kept for retry in all, for a user in `rooms`
+/// rooms: the rooms' shares, but never more than [`MAX_PENDING`], the
+/// existing limit where it is tighter. One room keeps the behaviour it
+/// had: [`MAX_PENDING`]. INVENTED, NOT FROM SPEC (bead mimid-hehk.296).
+#[must_use]
+pub fn max_pending(rooms: usize) -> usize {
+    per_room(rooms)
+        .saturating_mul(rooms.max(1))
+        .min(MAX_PENDING)
+}
 
 /// The most retries one sync makes. INVENTED, NOT FROM SPEC.
 pub const MAX_RETRIES_PER_SYNC: usize = 8;

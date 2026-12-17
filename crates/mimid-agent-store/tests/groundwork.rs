@@ -403,6 +403,50 @@ fn counts(store: &Store, key: &str) -> Vec<(String, Vec<String>)> {
     store.state().messages[key].reaction_counts()
 }
 
+/// Sends `reactions` as one mimi-content-10 §5.3 reaction message from
+/// `user`'s agent, all in a `processAll` MultiPart, so a test fills a
+/// per-sender cap in one MLS message.
+async fn send_reaction_parts(
+    agent: &mut Agent,
+    user: &str,
+    room: &str,
+    target: MessageId,
+    reactions: &[&str],
+) {
+    let parts = reactions
+        .iter()
+        .map(|reaction| mimi_content::NestedPart {
+            disposition: mimi_content::Disposition::REACTION,
+            language: String::new(),
+            part: mimi_content::Part::Single {
+                content_type: "text/plain;charset=utf-8".to_owned(),
+                content: reaction.as_bytes().to_vec(),
+            },
+        })
+        .collect();
+    let content = mimi_content::MimiContent {
+        salt: [0x5a; 16],
+        replaces: None,
+        topic_id: Vec::new(),
+        expires: None,
+        in_reply_to: Some(target),
+        mimi_extensions: mimi_content::Extensions {
+            sender_uri: Some(user.to_owned()),
+            room_uri: Some(room.to_owned()),
+            other: BTreeMap::new(),
+        },
+        nested_part: mimi_content::NestedPart {
+            disposition: mimi_content::Disposition::REACTION,
+            language: String::new(),
+            part: mimi_content::Part::Multi {
+                part_semantics: mimi_content::PartSemantics::ProcessAll,
+                parts,
+            },
+        },
+    };
+    agent.send_content(room, &content).await.unwrap();
+}
+
 /// Oracle: mimi-content-10 §5.3 (a reaction is a message of disposition
 /// `reaction` whose `inReplyTo` names the message), §5.7 (an unlike
 /// replaces the reaction with a NullPart of that disposition, `inReplyTo`
@@ -497,6 +541,122 @@ async fn reactions_are_sent_kept_added_up_and_taken_back() {
     alice.send_text(&room, "end").await.unwrap();
     until_store(&bob, &changes, |s| key_of(s, "end").is_some()).await;
     assert!(key_of(&bob, "🙃").is_none() && key_of(&bob, "👍").is_none());
+}
+
+/// Bead mimid-hehk.296 (regression): a member's reactions are bounded
+/// per sender, so one member filling their cap leaves the other
+/// member's reactions stored, and the message holds at most the room's
+/// members times that cap. Before, the 1024 cap was one total: one
+/// member's 1024 reactions left every other member's out.
+#[tokio::test]
+async fn a_members_reaction_cap_leaves_the_other_members_reactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let changes = server.changes.clone();
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().await.unwrap();
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(4)
+        .await
+        .unwrap();
+    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    until_store(&bob, &changes, |s| s.state().room_of_uri(&room).is_some()).await;
+
+    // Bob's second device: both members' reactions arrive at bob's
+    // store, as the other member's do.
+    bob.agent().lock().await.join_own_rooms().await.unwrap();
+    let mut bob2 = device(&server, BOB, dir.path(), "bob-2").await;
+    let mut watch = changes.watch_server();
+    loop {
+        bob2.join_own_rooms().await.unwrap();
+        if bob2
+            .rooms()
+            .iter()
+            .any(|r| r.uri == room && r.status == mimid_agent_core::RoomStatus::Active)
+        {
+            break;
+        }
+        if !bob2.poll().await.unwrap().is_empty() {
+            continue;
+        }
+        watch.next("bob's second device to join").await;
+    }
+
+    // The external Commit moved the room on: alice catches up before
+    // she sends, as her agent's stream wakes her.
+    let epoch = bob2.epoch(&room).unwrap();
+    let mut alice_watch = changes.watch_agent(&alice);
+    loop {
+        if alice.epoch(&room).is_ok_and(|at| at >= epoch) {
+            break;
+        }
+        if !alice.poll().await.unwrap().is_empty() {
+            continue;
+        }
+        alice_watch
+            .next("alice to catch up with bob's device")
+            .await;
+    }
+
+    let first = alice.send_text(&room, "pick one").await.unwrap();
+    until_store(&bob, &changes, |s| key_of(s, "pick one").is_some()).await;
+    let target = key_of(&bob, "pick one").unwrap();
+    let cap = mimid_agent_store::sync::MAX_REACTIONS_PER_SENDER;
+
+    send_reaction_parts(&mut alice, ALICE, &room, first.message_id, &vec!["A"; cap]).await;
+    until_store(&bob, &changes, |s| {
+        s.state().messages[&target]
+            .reactions
+            .iter()
+            .filter(|r| r.sender == ALICE)
+            .count()
+            == cap
+    })
+    .await;
+
+    send_reaction_parts(&mut bob2, BOB, &room, first.message_id, &vec!["B"; cap]).await;
+    until_store(&bob, &changes, |s| {
+        s.state().messages[&target]
+            .reactions
+            .iter()
+            .filter(|r| r.sender == BOB)
+            .count()
+            == cap
+    })
+    .await;
+    assert_eq!(
+        bob.state().messages[&target].reactions.len(),
+        2 * cap,
+        "two members, each at their own cap"
+    );
+
+    // One past each cap is left out, and the marker messages make the
+    // store's sync see them before it is checked.
+    alice
+        .send_reaction(&room, &first.message_id, "A+")
+        .await
+        .unwrap();
+    bob2.send_reaction(&room, &first.message_id, "B+")
+        .await
+        .unwrap();
+    alice.send_text(&room, "end alice").await.unwrap();
+    bob2.send_text(&room, "end bob").await.unwrap();
+    until_store(&bob, &changes, |s| {
+        key_of(s, "end alice").is_some() && key_of(s, "end bob").is_some()
+    })
+    .await;
+    assert_eq!(
+        counts(&bob, &target),
+        [
+            ("A".to_owned(), vec![ALICE.to_owned()]),
+            ("B".to_owned(), vec![BOB.to_owned()]),
+        ]
+    );
+    assert_eq!(bob.state().messages[&target].reactions.len(), 2 * cap);
 }
 
 /// Oracle: mimi-content-10 §4.1, "Even if the original message was
