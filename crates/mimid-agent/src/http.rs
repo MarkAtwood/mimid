@@ -227,6 +227,17 @@
 //! so a browser that renders it anyway runs no script under this origin;
 //! and the immutable caching §6.2 recommends. Any other account or blob,
 //! another user's of this agent too, is `404`, with an RFC 7807 body.
+//!
+//! At most [`MAX_CONCURRENT_DOWNLOADS`] of the user's downloads are in
+//! flight, from before the blob is read until the transport has finished
+//! with the response body; another is `429` with the
+//! `maxConcurrentDownloads` limit. The permits are the user's store's,
+//! shared by both listeners, so one user's downloads never take another
+//! user's share (bead mimid-hehk.311). An attachment link names no user:
+//! its download takes the permit of the store whose live attachment
+//! names the blob when only one user's store has it, and the agent's
+//! one anonymous share when several do, so a link cannot spend another
+//! user's share.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -257,7 +268,7 @@ use mimid_agent_store::api::BlobAccessError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use mimid_agent_store::connections::{ConnectionGuard, Kind};
@@ -350,6 +361,21 @@ pub const MAX_SIZE_UPLOAD: usize = MAX_ATTACHMENT_LEN;
 
 /// `maxConcurrentUpload`: RFC 8620 §2's suggested minimum.
 pub const MAX_CONCURRENT_UPLOAD: usize = 4;
+
+/// The most of one user's blob downloads in flight at once: a JMAP
+/// download (RFC 8620 §6.2) and an attachment link whose live blob is in
+/// the user's store alone (bead mimid-hehk.311). INVENTED, NOT FROM SPEC:
+/// RFC 8620 defines no download limit, so it is not in the Session.
+/// Computed from `MAX_CONCURRENT_REQUESTS`: a download costs the agent
+/// one request's IO and memory, so a user gets the share they have of
+/// requests. An agent of N users runs at most N times this, and one user
+/// cannot take another's share.
+pub const MAX_CONCURRENT_DOWNLOADS: usize = MAX_CONCURRENT_REQUESTS;
+
+/// How many octets of a download's body are handed to the transport at
+/// a time, so a client that stops reading stops the body and holds its
+/// permit (bead mimid-hehk.311).
+const DOWNLOAD_CHUNK: usize = 64 * 1024;
 
 /// `maxObjectsInGet`: RFC 8620 §2's suggested minimum, and crate-jmap's
 /// default, which its handlers enforce.
@@ -467,6 +493,11 @@ pub(crate) struct Listener {
     pub(crate) base: String,
     /// Every user's store ([`Endpoint::stores`]).
     pub(crate) stores: Stores,
+    /// The downloads in flight through attachment links whose blob is
+    /// live in more than one user's store: no user's, so one anonymous
+    /// share for the agent, the same size as a user's (bead
+    /// mimid-hehk.311).
+    pub(crate) attachment_downloads: Arc<Semaphore>,
     /// The daemon's stop ([`Endpoint::stop`]).
     pub(crate) stop: watch::Receiver<bool>,
     /// Origins allowed cross-origin access (CORS), exactly as configured.
@@ -541,6 +572,7 @@ impl Listener {
             jmap,
             in_flight: Arc::clone(&permits.in_flight),
             uploads: Arc::clone(&permits.uploads),
+            attachment_downloads: Arc::clone(&self.attachment_downloads),
             changes: changes.clone(),
             // The store's own: its write methods wake the loop too.
             sync_now: Arc::clone(store.sync_wanted()),
@@ -617,6 +649,10 @@ pub(crate) struct Endpoint {
     /// The user's uploads in flight, at most [`MAX_CONCURRENT_UPLOAD`]
     /// ([`Permits`]).
     pub(crate) uploads: Arc<Semaphore>,
+    /// Attachment links whose blob is live in more than one user's
+    /// store: no user's, so one anonymous share for the agent (bead
+    /// mimid-hehk.311).
+    pub(crate) attachment_downloads: Arc<Semaphore>,
     /// Ticks whenever the account's states may have moved.
     pub(crate) changes: broadcast::Sender<()>,
     /// Wakes the sync loop.
@@ -1733,6 +1769,34 @@ fn limit_response(status: StatusCode, limit: &str) -> Response {
         .into_response()
 }
 
+/// The body of a download: its octets in [`DOWNLOAD_CHUNK`] chunks, with
+/// the user's download permit held until the transport drops the body
+/// (bead mimid-hehk.311). A client that stops reading holds its permit,
+/// so one user cannot fill the agent's memory with response bodies; one
+/// that goes away drops the body, and the permit with it. The octets are
+/// one allocation, so the last chunk is made before the rest is let go:
+/// after it, only that chunk is left.
+fn download_body(content: Vec<u8>, permit: OwnedSemaphorePermit) -> Body {
+    let content = Some(Bytes::from(content));
+    let stream = futures_util::stream::unfold(
+        (content, 0, Some(permit)),
+        |(mut content, offset, permit)| async move {
+            let bytes = content.as_ref()?;
+            if offset == bytes.len() {
+                return None;
+            }
+            let end = offset.saturating_add(DOWNLOAD_CHUNK).min(bytes.len());
+            let chunk = bytes.slice(offset..end);
+            if end == bytes.len() {
+                // The last chunk shares the allocation; let the rest go.
+                content = None;
+            }
+            Some((Ok::<_, Infallible>(chunk), (content, end, permit)))
+        },
+    );
+    Body::from_stream(stream)
+}
+
 /// The body of an upload refused for the unreferenced-blob quota (RFC
 /// 8620 §6; decision mimid-1wgh.68). `overQuota` is an RFC 8620 §5.3
 /// SetError type; using it as a request-level problem type is INVENTED,
@@ -1913,6 +1977,13 @@ async fn download(
         }
         _ => return problem_response(StatusCode::NOT_FOUND, NOT_FOUND_BODY),
     };
+    // One of the user's downloads in flight, held from before the read
+    // until the body has gone (bead mimid-hehk.311). Another is `429`, so
+    // one user's parallel downloads cannot take the agent's IO and
+    // memory from the others'.
+    let Ok(permit) = Arc::clone(jmap.chat.store().download_permits()).try_acquire_owned() else {
+        return limit_response(StatusCode::TOO_MANY_REQUESTS, "maxConcurrentDownloads");
+    };
     let content = match tokio::task::spawn_blocking(move || blobs.get(&blob_id)).await {
         Ok(Ok(Some(content))) => content,
         Ok(Ok(None)) => return problem_response(StatusCode::NOT_FOUND, NOT_FOUND_BODY),
@@ -1927,11 +1998,13 @@ async fn download(
         .unwrap_or(HeaderValue::from_static(OCTET_STREAM));
     let disposition = HeaderValue::from_str(&content_disposition(&name))
         .unwrap_or(HeaderValue::from_static("attachment"));
+    let length = HeaderValue::from(u64::try_from(content.len()).unwrap_or(u64::MAX));
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, content_type),
             (header::CONTENT_DISPOSITION, disposition),
+            (header::CONTENT_LENGTH, length),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
@@ -1942,7 +2015,7 @@ async fn download(
             ),
             (header::CACHE_CONTROL, HeaderValue::from_static(IMMUTABLE)),
         ],
-        content,
+        download_body(content, permit),
     )
         .into_response()
 }
@@ -1987,12 +2060,29 @@ async fn attachment_link(
     }
     // The link names no user: the blob must be live in some user's store
     // (docs/design/multi-user-agent.md §5), and blobs are one store for
-    // every user (§2.3).
-    let attachment = read(&endpoint.stores)
-        .iter()
-        .find_map(|store| store.live_attachment(&blob_id));
-    let Some(attachment) = attachment else {
-        return not_found();
+    // every user (§2.3). If one user's store has it, that user pays; if
+    // several users' do, no user's share can fairly be charged, so the
+    // agent's anonymous share pays, and a link cannot spend a user's
+    // permit (bead mimid-hehk.311).
+    let (owner, attachment, shared) = {
+        let stores = read(&endpoint.stores);
+        let mut found = stores.iter().filter_map(|store| {
+            store
+                .live_attachment(&blob_id)
+                .map(|attachment| (Arc::clone(store), attachment))
+        });
+        let Some((owner, attachment)) = found.next() else {
+            return not_found();
+        };
+        (owner, attachment, found.next().is_some())
+    };
+    let permits = if shared {
+        &endpoint.attachment_downloads
+    } else {
+        owner.download_permits()
+    };
+    let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+        return limit_response(StatusCode::TOO_MANY_REQUESTS, "maxConcurrentDownloads");
     };
     let content = match tokio::task::spawn_blocking(move || blobs.get(&blob_id)).await {
         Ok(Ok(Some(content))) => content,
@@ -2006,11 +2096,13 @@ async fn attachment_link(
         .unwrap_or(HeaderValue::from_static(OCTET_STREAM));
     let disposition = HeaderValue::from_str(&content_disposition(&name))
         .unwrap_or(HeaderValue::from_static("attachment"));
+    let length = HeaderValue::from(u64::try_from(content.len()).unwrap_or(u64::MAX));
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, content_type),
             (header::CONTENT_DISPOSITION, disposition),
+            (header::CONTENT_LENGTH, length),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
@@ -2021,7 +2113,7 @@ async fn attachment_link(
             ),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
-        content,
+        download_body(content, permit),
     )
         .into_response()
 }

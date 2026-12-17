@@ -501,6 +501,12 @@ impl Daemon {
         let links = link_base.map(|base| AttachmentLinks::new(token.link_key(), base));
         let pushing = config.jmap.webpush || config.irc.as_ref().is_some_and(|irc| irc.webpush);
         let stores: http::Stores = Arc::default();
+        // A link names no user: one anonymous share, the size of a
+        // user's, for the links whose blob is live in more than one
+        // user's store, so such a link cannot spend a user's share
+        // (bead mimid-hehk.311).
+        let attachment_downloads =
+            Arc::new(tokio::sync::Semaphore::new(http::MAX_CONCURRENT_DOWNLOADS));
         let (stop, stop_receiver) = watch::channel(false);
         // docs/design/frontend-auth.md §6.6: with `source = "local-ca"`
         // the endpoint serves the CA setup page, built once here.
@@ -542,6 +548,7 @@ impl Daemon {
                 users: std::sync::RwLock::default(),
                 base,
                 stores: Arc::clone(&stores),
+                attachment_downloads: Arc::clone(&attachment_downloads),
                 stop: stop_receiver.clone(),
                 allowed_origins: config.allowed_origins.clone(),
                 port,
@@ -1309,6 +1316,7 @@ impl Roster {
                 .with_quota(config.blob_quota());
         let store = Store::new(agent, invites.into())
             .with_connections_per_user(config.connections_per_user)
+            .with_download_limit(http::MAX_CONCURRENT_DOWNLOADS)
             .with_blobs(blobs);
         // docs/design/self-room.md §7.2; decision mimid-1wgh.226.
         store.set_share_reads(config.self_room.share_reads);

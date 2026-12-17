@@ -849,10 +849,11 @@ As built (bead mimid-vc8m.7.3; mimid-agent's `users::remove`):
 
 ## 7. Limits
 
-Two limits are enforced per user: the long-lived connections (Mark,
-2026-12-10) and the unreferenced uploads (Mark, 2026-12-12; bead
-mimid-hehk.292). Otherwise none in the first version (Mark, 2026-12-09):
-the users are tens, enrolled by the operator. What is shared is made
+Three limits are enforced per user: the long-lived connections (Mark,
+2026-12-10), the blob downloads (bead mimid-hehk.311) and the
+unreferenced uploads (Mark, 2026-12-12; bead mimid-hehk.292).
+Otherwise none in the first version (Mark, 2026-12-09): the users are
+tens, enrolled by the operator. What is shared is made
 visible instead: `users list` reports each user's usage, and the
 existing retention settings apply to every user. Sends, room creation
 and key fetches already go through the hub, which limits them per
@@ -879,12 +880,12 @@ and reconnects that overlap, with room to spare), and 0 is refused
   both in the user's Session; bead mimid-hehk.283). The agent-wide
   total is those limits times the users running, which the operator
   bounds by the users they add; there is no separate ceiling. Downloads
-  are not limited this way; a connection that has not logged in, which the
-  credential limiter caps; the front-end socket's connections, which
-  are a front end's, the operator's, not a user's client, and which
-  that socket's own connection limit bounds; and the IRC clients of
-  `mimid-irc`, which the agent does not see (that front end serves one
-  user and is the operator's to size).
+  have a per-user limit of their own (below); a connection that has not
+  logged in, which the credential limiter caps; the front-end socket's
+  connections, which are a front end's, the operator's, not a user's
+  client, and which that socket's own connection limit bounds; and the
+  IRC clients of `mimid-irc`, which the agent does not see (that front
+  end serves one user and is the operator's to size).
 - **One check.** The count is the user's `Store`'s
   (`mimid_agent_store::connections`), since every connection of the
   user is served by that one store; `Connections::admit` is the only
@@ -903,6 +904,39 @@ and reconnects that overlap, with room to spare), and 0 is refused
   `agent_connection_cap_reached` naming the front end and the user URI,
   rate limited as the other refusals (`mimid.refusals` counts every
   one). The test is `crates/mimid-agent/tests/connection_cap.rs`.
+
+**Downloads** (bead mimid-hehk.311). A blob download is the one request
+whose response the agent holds whole in memory, and nothing bounded how
+many a user could start. Each user has at most
+`MAX_CONCURRENT_DOWNLOADS` in flight, computed from
+`maxConcurrentRequests`: the same number (4, INVENTED, NOT FROM SPEC).
+RFC 8620 defines no download limit, so the Session does not state it.
+The permit is the user's store's, one per user across both HTTP
+listeners, like the connection count; the daemon sets the limit when it
+builds the store, and it goes with the user.
+
+- **Counted:** a JMAP download (`GET /jmap/download/...`), from before
+  the blob is read until the transport drops the response body; and an
+  attachment link's download (`GET /attachment/...`), from the same
+  point. The body is handed to the transport in chunks of
+  `DOWNLOAD_CHUNK` octets, and the permit stays with it until the
+  transport lets it go, so a client that stops reading holds its
+  permit, and one that goes away drops the body and its permit: the
+  memory of the responses stays bounded.
+- **Whose permit:** a JMAP download takes its authenticated user's.
+  An attachment link names no user: when exactly one user's store has
+  a live attachment naming the blob, it takes that user's permit; when
+  several do, it takes one from the agent's anonymous share, one
+  `MAX_CONCURRENT_DOWNLOADS` for all such links, made with the
+  listeners. No link can spend another user's share, and one user's
+  downloads cannot take another's.
+- **Refused:** `429` with an RFC 7807 body of type
+  `urn:ietf:params:jmap:error:limit` naming `maxConcurrentDownloads`.
+- **The total:** the limit times the users running, computed while
+  running, with no separate ceiling, as for API requests and uploads;
+  one user can hold at most their share, so the total cannot be
+  monopolized. The tests are in
+  `crates/mimid-agent/tests/download_limit.rs`.
 
 **Unreferenced uploads** (bead mimid-hehk.292; Mark, 2026-12-12, option
 A). The blob directory is shared (§2.3), and its quota of unreferenced
@@ -955,7 +989,8 @@ Settled with Mark, 2026-12-09:
 - Limits: none enforced at first but the connection cap (Mark,
   2026-12-10), usage shown, a blob quota next (§7); built as each
   user's share of the unreferenced uploads (Mark, 2026-12-12; bead
-  mimid-hehk.292).
+  mimid-hehk.292) and, for downloads, a per-user limit computed from
+  `maxConcurrentRequests` (bead mimid-hehk.311).
 - Out-of-process front ends: single-user at first; bead mimid-g7qi.
 - Running N users (§5, bead mimid-vc8m.6): one VAPID key per process,
   subscriptions per user, flagged for Mark to confirm; the write gate

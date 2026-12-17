@@ -256,6 +256,11 @@ pub struct Store {
     /// The user's long-lived connections, across front ends
     /// ([`Store::connections`]; bead mimid-vc8m.10).
     connections: crate::connections::Connections,
+    /// The user's blob downloads in flight through the agent's HTTP
+    /// front end, at most the limit [`Store::with_download_limit`] gives
+    /// (bead mimid-hehk.311). Unbounded until one is given: a store is
+    /// not an HTTP server's by itself.
+    downloads: Arc<tokio::sync::Semaphore>,
     /// The state directory's lock ([`Agent::state_lock`]). Last, so it is
     /// dropped after the store's own database connection (`file`): the
     /// lock goes only when nothing here has the database open
@@ -349,6 +354,9 @@ impl Store {
             stop: Mutex::new(None),
             links: OnceLock::new(),
             connections: crate::connections::Connections::new(),
+            downloads: Arc::new(tokio::sync::Semaphore::new(
+                tokio::sync::Semaphore::MAX_PERMITS,
+            )),
             boot: crate::feed::new_boot(),
             gate,
         }
@@ -1040,6 +1048,19 @@ impl Store {
         self
     }
 
+    /// Bounds the user's blob downloads in flight through the agent's
+    /// HTTP front end to `max`, from before the blob is read until its
+    /// response body has gone (bead mimid-hehk.311). The one limit is
+    /// the store's, like the user's connections, so both listeners serve
+    /// under it and an attachment link, which names no user, is charged
+    /// to the store whose live attachment names its blob rather than to
+    /// whichever user's routes serve it.
+    #[must_use]
+    pub fn with_download_limit(mut self, max: usize) -> Self {
+        self.downloads = Arc::new(tokio::sync::Semaphore::new(max));
+        self
+    }
+
     /// Keeps received attachments in `blobs`. Without a blob store they
     /// are left out.
     #[must_use]
@@ -1118,6 +1139,16 @@ impl Store {
     #[must_use]
     pub fn connections(&self) -> &crate::connections::Connections {
         &self.connections
+    }
+
+    /// The user's blob downloads in flight through the agent's HTTP
+    /// front end, at most the limit [`Store::with_download_limit`] gives.
+    /// Each download holds one permit from before its blob is read until
+    /// its response body has gone, so one user's downloads never take
+    /// another's share (bead mimid-hehk.311).
+    #[must_use]
+    pub fn download_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.downloads
     }
 
     /// The did:webvh DID of `user`, whoever they are: the user's own

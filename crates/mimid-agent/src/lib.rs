@@ -280,7 +280,13 @@
 //! - `maxConcurrentRequests` and `maxConcurrentUpload` are each user's
 //!   (bead mimid-hehk.283), with no agent-wide ceiling: an agent of N
 //!   users runs up to N times each at once, so its operator sizes the
-//!   host for the users they add. Downloads have no concurrency limit.
+//!   host for the users they add. Downloads are bounded the same way,
+//!   at most [`MAX_CONCURRENT_DOWNLOADS`] of the user's in flight from
+//!   before the blob is read until its response body has gone (bead
+//!   mimid-hehk.311); an attachment link, which names no user, takes the
+//!   permit of the store whose live attachment names its blob when one
+//!   user's store has it, and the agent's anonymous share when several
+//!   do.
 //! - The spans the agent opens follow one message, not one user action:
 //!   `store_send`, `store_sync` and `store_received` in the store,
 //!   `agent_send_content` and `agent_receive` in the agent, and under
@@ -345,8 +351,8 @@ pub use config::{
 };
 pub use daemon::{BLOBS_DIR, CREDENTIAL_RECHECK, Daemon, StartError, device_key};
 pub use http::{
-    CAPABILITIES, CHAT_CAPABILITY, CORE_CAPABILITY, MAX_CONCURRENT_UPLOAD, MAX_SIZE_REQUEST,
-    MAX_SIZE_UPLOAD,
+    CAPABILITIES, CHAT_CAPABILITY, CORE_CAPABILITY, MAX_CONCURRENT_DOWNLOADS,
+    MAX_CONCURRENT_UPLOAD, MAX_SIZE_REQUEST, MAX_SIZE_UPLOAD,
 };
 pub use mimid_agent_core::DATABASE_FILE;
 pub use token::{LocalToken, TokenError};
