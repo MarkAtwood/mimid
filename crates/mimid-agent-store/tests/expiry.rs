@@ -32,7 +32,9 @@ use mimid_agent_store::action::{Outcome as ActionOutcome, OutgoingFile};
 use mimid_agent_store::blobs::{BlobStore, MIN_UNREFERENCED_AGE};
 use mimid_agent_store::content::BodyType;
 use mimid_agent_store::expiry::ExpiryError;
-use mimid_agent_store::record::{Key, MessageExpiry, NoticeKind, Octets, RefusedChange, Tombstone};
+use mimid_agent_store::record::{
+    Ban, Key, MessageExpiry, NoticeKind, Octets, RefusedChange, Tombstone,
+};
 use mimid_agent_store::sync::now_ms;
 use mimid_agent_store::{ActionError, Change, FileError, Frontend, InvitePolicy, Store, SyncError};
 use mimid_live::OpKind;
@@ -1397,4 +1399,241 @@ async fn one_users_uploads_leave_the_others_room() {
     carol
         .put_blob(b"carol's upload")
         .expect("the total did not grow with the users running");
+}
+
+/// Bead mimid-hehk.24 (regression): an expired ban whose lift sends
+/// nothing is removed from the records, and its `BanLifted` is in the
+/// feed before the sync's receive fails. The sync stops in its receive
+/// with a send held, so a save can run while it is still on its way;
+/// the change must be there, and a later successful sync must not make
+/// it again.
+#[tokio::test]
+async fn an_expired_bans_lift_is_recorded_before_the_receive_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+
+    // Bob's room no longer holds carol banned, so the expired record is
+    // lifted without a request to the provider.
+    let key = pair.bob.new_key();
+    pair.bob.state().bans.insert(
+        key.clone(),
+        Ban {
+            key: key.clone(),
+            room: pair.room_b.clone(),
+            user: "mimi://a.example/u/carol".to_owned(),
+            banned_by: BOB.to_owned(),
+            reason: None,
+            expires_at: Some(0),
+            ext: BTreeMap::new(),
+        },
+    );
+
+    // A delivery for bob's next receive to fail on, and a message of his
+    // own in the outbox whose send can be held, so the sync stops in
+    // `receive` after `expire_bans`.
+    pair.alice
+        .send_with(
+            pair.alice.new_key(),
+            &pair.room_a,
+            "trigger",
+            &[],
+            MessageExpiry::default(),
+        )
+        .await
+        .unwrap();
+    pair.alice.save().await.unwrap();
+    pair.bob.provider().fail_next_request(OpKind::Send);
+    pair.bob
+        .send_with(
+            pair.bob.new_key(),
+            &pair.room_b,
+            "queued",
+            &[],
+            MessageExpiry::default(),
+        )
+        .await
+        .unwrap();
+    let mut held = pair.bob.provider().hold_next(OpKind::Send);
+    pair.bob
+        .agent()
+        .lock()
+        .await
+        .fail_next(FailPoint::BatchFailure(0));
+
+    let before = pair.bob.last_seq();
+    let syncing = pair.bob.sync();
+    tokio::pin!(syncing);
+    let mut reached = Box::pin(tokio::time::timeout(
+        Duration::from_secs(10),
+        held.reached(),
+    ));
+    let mut sync_result = None;
+    let mut paused = false;
+    tokio::select! {
+        result = &mut syncing => sync_result = Some(result),
+        reached = &mut reached => {
+            reached.expect("the sync to reach its receive");
+            paused = true;
+        }
+    }
+    assert!(paused, "the sync ended before its receive: {sync_result:?}");
+
+    // The lift is recorded already, so a save that runs while the
+    // receive is still on its way publishes it.
+    drop(reached);
+    pair.bob.save().await.unwrap();
+    let lifted = |changes: &[(u64, Change)]| {
+        changes
+            .iter()
+            .filter(|(_, change)| *change == Change::BanLifted(key.clone()))
+            .count()
+    };
+    let seen = pair.bob.changes_since(before).unwrap();
+    assert_eq!(lifted(&seen), 1, "the lift reached the feed: {seen:?}");
+
+    held.release();
+    let result = syncing.await;
+    assert!(matches!(result, Err(SyncError::Agent(_))), "{result:?}");
+    assert!(!pair.bob.state().bans.contains_key(&key), "record lifted");
+
+    // The next successful sync reads the delivery and does not make the
+    // lift again.
+    let mut watch = pair.changes.watch(&pair.bob);
+    watch
+        .until("bob to receive the trigger", async || {
+            pair.bob.sync().await.unwrap();
+            if key_of(&pair.bob, "trigger").is_some() {
+                common::Outcome::Ready(())
+            } else {
+                common::Outcome::Waiting
+            }
+        })
+        .await;
+    assert_eq!(
+        lifted(&pair.bob.changes_since(before).unwrap()),
+        1,
+        "no duplicate BanLifted"
+    );
+}
+
+/// The same for an expired ban the room still holds: lifting it sends
+/// the unban, which succeeds just before the sync's receive fails. Its
+/// `BanLifted` is in the feed already (bead mimid-hehk.24).
+#[tokio::test]
+async fn an_expired_bans_successful_unban_is_recorded_before_the_receive_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+
+    // A second room, for the outbox entry that holds alice's receive
+    // below: an entry in the first room would make the unban queue
+    // behind it instead of succeeding.
+    let other = pair
+        .alice
+        .create_room(pair.alice.new_key(), "other", &[BOB.to_owned()])
+        .await
+        .unwrap();
+    pair.alice.save().await.unwrap();
+    let mut watch = pair.changes.watch(&pair.bob);
+    while pair.bob.state().room_of_uri(&other.uri).is_none() {
+        pair.bob.sync().await.unwrap();
+        if pair.bob.state().room_of_uri(&other.uri).is_some() {
+            break;
+        }
+        watch.again("bob to join the second room").await;
+    }
+
+    // A delivery for alice's next receive to fail on.
+    let from_bob = pair
+        .bob
+        .send_with(
+            pair.bob.new_key(),
+            &pair.room_b,
+            "from bob",
+            &[],
+            MessageExpiry::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        from_bob.delivery,
+        mimid_agent_store::record::Delivery::Delivered
+    );
+
+    // Alice bans bob with an expiry already past: the ban Commit is
+    // accepted and the record is expired at once.
+    let key = pair.alice.new_key();
+    let (_, outcome) = pair
+        .alice
+        .ban(key.clone(), &pair.room_a, BOB, None, Some(0))
+        .await
+        .unwrap();
+    assert_eq!(outcome, ActionOutcome::Accepted);
+    pair.alice.save().await.unwrap();
+
+    // A message of alice's own in the other room's outbox whose send can
+    // be held, so her sync stops in `receive` after `expire_bans` sent
+    // the unban in the first room.
+    pair.alice.provider().fail_next_request(OpKind::Send);
+    pair.alice
+        .send_with(
+            pair.alice.new_key(),
+            &other.key,
+            "queued",
+            &[],
+            MessageExpiry::default(),
+        )
+        .await
+        .unwrap();
+    let mut held = pair.alice.provider().hold_next(OpKind::Send);
+    pair.alice
+        .agent()
+        .lock()
+        .await
+        .fail_next(FailPoint::BatchFailure(0));
+
+    let before = pair.alice.last_seq();
+    let syncing = pair.alice.sync();
+    tokio::pin!(syncing);
+    let mut reached = Box::pin(tokio::time::timeout(
+        Duration::from_secs(10),
+        held.reached(),
+    ));
+    let mut sync_result = None;
+    let mut paused = false;
+    tokio::select! {
+        result = &mut syncing => sync_result = Some(result),
+        reached = &mut reached => {
+            reached.expect("the sync to reach its receive");
+            paused = true;
+        }
+    }
+    assert!(paused, "the sync ended before its receive: {sync_result:?}");
+
+    drop(reached);
+    pair.alice.save().await.unwrap();
+    let lifted = |changes: &[(u64, Change)]| {
+        changes
+            .iter()
+            .filter(|(_, change)| *change == Change::BanLifted(key.clone()))
+            .count()
+    };
+    let seen = pair.alice.changes_since(before).unwrap();
+    assert_eq!(lifted(&seen), 1, "the lift reached the feed: {seen:?}");
+
+    held.release();
+    let result = syncing.await;
+    assert!(matches!(result, Err(SyncError::Agent(_))), "{result:?}");
+    assert!(!pair.alice.state().bans.contains_key(&key), "record lifted");
+
+    // The next sync succeeds (the trigger may be refused as a message
+    // from a client the ban removed, which is a problem, not a failed
+    // sync) and makes no second lift.
+    pair.alice.sync().await.unwrap();
+    assert_eq!(
+        lifted(&pair.alice.changes_since(before).unwrap()),
+        1,
+        "no duplicate BanLifted"
+    );
 }

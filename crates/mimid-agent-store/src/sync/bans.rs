@@ -18,7 +18,10 @@
 //!
 //! A ban whose `expires_at` has passed is lifted (draft-atwood-jmap-chat-00
 //! §ChatBan: "the server MUST lift it"): the user is unbanned in the room
-//! if the room still holds them banned, and the record is removed.
+//! if the room still holds them banned, and the record is removed. The
+//! lift is recorded in the feed as it is made, before the sync's
+//! fallible receive, so a failed receive cannot lose it (bead
+//! mimid-hehk.24).
 //!
 //! # Limitations
 //!
@@ -183,13 +186,11 @@ impl Store {
     }
 
     /// Lifts every ban whose `expires_at` has passed; one that cannot be
-    /// lifted is reported in `problems` and kept.
-    pub(crate) async fn expire_bans(
-        &self,
-        agent: &mut Agent,
-        changes: &mut Vec<Change>,
-        problems: &mut Vec<String>,
-    ) {
+    /// lifted is reported in `problems` and kept. Each lift is recorded
+    /// in the feed as it is made, before the caller's fallible receive
+    /// (bead mimid-hehk.24): the record is gone, and no later sync would
+    /// make the change again.
+    pub(crate) async fn expire_bans(&self, agent: &mut Agent, problems: &mut Vec<String>) {
         let now = crate::retry::now_secs();
         let expired: Vec<Ban> = self
             .state()
@@ -204,7 +205,7 @@ impl Store {
                 continue;
             }
             self.state().bans.remove(&ban.key);
-            changes.push(Change::BanLifted(ban.key));
+            self.record([Change::BanLifted(ban.key)]);
         }
     }
 

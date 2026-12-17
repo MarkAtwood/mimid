@@ -401,8 +401,9 @@ impl Store {
             changes: Vec::new(),
         };
         let changes = &mut unrecorded.changes;
-        self.expire_bans(&mut agent, changes, &mut report.problems)
-            .await;
+        // expire_bans records each lift as it makes it, so the feed has
+        // it before receive can fail (bead mimid-hehk.24).
+        self.expire_bans(&mut agent, &mut report.problems).await;
         for _ in 0..2 {
             // Phase 1, under the agent: what the agent delivered, and the
             // tombstone generation as it is now (invariant I6).
