@@ -776,6 +776,54 @@ async fn a_second_client_fetches_the_group_info() {
     }
 }
 
+/// A Chat id is the caller's own Chat or it is `notFound`: carol naming
+/// alice's Chat must not set its accepted record or move alice's Chat
+/// state (bead mimid-hehk.243; AGENTS.md: each check has a test showing
+/// a wrong identity is rejected).
+#[tokio::test]
+async fn another_accounts_chat_id_does_not_take_the_accepted_record() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { chat_id }) =
+        f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    let carol = f.carol().await;
+    let mut carol_live = Live::open(&f.base, &carol.expose_secret()).await;
+    let (state, list) = chats(&mut live).await;
+    let before = list
+        .iter()
+        .find(|chat| chat.chat_id == chat_id)
+        .unwrap()
+        .clone();
+    assert!(!before.accepted, "{before:?}");
+
+    let refused = carol_live
+        .refused(Op::SetChatAccepted {
+            chat_id: chat_id.clone(),
+            accepted: true,
+        })
+        .await;
+    assert_eq!(refused.code, "notFound", "{refused:?}");
+
+    // Alice's Chat is as it was: no accepted record, and no Chat state
+    // moved by a write that should not have happened.
+    let (after_state, list) = chats(&mut live).await;
+    assert_eq!(after_state, state);
+    let after = list.iter().find(|chat| chat.chat_id == chat_id).unwrap();
+    assert_eq!(after, &before);
+    let written: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_private_metadata WHERE chat_id = ?")
+            .bind(&chat_id)
+            .fetch_one(&f.db)
+            .await
+            .unwrap();
+    assert_eq!(written, 0);
+}
+
 /// docs/design/binary-live-stream.md §7, the Chat bullet (bead
 /// mimid-1wgh.177.1.40.4): a Chat created, the name of a room the
 /// provider hosts changed, the Chat's accepted record set, and the Chat

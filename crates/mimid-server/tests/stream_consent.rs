@@ -36,7 +36,7 @@ use mimid_server::follower::key_packages::KeyPackages;
 use mimid_server::follower::relay::{LocalUser, Relay};
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
-use mimid_server::store::{BearerToken, Store};
+use mimid_server::store::{BearerToken, ConsentPatch, Store};
 use mimid_server::stream::{self, StreamOptions};
 
 use key_packages::{
@@ -308,6 +308,81 @@ async fn a_request_and_a_decision_reach_the_other_local_user() {
         f.fetch_bob().await,
         KeyMaterialUserCode::NoConsentForThisRoom
     );
+}
+
+/// A consent id is the caller's own record or it is `notFound`: bob
+/// naming alice's id must not change her record or either account's
+/// state (bead mimid-hehk.243; AGENTS.md: each check has a test showing
+/// a wrong identity is rejected).
+#[tokio::test]
+async fn another_accounts_consent_id_is_not_found_and_changes_nothing() {
+    let f = fixture().await;
+    let alice_record = f.created(&f.alice, create(ALICE, BOB)).await;
+    let alice_records = f.records(&f.alice).await;
+    let alice_state = f.store.consent_state(ALICE).await.unwrap();
+    let bob_records = f.records(&f.bob).await;
+    let bob_state = f.store.consent_state(BOB).await.unwrap();
+    let id = &alice_record.consent_id;
+    assert_eq!(alice_records.len(), 1);
+    assert_eq!(&alice_records[0].consent_id, id);
+
+    let update = f
+        .refused(
+            &f.bob,
+            Op::UpdateConsent {
+                consent_id: id.clone(),
+                requested: Some(false),
+                decision: None,
+            },
+        )
+        .await;
+    assert_eq!(update.code, "notFound", "{update:?}");
+    let destroy = f
+        .refused(
+            &f.bob,
+            Op::DestroyConsent {
+                consent_id: id.clone(),
+            },
+        )
+        .await;
+    assert_eq!(destroy.code, "notFound", "{destroy:?}");
+
+    // Alice's record and both accounts' states are exactly as they were.
+    assert_eq!(f.records(&f.alice).await, alice_records);
+    assert_eq!(f.store.consent_state(ALICE).await.unwrap(), alice_state);
+    assert_eq!(f.records(&f.bob).await, bob_records);
+    assert_eq!(f.store.consent_state(BOB).await.unwrap(), bob_state);
+}
+
+/// The store's reads and writes of a consent id are scoped to its owner
+/// too: the stream operations check the same condition again in their
+/// queries, and `destroy` is not reached through the read's check.
+#[tokio::test]
+async fn store_consent_lookups_and_writes_are_scoped_to_the_owner() {
+    let f = fixture().await;
+    let alice_record = f.created(&f.alice, create(ALICE, BOB)).await;
+    let alice_records = f.records(&f.alice).await;
+    let alice_state = f.store.consent_state(ALICE).await.unwrap();
+    let id = &alice_record.consent_id;
+    let patch = ConsentPatch {
+        requested: Some(false),
+        decision: None,
+    };
+
+    assert!(f.store.consent_record(BOB, id).await.unwrap().is_none());
+    assert!(
+        f.store
+            .patch_consent_record(BOB, id, patch, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!f.store.destroy_consent_record(BOB, id, 2).await.unwrap());
+
+    // The owner's record is untouched and still readable.
+    assert_eq!(f.records(&f.alice).await, alice_records);
+    assert_eq!(f.store.consent_state(ALICE).await.unwrap(), alice_state);
+    assert!(f.store.consent_record(ALICE, id).await.unwrap().is_some());
 }
 
 #[tokio::test]
