@@ -320,6 +320,9 @@ pub mod testing {
     static INPUT_FRAMES: AtomicUsize = AtomicUsize::new(0);
     static FINISHED_REQUESTS: AtomicUsize = AtomicUsize::new(0);
     static CHANGED: Notify = Notify::const_new();
+    static HOLD_WRITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static RELEASE_WRITES: Notify = Notify::const_new();
+    static WRITERS_WAITING: AtomicUsize = AtomicUsize::new(0);
 
     /// [`super::MAX_REQUEST_TASKS`].
     pub const MAX_REQUEST_TASKS: usize = super::MAX_REQUEST_TASKS;
@@ -391,6 +394,7 @@ pub mod testing {
     impl Sending {
         pub(crate) fn new() -> Self {
             SENDING_TASKS.fetch_add(1, Ordering::SeqCst);
+            changed_now();
             Self
         }
     }
@@ -402,12 +406,53 @@ pub mod testing {
         }
     }
 
+    /// Holds the writer before its next frame, so a test can fill the
+    /// queue exactly (bead mimid-hehk.108).
+    pub fn hold_writes() {
+        HOLD_WRITES.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets a held writer write again.
+    pub fn release_writes() {
+        HOLD_WRITES.store(false, Ordering::SeqCst);
+        RELEASE_WRITES.notify_waiters();
+    }
+
+    /// How many writers wait for [`release_writes`].
+    #[must_use]
+    pub fn writers_waiting() -> usize {
+        WRITERS_WAITING.load(Ordering::SeqCst)
+    }
+
+    /// Waits while [`hold_writes`] is set.
+    pub(crate) async fn before_write() {
+        if !HOLD_WRITES.load(Ordering::SeqCst) {
+            return;
+        }
+        WRITERS_WAITING.fetch_add(1, Ordering::SeqCst);
+        changed_now();
+        while HOLD_WRITES.load(Ordering::SeqCst) {
+            let released = RELEASE_WRITES.notified();
+            tokio::pin!(released);
+            // Register before the last check, so a release between it and
+            // the wait is not lost.
+            released.as_mut().enable();
+            if !HOLD_WRITES.load(Ordering::SeqCst) {
+                break;
+            }
+            released.await;
+        }
+        WRITERS_WAITING.fetch_sub(1, Ordering::SeqCst);
+        changed_now();
+    }
+
     /// The octets of one answer, from its task's send until its write.
     pub(crate) struct AnswerBytes(usize);
 
     impl AnswerBytes {
         pub(crate) fn new(bytes: usize) -> Self {
             QUEUED_ANSWER_BYTES.fetch_add(bytes, Ordering::SeqCst);
+            changed_now();
             Self(bytes)
         }
     }

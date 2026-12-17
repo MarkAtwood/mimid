@@ -256,8 +256,20 @@ async fn send(tx: &mpsc::Sender<OutMessage>, message: AgentMessage) {
     let _ = tx.send(out_message(message)).await;
 }
 
-/// Writes one message; `false` once the peer is gone.
+/// `stop` raised, or never while there is no signal to wait on.
+async fn stop_or_never(stop: &mut Option<watch::Receiver<bool>>) {
+    match stop {
+        Some(stop) => stopped(stop).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Writes one message; `false` once the peer is gone. A `test-flow`
+/// build can hold the writer before it (bead mimid-hehk.108).
 async fn write_frame(output: &mut Output, message: AgentMessage) -> bool {
+    #[cfg(feature = "test-flow")]
+    super::testing::before_write().await;
+
     match message.to_frame() {
         Ok(frame) => output.write(frame).await,
         Err(error) => {
@@ -496,6 +508,11 @@ pub(crate) async fn admit(
         }
     };
     let mut held = None;
+    // Set once the hello has passed: the writer is ended at the user's
+    // stop as well as the daemon's, so a front end that does not read
+    // does not keep its instance and connection place after
+    // `users disable` (bead mimid-hehk.108).
+    let mut user_stopped_for_writer = None;
     match unauthenticated {
         None => {
             refused(peer, "too-many-unauthenticated");
@@ -532,6 +549,8 @@ pub(crate) async fn admit(
                 // runs on past the connection does not wait to write to
                 // a front end that is gone.
                 let (closed, closed_rx) = watch::channel(false);
+                let user_stopped = place.closing();
+                user_stopped_for_writer = Some(user_stopped.clone());
                 serve(
                     input,
                     Ctx::new(
@@ -544,9 +563,11 @@ pub(crate) async fn admit(
                         peer.source(),
                         version,
                         closed_rx,
+                        stop.clone(),
+                        user_stopped.clone(),
                     ),
                     stop.clone(),
-                    place.closing(),
+                    user_stopped,
                 )
                 .await;
                 let _ = closed.send(true);
@@ -565,12 +586,17 @@ pub(crate) async fn admit(
     // ends the writer, not the channel closing.
     let _ = done.send(());
     drop(tx);
-    // Unless the daemon is stopping: a front end that no longer reads
-    // would hold its writer, and the daemon's shutdown, for ever.
+    // Unless the daemon or the user is stopping: a front end that no
+    // longer reads would hold its writer, and the daemon's shutdown or
+    // the connection's cleanup, for ever.
     let mut writer = writer;
     let output = tokio::select! {
         written = &mut writer => written.ok(),
         () = stopped(&mut stop) => {
+            writer.abort();
+            None
+        }
+        () = stop_or_never(&mut user_stopped_for_writer) => {
             writer.abort();
             None
         }

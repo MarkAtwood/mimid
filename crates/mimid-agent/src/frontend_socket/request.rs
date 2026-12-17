@@ -54,6 +54,7 @@ use mimid_frontend::{
 use tokio::sync::{broadcast, mpsc, watch};
 
 use super::{OutMessage, Shared, out_message};
+use crate::http::stopped;
 
 /// Octets of a frame that are not its records or messages: the frame's
 /// own map, `t`, `id` and the array's head, with room to spare. INVENTED,
@@ -208,6 +209,12 @@ pub(super) struct Ctx {
     /// running on past it does not wait to write to a front end that is
     /// gone.
     closed: watch::Receiver<bool>,
+    /// The daemon's stop, and the user's connection place closing: a send
+    /// of a control frame or of a request's answer waits for a place in
+    /// the writer's queue, and must not outlast either (bead
+    /// mimid-hehk.108).
+    stop: watch::Receiver<bool>,
+    user_stopped: watch::Receiver<bool>,
     /// The ids of the requests not yet answered.
     pub(super) outstanding: Mutex<HashSet<u64>>,
     /// The credentials this connection was told of: the hello's, those
@@ -240,6 +247,8 @@ impl Ctx {
         source: IpAddr,
         version: u64,
         closed: watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
+        user_stopped: watch::Receiver<bool>,
     ) -> Self {
         let boot = store.boot();
         let seen = BTreeSet::from([login.id]);
@@ -255,6 +264,8 @@ impl Ctx {
             version,
             boot,
             closed,
+            stop,
+            user_stopped,
             outstanding: Mutex::default(),
             seen: Mutex::new(seen),
             subscribed: AtomicBool::new(false),
@@ -266,13 +277,21 @@ impl Ctx {
     pub(super) async fn send(&self, message: AgentMessage) {
         // A closed channel means the writer is gone with the connection.
         // So does the connection's own end, which a store action running
-        // on past it must not wait for (bead mimid-hehk.241).
+        // on past it must not wait for (bead mimid-hehk.241). The daemon's
+        // stop and the user's connection place closing are ends too: a
+        // front end that does not read fills the writer's queue, and a
+        // send waiting for a place in it must not keep the serve loop
+        // from reaching its cleanup (bead mimid-hehk.108).
         #[cfg(feature = "test-flow")]
         let _sending = super::testing::Sending::new();
         let mut closed = self.closed.clone();
+        let mut stop = self.stop.clone();
+        let mut user_stopped = self.user_stopped.clone();
         tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => {}
+            _ = stopped(&mut stop) => {}
+            _ = stopped(&mut user_stopped) => {}
             _ = self.tx.send(out_message(message)) => {}
         }
     }
