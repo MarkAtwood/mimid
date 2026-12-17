@@ -150,17 +150,17 @@ fn read_receivers<R: Read>(bytes: &mut R) -> Result<Vec<KeyForExternalReceiver>,
 /// } SemiPrivateMessage;
 /// ~~~
 ///
-/// `content_type` is never `application`: §3.1 says the content is a
-/// Proposal or a Commit, and an application message has no reason to be
-/// readable by a non-member. Decoding refuses `application` for that
-/// reason, which is stricter than the presentation language alone.
+/// A decoded message's `content_type` is never `application`: §3.1 says the
+/// content is a Proposal or a Commit, and an application message has no
+/// reason to be readable by a non-member. Decoding refuses `application`
+/// for that reason, which is stricter than the presentation language alone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SemiPrivateMessage {
     /// The group this message belongs to.
     pub group_id: VLBytes,
     /// The epoch it was sent in.
     pub epoch: u64,
-    /// `proposal` or `commit`; never `application`.
+    /// In a decoded message, `proposal` or `commit`; never `application`.
     pub content_type: ContentType,
     /// Data authenticated but not encrypted.
     pub authenticated_data: VLBytes,
@@ -243,8 +243,10 @@ impl SemiPrivateMessage {
     ///
     /// openmls accepts any `ContentType` and rejects the application
     /// case in `validate`, keeping draft semantics out of its codec.
-    /// mimid refuses it while decoding, so no caller of this type can
-    /// hold one. The external-receiver cap is mimid's own
+    /// mimid calls `validate` while decoding, so no value returned by
+    /// [`SemiPrivateMessage::decode`] carries an application message. The
+    /// public `content_type` field still lets a caller construct one
+    /// directly. The external-receiver cap is mimid's own
     /// ([`MAX_EXTERNAL_RECEIVERS`], INVENTED).
     fn from_openmls(frame: OpenMlsFrame) -> Result<Self, tls_codec::Error> {
         frame.validate().map_err(|_| {

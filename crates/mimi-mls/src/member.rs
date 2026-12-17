@@ -158,11 +158,11 @@
 //!   way makes the call fail, and nothing is written; it is not tried with
 //!   a guess. It sends nothing: a leave stays the plain Remove proposals
 //!   of protocol-07 §3.5, not the SelfRemove of mls-extensions-11 §6.3.
-//! - The out-of-sync mark is not stored: the OpenMLS SQLite storage gives
-//!   this crate no access to its database connection. The caller persists
-//!   it and restores it with [`Member::restore_out_of_sync`] after
-//!   [`Member::load`]; a member loaded without that is not marked (decision
-//!   mimid-1wgh.4.61).
+//! - mimid does not store the out-of-sync mark. The caller persists it, and
+//!   can use [`crate::Store::connection`] to write it in the same transaction
+//!   as OpenMLS's writes, then restores it with
+//!   [`Member::restore_out_of_sync`] after [`Member::load`]; a member loaded
+//!   without that is not marked (decision mimid-1wgh.4.61).
 //! - A Commit whose membership tag (RFC 9420 §6.2) fails does not mark the
 //!   member, because the tag is checked before the signature. The hub
 //!   cannot check membership tags, so it may accept such a Commit. Nor does
@@ -1774,7 +1774,8 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberError::InvalidKeyPackage`] if a KeyPackage is
+    /// Returns [`MemberError::WrongIdentity`] if `identity` does not own this
+    /// member's leaf, [`MemberError::InvalidKeyPackage`] if a KeyPackage is
     /// malformed or invalid, [`MemberError::InvalidAppDataUpdate`] or
     /// [`MemberError::AppDataRejected`] if the AppDataUpdate proposals are
     /// invalid, [`MemberError::MissingSafeAadComponent`] or
@@ -1783,7 +1784,11 @@ impl Member {
     /// [`MemberError::ComponentNotListed`] if the new GroupContext holds
     /// state for a component its `app_components` list does not name,
     /// [`MemberError::InvalidComponentsList`] if the new GroupContext's
-    /// `safe_aad` or `app_components` data is malformed, and
+    /// `safe_aad` or `app_components` data is malformed,
+    /// [`MemberError::X509`] if a new or updated leaf's `x509` credential
+    /// does not decode or is not bound to its key, or a credential change
+    /// violates RFC 9420 §5.3.1, [`MemberError::DidWebvh`] if the
+    /// `did_webvh` rules refuse a leaf, the Commit or its record,
     /// [`MemberError::Commit`] if OpenMLS cannot build the Commit or a
     /// Commit of this member's is pending, and
     /// [`MemberError::OutOfSync`] if the member is out of sync. The group
@@ -2520,12 +2525,18 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberError::Decode`] or [`MemberError::UnexpectedMessage`]
-    /// for input that is not a group message, [`MemberError::Process`] if MLS
-    /// validation or decryption fails or a required SafeAAD is malformed,
-    /// [`MemberError::TrailingAad`] if bytes
-    /// follow the SafeAAD struct, [`MemberError::InvalidAppDataUpdate`] or
+    /// Returns [`MemberError::WrongIdentity`] if `identity` does not own this
+    /// member's leaf, [`MemberError::Decode`] or
+    /// [`MemberError::UnexpectedMessage`] for input that is not a group
+    /// message, [`MemberError::Process`] if MLS validation or decryption
+    /// fails or a required SafeAAD is malformed,
+    /// [`MemberError::TrailingAad`] if bytes follow the SafeAAD struct,
+    /// [`MemberError::InvalidAppDataUpdate`] or
     /// [`MemberError::AppDataRejected`] for invalid AppDataUpdate proposals,
+    /// [`MemberError::X509`] if a new or updated leaf's `x509` credential
+    /// does not decode or is not bound to its key, or the change fails the
+    /// `x509` successor rules (RFC 9420 §5.3.1), [`MemberError::DidWebvh`]
+    /// if a proposal or Commit fails the `did_webvh` rules,
     /// [`MemberError::MissingSafeAadComponent`],
     /// [`MemberError::MissingAppComponent`],
     /// [`MemberError::ComponentNotListed`] or
@@ -2731,7 +2742,8 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberError::SafeAadNotEnabled`] or
+    /// Returns [`MemberError::WrongIdentity`] if `identity` does not own this
+    /// member's leaf, [`MemberError::SafeAadNotEnabled`] or
     /// [`MemberError::InvalidSafeAad`] for unusable `safe_aad`, and
     /// [`MemberError::Send`] if OpenMLS refuses, for example while a
     /// proposal or Commit is pending, and [`MemberError::OutOfSync`] if the
@@ -3115,10 +3127,12 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberError::Export`] if the export fails: after this
-    /// member was removed, if this component's secret for the epoch was
-    /// already consumed, or if the group has no Exporter Tree because it
-    /// does not carry the extension.
+    /// Returns [`MemberError::WrongIdentity`] if `identity` does not own this
+    /// member's leaf, [`MemberError::SecretConsumed`] if this component's
+    /// secret for the epoch was already consumed, and
+    /// [`MemberError::Export`] for any other export failure, for example
+    /// after this member was removed or if the group has no Exporter Tree
+    /// because it does not carry the extension.
     pub fn safe_export_secret(
         &mut self,
         identity: &Identity,

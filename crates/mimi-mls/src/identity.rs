@@ -144,10 +144,10 @@ pub struct CredentialSnapshot {
 /// public key, under a field name no OpenMLS key type serializes to.
 ///
 /// ponytail: the extras live in OpenMLS's signature-key storage under this
-/// distinct key, because the OpenMLS SQLite provider owns the database's
-/// only connection. Ceiling: it relies on that storage keeping any
-/// serialized key. Upgrade path: a mimi-mls table once [`Store`] can reach
-/// its connection.
+/// distinct key. [`Store`] now owns the connection, so this is no longer
+/// forced. Ceiling: it relies on that storage keeping any serialized key.
+/// Upgrade path: a mimi-mls table through [`Store::connection`], in the
+/// caller's transaction with OpenMLS's writes.
 #[derive(serde::Serialize)]
 struct ExtraComponentsKey<'a> {
     mimid_extra_components_of: &'a [u8],
