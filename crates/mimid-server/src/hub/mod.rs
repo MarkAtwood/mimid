@@ -664,8 +664,8 @@ impl Hub {
     ///
     /// [`HubError::NotImplemented`] without a peer map,
     /// [`HubError::AssetRefused`] if the request or URL is refused,
-    /// [`HubError::AssetFetch`] or [`HubError::AssetTooLarge`] if the fetch
-    /// fails.
+    /// [`HubError::AssetFetch`], [`HubError::AssetStatus`] or
+    /// [`HubError::AssetTooLarge`] if the fetch fails.
     pub async fn proxy_download(
         &self,
         from: &Domain,
@@ -1854,9 +1854,14 @@ pub enum HubError {
     /// §5.10.2).
     #[error("proxyDownload refused")]
     AssetRefused(#[source] assets::AssetRefusal),
-    /// The asset provider failed or answered other than `2xx`.
+    /// The asset provider failed or answered with an HTTP error
+    /// (`4xx` or `5xx`).
     #[error("the asset provider failed")]
     AssetFetch(#[source] reqwest::Error),
+    /// The asset provider answered a redirect, which is not followed
+    /// ([`assets::client_builder`]), or another non-success status.
+    #[error("the asset provider answered {0}")]
+    AssetStatus(u16),
     /// The asset is larger than [`assets::MAX_ASSET_LEN`].
     #[error("the asset is too large")]
     AssetTooLarge,

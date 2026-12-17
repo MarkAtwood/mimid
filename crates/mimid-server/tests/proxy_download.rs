@@ -15,6 +15,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -37,8 +38,10 @@ fn b_example() -> Domain {
 }
 
 /// An HTTPS asset server for assets.b.example on loopback: `/a/1` is the
-/// asset, `/missing` answers 404.
-async fn asset_server() -> SocketAddr {
+/// asset, `/missing` answers 404, and `/redirect` answers 302 to
+/// `/redirect-target`, whose request count is returned. `/a/1` and
+/// `/missing` are the only direct asset paths the tests use.
+async fn asset_server() -> (SocketAddr, Arc<AtomicUsize>) {
     let config = tls::server_config(&TlsConfig {
         cert: format!("{FIXTURES}/assets.pem").into(),
         key: format!("{FIXTURES}/assets.key").into(),
@@ -46,26 +49,46 @@ async fn asset_server() -> SocketAddr {
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let location = format!("https://assets.b.example:{}/redirect-target", addr.port());
     let app = Router::new()
         .route(
             "/a/1",
             get(|| async { ([(header::CONTENT_TYPE, "image/png")], ASSET) }),
         )
-        .route("/missing", get(|| async { StatusCode::NOT_FOUND }));
+        .route("/missing", get(|| async { StatusCode::NOT_FOUND }))
+        .route(
+            "/redirect",
+            get(move || {
+                let location = location.clone();
+                async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }
+            }),
+        )
+        .route(
+            "/redirect-target",
+            get({
+                let target_hits = Arc::clone(&target_hits);
+                move || {
+                    let target_hits = Arc::clone(&target_hits);
+                    async move {
+                        target_hits.fetch_add(1, Ordering::SeqCst);
+                        "the redirect target"
+                    }
+                }
+            }),
+        );
     tokio::spawn(tls::serve(listener, config, app, std::future::pending()));
-    addr
+    (addr, target_hits)
 }
 
 /// The router of a.example's hub with b.example as its peer, fetching with
-/// a client that trusts the fixture CA and finds assets.b.example at
-/// `addr`.
+/// the shipped asset client ([`mimid_server::hub::assets::client_builder`])
+/// that trusts the fixture CA and finds assets.b.example at `addr`.
 async fn hub_router(addr: SocketAddr) -> (Router, tempfile::TempDir) {
     let ca = std::fs::read(format!("{FIXTURES}/ca.pem")).unwrap();
-    let client = reqwest::Client::builder()
-        .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
+    let roots = [reqwest::Certificate::from_pem(&ca).unwrap()];
+    let client = mimid_server::hub::assets::client_builder(&roots)
         .resolve("assets.b.example", addr)
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
         .build()
         .unwrap();
     hub_router_with(client).await
@@ -127,7 +150,7 @@ async fn get_asset(app: &Router, from: &str, url: &str) -> (StatusCode, Option<S
 
 #[tokio::test]
 async fn a_peer_gets_a_peer_hosted_asset_through_the_hub() {
-    let addr = asset_server().await;
+    let (addr, _) = asset_server().await;
     let (app, _dir) = hub_router(addr).await;
     let url = format!("https://assets.b.example:{}/a/1", addr.port());
     let (status, content_type, body) = get_asset(&app, "mimi@b.example", &url).await;
@@ -142,7 +165,7 @@ async fn a_peer_gets_a_peer_hosted_asset_through_the_hub() {
 /// layer without it (the fixture CA is in no system store).
 #[tokio::test]
 async fn the_asset_client_trusts_the_peer_roots() {
-    let addr = asset_server().await;
+    let (addr, _) = asset_server().await;
     let url = format!("https://assets.b.example:{}/a/1", addr.port());
     let tls: mimid_server::tls::PeerTlsConfig =
         toml::from_str(&format!("roots = [\"{FIXTURES}/ca.pem\"]")).unwrap();
@@ -163,9 +186,21 @@ async fn the_asset_client_trusts_the_peer_roots() {
     }
 }
 
+/// The hub's asset fetch follows no redirect: the peer's 302 is an asset
+/// provider failure, and the second endpoint is never asked.
+#[tokio::test]
+async fn an_asset_redirect_is_refused_with_bad_gateway() {
+    let (addr, target_hits) = asset_server().await;
+    let (app, _dir) = hub_router(addr).await;
+    let url = format!("https://assets.b.example:{}/redirect", addr.port());
+    let (status, _, _) = get_asset(&app, "mimi@b.example", &url).await;
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
 #[tokio::test]
 async fn the_hub_is_not_an_open_proxy() {
-    let addr = asset_server().await;
+    let (addr, _) = asset_server().await;
     let (app, _dir) = hub_router(addr).await;
     let port = addr.port();
     for (from, url, want) in [

@@ -321,7 +321,7 @@ fn hub_failed(error: &HubError) -> Refused {
     let (status, kind) = match error {
         HubError::AssetRefused(_) => (StatusCode::FORBIDDEN, "asset-refused"),
         HubError::NoSuchAsset => (StatusCode::NOT_FOUND, "no-such-asset"),
-        HubError::AssetFetch(_) | HubError::AssetTooLarge => {
+        HubError::AssetFetch(_) | HubError::AssetStatus(_) | HubError::AssetTooLarge => {
             (StatusCode::BAD_GATEWAY, "asset-provider-failed")
         }
         HubError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),

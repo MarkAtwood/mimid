@@ -1777,7 +1777,15 @@ fn truncate(text: &str, max: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::Router;
+    use axum::http::{HeaderMap, header};
+    use axum::routing::{any, get};
+
     use super::*;
+    use crate::httpsig::SigningKey;
+    use crate::provider_auth::RequestSigner;
 
     #[test]
     fn host_carries_the_port_only_for_the_peers_own_authority() {
@@ -1801,6 +1809,95 @@ mod tests {
         assert_eq!(host("https://b.example:443/x"), "b.example");
         assert_eq!(host("http://127.0.0.1:41234/x"), "b.example");
         assert_eq!(host("not a url"), "b.example");
+    }
+
+    /// The signed request `with_tls` sends follows no redirect: the peer's
+    /// 302 is the answer, and the signed body is not carried to the other
+    /// authority it names.
+    #[tokio::test]
+    async fn a_signed_request_does_not_follow_a_redirect() {
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target = Router::new().fallback(any({
+            let target_hit = Arc::clone(&target_hit);
+            move || {
+                let target_hit = Arc::clone(&target_hit);
+                async move {
+                    target_hit.store(true, Ordering::SeqCst);
+                    StatusCode::ACCEPTED
+                }
+            }
+        }));
+        tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
+
+        let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let location = format!("http://127.0.0.1:{}/stolen", target_addr.port());
+        let directory = format!(
+            r#"{{"requestConsent":"http://127.0.0.1:{}/requestConsent/{{targetDomain}}"}}"#,
+            peer_addr.port()
+        );
+        let signed = Arc::new(AtomicBool::new(false));
+        let peer_app = Router::new()
+            .route(
+                crate::directory::DIRECTORY_PATH,
+                get({
+                    let directory = directory.clone();
+                    move || {
+                        let directory = directory.clone();
+                        async move { directory }
+                    }
+                }),
+            )
+            .route(
+                "/requestConsent/b.example",
+                any({
+                    let signed = Arc::clone(&signed);
+                    let location = location.clone();
+                    move |headers: HeaderMap| {
+                        let signed = Arc::clone(&signed);
+                        let location = location.clone();
+                        async move {
+                            signed.store(
+                                headers.contains_key(crate::httpsig::SIGNATURE),
+                                Ordering::SeqCst,
+                            );
+                            (StatusCode::FOUND, [(header::LOCATION, location)])
+                        }
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(peer_listener, peer_app).await.unwrap();
+        });
+
+        let peer = Domain::try_from("b.example".to_owned()).unwrap();
+        let peers = BTreeMap::from([(
+            peer.clone(),
+            BaseUrl::try_from(format!("http://127.0.0.1:{}", peer_addr.port())).unwrap(),
+        )]);
+        let client = PeerClient::with_tls(
+            &Domain::try_from("a.example".to_owned()).unwrap(),
+            peers,
+            &crate::tls::PeerTlsConfig::default(),
+        )
+        .unwrap()
+        .with_signer(Arc::new(RequestSigner::new(
+            SigningKey::from_seed(&[0x51; 32]),
+            "a1".to_owned(),
+        )));
+
+        let result = client.request_consent(&peer, b"signed body".to_vec()).await;
+        assert!(signed.load(Ordering::SeqCst), "the request was not signed");
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "the redirect target was requested"
+        );
+        assert!(
+            matches!(result, Err(PeerError::Rejected { status: 302, .. })),
+            "{result:?}"
+        );
     }
 
     /// `UpdateRoomResponse` notAllowed (protocol-07 §5.3), hand-encoded:

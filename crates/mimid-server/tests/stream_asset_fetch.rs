@@ -345,11 +345,9 @@ async fn asset_server() -> SocketAddr {
 async fn the_hub_fetches_a_peer_hosted_asset_for_its_own_member() {
     let addr = asset_server().await;
     let ca = std::fs::read(format!("{FIXTURES}/ca.pem")).unwrap();
-    let client = reqwest::Client::builder()
-        .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
+    let roots = [reqwest::Certificate::from_pem(&ca).unwrap()];
+    let client = mimid_server::hub::assets::client_builder(&roots)
         .resolve("assets.b.example", addr)
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
         .build()
         .unwrap();
     let a = start(

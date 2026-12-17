@@ -972,7 +972,7 @@ fn respond(result: Result<Vec<u8>, HubError>) -> Response {
         // The asset provider, not this hub, failed: the request is
         // refused with 502 and logged at DEBUG, since a peer can ask for
         // any URL under its own domain (bounded by the peer map).
-        HubError::AssetFetch(_) | HubError::AssetTooLarge => {
+        HubError::AssetFetch(_) | HubError::AssetStatus(_) | HubError::AssetTooLarge => {
             (StatusCode::BAD_GATEWAY, "asset-provider-failed")
         }
         // Bead mimid-1wgh.52.2.

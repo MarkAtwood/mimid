@@ -169,19 +169,25 @@ fn client() -> Result<&'static reqwest::Client, HubError> {
 /// # Errors
 ///
 /// [`HubError::AssetFetch`] if the request fails or the asset provider
-/// answers other than `2xx`, [`HubError::AssetTooLarge`] if the body
+/// answers with an HTTP error, [`HubError::AssetStatus`] for a redirect
+/// (which is not followed), and [`HubError::AssetTooLarge`] if the body
 /// exceeds [`MAX_ASSET_LEN`].
 pub async fn fetch(client: Option<&reqwest::Client>, url: reqwest::Url) -> Result<Asset, HubError> {
     let client = match client {
         Some(client) => client,
         None => self::client()?,
     };
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(HubError::AssetFetch)?;
+    let response = client.get(url).send().await.map_err(HubError::AssetFetch)?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        return Err(match response.error_for_status() {
+            // reqwest reports 4xx and 5xx: keep its error, as before.
+            Err(error) => HubError::AssetFetch(error),
+            // A redirect the client did not follow; reqwest leaves a 1xx as
+            // the final response too.
+            Ok(_) => HubError::AssetStatus(status),
+        });
+    }
     if response
         .content_length()
         .is_some_and(|len| len > MAX_ASSET_LEN as u64)
@@ -207,8 +213,56 @@ pub async fn fetch(client: Option<&reqwest::Client>, url: reqwest::Url) -> Resul
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{StatusCode, header};
+    use axum::routing::get;
 
     use super::*;
+
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+
+    /// The fixture CA, trusted by the test asset client as `[peer_tls]
+    /// roots` is in the binary (bead mimid-9ebz).
+    fn ca() -> reqwest::Certificate {
+        reqwest::Certificate::from_pem(&std::fs::read(format!("{FIXTURES}/ca.pem")).unwrap())
+            .unwrap()
+    }
+
+    /// The shipped asset client ([`client_builder`]), finding
+    /// `assets.b.example` at `addr`.
+    fn client(addr: std::net::SocketAddr) -> reqwest::Client {
+        client_builder(&[ca()])
+            .resolve("assets.b.example", addr)
+            .build()
+            .unwrap()
+    }
+
+    fn server_config() -> Arc<rustls::ServerConfig> {
+        crate::tls::server_config(&crate::tls::TlsConfig {
+            cert: format!("{FIXTURES}/assets.pem").into(),
+            key: format!("{FIXTURES}/assets.key").into(),
+        })
+        .unwrap()
+    }
+
+    async fn bind() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    }
+
+    fn serve(listener: tokio::net::TcpListener, config: Arc<rustls::ServerConfig>, app: Router) {
+        tokio::spawn(crate::tls::serve(
+            listener,
+            config,
+            app,
+            std::future::pending(),
+        ));
+    }
 
     fn domain(name: &str) -> Domain {
         Domain::try_from(name.to_owned()).unwrap()
@@ -223,6 +277,111 @@ mod tests {
             )]),
         )
         .unwrap()
+    }
+
+    /// The shipped asset client follows no redirect: a `302` is a failed
+    /// fetch, not a new URL to check. The second endpoint must stay
+    /// untouched, and the hub maps the failure to `502 Bad Gateway` (the
+    /// route is exercised in `tests/proxy_download.rs`).
+    #[tokio::test]
+    async fn the_shipped_asset_client_refuses_a_redirect() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let (listener, addr) = bind().await;
+        let location = format!("https://assets.b.example:{}/target", addr.port());
+        let app = Router::new()
+            .route(
+                "/start",
+                get({
+                    let location = location.clone();
+                    move || {
+                        let location = location.clone();
+                        async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }
+                    }
+                }),
+            )
+            .route(
+                "/target",
+                get({
+                    let target_hits = Arc::clone(&target_hits);
+                    move || {
+                        let target_hits = Arc::clone(&target_hits);
+                        async move {
+                            target_hits.fetch_add(1, Ordering::SeqCst);
+                            "the redirect target"
+                        }
+                    }
+                }),
+            );
+        serve(listener, server_config(), app);
+
+        let url = reqwest::Url::parse(&format!("https://assets.b.example:{}/start", addr.port()))
+            .unwrap();
+        let fetched = fetch(Some(&client(addr)), url).await;
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(fetched, Err(HubError::AssetStatus(302))),
+            "{fetched:?}"
+        );
+    }
+
+    /// A declared length over [`MAX_ASSET_LEN`] is refused before any body
+    /// is read.
+    #[tokio::test]
+    async fn the_asset_limit_refuses_a_long_content_length() {
+        let app = Router::new().route(
+            "/large",
+            get(|| async {
+                // The declared length and the body are both over the
+                // limit; fetch refuses on the header, before reading it.
+                let body = vec![0_u8; MAX_ASSET_LEN + 1];
+                (
+                    [(
+                        header::CONTENT_LENGTH,
+                        (MAX_ASSET_LEN as u64 + 1).to_string(),
+                    )],
+                    Body::from(body),
+                )
+            }),
+        );
+        let (listener, addr) = bind().await;
+        serve(listener, server_config(), app);
+
+        let url = reqwest::Url::parse(&format!("https://assets.b.example:{}/large", addr.port()))
+            .unwrap();
+        let fetched = fetch(Some(&client(addr)), url).await;
+        assert!(
+            matches!(fetched, Err(HubError::AssetTooLarge)),
+            "{fetched:?}"
+        );
+    }
+
+    /// With no `Content-Length`, the chunks are counted against
+    /// [`MAX_ASSET_LEN`] as they arrive. This uses HTTP/1.1 so the body is
+    /// on the wire chunked.
+    #[tokio::test]
+    async fn the_asset_limit_counts_a_chunked_body() {
+        let app = Router::new().route(
+            "/chunked",
+            get(|| async {
+                // 65 chunks of just over 1 MiB: 64 MiB plus a little.
+                let chunks =
+                    (0..65).map(|_| Ok::<_, std::io::Error>(vec![0_u8; MAX_ASSET_LEN / 64 + 1]));
+                Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        );
+        // `Body::from_stream` has no length; HTTP/1.1 frames it chunked.
+        let mut config = server_config();
+        Arc::get_mut(&mut config).unwrap().alpn_protocols = vec![b"http/1.1".to_vec()];
+        let (listener, addr) = bind().await;
+        serve(listener, config, app);
+
+        let url = reqwest::Url::parse(&format!("https://assets.b.example:{}/chunked", addr.port()))
+            .unwrap();
+        let fetched = fetch(Some(&client(addr)), url).await;
+        assert!(
+            matches!(fetched, Err(HubError::AssetTooLarge)),
+            "{fetched:?}"
+        );
     }
 
     #[test]
