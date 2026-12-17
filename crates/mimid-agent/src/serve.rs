@@ -20,6 +20,10 @@
 //! - a graceful close, for whatever reason, [`REQUEST_DEADLINE`] to
 //!   finish, after which the connection is dropped.
 //!
+//! At shutdown the accept loop stops and each connection gets that same
+//! grace, so a peer that sends part of a request head or body and then
+//! stops cannot hold the daemon's exit open (bead mimid-hehk.106).
+//!
 //! A connection that upgraded to a WebSocket is not held by this loop:
 //! hyper's connection future ends with the `101`, axum's upgrade callback
 //! owns the socket in its own task, and the HTTP idle timer goes with the
@@ -413,6 +417,29 @@ mod tests {
         )
         .await;
         assert!(!answer.is_empty(), "no HTTP/2 SETTINGS from the server");
+    }
+
+    /// At shutdown a connection with a partial request head gets the
+    /// same grace as any other, and is dropped when it ends: one
+    /// half-sent request cannot keep the daemon from exiting (bead
+    /// mimid-hehk.106).
+    #[tokio::test(start_paused = true)]
+    async fn stopping_drops_a_half_sent_request_at_the_grace_deadline() {
+        let (stop, stopping) = watch::channel(false);
+        let (client, server) = tokio::io::duplex(1024);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 12345));
+        let task = tokio::spawn(connection(server, peer, app(), stopping));
+        let mut client = client;
+        client.write_all(b"P").await.unwrap();
+        let started = tokio::time::Instant::now();
+        stop.send(true).unwrap();
+        assert_eq!(read_closed(&mut client, REQUEST_DEADLINE).await, "");
+        assert!(
+            started.elapsed() <= REQUEST_DEADLINE + Duration::from_secs(1),
+            "the half-sent request was held for {:?}",
+            started.elapsed()
+        );
+        task.await.unwrap();
     }
 
     /// A body whose frames keep arriving after the deadline is still

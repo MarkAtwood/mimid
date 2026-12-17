@@ -280,6 +280,11 @@ fn hangup_reloads(reloader: Option<Arc<dyn Reload>>) -> impl Future<Output = ()>
 /// If a handler cannot be installed, logs the failure and waits for the
 /// other signal only; if neither can be, never resolves, so the daemon
 /// keeps running rather than exiting at once.
+///
+/// Only the first signal is awaited. Tokio's process-wide handler stays
+/// installed after this future resolves, so a second SIGINT or SIGTERM
+/// while the daemon winds down is captured and does not end it; the
+/// listeners' bounded grace does (bead mimid-hehk.106).
 fn shutdown_signal() -> impl Future<Output = ()> {
     let install = |kind: SignalKind, name: &'static str| match signal(kind) {
         Ok(signal) => Some(signal),
