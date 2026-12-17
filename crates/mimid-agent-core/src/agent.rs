@@ -202,7 +202,7 @@ const SELF_ROOM_RETRY: crate::backoff::Backoff = crate::backoff::Backoff::new(
 );
 
 /// What [`Agent::open`] needs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentConfig {
     /// The mimid server's base URL; the live stream is at
     /// `<server_url>/mimid/live`.
@@ -235,6 +235,23 @@ pub struct AgentConfig {
     /// mimid-9ebz): for a server whose certificate a private CA issued.
     /// Empty, the default, trusts the Web PKI roots alone.
     pub server_roots: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    /// Everything but the live-stream bearer token, which is redacted
+    /// (AGENTS.md's "secrets never reach logs").
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("server_url", &self.server_url)
+            .field("token", &"<redacted>")
+            .field("user_uri", &self.user_uri)
+            .field("state_dir", &self.state_dir)
+            .field("full_tree_hubs", &self.full_tree_hubs)
+            .field("did_webvh", &self.did_webvh)
+            .field("world_access", &self.world_access)
+            .field("server_roots", &self.server_roots)
+            .finish()
+    }
 }
 
 /// How [`Agent::host_room`] makes a room.
@@ -11646,6 +11663,39 @@ fn random<const N: usize>() -> Result<[u8; N], AgentError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Oracle: AGENTS.md's "secrets never reach logs": an
+    /// [`AgentConfig`] can be formatted without its live-stream bearer
+    /// token, while the settings a reader needs stay visible.
+    #[test]
+    fn agent_config_debug_redacts_the_live_stream_token() {
+        let token = "live-stream-token-that-must-not-be-printed";
+        let config = AgentConfig {
+            server_url: "https://mimi.example".to_owned(),
+            token: token.to_owned(),
+            user_uri: "mimi://mimi.example/u/alice".to_owned(),
+            state_dir: PathBuf::from("/var/lib/mimid/alice"),
+            full_tree_hubs: vec!["hub.example".to_owned()],
+            did_webvh: DidWebvhConfig::default(),
+            world_access: Default::default(),
+            server_roots: vec![vec![1, 2, 3]],
+        };
+        let printed = format!("{config:?}");
+        assert!(!printed.contains(token), "{printed}");
+        assert!(printed.contains("token: \"<redacted>\""), "{printed}");
+        for field in [
+            "server_url",
+            "user_uri",
+            "state_dir",
+            "full_tree_hubs",
+            "did_webvh",
+            "world_access",
+            "server_roots",
+        ] {
+            assert!(printed.contains(field), "{field} is missing: {printed}");
+        }
+        assert!(printed.contains("mimi.example"), "{printed}");
+    }
 
     /// Regression test for bead mimid-hehk.90: the hub's acceptance of a
     /// Commit whose stored copy `Member::process` merged first is done,

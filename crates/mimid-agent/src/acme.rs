@@ -1156,6 +1156,8 @@ mod tests {
         let key_debug = format!("{:?}", pair.key_pem);
         let printed = format!("{pair:?}");
         assert!(!printed.contains(&key_debug), "{printed}");
+        assert!(printed.contains("chain_pem"), "{printed}");
+        assert!(printed.contains("key_pem: <redacted"), "{printed}");
         assert!(printed.contains("redacted"), "{printed}");
     }
 

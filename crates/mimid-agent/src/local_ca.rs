@@ -127,7 +127,7 @@ pub struct LocalCaSetting {
 }
 
 /// The PEM the TLS listeners need, and the CA for the setup page.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocalCa {
     /// The leaf certificate and the CA above it, PEM, leaf first.
     pub chain_pem: Vec<u8>,
@@ -137,6 +137,23 @@ pub struct LocalCa {
     pub ca_pem: Vec<u8>,
     /// The CA certificate alone, DER: what an iOS profile carries.
     pub ca_der: Vec<u8>,
+}
+
+impl std::fmt::Debug for LocalCa {
+    /// The certificates' lengths, and the leaf key's presence but never
+    /// its bytes: this type is secret-bearing (AGENTS.md's "secrets
+    /// never reach logs").
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalCa")
+            .field("chain_pem", &format_args!("{} bytes", self.chain_pem.len()))
+            .field(
+                "key_pem",
+                &format_args!("<redacted, {} bytes>", self.key_pem.len()),
+            )
+            .field("ca_pem", &format_args!("{} bytes", self.ca_pem.len()))
+            .field("ca_der", &format_args!("{} bytes", self.ca_der.len()))
+            .finish()
+    }
 }
 
 impl LocalCa {
@@ -837,6 +854,50 @@ pub(crate) fn make_ca_before_exclusions(names: &[String]) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Oracle: AGENTS.md's "secrets never reach logs": a [`LocalCa`]
+    /// can be formatted without its leaf private key, and the public
+    /// certificate material stays visible.
+    #[test]
+    fn local_ca_debug_redacts_the_leaf_key() {
+        let ca = LocalCa {
+            chain_pem: b"leaf and CA".to_vec(),
+            key_pem: b"the leaf's private key".to_vec(),
+            ca_pem: b"the CA".to_vec(),
+            ca_der: vec![1, 2, 3],
+        };
+        let key_debug = format!("{:?}", ca.key_pem);
+        let printed = format!("{ca:?}");
+        assert!(!printed.contains(&key_debug), "{printed}");
+        assert!(!printed.contains("the leaf's private key"), "{printed}");
+        assert!(printed.contains("key_pem: <redacted"), "{printed}");
+        for field in ["LocalCa", "chain_pem", "ca_pem", "ca_der"] {
+            assert!(printed.contains(field), "{field} is missing: {printed}");
+        }
+    }
+
+    /// Oracle: AGENTS.md's "secrets never reach logs": `Tls` derives
+    /// `Debug` over its `local_ca`, so its output reaches the CA without
+    /// the CA's leaf key.
+    #[tokio::test]
+    async fn tls_debug_redacts_the_local_ca_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let setting = crate::tls::TlsSetting {
+            source: crate::tls::TlsSource::LocalCa,
+            names: vec!["mimid.example".to_owned()],
+            files: None,
+            local_ca: None,
+            acme: None,
+        };
+        let tls = crate::tls::Tls::start(&setting, dir.path())
+            .await
+            .expect("TLS starts");
+        let key_debug = format!("{:?}", tls.local_ca().expect("a local CA").key_pem);
+        let printed = format!("{tls:?}");
+        assert!(printed.contains("local_ca: Some(LocalCa"), "{printed}");
+        assert!(printed.contains("key_pem: <redacted"), "{printed}");
+        assert!(!printed.contains(&key_debug), "{printed}");
+    }
 
     /// Verifies `chain_pem`'s leaf for `name` against `anchor_pem` as a
     /// client's path verifier does, so the test asks the same question a

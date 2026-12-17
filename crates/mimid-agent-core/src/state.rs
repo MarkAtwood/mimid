@@ -1130,7 +1130,7 @@ impl State {
 }
 
 /// Whose state [`StateDir::load_or_create`] opens.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) enum Whose<'a> {
     /// The database's one user ([`crate::users::single_user`]): the user
     /// URI's row is made on a fresh database with `live_token`, and a
@@ -1142,6 +1142,20 @@ pub(crate) enum Whose<'a> {
     /// The user of a row the caller has already had made or read, whose
     /// `user_uri` must be the one opened (bead mimid-vc8m.4).
     Tenant(&'a Tenant),
+}
+
+impl std::fmt::Debug for Whose<'_> {
+    /// The tenant, or the `Single` shape with its live-stream token
+    /// redacted (AGENTS.md's "secrets never reach logs").
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Single { .. } => f
+                .debug_struct("Single")
+                .field("live_token", &"<redacted>")
+                .finish(),
+            Self::Tenant(tenant) => f.debug_tuple("Tenant").field(tenant).finish(),
+        }
+    }
 }
 
 /// An open state directory, its lock held ([`crate::StateLock`]).
@@ -2473,6 +2487,17 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Oracle: AGENTS.md's "secrets never reach logs": [`Whose::Single`]
+    /// names its token's place without printing the token.
+    #[test]
+    fn whose_debug_redacts_the_live_token() {
+        let token = "live-token-that-must-not-be-printed";
+        let printed = format!("{:?}", Whose::Single { live_token: token });
+        assert!(!printed.contains(token), "{printed}");
+        assert!(printed.contains("Single"), "{printed}");
+        assert!(printed.contains("live_token: \"<redacted>\""), "{printed}");
+    }
 
     /// A directory where the database belongs is named as one (bead
     /// mimid-8se8). Opening it with `O_CREAT|O_EXCL` fails with EEXIST,
