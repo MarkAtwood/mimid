@@ -78,9 +78,10 @@ sfv = "=0.14.0"
 sha2.workspace = true
 sqlx.workspace = true
 # statvfs, for the free space each destination's outbox queue has a
-# share of (bead mimid-hehk.303); already in the lockfile, as
-# mimid-agent uses it.
-rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
+# share of (bead mimid-hehk.303), and getrlimit(RLIMIT_NOFILE), for the
+# accepted-connection budget (bead mimid-hehk.339); already in the
+# lockfile, as mimid-agent uses it.
+rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs", "process"] }
 thiserror.workspace = true
 tokio.workspace = true
 # Streams a blob's file as the asset server's response body (bead

@@ -45,6 +45,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use common::*;
 use mimid_server::admission::{AdmissionLimits, Peers, Source};
+use mimid_server::budget::ConnectionBudget;
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::connections::{ConnectionLimits, Connections};
 use mimid_server::directory::directory;
@@ -75,6 +76,9 @@ async fn serve(app: Router, connections: Arc<Connections>) -> SocketAddr {
         None,
         app,
         connections,
+        // Fixed high: these tests are about the per-source limits, not
+        // the process's RLIMIT_NOFILE.
+        ConnectionBudget::with_limit(usize::MAX),
         std::future::pending(),
     ));
     addr

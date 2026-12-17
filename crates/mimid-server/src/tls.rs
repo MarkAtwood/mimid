@@ -299,7 +299,9 @@ pub fn server_config(config: &TlsConfig) -> Result<Arc<ServerConfig>, TlsError> 
 /// Serves `app` over TLS on `listener` until `shutdown` resolves. Each
 /// request carries its connection's [`ConnectInfo`] and, if the peer
 /// presented one, its [`ClientCertificate`]. [`crate::net::serve`] with
-/// the default limits by source ([`crate::connections`]).
+/// the default limits by source ([`crate::connections`]) and a
+/// connection budget from this process's `RLIMIT_NOFILE`
+/// ([`crate::budget`]).
 pub async fn serve(
     listener: TcpListener,
     tls: Arc<ServerConfig>,
@@ -311,6 +313,7 @@ pub async fn serve(
         Some(tls),
         app,
         Arc::new(crate::connections::Connections::default()),
+        crate::budget::ConnectionBudget::from_rlimit(),
         shutdown,
     )
     .await;

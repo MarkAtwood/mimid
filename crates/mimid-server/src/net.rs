@@ -62,13 +62,16 @@
 //!   its source's count until it ends.
 //! - The local control listener has no per-source connection limit: any
 //!   process on the host can open connections to it, bounded only by the
-//!   same deadlines.
-//! - There is no limit on connections over all sources, only per source,
-//!   so enough sources can hold the process's file descriptors. Then
-//!   [`accept`] fails: it waits a second, or in [`serve`]
-//!   until a connection ends, before trying again, and logs one
-//!   `accept_failed` line per [`Refusal`] window; the descriptor limit
-//!   (`RLIMIT_NOFILE`) is the operator's to raise.
+//!   same deadlines and by its reserved slots in the
+//!   [`ConnectionBudget`].
+//! - Accepted connections over all listeners share one
+//!   [`ConnectionBudget`], computed from the soft `RLIMIT_NOFILE` less
+//!   the descriptors the process needs for itself (bead
+//!   mimid-hehk.339; see [`crate::budget`]). At the budget a listener
+//!   does not accept until a connection ends. A connection still only
+//!   holds its place in its source's count and, through this budget, one
+//!   descriptor; outgoing connections, SQLite and blob files are
+//!   reserved for rather than counted.
 
 use std::future::Future;
 use std::io;
@@ -91,6 +94,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tower::ServiceExt;
 
+use crate::budget::{ConnectionBudget, ConnectionKind, ConnectionPermit};
 use crate::connections::{Admitted, ConnectionHandle, Connections};
 use crate::tls::{CertificateSource, ClientCertificate};
 
@@ -192,6 +196,10 @@ fn no_delay(stream: &mut TcpStream) {
 struct Counted<I> {
     stream: I,
     _admitted: Option<Admitted>,
+    /// The connection's place in the shared budget, held as long as
+    /// the stream: after an upgrade too, since the upgraded connection
+    /// keeps the stream.
+    _permit: ConnectionPermit,
 }
 
 enum Stream {
@@ -310,14 +318,19 @@ where
 ///
 /// Each connection is counted against its source address in
 /// `connections` and closed at once if over its limits
-/// ([`Connections::open`], [`Connections::handshake`]). Each request
-/// carries the connection's [`ConnectInfo`], its [`ConnectionHandle`]
-/// and, over TLS, the peer's [`ClientCertificate`] if it presented one.
+/// ([`Connections::open`], [`Connections::handshake`]), and holds a
+/// place in the shared `budget` until it ends, so accepted connections
+/// cannot take the descriptors the process needs for its own files
+/// ([`crate::budget`]). At the budget the listener waits before
+/// accepting another. Each request carries the connection's
+/// [`ConnectInfo`], its [`ConnectionHandle`] and, over TLS, the peer's
+/// [`ClientCertificate`] if it presented one.
 pub async fn serve(
     listener: TcpListener,
     tls: Option<Arc<rustls::ServerConfig>>,
     app: Router,
     connections: Arc<Connections>,
+    budget: Arc<ConnectionBudget>,
     shutdown: impl Future<Output = ()>,
 ) {
     let acceptor = tls.map(TlsAcceptor::from);
@@ -325,12 +338,23 @@ pub async fn serve(
     let mut tasks = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
+        // Room in the budget first, so the connection this accepts is
+        // not one too many. Not a permit: an idle listener must not
+        // hold one while it waits for a connection.
+        tokio::select! {
+            () = &mut shutdown => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            () = budget.wait_for_capacity(ConnectionKind::General) => {}
+        }
         let (stream, peer) = tokio::select! {
             () = &mut shutdown => break,
             // A connection ended: also the end of accept's pause after
             // running out of descriptors, since this cancels it.
             Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             accepted = accept(&listener) => accepted,
+        };
+        let Some(permit) = budget.try_acquire(peer.ip(), ConnectionKind::General) else {
+            continue;
         };
         // Over its source's limits: closed before a byte is read, the
         // cheapest refusal there is (decision mimid-1wgh.365).
@@ -344,6 +368,7 @@ pub async fn serve(
             stream,
             peer,
             admitted,
+            permit,
             acceptor.clone(),
             app.clone(),
             stopping.clone(),
@@ -357,19 +382,40 @@ pub async fn serve(
 /// `shutdown` resolves, with the same deadlines as [`serve`] but no
 /// per-source admission: the listener is loopback only and its
 /// `loopback_host_only` checks are its boundary (bead mimid-hehk.344).
-/// Every request carries its peer's [`ConnectInfo`].
-pub async fn serve_local(listener: TcpListener, app: Router, shutdown: impl Future<Output = ()>) {
+/// Its connections share `budget` with the protocol listener, with up to
+/// [`ConnectionBudget::local_reserved`] slots of their own, so a flood
+/// of protocol connections cannot lock `mimid admin` out. Every request
+/// carries its peer's [`ConnectInfo`].
+pub async fn serve_local(
+    listener: TcpListener,
+    app: Router,
+    budget: Arc<ConnectionBudget>,
+    shutdown: impl Future<Output = ()>,
+) {
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let mut tasks = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            () = budget.wait_for_capacity(ConnectionKind::Local) => {}
+        }
         let (stream, peer) = tokio::select! {
             () = &mut shutdown => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             accepted = accept(&listener) => accepted,
         };
-        tasks.spawn(serve_http(
+        let Some(permit) = budget.try_acquire(peer.ip(), ConnectionKind::Local) else {
+            continue;
+        };
+        let io = Counted {
             stream,
+            _admitted: None,
+            _permit: permit,
+        };
+        tasks.spawn(serve_http(
+            io,
             peer,
             app.clone(),
             stopping.clone(),
@@ -387,6 +433,7 @@ async fn connection(
     stream: TcpStream,
     peer: SocketAddr,
     admitted: Admitted,
+    permit: ConnectionPermit,
     acceptor: Option<TlsAcceptor>,
     app: Router,
     mut stopping: tokio::sync::watch::Receiver<bool>,
@@ -430,6 +477,7 @@ async fn connection(
     let io = Counted {
         stream,
         _admitted: Some(admitted),
+        _permit: permit,
     };
     serve_http(io, peer, app, stopping, Some(handle), certificate).await;
 }
@@ -709,6 +757,7 @@ mod tests {
             tls,
             app,
             connections,
+            ConnectionBudget::with_limit(usize::MAX),
             std::future::pending(),
         ));
         addr
@@ -848,7 +897,12 @@ mod tests {
                     }
                 }),
             );
-        tokio::spawn(serve_local(listener, app, std::future::pending()));
+        tokio::spawn(serve_local(
+            listener,
+            app,
+            ConnectionBudget::with_limit(usize::MAX),
+            std::future::pending(),
+        ));
         addr
     }
 
@@ -1012,6 +1066,7 @@ mod tests {
             None,
             app,
             connections,
+            ConnectionBudget::from_rlimit(),
             std::future::pending(),
         ));
         counted.wait_for(|n| *n >= 1).await.unwrap();
@@ -1041,5 +1096,309 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.ends_with("ok"), "{answer}");
         drop(held);
+    }
+
+    /// Runs `future`, failing the test if it takes half a minute. No
+    /// test waits on a guessed delay: the future is an event (a line on
+    /// a pipe, a connection ending, the budget's count) and this only
+    /// bounds how long a broken one may hang the suite.
+    async fn within<F: Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(30), future)
+            .await
+            .expect("timed out waiting for an event")
+    }
+
+    /// Starts the test binary again as the flood client of
+    /// [`connection_budget_child`], with a limit high enough for its own
+    /// sockets, and returns its stdin and stdout.
+    fn spawn_flood_client(
+        addr: SocketAddr,
+        count: usize,
+    ) -> (
+        tokio::process::Child,
+        tokio::process::ChildStdin,
+        tokio::io::BufReader<tokio::process::ChildStdout>,
+    ) {
+        use std::process::Stdio;
+
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", r#"ulimit -n 4096 && exec "$@""#, "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "net::tests::budget_flood_client",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MIMID_BUDGET_ADDR", addr.to_string())
+            .env("MIMID_BUDGET_COUNT", count.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        (child, stdin, tokio::io::BufReader::new(stdout))
+    }
+
+    /// The budget from a low `RLIMIT_NOFILE` is shared by the protocol
+    /// and local listeners: the general listener stops accepting at its
+    /// share, the local listener keeps its reserved slots, the
+    /// process's own database, blob file and outgoing connection still
+    /// work, and closing the flood lets the next connection in
+    /// (bead mimid-hehk.339). The flood's client sockets are in another
+    /// process, so they do not use the limit under test.
+    #[cfg(unix)]
+    #[test]
+    fn connection_budget_holds_under_a_low_rlimit() {
+        let output = std::process::Command::new("sh")
+            .args([
+                "-c",
+                // Soft 256 for the budget under test; the hard limit
+                // stays high enough for the child to give its flood
+                // client a limit of its own (soft first, since a hard
+                // limit may not be below the soft one).
+                r#"ulimit -Sn 256 && ulimit -Hn 4096 && exec "$@""#,
+                "sh",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "net::tests::connection_budget_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "the child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the child ran no test: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    /// The child of [`connection_budget_holds_under_a_low_rlimit`],
+    /// alone in its process with `RLIMIT_NOFILE` 256: a budget of 192
+    /// (64 reserved), 190 general slots and 2 for the local listener.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "run by connection_budget_holds_under_a_low_rlimit, under a low RLIMIT_NOFILE"]
+    async fn connection_budget_child() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+        use crate::store::{BlobQuota, Store};
+
+        let budget = ConnectionBudget::from_rlimit();
+        assert_eq!((budget.limit(), budget.reserved()), (192, 64));
+        assert_eq!((budget.general_limit(), budget.local_reserved()), (190, 2));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let connections = Arc::new(Connections::new(crate::connections::ConnectionLimits {
+            source_connections: 1024,
+            ..crate::connections::ConnectionLimits::default()
+        }));
+        tokio::spawn(serve(
+            listener,
+            None,
+            app,
+            connections,
+            Arc::clone(&budget),
+            std::future::pending(),
+        ));
+
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_app = Router::new().route("/", axum::routing::get(|| async { "local" }));
+        tokio::spawn(serve_local(
+            local_listener,
+            local_app,
+            Arc::clone(&budget),
+            std::future::pending(),
+        ));
+
+        // 190 connections from ten source addresses, all served.
+        let (mut flood, mut flood_stdin, mut flood_stdout) =
+            spawn_flood_client(addr, budget.general_limit());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = within(flood_stdout.read_line(&mut line)).await.unwrap();
+            assert!(read > 0, "the flood client ended before it was ready");
+            if line.contains("MIMID_FLOOD_READY") {
+                break;
+            }
+            // libtest writes its own header to stdout, sometimes on
+            // the same line; the marker is what this waits for.
+        }
+        within(budget.wait_for_used(190)).await;
+
+        // One more protocol connection is not accepted at the budget:
+        // the TCP handshake completes in the kernel's queue, but no
+        // request is answered.
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        extra
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0_u8; 64];
+        let served = tokio::time::timeout(Duration::from_millis(250), extra.read(&mut buf)).await;
+        assert!(served.is_err(), "a connection past the budget was served");
+        assert_eq!(budget.used(), 190);
+        drop(extra);
+
+        // The local listener keeps its two reserved slots while the
+        // general listener is full; a third local one waits too.
+        let mut locals = Vec::new();
+        for expected in [191, 192] {
+            let mut local = TcpStream::connect(local_addr).await.unwrap();
+            local
+                .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            let mut answer = Vec::new();
+            while !String::from_utf8_lossy(&answer).contains("local") {
+                let n = within(local.read(&mut buf)).await.unwrap();
+                assert!(n > 0, "the local listener closed without an answer");
+                answer.extend_from_slice(&buf[..n]);
+            }
+            within(budget.wait_for_used(expected)).await;
+            locals.push(local);
+        }
+        let mut extra_local = TcpStream::connect(local_addr).await.unwrap();
+        extra_local
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let served =
+            tokio::time::timeout(Duration::from_millis(250), extra_local.read(&mut buf)).await;
+        assert!(
+            served.is_err(),
+            "a third local connection was served with two reserved slots"
+        );
+        assert_eq!(budget.used(), 192);
+        drop(extra_local);
+
+        // The process's own files and sockets still work with the
+        // budget full: the database's connections, a blob's file, and an
+        // outgoing connection.
+        let dir = tempfile::tempdir().unwrap();
+        let domain = crate::config::Domain::try_from("a.example".to_owned()).unwrap();
+        let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain)
+            .await
+            .unwrap();
+        let account = store
+            .create_account(&domain, "mimi://a.example/u/alice", 1)
+            .await
+            .unwrap();
+        let blob = store
+            .insert_blob(&account, "text/plain", b"hello", 1, BlobQuota::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.asset(&blob).await.unwrap().unwrap(),
+            b"hello".to_vec()
+        );
+        assert_eq!(store.accounts().await.unwrap().len(), 1);
+        store.close().await;
+
+        let outgoing_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outgoing_addr = outgoing_listener.local_addr().unwrap();
+        let outgoing_task = tokio::spawn(async move {
+            let (mut stream, _) = outgoing_listener.accept().await.unwrap();
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await.unwrap();
+            stream.write_all(&byte).await.unwrap();
+        });
+        let mut outgoing = TcpStream::connect(outgoing_addr).await.unwrap();
+        outgoing.write_all(b"x").await.unwrap();
+        let mut byte = [0_u8; 1];
+        outgoing.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"x");
+        drop(outgoing);
+        within(outgoing_task).await.unwrap();
+
+        // Closing connections gives their places back: the flood ends,
+        // and a new connection is served.
+        drop(locals);
+        within(budget.wait_for_used(190)).await;
+        flood_stdin.write_all(b"close\n").await.unwrap();
+        drop(flood_stdin);
+        let status = within(flood.wait()).await.unwrap();
+        assert!(status.success(), "the flood client failed: {status}");
+        within(budget.wait_for_used(0)).await;
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let n = within(client.read(&mut buf)).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+        within(budget.wait_for_used(1)).await;
+        drop(client);
+        within(budget.wait_for_used(0)).await;
+    }
+
+    /// The flood client of [`connection_budget_child`], in its own
+    /// process with its own limit: opens `MIMID_BUDGET_COUNT`
+    /// connections, ten source addresses in turn, keeps them open until
+    /// a line arrives on stdin, then ends.
+    #[tokio::test]
+    #[ignore = "run by connection_budget_child as its flood client"]
+    async fn budget_flood_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let addr: SocketAddr = std::env::var("MIMID_BUDGET_ADDR").unwrap().parse().unwrap();
+        let count: usize = std::env::var("MIMID_BUDGET_COUNT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut clients = Vec::with_capacity(count);
+        for n in 0..count {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            let source = format!("127.0.0.{}", n % 10 + 1);
+            socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
+            let mut client = socket
+                .connect(addr)
+                .await
+                .unwrap_or_else(|error| panic!("connection {n} to {addr}: {error}"));
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0_u8; 64];
+            let read = client
+                .read(&mut buf)
+                .await
+                .unwrap_or_else(|error| panic!("reading the answer of connection {n}: {error}"));
+            assert!(
+                String::from_utf8_lossy(&buf[..read]).starts_with("HTTP/1.1 200"),
+                "connection {n} was not served"
+            );
+            clients.push(client);
+        }
+        println!("MIMID_FLOOD_READY");
+        use std::io::Write;
+        std::io::stdout().flush().unwrap();
+        let release = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            line
+        })
+        .await
+        .unwrap();
+        assert_eq!(release.trim(), "close");
+        drop(clients);
     }
 }

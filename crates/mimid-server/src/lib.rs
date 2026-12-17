@@ -146,6 +146,7 @@
 
 pub mod admin;
 pub mod admission;
+pub mod budget;
 pub mod client_idle;
 pub mod config;
 pub mod connections;

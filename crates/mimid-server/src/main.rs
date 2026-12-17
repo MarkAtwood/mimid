@@ -448,6 +448,12 @@ async fn main() -> anyhow::Result<()> {
                     .map_or(&[][..], |proxy| &proxy.addresses),
             ),
     );
+    // Every listener shares one budget of accepted connections, computed
+    // from RLIMIT_NOFILE less the descriptors the process needs for its
+    // database, blob files and outgoing peer connections, one more per
+    // configured peer (bead mimid-hehk.339).
+    let connection_budget =
+        mimid_server::budget::ConnectionBudget::from_rlimit_with_reserved(config.peers.len());
     let admission = Arc::new(
         mimid_server::admission::Peers::new(config.admission.limits())
             .with_connections(Arc::clone(&connections))
@@ -495,6 +501,7 @@ async fn main() -> anyhow::Result<()> {
                     )),
                     port,
                 ),
+                Arc::clone(&connection_budget),
                 async move {
                     let _ = stopped.changed().await;
                 },
@@ -598,7 +605,8 @@ async fn main() -> anyhow::Result<()> {
         // connection info lets a trusted proxy's address be recognised.
         // Either way each source address is limited at accept (decision
         // mimid-1wgh.365).
-        mimid_server::net::serve(listener, tls, app, connections, shutdown).await;
+        mimid_server::net::serve(listener, tls, app, connections, connection_budget, shutdown)
+            .await;
         if let Some(local) = local {
             // Nothing waits for a stop if the receiver is gone already.
             let _ = stop_local.send(());
