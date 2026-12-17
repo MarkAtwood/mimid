@@ -906,8 +906,9 @@ fn digest_of(id: &str) -> Option<[u8; 32]> {
 /// Whether `text` is a syntactically valid media type: RFC 6838 §4.2
 /// `type "/" subtype`, each a restricted-name, then any number of RFC 2045
 /// §5.1 `";" attribute "=" value` parameters, a value being a token or a
-/// quoted string of printable characters without `"` or `\`. Whitespace
-/// around the parts is allowed.
+/// quoted string of printable characters without `"` or `\`. A `;` inside
+/// a quoted value is part of that value, not a parameter separator.
+/// Whitespace around the parts is allowed.
 pub fn is_media_type(text: &str) -> bool {
     let restricted = |name: &str| {
         let bytes = name.as_bytes();
@@ -931,7 +932,10 @@ pub fn is_media_type(text: &str) -> bool {
                 .bytes()
                 .all(|b| (b == b' ' || b.is_ascii_graphic()) && b != b'"' && b != b'\\')
     };
-    let mut parts = text.split(';');
+    let Some(parts) = split_parameters(text) else {
+        return false;
+    };
+    let mut parts = parts.into_iter();
     let essence = parts.next().unwrap_or_default().trim();
     let Some((kind, subtype)) = essence.split_once('/') else {
         return false;
@@ -944,6 +948,33 @@ pub fn is_media_type(text: &str) -> bool {
                 token(name.trim()) && (token(value) || quoted(value))
             })
         })
+}
+
+/// Splits `text` at each `;` that is outside a quoted string, so a quoted
+/// parameter value keeps its semicolons. `None` if a quote is never
+/// closed.
+///
+/// No escape state is needed: a token and a quoted value both refuse `\`,
+/// so a part containing one is rejected however it is split.
+fn split_parameters(text: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b';' if !quoted => {
+                parts.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted {
+        return None;
+    }
+    parts.push(&text[start..]);
+    Some(parts)
 }
 
 #[cfg(test)]
@@ -1069,6 +1100,42 @@ mod tests {
             "text/plain\r\nX-Evil: 1",
             "text/plain; a=\u{7f}",
             "text/pl\u{e4}in",
+        ] {
+            assert!(!is_media_type(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn media_type_semicolons_inside_quoted_parameters_do_not_split() {
+        // RFC 2045 §5.1 quoted strings may hold any printable character
+        // except `"` and `\`, `;` included: only a `;` outside quotes
+        // separates parameters.
+        for good in [
+            "text/plain; name=\"a;b.txt\"",
+            "text/plain; name=\"\"",
+            "text/plain; name=\"a;b\"; charset=utf-8",
+            "text/plain; charset=utf-8; name=\"a;b\"",
+            "text/plain; a=\";\"; b=\"c;d\"; e=f",
+            "text/plain; name=\"a b;c\"",
+        ] {
+            assert!(is_media_type(good), "{good}");
+        }
+        for bad in [
+            // An unterminated quoted string.
+            "text/plain; name=\"a;b.txt",
+            "text/plain; name=\"a;b.txt; charset=utf-8",
+            // A `\` or an escaped `"` is not allowed in a quoted value
+            // by the documented rule.
+            "text/plain; name=\"a\\\\b\"",
+            "text/plain; name=\"a\\\"b\"",
+            "text/plain; name=\"a\\\";b\"",
+            // Malformed quoting after a quoted value.
+            "text/plain; name=\"a;b\"c\"",
+            "text/plain; name=\"a;b\"; =x",
+            "text/plain; name=\"a;b\"; c",
+            // A semicolon outside quotes still separates parameters.
+            "text/plain; name=a;b",
+            "text/plain; name=a;b=c;d",
         ] {
             assert!(!is_media_type(bad), "{bad:?}");
         }
