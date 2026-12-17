@@ -47,6 +47,17 @@ pub const MAX_FILENAME_CHARS: usize = 255;
 /// INVENTED, NOT FROM SPEC; decision mimid-1wgh.381.
 pub const MAX_RECEIVED_TEXT_LEN: usize = 256 * 1024;
 
+/// What a front end shows in place of a received text of `octets` octets
+/// that was past [`MAX_RECEIVED_TEXT_LEN`] and not kept: `[message too
+/// long to show: N KiB]`, N the size in KiB rounded up (as
+/// [`crate::notice::too_long_notice`] rounds its size, decision
+/// mimid-1wgh.381). INVENTED, NOT FROM SPEC: the placeholder, decision
+/// mimid-1wgh.385.
+#[must_use]
+pub fn withheld_placeholder(octets: u64) -> String {
+    format!("[message too long to show: {} KiB]", octets.div_ceil(1024))
+}
+
 /// The file name of a received attachment that has none.
 pub const FALLBACK_FILENAME: &str = "attachment";
 
@@ -482,6 +493,21 @@ mod tests {
         assert!(on_behalf_of(&hex::decode("a0")).is_none());
         assert!(on_behalf_of(&hex::decode("6175")).is_none());
         assert!(on_behalf_of(&[]).is_none());
+    }
+
+    /// The placeholder rounds the size up, as the notice does, so one octet
+    /// past the limit never reads as at it (decision mimid-1wgh.381).
+    #[test]
+    fn a_withheld_placeholder_names_the_size_in_kib() {
+        assert_eq!(
+            withheld_placeholder(MAX_RECEIVED_TEXT_LEN as u64 + 1),
+            "[message too long to show: 257 KiB]"
+        );
+        assert_eq!(
+            withheld_placeholder(MAX_RECEIVED_TEXT_LEN as u64),
+            "[message too long to show: 256 KiB]"
+        );
+        assert_eq!(withheld_placeholder(1), "[message too long to show: 1 KiB]");
     }
 
     mod hex {

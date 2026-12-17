@@ -30,7 +30,7 @@
 //! |---|---|---|
 //! | Person, and the Client records of their devices | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt`, `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified`, `devices` ([`crate::trust`]) |
 //! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `members` (a group Chat), `messageExpirySeconds`; the Chat's id is the room record's key |
-//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`, `senderDeviceId`, `senderTrust` (the record's snapshot, which an edit or retraction from another device moves: docs/design/identity-trust.md §5.3, bead mimid-hehk.270) |
+//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`, `senderDeviceId`, `senderTrust` (the record's snapshot, which an edit or retraction from another device moves: docs/design/identity-trust.md §5.3, bead mimid-hehk.270), `mimid.invalid:withheld` (the octet count of a received text the store did not keep; `body` is then the placeholder `[message too long to show: N KiB]`, decision mimid-1wgh.385) |
 //! | System Chat (bead mimid-7n7n.28) | Chat, kind `direct`, and the ChatContact it names, the server (`identity` the provider URI, `reachable` false) | all, made only; both destroyed with the record |
 //! | Pending invite (decision mimid-1wgh.333) | Chat, kind `group`, under `record::invite_key`, the owner its one member with `membership` `invited` | all, made only; destroyed when the invite is gone, unless accepting it made the room whose Chat it becomes |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
@@ -185,11 +185,21 @@ fn patch_of(existing: &Value, desired: &Value, keys: &[&str]) -> Map<String, Val
     patch
 }
 
+/// The Message property carrying the octet count of a received text
+/// the store did not keep (decision mimid-1wgh.385). RFC 8620 §1.8 names
+/// an extension property with a domain and a colon, the convention
+/// [`crate::render::ON_BEHALF_OF`] follows. The `body` is then the
+/// placeholder [`mimid_agent_store::content::withheld_placeholder`];
+/// this property tells a client that it is a placeholder and gives the
+/// exact size. Absent when the record's `withheld` is `None`. INVENTED,
+/// NOT FROM SPEC.
+pub(crate) const WITHHELD: &str = "mimid.invalid:withheld";
+
 /// The Message properties the store owns after the message is made:
 /// the content, and the sending device and its trust, which an edit or
 /// a retraction from another device moves (bead mimid-hehk.270;
 /// docs/design/identity-trust.md §5.3, §6.2).
-const MESSAGE_CONTENT: [&str; 11] = [
+const MESSAGE_CONTENT: [&str; 12] = [
     "reactions",
     "body",
     "bodyType",
@@ -201,6 +211,7 @@ const MESSAGE_CONTENT: [&str; 11] = [
     "deletedForAll",
     "senderDeviceId",
     "senderTrust",
+    WITHHELD,
 ];
 
 /// The Message properties a sent message's delivery owns: rewritten when
@@ -316,9 +327,15 @@ fn action_json(call: &record::Call) -> Value {
 /// A Message's `body` for `message`: its text, then a line of
 /// [`record::Call::text`] for each call that is no link, which is shown
 /// as text and never as a MessageAction (docs/design/agent-frontends.md
-/// §7.24). An identity notice gains a paragraph, [`notice_hint`].
+/// §7.24). A received text the store did not keep is the placeholder
+/// [`mimid_agent_store::content::withheld_placeholder`] (decision
+/// mimid-1wgh.385), so a client shows that rather than an empty message.
+/// An identity notice gains a paragraph, [`notice_hint`].
 fn body_json(message: &record::Message) -> Value {
-    let mut body = message.body.clone();
+    let mut body = match message.withheld {
+        Some(octets) => mimid_agent_store::content::withheld_placeholder(octets),
+        None => message.body.clone(),
+    };
     for call in message.calls.iter().filter(|c| !c.is_link()) {
         if !body.is_empty() {
             body.push('\n');
@@ -421,6 +438,9 @@ pub(crate) fn message_content(message: &record::Message) -> Map<String, Value> {
     let mut fields = Map::new();
     fields.insert("body".to_owned(), body_json(message));
     fields.insert("bodyType".to_owned(), body_type_json(message.body_type));
+    if let Some(octets) = message.withheld {
+        fields.insert(WITHHELD.to_owned(), json!(octets));
+    }
     fields.insert(
         "attachments".to_owned(),
         Value::Array(message.attachments.iter().map(attachment_json).collect()),
@@ -1038,6 +1058,12 @@ impl JmapExt {
                     desired.extend(shown_content(&message));
                     desired.extend(crate::trust::sender_props(&message));
                     desired.insert("reactions".to_owned(), reactions);
+                    // A Message that was a stub and is not any more (an
+                    // edit within the limit) loses the property: the
+                    // JSON merge patch takes a null out.
+                    if message.withheld.is_none() {
+                        desired.insert(WITHHELD.to_owned(), Value::Null);
+                    }
                     if settled {
                         desired.extend(delivery_json(&message));
                     }
@@ -1098,8 +1124,7 @@ mod tests {
     use jmap_chat_types::ChatBan;
     use jmap_server::Id;
 
-    use super::message_content;
-
+    use super::{WITHHELD, message_content};
     const ALICE: &str = "mimi://a.example/u/alice";
     /// [`ALICE`] as the system Chat's commands take her.
     const ADDRESS: &str = "alice@a.example";
@@ -1347,5 +1372,35 @@ mod tests {
         message.notice = None;
         message.sender = Sender::User(ALICE.into());
         assert_eq!(body(&message), "hello\n\nthere");
+    }
+
+    /// A received text past the store's limit is shown as the
+    /// placeholder, with its size, and never as an empty message; the
+    /// vendor property says it is a placeholder and how large the text
+    /// was (decision mimid-1wgh.385). An ordinary message is unchanged
+    /// and has no such property.
+    #[test]
+    fn a_withheld_text_is_a_placeholder_and_carries_its_size() {
+        let mut message = notice_record(String::new(), NoticeKind::ProviderReachable);
+        message.notice = None;
+        message.sender = Sender::User(ALICE.into());
+        message.withheld = Some(mimid_agent_store::content::MAX_RECEIVED_TEXT_LEN as u64 + 1);
+        let content = message_content(&message);
+        assert_eq!(content["body"], "[message too long to show: 257 KiB]");
+        assert_ne!(content["body"], "", "not an empty message");
+        assert_eq!(
+            content[WITHHELD],
+            mimid_agent_store::content::MAX_RECEIVED_TEXT_LEN as u64 + 1
+        );
+
+        let mut ordinary = notice_record("hello".into(), NoticeKind::ProviderReachable);
+        ordinary.notice = None;
+        ordinary.sender = Sender::User(ALICE.into());
+        let content = message_content(&ordinary);
+        assert_eq!(content["body"], "hello");
+        assert!(
+            !content.contains_key(WITHHELD),
+            "an ordinary message has no withheld property: {content:?}"
+        );
     }
 }

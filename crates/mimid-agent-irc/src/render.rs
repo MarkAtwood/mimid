@@ -10,6 +10,7 @@
 //! | The user out of a room | PART from the user, with the reason the user gave on another connection of this daemon, else "no longer in this room" (§7.16) |
 //! | Room deleted here | PART from the user, "deleted here" |
 //! | Message | PRIVMSG from the sender's hostmask, `msgid` and `time`; `/me ` text as ACTION |
+//! | Message whose received text was past the store's limit (decision mimid-1wgh.381) | `[message too long to show: N KiB]` in place of the text, live, edited and from CHATHISTORY; N is the stored octet count in KiB, rounded up (decision mimid-1wgh.385) |
 //! | Message in a one-to-one room | PRIVMSG to the user's nick from the other user, or to the other user's nick from the user: a private query (§7.32) |
 //! | Call to join (§7.24) | ACTION from the sender after the text: `call: <description> <<url>>`, or `(not a web link: <url>)` for a URL that is not `https` or `wss` |
 //! | On behalf of (§7.28) | `<name> (via <sender>): <text>`, unless the text starts with the name |
@@ -417,6 +418,17 @@ pub(crate) fn reply_text(nick: &str, text: &str) -> String {
     } else {
         format!("{nick}: {text}")
     }
+}
+
+/// The text of a message as IRC shows it: its `body`, or, when the
+/// store did not keep a received text past its limit, the placeholder
+/// [`mimid_agent_store::content::withheld_placeholder`] (decisions
+/// mimid-1wgh.381, mimid-1wgh.385), so the line is not empty.
+fn shown_body(body: &str, withheld: Option<u64>) -> String {
+    withheld.map_or_else(
+        || body.to_owned(),
+        mimid_agent_store::content::withheld_placeholder,
+    )
 }
 
 impl Session {
@@ -1114,10 +1126,11 @@ impl Session {
                 // that is (docs/design/identity-trust.md §6.1).
                 let prefix = crate::identity::trust_prefix(m.record.sender_trust);
                 let mut bodies = Vec::new();
-                if !m.record.body.is_empty() {
+                let body = shown_body(&m.record.body, m.record.withheld);
+                if !body.is_empty() {
                     let body = match &m.reply_nick {
-                        Some(nick) => reply_text(nick, &m.record.body),
-                        None => m.record.body.clone(),
+                        Some(nick) => reply_text(nick, &body),
+                        None => body,
                     };
                     bodies.push(match m.record.on_behalf_of() {
                         Some(o) => via_text(&o, &sender.nick, &body),
@@ -1286,7 +1299,7 @@ impl Session {
                 &source,
                 "PRIVMSG",
                 &m.target,
-                std::slice::from_ref(&m.record.body),
+                std::slice::from_ref(&shown_body(&m.record.body, m.record.withheld)),
                 &prefix,
                 tags,
                 &every,
@@ -1706,6 +1719,31 @@ mod tests {
         assert_eq!(reply_text("bob-a", "bob-a, sure"), "bob-a, sure");
         assert_eq!(reply_text("bob-a", "bob-ab: x"), "bob-a: bob-ab: x");
         assert_eq!(reply_text("bob-a", "/me nods"), "/me bob-a: nods");
+    }
+
+    /// A received text the store did not keep is one line with the
+    /// placeholder and its size, never an empty message; an ordinary
+    /// message is shown as stored (decisions mimid-1wgh.381, .385).
+    #[test]
+    fn a_withheld_text_is_shown_as_a_placeholder() {
+        let octets = mimid_agent_store::content::MAX_RECEIVED_TEXT_LEN as u64 + 1;
+        let body = shown_body("", Some(octets));
+        assert_eq!(body, "[message too long to show: 257 KiB]");
+        let lines = plain_lines(&[body]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].command, "PRIVMSG");
+        assert_eq!(
+            lines[0].params,
+            [
+                "#c".to_owned(),
+                "[message too long to show: 257 KiB]".to_owned()
+            ]
+        );
+        assert_ne!(lines[0].params[1], "", "not an empty message");
+
+        let body = shown_body("hello", None);
+        assert_eq!(body, "hello");
+        assert_eq!(plain_lines(&[body])[0].params, ["#c", "hello"]);
     }
 
     /// Oracle: decision mimid-1wgh.318: `s` is not discoverable and `i`

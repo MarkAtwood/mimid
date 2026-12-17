@@ -710,6 +710,7 @@ pub(crate) fn laid_over<T: serde::de::DeserializeOwned + serde::Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::WITHHELD;
     use mimid_agent_store::content::BodyType as Body;
     use mimid_agent_store::convert::parse_utc_date;
     use mimid_agent_store::record::{
@@ -963,6 +964,38 @@ mod tests {
                 .get("editHistory")
                 .is_none()
         );
+    }
+
+    /// A withheld received text is projected as the placeholder and
+    /// the vendor property with its octet count, in a rendered object
+    /// and in a new Message; an ordinary message is unchanged and has
+    /// no such property (decision mimid-1wgh.385).
+    #[test]
+    fn a_withheld_message_renders_its_placeholder_and_size() {
+        let state = records();
+        let account = Id::from("bob");
+        let render = Render {
+            state: &state,
+            account: &account,
+            user: BOB,
+        };
+        let octets = mimid_agent_store::content::MAX_RECEIVED_TEXT_LEN as u64 + 1;
+        let mut record = state.messages["M2"].clone();
+        record.body = String::new();
+        record.withheld = Some(octets);
+        let rendered = render.message(&record).unwrap();
+        assert_eq!(rendered["body"], "[message too long to show: 257 KiB]");
+        assert_eq!(rendered[WITHHELD], json!(octets));
+        let new = serde_json::to_value(render.new_message(&record).unwrap()).unwrap();
+        assert_eq!(new["body"], "[message too long to show: 257 KiB]");
+        assert_eq!(new[WITHHELD], json!(octets));
+
+        let ordinary = render.message(&state.messages["M2"]).unwrap();
+        assert_eq!(ordinary["body"], "after");
+        assert!(!ordinary.contains_key(WITHHELD), "{ordinary:?}");
+        let new = serde_json::to_value(render.new_message(&state.messages["M2"]).unwrap()).unwrap();
+        assert_eq!(new["body"], "after");
+        assert!(!new.as_object().unwrap().contains_key(WITHHELD), "{new}");
     }
 
     /// A record with no `ext["jmap"]` is made as the projection makes a
