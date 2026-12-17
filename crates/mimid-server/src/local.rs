@@ -883,9 +883,9 @@ async fn set_profile(
 /// KeyPackage and Client change state (bead mimid-hehk.57).
 ///
 /// The answer says what was left as well as what went, because what it
-/// leaves is the part an operator has to act on separately: the rooms
-/// this provider hosts. A new account with the same URI starts with
-/// none of the old account's rows.
+/// leaves is the part an operator has to act on separately: the open
+/// rooms this provider hosts that the user was in. A new account with
+/// the same URI starts with none of the old account's rows.
 async fn delete_user(State(store): State<Store>, Path(user): Path<String>) -> Response {
     match store.delete_account(&user).await {
         Ok(Some(gone)) => {

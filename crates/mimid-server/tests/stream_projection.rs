@@ -1057,6 +1057,46 @@ async fn deleting_an_account_deletes_its_claims() {
     f.close().await;
 }
 
+/// Bead mimid-hehk.58: `rooms_left` counts the open rooms this provider
+/// hosts that the deleted user was still in: not a room with no member,
+/// not one the user left, and not another user's.
+#[tokio::test]
+async fn deleting_an_account_counts_only_the_open_rooms_the_user_was_in() {
+    const MINE: &str = "mimi://a.example/r/mine";
+    const LEFT: &str = "mimi://a.example/r/left";
+    const THEIRS: &str = "mimi://a.example/r/theirs";
+    const EMPTY: &str = "mimi://a.example/r/empty";
+    let f = fixture().await;
+    // Four open hosted rooms. The memberships below decide which of them
+    // the deleted user is still in.
+    let db = f.db().await;
+    for (room, group_id) in [(MINE, 0x11), (LEFT, 0x12), (THEIRS, 0x13), (EMPTY, 0x14)] {
+        sqlx::query(
+            "INSERT INTO room (room_id, group_id, epoch, group_info, ratchet_tree, created_at) \
+             VALUES (?, ?, 1, x'00', x'00', 0)",
+        )
+        .bind(room)
+        .bind(&[group_id][..])
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    db.close().await;
+    f.join(MINE, ALICE, 1, JOINED).await;
+    f.join(LEFT, ALICE, 1, JOINED).await;
+    assert!(
+        f.store
+            .leave_follower_room(LEFT, ALICE, JOINED + 1)
+            .await
+            .unwrap()
+    );
+    f.join(THEIRS, BOB, 1, JOINED).await;
+
+    let gone = f.store.delete_account(ALICE).await.unwrap().unwrap();
+    assert_eq!(gone.rooms_left, 1, "{gone:?}");
+    f.close().await;
+}
+
 /// Bead mimid-hehk.57: a local user's follower, Chat, Consent and
 /// accepted-request rows are keyed by URI. Deleting the account must take
 /// them with it, or the next account created under that URI inherits the

@@ -1103,8 +1103,9 @@ pub struct DeletedUser {
     /// Claims against this user's KeyPackages, removed (bead
     /// mimid-hehk.304; decision mimid-1wgh.12.38 as amended 2026-12-12).
     pub claims: u64,
-    /// Rooms this provider still hosts that the user was in, which are
-    /// left: a room is an MLS group and not the user's property.
+    /// Open rooms this provider still hosts that the user was still in when
+    /// the account was deleted, which are left: a room is an MLS group
+    /// and not the user's property.
     pub rooms_left: u64,
 }
 
@@ -1183,6 +1184,19 @@ impl Store {
         let Some((account_id,)) = account else {
             return Ok(None);
         };
+        // Bead mimid-hehk.58: the open hosted rooms this user is still in,
+        // counted before the memberships below are deleted. A closed room
+        // is no longer hosted (decision mimid-1wgh.374).
+        let (rooms,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM room \
+             JOIN follower_member ON follower_member.room_id = room.room_id \
+             WHERE room.closed_at IS NULL AND follower_member.user_uri = ?1 \
+               AND follower_member.left_at IS NULL",
+        )
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+        let rooms_left = u64::try_from(rooms).unwrap_or_default();
         // Bead mimid-hehk.57: rows keyed by the URI, not by the account.
         // The privateMetadata goes before its Chat, whose id it
         // references. The followed rooms and their events are shared
@@ -1237,13 +1251,9 @@ impl Store {
             .rows_affected();
         let mut gone = DeletedUser {
             claims,
+            rooms_left,
             ..DeletedUser::default()
         };
-        // A closed room is no longer hosted (decision mimid-1wgh.374).
-        let (rooms,): (i64,) = sqlx::query_as("SELECT count(*) FROM room WHERE closed_at IS NULL")
-            .fetch_one(&mut *tx)
-            .await?;
-        gone.rooms_left = u64::try_from(rooms).unwrap_or_default();
 
         // The KeyPackages first, since they reference the clients.
         let done = sqlx::query(
