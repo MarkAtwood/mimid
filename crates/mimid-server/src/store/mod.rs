@@ -8,7 +8,8 @@
 //!   file that others can access is refused unless the operator allows it
 //!   ([`WorldAccess`]), and one its group can access is opened with a
 //!   warning. SQLite gives its `-wal` and `-shm` files the main file's
-//!   mode.
+//!   mode. The same rule guards `[provider_auth] key_file`
+//!   ([`crate::provider_auth::read_signing_seed_with_access`]).
 //! - One write transaction runs at a time (decision mimid-1wgh.42; see
 //!   [`Store`]).
 //! - Reads run on four connections and a further concurrent read waits for
@@ -95,12 +96,12 @@ pub use rooms::{RoomSnapshot, RoomTombstone};
 /// host and a world-readable file is a misplaced one (a shared mount,
 /// `/tmp`); mimid-agent-core's `file_mode` keeps the same number for the
 /// agent's state.
-const WORLD_ACCESS: u32 = 0o007;
+pub(crate) const WORLD_ACCESS: u32 = 0o007;
 
 /// Permission bits that only warn: access by the file's group, which a
 /// container volume owned by `root:app` or a umask of 002 gives
 /// (mimid-agent-core's `file_mode` keeps the same number).
-const GROUP_ACCESS: u32 = 0o070;
+pub(crate) const GROUP_ACCESS: u32 = 0o070;
 
 /// Whether a database file that anyone on the host can reach is opened
 /// (the configuration's `allow_world_access_to_state`).

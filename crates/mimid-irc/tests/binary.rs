@@ -26,6 +26,16 @@ fn run(args: &[&Path]) -> Output {
         .unwrap()
 }
 
+/// Runs the binary with JSON logs at INFO on standard output.
+fn run_logged(args: &[&Path]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mimid-irc"))
+        .args(args)
+        .env("RUST_LOG", "info")
+        .env("MIMID_LOG_FORMAT", "json")
+        .output()
+        .unwrap()
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -82,17 +92,19 @@ fn a_state_directory_another_holds_stops_it_before_anything_else() {
 }
 
 #[test]
-fn a_credential_file_others_can_read_is_refused_unread() {
+fn a_credential_file_others_can_read_is_warned_about_but_read() {
     let dir = tempfile::tempdir().unwrap();
     let (path, _) = config(dir.path(), 0o644);
-    let output = run(&[&path]);
+    let output = run_logged(&[&path]);
     assert!(!output.status.success());
     let said = stderr(&output);
-    assert!(
-        said.contains("must not be accessible to group or others"),
-        "{said}"
-    );
-    assert!(!said.contains(SECRET), "{said}");
+    // The credential was usable, so startup got as far as the agent's
+    // socket; the warning says its mode without the credential.
+    assert!(said.contains("no-agent/frontend.sock"), "{said}");
+    assert!(!said.contains("must not be accessible"), "{said}");
+    let logged = String::from_utf8_lossy(&output.stdout);
+    assert!(logged.contains("irc_credential_world_access"), "{logged}");
+    assert!(!logged.contains(SECRET), "{logged}");
 }
 
 #[test]

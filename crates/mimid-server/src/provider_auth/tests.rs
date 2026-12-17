@@ -1,4 +1,7 @@
+use std::os::unix::fs::PermissionsExt;
+
 use axum::http::HeaderValue;
+use mimid_telemetry::logging::testing::lines;
 
 use super::*;
 use crate::hub::SystemClock;
@@ -832,15 +835,16 @@ fn the_logged_endpoint_is_the_path_segment_after_v1() {
 #[test]
 fn a_key_file_is_32_raw_octets_or_64_hex_characters() {
     let dir = tempfile::tempdir().unwrap();
-    let write = |name: &str, bytes: &[u8]| {
+    let write = |name: &str, bytes: &[u8], mode: u32| {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         path
     };
     let expected = [0xabu8; 32];
 
     // Raw octets.
-    let raw = read_signing_seed(&write("raw", &expected)).unwrap();
+    let raw = read_signing_seed(&write("raw", &expected, 0o600)).unwrap();
     assert_eq!(*raw, expected);
 
     // The same key as hex, with and without a trailing newline, so a file
@@ -850,7 +854,7 @@ fn a_key_file_is_32_raw_octets_or_64_hex_characters() {
         format!("{}\n", "ab".repeat(32)),
         "AB".repeat(32),
     ] {
-        let hex = read_signing_seed(&write("hex", text.as_bytes())).unwrap();
+        let hex = read_signing_seed(&write("hex", text.as_bytes(), 0o600)).unwrap();
         assert_eq!(*hex, expected, "{text:?}");
     }
 
@@ -858,7 +862,7 @@ fn a_key_file_is_32_raw_octets_or_64_hex_characters() {
     // is what makes the DNS record keep matching after a migration.
     assert_eq!(
         SigningKey::from_seed(&expected).verifying_key().to_bytes(),
-        SigningKey::from_seed(&read_signing_seed(&write("again", &expected)).unwrap())
+        SigningKey::from_seed(&read_signing_seed(&write("again", &expected, 0o600)).unwrap())
             .verifying_key()
             .to_bytes()
     );
@@ -872,7 +876,7 @@ fn a_key_file_is_32_raw_octets_or_64_hex_characters() {
         ("not-hex", "zz".repeat(32).as_bytes()),
         ("bad-utf8", &[0xff, 0xfe, 0xfd][..]),
     ] {
-        let error = read_signing_seed(&write(name, bytes)).unwrap_err();
+        let error = read_signing_seed(&write(name, bytes, 0o600)).unwrap_err();
         assert!(
             matches!(error, SeedFileError::Shape(_)),
             "{name}: {error:?}"
@@ -885,6 +889,71 @@ fn a_key_file_is_32_raw_octets_or_64_hex_characters() {
     // A missing file is a read error, not a shape one.
     let missing = read_signing_seed(&dir.path().join("nope")).unwrap_err();
     assert!(matches!(missing, SeedFileError::Read(_)), "{missing:?}");
+}
+
+/// `key_file` follows the database's rule: 0600 says nothing, group access
+/// opens with a warning, and world access is refused with a way to fix it
+/// or an explicit override (bead mimid-hehk.82).
+#[test]
+fn a_key_files_mode_is_checked_like_the_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key");
+    let expected = [0xabu8; 32];
+    std::fs::write(&path, expected).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let captured = lines(|| assert_eq!(*read_signing_seed(&path).unwrap(), expected));
+    assert!(captured.is_empty(), "{captured:?}");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let captured = lines(|| assert_eq!(*read_signing_seed(&path).unwrap(), expected));
+    assert_eq!(captured.len(), 1, "{captured:?}");
+    assert_eq!(captured[0]["level"], "WARN");
+    assert_eq!(captured[0]["event"], "provider_auth_key_file_group_access");
+    assert_eq!(captured[0]["fields"]["path"], path.display().to_string());
+    assert_eq!(captured[0]["fields"]["mode"], "0o640");
+    assert_eq!(
+        captured[0]["fields"]["fix"],
+        format!("chmod g-rwx {}", path.display())
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = read_signing_seed(&path).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("0o644"), "{message}");
+    assert!(
+        message.contains(&format!("chmod o-rwx {}", path.display())),
+        "{message}"
+    );
+    assert!(
+        message.contains("allow_world_access_to_state = true"),
+        "{message}"
+    );
+}
+
+/// The database's override is the key file's too: `allow_world_access_to_state`
+/// reads a world-accessible seed, and says so (bead mimid-hehk.82).
+#[test]
+fn the_override_opens_a_world_accessible_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key");
+    let expected = [0xabu8; 32];
+    std::fs::write(&path, expected).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let captured = lines(|| {
+        assert_eq!(
+            *read_signing_seed_with_access(&path, WorldAccess::Allow).unwrap(),
+            expected
+        );
+    });
+    assert_eq!(captured.len(), 1, "{captured:?}");
+    assert_eq!(captured[0]["level"], "WARN");
+    assert_eq!(captured[0]["event"], "provider_auth_key_file_world_access");
+    assert_eq!(captured[0]["fields"]["path"], path.display().to_string());
+    assert_eq!(captured[0]["fields"]["mode"], "0o644");
+    assert_eq!(
+        captured[0]["fields"]["fix"],
+        format!("chmod o-rwx {}", path.display())
+    );
 }
 
 /// The `reason` a refusal shows a peer (bead mimid-75nk.12).

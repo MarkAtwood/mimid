@@ -903,7 +903,8 @@ impl Admin {
                     path: path.clone(),
                     source,
                 };
-                let text = std::fs::read_to_string(path).map_err(|e| refused(Some(e)))?;
+                let text =
+                    crate::token::read_configured_token(path).map_err(|e| refused(Some(e)))?;
                 let token = text.trim();
                 if token.is_empty() {
                     return Err(refused(None));
@@ -1149,5 +1150,51 @@ mod tests {
             segment("mimi://a.example/u/al ice"),
             "mimi%3A%2F%2Fa.example%2Fu%2Fal%20ice"
         );
+    }
+
+    /// `[provider] admin_token_file` is a bearer credential too: opened at
+    /// any mode, with a warning while its group or every user can read it
+    /// (bead mimid-hehk.82).
+    #[test]
+    fn an_admin_token_file_is_read_at_any_mode_with_a_warning() {
+        use mimid_telemetry::logging::testing::lines;
+        use std::os::unix::fs::PermissionsExt;
+
+        for (mode, event) in [
+            (0o600, None),
+            (0o640, Some("agent_token_group_access")),
+            (0o644, Some("agent_token_world_access")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("admin-token");
+            std::fs::write(&path, "secret\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let config = Config::parse(&format!(
+                "server_url = \"http://127.0.0.1:8080\"\n\
+                 user_uri = \"mimi://a.example/u/alice\"\n\
+                 token_file = \"/tmp/token\"\n\
+                 state_dir = \"/tmp/state\"\n\
+                 listen = \"127.0.0.1:0\"\n\
+                 [provider]\n\
+                 admin = \"127.0.0.1:8081\"\n\
+                 admin_token_file = \"{}\"\n",
+                path.display()
+            ))
+            .unwrap();
+            let captured = lines(|| {
+                let admin = Admin::of(&config).unwrap();
+                assert_eq!(admin.token.as_deref(), Some("secret"));
+            });
+            match event {
+                None => assert!(captured.is_empty(), "{mode:#o}: {captured:?}"),
+                Some(event) => {
+                    assert_eq!(captured.len(), 1, "{mode:#o}: {captured:?}");
+                    assert_eq!(captured[0]["level"], "WARN");
+                    assert_eq!(captured[0]["event"], event);
+                    assert_eq!(captured[0]["fields"]["path"], path.display().to_string());
+                    assert_eq!(captured[0]["fields"]["mode"], format!("{mode:#o}"));
+                }
+            }
+        }
     }
 }

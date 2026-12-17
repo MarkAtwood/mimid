@@ -8,6 +8,11 @@
 //! bites on a path that already exists, which someone chose or copied
 //! there (a backup restored, a directory made under the umask).
 //!
+//! A token file read from the configuration is different: it is not the
+//! agent's own state, and a secret manager may have given it a group.
+//! [`check_token`] warns about group or world access and opens it either
+//! way.
+//!
 //! # Limitations
 //!
 //! - The keys in the state directory are plaintext at rest. The mode
@@ -111,6 +116,36 @@ pub fn check(path: &Path, mode: u32, world_access: WorldAccess) -> Result<(), Wo
     Ok(())
 }
 
+/// Checks the permission bits `mode` of a token file read from the
+/// configuration at `path`, and warns when its group
+/// (`agent_token_group_access`) or every user of the machine
+/// (`agent_token_world_access`) can reach it. Unlike a state file, a token
+/// is opened either way: its location is the operator's choice, and a
+/// secret manager may deliberately give it a group. The warning names the
+/// path and the fix; it never sees the token.
+pub fn check_token(path: &Path, mode: u32) {
+    let mode = mode & 0o777;
+    if mode & WORLD_ACCESS != 0 {
+        tracing::warn!(
+            name: "agent_token_world_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            fix = format!("chmod o-rwx {}", path.display()),
+            "every user of this machine can reach this token file; read anyway; if that is not \
+             meant, remove their access"
+        );
+    } else if mode & GROUP_ACCESS != 0 {
+        tracing::warn!(
+            name: "agent_token_group_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            fix = format!("chmod g-rwx {}", path.display()),
+            "this token file's group can reach it; read anyway; if anyone else is in the group, \
+             remove its access"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +177,44 @@ mod tests {
         for mode in [0o600, 0o700, 0o400] {
             let captured = lines(|| check(&path(), mode, WorldAccess::Refuse).unwrap());
             assert!(captured.is_empty(), "{mode:#o}: {captured:?}");
+            let captured = lines(|| check_token(&path(), mode));
+            assert!(captured.is_empty(), "token {mode:#o}: {captured:?}");
+        }
+    }
+
+    /// A token file opens at any mode; group and world access each warn,
+    /// with the fix and never the token (bead mimid-hehk.82).
+    #[test]
+    fn token_access_warns_but_opens() {
+        for (mode, event, fix) in [
+            (
+                0o640,
+                "agent_token_group_access",
+                "chmod g-rwx /state/token",
+            ),
+            (
+                0o660,
+                "agent_token_group_access",
+                "chmod g-rwx /state/token",
+            ),
+            (
+                0o644,
+                "agent_token_world_access",
+                "chmod o-rwx /state/token",
+            ),
+            (
+                0o666,
+                "agent_token_world_access",
+                "chmod o-rwx /state/token",
+            ),
+        ] {
+            let captured = lines(|| check_token(Path::new("/state/token"), mode));
+            assert_eq!(captured.len(), 1, "{mode:#o}: {captured:?}");
+            assert_eq!(captured[0]["level"], "WARN");
+            assert_eq!(captured[0]["event"], event);
+            assert_eq!(captured[0]["fields"]["path"], "/state/token");
+            assert_eq!(captured[0]["fields"]["mode"], format!("{mode:#o}"));
+            assert_eq!(captured[0]["fields"]["fix"], fix);
         }
     }
 

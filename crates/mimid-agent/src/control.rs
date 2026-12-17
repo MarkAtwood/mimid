@@ -267,10 +267,11 @@ async fn with(
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, ControlError> {
     let token_file = state_dir.join(crate::token::TOKEN_FILE);
-    let token = std::fs::read_to_string(&token_file).map_err(|source| ControlError::Token {
-        path: token_file.clone(),
-        source,
-    })?;
+    let token =
+        crate::token::read_configured_token(&token_file).map_err(|source| ControlError::Token {
+            path: token_file.clone(),
+            source,
+        })?;
     // Loopback by name, because the Host check wants a loopback name for
     // the port and an address literal of ::1 is written differently.
     let host = if at.is_ipv6() {

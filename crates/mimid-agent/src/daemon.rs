@@ -1964,12 +1964,14 @@ fn https_endpoint(tls: Option<&crate::tls::TlsSetting>, addr: SocketAddr) -> (St
     (base, names)
 }
 
-/// The trimmed contents of the server token file.
+/// The trimmed contents of the server token file. Its mode is warned
+/// about, never refused for (bead mimid-hehk.82).
 pub(crate) fn read_server_token(path: &std::path::Path) -> Result<String, StartError> {
-    let text = std::fs::read_to_string(path).map_err(|source| StartError::ServerToken {
-        path: path.to_owned(),
-        source: Some(source),
-    })?;
+    let text =
+        crate::token::read_configured_token(path).map_err(|source| StartError::ServerToken {
+            path: path.to_owned(),
+            source: Some(source),
+        })?;
     let token = text.trim();
     if token.is_empty() {
         return Err(StartError::ServerToken {
@@ -2069,6 +2071,36 @@ mod race_tests;
 mod tests {
     use super::*;
     use mimid_agent_store::connections::Connections;
+
+    /// `[agent] token_file` is a bearer credential: read it at any mode, but
+    /// warn when the group or every user can (bead mimid-hehk.82).
+    #[test]
+    fn a_server_token_file_is_read_at_any_mode_with_a_warning() {
+        use mimid_telemetry::logging::testing::lines;
+        use std::os::unix::fs::PermissionsExt;
+
+        for (mode, event) in [
+            (0o600, None),
+            (0o640, Some("agent_token_group_access")),
+            (0o644, Some("agent_token_world_access")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("server-token");
+            std::fs::write(&path, "secret\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let captured = lines(|| assert_eq!(read_server_token(&path).unwrap(), "secret"));
+            match event {
+                None => assert!(captured.is_empty(), "{mode:#o}: {captured:?}"),
+                Some(event) => {
+                    assert_eq!(captured.len(), 1, "{mode:#o}: {captured:?}");
+                    assert_eq!(captured[0]["level"], "WARN");
+                    assert_eq!(captured[0]["event"], event);
+                    assert_eq!(captured[0]["fields"]["path"], path.display().to_string());
+                    assert_eq!(captured[0]["fields"]["mode"], format!("{mode:#o}"));
+                }
+            }
+        }
+    }
 
     /// A request holding a guard until its user's stop is sent must not
     /// deadlock the shutdown: the stop goes first, then the close that

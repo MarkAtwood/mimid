@@ -72,7 +72,8 @@ pub struct Config {
     pub socket: PathBuf,
     /// The file holding the credential the program presents in its
     /// hello: the agent token or an app password (decision
-    /// mimid-1wgh.264).
+    /// mimid-1wgh.264). Read at any mode; group or other access is
+    /// warned about (bead mimid-hehk.82).
     pub credential_file: PathBuf,
     /// The name the program gives the agent (decision mimid-1wgh.266):
     /// one connection per instance.

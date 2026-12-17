@@ -112,6 +112,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -129,6 +130,7 @@ use crate::config::{BaseUrl, Domain};
 use crate::connections::{ConnectionHandle, request_source};
 use crate::httpsig::{self, SignatureParams, SigningKey, TimePolicy, VerifyingKey};
 use crate::hub::Clock;
+use crate::store::{GROUP_ACCESS, WORLD_ACCESS, WorldAccess};
 use crate::tls::ClientCertificate;
 use nonce::{NonceCache, NonceRefusal};
 
@@ -1140,16 +1142,35 @@ pub fn refuse(why: Option<&Refusal>) -> Response {
 /// mimid-75nk.13).
 ///
 /// The seed never reaches the log, and an error says only what shape was
-/// wrong, never the contents.
+/// wrong, never the contents. The file follows the database's mode rule:
+/// others' access is refused, and its group's access is warned about
+/// (bead mimid-hehk.82).
 ///
 /// # Errors
 ///
-/// [`SeedFileError::Read`] if the file cannot be read, and
+/// [`SeedFileError::Read`] if the file cannot be read,
+/// [`SeedFileError::InsecurePermissions`] if others can access it, and
 /// [`SeedFileError::Shape`] if it is neither 32 raw octets nor 64 hex
 /// characters.
 pub fn read_signing_seed(
     path: &std::path::Path,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, SeedFileError> {
+    read_signing_seed_with_access(path, WorldAccess::Refuse)
+}
+
+/// [`read_signing_seed`] with the database's override: when `world_access`
+/// is [`WorldAccess::Allow`], a file others can access is read with a
+/// warning. `allow_world_access_to_state` is what chooses it in `mimid`'s
+/// configuration.
+///
+/// # Errors
+///
+/// As [`read_signing_seed`].
+pub fn read_signing_seed_with_access(
+    path: &std::path::Path,
+    world_access: WorldAccess,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, SeedFileError> {
+    check_signing_seed_mode(path, world_access)?;
     let bytes = zeroize::Zeroizing::new(std::fs::read(path).map_err(SeedFileError::Read)?);
     if let Ok(raw) = <[u8; 32]>::try_from(bytes.as_slice()) {
         return Ok(zeroize::Zeroizing::new(raw));
@@ -1170,6 +1191,46 @@ pub fn read_signing_seed(
     Ok(seed)
 }
 
+/// `path`'s mode under the database's rule. A missing file or one that is
+/// not a regular file is left for the read, which reports it; a regular
+/// file others can access is refused unless `world_access` allows it.
+fn check_signing_seed_mode(
+    path: &std::path::Path,
+    world_access: WorldAccess,
+) -> Result<(), SeedFileError> {
+    let metadata = std::fs::metadata(path).map_err(SeedFileError::Read)?;
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & WORLD_ACCESS != 0 {
+        if world_access == WorldAccess::Refuse {
+            return Err(SeedFileError::InsecurePermissions {
+                path: path.to_owned(),
+                mode,
+            });
+        }
+        tracing::warn!(
+            name: "provider_auth_key_file_world_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            fix = format!("chmod o-rwx {}", path.display()),
+            "every user of this host can read the provider's request-signing key; read because \
+             allow_world_access_to_state is set"
+        );
+    } else if mode & GROUP_ACCESS != 0 {
+        tracing::warn!(
+            name: "provider_auth_key_file_group_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            fix = format!("chmod g-rwx {}", path.display()),
+            "the key file's group can read the provider's request-signing key; read anyway; if \
+             anything else runs under that group, remove its access"
+        );
+    }
+    Ok(())
+}
+
 /// Why `[provider_auth] key_file` could not be used.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -1177,6 +1238,20 @@ pub enum SeedFileError {
     /// The file could not be read.
     #[error("reading the key file")]
     Read(#[source] std::io::Error),
+    /// The file is accessible to others, and the configuration did not
+    /// allow it (`allow_world_access_to_state`).
+    #[error(
+        "key file {path} has mode {mode:#o}, so every user of this host can read the provider's \
+         request-signing key; run `chmod o-rwx {path}`, or set \
+         allow_world_access_to_state = true if that is meant",
+        path = path.display()
+    )]
+    InsecurePermissions {
+        /// The key file.
+        path: std::path::PathBuf,
+        /// Its permission bits.
+        mode: u32,
+    },
     /// The contents are neither 32 raw octets nor 64 hex characters. The
     /// field is the length found, never the contents.
     #[error("expected 32 raw octets or 64 hex characters, found {0} octets")]

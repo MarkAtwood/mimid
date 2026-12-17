@@ -71,7 +71,8 @@
 //!   database file. It is created mode 0600; the store refuses to open one
 //!   that grants others any access (mode bits 0o007) unless
 //!   `allow_world_access_to_state` is set, and warns about one its group
-//!   can access (0o070).
+//!   can access (0o070). `[provider_auth] key_file` is held to the same
+//!   rule when it holds the request-signing key instead.
 
 #![forbid(unsafe_code)]
 
@@ -230,8 +231,10 @@ async fn main() -> anyhow::Result<()> {
     // (bead mimid-75nk.13); otherwise made on first start and kept in the
     // database.
     let seed = match config.provider_auth.key_file.as_deref() {
-        Some(path) => mimid_server::provider_auth::read_signing_seed(path)
-            .with_context(|| format!("reading the request-signing key {}", path.display()))?,
+        Some(path) => {
+            mimid_server::provider_auth::read_signing_seed_with_access(path, world_access)
+                .with_context(|| format!("reading the request-signing key {}", path.display()))?
+        }
         None => {
             store
                 .provider_signing_seed_or_insert(|| {

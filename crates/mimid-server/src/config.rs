@@ -5,7 +5,7 @@
 //! listen = "127.0.0.1:8080"
 //! base_url = "https://mimi.a.example"
 //! database = "/var/lib/mimid/mimid.sqlite"
-//! allow_world_access_to_state = false  # optional; true opens a database others can read
+//! allow_world_access_to_state = false  # optional; true opens state files others can read
 //! max_key_packages = 97   # optional
 //! reuse_last_resort_key_packages = false  # optional; true serves a last-resort KeyPackage again
 //! blob_lifetime_secs = 2592000  # optional; uploads are deleted this long after upload (at least 3600)
@@ -184,10 +184,10 @@ pub struct Config {
     /// attachments are files in the directory `blobs` beside it
     /// ([`crate::store::BLOBS_DIR`]), also created if missing.
     pub database: PathBuf,
-    /// Open a database file or blobs directory that others on the host
-    /// can access. Off by
-    /// default: such a file is refused, and one its group can access only
-    /// warns (bead mimid-ed63; [`crate::store::WorldAccess`]).
+    /// Open a database file, blobs directory or `[provider_auth] key_file`
+    /// that others on the host can access. Off by default: such a path is
+    /// refused, and one its group can access only warns (bead
+    /// mimid-ed63; [`crate::store::WorldAccess`]).
     #[serde(default)]
     pub allow_world_access_to_state: bool,
     /// Peer providers, mapping each domain to the base URL used to reach it.

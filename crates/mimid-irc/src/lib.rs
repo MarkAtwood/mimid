@@ -21,7 +21,8 @@
 //! - **its own TLS certificate and key files** ([`tls`]);
 //! - **a credential**, the agent token or an app password, read from
 //!   `credential_file` and presented in its hello (decision
-//!   mimid-1wgh.264).
+//!   mimid-1wgh.264), with a warning if its group or every user can read
+//!   it (bead mimid-hehk.82).
 //!
 //! The agent's in-process `[irc]` stays the default; this program is the
 //! switch. Both may run against one agent at once, and so may two of
@@ -49,6 +50,8 @@
 //!   directory, `lock` and `irc.sqlite`: SQLite makes `irc.sqlite-wal`
 //!   and `-shm` with the database's mode. They keep out other users of
 //!   the machine and nothing else; `irc.sqlite` is not encrypted.
+//! - `credential_file`'s mode is checked once, at start. Group or world
+//!   access warns rather than refuses; the credential is read either way.
 
 #![forbid(unsafe_code)]
 
@@ -380,20 +383,23 @@ fn check_mode(path: &Path, mode: u32, world_access: WorldAccess) -> Result<(), P
 }
 
 /// The credential in the file at `path`, without the whitespace around
-/// it. The file must be readable by its owner alone, as the agent's
-/// `agent-token` is.
+/// it.
+///
+/// A credential is read at any mode, but group or world access is warned
+/// about (`irc_credential_group_access`, `irc_credential_world_access`),
+/// as it is for the agent's configured tokens (bead mimid-hehk.82). This
+/// check is local rather than `mimid_agent_core::file_mode::check`: that
+/// helper speaks of the agent's MLS state, while this file is a
+/// front-end credential, and its warning must say what is exposed and
+/// where its configuration is. `MetadataExt` is already the program's
+/// facility for its state's modes.
 fn read_credential(path: &Path) -> Result<Vec<u8>, ProgramError> {
     let fail = |detail: String| ProgramError::Credential {
         path: path.to_owned(),
         detail,
     };
     let meta = std::fs::metadata(path).map_err(|e| fail(format!("cannot be read: {e}")))?;
-    let mode = meta.mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(fail(format!(
-            "has mode {mode:#o}; it must not be accessible to group or others"
-        )));
-    }
+    warn_credential_mode(path, meta.mode());
     if meta.len() > MAX_CREDENTIAL_FILE_LEN {
         return Err(fail(format!(
             "is longer than {MAX_CREDENTIAL_FILE_LEN} octets"
@@ -413,6 +419,32 @@ fn read_credential(path: &Path) -> Result<Vec<u8>, ProgramError> {
     Ok(credential.to_vec())
 }
 
+/// Warns when the credential file's group or every user can reach it.
+/// Never refuses: a credential may be installed by a secret manager with
+/// a group, and the agent reads its configured tokens the same way.
+fn warn_credential_mode(path: &Path, mode: u32) {
+    let mode = mode & 0o777;
+    if mode & WORLD_ACCESS != 0 {
+        tracing::warn!(
+            name: "irc_credential_world_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            fix = format!("chmod o-rwx {}", path.display()),
+            "every user of this machine can read mimid-irc's agent credential; read anyway; if \
+             that is not meant, remove their access"
+        );
+    } else if mode & GROUP_ACCESS != 0 {
+        tracing::warn!(
+            name: "irc_credential_group_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            fix = format!("chmod g-rwx {}", path.display()),
+            "this credential file's group can read mimid-irc's agent credential; read anyway; \
+             if anyone else is in the group, remove its access"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -429,15 +461,24 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_file_is_read_trimmed_and_only_when_private() {
+    fn a_credential_file_is_read_trimmed_with_an_open_mode_warning() {
         let dir = tempfile::tempdir().unwrap();
         let good = write(dir.path(), "good", b"  secret\n", 0o600);
-        assert_eq!(read_credential(&good).unwrap(), b"secret");
-        let open = write(dir.path(), "open", b"secret", 0o640);
-        let Err(ProgramError::Credential { detail, .. }) = read_credential(&open) else {
-            panic!("a group-readable file was read");
-        };
-        assert!(!detail.contains("secret"), "{detail}");
+        let captured = lines(|| assert_eq!(read_credential(&good).unwrap(), b"secret"));
+        assert!(captured.is_empty(), "{captured:?}");
+        for (mode, event) in [
+            (0o640, "irc_credential_group_access"),
+            (0o644, "irc_credential_world_access"),
+        ] {
+            let open = write(dir.path(), "open", b"secret", mode);
+            let captured = lines(|| assert_eq!(read_credential(&open).unwrap(), b"secret"));
+            assert_eq!(captured.len(), 1, "{mode:#o}: {captured:?}");
+            assert_eq!(captured[0]["level"], "WARN");
+            assert_eq!(captured[0]["event"], event);
+            assert_eq!(captured[0]["fields"]["path"], open.display().to_string());
+            assert_eq!(captured[0]["fields"]["mode"], format!("{mode:#o}"));
+            assert!(!captured[0].to_string().contains("secret"), "{captured:?}");
+        }
         let empty = write(dir.path(), "empty", b" \n", 0o600);
         assert!(read_credential(&empty).is_err());
         let at = write(

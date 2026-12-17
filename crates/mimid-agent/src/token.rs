@@ -8,11 +8,13 @@
 //! partial one. An empty file left by an interrupted creation in an older
 //! version is replaced on the next load. The file is created with mode
 //! 0600 (never chmod-ed afterwards, so it is never readable by others, even
-//! briefly); a client running as the same user reads it there.
+//! briefly); a client running as the same user reads it there. An existing
+//! file whose group or others can reach is read with a warning
+//! (bead mimid-hehk.82).
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -242,17 +244,32 @@ impl LocalToken {
     }
 }
 
-/// The token file's text, or `None` when there is no file.
+/// The token file's text, or `None` when there is no file. An existing
+/// file whose group or every user can reach is read with a warning
+/// (`mimid_agent_core::file_mode::check_token`), never refused for its
+/// mode.
 fn read_token_file(path: &Path) -> std::io::Result<Option<String>> {
     match OpenOptions::new().read(true).open(path) {
-        Ok(mut file) => {
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            Ok(Some(text))
-        }
+        Ok(file) => read_open_token(path, file).map(Some),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// A token file named by the configuration, read whole. Its mode is
+/// warned about before its contents are read (bead mimid-hehk.82).
+pub(crate) fn read_configured_token(path: &Path) -> std::io::Result<String> {
+    let file = OpenOptions::new().read(true).open(path)?;
+    read_open_token(path, file)
+}
+
+/// The text of an open token file, after its mode's warning.
+fn read_open_token(path: &Path, mut file: std::fs::File) -> std::io::Result<String> {
+    let mode = file.metadata()?.permissions().mode();
+    mimid_agent_core::file_mode::check_token(path, mode);
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Why the local token could not be had.
@@ -389,6 +406,39 @@ mod tests {
         // A token from another state directory is another token.
         let other = LocalToken::load_or_create(&dir.path().join("other")).unwrap();
         assert!(!other.matches(text.as_bytes()));
+    }
+
+    #[test]
+    fn an_existing_token_file_with_group_or_world_access_warns() {
+        use mimid_telemetry::logging::testing::lines;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let first = LocalToken::load_or_create(&state).unwrap();
+        let path = state.join(TOKEN_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (mode, event) in [
+            (0o600, None),
+            (0o640, Some("agent_token_group_access")),
+            (0o644, Some("agent_token_world_access")),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let captured = lines(|| {
+                let again = LocalToken::load_or_create(&state).unwrap();
+                assert!(again.matches(text.as_bytes()));
+                assert!(first.matches(text.as_bytes()));
+            });
+            match event {
+                None => assert!(captured.is_empty(), "{mode:#o}: {captured:?}"),
+                Some(event) => {
+                    assert_eq!(captured.len(), 1, "{mode:#o}: {captured:?}");
+                    assert_eq!(captured[0]["level"], "WARN");
+                    assert_eq!(captured[0]["event"], event);
+                    assert_eq!(captured[0]["fields"]["path"], path.display().to_string());
+                    assert_eq!(captured[0]["fields"]["mode"], format!("{mode:#o}"));
+                }
+            }
+        }
     }
 
     #[test]
