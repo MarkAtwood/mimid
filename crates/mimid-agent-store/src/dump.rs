@@ -17,6 +17,10 @@
 //! left out. `dump users` never writes a user's live-stream token or SCRAM
 //! salt: those columns are left out of the rows.
 //!
+//! `dump state` counts a table with `user_id` for that user. A table
+//! without one is the database's and not a user's, so its count is the
+//! whole database's, and in a `--user` view `rows_global` names it.
+//!
 //! A read is not dangerous on one's own agent. The keys and the
 //! plaintext are already in the user's own file, 0600 under a 0700
 //! directory, and this saves them writing SQL rather than giving them
@@ -456,6 +460,40 @@ fn count(connection: &Connection, path: &Path, table: &str) -> Result<i64, DumpE
     )
 }
 
+/// `table`'s columns, in the database's own order.
+fn columns(connection: &Connection, path: &Path, table: &str) -> Result<Vec<String>, DumpError> {
+    let mut statement = sql(
+        path,
+        connection.prepare(&format!(
+            "SELECT name FROM pragma_table_info({})",
+            quoted_text(table)
+        )),
+    )?;
+    sql(
+        path,
+        statement
+            .query_map([], |row| row.get(0))
+            .and_then(Iterator::collect),
+    )
+}
+
+/// `table`'s rows of user `user`, for a table with `user_id`.
+fn count_user(
+    connection: &Connection,
+    path: &Path,
+    table: &str,
+    user: i64,
+) -> Result<i64, DumpError> {
+    sql(
+        path,
+        connection.query_row(
+            &format!("SELECT count(*) FROM {} WHERE user_id = ?1", quoted(table)),
+            [user],
+            |row| row.get(0),
+        ),
+    )
+}
+
 /// Writes every table with its rows and whether it needs a file.
 fn tables(path: &Path, out: &mut dyn Write) -> Result<(), DumpError> {
     let connection = open(path)?;
@@ -641,46 +679,45 @@ fn state(
 ) -> Result<(), DumpError> {
     let connection = open(path)?;
     let names = table_names(&connection, path)?;
-    let mut counts = Map::new();
-    for name in &names {
-        counts.insert(name.clone(), json!(count(&connection, path, name)?));
-    }
+    // The user --user names, or the database's one user. Resolved here
+    // so that every count below can be that user's.
+    let named_id = match named {
+        Some(name) => Some(user_id(&connection, path, name)?),
+        None => None,
+    };
+    let mut scope = named_id;
     // From `agent_state` where an agent wrote it, and from the store's
     // own `meta` row otherwise, which is the same user. The row itself
     // is described by the crate that owns it, since its shape is that
     // crate's own.
     let mut agent = Value::Null;
     let user: Option<String> = if names.iter().any(|name| name == "agent_state") {
-        // The user --user names, or the database's one user.
-        let rows: Vec<(String, String)> = match named {
-            Some(name) => {
-                user_id(&connection, path, name)?;
-                sql(
-                    path,
-                    connection
-                        .prepare(
-                            "SELECT users.user_uri, agent_state.record FROM agent_state
-                             JOIN users ON users.id = agent_state.user_id
-                             WHERE users.name = ?1",
-                        )
-                        .and_then(|mut select| {
-                            select
-                                .query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))?
-                                .collect()
-                        }),
-                )?
-            }
+        let rows: Vec<(i64, String, String)> = match named_id {
+            Some(id) => sql(
+                path,
+                connection
+                    .prepare(
+                        "SELECT users.id, users.user_uri, agent_state.record FROM agent_state
+                         JOIN users ON users.id = agent_state.user_id
+                         WHERE users.id = ?1",
+                    )
+                    .and_then(|mut select| {
+                        select
+                            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                            .collect()
+                    }),
+            )?,
             None => sql(
                 path,
                 connection
                     .prepare(
-                        "SELECT users.user_uri, agent_state.record FROM agent_state
+                        "SELECT users.id, users.user_uri, agent_state.record FROM agent_state
                          JOIN users ON users.id = agent_state.user_id
                          ORDER BY agent_state.user_id LIMIT 2",
                     )
                     .and_then(|mut select| {
                         select
-                            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                             .collect()
                     }),
             )?,
@@ -689,26 +726,73 @@ fn state(
             return Err(DumpError::ManyUsers);
         }
         match rows.into_iter().next() {
-            Some((user, record)) => {
+            Some((id, user, record)) => {
                 agent = mimid_agent_core::describe_state(&record)
                     .map_err(|source| DumpError::NotJson { source })?;
+                scope = Some(id);
                 Some(user)
             }
             None => None,
         }
     } else {
-        let json: Option<String> = sql(
-            path,
-            connection
-                .query_row(
-                    "SELECT record FROM meta WHERE key = 'user' ORDER BY user_id LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional(),
-        )?;
-        json.and_then(|text| serde_json::from_str(&text).ok())
+        // The same user's `meta` row, when there is no agent_state:
+        // named, or the file's first. Never another user's.
+        let row: Option<(i64, String)> = match named_id {
+            Some(id) => sql(
+                path,
+                connection
+                    .query_row(
+                        "SELECT user_id, record FROM meta WHERE key = 'user' AND user_id = ?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional(),
+            )?,
+            None => sql(
+                path,
+                connection
+                    .query_row(
+                        "SELECT user_id, record FROM meta WHERE key = 'user' ORDER BY user_id LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional(),
+            )?,
+        };
+        match row {
+            Some((id, text)) => {
+                scope = Some(id);
+                serde_json::from_str(&text).ok()
+            }
+            None => None,
+        }
     };
+    // A table with user_id counts that user's rows. One without it is
+    // the database's and not a user's, so its count is the whole
+    // database's and is named in `rows_global` rather than passed off
+    // as the named user's.
+    let mut counts = Map::new();
+    let mut global = Vec::new();
+    for name in &names {
+        let keyed = match scope {
+            Some(_) => columns(&connection, path, name)?
+                .iter()
+                .any(|column| column == "user_id"),
+            None => false,
+        };
+        match scope {
+            Some(id) if keyed => {
+                counts.insert(
+                    name.clone(),
+                    json!(count_user(&connection, path, name, id)?),
+                );
+            }
+            _ => {
+                counts.insert(name.clone(), json!(count(&connection, path, name)?));
+                global.push(name.clone());
+            }
+        }
+    }
     // By kind, because what an entry costs to lose differs: a message
     // is one room's, a Commit is every member's next epoch.
     //
@@ -718,11 +802,23 @@ fn state(
     // where it is there rather than failing the whole view.
     let mut outbox = Map::new();
     if names.iter().any(|name| name == "outbox") {
-        let mut statement = sql(
-            path,
-            connection.prepare("SELECT kind, count(*) FROM outbox GROUP BY kind ORDER BY kind"),
-        )?;
-        let mut queried = sql(path, statement.query([]))?;
+        let mut statement = match scope {
+            Some(_) => sql(
+                path,
+                connection.prepare(
+                    "SELECT kind, count(*) FROM outbox WHERE user_id = ?1
+                     GROUP BY kind ORDER BY kind",
+                ),
+            )?,
+            None => sql(
+                path,
+                connection.prepare("SELECT kind, count(*) FROM outbox GROUP BY kind ORDER BY kind"),
+            )?,
+        };
+        let mut queried = match scope {
+            Some(id) => sql(path, statement.query([id]))?,
+            None => sql(path, statement.query([]))?,
+        };
         while let Some(row) = sql(path, queried.next())? {
             let kind: String = sql(path, row.get(0))?;
             let entries: i64 = sql(path, row.get(1))?;
@@ -730,12 +826,22 @@ fn state(
         }
     }
     let journal: (Option<i64>, Option<i64>) = if names.iter().any(|name| name == "journal") {
-        sql(
-            path,
-            connection.query_row("SELECT min(seq), max(seq) FROM journal", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            }),
-        )?
+        match scope {
+            Some(id) => sql(
+                path,
+                connection.query_row(
+                    "SELECT min(seq), max(seq) FROM journal WHERE user_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ),
+            )?,
+            None => sql(
+                path,
+                connection.query_row("SELECT min(seq), max(seq) FROM journal", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                }),
+            )?,
+        }
     } else {
         (None, None)
     };
@@ -750,31 +856,34 @@ fn state(
     } else {
         Value::Array(Vec::new())
     };
-    write(
-        out,
-        &json!({
-            "database": path.display().to_string(),
-            "bytes": std::fs::metadata(path).map(|m| m.len()).unwrap_or_default(),
-            "user": user,
-            "agent": agent,
-            "groups": groups,
-            "rows": Value::Object(counts),
-            "outbox": Value::Object(outbox),
-            "journal": {"first_seq": journal.0, "last_seq": journal.1},
-            "blobs": {"directory": blobs.display().to_string(), "files": blob_files},
-            "not_saved": [
-                "mimid-agent-store's State::own_did, read from the user's own leaves at \
-                 each sync and kept in memory; `dump live` asks the daemon for it",
-                "mimid-agent-store's State::invites, the same; the agent's own `invites` \
-                 under `agent` is a different one, and is saved",
-            ],
-            "not_here": [
-                "a group's ratchet tree as TLS: `groups` gives its members, which is \
-                 what the tree says about who is in the room, and mimi-mls's \
-                 Member::ratchet_tree gives the encoding to anyone who needs the bytes",
-            ],
-        }),
-    )
+    let mut view = json!({
+        "database": path.display().to_string(),
+        "bytes": std::fs::metadata(path).map(|m| m.len()).unwrap_or_default(),
+        "user": user,
+        "agent": agent,
+        "groups": groups,
+        "rows": Value::Object(counts),
+        "outbox": Value::Object(outbox),
+        "journal": {"first_seq": journal.0, "last_seq": journal.1},
+        "blobs": {"directory": blobs.display().to_string(), "files": blob_files},
+        "not_saved": [
+            "mimid-agent-store's State::own_did, read from the user's own leaves at \
+             each sync and kept in memory; `dump live` asks the daemon for it",
+            "mimid-agent-store's State::invites, the same; the agent's own `invites` \
+             under `agent` is a different one, and is saved",
+        ],
+        "not_here": [
+            "a group's ratchet tree as TLS: `groups` gives its members, which is \
+             what the tree says about who is in the room, and mimi-mls's \
+             Member::ratchet_tree gives the encoding to anyone who needs the bytes",
+        ],
+    });
+    // A user's view names the tables whose counts are not that user's.
+    // Without --user the one user's output stays as it was.
+    if named.is_some() {
+        view["rows_global"] = json!(global);
+    }
+    write(out, &view)
 }
 
 /// Writes `value` and a newline.

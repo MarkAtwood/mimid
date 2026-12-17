@@ -10,14 +10,29 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use mimid_agent_core::users;
+use mimid_agent_core::{Agent, AgentConfig, DATABASE_FILE, StateLock, WorldAccess};
 use mimid_agent_store::State;
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::db::Database;
 use mimid_agent_store::dump::{PLAIN, dump};
-use serde_json::Value;
+use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::directory::directory;
+use mimid_server::follower::Follower;
+use mimid_server::follower::key_packages::KeyPackages;
+use mimid_server::follower::relay::Relay;
+use mimid_server::http::router;
+use mimid_server::hub::fanout::Fanout;
+use mimid_server::hub::{Clock, Hub, SystemClock};
+use mimid_server::peer::PeerClient;
+use mimid_server::stream::{self, StreamOptions};
+use serde_json::{Value, json};
 
+const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
 
 /// A database with this user's row, and the credential tables beside
@@ -50,6 +65,90 @@ fn ran(path: &Path, words: &[&str]) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+/// A provider with an account for each of `users`, for a test that needs
+/// the database a real `Agent` writes.
+struct TestServer {
+    base: String,
+    tokens: BTreeMap<String, String>,
+}
+
+impl TestServer {
+    async fn start(dir: &Path, users: &[&str]) -> Self {
+        let domain = Domain::try_from("a.example".to_owned()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_text = format!("http://{}", listener.local_addr().unwrap());
+        let base = BaseUrl::try_from(base_text.clone()).unwrap();
+        let store =
+            mimid_server::store::Store::open_without_fsync(&dir.join("server.sqlite"), &domain)
+                .await
+                .unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let peers = || PeerClient::new(&domain, BTreeMap::new()).unwrap();
+        let key_packages = Arc::new(KeyPackages::new(
+            store.clone(),
+            domain.clone(),
+            Arc::clone(&clock),
+        ));
+        let follower = Arc::new(
+            Follower::new(domain.clone(), store.clone(), Arc::clone(&clock))
+                .with_peers(peers())
+                .with_key_packages(Arc::clone(&key_packages)),
+        );
+        let fanout = Fanout::new(
+            store.clone(),
+            domain.clone(),
+            peers(),
+            Arc::clone(&follower),
+            Arc::clone(&clock),
+        )
+        .spawn();
+        let hub = Arc::new(
+            Hub::open(store.clone(), domain.clone(), Arc::clone(&clock))
+                .await
+                .unwrap()
+                .with_fanout(fanout)
+                .with_peers(peers())
+                .with_local_key_material(Arc::clone(&key_packages) as _),
+        );
+        follower
+            .set_relay(Relay::new(Arc::clone(&hub), peers()))
+            .unwrap();
+        let mut tokens = BTreeMap::new();
+        for user in users {
+            let account = store.create_account(&domain, user, 1).await.unwrap();
+            let token = store.issue_token(&account, 2).await.unwrap();
+            tokens.insert((*user).to_owned(), token.expose_secret());
+        }
+        let stream_routes = stream::router(
+            &base,
+            store,
+            Arc::clone(&hub),
+            Arc::clone(&follower),
+            StreamOptions::default(),
+        )
+        .unwrap();
+        let app = router(directory(&base), hub, follower).merge(stream_routes);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            base: base_text,
+            tokens,
+        }
+    }
+
+    fn config(&self, user: &str, state_dir: PathBuf) -> AgentConfig {
+        AgentConfig {
+            server_url: self.base.clone(),
+            token: self.tokens[user].clone(),
+            user_uri: user.to_owned(),
+            state_dir,
+            full_tree_hubs: Vec::new(),
+            did_webvh: Default::default(),
+            world_access: Default::default(),
+            server_roots: Vec::new(),
+        }
+    }
 }
 
 /// What `dump <words>` refused.
@@ -362,6 +461,10 @@ fn what_no_dump_can_see_is_named_rather_than_reported_empty() {
     assert_eq!(state["rows"]["credentials"], 1, "{state:#?}");
     assert_eq!(state["blobs"]["files"], 0, "{state:#?}");
 
+    // With one user the view is as it was: no global-label field is
+    // needed, and the output is unchanged.
+    assert!(state.get("rows_global").is_none(), "{state:#?}");
+
     // own_did and invites are in a running agent's memory and never
     // saved, so a dump that reported them empty would be lying.
     let absent = state["not_saved"].as_array().unwrap();
@@ -381,6 +484,128 @@ fn a_database_that_is_not_there_is_an_error_and_not_a_new_one() {
     let error = refused(&path, &["tables"]);
     assert!(error.contains("nothing to dump"), "{error}");
     assert!(!path.exists(), "and made no database");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_is_the_named_users_and_global_counts_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path(), &[ALICE, BOB]).await;
+    let state_dir = dir.path().join("state");
+    let lock = Arc::new(StateLock::take_dir(&state_dir, WorldAccess::default()).unwrap());
+    let path = state_dir.join(DATABASE_FILE);
+    // Two agents of one database, as a multi-user daemon holds them:
+    // each writes its own agent_state row, so the state view has a real
+    // one to choose and a real one to leave out.
+    let gate = mimid_agent_core::write_gate::WriteGate::of(&path);
+    let alice = gate
+        .with_turn(|| users::single_user_at(&path, ALICE, &server.tokens[ALICE]))
+        .await
+        .unwrap();
+    let bob = gate
+        .with_turn(|| users::add_at(&path, BOB, &server.tokens[BOB]))
+        .await
+        .unwrap();
+    let mut alice_agent = Agent::open_for_held(
+        server.config(ALICE, state_dir.clone()),
+        &alice,
+        Arc::clone(&lock),
+    )
+    .await
+    .unwrap();
+    let mut bob_agent = Agent::open_for_held(
+        server.config(BOB, state_dir.clone()),
+        &bob,
+        Arc::clone(&lock),
+    )
+    .await
+    .unwrap();
+    bob_agent.close().await;
+    alice_agent.close().await;
+    drop(bob_agent);
+    drop(alice_agent);
+    drop(lock);
+
+    // One user's queued message and journal entry, and the other's
+    // queued Commit and journal entry. The tables are the agent's own,
+    // made above; only the rows of this scenario are written here.
+    let alice_id = alice.user_id().get();
+    let bob_id = bob.user_id().get();
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    for (user, kind) in [(alice_id, "message"), (bob_id, "commit")] {
+        connection
+            .execute(
+                "INSERT INTO outbox (user_id, room, kind, wire, removed)
+                 VALUES (?1, 'mimi://a.example/r/room', ?2, x'00', 'none')",
+                rusqlite::params![user, kind],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO journal (user_id, entry) VALUES (?1, '{}')",
+                [user],
+            )
+            .unwrap();
+    }
+    let (alice_first, alice_last): (Option<i64>, Option<i64>) = connection
+        .query_row(
+            "SELECT min(seq), max(seq) FROM journal WHERE user_id = ?1",
+            [alice_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let alice_outbox: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM outbox WHERE user_id = ?1",
+            [alice_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let alice_journal: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM journal WHERE user_id = ?1",
+            [alice_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(connection);
+
+    // A database of two users' state needs its user named.
+    let error = refused(&path, &["state"]);
+    assert!(error.contains("--user"), "{error}");
+
+    let said = ran(&path, &["state", "--user", "alice"]);
+    let state = &said[0];
+    assert_eq!(state["user"], ALICE, "{state:#?}");
+    // Neither bob's queued Commit nor his journal's sequence.
+    assert_eq!(state["outbox"], json!({"message": 1}), "{state:#?}");
+    assert_eq!(
+        state["journal"],
+        json!({"first_seq": alice_first, "last_seq": alice_last}),
+        "{state:#?}"
+    );
+    assert_eq!(state["rows"]["agent_state"], 1, "{state:#?}");
+    assert_eq!(state["rows"]["outbox"], alice_outbox, "{state:#?}");
+    assert_eq!(state["rows"]["journal"], alice_journal, "{state:#?}");
+
+    // A table with no user_id counts the whole database, and says so.
+    assert_eq!(state["rows"]["users"], 2, "{state:#?}");
+    let global: Vec<&str> = state["rows_global"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    for name in ["users", "schema_version", "sqlite_sequence"] {
+        assert!(global.contains(&name), "{name} is global: {state:#?}");
+    }
+    for name in ["agent_state", "outbox", "journal"] {
+        assert!(!global.contains(&name), "{name} is a user's: {state:#?}");
+    }
+
+    // The other user's view is the other user's, not this one's.
+    let bobs = ran(&path, &["state", "--user", "bob"]);
+    assert_eq!(bobs[0]["user"], BOB, "{:#?}", bobs[0]);
+    assert_eq!(bobs[0]["outbox"], json!({"commit": 1}), "{:#?}", bobs[0]);
 }
 
 #[test]
