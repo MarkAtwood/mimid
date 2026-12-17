@@ -364,10 +364,20 @@ impl State {
             }
         };
         let message = self.messages.get(key)?;
+        // A change-refused notice has no expiry of its own, so a
+        // disappearing message's text must not be quoted into it: the
+        // quote would outlive the message. The empty body takes the
+        // same "message without text" path as a message with no text
+        // (bead mimid-hehk.28).
+        let body = if message.expiry.is_none() {
+            message.body.as_str()
+        } else {
+            ""
+        };
         Some(Undone {
             room: message.room.clone(),
             mimi_id: change.mimi_id,
-            body: crate::notice::change_refused_notice(refused, reaction.as_deref(), &message.body),
+            body: crate::notice::change_refused_notice(refused, reaction.as_deref(), body),
             kind: NoticeKind::ChangeRefused {
                 change: refused,
                 message: change.message.clone(),

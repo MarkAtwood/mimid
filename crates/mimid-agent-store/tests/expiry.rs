@@ -28,13 +28,14 @@ use std::time::Duration;
 
 use mimi_content::Expiration;
 use mimid_agent_core::{Agent, AgentConfig, ContentOptions, FailPoint};
-use mimid_agent_store::action::OutgoingFile;
+use mimid_agent_store::action::{Outcome as ActionOutcome, OutgoingFile};
 use mimid_agent_store::blobs::{BlobStore, MIN_UNREFERENCED_AGE};
 use mimid_agent_store::content::BodyType;
 use mimid_agent_store::expiry::ExpiryError;
-use mimid_agent_store::record::{Key, MessageExpiry, Octets, Tombstone};
+use mimid_agent_store::record::{Key, MessageExpiry, NoticeKind, Octets, RefusedChange, Tombstone};
 use mimid_agent_store::sync::now_ms;
 use mimid_agent_store::{ActionError, Change, FileError, Frontend, InvitePolicy, Store, SyncError};
+use mimid_live::OpKind;
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -296,6 +297,153 @@ fn at(ms: u64) -> MessageExpiry {
     MessageExpiry {
         sender_expires_at: Some(ms),
         ..MessageExpiry::default()
+    }
+}
+
+/// Sends `text` from bob with `expiry`, applied to his record; its key.
+async fn send_from_bob(pair: &Pair, text: &str, expiry: MessageExpiry) -> Key {
+    let key = pair.bob.new_key();
+    pair.bob
+        .send_with(key.clone(), &pair.room_b, text, &[], expiry)
+        .await
+        .unwrap();
+    key
+}
+
+/// Moves alice's room on by one epoch, once she has caught up with bob,
+/// so the hub refuses as `epochTooOld` the outbox entries bob built at
+/// the epoch he is at now. Woken by the server and alice's stream, never
+/// by the clock.
+async fn advance_room_epoch(pair: &Pair) {
+    let uri = pair.alice.state().rooms[&pair.room_a].uri.clone();
+    let epoch = pair.bob.agent().lock().await.epoch(&uri).unwrap();
+    let agent = pair.alice.agent();
+    let mut alice = agent.lock().await;
+    let mut watch = pair.changes.watch_agent(&alice);
+    watch
+        .until("alice to catch up with bob's epoch", async || {
+            if alice.epoch(&uri).is_ok_and(|at| at >= epoch) {
+                return common::Outcome::Ready(());
+            }
+            let _ = alice.poll().await.unwrap();
+            common::Outcome::Waiting
+        })
+        .await;
+    alice.set_room_subject(&uri, "moved on").await.unwrap();
+}
+
+/// Bead mimid-hehk.28 (regression): a queued change the hub refuses is
+/// undone with a notice. Such a notice has no expiry of its own, so it
+/// must not carry into history the text of a message that is going to
+/// disappear. Every kind of `MessageExpiry` takes the same path; a
+/// message with none keeps its quoted excerpt.
+#[tokio::test]
+async fn a_refusal_does_not_quote_a_disappearing_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    let cases = [
+        (
+            send_from_bob(&pair, "plain secret", MessageExpiry::default()).await,
+            "plain secret",
+            false,
+        ),
+        (
+            send_from_bob(&pair, "expires secret", at(now_ms() + 3_600_000)).await,
+            "expires secret",
+            true,
+        ),
+        (
+            send_from_bob(
+                &pair,
+                "burn secret",
+                MessageExpiry {
+                    burn_on_read: true,
+                    ..MessageExpiry::default()
+                },
+            )
+            .await,
+            "burn secret",
+            true,
+        ),
+        (
+            send_from_bob(
+                &pair,
+                "after-read secret",
+                MessageExpiry {
+                    expires_after_read_seconds: Some(60),
+                    ..MessageExpiry::default()
+                },
+            )
+            .await,
+            "after-read secret",
+            true,
+        ),
+    ];
+    for (key, _, _) in &cases {
+        pair.bob.provider().fail_next_request(OpKind::Send);
+        let (_, outcome) = pair.bob.edit(key, "edited", BodyType::Plain).await.unwrap();
+        assert_eq!(outcome, ActionOutcome::Queued);
+    }
+
+    advance_room_epoch(&pair).await;
+    let mut watch = pair.changes.watch_all(&[&pair.bob]);
+    watch
+        .until("the four refusals told", async || {
+            pair.bob.sync().await.unwrap();
+            let state = pair.bob.state();
+            let told = state
+                .messages
+                .values()
+                .filter(|m| {
+                    matches!(
+                        &m.notice,
+                        Some(NoticeKind::ChangeRefused {
+                            change: RefusedChange::Edit,
+                            ..
+                        })
+                    )
+                })
+                .count();
+            if told == cases.len() {
+                common::Outcome::Ready(())
+            } else {
+                common::Outcome::Waiting
+            }
+        })
+        .await;
+    assert!(pair.bob.state().queued_changes.is_empty());
+
+    for (key, text, disappearing) in &cases {
+        let state = pair.bob.state();
+        let notice = state
+            .messages
+            .values()
+            .find(|m| {
+                matches!(
+                    &m.notice,
+                    Some(NoticeKind::ChangeRefused {
+                        change: RefusedChange::Edit,
+                        message,
+                    }) if message == key
+                )
+            })
+            .unwrap_or_else(|| panic!("no refusal notice for {text:?}"));
+        assert!(notice.expiry.is_none(), "notice expiry changed");
+        if *disappearing {
+            assert!(!notice.body.contains(text), "{}", notice.body);
+            assert!(
+                notice.body.contains("a message without text"),
+                "{}",
+                notice.body
+            );
+        } else {
+            assert!(
+                notice.body.contains(&format!("\"{text}\"")),
+                "{}",
+                notice.body
+            );
+        }
     }
 }
 
