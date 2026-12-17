@@ -897,7 +897,7 @@ impl Store {
                         tracing::warn!(
                             name: "agent_half_made_room_kept",
                             room_id = %uri,
-                            error = %leave,
+                            error = &leave as &dyn std::error::Error,
                             "a half-made room could not be left"
                         );
                     }

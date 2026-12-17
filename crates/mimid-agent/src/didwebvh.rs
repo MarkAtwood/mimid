@@ -88,7 +88,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use mimid_agent_core::mls_didwebvh::{
-    DidWebvhCredential, MAX_DID_LOG_LENGTH, MAX_WITNESS_FILE_LENGTH,
+    CredentialError, DidWebvhCredential, MAX_DID_LOG_LENGTH, MAX_WITNESS_FILE_LENGTH,
 };
 use mimid_agent_core::{AgentError, DidWebvhApplied};
 use mimid_agent_store::Store;
@@ -272,6 +272,29 @@ pub(crate) struct LogWatch {
     retry: Arc<Notify>,
 }
 
+/// Why [`LogWatch::read`] could not read its files.
+#[derive(Debug, thiserror::Error)]
+enum ReadError {
+    /// A file could not be read.
+    #[error("{}", path.display())]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The files hold no DIDWebVHCredential within its limits.
+    #[error("{}", path.display())]
+    Credential {
+        /// The log file.
+        path: PathBuf,
+        /// Why the credential cannot be built.
+        #[source]
+        source: CredentialError,
+    },
+}
+
 /// The inotify watch of a [`LogWatch`]'s files, to run beside the sync
 /// loop ([`LogEvents::run`]).
 pub(crate) struct LogEvents {
@@ -351,9 +374,13 @@ impl LogWatch {
     }
 
     /// The credential in the files and the SHA-256 of their contents.
-    fn read(&self) -> Result<(DidWebvhCredential, [u8; 32]), String> {
-        let read =
-            |path: &Path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+    fn read(&self) -> Result<(DidWebvhCredential, [u8; 32]), ReadError> {
+        let read = |path: &Path| {
+            std::fs::read(path).map_err(|source| ReadError::Io {
+                path: path.to_owned(),
+                source,
+            })
+        };
         let log = read(&self.log)?;
         let witness = self
             .witness
@@ -366,8 +393,11 @@ impl LogWatch {
         hash.update(&log);
         hash.update(&witness);
         let digest: [u8; 32] = hash.finalize().into();
-        let credential = DidWebvhCredential::new(log, witness)
-            .map_err(|e| format!("{}: {}", self.log.display(), reason(&e)))?;
+        let credential =
+            DidWebvhCredential::new(log, witness).map_err(|source| ReadError::Credential {
+                path: self.log.clone(),
+                source,
+            })?;
         Ok((credential, digest))
     }
 
@@ -385,7 +415,7 @@ impl LogWatch {
             Err(error) => {
                 tracing::warn!(
                     name: "agent_did_webvh_log_unreadable",
-                    error = %error,
+                    error = &error as &dyn std::error::Error,
                     "the did:webvh log file cannot be used"
                 );
                 return;

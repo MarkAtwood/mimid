@@ -360,19 +360,39 @@ pub fn build_group(spec: &GroupSpec, group_id: &[u8]) -> BuiltGroup {
 
 /// The text of every `tracing` event, at every level, from every thread of
 /// this test binary since [`capture_logs`] was first called.
-pub struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+pub struct CapturedLogs {
+    text: Arc<Mutex<Vec<u8>>>,
+    written: Arc<tokio::sync::Notify>,
+}
 
 impl CapturedLogs {
     pub fn contents(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        String::from_utf8_lossy(&self.text.lock().unwrap()).into_owned()
+    }
+
+    /// Waits until the capture holds a line containing `what`, and
+    /// returns the capture then. The wait is on a write, not a clock.
+    pub async fn wait_for(&self, what: &str) -> String {
+        loop {
+            let written = self.written.notified();
+            let text = self.contents();
+            if text.contains(what) {
+                return text;
+            }
+            written.await;
+        }
     }
 }
 
-struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+struct CaptureWriter {
+    text: Arc<Mutex<Vec<u8>>>,
+    written: Arc<tokio::sync::Notify>,
+}
 
 impl Write for CaptureWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        self.text.lock().unwrap().extend_from_slice(buf);
+        self.written.notify_one();
         Ok(buf.len())
     }
 
@@ -390,16 +410,24 @@ pub fn capture_logs() -> &'static CapturedLogs {
     static CAPTURE: OnceLock<CapturedLogs> = OnceLock::new();
     CAPTURE.get_or_init(|| {
         let buffer = Arc::new(Mutex::new(Vec::new()));
+        let written = Arc::new(tokio::sync::Notify::new());
         let writer = Arc::clone(&buffer);
+        let writer_notify = Arc::clone(&written);
         tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::new(
                 mimid_telemetry::logging::cap_secret_bearing("trace"),
             ))
             .with_ansi(false)
-            .with_writer(move || CaptureWriter(Arc::clone(&writer)))
+            .with_writer(move || CaptureWriter {
+                text: Arc::clone(&writer),
+                written: Arc::clone(&writer_notify),
+            })
             .try_init()
             .expect("no other global subscriber in this test binary");
-        CapturedLogs(buffer)
+        CapturedLogs {
+            text: buffer,
+            written,
+        }
     })
 }
 

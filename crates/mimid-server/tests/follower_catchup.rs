@@ -912,6 +912,35 @@ async fn a_failed_probe_logs_its_source() {
     }
 }
 
+/// A sweep that cannot list the rooms logs its source chain, as a failed
+/// fill or probe does (bead mimid-hehk.120).
+#[tokio::test]
+async fn a_failed_probe_sweep_logs_its_source() {
+    let logs = capture_logs();
+    let hub = MockHub::start(true, Vec::new()).await;
+    let p = follower_of(&hub).await;
+    p.store.close().await;
+    let probe = Arc::clone(&p.follower).spawn_probe(std::time::Duration::from_secs(3600));
+
+    let text = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        logs.wait_for("could not list the rooms to probe"),
+    )
+    .await
+    .expect("the failed sweep was logged");
+    probe.abort();
+
+    let failures: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("could not list the rooms to probe"))
+        .collect();
+    assert_eq!(failures.len(), 1, "the failed sweep was logged:\n{text}");
+    for line in failures {
+        assert!(line.contains("error.sources"), "no source: {line}");
+        assert!(line.contains("closed pool"), "no cause: {line}");
+    }
+}
+
 /// A jump that arrives while a fill is in flight is not forgotten when
 /// the fill closes the gap it started with (bead mimid-hehk.47).
 ///

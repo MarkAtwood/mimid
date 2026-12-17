@@ -140,7 +140,10 @@ impl Client {
             Ok(payload) => match result::<Credential>(payload, "Login") {
                 Ok(c) => Some(Login::from_agent(CredentialId(c.id), c.name)),
                 Err(error) => {
-                    tracing::debug!(error = %error, "the agent's answer to Login");
+                    tracing::debug!(
+                        error = &error as &dyn std::error::Error,
+                        "the agent's answer to Login"
+                    );
                     None
                 }
             },
@@ -899,7 +902,10 @@ impl StoreApi for Client {
             // Down, the answer is at once (D7): a front end's keepalive
             // must not drop its users for the agent's absence.
             if let Err(error) = self.request(mimid_frontend::Op::Ping).await {
-                tracing::debug!(error = %error, "Ping not answered by the agent");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Ping not answered by the agent"
+                );
             }
         })
     }

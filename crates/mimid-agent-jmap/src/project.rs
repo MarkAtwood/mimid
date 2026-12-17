@@ -731,7 +731,7 @@ impl JmapExt {
             Err(error) => tracing::error!(
                 name: "agent_chat_destroy_failed",
                 type_name = O::TYPE_NAME,
-                error = ?error,
+                error = &error as &dyn std::error::Error,
                 "an object whose record was deleted was not destroyed"
             ),
         }
@@ -750,7 +750,7 @@ impl JmapExt {
         {
             tracing::error!(
                 name: "agent_chat_expire_failed",
-                error = %error,
+                error = &error as &dyn std::error::Error,
                 "a Message whose record expired was not destroyed"
             );
         }

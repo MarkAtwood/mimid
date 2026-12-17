@@ -3955,7 +3955,7 @@ impl Agent {
                         if let Err(e) = self.save_now().await {
                             tracing::warn!(
                                 name: "presented_scid_not_saved",
-                                error = %e,
+                                error = &e as &dyn std::error::Error,
                                 "the SCID a refused KeyPackage presented was not saved"
                             );
                         }
