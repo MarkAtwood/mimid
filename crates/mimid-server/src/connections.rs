@@ -25,12 +25,16 @@
 //! is its IPv4 address.
 //!
 //! Behind a trusted proxy (`[trusted_proxy]`, [`crate::tls`]) every
-//! connection comes from the proxy. Its addresses are exempt from the
+//! connection comes from the proxy. Its exact addresses (an
+//! IPv4-mapped IPv6 address is its IPv4 address) are exempt from the
 //! limits at accept, which would otherwise shut out everyone behind it
-//! when one client misbehaved. The body limit applies to the client
-//! address the proxy forwards, only if the operator names the header it
-//! forwards it in (`client_address_header`); otherwise requests through
-//! the proxy are not limited by source, and the proxy is expected to.
+//! when one client misbehaved. The /64 groups source counts only; it does
+//! not extend a proxy's exemption to other hosts (decision
+//! mimid-1wgh.365; bead mimid-hehk.62). The body limit applies to the
+//! client address the proxy forwards, only if the operator names the
+//! header it forwards it in (`client_address_header`); otherwise requests
+//! through the proxy are not limited by source, and the proxy is
+//! expected to.
 //!
 //! # Escalation for an authenticated peer
 //!
@@ -130,6 +134,16 @@ impl Default for ConnectionLimits {
     }
 }
 
+/// An exact IP address, normalizing an IPv4-mapped IPv6 address to its
+/// IPv4 form: proxy exemptions are by exact address (decision
+/// mimid-1wgh.365; bead mimid-hehk.62). An IPv4 peer may show up this way.
+fn exact_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
 /// A source address as limits count it: an IPv4 address, or an IPv6
 /// address's /64.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -139,15 +153,12 @@ impl SourceAddr {
     /// The source `ip` counts under.
     #[must_use]
     pub fn of(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(_) => Self(ip),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => Self(IpAddr::V4(v4)),
-                None => {
-                    let mask = u128::MAX << (128 - u32::from(IPV6_SOURCE_PREFIX));
-                    Self(IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & mask)))
-                }
-            },
+        match exact_ip(ip) {
+            IpAddr::V4(v4) => Self(IpAddr::V4(v4)),
+            IpAddr::V6(v6) => {
+                let mask = u128::MAX << (128 - u32::from(IPV6_SOURCE_PREFIX));
+                Self(IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & mask)))
+            }
         }
     }
 }
@@ -243,8 +254,9 @@ impl SourceRefusal {
 /// authentication and admission.
 pub struct Connections {
     limits: ConnectionLimits,
-    /// Trusted proxy addresses, exempt at accept.
-    proxies: Vec<SourceAddr>,
+    /// Trusted proxy addresses, exact (IPv4-mapped ones normalized),
+    /// exempt at accept.
+    proxies: Vec<IpAddr>,
     now: Now,
     epoch: Instant,
     state: Mutex<State>,
@@ -401,11 +413,11 @@ impl Connections {
         }
     }
 
-    /// The same, with `proxies` exempt at accept (`[trusted_proxy]
-    /// addresses`).
+    /// The same, with `proxies` exempt at accept by exact address
+    /// (`[trusted_proxy] addresses`), never by their /64.
     #[must_use]
     pub fn with_proxies(mut self, proxies: &[IpAddr]) -> Self {
-        self.proxies = proxies.iter().copied().map(SourceAddr::of).collect();
+        self.proxies = proxies.iter().copied().map(exact_ip).collect();
         self
     }
 
@@ -465,11 +477,12 @@ impl Connections {
     ///
     /// [`SourceRefusal::Connections`].
     pub fn open(self: &Arc<Self>, ip: IpAddr) -> Result<Admitted, SourceRefusal> {
-        let source = SourceAddr::of(ip);
+        let exact = exact_ip(ip);
+        let source = SourceAddr::of(exact);
         let mut state = self.state();
         let id = state.next_id;
         state.next_id += 1;
-        let counted = if self.proxies.contains(&source) {
+        let counted = if self.proxies.contains(&exact) {
             None
         } else {
             let entry = Self::source(&mut state, source);
@@ -700,6 +713,83 @@ mod tests {
             assert!(connections.attach(admitted.handle(), "b.example", Some(0)));
         }
         assert!(connections.sources().is_empty());
+    }
+
+    #[test]
+    fn only_the_exact_ipv6_proxy_address_is_exempt_at_accept() {
+        let connections = Arc::new(
+            Connections::new(ConnectionLimits {
+                source_connections: 1,
+                ..ConnectionLimits::default()
+            })
+            .with_proxies(&[ip("2001:db8:1:2::9")]),
+        );
+        // The proxy itself may hold any number of connections.
+        let _one = connections.open(ip("2001:db8:1:2::9")).unwrap();
+        let _two = connections.open(ip("2001:db8:1:2::9")).unwrap();
+
+        // Another host in its /64 is counted like any other source: the
+        // proxy's exemption is its address, not its network (decision
+        // mimid-1wgh.365; bead mimid-hehk.62).
+        let first = connections.open(ip("2001:db8:1:2::1")).unwrap();
+        assert_eq!(
+            connections.open(ip("2001:db8:1:2:ffff::2")).unwrap_err(),
+            SourceRefusal::Connections
+        );
+        let view = connections.sources();
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].source, "2001:db8:1:2::/64");
+        assert_eq!((view[0].connections, view[0].refusals), (1, 1));
+        drop(first);
+        assert_eq!(connections.sources()[0].connections, 0);
+    }
+
+    #[test]
+    fn only_the_exact_ipv6_proxy_address_is_exempt_from_handshake_limits() {
+        let connections = Arc::new(
+            Connections::new(ConnectionLimits {
+                source_handshakes: 1,
+                ..ConnectionLimits::default()
+            })
+            .with_proxies(&[ip("2001:db8:1:2::9")]),
+        );
+        for _ in 0..2 {
+            let admitted = connections.open(ip("2001:db8:1:2::9")).unwrap();
+            connections.handshake(&admitted).unwrap();
+        }
+
+        let first = connections.open(ip("2001:db8:1:2::1")).unwrap();
+        connections.handshake(&first).unwrap();
+        let second = connections.open(ip("2001:db8:1:2:ffff::2")).unwrap();
+        assert_eq!(
+            connections.handshake(&second).unwrap_err(),
+            SourceRefusal::Handshakes
+        );
+    }
+
+    #[test]
+    fn an_ipv4_mapped_trusted_proxy_is_normalized_for_the_exemption() {
+        for proxy in ["192.0.2.9", "::ffff:192.0.2.9"] {
+            let connections = Arc::new(
+                Connections::new(ConnectionLimits {
+                    source_connections: 1,
+                    ..ConnectionLimits::default()
+                })
+                .with_proxies(&[ip(proxy)]),
+            );
+            for peer in ["192.0.2.9", "::ffff:192.0.2.9"] {
+                let admitted = connections.open(ip(peer)).unwrap();
+                assert!(admitted.handle().source().is_none());
+            }
+
+            let first = connections.open(ip("192.0.2.10")).unwrap();
+            assert_eq!(
+                connections.open(ip("::ffff:192.0.2.10")).unwrap_err(),
+                SourceRefusal::Connections
+            );
+            assert_eq!(connections.sources()[0].source, "192.0.2.10");
+            drop(first);
+        }
     }
 
     #[test]
