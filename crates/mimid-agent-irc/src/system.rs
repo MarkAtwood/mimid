@@ -15,7 +15,9 @@
 //!   `ext["irc"]["systemShown"]`, out of process a table of
 //!   `irc.sqlite`) keeps the highest [`Message::seq`] of a notice of the
 //!   system Chat that one of its sessions was shown, live or at connect;
-//!   a login never seen is shown every notice the system Chat holds.
+//!   the mark moves only once the connection's flush has written the
+//!   lines (bead mimid-hehk.200). A login never seen is shown every
+//!   notice the system Chat holds.
 //!   INVENTED, NOT FROM SPEC.
 //! - `CHATHISTORY` with target `*mimid` reads the system Chat's history
 //!   as it would a query's ([`crate::history`]), and `TARGETS` lists
@@ -23,10 +25,11 @@
 //!
 //! # Limitations
 //!
-//! - In process the marks are saved with the store's next save, so a
-//!   crash before it shows the same notices again at the next connect:
-//!   each is shown at least once, never lost. Out of process each mark is
-//!   written when it moves.
+//! - A mark moves only after its lines were written to the connection.
+//!   In process it is saved with the store's next save, so a crash
+//!   before then shows the same notices again at the next connect: each
+//!   is shown at least once, never lost. Out of process each mark is
+//!   written once it moves.
 //! - A revoked credential's mark stays in the store: one small entry per
 //!   credential ever used.
 //! - A notice deleted from the system Chat over JMAP before a login's
@@ -77,9 +80,25 @@ impl Session {
             .note_system_shown(&mut state, &login, seq);
     }
 
+    /// Remembers that the system notice of `seq` has its lines queued in
+    /// `out`, to be noted once a flush writes them.
+    pub(crate) fn queue_system_shown(&mut self, seq: u64) {
+        let queued = self.system_notice_queued.get_or_insert(seq);
+        *queued = (*queued).max(seq);
+    }
+
+    /// Moves this login's mark to the highest system notice whose lines
+    /// a successful flush wrote. Called where `read_delivered` runs
+    /// (crate::conn), never while the lines are only queued.
+    pub(crate) fn note_queued_system_shown(&mut self) {
+        if let Some(seq) = self.system_notice_queued.take() {
+            self.note_system_shown(seq);
+        }
+    }
+
     /// Sends the notices of the system Chat stored since this login's
-    /// last session, oldest first, and moves its mark (module
-    /// documentation).
+    /// last session, oldest first, and queues its mark to move once the
+    /// lines are written (module documentation).
     pub(crate) fn replay_system_notices(&mut self) {
         let since = self.system_shown();
         let notices: Vec<Message> = self
@@ -107,6 +126,6 @@ impl Session {
                 self.send(&out);
             }
         }
-        self.note_system_shown(last);
+        self.queue_system_shown(last);
     }
 }

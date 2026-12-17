@@ -651,6 +651,10 @@ pub(crate) struct Session {
     /// written to the client, they are read (docs/design/agent-frontends.md
     /// §7.22).
     pub(crate) delivered: Vec<Key>,
+    /// The highest `seq` of a system notice whose lines are queued in
+    /// `out`: its mark moves only once a flush writes them
+    /// (crate::system).
+    pub(crate) system_notice_queued: Option<u64>,
     /// The batches opened so far, for the next batch's reference.
     pub(crate) batches: u64,
     /// The metadata keys this connection subscribed to, which bound
@@ -709,6 +713,7 @@ impl Session {
             ctcp_answer: None,
             connected_at: 0,
             delivered: Vec::new(),
+            system_notice_queued: None,
             batches: 0,
             metadata_subs: BTreeSet::new(),
             metadata_shown: BTreeMap::new(),
@@ -775,7 +780,9 @@ impl Session {
     /// written and flushed to the client ([`flush`]), and saves (docs/design/agent-frontends.md
     /// §7.22: on IRC a message is read once it reached a connected
     /// client): a burn-on-read message is deleted now, everywhere; one
-    /// deleted some seconds after the read gets its deadline.
+    /// deleted some seconds after the read gets its deadline. The
+    /// system notices whose lines the same flush wrote are noted by
+    /// [`Session::note_queued_system_shown`], called beside this.
     async fn read_delivered(&mut self) {
         if self.delivered.is_empty() {
             return;
@@ -1065,10 +1072,10 @@ pub(crate) async fn run<S>(
     // The client ends registration, by CAP END, so it can hold this
     // window open until LOGIN_WITHIN. The lobby loop has no user's
     // credential table to watch, and the burst shows rooms, members,
-    // topics, invites and system notices and moves their mark: a
-    // credential revoked in the window must be closed before any of
-    // that is queued, not after (bead mimid-hehk.194). The watch below
-    // keeps the race semantics once registration has ended.
+    // topics, invites and system notices: a credential revoked in the
+    // window must be closed before any of that is queued, not after
+    // (bead mimid-hehk.194). The watch below keeps the race semantics
+    // once registration has ended.
     let revoked = session
         .login
         .as_ref()
@@ -1087,6 +1094,7 @@ pub(crate) async fn run<S>(
     let mut wrote = flush(&mut write, &mut session.out, pong_within).await;
     if wrote {
         session.read_delivered().await;
+        session.note_queued_system_shown();
     }
     while wrote && !session.closing {
         let deadline = match ping_sent {
@@ -1171,6 +1179,7 @@ pub(crate) async fn run<S>(
         wrote = flush(&mut write, &mut session.out, pong_within).await;
         if wrote {
             session.read_delivered().await;
+            session.note_queued_system_shown();
         }
     }
     // The session leaves the registry before its peer sees the end, so a
@@ -1198,7 +1207,8 @@ pub(crate) async fn run<S>(
 /// ciphertext a full socket would not take until `poll_flush` (bead
 /// mimid-hehk.111). Callers mark messages read only after this returns
 /// true (§7.22), so a burn-on-read message is not burnt while its line
-/// is still in the process.
+/// is still in the process; a system notice's mark moves only then too
+/// (bead mimid-hehk.200).
 async fn flush(write: &mut (impl AsyncWrite + Unpin), out: &mut Vec<u8>, within: Duration) -> bool {
     if out.is_empty() {
         return true;

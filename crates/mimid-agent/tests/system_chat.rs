@@ -19,9 +19,22 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
+
 use common::irc::{Irc, Msg};
 use common::{ALICE, BOB, Client, Running, config, server, until_store};
+use mimid_agent_irc::name_store::{ExtNames, NameStore, NameStoreError, Pruned, RoomName};
+use mimid_agent_irc::names::Had;
+use mimid_agent_irc::{IrcFrontEnd, IrcOptions};
+use mimid_agent_store::State;
+use mimid_agent_store::push::PushSubscriptions;
 use mimid_agent_store::reachability::reachability_notice;
+use mimid_agent_store::record::{CatalogueRoom, Key, Person, Room};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 /// The caps a history-reading client asks for.
 const CAPS: [&str; 4] = ["message-tags", "server-time", "batch", "draft/chathistory"];
@@ -56,6 +69,170 @@ fn nick_of(burst: &[Msg]) -> String {
         .expect("001")
         .params[0]
         .clone()
+}
+
+/// A `NameStore` that can stop the session at the start of its system
+/// notice replay, before any of the burst is written, and then let it
+/// go. The other names are `inner`'s.
+#[derive(Debug)]
+struct GateNames {
+    inner: ExtNames,
+    gate: Arc<ReplayGate>,
+}
+
+/// The gate of [`GateNames`]: one thread is let through at a time, once
+/// armed, and says so on `entered`.
+#[derive(Debug)]
+struct ReplayGate {
+    entered: std::sync::mpsc::Sender<()>,
+    release: Arc<Barrier>,
+    armed: AtomicBool,
+}
+
+impl ReplayGate {
+    fn pause(&self) {
+        if !self.armed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.entered.send(());
+        let _ = self.release.wait();
+    }
+}
+
+impl NameStore for GateNames {
+    fn nick(&self, person: &Person) -> Option<String> {
+        self.inner.nick(person)
+    }
+
+    fn since(&self, person: &Person) -> Option<u64> {
+        self.inner.since(person)
+    }
+
+    fn had(&self, person: &Person) -> Vec<Had> {
+        self.inner.had(person)
+    }
+
+    fn give_nick(
+        &mut self,
+        person: &mut Person,
+        nick: &str,
+        now: u64,
+    ) -> Result<(), NameStoreError> {
+        self.inner.give_nick(person, nick, now)
+    }
+
+    fn forget_person(&mut self, key: &str) -> Result<(), NameStoreError> {
+        self.inner.forget_person(key)
+    }
+
+    fn channel(&self, room: &Room) -> Option<String> {
+        self.inner.channel(room)
+    }
+
+    fn hidden_at(&self, room: &Room) -> Option<u64> {
+        self.inner.hidden_at(room)
+    }
+
+    fn set_room(&mut self, room: &mut Room, name: Option<RoomName>) -> Result<(), NameStoreError> {
+        self.inner.set_room(room, name)
+    }
+
+    fn forget_room(&mut self, key: &str) -> Result<(), NameStoreError> {
+        self.inner.forget_room(key)
+    }
+
+    fn system_shown(&self, state: &State, login: &str) -> u64 {
+        self.gate.pause();
+        self.inner.system_shown(state, login)
+    }
+
+    fn note_system_shown(
+        &mut self,
+        state: &mut State,
+        login: &str,
+        seq: u64,
+    ) -> Result<(), NameStoreError> {
+        self.inner.note_system_shown(state, login, seq)
+    }
+
+    fn push_subscriptions(&self) -> Option<Arc<PushSubscriptions>> {
+        self.inner.push_subscriptions()
+    }
+
+    fn catalogue_channel(&self, room: &CatalogueRoom) -> Option<String> {
+        self.inner.catalogue_channel(room)
+    }
+
+    fn set_catalogue_channel(
+        &mut self,
+        state: &mut State,
+        uri: &str,
+        channel: &str,
+    ) -> Result<(), NameStoreError> {
+        self.inner.set_catalogue_channel(state, uri, channel)
+    }
+
+    fn forget_catalogue_channel(&mut self, uri: &str) -> Result<(), NameStoreError> {
+        self.inner.forget_catalogue_channel(uri)
+    }
+
+    fn prune(
+        &mut self,
+        people: &std::collections::BTreeSet<Key>,
+        rooms: &std::collections::BTreeSet<Key>,
+        catalogue: &std::collections::BTreeSet<String>,
+    ) -> Result<Pruned, NameStoreError> {
+        self.inner.prune(people, rooms, catalogue)
+    }
+}
+
+/// The daemon's store behind an IRC front end of its own, whose name
+/// store holds the replay gate. Returns its address and how to stop it.
+async fn gated_irc(
+    alice: &Running,
+    gate: Arc<ReplayGate>,
+) -> (std::net::SocketAddr, watch::Sender<bool>, JoinHandle<()>) {
+    let mut options = IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.test");
+    options.ping_after = Duration::from_secs(3600);
+    let names = GateNames {
+        inner: ExtNames::default(),
+        gate,
+    };
+    let front_end = IrcFrontEnd::bind_with_names(
+        Arc::clone(&alice.store),
+        options,
+        Arc::clone(&alice.credentials),
+        None,
+        Box::new(names),
+    )
+    .await
+    .unwrap();
+    let addr = front_end.local_addr();
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(front_end.serve(stopped));
+    (addr, stop, task)
+}
+
+/// Lets the server replay finish, after the client has gone.
+fn open_gate(gate: &ReplayGate) {
+    let _ = gate.release.wait();
+}
+
+/// A TCP client that sends a registration and then never reads, ready to
+/// be dropped with an RST while the server is at the replay gate.
+#[allow(deprecated)] // SO_LINGER zero is the point: dropping the socket must send an RST.
+async fn registering_client(addr: std::net::SocketAddr, token: &str) -> tokio::net::TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_linger(Some(Duration::ZERO)).unwrap();
+    let mut stream = socket.connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!("CAP LS 302\r\nPASS {token}\r\nNICK first\r\nUSER first 0 * :a test client\r\nCAP END\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream
 }
 
 /// `systemChatId` and `state` of the Session as a client fetches it now.
@@ -210,6 +387,76 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
     assert_eq!(target.params[1], "*mimid", "{}", target.raw);
 
     drop(phone);
+    alice.stop().await;
+}
+
+/// Regression test for bead mimid-hehk.200: a client that drops during
+/// the connect burst has not been shown its system notices. The replay
+/// gate stops the first connection at the start of the replay, before
+/// its burst is written; the client goes away with an RST, the server
+/// finishes the failed write, and the same login's next connection must
+/// still get every notice. A successful replay is then marked shown, so
+/// the connection after it does not repeat them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn system_notices_wait_for_a_successful_write_before_being_marked_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let unreachable = reachability_notice(false);
+    alice.store.tell_reachability(false).await;
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(ReplayGate {
+        entered: entered_tx,
+        release: Arc::new(Barrier::new(2)),
+        armed: AtomicBool::new(false),
+    });
+    let (addr, stop, serving) = gated_irc(&alice, Arc::clone(&gate)).await;
+    gate.armed.store(true, Ordering::SeqCst);
+    let token = alice.token();
+    let token = token.trim();
+
+    // The server reaches the replay with nothing of the burst written.
+    let first = registering_client(addr, token).await;
+    tokio::task::spawn_blocking(move || entered_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut places = alice.store.connections().changes();
+    assert_eq!(alice.store.connections().open(), 1, "registered");
+    // Away before the write, so the flush cannot succeed.
+    drop(first);
+    open_gate(&gate);
+    while alice.store.connections().open() != 0 {
+        places.changed().await.unwrap();
+    }
+
+    // The same login: the notice the dropped connection never got.
+    let (mut irc, _) = Irc::register(addr, token, "first", &CAPS).await;
+    irc.sync().await;
+    assert_eq!(
+        service_texts(&irc.seen),
+        [unreachable],
+        "replayed after the drop"
+    );
+    irc.send("QUIT").await;
+    assert!(irc.closes().await);
+    drop(irc);
+
+    // That replay was written: the next connection is not shown it again.
+    let (mut irc, _) = Irc::register(addr, token, "first", &CAPS).await;
+    irc.sync().await;
+    assert!(
+        service_texts(&irc.seen).is_empty(),
+        "shown once: {:#?}",
+        irc.seen
+    );
+    irc.send("QUIT").await;
+    assert!(irc.closes().await);
+    drop(irc);
+
+    stop.send(true).unwrap();
+    serving.await.unwrap();
     alice.stop().await;
 }
 

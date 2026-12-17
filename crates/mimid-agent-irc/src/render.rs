@@ -1025,7 +1025,7 @@ impl Session {
             self.send(&out);
         }
         if self.is_system_notice(&m.record) {
-            self.note_system_shown(m.record.seq);
+            self.queue_system_shown(m.record.seq);
         }
     }
 
