@@ -1061,6 +1061,11 @@ mod tests {
         // key. The certificate is fresh, so only the pair check can
         // notice.
         std::fs::write(dir.path().join(CERT_FILE), &new.chain_pem).unwrap();
+        record_current_pair(dir.path());
+        assert!(
+            stored_pair(&dir.path().join(CERT_FILE), &dir.path().join(KEY_FILE)).is_none(),
+            "the old key does not belong to the new leaf"
+        );
         let asked = Cell::new(false);
         let got = ensure_using(dir.path(), &names(), test_directory(), || {
             asked.set(true);
@@ -1071,6 +1076,10 @@ mod tests {
         assert!(asked.get(), "the authority was asked for a matching pair");
         assert_eq!(got.chain_pem, new.chain_pem);
         assert_eq!(got.key_pem, new.key_pem);
+        assert!(
+            crate::tls::certified_key(&got.chain_pem, &got.key_pem, "the ordered pair").is_ok(),
+            "no mismatched pair is returned"
+        );
         assert_eq!(
             std::fs::read(dir.path().join(CERT_FILE)).unwrap(),
             new.chain_pem
@@ -1096,6 +1105,11 @@ mod tests {
         // Key first, as local-ca writes: the new key in place and a crash
         // before the certificate.
         std::fs::write(dir.path().join(KEY_FILE), &new.key_pem).unwrap();
+        record_current_pair(dir.path());
+        assert!(
+            stored_pair(&dir.path().join(CERT_FILE), &dir.path().join(KEY_FILE)).is_none(),
+            "the new key does not belong to the old leaf"
+        );
         let asked = Cell::new(false);
         let got = ensure_using(dir.path(), &names(), test_directory(), || {
             asked.set(true);
@@ -1106,6 +1120,10 @@ mod tests {
         assert!(asked.get(), "the authority was asked for a matching pair");
         assert_eq!(got.chain_pem, new.chain_pem);
         assert_eq!(got.key_pem, new.key_pem);
+        assert!(
+            crate::tls::certified_key(&got.chain_pem, &got.key_pem, "the ordered pair").is_ok(),
+            "no mismatched pair is returned"
+        );
         assert_eq!(
             std::fs::read(dir.path().join(CERT_FILE)).unwrap(),
             new.chain_pem
@@ -1269,6 +1287,9 @@ mod tests {
                     std::fs::write(&cert, &old.chain_pem).unwrap();
                 }
             }
+            // With the sidecar current and the certificate fresh, only the
+            // pair check can make this an order.
+            record_current_pair(dir.path());
             let asked = Cell::new(false);
             let got = ensure_using(dir.path(), &names(), test_directory(), || {
                 asked.set(true);
@@ -1279,6 +1300,10 @@ mod tests {
             assert!(asked.get(), "{broken:?}: the authority was asked");
             assert_eq!(got.chain_pem, new.chain_pem, "{broken:?}");
             assert_eq!(got.key_pem, new.key_pem, "{broken:?}");
+            assert!(
+                crate::tls::certified_key(&got.chain_pem, &got.key_pem, "the ordered pair").is_ok(),
+                "{broken:?}: no mismatched pair is returned"
+            );
             assert_eq!(std::fs::read(&cert).unwrap(), new.chain_pem, "{broken:?}");
             assert_eq!(std::fs::read(&key).unwrap(), new.key_pem, "{broken:?}");
         }
