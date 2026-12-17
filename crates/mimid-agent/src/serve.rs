@@ -35,11 +35,29 @@
 //! [`crate::https::HANDSHAKE_WITHIN`], and a plain listener's stream has
 //! no handshake to bound.
 //!
+//! [`serve_limited`], which the agent's JMAP listeners and the CA
+//! bootstrap listener use, also holds each connection against the
+//! shared limiter's unauthenticated caps
+//! (docs/design/frontend-auth.md §7.1) until a request on it logs in
+//! or passes its own authorization (an attachment link's MAC):
+//! [`ConnectionAdmission`] rides in the request's extensions, and
+//! [`http::guard`](crate::http::guard) releases it at a successful
+//! login. A connection that has not logged in within
+//! [`LOGIN_WITHIN`] is closed, whether or not it is sending requests.
+//! An upgraded WebSocket's connection ends with the `101`, which drops
+//! the admission with it: the protocol it upgrades to has its own
+//! limit (the front-end hello, JMAP's own places after the guard).
+//!
 //! # Limitations
 //!
 //! - The deadlines are fixed, not configurable: a client that needs
 //!   longer than [`REQUEST_DEADLINE`] for a head or a body is cut off.
 //!   The handler's own time is not bounded here.
+//! - [`LOGIN_WITHIN`] is fixed too: a JMAP client that sends no
+//!   credential for 30 seconds is closed, and must reconnect to log in.
+//!   A login that succeeded, or an attachment link whose MAC passed, is
+//!   not subject to it. The CA bootstrap has no such authorization, so
+//!   its connections are closed at the deadline.
 //! - A body that arrives in pieces is bounded by one deadline from its
 //!   head, not by a fresh one per piece. Data still unread by the handler
 //!   when the deadline passes is subject to it, so a handler that does
@@ -56,6 +74,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -63,6 +82,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ConnectInfo;
 use hyper::body::{Body, Frame, SizeHint};
+use mimid_agent_store::credentials::limits::{LOGIN_WITHIN, Limiter, Unauthenticated};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -82,9 +102,79 @@ pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 /// [`REQUEST_DEADLINE`], and returns once they have. Every request
 /// carries its peer's [`ConnectInfo`].
 pub(crate) async fn serve<L>(
+    listener: L,
+    app: Router,
+    stopping: watch::Receiver<bool>,
+) -> io::Result<()>
+where
+    L: axum::serve::Listener<Addr = SocketAddr>,
+{
+    serve_inner(listener, app, stopping, None).await
+}
+
+/// [`serve`], with every connection counted against `limiter`'s
+/// unauthenticated caps (docs/design/frontend-auth.md §7.1) until a
+/// request on it logs in or passes its own authorization (an attachment
+/// link's MAC). The agent's JMAP listeners use this. The CA bootstrap
+/// listener uses it too, and has no authorization to release a place, so
+/// its connections stay counted and are closed at [`LOGIN_WITHIN`]. The
+/// front-end WebSocket's own listener keeps [`serve`]: it has no HTTP
+/// login, and its hello counts its own connections in the same limiter.
+pub(crate) async fn serve_limited<L>(
+    listener: L,
+    app: Router,
+    stopping: watch::Receiver<bool>,
+    limiter: Arc<Limiter>,
+) -> io::Result<()>
+where
+    L: axum::serve::Listener<Addr = SocketAddr>,
+{
+    serve_inner(listener, app, stopping, Some(limiter)).await
+}
+
+/// The connection's place in the limiter's unauthenticated counts until
+/// it logs in, passes a route's own authorization, or closes, as a
+/// request extension so the guard can release it at a successful login.
+pub(crate) struct ConnectionAdmission {
+    slot: Mutex<Option<Unauthenticated>>,
+}
+
+impl ConnectionAdmission {
+    /// Holds `slot` until it is released.
+    fn new(slot: Unauthenticated) -> Self {
+        Self {
+            slot: Mutex::new(Some(slot)),
+        }
+    }
+
+    /// Stops counting the connection as unauthenticated: its request
+    /// logged in. Idempotent, and does nothing after the connection
+    /// closed.
+    pub(crate) fn release(&self) {
+        let slot = self
+            .slot
+            // The state is only ever taken or inspected, never left
+            // half changed by a panic.
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(slot);
+    }
+
+    /// Whether [`ConnectionAdmission::release`] has run.
+    fn released(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+    }
+}
+
+async fn serve_inner<L>(
     mut listener: L,
     app: Router,
     mut stopping: watch::Receiver<bool>,
+    limiter: Option<Arc<Limiter>>,
 ) -> io::Result<()>
 where
     L: axum::serve::Listener<Addr = SocketAddr>,
@@ -98,7 +188,29 @@ where
             Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             accepted = listener.accept() => accepted,
         };
-        connections.spawn(connection(io, peer, app.clone(), stopping.clone()));
+        // The limiter's place is taken before the connection has a task
+        // of its own: a flood past the caps is refused at the accept
+        // loop, not after a task was made for every stream.
+        let admission = match &limiter {
+            Some(limiter) => match limiter.admit(peer.ip()) {
+                Some(slot) => Some(Arc::new(ConnectionAdmission::new(slot))),
+                None => {
+                    tracing::debug!(
+                        peer = %peer,
+                        "connection refused: too many connections have not logged in"
+                    );
+                    continue;
+                }
+            },
+            None => None,
+        };
+        connections.spawn(connection(
+            io,
+            peer,
+            app.clone(),
+            stopping.clone(),
+            admission,
+        ));
     }
     while connections.join_next().await.is_some() {}
     Ok(())
@@ -106,14 +218,23 @@ where
 
 /// Serves one connection until it ends, closing it gracefully when the
 /// daemon stops or its idle deadline passes.
-async fn connection<I>(io: I, peer: SocketAddr, app: Router, mut stopping: watch::Receiver<bool>)
-where
+async fn connection<I>(
+    io: I,
+    peer: SocketAddr,
+    app: Router,
+    mut stopping: watch::Receiver<bool>,
+    admission: Option<Arc<ConnectionAdmission>>,
+) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let service_admission = admission.clone();
     let (in_flight, mut idle) = watch::channel(0_usize);
     let service =
         hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
             request.extensions_mut().insert(ConnectInfo(peer));
+            if let Some(admission) = &service_admission {
+                request.extensions_mut().insert(Arc::clone(admission));
+            }
             let busy = InFlight::new(&in_flight);
             let request = request.map(|body| {
                 axum::body::Body::new(Deadline {
@@ -151,10 +272,33 @@ where
     // With upgrades: `/jmap/ws` and `/mimid/frontend` are WebSockets.
     let conn = builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(io), service);
     tokio::pin!(conn);
-    let ended = tokio::select! {
-        result = conn.as_mut() => Some(result),
-        () = stopped(&mut stopping) => None,
-        () = idle_for(&mut idle, REQUEST_DEADLINE) => None,
+    let idle_deadline = idle_for(&mut idle, REQUEST_DEADLINE);
+    tokio::pin!(idle_deadline);
+    let login_deadline = tokio::time::sleep(LOGIN_WITHIN);
+    tokio::pin!(login_deadline);
+    let mut login_armed = admission.is_some();
+    let ended = loop {
+        tokio::select! {
+            result = conn.as_mut() => break Some(result),
+            () = stopped(&mut stopping) => break None,
+            () = &mut idle_deadline => break None,
+            () = &mut login_deadline, if login_armed => {
+                // The guard releases the admission in another task; a
+                // login that made the deadline keeps the connection.
+                if admission
+                    .as_ref()
+                    .is_some_and(|admission| admission.released())
+                {
+                    login_armed = false;
+                    continue;
+                }
+                tracing::debug!(
+                    peer = %peer,
+                    "connection did not log in within {LOGIN_WITHIN:?}; closing"
+                );
+                break None;
+            }
+        }
     };
     let result = match ended {
         Some(result) => result,
@@ -428,7 +572,7 @@ mod tests {
         let (stop, stopping) = watch::channel(false);
         let (client, server) = tokio::io::duplex(1024);
         let peer = SocketAddr::from(([127, 0, 0, 1], 12345));
-        let task = tokio::spawn(connection(server, peer, app(), stopping));
+        let task = tokio::spawn(connection(server, peer, app(), stopping, None));
         let mut client = client;
         client.write_all(b"P").await.unwrap();
         let started = tokio::time::Instant::now();

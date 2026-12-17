@@ -35,7 +35,10 @@
 //! - Every HTTP listener, `[jmap] listen`, `[jmap] listen_tls`, the CA
 //!   bootstrap and the front-end WebSocket's own listener, serves
 //!   through [`crate::serve`], whose fixed deadlines bound a request
-//!   head, a body and an idle connection. A WebSocket, once upgraded,
+//!   head, a body and an idle connection. The first three also count
+//!   their connections against the shared limiter's unauthenticated
+//!   caps until a login, or an attachment link's checked MAC, releases
+//!   one ([`crate::serve::serve_limited`], bead mimid-hehk.74). A WebSocket, once upgraded,
 //!   is no longer an HTTP connection and is not closed by those
 //!   deadlines; its own protocol decides when it ends.
 
@@ -1005,9 +1008,12 @@ impl Daemon {
         // The HTTPS endpoint, with `[jmap] listen_tls`: the same routes
         // over TLS, its handshakes in their own tasks (the `https`
         // module). `ConnectInfo` carries the peer to the guard, for the
-        // per-source slowdown and the logs of §7.
+        // per-source slowdown and the logs of §7; `serve_limited` holds
+        // the connection against the unauthenticated caps until the
+        // guard's login releases it (bead mimid-hehk.74).
         let serving_tls = self.https.map(|https| {
             let stopping = stop.subscribe();
+            let limiter = Arc::clone(https.endpoint.logins.limiter());
             let listener = crate::https::TlsListener::spawn(
                 https.listener,
                 https.local_addr,
@@ -1015,15 +1021,23 @@ impl Daemon {
                 stop.subscribe(),
             );
             tokio::spawn(async move {
-                crate::serve::serve(listener, http::router(https.endpoint), stopping).await
+                crate::serve::serve_limited(
+                    listener,
+                    http::router(https.endpoint),
+                    stopping,
+                    limiter,
+                )
+                .await
             })
         });
         // The CA bootstrap listener: plain HTTP, the three CA paths and a
         // 404 on everything else (decision mimid-1wgh.127).
         let serving_ca = self.ca_bootstrap.map(|(listener, _, page)| {
             let stopping = stop.subscribe();
+            let limiter = Arc::clone(roster.logins.limiter());
             tokio::spawn(async move {
-                crate::serve::serve(listener, http::ca_router(page), stopping).await
+                crate::serve::serve_limited(listener, http::ca_router(page), stopping, limiter)
+                    .await
             })
         });
         let served = match self.http {
@@ -1034,7 +1048,13 @@ impl Daemon {
                 let routes = http::router(Arc::clone(&http.endpoint)).merge(
                     crate::users::operator_router(http.endpoint, Arc::clone(&roster)),
                 );
-                crate::serve::serve(crate::tcp::plain(http.listener), routes, stopping).await
+                crate::serve::serve_limited(
+                    crate::tcp::plain(http.listener),
+                    routes,
+                    stopping,
+                    Arc::clone(roster.logins.limiter()),
+                )
+                .await
             }
             None => {
                 stopped(&mut stop.subscribe()).await;

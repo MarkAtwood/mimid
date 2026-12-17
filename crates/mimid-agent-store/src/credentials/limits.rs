@@ -19,6 +19,12 @@
 //!   count an attacker is building. The name is the one the login named
 //!   (the `<name>` of `<name>.<secret>`, or the SCRAM username), known
 //!   user or not, and is never logged.
+//! - **The delay comes before the work over HTTP.** A login attempt
+//!   reserves its place in the slowdown ([`Limiter::reserve`]) before
+//!   its credential check, so a parallel burst cannot do all its PBKDF2
+//!   derivations first and be answered later: the attempt past the
+//!   threshold waits before deriving. A reservation is not a failure,
+//!   and goes when the attempt's check ends (bead mimid-hehk.74).
 //! - **Unauthenticated connections are capped**:
 //!   [`MAX_UNAUTHENTICATED_PER_SOURCE`] per source, IPv6 counted per /56
 //!   here, each to log in within [`LOGIN_WITHIN`]. The total is computed
@@ -26,7 +32,16 @@
 //!   running times `connections_per_user`, and each of three classes of
 //!   source has a pool of that size to itself, so no class takes
 //!   another's places: loopback; sources a login has succeeded from
-//!   ([`Limiter::succeeded`]); and strangers, every other source.
+//!   ([`Limiter::succeeded`]); and strangers, every other source. The
+//!   agent's HTTP listeners count each connection here from when it is
+//!   accepted until a request on it logs in, and close it at
+//!   [`LOGIN_WITHIN`] whether or not it keeps sending requests
+//!   (`serve::serve_limited`, bead mimid-hehk.74); the CA bootstrap
+//!   listener, which has no login, counts each connection until it
+//!   closes and is closed at [`LOGIN_WITHIN`] too: it has no
+//!   authorization that could release the place. IRC and the front-end
+//!   network transports count their own connections here before their
+//!   login or hello.
 //!
 //! # Limitations
 //!
@@ -35,6 +50,14 @@
 //! - A client from an address no login has succeeded from shares the
 //!   strangers' pool, which a flood from many sources can fill until its
 //!   connections time out.
+//! - An HTTP connection on loopback counts against the loopback pool and
+//!   its source's 8 places like any other listener's, so a local burst of
+//!   clients that have not logged in yet can be refused. A successful
+//!   login frees its connection's place at once.
+//! - A reservation spaces attempts, not CPU: the attempts past a
+//!   threshold wait their turn before their derivation, while those the
+//!   thresholds let through still run together, as many as the
+//!   connection caps allow.
 //! - At most [`MAX_SOURCES`] sources that logged in are remembered; past
 //!   that the one whose last login is oldest is forgotten first.
 //! - At most [`MAX_SOURCES`] sources and [`MAX_NAMES`] names are
@@ -69,7 +92,9 @@ pub const MAX_DELAY: Duration = Duration::from_secs(30);
 /// subscriber, who per /64 would hold 256 allowances).
 pub const MAX_UNAUTHENTICATED_PER_SOURCE: usize = 8;
 
-/// How long a connection has to log in.
+/// How long a connection has to log in. Over HTTP the deadline runs
+/// from accept and is not renewed by requests; IRC and the front-end
+/// network transports have their own login/hello timers.
 pub const LOGIN_WITHIN: Duration = Duration::from_secs(30);
 
 /// The most sources whose failures are tracked, and the most sources
@@ -139,6 +164,12 @@ struct Inner {
     /// By the name's first [`crate::credentials::MAX_LOGIN_NAME_LEN`]
     /// octets.
     names: HashMap<Vec<u8>, Failures>,
+    /// Attempts between reserving their slowdown and finishing their
+    /// check, by [`Source::of`] and by name. They space a parallel burst
+    /// out before its PBKDF2 work (docs/design/frontend-auth.md §7.1),
+    /// and are not failures.
+    pending: HashMap<Source, u32>,
+    pending_names: HashMap<Vec<u8>, u32>,
     /// By [`Source::block`].
     unauthenticated: HashMap<Source, usize>,
     /// Connections not logged in, by [`Class::index`].
@@ -155,6 +186,8 @@ impl Default for Inner {
         Self {
             failures: HashMap::new(),
             names: HashMap::new(),
+            pending: HashMap::new(),
+            pending_names: HashMap::new(),
             unauthenticated: HashMap::new(),
             by_class: [0; 3],
             known: HashMap::new(),
@@ -179,6 +212,44 @@ pub struct Failure {
     /// Whether the name the login named starts being slowed with this
     /// failure (the limiter logs it, without the name).
     pub name_slowing_starts: bool,
+}
+
+/// A login attempt between [`Limiter::reserve`] and its check. It counts
+/// toward the slowdown of attempts that arrive while it runs, so a
+/// parallel burst waits before its PBKDF2 work instead of doing it all
+/// first (docs/design/frontend-auth.md §7.1). Dropping it, whether the
+/// check succeeded or failed, takes it out of the in-flight counts; a
+/// failure is then counted by [`Limiter::failed`].
+#[must_use]
+pub struct Pending {
+    limiter: Arc<Limiter>,
+    source: Source,
+    source_counted: bool,
+    name: Option<Vec<u8>>,
+    name_counted: bool,
+    delay: Duration,
+}
+
+impl Pending {
+    /// How long the caller waits before doing the credential check.
+    #[must_use]
+    pub fn delay(&self) -> Duration {
+        self.delay
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut inner = self.limiter.inner();
+        if self.source_counted {
+            unpending(&mut inner.pending, &self.source);
+        }
+        if self.name_counted
+            && let Some(name) = &self.name
+        {
+            unpending(&mut inner.pending_names, name);
+        }
+    }
 }
 
 /// Counts one failure in `map` at `key` at `now`, dropping the oldest
@@ -213,6 +284,33 @@ fn count<K: std::hash::Hash + Eq + Clone>(
     entry.count
 }
 
+/// The count of `key` in `map` at `now`, without changing it.
+fn count_in<K: std::hash::Hash + Eq>(map: &HashMap<K, Failures>, key: &K, now: Instant) -> u32 {
+    map.get(key)
+        .filter(|failures| now.duration_since(failures.since) <= FAILURE_WINDOW)
+        .map_or(0, |failures| failures.count)
+}
+
+/// Counts one attempt in flight in `map` at `key`, if `map` has room,
+/// and returns whether it was counted.
+fn pending<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: K, cap: usize) -> bool {
+    if !map.contains_key(&key) && map.len() >= cap {
+        return false;
+    }
+    let count = map.entry(key).or_insert(0);
+    *count = count.saturating_add(1);
+    true
+}
+
+/// Undoes [`pending`].
+fn unpending<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: &K) {
+    if let Some(count) = map.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(key);
+        }
+    }
+}
 /// The delay of a failure `over` past its threshold: none at 0, then
 /// [`FIRST_DELAY`] doubling up to [`MAX_DELAY`].
 fn delay(over: u32) -> Duration {
@@ -243,6 +341,50 @@ impl Limiter {
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reserves this attempt's place in the slowdown before its credential
+    /// check, so parallel attempts do not all do their PBKDF2 work before
+    /// any delay: after the source's (or name's) threshold, each attempt in
+    /// flight gets the next doubling delay
+    /// (docs/design/frontend-auth.md §7.1). The caller waits
+    /// [`Pending::delay`], then checks; a failure is still counted by
+    /// [`Limiter::failed`], whose delay is reduced by what was already
+    /// waited. A success leaves no failure, and the pending count goes with
+    /// the [`Pending`].
+    pub fn reserve(self: &Arc<Self>, ip: IpAddr, name: Option<&str>) -> Pending {
+        let now = Instant::now();
+        let source = Source::of(ip);
+        let threshold = if ip.is_loopback() {
+            LOOPBACK_FAILURES
+        } else {
+            FAILURES_BEFORE_SLOWING
+        };
+        let name = name.map(|name| {
+            name.as_bytes()[..name.len().min(crate::credentials::MAX_LOGIN_NAME_LEN)].to_vec()
+        });
+        let mut inner = self.inner();
+        let source_counted = pending(&mut inner.pending, source, MAX_SOURCES);
+        let name_counted = name
+            .as_ref()
+            .is_some_and(|name| pending(&mut inner.pending_names, name.clone(), MAX_NAMES));
+        let over = (count_in(&inner.failures, &source, now)
+            .saturating_add(inner.pending.get(&source).copied().unwrap_or(0)))
+        .saturating_sub(threshold);
+        let over_by_name = name.as_ref().map_or(0, |name| {
+            (count_in(&inner.names, name, now)
+                .saturating_add(inner.pending_names.get(name).copied().unwrap_or(0)))
+            .saturating_sub(NAME_FAILURES_BEFORE_SLOWING)
+        });
+        drop(inner);
+        Pending {
+            limiter: Arc::clone(self),
+            source,
+            source_counted,
+            name,
+            name_counted,
+            delay: delay(over).max(delay(over_by_name)),
+        }
     }
 
     /// Counts a failed login from `ip` naming `name` (the user the login
@@ -467,6 +609,62 @@ mod tests {
                 .delay,
             FIRST_DELAY
         );
+    }
+
+    /// Bead mimid-hehk.74: attempts that arrive while others are being
+    /// checked each take the next delay before their own check, so a
+    /// parallel burst cannot do all its PBKDF2 work first. A reservation
+    /// is not a failure: once dropped, the source is as it was.
+    #[test]
+    fn parallel_attempts_are_delayed_before_their_checks() {
+        let limiter = Arc::new(Limiter::new());
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let expected = [
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            FIRST_DELAY,
+            FIRST_DELAY * 2,
+            FIRST_DELAY * 4,
+        ];
+        let held: Vec<_> = expected
+            .iter()
+            .map(|expected| {
+                let pending = limiter.reserve(ip, None);
+                assert_eq!(pending.delay(), *expected);
+                pending
+            })
+            .collect();
+        // Reservations are not failures.
+        assert!(limiter.failed(ip, None).first);
+        drop(held);
+        assert_eq!(limiter.reserve(ip, None).delay(), Duration::ZERO);
+    }
+
+    /// The same per name, from distinct sources so only the name's
+    /// threshold is reached.
+    #[test]
+    fn parallel_attempts_naming_one_user_are_delayed_before_their_checks() {
+        let limiter = Arc::new(Limiter::new());
+        let held: Vec<_> = (0..=NAME_FAILURES_BEFORE_SLOWING + 1)
+            .map(|i| {
+                let ip: IpAddr = format!("192.0.2.{}", i + 1).parse().unwrap();
+                limiter.reserve(ip, Some("alice"))
+            })
+            .collect();
+        assert_eq!(
+            held[NAME_FAILURES_BEFORE_SLOWING as usize].delay(),
+            FIRST_DELAY
+        );
+        assert_eq!(
+            held[NAME_FAILURES_BEFORE_SLOWING as usize + 1].delay(),
+            FIRST_DELAY * 2
+        );
+        drop(held);
+        let ip: IpAddr = "198.51.100.1".parse().unwrap();
+        assert_eq!(limiter.reserve(ip, Some("alice")).delay(), Duration::ZERO);
     }
 
     #[test]

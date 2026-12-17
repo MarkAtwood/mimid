@@ -1106,7 +1106,12 @@ no rate the agent allows makes online guessing work. So:
   constant-time comparison per unrevoked credential (§3.3), so the cost
   is per attempt and not per credential. It also tames WeeChat's default
   `sasl_fail = reconnect`, which retries a wrong password forever
-  (§2.1).
+  (§2.1). Over HTTP the attempt reserves its place in the slowdown
+  before the derivation (bead mimid-hehk.74): a burst of parallel
+  requests is given the sequence of delays before its checks, so the
+  attempts past the thresholds wait instead of deriving first and being
+  answered later. A reservation is not a failure, and it is dropped
+  when the check ends, so a success leaves no count.
 - **Unauthenticated connections are capped**: at most 8 per source
   address (INVENTED), IPv6 counted per /56 here (INVENTED: a /56 is
   what an ISP commonly hands one subscriber, and per /64 one subscriber
@@ -1127,7 +1132,22 @@ no rate the agent allows makes online guessing work. So:
   address they have logged in from, still connect. A client from an
   address not seen since the start shares the strangers' pool, which a
   flood can fill; it gets in once the flood's connections time out.
-  A front-end protocol connection over TCP, TLS or the WebSocket
+  The agent's JMAP listeners, plain `[jmap] listen` on loopback and
+  `[jmap] listen_tls`, count each connection here from accept until a
+  request on it logs in (bead mimid-hehk.74); a successful login frees
+  its place at once while the connection stays open, and a connection
+  that has not logged in within 30 seconds is closed even if it keeps
+  sending requests. A JMAP WebSocket is an authenticated connection
+  after its upgrade, and any WebSocket's `101` ends the HTTP
+  accounting with the HTTP connection. An attachment link is
+  authorized by its own MAC rather than a login: once its route's
+  `AttachmentLinks::check` succeeds, the connection's place is
+  released and its response may stream as long as it needs, while a
+  bad MAC is refused without releasing anything. The CA bootstrap
+  listener has no login and no authorization that could release a
+  place, so its connections stay counted and are closed at the same
+  30 s deadline, as well as by the request deadlines. A
+  front-end protocol connection over TCP, TLS or the WebSocket
   counts here too, in the same three pools as IRC's, until its
   `FrontEndHello`'s credential passes, and is closed if that has not
   come within 10 seconds (`flow::HELLO_TIMEOUT`); only then does it

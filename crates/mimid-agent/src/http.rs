@@ -71,7 +71,9 @@
 //!    a browser that did not is not given its own login box. An
 //!    attachment link (`GET /attachment/...`) is authorized by its own
 //!    MAC instead, which its route checks
-//!    (`mimid_agent_store::links::AttachmentLinks::check`).
+//!    (`mimid_agent_store::links::AttachmentLinks::check`). Once that
+//!    check passes, the route releases the connection's place in the
+//!    unauthenticated caps; a bad MAC is refused without releasing it.
 //!
 //!    The WebSocket upgrade (`GET /jmap/ws`) with no `Authorization`
 //!    header at all may instead carry a ticket, `?ticket=<ticket>`, which
@@ -91,11 +93,25 @@
 //!    source address and the `401` is delayed by what the shared limiter
 //!    says (`mimid_agent_store::credentials::limits`,
 //!    docs/design/frontend-auth.md §7.1), the same counters the IRC front
-//!    end uses; a success forgets them. The answer is always the
-//!    protocol's own `401`, never a silent drop. Both listeners are
-//!    served with axum's `ConnectInfo`, which is where the source address
-//!    comes from; a request that somehow arrives without one is counted
-//!    against no source and logged at DEBUG.
+//!    end uses; a success forgets them. The attempt reserves that delay
+//!    before its check (`limits::Limiter::reserve`), so parallel failed
+//!    logins wait before their PBKDF2 rather than doing it all first;
+//!    the answer's delay is what remains of the reservation's. The answer
+//!    is always the protocol's own `401`, never a silent drop. Both
+//!    listeners are served with axum's `ConnectInfo`, which is where the
+//!    source address comes from; a request that somehow arrives without
+//!    one is counted against no source and logged at DEBUG.
+//!
+//!    The listeners also hold each connection against the limiter's
+//!    unauthenticated caps from accept until a request on it logs in
+//!    (`serve::serve_limited`): at most 8 per source and the source
+//!    class's pool, and not logged in within 30 seconds closes the
+//!    connection even while it sends requests. The guard releases the
+//!    connection's place when its login succeeds, so an authenticated
+//!    keep-alive connection, a JMAP WebSocket and an EventSource are not
+//!    held by it. The front-end WebSocket is not guarded here: its `101`
+//!    ends the HTTP connection, and its own hello takes the limiter's
+//!    place until it passes.
 //!
 //!    §7.1 counts loopback like any other address, with a higher
 //!    threshold (`limits::LOOPBACK_FAILURES`), so a local script in a
@@ -1075,6 +1091,31 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
     // The checks are across users (docs/design/multi-user-agent.md §4). A
     // cache hit is no new login, so the log's INFO line is only for a
     // fresh check (docs/design/frontend-auth.md §7.2).
+    // §7.1: the slowdown is taken before the credential check, so
+    // parallel failed logins do not all run their PBKDF2 first. The
+    // reservation is in flight only across the check; a failure is
+    // counted below, a success is none.
+    let waiting = match (&presented, peer) {
+        (Some(presented), Some(peer)) => Some(
+            endpoint
+                .logins
+                .limiter()
+                .reserve(peer.ip(), presented.login_name()),
+        ),
+        _ => None,
+    };
+    let waited = match &waiting {
+        Some(pending) => {
+            let delay = pending.delay();
+            if !delay.is_zero() {
+                // The sleep is the reservation's place in the sequence
+                // of attempts; it is not a failure yet.
+                tokio::time::sleep(delay).await;
+            }
+            delay
+        }
+        None => Duration::ZERO,
+    };
     let (login, from_cache) = match presented.as_ref().and_then(|presented| match presented {
         // A ticket is spent on this request: a fresh login, not one
         // answered from the Bearer cache.
@@ -1091,6 +1132,7 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
         Some((login, from_cache)) => (Some(login), from_cache),
         None => (None, false),
     };
+    drop(waiting);
     // docs/design/multi-user-agent.md §3, §5: a login is bound to the
     // user whose credential matched, and served by that user's routes
     // over that user's store; a login of no user served here is none.
@@ -1120,6 +1162,15 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
             peer,
             from_cache,
         );
+        // The connection is no longer unauthenticated
+        // (docs/design/frontend-auth.md §7.1): it stops holding one of
+        // the limiter's places, though it may stay open for the user.
+        if let Some(admission) = request
+            .extensions()
+            .get::<Arc<crate::serve::ConnectionAdmission>>()
+        {
+            admission.release();
+        }
     }
     let mut request = request;
     if let Some(login) = login {
@@ -1141,7 +1192,7 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
         // §7.1: the refusal is the protocol's normal one, after the
         // source's delay; never a silent drop.
         if !link && !ca {
-            login_failed(&endpoint.logins, "jmap", presented.as_ref(), peer).await;
+            login_failed(&endpoint.logins, "jmap", presented.as_ref(), peer, waited).await;
         }
         let mut response = problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY);
         let headers = response.headers_mut();
@@ -1203,7 +1254,14 @@ pub(crate) async fn operator_guard(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(peer)| *peer);
     let Some(operator) = operator else {
-        login_failed(&listener.logins, "operator", presented.as_ref(), peer).await;
+        login_failed(
+            &listener.logins,
+            "operator",
+            presented.as_ref(),
+            peer,
+            Duration::ZERO,
+        )
+        .await;
         let mut response = problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY);
         response
             .headers_mut()
@@ -1222,6 +1280,12 @@ pub(crate) async fn operator_guard(
         operation = %request.uri().path(),
         "operator users call"
     );
+    if let Some(admission) = request
+        .extensions()
+        .get::<Arc<crate::serve::ConnectionAdmission>>()
+    {
+        admission.release();
+    }
     next.run(request).await
 }
 
@@ -1503,12 +1567,15 @@ fn login_succeeded(
 /// (§7.1); logs it (§7.2). A request with no `Authorization` header at
 /// all is counted too: it is how a wrong-password client retries.
 /// `front_end` names the endpoint in the log: `jmap`, or `operator` for
-/// [`operator_guard`]'s.
+/// [`operator_guard`]'s. `already_waited` is what the attempt waited
+/// before its check ([`mimid_agent_store::credentials::limits::Pending`]),
+/// which the answer's delay includes rather than adds to.
 async fn login_failed(
     logins: &Logins,
     front_end: &'static str,
     presented: Option<&Presented>,
     peer: Option<SocketAddr>,
+    already_waited: Duration,
 ) {
     let mechanism = presented.map_or("none", Presented::mechanism);
     let reason = match presented {
@@ -1545,8 +1612,9 @@ async fn login_failed(
     } else {
         tracing::debug!(front_end, peer = %peer, mechanism, reason, "HTTP login failed");
     }
-    if !failure.delay.is_zero() {
-        tokio::time::sleep(failure.delay).await;
+    let delay = failure.delay.saturating_sub(already_waited);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -1864,6 +1932,7 @@ async fn download(
 async fn attachment_link(
     State(endpoint): State<Arc<Endpoint>>,
     Path((blob_id, expires, mac, name)): Path<(String, String, String, String)>,
+    request: Request,
 ) -> Response {
     let not_found = || problem_response(StatusCode::NOT_FOUND, NOT_FOUND_BODY);
     let now = std::time::SystemTime::now()
@@ -1879,6 +1948,17 @@ async fn attachment_link(
     if !links.check(&blob_id, expires, &mac, now) {
         tracing::debug!("agent attachment link refused");
         return not_found();
+    }
+    // The link's own authorization has passed (AGENTS.md's attachment
+    // boundary): this request is no longer an unauthenticated one, so
+    // its connection stops holding a limiter place, and the response
+    // may stream for as long as it needs. A bad MAC returned above
+    // without releasing it.
+    if let Some(admission) = request
+        .extensions()
+        .get::<Arc<crate::serve::ConnectionAdmission>>()
+    {
+        admission.release();
     }
     // The link names no user: the blob must be live in some user's store
     // (docs/design/multi-user-agent.md §5), and blobs are one store for

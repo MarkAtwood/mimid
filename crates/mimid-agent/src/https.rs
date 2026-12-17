@@ -30,7 +30,12 @@
 //! - A stream whose handshake finished is served by [`crate::serve`],
 //!   which bounds each request head and body and each idle HTTP
 //!   connection; [`MAX_HANDSHAKES`] bounds handshakes only, not the
-//!   connections they become.
+//!   connections they become. On the JMAP listener, [`crate::serve_limited`]
+//!   also holds each such connection against the shared limiter's
+//!   unauthenticated caps until a request on it logs in or passes its
+//!   own authorization (an attachment link's MAC), and closes one
+//!   that has not done so within the limiter's `LOGIN_WITHIN` (bead
+//!   mimid-hehk.74).
 
 use std::io;
 use std::net::SocketAddr;
