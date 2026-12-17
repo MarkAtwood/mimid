@@ -247,6 +247,41 @@ fn modes_default_to_enforce_and_peers_can_observe() {
 }
 
 #[test]
+fn observations_are_capped_and_repeats_stay_quiet() {
+    let config: ProviderAuthConfig = toml::from_str("mode = \"observe\"\n").unwrap();
+    let auth = super::ProviderAuth::new(
+        &config,
+        &BaseUrl::try_from("https://mimi.a.example".to_owned()).unwrap(),
+        Arc::new(SystemClock),
+    );
+    let observed_len = || {
+        auth.observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    };
+
+    for i in 0..MAX_OBSERVED_PROVIDERS {
+        assert!(
+            auth.first_observed(&domain(&format!("d{i}.example"))),
+            "{i}"
+        );
+    }
+    assert_eq!(observed_len(), MAX_OBSERVED_PROVIDERS);
+
+    // Past the cap a new domain is not remembered and reads as a repeat,
+    // so its failures stay at DEBUG (bead mimid-hehk.60).
+    for i in 0..64 {
+        assert!(!auth.first_observed(&domain(&format!("extra{i}.example"))));
+    }
+    assert_eq!(observed_len(), MAX_OBSERVED_PROVIDERS);
+
+    // One already in the set is a repeat too.
+    assert!(!auth.first_observed(&domain("d0.example")));
+    assert_eq!(observed_len(), MAX_OBSERVED_PROVIDERS);
+}
+
+#[test]
 fn configured_keys_must_be_ed25519() {
     for bad in ["not base64!", "AAAA", &STANDARD.encode([0u8; 31])] {
         let text = format!("[peers.\"b.example\"]\nkeys = {{ \"b1\" = \"{bad}\" }}\n");

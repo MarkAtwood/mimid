@@ -54,7 +54,11 @@
 //! the reason. In `observe` mode each failure is a DEBUG event, and the
 //! first failure of each provider since start an INFO event, so an
 //! operator sees which peers do not authenticate without one event per
-//! request. A success is a DEBUG event. Each of these events names the
+//! request. The INFO lines stop at [`MAX_OBSERVED_PROVIDERS`] distinct
+//! providers: a sender invents the `From` domain of an unauthenticated
+//! request, so neither the set nor the INFO log may grow at its choice
+//! (bead mimid-hehk.60). Past the cap a first failure is DEBUG, like a
+//! repeat. A success is a DEBUG event. Each of these events names the
 //! peer, the protocol endpoint (`endpoint`, the path segment after `/v1/`)
 //! and the mechanism or the reason.
 //!
@@ -98,6 +102,12 @@
 //! - `@target-uri` is rebuilt from this server's configured `base_url`
 //!   and the request path, so a peer must sign the URL from this server's
 //!   directory.
+//! - The observe-mode INFO line is once per provider only while the
+//!   observation set has room for it. Once [`MAX_OBSERVED_PROVIDERS`]
+//!   distinct unauthenticated domains have been seen, a new provider's
+//!   first failure is DEBUG like a repeat, so a sender inventing domains
+//!   cannot grow the set or the INFO log. A restart forgets the set and
+//!   the cap applies again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -151,6 +161,17 @@ pub const DEFAULT_SELECTOR: &str = "mimid1";
 /// The most signatures on one request that are tried. INVENTED, NOT FROM
 /// SPEC.
 const MAX_SIGNATURES_TRIED: usize = 4;
+
+/// The most providers whose first observe-mode failure is logged at INFO
+/// and remembered in the observation set. INVENTED, NOT FROM SPEC: an
+/// unauthenticated sender chooses the `From` domain, so both the set's
+/// memory and the INFO log need a bound. A [`Domain`] is at most
+/// [`MAX_DOMAIN_LEN`](crate::config::MAX_DOMAIN_LEN) (253) octets, so 1024
+/// entries plus the `BTreeSet`'s node overhead keep the set below a few
+/// hundred KiB for the life of the process, while an honest rollout still
+/// sees each of its providers once. Past the cap a first failure is DEBUG,
+/// like a repeat (bead mimid-hehk.60).
+pub const MAX_OBSERVED_PROVIDERS: usize = 1024;
 
 /// protocol-07 §4.1: the local-part of the `From` address.
 const FROM_PREFIX: &str = "mimi@";
@@ -681,7 +702,8 @@ pub struct ProviderAuth {
     modes: BTreeMap<Domain, AuthMode>,
     base_url: String,
     clock: Arc<dyn Clock>,
-    /// Providers whose observe-mode failure has been logged at INFO.
+    /// Providers whose observe-mode failure has been logged at INFO, at most
+    /// [`MAX_OBSERVED_PROVIDERS`].
     observed: Mutex<BTreeSet<Domain>>,
     /// Nonces seen on verified signatures, shared by the signature
     /// mechanisms.
@@ -801,12 +823,17 @@ impl ProviderAuth {
         Err(refusal)
     }
 
-    /// Whether this is the first observe-mode failure of `domain`.
+    /// Whether this is the first observe-mode failure of `domain` and the
+    /// set has room to remember it. A domain past
+    /// [`MAX_OBSERVED_PROVIDERS`] is not remembered, so it reads as a
+    /// repeat and its failures stay at DEBUG (bead mimid-hehk.60).
     fn first_observed(&self, domain: &Domain) -> bool {
-        self.observed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(domain.clone())
+        // The set is valid after any panic: inserting is its only change.
+        let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        if observed.len() >= MAX_OBSERVED_PROVIDERS {
+            return false;
+        }
+        observed.insert(domain.clone())
     }
 }
 
