@@ -960,6 +960,25 @@ pub(crate) fn one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
+/// Ends registration: a login revoked while the client held back CAP END
+/// is closed without the burst, so none of the rooms, members, topics,
+/// invites or system notices is queued and the system-notice mark does
+/// not move (bead mimid-hehk.194). `revoked` is computed from the
+/// credential table before anything is queued. A test passes a log as
+/// `session`: a revoked login gets `close` and never `burst`.
+fn handoff_registration<T>(
+    session: &mut T,
+    revoked: bool,
+    burst: impl FnOnce(&mut T),
+    close: impl FnOnce(&mut T),
+) {
+    if revoked {
+        close(session);
+    } else {
+        burst(session);
+    }
+}
+
 /// Serves one connection until it closes or `stop` becomes true: in the
 /// lobby until a login registers it ([`crate::register::Unregistered`]),
 /// then as its user's [`Session`].
@@ -1043,12 +1062,23 @@ pub(crate) async fn run<S>(
     if let Some(status) = agent_status.as_mut() {
         status.borrow_and_update();
     }
-    session.burst(asked);
-    if let Some(login) = &session.login
-        && !session.shared.credentials.is_active(login.id)
-    {
-        session.close("credential revoked");
-    }
+    // The client ends registration, by CAP END, so it can hold this
+    // window open until LOGIN_WITHIN. The lobby loop has no user's
+    // credential table to watch, and the burst shows rooms, members,
+    // topics, invites and system notices and moves their mark: a
+    // credential revoked in the window must be closed before any of
+    // that is queued, not after (bead mimid-hehk.194). The watch below
+    // keeps the race semantics once registration has ended.
+    let revoked = session
+        .login
+        .as_ref()
+        .is_some_and(|login| !session.shared.credentials.is_active(login.id));
+    handoff_registration(
+        &mut session,
+        revoked,
+        |session| session.burst(asked),
+        |session| session.close("credential revoked"),
+    );
     // Bead mimid-vc8m.7.2: the daemon stopping the user (a `users
     // disable`) closes the connection through its place.
     let mut user_stopped = session.place.as_ref().map(|place| place.closing());
@@ -1345,6 +1375,31 @@ mod tests {
     ) -> Arc<crate::lobby::Routes> {
         let lobby = Arc::new(crate::lobby::Lobby::new(options, logins, None));
         Arc::new(crate::lobby::Routes::new(lobby, Vec::new()))
+    }
+
+    /// Bead mimid-hehk.194: a credential revoked while registration is
+    /// held back gets no burst, and a live one gets only the burst. The
+    /// handoff is the whole ordering; a log as the session shows which
+    /// action ran.
+    #[test]
+    fn a_revoked_login_is_closed_without_a_burst() {
+        let mut revoked = Vec::new();
+        super::handoff_registration(
+            &mut revoked,
+            true,
+            |log| log.push("burst"),
+            |log| log.push("close"),
+        );
+        assert_eq!(revoked, ["close"]);
+
+        let mut active = Vec::new();
+        super::handoff_registration(
+            &mut active,
+            false,
+            |log| log.push("burst"),
+            |log| log.push("close"),
+        );
+        assert_eq!(active, ["burst"]);
     }
 
     /// Bead mimid-hehk.134: a TLS peer that stops reading leaves the

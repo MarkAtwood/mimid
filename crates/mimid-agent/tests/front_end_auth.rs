@@ -338,6 +338,190 @@ async fn revoking_with_the_cli_closes_live_sessions() {
     alice.stop().await;
 }
 
+/// The `credential:<id>` system-notice mark the store holds for
+/// `credential` (decision mimid-1wgh.217); 0 for one never shown a
+/// notice.
+fn system_shown(
+    store: &mimid_agent_store::Store,
+    credential: mimid_agent_store::credentials::CredentialId,
+) -> u64 {
+    let login = format!("credential:{}", credential.0);
+    store
+        .state()
+        .ext
+        .get("irc")
+        .and_then(|irc| irc.get("systemShown"))
+        .and_then(|shown| shown.get(&login))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// The sequence number of the system Chat's last notice.
+fn last_system_notice(store: &mimid_agent_store::Store) -> u64 {
+    let state = store.state();
+    state
+        .system_messages()
+        .last()
+        .map(|notice| notice.seq)
+        .expect("a stored system notice")
+}
+
+/// Gives alice a room with a topic, from a connection that has ended, so
+/// a later connection's burst shows its JOIN, members and topic.
+async fn room_with_topic(alice: &Running) {
+    let token = alice.token();
+    let (mut irc, _) = Irc::register(alice.irc.unwrap(), token.trim(), "setup", &[]).await;
+    irc.send("JOIN #held").await;
+    irc.until_command("366").await;
+    irc.send("TOPIC #held :held before registration").await;
+    irc.until_command("TOPIC").await;
+    irc.send("QUIT").await;
+    assert!(irc.closes().await);
+}
+
+/// A connection that has completed SASL PLAIN as alice with `password`,
+/// sent NICK and USER, and holds registration open by not sending CAP
+/// END (the window of bead mimid-hehk.194). Everything the server said
+/// up to that point has been read.
+async fn sasl_holding_cap_end(addr: std::net::SocketAddr, password: &str) -> Irc {
+    let mut irc = Irc::connect(addr).await;
+    irc.send("CAP LS 302").await;
+    irc.send("CAP REQ :sasl").await;
+    irc.send("AUTHENTICATE PLAIN").await;
+    assert_eq!(irc.until_command("AUTHENTICATE").await.params, ["+"]);
+    irc.send(&format!(
+        "AUTHENTICATE {}",
+        b64(format!("\0alice\0{password}").as_bytes())
+    ))
+    .await;
+    irc.until_command("903").await;
+    irc.send("NICK alice").await;
+    irc.send("USER alice 0 * :a client holding CAP END").await;
+    irc.sync().await;
+    irc
+}
+
+/// Oracle: docs/design/frontend-auth.md §3.7: a revocation ends what
+/// the credential's sessions may see. A client controls the window
+/// between its SASL login and the end of registration by holding back
+/// CAP END; a credential revoked in it is closed without the burst, and
+/// its system-notice mark does not move (bead mimid-hehk.194).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_revoked_while_cap_end_is_held_gets_no_burst() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(dir.path(), &server)).await;
+    room_with_topic(&alice).await;
+    alice.store.tell_reachability(false).await;
+    let notice = last_system_notice(&alice.store);
+    let (held, password) = alice.credentials.add("held", "cli").await.unwrap();
+    assert_eq!(system_shown(&alice.store, held.id), 0);
+    let mut irc = sasl_holding_cap_end(alice.irc.unwrap(), password.shown()).await;
+
+    // Another connection to the table, as the CLI's is: the daemon
+    // notices the write by its recheck, which ticks its own table's
+    // watch. Wait for that tick rather than for a delay, so the
+    // revocation is in force before CAP END is sent.
+    let mut changed = alice.credentials.changes();
+    let elsewhere = alice.store_credentials().await;
+    elsewhere.revoke("held", "cli").await.unwrap();
+    while alice.credentials.is_active(held.id) {
+        changed
+            .changed()
+            .await
+            .expect("the credential table's watch stays open");
+    }
+    // The lobby loop does not consume that watch: with CAP END still
+    // held, the connection is there and answers. The CAP END below is
+    // therefore what reaches the handoff, on the unfixed ordering too.
+    irc.send("PING :held").await;
+    let pong = irc
+        .until("the PONG of the held registration", |m| {
+            m.command == "PONG" && m.text() == "held"
+        })
+        .await;
+    assert_eq!(pong.text(), "held", "{}", pong.raw);
+    let before = irc.seen.len();
+
+    irc.send("CAP END").await;
+
+    assert!(irc.closes().await);
+    let after = &irc.seen[before..];
+    assert_eq!(after.len(), 1, "more than the closing line: {after:#?}");
+    assert_eq!(after[0].command, "ERROR", "{}", after[0].raw);
+    assert!(
+        after[0].text().contains("credential revoked"),
+        "{}",
+        after[0].raw
+    );
+    for command in [
+        "001", "422", "JOIN", "353", "366", "332", "333", "INVITE", "NOTICE",
+    ] {
+        assert!(
+            !after.iter().any(|m| m.command == command),
+            "the revoked credential got a {command} burst: {after:#?}"
+        );
+    }
+    assert_eq!(
+        system_shown(&alice.store, held.id),
+        0,
+        "the revoked credential's system-notice mark moved"
+    );
+    assert_eq!(
+        last_system_notice(&alice.store),
+        notice,
+        "the test's own notice is the one a burst would show"
+    );
+    alice.stop().await;
+}
+
+/// Oracle: docs/design/frontend-auth.md §3.7 and decision mimid-1wgh.217:
+/// a credential still active when CAP END ends registration gets the
+/// whole burst as before, including the rooms, their topics and members,
+/// and the system notices it has not been shown, which move its mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_active_at_cap_end_gets_the_burst() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(dir.path(), &server)).await;
+    room_with_topic(&alice).await;
+    alice.store.tell_reachability(false).await;
+    let notice = last_system_notice(&alice.store);
+    let (active, password) = alice.credentials.add("active", "cli").await.unwrap();
+    assert_eq!(system_shown(&alice.store, active.id), 0);
+    let mut irc = sasl_holding_cap_end(alice.irc.unwrap(), password.shown()).await;
+
+    irc.send("CAP END").await;
+
+    let shown = irc
+        .until("the replayed system notice", |m| {
+            m.command == "NOTICE" && m.source.starts_with("*mimid!")
+        })
+        .await;
+    assert!(shown.text().contains("can't be reached"), "{}", shown.raw);
+    for command in ["001", "422", "JOIN", "353", "366", "332", "333"] {
+        assert!(
+            irc.seen.iter().any(|m| m.command == command),
+            "the active credential's burst has no {command}: {:#?}",
+            irc.seen
+        );
+    }
+    let topic = irc
+        .seen
+        .iter()
+        .find(|m| m.command == "332")
+        .expect("the room's topic");
+    assert_eq!(topic.params[1], "#held", "{}", topic.raw);
+    assert_eq!(
+        system_shown(&alice.store, active.id),
+        notice,
+        "the active credential's system-notice mark did not move"
+    );
+    irc.send("QUIT").await;
+    assert!(irc.closes().await);
+    alice.stop().await;
+}
+
 /// Oracle: §3.4: `rotate-token` writes a new token file; the old token
 /// stops working and its sessions close, the new one works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
