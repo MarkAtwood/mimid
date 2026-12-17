@@ -125,6 +125,7 @@ async fn hub_participants(server: &common::Server, room: &str) -> Vec<(String, u
         .hub
         .room_summaries(Some(room))
         .await
+        .unwrap()
         .remove(0)
         .participants
         .unwrap()

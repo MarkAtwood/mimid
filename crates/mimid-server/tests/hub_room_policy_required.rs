@@ -146,7 +146,7 @@ async fn a_room_without_a_policy_is_refused_by_default() {
         .await
         .unwrap_err();
     assert!(matches!(err, HubError::MissingBaseRoomPolicy), "{err:?}");
-    assert!(hub.room_summaries(None).await.is_empty());
+    assert!(hub.room_summaries(None).await.unwrap().is_empty());
     close_hub(store, hub).await;
 }
 
@@ -160,7 +160,7 @@ async fn a_room_without_a_policy_is_hosted_when_the_operator_allows_it() {
     hub.create_room(ROOM_ID, ALICE, &group_info, &tree)
         .await
         .unwrap();
-    assert_eq!(hub.room_summaries(None).await.len(), 1);
+    assert_eq!(hub.room_summaries(None).await.unwrap().len(), 1);
     close_hub(store, hub).await;
 }
 

@@ -18,7 +18,7 @@ use update::{commit_request, member_room, response};
 
 /// The room's participant list, as (user, role).
 async fn participants(hub: &mimid_server::hub::Hub) -> Vec<(Vec<u8>, u32)> {
-    hub.room_summaries(Some(ROOM_ID)).await[0]
+    hub.room_summaries(Some(ROOM_ID)).await.unwrap()[0]
         .participants
         .clone()
         .unwrap()
@@ -31,7 +31,12 @@ async fn remove_bob(ban: bool) -> (Vec<(u32, Vec<u8>)>, Vec<(Vec<u8>, u32)>) {
     let dir = tempfile::tempdir().unwrap();
     let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
     let mut room = member_room(&hub, ROOM_ID, b"operator-group").await;
-    assert_eq!(hub.room_summaries(Some(ROOM_ID)).await[0].members.len(), 2);
+    assert_eq!(
+        hub.room_summaries(Some(ROOM_ID)).await.unwrap()[0]
+            .members
+            .len(),
+        2
+    );
 
     let answer = hub.remove_user(ROOM_ID, BOB, ban).await.unwrap();
     assert!(
@@ -64,7 +69,7 @@ async fn remove_bob(ban: bool) -> (Vec<(u32, Vec<u8>)>, Vec<(Vec<u8>, u32)>) {
         matches!(response(&answer).0, UpdateResult::Success { .. }),
         "alice's Commit of the hub's proposals is accepted"
     );
-    let summary = hub.room_summaries(Some(ROOM_ID)).await.remove(0);
+    let summary = hub.room_summaries(Some(ROOM_ID)).await.unwrap().remove(0);
     let after = participants(&hub).await;
     close_hub(store, hub).await;
     (summary.members, after)

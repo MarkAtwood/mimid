@@ -47,6 +47,7 @@ async fn hub_list(server: &Server, room: &str) -> Vec<(String, u32)> {
         .hub
         .room_summaries(Some(room))
         .await
+        .unwrap()
         .remove(0)
         .participants
         .unwrap()

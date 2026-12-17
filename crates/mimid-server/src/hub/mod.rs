@@ -1072,7 +1072,14 @@ impl Hub {
     /// `room_id` when given (empty if it is neither), ordered by room ID.
     /// A closed room is summarized from its stored state, rebuilt for the
     /// purpose, with its `closed_at` (decision mimid-1wgh.374).
-    pub async fn room_summaries(&self, room_id: Option<&str>) -> Vec<RoomSummary> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HubError::Store`] if the closed rooms cannot be read.
+    pub async fn room_summaries(
+        &self,
+        room_id: Option<&str>,
+    ) -> Result<Vec<RoomSummary>, HubError> {
         let _gate = self.gate.read().await;
         let mut summaries = Vec::new();
         // One room at a time: a summary waits for that room's lock only.
@@ -1086,17 +1093,7 @@ impl Hub {
             };
             summaries.push(summary(&id, &room.observer, None));
         }
-        let closed = match self.store.closed_rooms().await {
-            Ok(closed) => closed,
-            Err(error) => {
-                tracing::warn!(
-                    name: "closed_rooms_unread",
-                    error = &error as &dyn std::error::Error,
-                    "closed rooms could not be read; rooms listed without them"
-                );
-                Vec::new()
-            }
-        };
+        let closed = self.store.closed_rooms().await?;
         for (snapshot, closed_at) in closed {
             if room_id.is_some_and(|wanted| wanted != snapshot.room_id) {
                 continue;
@@ -1104,7 +1101,7 @@ impl Hub {
             summaries.push(self.closed_summary(&snapshot, closed_at).await);
         }
         summaries.sort_by(|a, b| a.room_id.cmp(&b.room_id));
-        summaries
+        Ok(summaries)
     }
 
     /// How many distinct users of `domain` are listed in the

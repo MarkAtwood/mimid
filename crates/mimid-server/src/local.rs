@@ -581,19 +581,26 @@ fn summary_json(room: &RoomSummary) -> serde_json::Value {
 }
 
 async fn list_rooms(State(hub): State<Arc<Hub>>) -> Response {
-    let rooms = hub.room_summaries(None).await;
-    tracing::debug!(rooms = rooms.len(), "local room list read");
-    Json(serde_json::json!({ "rooms": rooms.iter().map(summary_json).collect::<Vec<_>>() }))
-        .into_response()
+    match hub.room_summaries(None).await {
+        Ok(rooms) => {
+            tracing::debug!(rooms = rooms.len(), "local room list read");
+            Json(serde_json::json!({ "rooms": rooms.iter().map(summary_json).collect::<Vec<_>>() }))
+                .into_response()
+        }
+        Err(error) => store_failure("list rooms", &error),
+    }
 }
 
 async fn get_room(State(hub): State<Arc<Hub>>, Path(room_id): Path<String>) -> Response {
-    match hub.room_summaries(Some(&room_id)).await.first() {
-        Some(room) => Json(summary_json(room)).into_response(),
-        None => {
-            tracing::debug!(room_id, "local room read: not hosted here");
-            problem(StatusCode::NOT_FOUND, "no-such-room")
-        }
+    match hub.room_summaries(Some(&room_id)).await {
+        Ok(rooms) => match rooms.first() {
+            Some(room) => Json(summary_json(room)).into_response(),
+            None => {
+                tracing::debug!(room_id, "local room read: not hosted here");
+                problem(StatusCode::NOT_FOUND, "no-such-room")
+            }
+        },
+        Err(error) => store_failure("read a room", &error),
     }
 }
 

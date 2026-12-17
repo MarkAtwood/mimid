@@ -137,7 +137,7 @@ async fn closing_a_room_with_a_member_left_is_refused_and_changes_nothing() {
     let after = hub.public_state(ROOM_ID).await.unwrap();
     assert_eq!(after.epoch, state.epoch);
     assert_eq!(after.ratchet_tree, state.ratchet_tree);
-    let summary = hub.room_summaries(Some(ROOM_ID)).await;
+    let summary = hub.room_summaries(Some(ROOM_ID)).await.unwrap();
     assert_eq!(summary.len(), 1);
     assert_eq!(summary[0].closed_at, None);
     close_hub(store, hub).await;
@@ -241,7 +241,7 @@ async fn a_closed_room_stays_closed_after_a_restart() {
         Some(Some(closed_at))
     );
 
-    let summaries = hub.room_summaries(None).await;
+    let summaries = hub.room_summaries(None).await.unwrap();
     let ids: Vec<(&str, Option<u64>)> = summaries
         .iter()
         .map(|room| (room.room_id.as_str(), room.closed_at))

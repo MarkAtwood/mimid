@@ -293,7 +293,12 @@ async fn caller_roles_with_an_entry_from_zero_open_into_their_target() {
     assert_eq!(alice.open_join_targets(&room).unwrap(), [4]);
 
     bob.join_open(&room).await.unwrap();
-    let summary = server.hub.room_summaries(Some(&room)).await.remove(0);
+    let summary = server
+        .hub
+        .room_summaries(Some(&room))
+        .await
+        .unwrap()
+        .remove(0);
     let participants: Vec<(String, u32)> = summary
         .participants
         .unwrap()

@@ -52,6 +52,7 @@ async fn hub_users(server: &Server, room: &str) -> Vec<String> {
         .hub
         .room_summaries(Some(room))
         .await
+        .unwrap()
         .remove(0)
         .participants
         .unwrap()
@@ -134,6 +135,7 @@ async fn bob_unplugs(options: &HostOptions, kick: bool) {
         .hub
         .room_summaries(Some(&room))
         .await
+        .unwrap()
         .remove(0)
         .participants;
 
@@ -164,6 +166,7 @@ async fn bob_unplugs(options: &HostOptions, kick: bool) {
             .hub
             .room_summaries(Some(&room))
             .await
+            .unwrap()
             .remove(0)
             .participants,
         before

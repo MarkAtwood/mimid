@@ -153,7 +153,12 @@ fn tenant(dir: &Path, name: &str) -> Tenant {
 /// The users who have a client in `room`'s group at `server`'s hub, and
 /// its participants, each once.
 async fn at_hub(server: &Server, room: &str) -> (Vec<String>, Vec<String>) {
-    let summary = server.hub.room_summaries(Some(room)).await.remove(0);
+    let summary = server
+        .hub
+        .room_summaries(Some(room))
+        .await
+        .unwrap()
+        .remove(0);
     let text = |bytes: &Vec<u8>| String::from_utf8(bytes.clone()).unwrap();
     let mut members: Vec<String> = summary.members.iter().map(|(_, who)| text(who)).collect();
     members.sort();
@@ -168,7 +173,7 @@ async fn at_hub(server: &Server, room: &str) -> (Vec<String>, Vec<String>) {
 }
 
 async fn is_closed(server: &Server, room: &str) -> bool {
-    server.hub.room_summaries(Some(room)).await[0]
+    server.hub.room_summaries(Some(room)).await.unwrap()[0]
         .closed_at
         .is_some()
 }

@@ -273,6 +273,84 @@ async fn hosted_rooms_are_listed_and_read() {
     assert_eq!(problem_kind(&body), "no-such-room");
 }
 
+const CLOSED_ROOM: &str = "mimi://a.example/r/closed";
+const CLOSED_ROOM_ENCODED: &str = "mimi%3A%2F%2Fa.example%2Fr%2Fclosed";
+
+/// Stores one readable closed room and one whose `created_at` is negative,
+/// which the store cannot decode as a `RoomSnapshot`, so reading either
+/// fails (bead mimid-hehk.112). The SQL route is the operator's own, and
+/// the hub rebuilds its hosted rooms without reading closed ones, so this
+/// leaves the hub serving while every `Store::closed_rooms` fails.
+async fn store_unreadable_closed_room(app: &Router) {
+    let statement = "INSERT INTO room \
+                     (room_id, group_id, epoch, group_info, ratchet_tree, created_at, closed_at) \
+                     VALUES ('mimi://a.example/r/closed', X'02', 0, X'00', X'', 1, 1), \
+                            ('mimi://a.example/r/unreadable', X'01', 0, X'00', X'', -1, 1)";
+    let (status, body) = call(
+        app,
+        Request::post("/local/v1/danger/sql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "statement": statement }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the closed rows are stored: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// A closed room the store cannot read is a store failure, not a shorter
+/// room list (bead mimid-hehk.112).
+#[tokio::test]
+async fn an_unreadable_closed_room_makes_the_room_list_fail() {
+    let (_dir, _hub, app) = fixture().await;
+    store_unreadable_closed_room(&app).await;
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/rooms").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a failed closed-room read is not a 200 without those rooms: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(problem_kind(&body), "internal-error");
+}
+
+/// Asking for a closed room whose read fails with an unreadable row is a
+/// store failure, not a 404 saying it is not hosted (bead mimid-hehk.112).
+#[tokio::test]
+async fn a_closed_room_behind_an_unreadable_row_is_not_reported_absent() {
+    let (_dir, _hub, app) = fixture().await;
+    store_unreadable_closed_room(&app).await;
+    let (status, body) = call(
+        &app,
+        Request::get(format!("/local/v1/rooms/{CLOSED_ROOM_ENCODED}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a failed closed-room read is not a 404 for {CLOSED_ROOM}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(problem_kind(&body), "internal-error");
+    assert!(
+        !String::from_utf8_lossy(&body).contains("no-such-room"),
+        "the answer does not claim the room is absent: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
 /// Bead mimid-1wgh.47.3: a local user's JMAP account is created, listed,
 /// and given a bearer token that the store then accepts; a foreign or
 /// repeated user and a token for a user without an account are refused.

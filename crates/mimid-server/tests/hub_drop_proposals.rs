@@ -206,7 +206,12 @@ async fn remove_user_after_dropping_a_pending_leave() {
         true,
     )
     .await;
-    let members = hub.room_summaries(Some(ROOM_ID)).await.remove(0).members;
+    let members = hub
+        .room_summaries(Some(ROOM_ID))
+        .await
+        .unwrap()
+        .remove(0)
+        .members;
     assert_eq!(members.len(), 1, "bob is out");
     close_hub(store, hub).await;
 }

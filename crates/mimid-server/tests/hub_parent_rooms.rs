@@ -36,7 +36,7 @@ const ELSEWHERE: &str = "mimi://a.example/r/elsewhere";
 
 /// The participant list of a hosted room, as users.
 async fn listed(hub: &Hub, room_id: &str) -> Vec<Vec<u8>> {
-    hub.room_summaries(Some(room_id)).await[0]
+    hub.room_summaries(Some(room_id)).await.unwrap()[0]
         .participants
         .clone()
         .unwrap()

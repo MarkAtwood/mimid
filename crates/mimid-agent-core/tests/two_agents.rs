@@ -358,7 +358,12 @@ async fn two_agents_chat_through_their_server() {
     assert_eq!(bob.participants(&room).unwrap(), [ALICE, BOB]);
     // Decision mimid-1wgh.56: the hub holds alice, who created the room,
     // as its admin (role 3) and bob as a member (role 2).
-    let summary = server.hub.room_summaries(Some(&room)).await.remove(0);
+    let summary = server
+        .hub
+        .room_summaries(Some(&room))
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(
         summary.participants.unwrap(),
         [(ALICE.as_bytes().to_vec(), 3), (BOB.as_bytes().to_vec(), 2)]

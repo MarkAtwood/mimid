@@ -615,7 +615,7 @@ async fn submit_external_commit(
 /// How many of the hub's leaves in `room` are erin's BasicCredential
 /// clients, and whether its participant_list names erin.
 async fn hub_view(hub: &Hub, room: &str) -> (usize, bool) {
-    let summary = hub.room_summaries(Some(room)).await.pop().unwrap();
+    let summary = hub.room_summaries(Some(room)).await.unwrap().pop().unwrap();
     let leaves = summary
         .members
         .iter()
