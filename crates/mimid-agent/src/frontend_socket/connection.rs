@@ -7,6 +7,7 @@
 //! socket, TCP, TLS), or a WebSocket whose binary messages are the
 //! bodies themselves (decision mimid-1wgh.334 item 6).
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use mimid_agent_store::Store;
 use mimid_agent_store::connections::ConnectionGuard;
 use mimid_agent_store::credentials::limits::Unauthenticated;
 use mimid_agent_store::credentials::{Credentials, Login};
+use mimid_agent_store::runner::log_task_panic;
 use mimid_frontend::frame::{self, FrameError};
 use mimid_frontend::{
     AgentHello, AgentMessage, DecodeError, ErrorCode, ErrorMessage, FrontEndMessage, MAX_FRAME_LEN,
@@ -314,16 +316,41 @@ async fn write_frames(
     output
 }
 
+/// A request's task: the id the front end gave it, and the operation's
+/// name for the log.
+#[derive(Clone, Copy)]
+struct RequestTask {
+    request: u64,
+    name: &'static str,
+}
+
+/// One reaped request task. `task` is `None` only if a task was spawned
+/// without its id recorded, which is a bug; the join error is still
+/// logged.
+struct Joined {
+    task: Option<RequestTask>,
+    result: Result<(), tokio::task::JoinError>,
+}
+
+impl Joined {
+    fn name(&self) -> &'static str {
+        self.task.map_or("front-end request", |task| task.name)
+    }
+}
+
 /// The requests of one connection, in the two lifetimes they have.
 ///
 /// `local` requests mean nothing once the connection ends: `Load`,
 /// `Subscribe`, and every request that is no store action. `actions`
 /// were handed to the store, so they run to their end even after the
-/// connection is gone (the module's `# Limitations`).
+/// connection is gone (the module's `# Limitations`). `ids` says which
+/// request each task runs, which a `JoinError` does not: it names only
+/// the task.
 #[derive(Default)]
 struct RequestTasks {
     local: JoinSet<()>,
     actions: JoinSet<()>,
+    ids: HashMap<tokio::task::Id, RequestTask>,
 }
 
 impl RequestTasks {
@@ -331,34 +358,64 @@ impl RequestTasks {
         self.local.is_empty() && self.actions.is_empty()
     }
 
-    /// Starts `task`, for a request that is a store action or not.
-    fn spawn(&mut self, store_action: bool, task: impl Future<Output = ()> + Send + 'static) {
-        if store_action {
-            self.actions.spawn(task);
+    /// Starts request `id`'s `task`, for a request that is a store
+    /// action or not.
+    fn spawn(
+        &mut self,
+        store_action: bool,
+        id: u64,
+        name: &'static str,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let task_id = if store_action {
+            self.actions.spawn(task).id()
         } else {
-            self.local.spawn(task);
+            self.local.spawn(task).id()
+        };
+        self.ids.insert(task_id, RequestTask { request: id, name });
+    }
+
+    /// Records the request of the task `joined`.
+    fn record(
+        ids: &mut HashMap<tokio::task::Id, RequestTask>,
+        joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+    ) -> Joined {
+        match joined {
+            Ok((task, ())) => Joined {
+                task: ids.remove(&task),
+                result: Ok(()),
+            },
+            Err(error) => Joined {
+                task: ids.remove(&error.id()),
+                result: Err(error),
+            },
         }
     }
 
     /// Reaps one finished request of either lifetime, waiting for one if
     /// none has finished. `None` once there is none.
-    async fn join_next(&mut self) -> Option<Result<(), tokio::task::JoinError>> {
+    async fn join_next(&mut self) -> Option<Joined> {
         let local = !self.local.is_empty();
         let actions = !self.actions.is_empty();
         if !local && !actions {
             return None;
         }
-        tokio::select! {
-            joined = self.local.join_next(), if local => joined,
-            joined = self.actions.join_next(), if actions => joined,
-        }
+        let joined = {
+            let local_tasks = &mut self.local;
+            let action_tasks = &mut self.actions;
+            tokio::select! {
+                joined = local_tasks.join_next_with_id(), if local => joined,
+                joined = action_tasks.join_next_with_id(), if actions => joined,
+            }
+        };
+        joined.map(|joined| Self::record(&mut self.ids, joined))
     }
 
     /// The connection is over: aborts and reaps its `local` requests,
     /// and gives back its store actions, which run to their end.
     async fn close(mut self) -> JoinSet<()> {
         self.local.abort_all();
-        while self.local.join_next().await.is_some() {}
+        mimid_agent_store::runner::reap_tasks(&mut self.local, "front-end request").await;
         self.actions
     }
 }
@@ -815,7 +872,18 @@ async fn serve(
                 );
                 break;
             }
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                // A request's task ended abnormally: log the panic, and
+                // answer the request it left without one, so its id and
+                // its outstanding place are freed (bead
+                // mimid-hehk.140). The connection stays usable.
+                if let Err(error) = &joined.result {
+                    log_task_panic(joined.name(), error);
+                    if let Some(task) = joined.task {
+                        ctx.request_failed(task.request).await;
+                    }
+                }
+            }
             changed = revocations.changed() => {
                 if changed.is_err() || !ctx.check_revocations().await {
                     tracing::info!(
@@ -862,7 +930,9 @@ async fn serve(
     // task of its own, so that a multi-step action is not cut in half.
     let mut actions = tasks.close().await;
     if !actions.is_empty() {
-        tokio::spawn(async move { while actions.join_next().await.is_some() {} });
+        tokio::spawn(async move {
+            mimid_agent_store::runner::reap_tasks(&mut actions, "front-end action").await;
+        });
     }
     tracing::debug!(
         front_end = %ctx.front_end,
@@ -951,7 +1021,8 @@ async fn dispatch(ctx: &Arc<Ctx>, tasks: &mut RequestTasks, request: Request) ->
         (None, None)
     };
     let ctx = Arc::clone(ctx);
-    tasks.spawn(is_action, async move {
+    let name = op.name();
+    tasks.spawn(is_action, id, name, async move {
         let _place = place;
         let _action_slot = action_slot;
         request::run(&ctx, id, op).await;
@@ -994,7 +1065,7 @@ mod tests {
         ] {
             let flag = Arc::new(AtomicBool::new(false));
             let dropped = Dropped(Arc::clone(&flag));
-            tasks.spawn(request::is_store_action(&op), async move {
+            tasks.spawn(request::is_store_action(&op), 0, op.name(), async move {
                 let _dropped = dropped;
                 std::future::pending::<()>().await;
             });
@@ -1009,5 +1080,35 @@ mod tests {
         actions.abort_all();
         while actions.join_next().await.is_some() {}
         assert!(flags[2].load(Ordering::SeqCst));
+    }
+
+    /// A panicked request's task is reaped with the id the front end
+    /// gave it, so the connection can answer and free it (bead
+    /// mimid-hehk.140).
+    #[tokio::test]
+    async fn a_panicked_request_is_reaped_with_its_id() {
+        let mut tasks = RequestTasks::default();
+        for (id, op) in [
+            (7, Op::Ping),
+            (
+                9,
+                Op::Service {
+                    text: "panic".to_owned(),
+                },
+            ),
+        ] {
+            tasks.spawn(request::is_store_action(&op), id, op.name(), async move {
+                panic!("a test request panicked");
+            });
+        }
+        let mut seen = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            let task = joined.task.expect("the request was recorded");
+            assert!(joined.result.unwrap_err().is_panic());
+            seen.push((task.request, task.name));
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [(7, "Ping"), (9, "Service")]);
+        assert!(tasks.join_next().await.is_none());
     }
 }

@@ -141,6 +141,11 @@
 //!   for before it. Every other request (`Load`, `Subscribe`, the reads,
 //!   logins and blob transfers) ends with the connection. An action's
 //!   answer is written only if the connection is still there to write it.
+//! - A request whose task panics is logged as `agent_task_panicked`
+//!   and, if it had not answered already, answered `serverFail`, with
+//!   its id taken out of outstanding, so the connection stays usable
+//!   (bead mimid-hehk.140). The panic is a bug, not a recoverable
+//!   failure: what the task did before it is not rolled back.
 //! - At most [`MAX_ACTIONS`] store actions run at once, including those
 //!   whose connection has closed; one past that is answered
 //!   `rateLimited`, and the connection stays.
@@ -630,6 +635,7 @@ impl FrontendSocket {
                 accepted = crate::tcp::accept_or_reap(
                     accept_connection(&self.listener),
                     &mut connections,
+                    "front-end socket connection",
                 ) => if let Some(stream) = accepted {
                     let uid = stream.peer_cred().ok().map(|cred| cred.uid());
                     let (read, write) = stream.into_split();
@@ -645,7 +651,8 @@ impl FrontendSocket {
                 // any; accept again at once.
             }
         }
-        while connections.join_next().await.is_some() {}
+        mimid_agent_store::runner::reap_tasks(&mut connections, "front-end socket connection")
+            .await;
         tracing::info!(
             name: "frontend_socket_stopped",
             path = %self.path.display(),
@@ -801,6 +808,30 @@ mod tests {
         let _live = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert!(matches!(clear(&socket), Err(SocketError::InUse { .. })));
         assert!(socket.exists());
+    }
+    /// A connection task that panics is logged when the listener drains its
+    /// connections at shutdown, not silently discarded (bead
+    /// mimid-hehk.140).
+    #[test]
+    fn a_panicked_connection_is_logged_while_draining() {
+        let lines = mimid_telemetry::logging::testing::lines(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut connections = JoinSet::new();
+                connections.spawn(async { panic!("a test connection panicked") });
+                mimid_agent_store::runner::reap_tasks(&mut connections, "test connection").await;
+            });
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["event"] == "agent_task_panicked"
+                    && line["fields"]["task"] == "test connection"),
+            "{lines:?}"
+        );
     }
 }
 

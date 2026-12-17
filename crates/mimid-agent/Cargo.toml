@@ -10,6 +10,16 @@ description = "The mimid-agent daemon: a user's MIMI rooms as a local JMAP Chat 
 name = "mimid-agent"
 path = "src/main.rs"
 
+[features]
+# Tests only: a `Service` command that panics, so a front-end request
+# task's panic can be driven without a production bug (bead
+# mimid-hehk.140). Never enabled by a build that ships.
+test-panics = []
+
+[[test]]
+name = "frontend_request_panic"
+required-features = ["test-panics"]
+
 # The daemon of bead mimid-1wgh.13.10: serves mimid-agent-jmap's
 # dispatcher on a loopback listener and drives its sync. It must not
 # depend on mimid-server (its JMAP layer is copied, not shared).

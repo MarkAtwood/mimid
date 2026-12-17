@@ -422,22 +422,34 @@ where
 /// pause when one of `connections` ends: a connection that ends frees a
 /// file descriptor, so the next attempt need not wait. `None` then, and
 /// the caller accepts again.
-async fn accept_or_reap<T, F>(accept: F, connections: &mut JoinSet<()>) -> Option<T>
+async fn accept_or_reap<T, F>(
+    accept: F,
+    connections: &mut JoinSet<()>,
+    task: &'static str,
+) -> Option<T>
 where
     F: Future<Output = T>,
 {
     tokio::select! {
         accepted = accept => Some(accepted),
-        Some(_) = connections.join_next(), if !connections.is_empty() => None,
+        Some(joined) = connections.join_next(), if !connections.is_empty() => {
+            // A connection ends: its panic is logged here rather than
+            // discarded with the JoinError (bead mimid-hehk.140).
+            if let Err(error) = joined {
+                mimid_agent_store::runner::log_task_panic(task, &error);
+            }
+            None
+        }
     }
 }
 
 /// Waits for every connection `serve` spawned, once it has stopped
 /// accepting. A connection whose transport does not finish shutting
 /// down must not keep this loop, and so the daemon's stop, waiting for
-/// ever (bead mimid-hehk.134).
+/// ever (bead mimid-hehk.134). A connection task that panicked is logged
+/// (bead mimid-hehk.140).
 async fn join_connections(connections: &mut JoinSet<()>) {
-    while connections.join_next().await.is_some() {}
+    mimid_agent_store::runner::reap_tasks(connections, "IRC connection").await;
 }
 
 /// The next connection on either listener.
@@ -756,6 +768,7 @@ impl IrcFrontEnd {
                 accepted = accept_or_reap(
                     next_connection(self.tls.as_ref(), &self.listener, &handshake_slots),
                     &mut connections,
+                    "IRC connection",
                 ) => match accepted {
                     Some(Accepted::Tls(stream, peer, permit)) => {
                         let Some((_, _, acceptor)) = &self.tls else { continue };
@@ -988,7 +1001,7 @@ mod tests {
                     Refusal::FrontendSocketAcceptFailed,
                 )
             };
-            let mut waiting = Box::pin(accept_or_reap(accept, &mut connections));
+            let mut waiting = Box::pin(accept_or_reap(accept, &mut connections, "test connection"));
             tokio::select! {
                 biased;
                 _ = &mut waiting => panic!("the accept completed"),
@@ -1004,6 +1017,50 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// A connection task that panics is logged by the reap that ends the
+    /// accept pause, not silently discarded (bead mimid-hehk.140).
+    #[test]
+    fn a_panicked_connection_is_logged() {
+        let ((), lines) = captured(async {
+            let mut connections: JoinSet<()> = JoinSet::new();
+            connections.spawn(async { panic!("a test IRC connection panicked") });
+            assert!(
+                accept_or_reap(
+                    std::future::pending::<()>(),
+                    &mut connections,
+                    "IRC connection",
+                )
+                .await
+                .is_none()
+            );
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["event"] == "agent_task_panicked"
+                    && line["fields"]["task"] == "IRC connection"),
+            "{lines:?}"
+        );
+    }
+
+    /// A connection task that panics is logged when the listener drains
+    /// its connections at shutdown (bead mimid-hehk.140).
+    #[test]
+    fn a_panicked_connection_is_logged_while_draining() {
+        let ((), lines) = captured(async {
+            let mut connections: JoinSet<()> = JoinSet::new();
+            connections.spawn(async { panic!("a test IRC connection panicked") });
+            mimid_agent_store::runner::reap_tasks(&mut connections, "IRC connection").await;
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["event"] == "agent_task_panicked"
+                    && line["fields"]["task"] == "IRC connection"),
+            "{lines:?}"
+        );
     }
 
     /// One more connection than the handshake cap, and none of them

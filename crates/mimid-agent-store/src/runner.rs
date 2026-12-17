@@ -86,7 +86,7 @@ use std::time::Duration;
 use mimid_agent_core::{Agent, AgentError, Notice};
 use mimid_telemetry::refusals::Refusal;
 use tokio::sync::{Notify, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use crate::reachability::Reachability;
 use crate::{Store, SyncError, SyncReport};
@@ -336,7 +336,7 @@ impl Runner {
             };
             match ended {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => log_panic(name, &error),
+                Ok(Err(error)) => log_task_panic(name, &error),
                 Err(()) => {
                     task.abort();
                     // The task is awaited so that it has dropped its
@@ -344,7 +344,7 @@ impl Runner {
                     if let Err(error) = task.await
                         && !error.is_cancelled()
                     {
-                        log_panic(name, &error);
+                        log_task_panic(name, &error);
                     }
                     tracing::warn!(
                         name: "agent_task_aborted",
@@ -377,13 +377,34 @@ impl RunnerStop {
     }
 }
 
-fn log_panic(name: &'static str, error: &tokio::task::JoinError) {
-    tracing::error!(
-        name: "agent_task_panicked",
-        task = name,
-        error = error as &dyn std::error::Error,
-        "a task of the agent ended abnormally"
-    );
+/// Logs a task that ended abnormally: `agent_task_panicked` for a
+/// panic, and a DEBUG line for a cancellation, which is how a task
+/// aborted with its connection ends.
+pub fn log_task_panic(task: &str, error: &JoinError) {
+    if error.is_panic() {
+        tracing::error!(
+            name: "agent_task_panicked",
+            task,
+            error = error as &dyn std::error::Error,
+            "a task of the agent ended abnormally"
+        );
+    } else {
+        tracing::debug!(
+            task,
+            error = error as &dyn std::error::Error,
+            "a task of the agent was cancelled"
+        );
+    }
+}
+
+/// Reaps every task of `tasks`, logging one that panicked, for the loops
+/// that wait for their connections at shutdown.
+pub async fn reap_tasks(tasks: &mut JoinSet<()>, task: &str) {
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(error) = joined {
+            log_task_panic(task, &error);
+        }
+    }
 }
 
 /// Resolves once `stop` is `true`, or its sender is gone.

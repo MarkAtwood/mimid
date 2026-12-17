@@ -301,6 +301,24 @@ impl Ctx {
         self.send(message).await;
     }
 
+    /// Answers request `id`, whose task ended abnormally, with
+    /// `serverFail`, and takes it out of outstanding, so its place is
+    /// free. A request that answered already (a `Subscribe` pushing
+    /// changes) is left alone, as is its connection.
+    pub(super) async fn request_failed(&self, id: u64) {
+        if !lock(&self.outstanding).remove(&id) {
+            return;
+        }
+        self.finish(
+            id,
+            Err(refused(
+                ErrorCode::ServerFail,
+                "the request's task ended abnormally",
+            )),
+        )
+        .await;
+    }
+
     /// Sends `CredentialRevoked` for each credential this connection was
     /// told of that is no longer active; `false` if the hello's own is
     /// one, and the connection is to close (decision mimid-1wgh.274).
@@ -403,6 +421,13 @@ impl Ctx {
 
 /// Runs request `id`, `op`, to its last frame.
 pub(super) async fn run(ctx: &Ctx, id: u64, op: Op) {
+    // Tests only: a request that panics, so the connection's answer and
+    // logging of a panicked request task can be driven (bead
+    // mimid-hehk.140). Never compiled into a build that ships.
+    #[cfg(feature = "test-panics")]
+    if matches!(&op, Op::Service { text } if text == "mimid-test-only: panic") {
+        panic!("a test-only request panicked");
+    }
     match op {
         Op::Load => load(ctx, id).await,
         Op::Subscribe { from } => subscribe(ctx, id, from).await,

@@ -743,8 +743,13 @@ mimid-hehk.295).
 
 **Serve.** A request past `MAX_OUTSTANDING` is answered `rateLimited`
 and the connection stays; an id that is outstanding already closes it
-(decision mimid-1wgh.275). `Load` reads the feed's number, then the
-records through mimid-agent-store's `projection`; `Subscribe` resumes
+(decision mimid-1wgh.275). A request whose task panics is logged as
+`agent_task_panicked` and, unless it had answered already (a
+`Subscribe` pushing changes), answered `serverFail` and its id taken
+out of outstanding, so the connection stays usable (bead
+mimid-hehk.140). The panic is a bug and not recovered from: what the
+task did before it is not rolled back. `Load` reads the feed's number,
+then the records through mimid-agent-store's `projection`; `Subscribe` resumes
 with the hello's boot and answers `TooOld` for a number this run never
 gave, and pushes `TooOld` to a subscriber that falls behind the log,
 after which the front end may load and subscribe again on the same

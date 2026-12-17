@@ -125,7 +125,11 @@ async fn accept_loop(
             () = stopped(&mut stop) => break 'accept,
             // A handshake ending is a connection ending, which may have
             // freed the descriptor an accept was waiting for.
-            accepted = crate::tcp::accept_or_reap(accept_connection(&listener), &mut handshakes) => {
+            accepted = crate::tcp::accept_or_reap(
+                accept_connection(&listener),
+                &mut handshakes,
+                "TLS handshake",
+            ) => {
                 match accepted {
                     Some(accepted) => accepted,
                     None => continue,

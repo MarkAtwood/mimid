@@ -135,6 +135,7 @@ impl FrontendNet {
                 accepted = crate::tcp::accept_or_reap(
                     next_connection(plain.as_ref(), tls.as_mut()),
                     &mut connections,
+                    "front-end connection",
                 ) => match accepted {
                     Some(Accepted::Plain(stream, peer)) => {
                         let (read, write) = stream.into_split();
@@ -161,7 +162,7 @@ impl FrontendNet {
                 },
             }
         }
-        while connections.join_next().await.is_some() {}
+        mimid_agent_store::runner::reap_tasks(&mut connections, "front-end connection").await;
         tracing::info!(
             name: "frontend_net_stopped",
             "the front-end TCP listeners stopped"

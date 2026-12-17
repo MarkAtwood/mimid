@@ -120,13 +120,24 @@ where
 /// pause when one of `connections` ends: a connection that ends frees a
 /// file descriptor, so the next attempt need not wait. `None` then, and
 /// the caller accepts again.
-pub(crate) async fn accept_or_reap<T, F>(accept: F, connections: &mut JoinSet<()>) -> Option<T>
+pub(crate) async fn accept_or_reap<T, F>(
+    accept: F,
+    connections: &mut JoinSet<()>,
+    task: &'static str,
+) -> Option<T>
 where
     F: Future<Output = T>,
 {
     tokio::select! {
         accepted = accept => Some(accepted),
-        Some(_) = connections.join_next(), if !connections.is_empty() => None,
+        Some(joined) = connections.join_next(), if !connections.is_empty() => {
+            // A connection ends: its panic is logged here rather than
+            // discarded with the JoinError (bead mimid-hehk.140).
+            if let Err(error) = joined {
+                mimid_agent_store::runner::log_task_panic(task, &error);
+            }
+            None
+        }
     }
 }
 
@@ -205,6 +216,50 @@ mod tests {
         let (stream, peer) = axum::serve::Listener::accept(&mut listener).await;
         assert_eq!(peer, client.local_addr().unwrap());
         assert!(stream.nodelay().unwrap(), "plain: TCP_NODELAY is not set");
+    }
+
+    /// A connection task that panics is logged by the reap that ends the
+    /// accept pause, not silently discarded (bead mimid-hehk.140).
+    #[test]
+    fn a_panicked_connection_is_logged() {
+        let ((), lines) = captured(async {
+            let mut connections: JoinSet<()> = JoinSet::new();
+            connections.spawn(async { panic!("a test connection panicked") });
+            assert!(
+                accept_or_reap(
+                    std::future::pending::<()>(),
+                    &mut connections,
+                    "test connection",
+                )
+                .await
+                .is_none()
+            );
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["event"] == "agent_task_panicked"
+                    && line["fields"]["task"] == "test connection"),
+            "{lines:?}"
+        );
+    }
+
+    /// A connection task that panics is logged when the connections are
+    /// drained at shutdown (bead mimid-hehk.140).
+    #[test]
+    fn a_panicked_connection_is_logged_while_draining() {
+        let ((), lines) = captured(async {
+            let mut connections: JoinSet<()> = JoinSet::new();
+            connections.spawn(async { panic!("a test connection panicked") });
+            mimid_agent_store::runner::reap_tasks(&mut connections, "test connection").await;
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["event"] == "agent_task_panicked"
+                    && line["fields"]["task"] == "test connection"),
+            "{lines:?}"
+        );
     }
 
     /// An error that is one connection's is skipped at DEBUG at once, with
@@ -323,7 +378,7 @@ mod tests {
                     |_, _| {},
                 )
             };
-            let mut waiting = Box::pin(accept_or_reap(accept, &mut connections));
+            let mut waiting = Box::pin(accept_or_reap(accept, &mut connections, "test connection"));
             tokio::select! {
                 biased;
                 _ = &mut waiting => panic!("the accept completed"),
