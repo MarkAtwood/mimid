@@ -15,7 +15,7 @@ use axum::http::{Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
-use mimid_server::hub::Hub;
+use mimid_server::hub::{Hub, HubError};
 use mimid_server::local::router;
 use tower::ServiceExt;
 
@@ -1051,6 +1051,65 @@ async fn a_statement_is_followed_by_the_rooms_the_hub_holds() {
     let listed: serde_json::Value =
         serde_json::from_slice(&call(&app, get("/local/v1/rooms")).await.1).unwrap();
     assert_eq!(listed["rooms"].as_array().unwrap().len(), 0, "{listed:#?}");
+}
+
+/// Bead mimid-hehk.32: a statement that leaves a room unrebuildable has
+/// committed, but the hub must not keep serving the rooms from before it.
+/// Once the operator restores the row, the room is served again.
+#[tokio::test]
+async fn a_failed_rebuild_leaves_the_hub_serving_no_rooms() {
+    let (_dir, hub, app) = fixture().await;
+    let group = build_group(&GroupSpec::valid_for(&hub), b"group-one");
+    assert_eq!(
+        call(
+            &app,
+            create(ROOM_ID, &group.group_info, &group.ratchet_tree)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let before = hub.public_state(ROOM_ID).await.unwrap();
+    assert_eq!(before.epoch, 1);
+
+    let error = hub
+        .admin_statement("UPDATE room SET group_info = X'00'")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, HubError::Rebuild { room_id, .. } if room_id == ROOM_ID),
+        "{error:?}"
+    );
+
+    assert!(matches!(
+        hub.public_state(ROOM_ID).await,
+        Err(HubError::NoSuchRoom)
+    ));
+    assert!(hub.room_summaries(Some(ROOM_ID)).await.unwrap().is_empty());
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/rooms").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"rooms": []})
+    );
+
+    let group_info: String = group
+        .group_info
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let (_, rooms) = hub
+        .admin_statement(&format!(
+            "UPDATE room SET group_info = X'{group_info}' WHERE room_id = '{ROOM_ID}'"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rooms, 1);
+    assert_eq!(hub.public_state(ROOM_ID).await.unwrap(), before);
 }
 
 /// What a statement costs another provider is said before it is believed

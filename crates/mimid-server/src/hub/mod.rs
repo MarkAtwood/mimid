@@ -1524,9 +1524,13 @@ impl Hub {
         // Every room still: each request holds the gate for reading.
         let _gate = self.gate.write().await;
         let changed = self.store.run_statement(statement).await?;
-        let rooms = self
-            .rooms
-            .replace(rebuild_rooms(&self.store, self.requirements).await?);
+        let rooms = match rebuild_rooms(&self.store, self.requirements).await {
+            Ok(rooms) => self.rooms.replace(rooms),
+            Err(error) => {
+                self.rooms.replace(BTreeMap::new());
+                return Err(error);
+            }
+        };
         tracing::info!(
             name: "admin_statement_ran",
             rows = changed,
