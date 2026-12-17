@@ -27,13 +27,15 @@
 //!   covers, because the agent cannot tell which of a user's clients a
 //!   call is being held on.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use jmap_types::JmapError;
 use jmap_vtc_server::VtcEphemeralSubscription;
 use jmap_vtc_types::{CallSignalKind, VtcCallSignal, VtcEventType, VtcStreamEnable};
 use jmap_websocket::server::{ExtensionHandler, ExtensionMessage, ExtensionSender};
-use mimid_agent_store::Change;
+use mimid_agent_store::{Change, Store, TooOld};
+use tokio::sync::broadcast;
 
 use crate::backend::AgentChat;
 
@@ -59,8 +61,107 @@ pub(crate) struct CallSignals {
     /// asks, so an unasked socket carries no call traffic at all.
     subscription: Option<VtcEphemeralSubscription>,
     /// The task following the store's changes, while there is one.
-    pump: Option<tokio::task::JoinHandle<()>>,
+    pump: Pump,
     sender: Option<ExtensionSender>,
+}
+
+/// The pump's task, aborted when the socket goes away.
+///
+/// Dropping the [`tokio::task::JoinHandle`] would detach it instead, and
+/// the task would keep the user's store alive until the daemon stops:
+/// the WebSocket's future is dropped without calling
+/// [`ExtensionHandler::close`] when a user is stopped (mimid-hehk.159).
+#[derive(Default)]
+struct Pump(Option<tokio::task::AbortHandle>);
+
+impl Pump {
+    /// Starts `task`, replacing any task already running.
+    fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+        self.abort();
+        self.0 = Some(tokio::spawn(task).abort_handle());
+    }
+
+    /// Stops the task, if any. Dropping the handle detaches; aborting it
+    /// is what ends the pump.
+    fn abort(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for Pump {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// The change feed a pump reads: the store's wake-ups and its log.
+trait ChangeFeed: Send + Sync {
+    fn last_seq(&self) -> u64;
+    fn subscribe(&self) -> broadcast::Receiver<u64>;
+    fn changes_since(&self, from: u64) -> Result<Vec<(u64, Change)>, TooOld>;
+}
+
+impl ChangeFeed for Store {
+    fn last_seq(&self) -> u64 {
+        Store::last_seq(self)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<u64> {
+        Store::subscribe(self)
+    }
+
+    fn changes_since(&self, from: u64) -> Result<Vec<(u64, Change)>, TooOld> {
+        Store::changes_since(self, from)
+    }
+}
+
+/// Waits for a wake-up and reads the changes it announced.
+///
+/// The channel carries wake-ups only: the changes themselves stay in the
+/// feed's log, so a receiver that lagged has missed wake-ups, not
+/// changes, and reads on from where it was. Only a closed feed ends the
+/// pump. `None` then.
+async fn next_batch(
+    feed: &dyn ChangeFeed,
+    wake: &mut broadcast::Receiver<u64>,
+    from: &mut u64,
+) -> Option<Vec<(u64, Change)>> {
+    match wake.recv().await {
+        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+        Err(broadcast::error::RecvError::Closed) => return None,
+    }
+    match feed.changes_since(*from) {
+        Ok(batch) => {
+            if let Some((seq, _)) = batch.last() {
+                *from = *seq;
+            }
+            Some(batch)
+        }
+        // The log no longer reaches back to `from`: skip to the present,
+        // as the push delivery loop does, rather than replay a backlog.
+        Err(_too_old) => {
+            *from = feed.last_seq();
+            Some(Vec::new())
+        }
+    }
+}
+
+/// Follows `feed`, handing each change to `deliver`.
+///
+/// `deliver` answers whether the pump should go on: false stops it, as a
+/// closed or full extension queue does.
+async fn run_pump(feed: Arc<dyn ChangeFeed>, mut deliver: impl FnMut(Change) -> bool + Send) {
+    let mut from = feed.last_seq();
+    let mut wake = feed.subscribe();
+    while let Some(batch) = next_batch(feed.as_ref(), &mut wake, &mut from).await {
+        for (_, change) in batch {
+            if !deliver(change) {
+                return;
+            }
+        }
+    }
 }
 
 /// The call-signal stream of `chat`, to hand
@@ -78,7 +179,7 @@ impl CallSignals {
         Self {
             chat,
             subscription: None,
-            pump: None,
+            pump: Pump::default(),
             sender: None,
         }
     }
@@ -87,60 +188,43 @@ impl CallSignals {
     /// running: a second `VTCStreamEnable` replaces the first
     /// subscription, so it replaces the task reading for it.
     fn follow(&mut self) {
-        if let Some(old) = self.pump.take() {
-            old.abort();
-        }
+        self.pump.abort();
         let (Some(sender), Some(subscription)) = (self.sender.clone(), self.subscription.clone())
         else {
             return;
         };
         let chat = Arc::clone(&self.chat);
-        self.pump = Some(tokio::spawn(async move {
-            let store = chat.store();
-            let mut from = store.last_seq();
-            let mut wake = store.subscribe();
-            loop {
-                // A lagged receiver has missed changes. A missed signal
-                // is a negotiation that will not complete, and there is
-                // nothing to re-read, so the socket says nothing and
-                // the call fails rather than half-connecting.
-                if wake.recv().await.is_err() {
-                    return;
-                }
-                let Ok(batch) = store.changes_since(from) else {
-                    from = store.last_seq();
-                    continue;
+        let feed: Arc<dyn ChangeFeed> = chat.store().clone();
+        self.pump.spawn(async move {
+            run_pump(feed, move |change| {
+                let Change::CallSignal {
+                    room,
+                    sender: who,
+                    kind,
+                    sdp,
+                } = change
+                else {
+                    return true;
                 };
-                for (seq, change) in batch {
-                    from = seq;
-                    let Change::CallSignal {
-                        room,
-                        sender: who,
-                        kind,
-                        sdp,
-                    } = change
-                    else {
-                        continue;
-                    };
-                    // Resolved here rather than in signal_of, because
-                    // the lookup reads the object store and this is the
-                    // only async context the pump has.
-                    let Some(call) = chat.call_of_room(&room) else {
-                        continue;
-                    };
-                    let Some(signal) = signal_of(&chat, &subscription, &call, &who, kind, &sdp)
-                    else {
-                        continue;
-                    };
-                    if sender.try_send(&signal).is_err() {
-                        // Closed or full: a full queue means the client
-                        // is not reading, and a signal it has not read
-                        // is as lost as one never sent.
-                        return;
-                    }
+                // Resolved here rather than in signal_of, because the
+                // lookup reads the object store and this is the only
+                // async context the pump has.
+                let Some(call) = chat.call_of_room(&room) else {
+                    return true;
+                };
+                let Some(signal) = signal_of(&chat, &subscription, &call, &who, kind, &sdp) else {
+                    return true;
+                };
+                if sender.try_send(&signal).is_err() {
+                    // Closed or full: a full queue means the client is
+                    // not reading, and a signal it has not read is as
+                    // lost as one never sent.
+                    return false;
                 }
-            }
-        }));
+                true
+            })
+            .await;
+        });
     }
 }
 
@@ -291,9 +375,7 @@ impl ExtensionHandler for CallSignals {
             }
             DISABLE => {
                 self.subscription = None;
-                if let Some(pump) = self.pump.take() {
-                    pump.abort();
-                }
+                self.pump.abort();
             }
             // A control message this version does not know is ignored,
             // as the draft requires of an unrecognized value. The
@@ -305,15 +387,243 @@ impl ExtensionHandler for CallSignals {
     }
 
     async fn close(&mut self) {
-        if let Some(pump) = self.pump.take() {
-            pump.abort();
-        }
+        self.pump.abort();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use mimid_agent_core::SignalKind;
+    use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+
     use super::*;
+
+    /// A feed whose log and wake-ups a test drives, standing in for the
+    /// store's.
+    struct FakeFeed {
+        log: Mutex<Vec<(u64, Change)>>,
+        wake: Mutex<Option<broadcast::Sender<u64>>>,
+        subscribed: Notify,
+    }
+
+    impl FakeFeed {
+        fn new() -> Self {
+            let (wake, _) = broadcast::channel(64);
+            Self {
+                log: Mutex::new(Vec::new()),
+                wake: Mutex::new(Some(wake)),
+                subscribed: Notify::new(),
+            }
+        }
+
+        /// Publishes one change, as a save does.
+        fn publish(&self, change: Change) {
+            let seq = {
+                let mut log = self.log.lock().unwrap();
+                let seq = log.last().map_or(1, |(seq, _)| seq + 1);
+                log.push((seq, change));
+                seq
+            };
+            if let Some(wake) = self.wake.lock().unwrap().as_ref() {
+                let _ = wake.send(seq);
+            }
+        }
+
+        /// Drops the sender, as the store going away does.
+        fn close(&self) {
+            self.wake.lock().unwrap().take();
+        }
+
+        /// Resolves once the pump has subscribed.
+        async fn subscribed(&self) {
+            self.subscribed.notified().await;
+        }
+    }
+
+    impl ChangeFeed for FakeFeed {
+        fn last_seq(&self) -> u64 {
+            self.log.lock().unwrap().last().map_or(0, |(seq, _)| *seq)
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<u64> {
+            let wake = self
+                .wake
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("the feed is open")
+                .subscribe();
+            self.subscribed.notify_one();
+            wake
+        }
+
+        fn changes_since(&self, from: u64) -> Result<Vec<(u64, Change)>, TooOld> {
+            Ok(self
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(seq, _)| *seq > from)
+                .cloned()
+                .collect())
+        }
+    }
+
+    /// A sender that says when its holder is dropped.
+    struct DropNotice(mpsc::UnboundedSender<()>);
+
+    impl Drop for DropNotice {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// Waits for `done`, yielding to the runtime: the wait is on the
+    /// scheduler, never on a clock, and a condition that never holds
+    /// fails after the bound rather than hanging.
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..10_000 {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{what} did not happen");
+    }
+
+    /// A receiver that falls more than the channel's 64 wake-ups behind
+    /// has missed wake-ups, not changes: the pump reads the log from
+    /// where it was and delivers the call signal after them
+    /// (mimid-hehk.159).
+    #[tokio::test]
+    async fn a_lagged_pump_reads_the_log_and_delivers_the_next_call_signal() {
+        let feed = Arc::new(FakeFeed::new());
+        let (delivered, mut received) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(run_pump(feed.clone(), move |change| {
+            delivered.send(change).is_ok()
+        }));
+        feed.subscribed().await;
+
+        // More than FEED_WAKEUPS, with the pump not polled until the
+        // reads below: its next receive is Lagged.
+        for n in 0..65 {
+            feed.publish(Change::PersonAdded(format!("person-{n}")));
+        }
+        feed.publish(Change::CallSignal {
+            room: "call-room".to_owned(),
+            sender: "mimi://a.example/u/alice".to_owned(),
+            kind: SignalKind::Offer,
+            sdp: "v=0\r\n".to_owned(),
+        });
+
+        let mut changes = Vec::new();
+        let mut signal = false;
+        eventually("the lagged pump to deliver the call signal", || {
+            while let Ok(change) = received.try_recv() {
+                signal |= matches!(change, Change::CallSignal { .. });
+                changes.push(change);
+            }
+            signal
+        })
+        .await;
+        assert_eq!(
+            changes.len(),
+            66,
+            "the pump stopped at the lag instead of reading the log"
+        );
+        assert!(matches!(
+            changes.last(),
+            Some(Change::CallSignal {
+                kind: SignalKind::Offer,
+                ..
+            })
+        ));
+        pump.abort();
+    }
+
+    /// Only a closed feed ends the pump.
+    #[tokio::test]
+    async fn a_closed_feed_ends_the_pump() {
+        let feed = Arc::new(FakeFeed::new());
+        let (delivered, mut received) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(run_pump(feed.clone(), move |change| {
+            delivered.send(change).is_ok()
+        }));
+        feed.subscribed().await;
+        feed.close();
+
+        // The pump returns, dropping the delivery closure's sender.
+        eventually("the pump to end when its feed closes", || {
+            matches!(
+                received.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            )
+        })
+        .await;
+        pump.await.unwrap();
+    }
+
+    /// Dropping the pump aborts its task, which drops what the task
+    /// held: without this, a stopped user's store stays alive
+    /// (mimid-hehk.159).
+    #[tokio::test]
+    async fn a_dropped_pump_aborts_its_task_and_releases_what_it_held() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (dropped_tx, mut dropped) = mpsc::unbounded_channel();
+        let held = Arc::new(());
+        let weak = Arc::downgrade(&held);
+        let mut pump = Pump::default();
+        pump.spawn(async move {
+            // Dropped after `held`, so the notice says it is gone.
+            let _notice = DropNotice(dropped_tx);
+            let _held = held;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        assert!(weak.upgrade().is_some());
+
+        drop(pump);
+        eventually("the aborted pump task to be dropped", || {
+            dropped.try_recv().is_ok()
+        })
+        .await;
+        assert!(
+            weak.upgrade().is_none(),
+            "the aborted task still holds what it was given"
+        );
+    }
+
+    /// The abort an explicit close performs ends the task too, and the
+    /// pump can start another afterwards.
+    #[tokio::test]
+    async fn an_aborted_pump_ends_its_task() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (dropped_tx, mut dropped) = mpsc::unbounded_channel();
+        let mut pump = Pump::default();
+        pump.spawn(async move {
+            let _notice = DropNotice(dropped_tx);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        pump.abort();
+        eventually("the aborted pump task to be dropped", || {
+            dropped.try_recv().is_ok()
+        })
+        .await;
+        assert!(pump.0.is_none());
+
+        let (started_tx, started_rx) = oneshot::channel();
+        pump.spawn(async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        pump.abort();
+    }
 
     /// The candidate a client gets back is the one the sender sent: the
     /// agent encodes it as an SDP fragment for the wire

@@ -47,10 +47,11 @@ use std::sync::Arc;
 
 use common::irc::Irc;
 use common::{ALICE, BOB, Client, fixture, server};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use mimid_agent::Config;
 use mimid_agent::users::{UsersError, users};
 use multi::{Multi, irc_answer, rows_of, serve_admin, session_status, websocket};
+use serde_json::{Value, json};
 
 /// `users <words>`, as `main` runs it: what it printed.
 async fn run(config: &Config, words: &[&str]) -> Result<String, UsersError> {
@@ -122,6 +123,75 @@ async fn socket_closes(socket: &mut multi::Socket) {
             Some(Ok(_)) => {}
         }
     }
+}
+
+/// Sends `VTCStreamEnable`, then a Request the connection answers only
+/// after the extension handler ran, and waits for that answer. The
+/// answer is the event that the subscription, and its pump, exist.
+async fn enable_call_signals(socket: &mut multi::Socket) {
+    use tokio_tungstenite::tungstenite::Message;
+    socket
+        .send(Message::Text(
+            json!({"@type": "VTCStreamEnable", "id": "enable"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(
+            json!({
+                "@type": "Request",
+                "id": "enabled",
+                "using": ["urn:ietf:params:jmap:core"],
+                "methodCalls": [],
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        let frame = socket.next().await.expect("the socket closed").unwrap();
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        if value["requestId"] == json!("enable") {
+            panic!("the socket refused VTCStreamEnable: {value}");
+        }
+        if value["requestId"] == json!("enabled") {
+            return;
+        }
+    }
+}
+
+/// Waits until the user has no long-lived connection: the daemon drops
+/// the WebSocket's connection guard when its handler has ended, and the
+/// guard's count is the event.
+async fn no_connections(store: &Arc<mimid_agent_store::Store>) {
+    let mut changes = store.connections().changes();
+    while store.connections().open() != 0 {
+        changes.changed().await.unwrap();
+    }
+}
+
+/// Waits until the daemon's clones of `store` are gone but `count`, the
+/// test's own: an aborted task is dropped when the runtime next polls
+/// it, so this yields to the scheduler. No clock, and bounded, so a
+/// leaked task fails instead of hanging.
+async fn eventually_store_released(store: &Arc<mimid_agent_store::Store>, count: usize) {
+    for _ in 0..10_000 {
+        if Arc::strong_count(store) == count {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        Arc::strong_count(store),
+        count,
+        "a task still holds the user's store"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -263,6 +333,70 @@ async fn a_user_disabled_is_let_go_at_once_and_enabled_again() {
         Err(UsersError::NoSuchUser(name)) if name == "carol"
     ));
     drop((alice_irc, bob_irc, bob_events));
+    daemon.stop().await;
+}
+
+/// A WebSocket whose client goes away ends its call-signal pump through
+/// the extension's explicit `close`, and the store it held goes with it
+/// (mimid-hehk.159).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_signal_pump_ends_when_its_websocket_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, _live, passwords) =
+        start(dir.path(), &["alice"], "[jmap]\nvtc = true").await;
+    let store = Arc::clone(&daemon.alice);
+    let before = Arc::strong_count(&store);
+    let mut socket = websocket(&daemon.base(), &passwords[0]).await.unwrap();
+    enable_call_signals(&mut socket).await;
+    assert!(
+        Arc::strong_count(&store) > before,
+        "the call-signal pump holds the user's store"
+    );
+
+    // The client goes away: Connection::run ends and calls the
+    // extension's close, which aborts the pump.
+    socket.close(None).await.unwrap();
+    drop(socket);
+    no_connections(&store).await;
+    // The daemon stops: everything of its own lets the store go, so only
+    // the pump could keep it alive.
+    daemon.stop().await;
+    eventually_store_released(&store, 1).await;
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "the call-signal pump still holds the user's store"
+    );
+}
+
+/// A user stopped while a JMAP WebSocket has call signals enabled is let
+/// go: the WebSocket's future is dropped without the extension's close,
+/// and dropping CallSignals must abort the pump (mimid-hehk.159).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_stopped_with_call_signals_is_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, daemon, live, passwords) =
+        start(dir.path(), &["alice"], "[jmap]\nvtc = true").await;
+    let before = Arc::strong_count(&daemon.alice);
+    let mut socket = websocket(&daemon.base(), &passwords[0]).await.unwrap();
+    enable_call_signals(&mut socket).await;
+    assert!(
+        Arc::strong_count(&daemon.alice) >= before + 2,
+        "the socket and its pump hold the user's store"
+    );
+
+    let out = run(&live, &["disable", "alice"]).await.unwrap();
+    assert!(
+        out.contains("stopped it and closed its connections"),
+        "{out}"
+    );
+    socket_closes(&mut socket).await;
+    eventually_store_released(&daemon.alice, 1).await;
+    assert_eq!(
+        Arc::strong_count(&daemon.alice),
+        1,
+        "a task of the stopped user's WebSocket still holds her store"
+    );
     daemon.stop().await;
 }
 
