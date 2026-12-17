@@ -53,9 +53,15 @@ static int reserve(uint8_t **buf, size_t *cap, size_t need)
         }
         cap2 *= 2;
     }
-    b = realloc(*buf, cap2);
+    b = malloc(cap2);
     if (!b)
         return MFE_ENOMEM;
+    if (*buf) {
+        /* realloc could leave the credential's copy in the old block. */
+        memcpy(b, *buf, *cap);
+        mfe_zero(*buf, *cap);
+        free(*buf);
+    }
     *buf = b;
     *cap = cap2;
     return MFE_OK;
@@ -187,7 +193,7 @@ void mfe_conn_free(mfe_conn *c)
         return;
     mfe_frames_clear(&c->in);
     if (c->out) {
-        memset(c->out, 0, c->out_cap);
+        mfe_zero(c->out, c->out_cap);
         free(c->out);
     }
     free(c->user);
@@ -201,7 +207,7 @@ static int queue(mfe_conn *c, uint8_t *frame, size_t len)
         memcpy(c->out + c->out_len, frame, len);
         c->out_len += len;
     }
-    memset(frame, 0, len);
+    mfe_zero(frame, len);
     free(frame);
     return rc;
 }

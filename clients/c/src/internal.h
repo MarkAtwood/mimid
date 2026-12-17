@@ -43,6 +43,19 @@ void mfe_err_set(mfe_decode_error *e, mfe_error_kind kind, const char *member,
 void mfe_err_value(mfe_decode_error *e, mfe_error_kind kind,
                    const char *member, const uint8_t *value, size_t len);
 
+/* Zeroes `len` octets at `bytes`. The volatile writes are observable, so a
+ * compiler cannot remove them as dead stores when the next call is free:
+ * these buffers may hold a credential. `bytes` is const because the
+ * decoded values that point into such a buffer are const; the allocation
+ * itself is writable. */
+static inline void mfe_zero(const void *bytes, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)bytes;
+    size_t i;
+    for (i = 0; i < len; i++)
+        p[i] = 0;
+}
+
 /* Whether text `v` equals the n octets at s. */
 bool mfe_text_eqn(const mfe_value *v, const char *s, size_t n);
 

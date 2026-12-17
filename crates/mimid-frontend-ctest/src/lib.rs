@@ -2,7 +2,7 @@
 //! (`clients/c`, libmimidfe; bead mimid-wmdj.1.8; decision
 //! mimid-1wgh.271) against the Rust codec, mimid-frontend.
 //!
-//! The build script compiles the library and three programs with the cc
+//! The build script compiles the library and four programs with the cc
 //! crate, warnings as errors and under AddressSanitizer and
 //! UndefinedBehaviorSanitizer where the compiler has them. The tests run
 //! the programs as child processes: no C is linked into Rust, and there is
@@ -17,6 +17,8 @@
 //! - `mfe-live` is a front end against a running agent (tests/live.rs).
 //! - `mfe-allocfail` fails one allocation of a connection's at a time
 //!   (tests/conn.rs).
+//! - `mfe-zero` checks, at -O2, that buffers holding the hello's
+//!   credential are zero when freed (tests/zero.rs).
 //!
 //! tests/portability.rs compiles the library again as for a target
 //! without POSIX (`MFE_HAVE_FD` 0), with the build's compiler and with a
@@ -27,6 +29,10 @@
 //! - The C compiler is the cc crate's: `CC` picks another. A compiler
 //!   with no sanitizers runs the tests without them, which every test
 //!   run says ([`SANITIZERS`]) and the build warns about.
+//! - `mfe-zero` runs only where the linker can wrap the allocator's
+//!   symbols (`--wrap`). The build probes for that and elsewhere runs a
+//!   program that says it skipped, so the zeroing check is not evidence
+//!   there.
 //! - The dump compares what both decoders read and the whole map; it
 //!   does not compare the C library's API beyond what `mfe-tool` prints.
 
@@ -52,6 +58,12 @@ pub const LIVE: &str = env!("MFE_LIVE");
 /// The program built from clients/c/tests/mfe_allocfail.c, linked with a
 /// build of the library whose allocations it fails one at a time.
 pub const ALLOCFAIL: &str = env!("MFE_ALLOCFAIL");
+
+/// The program built from clients/c/tests/mfe_zero.c at -O2, linked with a
+/// build of the library whose allocator checks that a buffer is zero when
+/// it is freed while holding the credential. It says so and skips where
+/// the linker cannot wrap the allocator.
+pub const ZERO: &str = env!("MFE_ZERO");
 
 /// The sanitizers the programs were built with, as the build found them.
 pub const SANITIZERS: &str = env!("MFE_SANITIZERS");

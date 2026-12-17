@@ -189,11 +189,8 @@ void mfe_value_free(mfe_value *v)
         c = next;
     }
     if (v->flags & MFE_F_OWNED) {
-        /* A byte string may be a credential: zero it before it goes. */
-        volatile uint8_t *p = (volatile uint8_t *)v->bytes;
-        size_t i;
-        for (i = 0; i < v->n; i++)
-            p[i] = 0;
+        /* A byte string may be a credential. */
+        mfe_zero(v->bytes, (size_t)v->n);
         free((void *)v->bytes);
     }
     free(v);

@@ -839,6 +839,7 @@ static int read_front_end(fields *f, const mfe_value *t, mfe_message *m)
 typedef struct priv {
     mfe_arena arena;
     uint8_t *body;
+    size_t body_len;
 } priv;
 
 void mfe_message_free(mfe_message *m)
@@ -849,6 +850,10 @@ void mfe_message_free(mfe_message *m)
     p = m->priv_;
     if (p) {
         mfe_arena_free(&p->arena);
+        /* A decoded body may hold a credential: FrontEndHello's, or a
+         * login request's. The arena's strings point into it, so it goes
+         * after the arena. */
+        mfe_zero(p->body, p->body_len);
         free(p->body);
         free(p);
     }
@@ -886,6 +891,7 @@ static int decode(const uint8_t *body, size_t len, mfe_message **out,
         mfe_message_free(m);
         return MFE_ENOMEM;
     }
+    p->body_len = len;
     if (len)
         memcpy(p->body, body, len);
     rc = mfe_read_item(p->body, len, &p->arena, &root, err);
@@ -1080,13 +1086,13 @@ int mfe_checked_frame(const mfe_value *map, mfe_msg_type want, uint8_t **frame,
         rc = fail(err, MFE_E_UNEXPECTED, "not the message asked for", 0);
     mfe_message_free(m);
     if (rc != MFE_OK) {
-        memset(body, 0, n);
+        mfe_zero(body, n);
         free(body);
         return rc == MFE_ENOMEM ? rc : MFE_EINVAL;
     }
     framed = malloc(MFE_FRAME_PREFIX_LEN + n);
     if (!framed) {
-        memset(body, 0, n);
+        mfe_zero(body, n);
         free(body);
         return MFE_ENOMEM;
     }
@@ -1095,7 +1101,7 @@ int mfe_checked_frame(const mfe_value *map, mfe_msg_type want, uint8_t **frame,
     framed[2] = (uint8_t)(n >> 8);
     framed[3] = (uint8_t)n;
     memcpy(framed + MFE_FRAME_PREFIX_LEN, body, n);
-    memset(body, 0, n);
+    mfe_zero(body, n);
     free(body);
     *frame = framed;
     *len = MFE_FRAME_PREFIX_LEN + n;
