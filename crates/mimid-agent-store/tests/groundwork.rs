@@ -2681,3 +2681,105 @@ async fn a_removal_and_new_invite_read_in_one_sync_leave_the_room_as_it_is_now()
         .rposition(|(_, c)| matches!(c, mimid_agent_store::Change::RoomLeft(k) if *k == key));
     assert!(changed.is_some() && changed > left, "{feed:?}");
 }
+
+/// A `mimi-content` text message whose envelope names `sender_uri` and
+/// `room`, as `Agent::send_content` sends it.
+fn enveloped(
+    sender_uri: &str,
+    room: &str,
+    text: &str,
+    salt: [u8; 16],
+) -> mimi_content::MimiContent {
+    mimi_content::MimiContent {
+        salt,
+        replaces: None,
+        topic_id: Vec::new(),
+        expires: None,
+        in_reply_to: None,
+        mimi_extensions: mimi_content::Extensions {
+            sender_uri: Some(sender_uri.to_owned()),
+            room_uri: Some(room.to_owned()),
+            other: BTreeMap::new(),
+        },
+        nested_part: mimi_content::NestedPart {
+            disposition: mimi_content::Disposition::RENDER,
+            language: String::new(),
+            part: mimi_content::Part::Single {
+                content_type: "text/plain;charset=utf-8".to_owned(),
+                content: text.as_bytes().to_vec(),
+            },
+        },
+    }
+}
+
+/// Oracle: AGENTS.md ("The envelope's sender must match the
+/// authenticated MLS sender, checked before any write") and the
+/// agent-core test `a_forged_sender_uri_is_one_problem_and_no_message`.
+/// Carol sends a message whose `senderUri` names Alice; Bob's store
+/// reports one problem and keeps no record of the forged message, then
+/// stores Carol's following good message whole.
+#[tokio::test]
+async fn a_forged_sender_uri_leaves_no_message_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let mut carol = agent(&server, CAROL, dir.path()).await;
+    carol.publish_key_packages(2).await.unwrap();
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().await.unwrap();
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(2)
+        .await
+        .unwrap();
+    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let changes = server.changes.clone();
+    until_store(&bob, &changes, |s| s.state().room_of_uri(&room).is_some()).await;
+
+    alice.invite(&room, CAROL).await.unwrap();
+    let mut watch = changes.watch_agent(&carol);
+    let number = loop {
+        let events = carol.poll().await.unwrap();
+        if let Some(number) = events.iter().find_map(|event| match event {
+            Event::InviteArrived { number } => Some(*number),
+            _ => None,
+        }) {
+            break number;
+        }
+        if events.is_empty() {
+            watch.next("carol's invite").await;
+        }
+    };
+    carol.join(number).await.unwrap();
+
+    let forged = enveloped(ALICE, &room, "forged", [0x42; 16]);
+    carol.send_content(&room, &forged).await.unwrap();
+    let good = carol.send_text(&room, "good").await.unwrap();
+
+    let mut problems = Vec::new();
+    let mut stored = 0;
+    let mut watch = changes.watch(&bob);
+    loop {
+        let report = bob.sync().await.unwrap();
+        problems.extend(report.problems);
+        stored += report.messages;
+        if key_of(&bob, "good").is_some() {
+            break;
+        }
+        watch.again("the good message").await;
+    }
+    assert_eq!(stored, 1, "{stored} messages stored");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("the senderUri does not match"),
+        "{problems:?}"
+    );
+    let state = bob.state();
+    assert_eq!(state.messages.len(), 1, "{:?}", state.messages.keys());
+    let message = state.messages.values().next().unwrap();
+    assert_eq!(message.body, "good");
+    assert_eq!(message.sender, Sender::User(CAROL.to_owned()));
+    assert_eq!(message.mimi_id, Some(Octets(good.message_id.0)));
+}
