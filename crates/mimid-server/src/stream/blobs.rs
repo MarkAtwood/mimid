@@ -20,7 +20,9 @@
 //!   [`crate::hub::assets::check_url`], as for a peer's proxyDownload;
 //!   when a peer is, by a provider-authenticated protocol-07 §5.10.2
 //!   proxyDownload to it ([`crate::peer::PeerClient::proxy_download`]).
-//!   At most [`crate::hub::assets::MAX_ASSET_LEN`] octets.
+//!   At most [`MAX_FETCH_ASSET_LEN`] octets, so the answer is one
+//!   live-stream frame; proxyDownload keeps
+//!   [`crate::hub::assets::MAX_ASSET_LEN`].
 //!
 //! The asset server streams the blob's file (`crate::store::Store::open_asset`);
 //! `FetchAsset` reads it whole, since its answer is one stream message.
@@ -40,6 +42,7 @@
 //! | account quota ([`crate::store::BlobQuota`], `StreamOptions::blob_quota`) | `overQuota` |
 //! | media type too long | `invalidArguments` |
 //! | not a member, no such asset | `notFound` |
+//! | the asset is larger than [`MAX_FETCH_ASSET_LEN`] | `tooLarge` |
 //! | the asset's hub refused it | `forbidden` |
 //! | the asset's provider or the peer hub failed | `serverUnavailable` |
 //!
@@ -73,6 +76,21 @@ use crate::peer::{PeerError, RejectionFields};
 use crate::store::{BlobError, BlobId};
 
 pub use crate::store::MAX_BLOB_LEN;
+
+/// The largest `data` a `FetchAsset` answer may carry: the live stream's
+/// frame limit ([`mimid_live::MAX_MESSAGE_BYTES`]) less the largest
+/// CBOR envelope around it ([`FETCH_ASSET_ENVELOPE_BYTES`]), so the
+/// answer is one frame the agent accepts. INVENTED, NOT FROM SPEC (bead
+/// mimid-hehk.305).
+pub const MAX_FETCH_ASSET_LEN: usize = mimid_live::MAX_MESSAGE_BYTES - FETCH_ASSET_ENVELOPE_BYTES;
+
+/// The largest CBOR envelope of a `FetchAsset` `Ack` around its `data`
+/// byte string, in octets: a four-member map (1), `"v": 2` (3),
+/// `"t": "Ack"` (6), `"id": u64::MAX` (3 + 9), and `"data"` with a
+/// four-octet byte-string length (5 + 5). A `data` at
+/// [`MAX_FETCH_ASSET_LEN`] is far below 2^32 and above 65 535, so its
+/// length takes exactly four octets.
+pub const FETCH_ASSET_ENVELOPE_BYTES: usize = 1 + 3 + 6 + 12 + 10;
 
 /// How often [`BlobSweeper::spawn`] deletes expired blobs. INVENTED,
 /// NOT FROM SPEC (decision mimid-1wgh.67).
@@ -254,6 +272,7 @@ pub(super) async fn fetch_asset_core(
     // through the room's hub.
     if let Some(blob_id) = local_asset_id(&inner.base_url, url) {
         return match inner.store.asset(&blob_id).await {
+            Ok(Some(bytes)) if bytes.len() > MAX_FETCH_ASSET_LEN => Err(too_large()),
             Ok(Some(bytes)) => Ok(bytes),
             Ok(None) => Err(refused(
                 StatusCode::NOT_FOUND,
@@ -271,7 +290,11 @@ pub(super) async fn fetch_asset_core(
         return Err(Refused::new("serverFail"));
     };
     let fetched = if &hub_domain == inner.hub.domain() {
-        inner.hub.fetch_asset(url).await.map(|asset| asset.body)
+        inner
+            .hub
+            .fetch_asset_up_to(url, MAX_FETCH_ASSET_LEN)
+            .await
+            .map(|asset| asset.body)
     } else {
         let Some(peers) = inner.hub.peers() else {
             return Err(refused(
@@ -280,8 +303,12 @@ pub(super) async fn fetch_asset_core(
                 "no peer client",
             ));
         };
-        match peers.proxy_download(&hub_domain, url).await {
+        match peers
+            .proxy_download_up_to(&hub_domain, url, MAX_FETCH_ASSET_LEN)
+            .await
+        {
             Ok(body) => Ok(body),
+            Err(PeerError::ResponseTooLarge) => return Err(too_large()),
             Err(error) => return Err(peer_failed(&hub_domain, &error)),
         }
     };
@@ -311,6 +338,17 @@ fn refused(status: StatusCode, kind: &str, why: &str) -> Refused {
     Refused::new(code_of(status)).with_detail(why)
 }
 
+/// The asset would not fit the `FetchAsset` answer's live-stream frame
+/// (bead mimid-hehk.305). The stream stays up; only this request fails.
+fn too_large() -> Refused {
+    tracing::debug!(
+        limit = MAX_FETCH_ASSET_LEN,
+        "asset fetch refused: larger than maxMessageBytes"
+    );
+    Refused::new(mimid_live::code::TOO_LARGE)
+        .with_detail("the asset is larger than maxMessageBytes")
+}
+
 /// Maps this hub's own fetch failure as the proxyDownload route does
 /// (`crate::http`): `403` refused, `404` no such own asset, `502` the
 /// asset provider failed.
@@ -318,7 +356,8 @@ fn hub_failed(error: &HubError) -> Refused {
     let (status, kind) = match error {
         HubError::AssetRefused(_) => (StatusCode::FORBIDDEN, "asset-refused"),
         HubError::NoSuchAsset => (StatusCode::NOT_FOUND, "no-such-asset"),
-        HubError::AssetFetch(_) | HubError::AssetStatus(_) | HubError::AssetTooLarge => {
+        HubError::AssetTooLarge => return too_large(),
+        HubError::AssetFetch(_) | HubError::AssetStatus(_) => {
             (StatusCode::BAD_GATEWAY, "asset-provider-failed")
         }
         HubError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
@@ -457,5 +496,33 @@ impl BlobSweeper {
                 let _ = self.sweep().await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mimid_live::{Ack, AckResult, ProviderMessage, VERSION};
+
+    use super::{FETCH_ASSET_ENVELOPE_BYTES, MAX_FETCH_ASSET_LEN};
+
+    fn answer(data: Vec<u8>) -> ProviderMessage {
+        ProviderMessage::Ack(Ack {
+            v: VERSION,
+            id: u64::MAX,
+            result: AckResult::FetchAsset { data },
+            extra: Vec::new(),
+        })
+    }
+
+    /// The limit is the frame limit less the answer's envelope, with the
+    /// largest request id: an answer at it is exactly one allowed frame,
+    /// and one octet more does not fit.
+    #[test]
+    fn a_fetch_asset_answer_at_the_limit_fills_one_frame() {
+        let at = answer(vec![0; MAX_FETCH_ASSET_LEN]).encode();
+        assert_eq!(at.len(), mimid_live::MAX_MESSAGE_BYTES);
+        assert_eq!(at.len() - MAX_FETCH_ASSET_LEN, FETCH_ASSET_ENVELOPE_BYTES);
+        let past = answer(vec![0; MAX_FETCH_ASSET_LEN + 1]).encode();
+        assert_eq!(past.len(), mimid_live::MAX_MESSAGE_BYTES + 1);
     }
 }

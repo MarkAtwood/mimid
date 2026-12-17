@@ -1070,13 +1070,35 @@ impl PeerClient {
         domain: &Domain,
         download_url: &str,
     ) -> Result<Vec<u8>, PeerError> {
-        self.call(
+        self.proxy_download_up_to(domain, download_url, MAX_ASSET_LEN)
+            .await
+    }
+
+    /// [`PeerClient::proxy_download`] reading at most `limit` octets.
+    ///
+    /// A `FetchAsset` answer has to fit one live-stream frame, so its
+    /// caller lowers the limit (bead mimid-hehk.305); the HTTP
+    /// proxyDownload keeps [`MAX_ASSET_LEN`].
+    ///
+    /// # Errors
+    ///
+    /// As [`PeerClient::proxy_download`], with `limit` for
+    /// [`MAX_ASSET_LEN`].
+    pub(crate) async fn proxy_download_up_to(
+        &self,
+        domain: &Domain,
+        download_url: &str,
+        limit: usize,
+    ) -> Result<Vec<u8>, PeerError> {
+        self.call_with_limit(
             domain,
             Endpoint::ProxyDownload,
             download_url,
             Vec::new(),
             &[StatusCode::OK],
             true,
+            None,
+            Some(limit),
         )
         .await
     }
@@ -1097,7 +1119,7 @@ impl PeerClient {
         expect: &[StatusCode],
         read_body: bool,
     ) -> Result<Vec<u8>, PeerError> {
-        self.call_with(domain, endpoint, value, body, expect, read_body, None)
+        self.call_with_limit(domain, endpoint, value, body, expect, read_body, None, None)
             .await
     }
 
@@ -1114,6 +1136,26 @@ impl PeerClient {
         expect: &[StatusCode],
         read_body: bool,
         extra: Option<(&'static str, HeaderValue)>,
+    ) -> Result<Vec<u8>, PeerError> {
+        self.call_with_limit(
+            domain, endpoint, value, body, expect, read_body, extra, None,
+        )
+        .await
+    }
+
+    /// [`PeerClient::call_with`] with `response_limit` in place of the
+    /// endpoint's own response limit when it is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_limit(
+        &self,
+        domain: &Domain,
+        endpoint: Endpoint,
+        value: &str,
+        body: Vec<u8>,
+        expect: &[StatusCode],
+        read_body: bool,
+        extra: Option<(&'static str, HeaderValue)>,
+        response_limit: Option<usize>,
     ) -> Result<Vec<u8>, PeerError> {
         let started = Instant::now();
         // A peer whose directory cannot be fetched is as unreachable as one
@@ -1222,7 +1264,8 @@ impl PeerClient {
             );
             return Ok(Vec::new());
         }
-        let read = read_capped(response, endpoint.response_limit()).await?;
+        let limit = response_limit.unwrap_or_else(|| endpoint.response_limit());
+        let read = read_capped(response, limit).await?;
         completed(
             (domain, endpoint.name()),
             status,

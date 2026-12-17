@@ -2083,9 +2083,11 @@ from the asset's provider.
 : The asset as stored: still encrypted.
 
 Errors: `notFound` for a room refused as above or an asset that
-cannot be found; `forbidden` when the hub or the asset's provider
-refuses; `serverUnavailable` when the asset's provider cannot be
-reached or fails; `invalidArguments`; `serverFail`.
+cannot be found; `tooLarge` when the asset would not fit the answer's
+frame within `maxMessageBytes` (Section 3.5), refused before the body is
+read when its length is known; `forbidden` when the hub or the asset's
+provider refuses; `serverUnavailable` when the asset's provider cannot
+be reached or fails; `invalidArguments`; `serverFail`.
 
 ## 13. Keepalive
 
@@ -2749,6 +2751,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Endpoint path | `/mimid/live` | decision mimid-1wgh.77 |
 | Version | 2; hellos 1 | bead mimid-mm42 |
 | `maxMessageBytes` | 16 MiB + 64 KiB (16 842 752): mimid's largest blob, 16 MiB, plus room for the frame | decision mimid-1wgh.78 |
+| Largest `FetchAsset` answer | `maxMessageBytes` − 32 octets (16 842 720): the answer is one frame, so the `data` limit is the frame limit less the largest `Ack` envelope (a four-member map, `v`, `t`, a `u64::MAX` `id`, and the `data` member's key and four-octet byte-string length). A larger asset is `tooLarge` before its body is read where the length is known; proxyDownload keeps its own 64 MiB | bead mimid-hehk.305 |
 | `maxRequestBytes` | 2 × 4 MiB + 64 KiB (8 454 144): two MLS objects of 4 MiB, more than two of `maxMlsObjectSize`, the most one request carries (`CreateRoom`'s GroupInfo and ratchet tree) | decision mimid-1wgh.78, updated for findings log F10 |
 | Largest `ClientHello` decoded (Section 3.5; `MAX_HELLO_BYTES`) | 8 KiB (8 192); a larger one is `tooLarge` before decoding, and before its payload is read once a frame header announces more (bead mimid-hehk.300). mimid's own hello is about 120 octets with its 43-character token; the rest is room for a provider's longer bearer token (a JWT) and for members a later version adds | beads mimid-hehk.11, mimid-hehk.277, mimid-hehk.300 |
 | `maxMlsObjectSize` | 4 MiB − 64 KiB (4 128 768): the 4 MiB body cap of mimid's MIMI routes less room for the envelope an object travels in to and from the hub | findings log F10; bead mimid-e64f.18 |

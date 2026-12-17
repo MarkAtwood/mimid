@@ -49,6 +49,7 @@ use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
 use mimid_server::provider_auth::{self, ProviderAuth, ProviderAuthConfig, RequestSigner};
 use mimid_server::store::{BearerToken, Store};
+use mimid_server::stream::blobs::MAX_FETCH_ASSET_LEN;
 use mimid_server::stream::{self, StreamOptions};
 
 use live::{Live, Op};
@@ -274,6 +275,55 @@ async fn two_providers(signed: bool) -> (Provider, Provider) {
     (a, b)
 }
 
+/// a.example hosting the room, fetching assets of b.example from the
+/// HTTPS asset server at `addr`, and b.example following it, signed as
+/// [`two_providers`] does.
+async fn two_providers_with_asset_server(addr: SocketAddr) -> (Provider, Provider) {
+    let (a_listener, a_base) = bind().await;
+    let (b_listener, b_base) = bind().await;
+    let trusting_b = format!(
+        "[peers.\"b.example\"]\nkeys = {{ \"b1\" = \"{}\" }}\n",
+        STANDARD.encode(b_signer().public_key().to_bytes())
+    );
+    let ca = std::fs::read(format!("{FIXTURES}/ca.pem")).unwrap();
+    let roots = [reqwest::Certificate::from_pem(&ca).unwrap()];
+    let asset_client = mimid_server::hub::assets::client_builder(&roots)
+        .resolve("assets.b.example", addr)
+        .build()
+        .unwrap();
+    let a = start(
+        "a.example",
+        (a_listener, a_base),
+        BTreeMap::from([(
+            domain("b.example"),
+            BaseUrl::try_from(b_base.clone()).unwrap(),
+        )]),
+        None,
+        Some(&trusting_b),
+        ALICE,
+        Some(asset_client),
+    )
+    .await;
+    let b = start(
+        "b.example",
+        (b_listener, b_base),
+        BTreeMap::from([(
+            domain("a.example"),
+            BaseUrl::try_from(a.base.clone()).unwrap(),
+        )]),
+        Some(b_signer()),
+        None,
+        BOB,
+        None,
+    )
+    .await;
+    b.store
+        .add_follower_member(ROOM, &domain("a.example"), BOB, 0, NOW)
+        .await
+        .unwrap();
+    (a, b)
+}
+
 #[tokio::test]
 async fn a_member_fetches_an_asset_through_the_peer_hub() {
     let (a, b) = two_providers(true).await;
@@ -324,8 +374,8 @@ async fn the_peer_hub_refuses_an_unsigned_proxy_download() {
 }
 
 /// An HTTPS asset server for assets.b.example on loopback: `/a/1` is
-/// [`PEER_ASSET`].
-async fn asset_server() -> SocketAddr {
+/// `body`.
+async fn asset_server(body: Vec<u8>) -> SocketAddr {
     let config = tls::server_config(&TlsConfig {
         cert: format!("{FIXTURES}/assets.pem").into(),
         key: format!("{FIXTURES}/assets.key").into(),
@@ -335,15 +385,18 @@ async fn asset_server() -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     let app = Router::new().route(
         "/a/1",
-        get(|| async { ([(header::CONTENT_TYPE, "text/html")], PEER_ASSET) }),
+        get(move || {
+            let body = body.clone();
+            async move { ([(header::CONTENT_TYPE, "application/octet-stream")], body) }
+        }),
     );
     tokio::spawn(tls::serve(listener, config, app, std::future::pending()));
     addr
 }
 
-#[tokio::test]
-async fn the_hub_fetches_a_peer_hosted_asset_for_its_own_member() {
-    let addr = asset_server().await;
+/// a.example hosting [`ROOM`] and fetching assets of b.example from the
+/// HTTPS asset server at `addr`.
+async fn hub_fetching_peer_assets(addr: SocketAddr) -> Provider {
     let ca = std::fs::read(format!("{FIXTURES}/ca.pem")).unwrap();
     let roots = [reqwest::Certificate::from_pem(&ca).unwrap()];
     let client = mimid_server::hub::assets::client_builder(&roots)
@@ -367,6 +420,13 @@ async fn the_hub_fetches_a_peer_hosted_asset_for_its_own_member() {
         .add_follower_member(ROOM, &domain("a.example"), ALICE, 0, NOW)
         .await
         .unwrap();
+    a
+}
+
+#[tokio::test]
+async fn the_hub_fetches_a_peer_hosted_asset_for_its_own_member() {
+    let addr = asset_server(PEER_ASSET.to_vec()).await;
+    let a = hub_fetching_peer_assets(addr).await;
     let url = format!("https://assets.b.example:{}/a/1", addr.port());
     // The octets, whatever type the asset server claimed.
     assert_octets(fetch(&a, &a.token, ROOM, &url).await, PEER_ASSET);
@@ -394,6 +454,69 @@ async fn the_hub_fetches_a_peer_hosted_asset_for_its_own_member() {
         code::SERVER_UNAVAILABLE,
         "asset-provider-failed",
     );
+}
+
+#[tokio::test]
+async fn a_fetch_asset_at_the_limit_fits_the_stream() {
+    let body = vec![0x5a; MAX_FETCH_ASSET_LEN];
+    let addr = asset_server(body.clone()).await;
+    let a = hub_fetching_peer_assets(addr).await;
+    let url = format!("https://assets.b.example:{}/a/1", addr.port());
+    assert_octets(fetch(&a, &a.token, ROOM, &url).await, &body);
+}
+
+#[tokio::test]
+async fn a_fetch_asset_past_the_limit_is_too_large_and_the_stream_stays_up() {
+    let addr = asset_server(vec![0x5a; MAX_FETCH_ASSET_LEN + 1]).await;
+    let a = hub_fetching_peer_assets(addr).await;
+    let url = format!("https://assets.b.example:{}/a/1", addr.port());
+    let mut live = Live::open(&a.base, &a.token.expose_secret()).await;
+    match live
+        .call(Op::FetchAsset {
+            room: ROOM.to_owned(),
+            url,
+        })
+        .await
+    {
+        Err(error) => assert_eq!(error.code, code::TOO_LARGE, "{error:?}"),
+        Ok(answer) => panic!("answered {answer:?}"),
+    }
+    // The refusal is the answer; the connection is still usable.
+    assert!(matches!(
+        live.ok(Op::ListChats).await,
+        AckResult::ListChats { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_peer_proxied_asset_at_the_limit_is_fetched() {
+    let body = vec![0x5a; MAX_FETCH_ASSET_LEN];
+    let addr = asset_server(body.clone()).await;
+    let (_a, b) = two_providers_with_asset_server(addr).await;
+    let url = format!("https://assets.b.example:{}/a/1", addr.port());
+    assert_octets(fetch(&b, &b.token, ROOM, &url).await, &body);
+}
+
+#[tokio::test]
+async fn a_peer_proxied_asset_past_the_limit_is_too_large_and_the_stream_stays_up() {
+    let addr = asset_server(vec![0x5a; MAX_FETCH_ASSET_LEN + 1]).await;
+    let (_a, b) = two_providers_with_asset_server(addr).await;
+    let url = format!("https://assets.b.example:{}/a/1", addr.port());
+    let mut live = Live::open(&b.base, &b.token.expose_secret()).await;
+    match live
+        .call(Op::FetchAsset {
+            room: ROOM.to_owned(),
+            url,
+        })
+        .await
+    {
+        Err(error) => assert_eq!(error.code, code::TOO_LARGE, "{error:?}"),
+        Ok(answer) => panic!("answered {answer:?}"),
+    }
+    assert!(matches!(
+        live.ok(Op::ListChats).await,
+        AckResult::ListChats { .. }
+    ));
 }
 
 #[tokio::test]

@@ -21,6 +21,7 @@ use mimid_live::{
     Request, VERSION,
 };
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 pub use mimid_live::Op;
 
@@ -70,7 +71,16 @@ impl Live {
     /// Opens the stream at `base` with `token`, or the `Error` the
     /// provider answered the hello with.
     pub async fn try_open(base: &str, token: &str) -> Result<Self, ErrorMessage> {
-        let (mut socket, _) = tokio_tungstenite::connect_async(url(base)).await.unwrap();
+        // The agent's limits (mimid-agent-core's stream): the default
+        // tungstenite frame cap is only 16 MiB, which would close a
+        // FetchAsset answer that maxMessageBytes allows.
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = Some(mimid_live::MAX_MESSAGE_BYTES);
+        config.max_frame_size = Some(mimid_live::MAX_MESSAGE_BYTES);
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async_with_config(url(base), Some(config), false)
+                .await
+                .unwrap();
         let hello = ClientMessage::Hello(ClientHello {
             versions: vec![VERSION],
             token: token.to_owned(),

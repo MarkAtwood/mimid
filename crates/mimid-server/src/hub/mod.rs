@@ -691,6 +691,24 @@ impl Hub {
     /// As [`Hub::proxy_download`], and [`HubError::NoSuchAsset`] for an own
     /// asset URL naming no blob.
     pub async fn fetch_asset(&self, download_url: &str) -> Result<assets::Asset, HubError> {
+        self.fetch_asset_up_to(download_url, assets::MAX_ASSET_LEN)
+            .await
+    }
+
+    /// [`Hub::fetch_asset`] with `limit` octets as the most a fetched
+    /// body may have, for a `FetchAsset` answer that must fit one
+    /// live-stream frame (bead mimid-hehk.305). proxyDownload calls
+    /// [`Hub::fetch_asset`] and keeps [`assets::MAX_ASSET_LEN`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Hub::fetch_asset`], with `limit` for
+    /// [`assets::MAX_ASSET_LEN`].
+    pub(crate) async fn fetch_asset_up_to(
+        &self,
+        download_url: &str,
+        limit: usize,
+    ) -> Result<assets::Asset, HubError> {
         if let Some(blob_id) = self
             .base_url
             .as_ref()
@@ -701,6 +719,9 @@ impl Hub {
                 .asset(&blob_id)
                 .await?
                 .ok_or(HubError::NoSuchAsset)?;
+            if body.len() > limit {
+                return Err(HubError::AssetTooLarge);
+            }
             return Ok(assets::Asset {
                 content_type: Some("application/octet-stream".to_owned()),
                 body,
@@ -711,7 +732,7 @@ impl Hub {
             .as_ref()
             .ok_or(HubError::NotImplemented("proxyDownload"))?;
         let url = assets::check_url(peers, download_url).map_err(HubError::AssetRefused)?;
-        assets::fetch(self.asset_client.as_ref(), url).await
+        assets::fetch_up_to(self.asset_client.as_ref(), url, limit).await
     }
 
     /// Recognises `base_url`'s asset URLs as this server's own, served

@@ -27,11 +27,15 @@ use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
 use mimid_server::http::router;
 use mimid_server::peer::PeerClient;
+use mimid_server::stream::blobs::MAX_FETCH_ASSET_LEN;
 use mimid_server::tls::{self, TlsConfig};
 use tower::ServiceExt;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
 const ASSET: &[u8] = b"\x89PNG not really, but bytes";
+/// Larger than a `FetchAsset` answer may be, and far below
+/// `MAX_ASSET_LEN`, which proxyDownload keeps.
+const LARGE_ASSET_LEN: usize = MAX_FETCH_ASSET_LEN + 1;
 
 fn b_example() -> Domain {
     Domain::try_from("b.example".to_owned()).unwrap()
@@ -57,6 +61,7 @@ async fn asset_server() -> (SocketAddr, Arc<AtomicUsize>) {
             get(|| async { ([(header::CONTENT_TYPE, "image/png")], ASSET) }),
         )
         .route("/missing", get(|| async { StatusCode::NOT_FOUND }))
+        .route("/large", get(|| async { vec![0x5a_u8; LARGE_ASSET_LEN] }))
         .route(
             "/redirect",
             get(move || {
@@ -157,6 +162,20 @@ async fn a_peer_gets_a_peer_hosted_asset_through_the_hub() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(content_type.as_deref(), Some("image/png"));
     assert_eq!(body, ASSET);
+}
+
+/// proxyDownload keeps `MAX_ASSET_LEN` (64 MiB), not the smaller limit
+/// one `FetchAsset` answer has to fit in a live-stream frame (bead
+/// mimid-hehk.305).
+#[tokio::test]
+async fn proxy_download_still_accepts_more_than_a_stream_frame_of_data() {
+    assert_eq!(mimid_server::hub::assets::MAX_ASSET_LEN, 64 * 1024 * 1024);
+    let (addr, _) = asset_server().await;
+    let (app, _dir) = hub_router(addr).await;
+    let url = format!("https://assets.b.example:{}/large", addr.port());
+    let (status, _, body) = get_asset(&app, "mimi@b.example", &url).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), LARGE_ASSET_LEN);
 }
 
 /// The asset client the binary builds trusts `[peer_tls] roots` (bead

@@ -16,7 +16,9 @@
 //! requester check ([`check_url`]).
 //!
 //! The fetch sends no client headers, follows no redirects, and is bounded
-//! in time ([`ASSET_TIMEOUT`]) and size ([`MAX_ASSET_LEN`]). The body is
+//! in time ([`ASSET_TIMEOUT`]) and size ([`MAX_ASSET_LEN`] for
+//! proxyDownload; a `FetchAsset` passes the lower limit its one-frame
+//! answer must fit, [`crate::stream::blobs::MAX_FETCH_ASSET_LEN`]). The body is
 //! returned as received, with the asset provider's `Content-Type`. The
 //! asset hosts are peers', so the binary gives the hub a client
 //! ([`client_builder`]) that trusts `[peer_tls] roots` as the peer client
@@ -164,7 +166,7 @@ fn client() -> Result<&'static reqwest::Client, HubError> {
 }
 
 /// Fetches `url`, already [`check`]ed, with `client` or this module's
-/// own.
+/// own, up to [`MAX_ASSET_LEN`] octets.
 ///
 /// # Errors
 ///
@@ -173,6 +175,24 @@ fn client() -> Result<&'static reqwest::Client, HubError> {
 /// (which is not followed), and [`HubError::AssetTooLarge`] if the body
 /// exceeds [`MAX_ASSET_LEN`].
 pub async fn fetch(client: Option<&reqwest::Client>, url: reqwest::Url) -> Result<Asset, HubError> {
+    fetch_up_to(client, url, MAX_ASSET_LEN).await
+}
+
+/// [`fetch`] with the body limit `limit` in place of [`MAX_ASSET_LEN`].
+///
+/// A `Content-Length` over `limit` is refused before any body is read;
+/// a body without one is counted as it arrives. This is how a
+/// `FetchAsset` keeps its answer inside one live-stream frame while
+/// proxyDownload keeps [`MAX_ASSET_LEN`] (bead mimid-hehk.305).
+///
+/// # Errors
+///
+/// As [`fetch`], with `limit` for [`MAX_ASSET_LEN`].
+pub(crate) async fn fetch_up_to(
+    client: Option<&reqwest::Client>,
+    url: reqwest::Url,
+    limit: usize,
+) -> Result<Asset, HubError> {
     let client = match client {
         Some(client) => client,
         None => self::client()?,
@@ -190,7 +210,7 @@ pub async fn fetch(client: Option<&reqwest::Client>, url: reqwest::Url) -> Resul
     }
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_ASSET_LEN as u64)
+        .is_some_and(|len| len > limit as u64)
     {
         return Err(HubError::AssetTooLarge);
     }
@@ -202,7 +222,7 @@ pub async fn fetch(client: Option<&reqwest::Client>, url: reqwest::Url) -> Resul
     let mut body = Vec::new();
     let mut response = response;
     while let Some(chunk) = response.chunk().await.map_err(HubError::AssetFetch)? {
-        if body.len() + chunk.len() > MAX_ASSET_LEN {
+        if body.len() + chunk.len() > limit {
             return Err(HubError::AssetTooLarge);
         }
         body.extend_from_slice(&chunk);
