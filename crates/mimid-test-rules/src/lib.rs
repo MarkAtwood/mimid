@@ -18,7 +18,8 @@
 //! `src/`, a file named `tests.rs` or `*_tests.rs`, a file a test module
 //! declares (`#[cfg(test)] mod name;`, with or without `#[path]`) and the
 //! modules it declares in turn, and the item that follows any
-//! `#[cfg(...)]` naming `test` outside a `not(...)`.
+//! `#[cfg(...)]` naming `test` outside a `not(...)`, with balanced
+//! `not(...)` groups blanked before the search.
 //!
 //! # Limitations
 //!
@@ -27,6 +28,11 @@
 //!   a call; but a macro that expands to a sleep, a sleep reached through
 //!   a function pointer (`.then(sleep)`), or one renamed on import
 //!   (`use tokio::time::sleep as nap`) is not seen.
+//! - Only calls named `sleep`, `sleep_until` or `sleep_ms` are looked
+//!   for. A test that waits on a clock another way, with
+//!   `interval().tick()`, a `yield_now()` loop, or a short
+//!   `recv_timeout()` (or a similar timed receive), is not seen, so a
+//!   green run does not show that every test waits on events.
 //! - The item under a test `cfg` ends at the first `;` or at the `}`
 //!   matching the first `{`; for an item that does not start with a
 //!   keyword (a field, an argument, a match arm), also at a `,` or a
@@ -35,6 +41,11 @@
 //! - A file is test code by where it is and how it is declared, not by
 //!   what compiles it: a helper under `src/` that only tests call but
 //!   that is not declared under a test `cfg` is not checked.
+//! - A `cfg` naming `test` is found by blanking balanced `not(...)`
+//!   groups. If a `not(` has no closing `)`, or the text still holds a
+//!   string literal (normally blanked), the cfg is skipped as it was
+//!   when any `not(` was skipped: test code can be missed, never
+//!   reported falsely.
 
 #![forbid(unsafe_code)]
 
@@ -374,7 +385,14 @@ fn attribute_at(code: &[u8], i: usize) -> Option<(usize, String)> {
 }
 
 /// Whether an attribute's text (whitespace taken out) is a `cfg` that
-/// names `test` outside a `not(...)`.
+/// names `test` outside a `not(...)`: balanced `not(...)` groups are
+/// blanked first, so `#[cfg(all(test, not(windows)))]` counts and
+/// `#[cfg(not(test))]` does not.
+///
+/// Two cases keep the old conservative answer, no: a `not(` with no
+/// closing `)`, and text that still holds a string literal (normally
+/// [`code_only`] has blanked it), where a `not(` in the value cannot be
+/// told from a predicate.
 fn test_cfg(text: &str) -> bool {
     let body = text
         .strip_prefix("#![cfg(")
@@ -382,11 +400,52 @@ fn test_cfg(text: &str) -> bool {
     let Some(body) = body else {
         return false;
     };
-    if body.contains("not(") {
-        return false;
+    if body.contains('"') {
+        return !body.contains("not(") && names_test(body);
     }
+    let Some(without_not) = blank_not_groups(body) else {
+        return false;
+    };
+    names_test(&without_not)
+}
+
+/// Whether `body` names `test` as a word.
+fn names_test(body: &str) -> bool {
     body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|word| word == "test")
+}
+
+/// `body` with every balanced `not(...)` group replaced by spaces, or
+/// `None` if a `not(` has no closing `)`.
+fn blank_not_groups(body: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i..].starts_with(b"not(") || ident_continue_before(bytes, i) {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut close = None;
+        for (offset, &b) in bytes[i + 3..].iter().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i + 3 + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        out[i..=close].fill(b' ');
+        i = close + 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Whether the file has an inner `#![cfg(test)]`, which makes all of it
@@ -679,6 +738,71 @@ fn not_test() { std::thread::sleep(d); }
 fn last() { tokio::time::sleep(d); }
 ";
         assert_eq!(lines(&scan(source, false)), [17, 22]);
+    }
+
+    #[test]
+    fn a_not_group_beside_test_does_not_hide_the_cfg() {
+        let source = "\
+#[cfg(all(test, not(windows)))]
+mod tests {
+    fn waits() {
+        std::thread::sleep(d);
+    }
+}
+";
+        assert_eq!(lines(&scan(source, false)), [4]);
+    }
+
+    #[test]
+    fn not_test_is_not_test_code() {
+        let source = "\
+#[cfg(not(test))]
+fn production_only() {
+    std::thread::sleep(d);
+}
+";
+        assert_eq!(lines(&scan(source, false)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn nested_and_multiline_not_groups_are_balanced() {
+        let source = "\
+#[cfg(all(test, not(any(windows, not(target_os = \"linux\")))))]
+fn nested() {
+    std::thread::sleep(d);
+}
+
+#[cfg(all(
+    test,
+    not(any(windows, target_os = \"linux\")),
+))]
+fn multiline() {
+    std::thread::sleep(d);
+}
+";
+        assert_eq!(lines(&scan(source, false)), [3, 11]);
+    }
+
+    #[test]
+    fn a_cfg_value_holding_not_does_not_hide_test() {
+        let source = "\
+#[cfg(all(test, feature = \"not(windows)\"))]
+fn f() {
+    std::thread::sleep(d);
+}
+";
+        assert_eq!(lines(&scan(source, false)), [3]);
+    }
+
+    #[test]
+    fn an_unbalanced_or_unblanked_not_keeps_the_conservative_answer() {
+        assert!(!test_cfg("#[cfg(all(test, not(windows]"));
+        assert!(test_cfg("#[cfg(all(test, not(windows)))]"));
+        // A string literal reaching test_cfg unblanked makes `not(`
+        // ambiguous, so the old "any not( skips" reading is kept.
+        assert!(!test_cfg(r#"#[cfg(all(test, feature = "not(windows)"))]"#));
+        // Without `not(`, a string value is no obstacle.
+        assert!(test_cfg(r#"#[cfg(all(test, feature = "testing"))]"#));
     }
 
     #[test]
