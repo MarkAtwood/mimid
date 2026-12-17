@@ -683,7 +683,8 @@ credential on the wire, and SASL SCRAM-SHA-256 is what avoids that.
   The ticket is 32 octets from the OS RNG as unpadded base64url (43
   characters, nothing to escape in a query), good for 30 seconds
   (`TICKET_LIFETIME`) and once, at most 64 outstanding
-  (`MAX_TICKETS`; minting past that is `429`, never an eviction), kept
+  (`MAX_TICKETS`, per user since bug mimid-hehk.76; a user's minting
+  past that is `429`, never an eviction), kept
   only as SHA-256 in memory, and bound to the credential that minted
   it: revoking that credential makes its outstanding tickets fail at
   once, not when they expire (mimid-agent-store's

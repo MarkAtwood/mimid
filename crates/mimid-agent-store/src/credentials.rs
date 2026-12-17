@@ -1619,8 +1619,8 @@ impl Logins {
     ///
     /// [`TicketError::NotChecked`] for a [`Login::from_agent`],
     /// [`TicketError::Revoked`] if the credential is no longer active,
-    /// [`TicketError::TooMany`] at [`tickets::MAX_TICKETS`] outstanding,
-    /// and [`TicketError::Random`].
+    /// [`TicketError::TooMany`] at [`tickets::MAX_TICKETS`] of this user's
+    /// tickets outstanding, and [`TicketError::Random`].
     pub fn mint_ticket(&self, login: &Login) -> Result<Ticket, TicketError> {
         if login.is_from_agent() {
             return Err(TicketError::NotChecked);

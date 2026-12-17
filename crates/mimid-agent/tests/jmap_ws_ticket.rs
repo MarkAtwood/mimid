@@ -22,6 +22,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "common/multi.rs"]
+mod multi;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use common::{ALICE, BOB, Running, config, server};
 use futures_util::{SinkExt, StreamExt};
+use multi::{Enrolled, Multi, enrol, table_config};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -58,9 +61,9 @@ fn browser_config(
 
 /// `POST /mimid/ws-ticket` with `authorization` (none if `None`) and the
 /// page's `Origin`: the status and the body.
-async fn ask_ticket(daemon: &Running, authorization: Option<&str>) -> (u16, Value) {
+async fn ask_ticket_at(base: &str, authorization: Option<&str>) -> (u16, Value) {
     let mut request = reqwest::Client::new()
-        .post(format!("{}{TICKET_PATH}", daemon.base()))
+        .post(format!("{base}{TICKET_PATH}"))
         .header("Origin", APP);
     if let Some(authorization) = authorization {
         request = request.header("Authorization", authorization);
@@ -69,6 +72,11 @@ async fn ask_ticket(daemon: &Running, authorization: Option<&str>) -> (u16, Valu
     let status = response.status().as_u16();
     let body = response.bytes().await.unwrap();
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// [`ask_ticket_at`] on `daemon`.
+async fn ask_ticket(daemon: &Running, authorization: Option<&str>) -> (u16, Value) {
+    ask_ticket_at(&daemon.base(), authorization).await
 }
 
 /// A ticket minted with the agent token.
@@ -85,11 +93,16 @@ async fn ticket(daemon: &Running) -> String {
 /// `origin` (none if `None`): `Sec-WebSocket-Protocol: jmap`, never an
 /// `Authorization` header, `query` after `/jmap/ws`. The open socket, or
 /// the refusal's status.
-async fn open(daemon: &Running, query: &str, origin: Option<&str>) -> Result<Stream, u16> {
-    let url = daemon.base().replacen("http://", "ws://", 1) + "/jmap/ws" + query;
+async fn open_at(
+    base: &str,
+    addr: std::net::SocketAddr,
+    query: &str,
+    origin: Option<&str>,
+) -> Result<Stream, u16> {
+    let url = base.replacen("http://", "ws://", 1) + "/jmap/ws" + query;
     let mut request = tokio_tungstenite::tungstenite::http::Request::builder()
         .uri(&url)
-        .header("Host", daemon.addr.to_string())
+        .header("Host", addr.to_string())
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")
@@ -119,6 +132,11 @@ async fn open(daemon: &Running, query: &str, origin: Option<&str>) -> Result<Str
         }
         Err(other) => panic!("the upgrade failed below HTTP: {other}"),
     }
+}
+
+/// [`open_at`] on `daemon`.
+async fn open(daemon: &Running, query: &str, origin: Option<&str>) -> Result<Stream, u16> {
+    open_at(&daemon.base(), daemon.addr, query, origin).await
 }
 
 /// The next `@type` `want` frame on `socket` whose `participantId` is
@@ -533,4 +551,68 @@ async fn with_no_allowed_origins_a_ticket_opens_nothing() {
         Some(403)
     );
     alice.stop().await;
+}
+
+/// Bug mimid-hehk.76: the ticket cap is per user, not per agent. One
+/// user's browser filling its cap is refused without spending another
+/// user's tickets: the other user of the same daemon still mints and
+/// redeems, and the first user's tickets still open her sockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_users_unused_tickets_do_not_take_another_users() {
+    use mimid_agent_store::credentials::tickets::MAX_TICKETS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
+        .ok()
+        .unwrap();
+    let config = table_config(
+        &server,
+        dir.path(),
+        &format!("allowed_origins = [\"{APP}\"]"),
+    );
+    let daemon = Multi::start(&config).await;
+    let base = daemon.base();
+
+    // Freeze the ticket clock so a slow run cannot expire Alice's tickets
+    // before she fills her cap.
+    let start = Instant::now();
+    daemon.logins.tickets().set_clock(Arc::new(move || start));
+
+    // Alice's browser fills its cap; the next mint is 429.
+    let mut alice_ticket = None;
+    for _ in 0..MAX_TICKETS {
+        let (status, body) =
+            ask_ticket_at(&base, Some(&format!("Bearer {}", alice.password))).await;
+        assert_eq!(status, 200, "{body}");
+        if alice_ticket.is_none() {
+            alice_ticket = Some(body["ticket"].as_str().unwrap().to_owned());
+        }
+    }
+    let (status, _) = ask_ticket_at(&base, Some(&format!("Bearer {}", alice.password))).await;
+    assert_eq!(status, 429, "a user past the cap must be refused");
+
+    // Bob's ticket does not count against Alice's cap: he mints and
+    // redeems his.
+    let (status, body) = ask_ticket_at(&base, Some(&format!("Bearer {}", bob.password))).await;
+    assert_eq!(status, 200, "{body}");
+    let bobs = body["ticket"].as_str().unwrap().to_owned();
+    let socket = open_at(&base, daemon.addr, &format!("?ticket={bobs}"), Some(APP))
+        .await
+        .unwrap_or_else(|status| panic!("bob's ticket was refused: {status}"));
+    drop(socket);
+
+    // Alice's tickets were not Bob's to spend: one still opens her
+    // socket.
+    let socket = open_at(
+        &base,
+        daemon.addr,
+        &format!("?ticket={}", alice_ticket.unwrap()),
+        Some(APP),
+    )
+    .await
+    .unwrap_or_else(|status| panic!("alice's ticket was refused: {status}"));
+    drop(socket);
+
+    daemon.stop().await;
 }

@@ -21,9 +21,10 @@
 //! - is kept only as SHA-256 of its text, so memory holds no ticket that
 //!   would open a socket, and its [`Ticket`] has a redacted `Debug`.
 //!
-//! At most [`MAX_TICKETS`] are outstanding. Minting purges the expired
-//! ones first and is then refused ([`TicketError::TooMany`]) rather than
-//! dropping one a client is about to use.
+//! At most [`MAX_TICKETS`] of one user's are outstanding at once. Minting
+//! purges the expired ones first and is then refused
+//! ([`TicketError::TooMany`]) rather than dropping one a client is about
+//! to use; another user's tickets are not counted (bug mimid-hehk.76).
 //!
 //! [`Logins::mint_ticket`]: super::Logins::mint_ticket
 //! [`Logins::redeem_ticket`]: super::Logins::redeem_ticket
@@ -61,10 +62,13 @@ pub const TICKET_OCTETS: usize = 32;
 /// Characters in a ticket's text: [`TICKET_OCTETS`] as unpadded base64url.
 pub const TICKET_LEN: usize = (TICKET_OCTETS * 4).div_ceil(3);
 
-/// The most tickets outstanding at once. INVENTED, NOT FROM SPEC. A ticket
-/// is used within seconds, so even every one of [`super::MAX_ACTIVE`]
-/// devices reconnecting at once leaves room; past it minting is refused
-/// rather than the table growing for a client that mints in a loop.
+/// The most tickets one user may have outstanding at once. INVENTED, NOT
+/// FROM SPEC. A ticket is used within seconds, so even every one of
+/// [`super::MAX_ACTIVE`] devices of one user reconnecting at once leaves
+/// room; past it that user's minting is refused rather than the table
+/// growing for a client that mints in a loop. The cap is per user, so a
+/// client of one user cannot spend the tickets of every other user of
+/// the agent (bug mimid-hehk.76).
 pub const MAX_TICKETS: usize = 64;
 
 /// What tells the tickets the time: [`Instant::now`] in the daemon.
@@ -92,8 +96,8 @@ impl Ticket {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TicketError {
-    /// [`MAX_TICKETS`] unexpired tickets are outstanding.
-    #[error("{MAX_TICKETS} WebSocket tickets are outstanding already")]
+    /// [`MAX_TICKETS`] unexpired tickets of this user are outstanding.
+    #[error("{MAX_TICKETS} WebSocket tickets of this user are outstanding already")]
     TooMany,
     /// The credential is not active (revoked since it was checked).
     #[error("the credential is revoked")]
@@ -177,7 +181,15 @@ impl Tickets {
         let now = self.now();
         let mut outstanding = lock(&self.outstanding);
         outstanding.retain(|_, ticket| ticket.expires > now);
-        if outstanding.len() >= MAX_TICKETS {
+        // The cap is each user's own (bug mimid-hehk.76): a ticket of
+        // another user's login never counts against this one, and every
+        // credential of one user shares that user's cap.
+        let user = login.tenant();
+        let mine = outstanding
+            .values()
+            .filter(|ticket| ticket.login.tenant() == user)
+            .count();
+        if mine >= MAX_TICKETS {
             return Err(TicketError::TooMany);
         }
         let mut octets = [0u8; TICKET_OCTETS];
@@ -216,10 +228,26 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn login(id: i64) -> Login {
+        login_of(1, id)
+    }
+
+    /// A login of user `user` (1-based) through credential `credential`.
+    /// Every call makes the same users in a fresh database, so equal
+    /// arguments give equal logins of distinct users.
+    fn login_of(user: i64, credential: i64) -> Login {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
-        let tenant =
-            mimid_agent_core::users::ensure(&connection, "mimi://a.example/u/bob", "t").unwrap();
-        Login::checked(CredentialId(id), format!("c{id}"), Some(tenant))
+        let mut tenant = None;
+        for u in 1..=user {
+            tenant = Some(
+                mimid_agent_core::users::ensure(
+                    &connection,
+                    &format!("mimi://a.example/u/u{u}"),
+                    "t",
+                )
+                .unwrap(),
+            );
+        }
+        Login::checked(CredentialId(credential), format!("c{credential}"), tenant)
     }
 
     /// Tickets on a clock the test moves, in seconds after now.
@@ -313,5 +341,50 @@ mod tests {
         offset.store(TICKET_LIFETIME.as_secs(), Ordering::SeqCst);
         tickets.mint(&login(1)).unwrap();
         assert_eq!(tickets.outstanding(), 1);
+    }
+
+    /// The cap belongs to each user, not to the agent (bug
+    /// mimid-hehk.76): one user filling it is never counted against
+    /// another, however many credentials of that user mint, and an
+    /// expiry frees only the count of the user whose tickets expired.
+    #[test]
+    fn the_cap_is_per_user_and_expiry_frees_that_user() {
+        let (tickets, offset) = on_test_clock();
+        let alice = login_of(1, 1);
+        let bob = login_of(2, 2);
+
+        // Alice fills her own cap through several credentials of hers.
+        let alice_tickets: Vec<Ticket> = (0..MAX_TICKETS)
+            .map(|i| tickets.mint(&login_of(1, 10 + i as i64)).unwrap())
+            .collect();
+        assert!(matches!(tickets.mint(&alice), Err(TicketError::TooMany)));
+
+        // Bob's tickets are not Alice's: at 29 seconds he fills his own
+        // cap while her 64 are still unexpired.
+        offset.store(TICKET_LIFETIME.as_secs() - 1, Ordering::SeqCst);
+        let bob_tickets: Vec<Ticket> = (0..MAX_TICKETS)
+            .map(|i| tickets.mint(&login_of(2, 100 + i as i64)).unwrap())
+            .collect();
+        assert!(matches!(tickets.mint(&bob), Err(TicketError::TooMany)));
+        assert!(matches!(tickets.mint(&alice), Err(TicketError::TooMany)));
+
+        // One of Alice's still works; taking it leaves room for her
+        // alone, and Bob stays at his cap.
+        assert_eq!(
+            tickets.take(alice_tickets[0].shown().as_bytes()),
+            Some(login_of(1, 10))
+        );
+        tickets.mint(&login_of(1, 999)).unwrap();
+        assert!(matches!(tickets.mint(&bob), Err(TicketError::TooMany)));
+
+        // At 30 seconds only Alice's have expired: her count is freed
+        // and Bob's is not.
+        offset.store(TICKET_LIFETIME.as_secs(), Ordering::SeqCst);
+        tickets.mint(&alice).unwrap();
+        assert!(matches!(tickets.mint(&bob), Err(TicketError::TooMany)));
+        assert_eq!(
+            tickets.take(bob_tickets[0].shown().as_bytes()),
+            Some(login_of(2, 100))
+        );
     }
 }

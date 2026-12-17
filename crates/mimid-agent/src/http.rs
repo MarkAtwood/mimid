@@ -1683,8 +1683,8 @@ async fn login_failed(
 /// mimid-1wgh.195): a ticket for opening `/jmap/ws` from a browser,
 /// minted for the credential [`guard`] just checked. `200` with
 /// `{"ticket": <ticket>, "expiresInSeconds": <lifetime>}` and no caching;
-/// `429` when too many are outstanding; `404` with JMAP off, since the
-/// socket is JMAP's.
+/// `429` when this user has too many outstanding; `404` with JMAP off,
+/// since the socket is JMAP's.
 ///
 /// `POST`, because each call makes a new one, and so a browser asks it
 /// through the same CORS preflight as the API.
@@ -1715,7 +1715,7 @@ async fn post_ws_ticket(
             response
         }
         Err(TicketError::TooMany) => {
-            tracing::debug!("WebSocket ticket refused: too many outstanding");
+            tracing::debug!("WebSocket ticket refused: too many outstanding for this user");
             problem_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 r#"{"type":"about:blank","title":"Too Many Requests","status":429}"#,
