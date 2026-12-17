@@ -1,8 +1,28 @@
 # Running the mimid server
 
-This is the operator's guide to `mimid`, the provider server.
+This is the operator's guide to `mimid`, the provider server. [installing.md](installing.md) builds the binaries and starts a first server; [agent.md](agent.md) is the guide for the users running `mimid-agent` and `mimid-irc`; [development.md](development.md) is for work on mimid itself.
 
-mimid is a work in progress and not ready for production use. Read "Known weaknesses" in the [README](../README.md) before you federate with anyone.
+mimid is a work in progress and not ready for production use. Read [Known weaknesses and gaps](#known-weaknesses-and-gaps) before you federate with anyone.
+
+## Known weaknesses and gaps
+
+### Deliberate weaknesses
+
+These are deliberate in the current version:
+
+- **Provider authentication is partial.** Providers prove who they are with RFC 9421 request signatures, under keys configured per peer or published in DNS at `<selector>._mimi.<domain>` (draft-atwood-mimi-provider-auth-00; `[provider_auth]` in the configuration; `mimid admin <config> provider-key` prints this server's key and its DNS record). DNS keys are looked up with DNSSEC validation, so the resolvers in `dns_servers` must pass DNSSEC records through. A peer's TLS client certificate authenticates it when its path validates against a CA configured in `pkix_anchors` and it names the peer's domain as a SAN dNSName, or when it matches DNSSEC-secure TLSA records the peer publishes at `_mimi._client.<domain>` (DANE; on unless `dane = false`; usages DANE-EE and DANE-TA only); the certificate reaches mimid from its own TLS listener (`[tls]`) or from a trusted proxy (`[trusted_proxy]`). mimid presents its own client certificate only to the peers named with `client_certificate = true` (or given their own `identity`); setting `[peer_tls.identity]` alone presents it to nobody, because offering a certificate a peer does not trust kills the handshake before HTTP and hides the signature that would have worked (decision mimid-75nk.14). A peer set to `observe` is let through unauthenticated. protocol-07 requires mutually authenticated TLS; mimid has both halves, but they haven't been deployed or tested with a peer yet, so it doesn't claim conformance.
+- **BasicCredential by default.** A client's credential is a BasicCredential holding its user's MIMI URI, so the user's provider can claim any identity for its own users; mimid offers them no protection against a malicious provider. In the terms of draft-barnes-mimi-identity-arch-04 §6: the end-to-end protocol is MLS (RFC 9420); there is no revocation; and the only authority behind such a leaf is, implicitly, the provider of the URI's domain. The credential-to-domain rule is open in mimi-protocol#159. A user can instead use a did:webvh credential (draft-atwood-mls-didwebvh-credential; `[did_webvh]` in the agent's configuration): the user's own keys sign the log that authorizes each device, members pin the user's DID on first sight and flag a change, and a revoked device is removed from every room. That protects against the provider only from first contact on.
+- **Peers come from configuration**, not DNS discovery.
+
+### Known gaps
+
+Not deliberate; each is being fixed:
+
+- Two devices of one user can't share a group with stock mls-rs, which refuses two leaves with the same BasicCredential. Epic mimid-4lp4.
+- A user's new device joins only rooms another device of the user accepted, and only after that device has synced once since accepting; the record is the Chat's `privateMetadata` on the user's server (decision mimid-1wgh.63).
+- Leaving a room removes all of the user's devices from it; leaving on one device only is not offered. Bead mimid-pv2k.
+- A member removed because its app lacks AppDataUpdate gets an in-chat notice, but this is not yet tested end to end through a hub. Bead mimid-4lp4.4.
+- The server deletes every uploaded attachment 30 days after upload (`blob_lifetime_secs`), whether or not anyone has fetched it, since it can't read the messages that name it. Decision mimid-1wgh.67.
 
 ## Starting
 
@@ -42,6 +62,7 @@ Other details:
 - The fanout worker, which delivers to peers, is abandoned mid-request. The delivery is sent again on the next start.
 - With `[tls]`, `mimid` stops accepting connections but does not wait for HTTPS connections already in flight.
 - Signals are handled on Unix only.
+- SIGHUP is not handled. Unlike `mimid-agent` and `mimid-irc`, `mimid` has no configuration reload; on Unix the default SIGHUP action terminates it. A supervisor must not send SIGHUP to it meaning "reload".
 
 ## State dump and debug log
 
@@ -363,10 +384,10 @@ The live stream's `ProviderHello` reports the value as `messageRetention`, and l
 - The same sweep deletes each fanout this server, as hub, queued for a provider and could not deliver within the retention, counted from when it was queued, and counts them in `message_sweep` as `outbox` (bead mimid-hehk.303). A provider down for longer than the retention gets none of them from the queue; when it is back it asks catch-up for the gap, which serves what the room's kept fanout still holds. With `"unlimited"` the queue is kept until delivered or refused.
 - The same sweep deletes each record of a KeyPackage handed out to a requester (a claim) once it is older than both the retention and the longest KeyPackage lifetime (365 days and one hour), unless a stored Welcome names that KeyPackage, and counts them in `message_sweep` as `claims` (bead mimid-hehk.304). A claim shows its Welcome to the user and stops a claimed KeyPackage being uploaded and handed out again; by then the KeyPackage has expired, and a Welcome sent in answer has been deleted with the messages, unless it is still stored, which keeps its claims until it expires itself. With `"unlimited"` claims are kept until their user's account is deleted, so with `reuse_last_resort_key_packages` each claim of a last-resort KeyPackage adds a row for good.
 - The same sweep closes each room this server hosts that has had no event for the retention and that nobody is left in who could commit (its pending proposals remove every member) or that only its creator is in, as `close-room` would, and logs `room_closed_idle` for each (bead mimid-hehk.302). A user's self room is kept. With `"unlimited"` no room is closed this way.
-- A device that is offline longer than the retention misses messages, and the Commits among them, for good. `mimid-agent` then rejoins its rooms by external Commit, where room policy lets it, and the messages sent while it was away are lost to that device.
+- A device that is offline longer than the retention misses messages, and the Commits among them, for good. `mimid-agent` then rejoins its rooms by external Commit, where room policy lets it, and shows one notice in the room saying which messages could not be delivered; otherwise it leaves the room, which then needs a new invite. The messages sent while it was away are lost to that device.
 - A Welcome deleted before its user's device fetched it is lost; the inviter has to invite again.
 - A request the hub accepted longer ago than the retention is no longer recognised as a repeat by the hub; the server's own record of accepted requests, kept 30 days, still answers a user's repeat.
-- Rows an operator deletes by hand from `follower_event` are handled the same way as expired ones.
+- Rows an operator deletes by hand from `follower_event` or `room_event`, with the sqlite3 CLI and the server running or not, are handled the same way as expired ones: agents then get `cannotResume` on the live stream and recover as above.
 
 ### Rooms an account is alone in
 
@@ -702,7 +723,9 @@ There is no JMAP endpoint on the server any more: `/.well-known/jmap` and `/jmap
 
 On `local_listen`, loopback only: `/local/v1/...`, the routes `mimid admin` uses. A request there must name the listener by a loopback name and its port in `Host` (`127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>`), or it is `421 Misdirected Request`, before `local_token` is checked: a web page that points its own name at 127.0.0.1 (DNS rebinding) sends its own name and is refused. `mimid admin`, `curl http://127.0.0.1:<port>/...` and any client given the listener's address send such a Host already; through an SSH tunnel, forward the same local port number, since a client of `localhost:9000` sends that as its Host. A request that carries an `Origin` header, whatever its value, is then `403 Forbidden` (`cross-origin`), also before `local_token` is checked: a browser sends `Origin` on every cross-site `POST`, which a page may send to loopback blind, without reading the answer, and which would otherwise run without `local_token`. `mimid admin`, `curl` and `mimid-agent users` send none; a tool of your own must not either.
 
-One provider sends another at most 4 MiB in a request or response body. See "Limits" in the [README](../README.md) for what that means for room size.
+### Room size
+
+One provider sends another at most 4 MiB in a request or response body (`MAX_BODY_LEN` in `mimid-server`). A Welcome to a new member and a GroupInfo answer each carry the room's whole member tree, so the tree must fit that cap. Measured with `crates/mimid-server/tests/hub_welcome_tree.rs` at 65 and 257 leaves (BasicCredential, X25519 and Ed25519), the tree grows by 246 octets per leaf; with every parent node filled in (about 70 octets more each) it is nearer 315. 4 MiB is then about 13,000 to 17,000 leaves. Each device of a member is a leaf, so at three devices per member a room tops out at roughly 4,000 to 5,500 members, and fewer with did:webvh credentials, whose leaves carry the user's DID log. The hub refuses an add whose Welcome or GroupInfo could not reach the new members (`welcome_too_large` in its log). Mark's decision of 2026-11-21 keeps the 4 MiB cap; the gap in the drafts is noted for the working group in bead mimid-3hoq.
 
 ## The user's side: `mimid-agent` and `mimid-irc`
 

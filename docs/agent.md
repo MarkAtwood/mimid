@@ -1,18 +1,12 @@
 # Running mimid-agent
 
-`mimid-agent` runs for one user on one device. It holds the user's MLS keys, talks to the user's mimid server, and serves the user's rooms in plaintext: as a JMAP Chat endpoint (on by default, loopback for plain HTTP and any address with `listen_tls`) and as an IRC server (off by default, loopback by default but any address if you say so). A standard JMAP Chat client or a stock IRC client connects to it. The server's operator guide is [operating.md](operating.md).
+`mimid-agent` runs on one device, for one user or for several users of the same provider ([Several users](#several-users)). It holds their MLS keys, talks to their mimid server, and serves their rooms in plaintext: as a JMAP Chat endpoint (on by default, loopback for plain HTTP and any address with `listen_tls`) and as an IRC server (off by default, loopback by default but any address if you say so). A standard JMAP Chat client or a stock IRC client connects to it.
+
+This is the user's guide: starting the agent, connecting clients, app passwords, rooms and the agent's configuration. [installing.md](installing.md) builds the binaries and sets up the server account and token; [operating.md](operating.md) is the provider's operator guide; [development.md](development.md) is for work on mimid itself.
 
 ## Before the first start
 
-The user needs an account and a bearer token on their mimid server. On the server host:
-
-```sh
-mimid admin server.toml add-user mimi://a.example/u/alice
-mimid admin server.toml token mimi://a.example/u/alice | jq -r .token > server-token
-chmod 600 server-token
-```
-
-`mimid admin ... token` prints a JSON object, `{"token": "..."}`. The agent's `token_file` must hold the bare token; whitespace around it is ignored.
+The user needs an account and a bearer token on their mimid server. [installing.md](installing.md#1-start-the-provider) shows the server operator's commands. The agent's `token_file` must hold the bare token, without the JSON around it; whitespace around it is ignored.
 
 ## Starting and stopping
 
@@ -57,9 +51,9 @@ With `[irc]` on, an IRC client also reloads the configuration file with `REHASH`
 
 The agent reads the file again and answers one notice per setting that changed, saying whether it is in use now or needs a restart, and then `382 Rehashing`. A file it cannot read or parse gets a notice and no `382`, and every setting in use stays as it was. The notices name settings and never their values.
 
-Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `unfranked_from`, `blob_quota_bytes`, `blob_quota_count`, `connections_per_user` and the tables `[server_tls]`, `[franking]`, `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[self_room]` and `[telemetry]`, each named as a whole.
+Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `allow_world_access_to_state`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `unfranked_from`, `blob_quota_bytes`, `blob_quota_count`, `connections_per_user` and the tables `[server_tls]`, `[franking]`, `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[self_room]`, `[frontend]` and `[telemetry]`, each named as a whole.
 
-`REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path, which the agent re-reads on its own schedule, and not a `[did_webvh]` log file, which it re-reads whenever the file changes. So a setting it does not name did not change.
+`REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path, which the agent re-reads on its own schedule, and not a `[did_webvh]` log file, which it re-reads whenever the file changes. A setting it names did change, and one it does not name did not, with one exception: `[provider]` is read only by the `users` commands, so it is not compared and a change to it is not reported.
 
 `RESTART` is refused with `481`. Restarting the agent is the job of whatever starts it.
 
@@ -82,7 +76,7 @@ The agent token is one credential among the agent's app passwords (see [App pass
 
 ## App passwords
 
-An app password is a secret the agent makes for one device or client: 16 lowercase letters shown in four groups of four, `kqzv-trwm-hpaf-dnye`. It is shown once and the agent keeps no copy. Every front end takes it wherever it takes the agent token. When typed, case, spaces and hyphens do not matter (`KQZV TRWM HPAF DNYE` works), except with SCRAM, which needs the form shown, hyphens included.
+An app password is a credential the agent makes for one user's device or client: the user's name, a dot, and 16 lowercase letters shown in four groups of four, `alice.kqzv-trwm-hpaf-dnye`. It is shown once and the agent keeps no copy. Give the whole form, `<name>.<secret>`, wherever a front end takes a credential: a value with no dot is read as the agent token and refused as an app password. Every front end takes it wherever it takes the agent token. In the secret part, case, spaces and hyphens do not matter (`alice.KQZV TRWM HPAF DNYE` works), except with SCRAM, which needs the form shown, hyphens included; the name must match exactly.
 
 Manage them with:
 
@@ -197,7 +191,7 @@ default = "learn"            # require | learn | allow
 mode = "allow"
 ```
 
-`require` discards such a message; `learn`, the default, shows it, unverified, until a message from that domain has carried a frank that verifies, and discards it after; `allow` shows it.. Every one is logged as `peer_deviation` (WARN, class `wrong`, or `downgrade` when the domain was seen franking), at most once a minute per domain with the count of those not logged, and counted as `mimid.peer_deviations` by kind and class. A message with half a frank is discarded in every mode. The domains seen franking are kept in the agent's database and survive a restart; `do peers` lists them with what each domain was seen doing, and `do peers forget <domain> [<kind>]` clears that (kind `franks` is the pin alone). The table holds at most 1024 domains; past that the least recently seen one without a pin is dropped.
+`require` discards such a message; `learn`, the default, shows it, unverified, until a message from that domain has carried a frank that verifies, and discards it after; `allow` shows it. Every one is logged as `peer_deviation` (WARN, class `wrong`, or `downgrade` when the domain was seen franking), at most once a minute per domain with the count of those not logged, and counted as `mimid.peer_deviations` by kind and class. A message with half a frank is discarded in every mode. The domains seen franking are kept in the agent's database and survive a restart; `do peers` lists them with what each domain was seen doing, and `do peers forget <domain> [<kind>]` clears that (kind `franks` is the pin alone). The table holds at most 1024 domains; past that the least recently seen one without a pin is dropped.
 
 `unfranked_from`, the list that did this before, is read for one release as `mode = "allow"` for each listed domain that `[franking.peers]` does not name, and the agent logs `franking_legacy_key` at start; move the domains to `[franking.peers]`. Both need a restart to change.
 
@@ -494,7 +488,7 @@ For the two loopback providers in [operating.md](operating.md#example-two-federa
 
 ## How clients connect
 
-- **JMAP Chat**: the Session is at `http://127.0.0.1:<port>/.well-known/jmap`, with `Authorization: Bearer <credential>` or `Authorization: Basic <base64(any-username:credential)>`, where the credential is the agent token or an app password. With Basic the username is ignored: the agent serves one user, so the secret alone picks the credential, and that is what a "username and password" client (Pidgin-shaped, purple-mimi) needs. A `401` offers `Basic` back only to a request that used it, so a browser that sent a bearer token is not given its own login box. The request's `Host` must be `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>`; any other gets `421`. This blocks DNS rebinding.
+- **JMAP Chat**: the Session is at `http://127.0.0.1:<port>/.well-known/jmap`, with `Authorization: Bearer <credential>` or `Authorization: Basic <base64(username:credential)>`, where the credential is the agent token or an app password. With Basic and an app password, the username must be empty or the password's user name (`alice` for `alice.kqzv-trwm-hpaf-dnye`); any other username is refused as a wrong password. Only the agent token ignores the username, since it names no user. That is what a "username and password" client (Pidgin-shaped, purple-mimi) needs: give the user's name and the full app password. A `401` offers `Basic` back only to a request that used it, so a browser that sent a bearer token is not given its own login box. The request's `Host` must be `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>`; any other gets `421`. This blocks DNS rebinding.
 - **JMAP Chat over TLS**, with `[jmap] listen_tls`: the Session is at `https://<name>:<port>/.well-known/jmap`, where `<name>` is a `[tls] names` entry. The Host check takes those names and the listener's own address at that port, and the loopback names too; anything else is `421`. Failed credentials are slowed per source address exactly as IRC's are (see `[irc]` below).
 - **JMAP Chat identity and trust**: the Session advertises `urn:ietf:params:jmap:chat:trust`, whose account capability carries `ownIdentity`. A client sees a ChatContact's `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified` and `devices`, and a Message's `senderDeviceId` and `senderTrust`, only in a request whose `using` names that capability; without it they are left out, and a `ChatContact/set` that names one is refused.
 - **JMAP Chat abuse reports**: `Message/reportAbuse` (draft-atwood-jmap-chat-00, bound to MIMI by draft-atwood-jmap-chat-mimi-00 §Reporting Abuse) takes `messageIds` (received Messages of one Chat and one sender, at most 16), `reason` (`spam`, `abuse`, or `base:detail`), an optional `note` and an optional `reasonCode` (0 to 255). The hub receives one AbuseReport whose note is the `reason`, a line feed and the `note`. The answer's `status` is `accepted`, `refused:notAllowed`, `refused:unverifiedMessage` or `refused`, the last with `hubStatus`, the HTTP status of the hub's answer, when the server gave it. Before this version the method took `reasonCode` alone and answered `responseCode`.
@@ -625,7 +619,9 @@ They can count your messages and see when they come. Set `webpush = false` to se
 
 ## Attachment links
 
-With `listen` set, the agent can hand a front end's client a link to one attachment: `http://<listen>/attachment/<blobId>/<expires>/<mac>/<name>`. With `[jmap] listen_tls` the links are its `https://<name>:<port>/attachment/...` instead, since a client on another device can reach only that listener. The link needs no credential: whoever holds it can fetch that file until it expires (an hour by default, a day at most) and while a message the agent keeps names the file. Treat a link like the file itself. A new `agent-token` file (delete it and restart) revokes every link. Design: docs/design/agent-frontends.md §7.30.
+With `listen` set, the agent can hand a front end's client a link to one attachment: `http://<listen>/attachment/<blobId>/<expires>/<mac>/<name>`. With `[jmap] listen_tls` the links are its `https://<name>:<port>/attachment/...` instead, since a client on another device can reach only that listener. The link needs no credential: whoever holds it can fetch that file until it expires, and while a message the agent keeps names the file. Treat a link like the file itself.
+
+The `link` service command makes one valid for 15 minutes (`LINK_LIFETIME` in `mimid-agent-store`). A front end on the [front-end protocol](#frontend) names its own lifetime in its `AttachmentLink` request, capped at one day (`MAX_LINK_LIFETIME`). The store's `DEFAULT_LINK_LIFETIME` is one hour for a library caller that chooses it; no agent command uses it today. A new `agent-token` file (delete it and restart) revokes every link. Design: docs/design/agent-frontends.md §7.30.
 
 ## Files
 
@@ -640,7 +636,7 @@ Everything is under `state_dir`:
 - `lock` (mode 0600, never deleted): while the agent runs it holds an exclusive lock on this file, so a second agent on the same directory (another `mimid-agent`, or purple-mimi pointed at it) refuses to start with "the state directory is in use by another agent" instead of corrupting the MLS state. Do not delete it while the agent runs.
 - `lock.remove` (mode 0600, never deleted): held the same way while `users remove` or `users enable` is under way, so that only one of them has a user's MLS state.
 
-The agent also refuses to start when `token_file` holds another user's token: the server's Session names the token's user, and it must be `user_uri`.
+The agent also refuses to start when `token_file` holds another user's token: the live stream's `ProviderHello` names the token's user in `userUri`, and it must be `user_uri` (decision mimid-1wgh.177). There is no server Session any more.
 
 A directory that holds files of an older layout (`state.json`, `mls.sqlite`, `chat.sqlite` or `agent.sqlite`) is refused; nothing is converted. A database of another schema version is refused too: one of the single-user layout (before the `users` table) is refused with an error naming the version it holds and the one the agent reads, and is left as it was; the agent needs a fresh state directory (docs/design/multi-user-agent.md §2.2).
 

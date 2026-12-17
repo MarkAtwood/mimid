@@ -535,8 +535,9 @@ same form beside a BasicCredential that still holds the MIMI URI: "the
 holder of npub X authorizes this leaf for `mimi://a.example/u/alice`".
 Members would pin the npub on first
 sight and flag a change, as mimid already does for did:webvh DIDs
-(README, "Known weaknesses"). Medium: 1,000 to 2,000 lines, a
-component in the private range.
+([docs/operating.md](../operating.md#known-weaknesses-and-gaps), "Known
+weaknesses"). Medium: 1,000 to 2,000 lines, a component in the private
+range.
 
 **Against did:webvh.** did:webvh's log has key rotation, pre-rotation
 and an audit trail, and a device can be revoked by the user. A Nostr
@@ -630,8 +631,9 @@ has one SSRF sentence for blob URIs (draft-atwood-jmap-chat-00, line
 **Gap.** Every Marmot leaf carries a signature by the user's own key
 over the leaf's MLS signature key (0x8009). In MIMI the provider
 vouches for its users' leaves, and a malicious provider can add a leaf
-for any of them (mimid README, "BasicCredential by default"). mimid's
-did:webvh credential closes this from first contact on. MIMI's
+for any of them ([docs/operating.md](../operating.md#deliberate-weaknesses),
+"BasicCredential by default"). mimid's did:webvh credential closes this from
+first contact on. MIMI's
 identity work (draft-barnes-mimi-identity-arch) lists the problem; no
 MIMI draft has a mechanism.
 
@@ -663,9 +665,9 @@ joiner.
 new device of the same account the history of a chat ("history
 bundles", kind 473, `features/account-sync.md`, `features/device-group.md`,
 both "Status: draft"). mimid's new device joins only rooms another
-device accepted, and sees only messages after it joins (README, "Known
-gaps"). The draft has `privateMetadata` (F6) for small shared state
-and nothing for history.
+device accepted, and sees only messages after it joins
+([docs/operating.md](../operating.md#known-gaps), "Known gaps"). The draft
+has `privateMetadata` (F6) for small shared state and nothing for history.
 
 **Proposed text.** None now. Copying history between a user's devices
 is a client matter that could ride on the self-group idea in Air and
