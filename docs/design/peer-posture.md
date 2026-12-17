@@ -349,7 +349,7 @@ mimid-1wgh.6.3, not an edit of it.
   required is how a room requires franking, and an unfranked message
   there is an error (#166) that receivers must discard (#169, open).
   §1 and §6 follow it; the default stays `learn` by Mark's choice made
-  knowing this. The 2026-12-09 peer's leaves listed `frank_aad` in both
+  knowing this, reaffirmed 2026-12-17 with #169 still open (checked then). The 2026-12-09 peer's leaves listed `frank_aad` in both
   `app_components` and `safe_aad` (mimid's hub refuses an Add of a leaf
   that misses a required component, decisions mimid-krmn.6,
   mimid-krmn.7, and erin's Add into haven-c3 was accepted at epoch 2),
