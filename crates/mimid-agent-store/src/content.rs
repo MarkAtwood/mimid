@@ -16,8 +16,10 @@
 //!   parser.
 //! - A received text past [`MAX_RECEIVED_TEXT_LEN`] is not kept at all,
 //!   so a front end can show only that it came and its size (decision
-//!   mimid-1wgh.381). The text is still held whole while it is decoded,
-//!   and in the agent's journal until the sync acknowledges it.
+//!   mimid-1wgh.381). agent-core enforces it where the message is
+//!   decoded, so only the size is held, in the message and in the
+//!   agent's journal until the sync acknowledges it (bead
+//!   mimid-hehk.308).
 
 use mimi_content::{MimiContent, NestedPart, Part};
 
@@ -40,12 +42,10 @@ pub const MAX_CALLS_PER_MESSAGE: usize = 4;
 pub const MAX_FILENAME_CHARS: usize = 255;
 
 /// The longest received text a message keeps, in octets of its UTF-8.
-/// A longer one is never cut: the message is kept without it, its size in
-/// [`crate::record::Message::withheld`], and the room gets one
-/// [`crate::record::NoticeKind::TextTooLong`]. mimi-content-10 sets no
-/// length; this bounds what one peer's message costs every recipient.
-/// INVENTED, NOT FROM SPEC; decision mimid-1wgh.381.
-pub const MAX_RECEIVED_TEXT_LEN: usize = 256 * 1024;
+/// Defined where agent-core decodes a message, which is where it is
+/// first enforced (bead mimid-hehk.308), and re-exported here for the
+/// store's record (decision mimid-1wgh.381).
+pub use mimid_agent_core::MAX_RECEIVED_TEXT_LEN;
 
 /// What a front end shows in place of a received text of `octets` octets
 /// that was past [`MAX_RECEIVED_TEXT_LEN`] and not kept: `[message too

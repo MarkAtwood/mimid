@@ -316,7 +316,9 @@
 //!   is shared through `mimi_protocol::components` (bead mimid-mxm5).
 //! - Received messages are returned, not stored: keeping the plaintext is
 //!   the caller's job (bead mimid-1wgh.13.12). So is keeping a message's
-//!   frank and `application_data` until the user reports it.
+//!   frank and `application_data` until the user reports it. A text past
+//!   [`MAX_RECEIVED_TEXT_LEN`] is the exception: its content is not kept
+//!   at all, so it cannot be reported exactly (bead mimid-hehk.308).
 //! - [`Agent::report_abuse`] reports messages of one sender, with this
 //!   user as `reportingUser` (no anonymous reports, no report without
 //!   messages). It does not check the franks again before sending.
@@ -369,8 +371,8 @@ pub use agent::FailPoint;
 pub use agent::{
     Agent, AgentConfig, ContentOptions, Declined, Device, DidWebvhApplied, Event, ForgottenDevice,
     HostOptions, IdentityAccepted, InviteDetails, KEY_PACKAGE_EXPIRY_MARGIN, LEAVE_COMMIT_STAGGER,
-    MAX_NOTE_LEN, MAX_REACTION_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, NotSent,
-    OutgoingAttachment, OwnRoomsJoined, PendingInvite, ReceivedMessage, ReportOutcome,
+    MAX_NOTE_LEN, MAX_REACTION_LEN, MAX_RECEIVED_TEXT_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN,
+    NotSent, OutgoingAttachment, OwnRoomsJoined, PendingInvite, ReceivedMessage, ReportOutcome,
     ReportedMessage, RoomInfo, Sent, UploadedAttachment,
 };
 pub use binding::SenderBinding;

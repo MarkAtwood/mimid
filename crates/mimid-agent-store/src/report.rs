@@ -10,6 +10,10 @@
 //!
 //! - The record is kept as hex of the TLS encoding; it is decoded only
 //!   when a report is sent, so a record damaged on disk is found then.
+//! - A message whose text was past
+//!   [`mimid_agent_core::MAX_RECEIVED_TEXT_LEN`] keeps nothing: its
+//!   content is not held whole, so it cannot be reported (bead
+//!   mimid-hehk.308).
 
 use serde::{Deserialize, Serialize};
 

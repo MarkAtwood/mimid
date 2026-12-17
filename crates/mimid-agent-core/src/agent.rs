@@ -180,6 +180,15 @@ const SELF_ROLE_NAME: &str = "self";
 /// The longest text sent as one message, in octets. INVENTED, NOT FROM
 /// SPEC.
 pub const MAX_TEXT_LEN: usize = 16 * 1024;
+/// The longest received text a message keeps, in octets of its UTF-8. A
+/// longer one is never cut: the message is kept without it, its size in
+/// [`ReceivedMessage::withheld`], and the room gets one notice. Enforced
+/// where a message is decoded, before the text is copied into a
+/// [`ReceivedMessage`] or its journal entry, and again where the store
+/// makes its record (decision mimid-1wgh.381; bead mimid-hehk.308).
+/// mimi-content-10 sets no length; this bounds what one peer's message
+/// costs every recipient. INVENTED, NOT FROM SPEC.
+pub const MAX_RECEIVED_TEXT_LEN: usize = 256 * 1024;
 const TEXT_PLAIN: &str = "text/plain;charset=utf-8";
 /// How long each member waits after the one before it to commit another
 /// member's pending proposals, a leave's or the hub's (bead
@@ -533,15 +542,27 @@ pub struct ReceivedMessage {
     /// gives the JMAP `senderMsgId` (draft-atwood-jmap-chat-mimi-00
     /// §Message Identifiers).
     pub accepted_at: u64,
-    /// The decoded content.
+    /// The decoded content. For a message whose text was past
+    /// [`MAX_RECEIVED_TEXT_LEN`], the text part is empty: its octets are
+    /// not kept ([`ReceivedMessage::withheld`]).
     pub content: MimiContent,
     /// The MLS `application_data` exactly as received: the content's
     /// encoding, which the `franking_tag` and the message ID cover. An
     /// abuse report carries these bytes (protocol-07 §5.9; decision
-    /// mimid-1wgh.6.66), never a re-encoding of `content`.
+    /// mimid-1wgh.6.66), never a re-encoding of `content`. Empty for a
+    /// message whose text was past [`MAX_RECEIVED_TEXT_LEN`], which is
+    /// not kept whole and so cannot be reported exactly.
     pub application_data: Vec<u8>,
-    /// The text, when the content is one `text/*` part.
+    /// The text, when the content is one `text/*` part. `None` when there
+    /// is no such part, or when it was past [`MAX_RECEIVED_TEXT_LEN`] and
+    /// not kept (then [`ReceivedMessage::withheld`] holds its size).
     pub text: Option<String>,
+    /// The size in octets of the text when it was past
+    /// [`MAX_RECEIVED_TEXT_LEN`], as a store keeps it in
+    /// `Message::withheld` (decision mimid-1wgh.381). The text itself is
+    /// not held: [`ReceivedMessage::text`] is `None`, the content's text
+    /// part is empty, and [`ReceivedMessage::application_data`] is empty.
+    pub withheld: Option<u64>,
     /// The hub's frank, verified (protocol-07 §5.4.1.3), or `None` for an
     /// unfranked message in a room that does not require franking.
     pub frank: Option<VerifiedFrank>,
@@ -686,6 +707,24 @@ fn top_level_parts(part: &NestedPart) -> impl Iterator<Item = &NestedPart> {
         _ => std::slice::from_ref(part),
     };
     parts.iter()
+}
+
+/// [`top_level_parts`] mutably.
+fn top_level_parts_mut(part: &mut NestedPart) -> &mut [NestedPart] {
+    let multi = matches!(
+        &part.part,
+        Part::Multi {
+            part_semantics: PartSemantics::ProcessAll,
+            ..
+        }
+    );
+    if multi {
+        if let Part::Multi { parts, .. } = &mut part.part {
+            return parts;
+        }
+        unreachable!("the part was just checked to be a MultiPart");
+    }
+    std::slice::from_mut(part)
 }
 
 /// A file to send with [`Agent::send_message`].
@@ -10749,7 +10788,7 @@ fn received(
     room: &str,
     accepted_at: u64,
 ) -> Result<ReceivedMessage, String> {
-    let content = MimiContent::decode(data).map_err(|e| format!("not mimi-content: {e}"))?;
+    let mut content = MimiContent::decode(data).map_err(|e| format!("not mimi-content: {e}"))?;
     if let Some(claimed) = &content.mimi_extensions.sender_uri
         && claimed != sender
     {
@@ -10767,21 +10806,38 @@ fn received(
     }
     let message_id = MessageId::compute(sender, room, data, &content.salt)
         .map_err(|e| format!("the message ID: {e}"))?;
+    // A text past the receive limit is never cut, and is not copied into
+    // the message, nor kept in the content, nor in application_data:
+    // only its size is (decision mimid-1wgh.381; bead mimid-hehk.308).
+    // The length is measured as `String::from_utf8_lossy` measures it,
+    // which is what the store's limit means, without making the string.
+    let withheld = received_text(&content.nested_part)
+        .map(utf8_lossy_len)
+        .filter(|&len| len > MAX_RECEIVED_TEXT_LEN)
+        .map(|len| len as u64);
+    if let Some(octets) = withheld {
+        if let Some(text) = received_text_mut(&mut content.nested_part) {
+            *text = Vec::new();
+        }
+        return Ok(ReceivedMessage {
+            room: room.to_owned(),
+            sender: sender.to_owned(),
+            message_id,
+            accepted_at,
+            content,
+            application_data: Vec::new(),
+            text: None,
+            withheld: Some(octets),
+            frank: None,
+            sender_key: Vec::new(),
+            sender_binding: None,
+        });
+    }
     // The one text part, or the first text part of a top-level processAll
     // MultiPart that is not an attachment (a message with attachments,
     // Agent::send_message) or a call (ReceivedMessage::session_parts).
-    let text = top_level_parts(&content.nested_part).find_map(|part| match &part.part {
-        Part::Single {
-            content_type,
-            content,
-        } if content_type.to_ascii_lowercase().starts_with("text/")
-            && part.disposition != Disposition::ATTACHMENT
-            && part.disposition != Disposition::SESSION =>
-        {
-            Some(String::from_utf8_lossy(content).into_owned())
-        }
-        _ => None,
-    });
+    let text = received_text(&content.nested_part)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
     Ok(ReceivedMessage {
         room: room.to_owned(),
         sender: sender.to_owned(),
@@ -10790,10 +10846,66 @@ fn received(
         content,
         application_data: data.to_vec(),
         text,
+        withheld: None,
         frank: None,
         sender_key: Vec::new(),
         sender_binding: None,
     })
+}
+
+/// The text a received message keeps: the one text part, or the first
+/// text part of a top-level `processAll` MultiPart, that is not an
+/// attachment or a call, as [`received`] selects it. Borrowed, so its
+/// length is checked before it is copied.
+fn received_text(part: &NestedPart) -> Option<&[u8]> {
+    top_level_parts(part).find_map(|part| match &part.part {
+        Part::Single {
+            content_type,
+            content,
+        } if content_type.to_ascii_lowercase().starts_with("text/")
+            && part.disposition != Disposition::ATTACHMENT
+            && part.disposition != Disposition::SESSION =>
+        {
+            Some(content.as_slice())
+        }
+        _ => None,
+    })
+}
+
+/// [`received_text`] mutably, to drop the octets of a text too long to
+/// keep.
+fn received_text_mut(part: &mut NestedPart) -> Option<&mut Vec<u8>> {
+    top_level_parts_mut(part)
+        .iter_mut()
+        .find_map(|part| match &mut part.part {
+            Part::Single {
+                content_type,
+                content,
+            } if content_type.to_ascii_lowercase().starts_with("text/")
+                && part.disposition != Disposition::ATTACHMENT
+                && part.disposition != Disposition::SESSION =>
+            {
+                Some(content)
+            }
+            _ => None,
+        })
+}
+
+/// The length `String::from_utf8_lossy(bytes)` would have, without making
+/// it: valid UTF-8 counts its octets, each invalid sequence the three of
+/// the U+FFFD that replaces it. `received` measures a text with the
+/// store's measure before it copies anything (bead mimid-hehk.308).
+fn utf8_lossy_len(bytes: &[u8]) -> usize {
+    let mut len = 0;
+    let mut rest = bytes;
+    while let Err(error) = std::str::from_utf8(rest) {
+        len += error.valid_up_to() + 3;
+        match error.error_len() {
+            Some(invalid) => rest = &rest[error.valid_up_to() + invalid..],
+            None => return len,
+        }
+    }
+    len + rest.len()
 }
 
 /// The TLS-encoded `MLSMessage`s of the proposal bundle of outbox entry
@@ -11777,6 +11889,41 @@ mod tests {
         .unwrap()
     }
 
+    /// A message of one `text/plain` part holding `text`, which need not
+    /// be valid UTF-8.
+    fn text_message(text: Vec<u8>) -> MimiContent {
+        MimiContent {
+            salt: [3; 16],
+            replaces: None,
+            topic_id: vec![],
+            expires: None,
+            in_reply_to: None,
+            mimi_extensions: Extensions {
+                sender_uri: Some("mimi://a.example/u/alice".to_owned()),
+                room_uri: Some("mimi://a.example/r/x".to_owned()),
+                other: BTreeMap::new(),
+            },
+            nested_part: NestedPart {
+                disposition: Disposition::RENDER,
+                language: String::new(),
+                part: Part::Single {
+                    content_type: TEXT_PLAIN.to_owned(),
+                    content: text,
+                },
+            },
+        }
+    }
+
+    fn decode_text_message(text: Vec<u8>) -> ReceivedMessage {
+        received(
+            &text_message(text).encode().unwrap(),
+            "mimi://a.example/u/alice",
+            "mimi://a.example/r/x",
+            0,
+        )
+        .unwrap()
+    }
+
     /// Oracle: mimi-content-10 §5.3 (the REACTION example is one reaction,
     /// U+2764), §5.7 (the UNLIKE example replaces the reaction: no new
     /// reaction), §5.2 (a reply is no reaction), Appendix B.2 (the
@@ -12056,6 +12203,146 @@ mod tests {
         )
         .unwrap_err();
         assert!(!wrong_room.contains("r/x"), "{wrong_room}");
+    }
+
+    /// Bead mimid-hehk.308: a text past the receive limit is measured
+    /// where `received` decodes it, and only its size is kept: no text,
+    /// no `application_data`, and the content's text part emptied. The
+    /// message ID still covers the bytes as received.
+    #[test]
+    fn an_oversized_received_text_is_withheld_before_it_is_copied() {
+        let text = vec![b'a'; MAX_RECEIVED_TEXT_LEN + 1];
+        let bytes = text_message(text).encode().unwrap();
+        let message = received(
+            &bytes,
+            "mimi://a.example/u/alice",
+            "mimi://a.example/r/x",
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            message.withheld,
+            Some(MAX_RECEIVED_TEXT_LEN as u64 + 1),
+            "the size is what the store stubs"
+        );
+        assert_eq!(message.text, None);
+        assert!(message.application_data.is_empty());
+        let Part::Single { content, .. } = &message.content.nested_part.part else {
+            panic!("the text part is still there: {:?}", message.content);
+        };
+        assert!(content.is_empty(), "the decoded copy is dropped too");
+        assert_eq!(
+            message.message_id,
+            MessageId::compute(
+                "mimi://a.example/u/alice",
+                "mimi://a.example/r/x",
+                &bytes,
+                &[3; 16]
+            )
+            .unwrap()
+        );
+    }
+
+    /// At the limit a text is kept whole, with the bytes as received;
+    /// the limit changes nothing below it.
+    #[test]
+    fn a_received_text_at_the_limit_is_unchanged() {
+        let text = "a".repeat(MAX_RECEIVED_TEXT_LEN);
+        let bytes = text_message(text.as_bytes().to_vec()).encode().unwrap();
+        let message = received(
+            &bytes,
+            "mimi://a.example/u/alice",
+            "mimi://a.example/r/x",
+            0,
+        )
+        .unwrap();
+        assert_eq!(message.withheld, None);
+        assert_eq!(message.text.as_deref(), Some(text.as_str()));
+        assert_eq!(message.application_data, bytes);
+        let Part::Single { content, .. } = &message.content.nested_part.part else {
+            panic!("the text part: {:?}", message.content);
+        };
+        assert_eq!(content, text.as_bytes());
+    }
+
+    /// The length is the store's measure, the octets of the text's
+    /// UTF-8 as `String::from_utf8_lossy` makes it, not the raw octets:
+    /// invalid UTF-8 that would grow past the limit on decoding is
+    /// withheld too.
+    #[test]
+    fn an_oversized_text_is_measured_as_lossy_utf8() {
+        let raw = vec![0xff; MAX_RECEIVED_TEXT_LEN / 3 + 1];
+        assert!(raw.len() < MAX_RECEIVED_TEXT_LEN);
+        let message = decode_text_message(raw);
+        assert_eq!(
+            message.withheld,
+            Some((MAX_RECEIVED_TEXT_LEN as u64 / 3 + 1) * 3)
+        );
+        assert_eq!(message.text, None);
+        assert!(message.application_data.is_empty());
+    }
+
+    /// `utf8_lossy_len` is exactly the length of the string
+    /// `String::from_utf8_lossy` would make (the store's measure), for
+    /// valid and invalid sequences.
+    #[test]
+    fn the_lossy_utf8_length_matches_the_standard_library() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"ascii",
+            "\u{e9}\u{20ac}\u{1f600}".as_bytes(),
+            b"\xff",
+            b"\xff\xff",
+            b"\xe2\x82",
+            b"\xe2\x82\xac",
+            b"\xf0\x9f\x98\x80",
+            b"\xed\xa0\x80",
+            b"\xc0\xaf",
+            b"\xf4\x90\x80\x80",
+            b"a\xffb\xe2\x82c",
+        ];
+        for case in cases {
+            assert_eq!(
+                utf8_lossy_len(case),
+                String::from_utf8_lossy(case).len(),
+                "{case:?}"
+            );
+        }
+        for first in 0..=u8::MAX {
+            for second in 0..=u8::MAX {
+                let case = [first, second];
+                assert_eq!(
+                    utf8_lossy_len(&case),
+                    String::from_utf8_lossy(&case).len(),
+                    "{case:?}"
+                );
+            }
+        }
+    }
+
+    /// The journal entry of a withheld text holds the content with its
+    /// text part emptied, and not the text or `application_data`, so the
+    /// journal does not keep what the message does not (bead
+    /// mimid-hehk.308). Replaying it gives the same withheld message.
+    #[test]
+    fn a_withheld_received_text_is_not_journaled() {
+        let message = decode_text_message(vec![b'a'; MAX_RECEIVED_TEXT_LEN + 1]);
+        let journaled = Journaled::of(Event::Message(Box::new(message.clone())));
+        let encoded = serde_json::to_string(&journaled).unwrap();
+        assert!(
+            encoded.len() < MAX_RECEIVED_TEXT_LEN,
+            "the entry holds no text: {} octets",
+            encoded.len()
+        );
+        assert!(!encoded.contains(&"a".repeat(1024)), "{encoded:.200}");
+        let Event::Message(replayed) = journaled.event() else {
+            panic!("a message comes back: {encoded:.200}");
+        };
+        assert_eq!(replayed.withheld, Some(MAX_RECEIVED_TEXT_LEN as u64 + 1));
+        assert_eq!(replayed.text, None);
+        assert!(replayed.application_data.is_empty());
+        assert_eq!(replayed.content, message.content);
+        assert_eq!(replayed.message_id, message.message_id);
     }
 }
 

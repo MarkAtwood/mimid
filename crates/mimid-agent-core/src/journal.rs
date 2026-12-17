@@ -79,6 +79,12 @@ pub(crate) enum Journaled {
         /// as an unknown binding.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_binding: Option<SenderBinding>,
+        /// [`ReceivedMessage::withheld`]: the size of a text that was
+        /// past the receive limit, whose octets were not journaled
+        /// (bead mimid-hehk.308). Absent for a message that keeps its
+        /// text, and in entries written before this field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        withheld: Option<u64>,
     },
     /// [`Event::Unsent`]; the message ID in hex.
     Unsent {
@@ -348,6 +354,7 @@ impl Journaled {
             frank,
             sender_key,
             sender_binding,
+            withheld,
             ..
         } = self
         else {
@@ -376,8 +383,16 @@ impl Journaled {
             message_id: MessageId(id),
             accepted_at: *accepted_at,
             content,
-            application_data,
+            // A withheld text's entry carries only the content with its
+            // text part emptied, not the bytes as received (bead
+            // mimid-hehk.308); there is nothing to report exactly.
+            application_data: if withheld.is_some() {
+                Vec::new()
+            } else {
+                application_data
+            },
             text: text.clone(),
+            withheld: *withheld,
             frank,
             sender_key: unhex(sender_key, "the sender key")?,
             sender_binding: sender_binding.clone(),
@@ -408,8 +423,21 @@ fn message_of(message: ReceivedMessage, own: bool) -> Result<Journaled, String> 
         sender: message.sender,
         message_id: hex::encode(message.message_id.0),
         accepted_at: message.accepted_at,
-        content: hex::encode(&message.application_data),
+        // A withheld text is not in application_data; the content with
+        // its text part emptied is what a replay needs (bead
+        // mimid-hehk.308). Otherwise the bytes as received, exactly.
+        content: if message.withheld.is_some() {
+            hex::encode(
+                message
+                    .content
+                    .encode()
+                    .map_err(|e| format!("the content: {e}"))?,
+            )
+        } else {
+            hex::encode(&message.application_data)
+        },
         text: message.text,
+        withheld: message.withheld,
         frank,
         own,
         sender_key: hex::encode(&message.sender_key),

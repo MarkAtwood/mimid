@@ -2000,16 +2000,21 @@ impl Store {
         let calls = calls_of(&received, report);
         // A text past the receive limit is never cut, and not copied into
         // the record: the record keeps its size and the room gets one
-        // notice (decision mimid-1wgh.381).
-        let withheld = received
-            .text
-            .as_ref()
-            .map(String::len)
-            .filter(|&len| len > crate::content::MAX_RECEIVED_TEXT_LEN)
-            .map(|len| len as u64);
+        // notice (decision mimid-1wgh.381). agent-core already leaves
+        // `withheld` set and the text unkept (bead mimid-hehk.308); the
+        // length check also catches an entry journaled before it.
+        let withheld = received.withheld.or_else(|| {
+            received
+                .text
+                .as_ref()
+                .map(String::len)
+                .filter(|&len| len > crate::content::MAX_RECEIVED_TEXT_LEN)
+                .map(|len| len as u64)
+        });
         let text = match &received.text {
             Some(_) if withheld.is_some() => String::new(),
             Some(text) => text.clone(),
+            None if withheld.is_some() => String::new(),
             None if !parts.is_empty() || !calls.is_empty() => String::new(),
             None => {
                 report.skipped.push(format!(
@@ -2313,6 +2318,14 @@ pub(crate) fn keep_reportable(
     report: &mut SyncReport,
 ) -> Option<KeptFrank> {
     use mimid_agent_core::frank::{encode_abusive_message, encode_unverified_message};
+    // A text past the receive limit is not kept whole, so a report
+    // cannot carry the content as received and its frank would not
+    // verify (bead mimid-hehk.308). The message is stored as a stub, and
+    // a report of it is `ActionError::NotReportable`, as for any message
+    // whose report was not kept.
+    if received.withheld.is_some() {
+        return None;
+    }
     let (encoded, unverified) = match received.reported_message() {
         ReportedMessage::Franked(message) => (encode_abusive_message(&message), false),
         ReportedMessage::Unfranked(message) => (encode_unverified_message(&message), true),

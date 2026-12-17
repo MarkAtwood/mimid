@@ -124,13 +124,18 @@ impl Store {
         }
         let content = &received.content;
         // An edit's text past the receive limit is never cut, and not
-        // copied, as a new message's (decision mimid-1wgh.381).
-        let withheld = received
-            .text
-            .as_ref()
-            .map(String::len)
-            .filter(|&len| len > crate::content::MAX_RECEIVED_TEXT_LEN)
-            .map(|len| len as u64);
+        // copied, as a new message's (decision mimid-1wgh.381). agent-core
+        // leaves `withheld` set and the text unkept (bead
+        // mimid-hehk.308); the length check also catches an entry
+        // journaled before it.
+        let withheld = received.withheld.or_else(|| {
+            received
+                .text
+                .as_ref()
+                .map(String::len)
+                .filter(|&len| len > crate::content::MAX_RECEIVED_TEXT_LEN)
+                .map(|len| len as u64)
+        });
         let replacement = match (&content.nested_part.part, &received.text) {
             (Part::Null, _) => Replacement::Retraction,
             (_, text) => {
@@ -144,6 +149,11 @@ impl Store {
                         };
                         Replacement::Edit(text, crate::content::body_type(content), attachments)
                     }
+                    None if withheld.is_some() => Replacement::Edit(
+                        String::new(),
+                        crate::content::body_type(content),
+                        attachments,
+                    ),
                     None if attachments > 0 => {
                         Replacement::Edit(String::new(), BodyType::Plain, attachments)
                     }

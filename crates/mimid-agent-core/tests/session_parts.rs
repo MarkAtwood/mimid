@@ -22,6 +22,7 @@ fn received(content: MimiContent) -> ReceivedMessage {
         application_data: content.encode().unwrap(),
         content,
         text: None,
+        withheld: None,
         frank: None,
         sender_key: Vec::new(),
         sender_binding: None,
