@@ -697,6 +697,9 @@ impl Daemon {
         logins
             .limiter()
             .set_pool(users.len(), config.connections_per_user);
+        // Each running user's contacts get fingerprint caches of their
+        // own (bead mimid-hehk.290).
+        mimid_agent_core::fingerprint::cache::set_running_users(users.len());
         // `[frontend] listen` and `listen_tls` (bead
         // mimid-wmdj.1.10). Config::check refuses a non-loopback listen
         // and listen_tls without [tls].
@@ -1557,11 +1560,13 @@ impl Roster {
     }
 
     /// Sizes the pool of connections not logged in to the users running
-    /// (docs/design/frontend-auth.md §7.1; bead mimid-hehk.294).
+    /// (docs/design/frontend-auth.md §7.1; bead mimid-hehk.294), and the
+    /// fingerprint caches to the users running (bead mimid-hehk.290).
     fn size_pool(&self, running: &[User]) {
         self.logins
             .limiter()
             .set_pool(running.len(), self.config.connections_per_user);
+        mimid_agent_core::fingerprint::cache::set_running_users(running.len());
     }
 
     /// Lets `user` go: no route reaches the user from now on; every

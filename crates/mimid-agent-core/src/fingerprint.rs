@@ -30,10 +30,15 @@
 //!
 //! Each half is a pure function of the octets it hashes, so
 //! [`user_half`] and [`device_fingerprint`] keep the halves they compute
-//! in one process-wide cache keyed by exactly those octets (version,
-//! `key`, normalized `id`), bounded by [`cache::CAPACITY`] entries and
-//! never invalidated (bead mimid-7n7n.25, decision mimid-1wgh.219).
-//! Every caller, the store, IRC and JMAP alike, shares it.
+//! in per-user caches keyed by exactly those octets (version, `key`,
+//! normalized `id`), selected by `id`, the user the half is over. Each
+//! is bounded by [`cache::PER_USER_CAPACITY`] entries and never
+//! invalidated (bead mimid-7n7n.25, decision mimid-1wgh.219). The
+//! process keeps caches for the running users' contacts, at most
+//! [`cache::max_cached_users`] for the users running, so each running
+//! user's contacts have caches of their own; filling one user's cache
+//! evicts only within it (bead mimid-hehk.290). Every caller, the store,
+//! IRC and JMAP alike, shares the users' caches.
 //! [`comparison_code`] only orders two halves and costs nothing.
 //!
 //! The fixtures are `tests/fixtures/fingerprint/`: a Python oracle that
@@ -46,9 +51,10 @@
 //! - The limits on the user URI ([`FingerprintError::EmptyUri`],
 //!   [`MAX_USER_URI_LEN`]) and on the key ([`MAX_SIGNATURE_KEY_LEN`]) are
 //!   mimid's; the draft sets none.
-//! - A half not in the cache costs [`ITERATIONS`] SHA-512 computations;
-//!   one in it costs a lock and a map lookup. [`cache`] has the cache's
-//!   own limitations.
+//! - A half not in its user's cache costs [`ITERATIONS`] SHA-512
+//!   computations; one in it costs two locks and map lookups: the user's
+//!   cache, then the entry in it. [`cache`] has the caches' own
+//!   limitations.
 
 use std::fmt;
 use std::sync::LazyLock;
@@ -59,10 +65,14 @@ use crate::uri::normalized_uri;
 
 pub mod cache;
 
-use cache::{HalfCache, Inputs};
+#[cfg(test)]
+use cache::HalfCache;
+use cache::Inputs;
 
-/// The process-wide cache [`cached_half`] reads and fills.
-static CACHE: LazyLock<HalfCache> = LazyLock::new(|| HalfCache::new(cache::CAPACITY));
+/// The users' caches [`cached_half`] reads and fills (bead
+/// mimid-hehk.290).
+static CACHE: LazyLock<cache::UserCaches> =
+    LazyLock::new(|| cache::UserCaches::new(cache::max_cached_users(1), cache::PER_USER_CAPACITY));
 
 /// SHA-512 rounds per half: Signal's value (libsignal fingerprint.rs
 /// `fingerprint_test_v1`; NumericFingerprintGenerator.java, "5200 > 112
@@ -300,7 +310,8 @@ pub fn client_id(signature_key: &[u8]) -> ClientId {
     ClientId(base32_lower(&digest[..CLIENT_ID_OCTETS]))
 }
 
-/// [`signal_half`] through [`CACHE`], keyed by exactly its arguments.
+/// [`signal_half`] through the cache of the user `id` names, keyed by
+/// exactly its arguments.
 fn cached_half(version: [u8; 2], key: &[u8], id: &[u8]) -> Half {
     CACHE.get_or_compute(Inputs::new(version, key, id), || {
         signal_half(version, key, id)
@@ -667,7 +678,7 @@ mod tests {
         COMPUTED.with(std::cell::Cell::get)
     }
 
-    /// Through the process-wide cache: the second computation of a half
+    /// Through the user's cache: the second computation of a half
     /// over the same inputs, and of a URI with the same normal form, is
     /// a hit. The URI is this test's own, so no other test fills its
     /// entry first.
@@ -703,11 +714,53 @@ mod tests {
         assert_eq!(first, signal_half(DEVICE_VERSION, &key, uri.as_bytes()));
     }
 
+    /// One user's activity fills only that user's cache: another user's
+    /// entries stay hits, and every result is the uncached computation's
+    /// (bead mimid-hehk.290).
+    #[test]
+    fn one_users_fill_does_not_evict_another_users_entries() {
+        let alice = "mimi://cache-isolation.example/u/alice";
+        let bob = "mimi://cache-isolation.example/u/bob";
+        let scid = vector("scid_a");
+        let ed = unhex("ed25519_key");
+        let bob_user = user_half(scid, bob).expect("half");
+        let bob_device = device_fingerprint(&ed, bob).expect("fp");
+        // One past Alice's bound: her oldest entry is evicted, Bob's are
+        // in another user's cache.
+        for n in 0..=cache::PER_USER_CAPACITY {
+            device_fingerprint(&n.to_be_bytes(), alice).expect("fp");
+        }
+        let after_fill = computed();
+        let user_again = user_half(scid, bob).expect("half");
+        let device_again = device_fingerprint(&ed, bob).expect("fp");
+        assert_eq!(computed(), after_fill, "bob's entries are still cached");
+        assert_eq!(user_again, bob_user);
+        assert_eq!(device_again, bob_device);
+        // A hit and an evicted entry both give the uncached result.
+        let bob_key = tls_encoded_key(&ed).expect("key");
+        assert_eq!(
+            bob_user,
+            signal_half(USER_VERSION, scid.as_bytes(), bob.as_bytes())
+        );
+        assert_eq!(
+            bob_device,
+            signal_half(DEVICE_VERSION, &bob_key, bob.as_bytes())
+        );
+        let after_bob = computed();
+        let first_alice = device_fingerprint(&0u64.to_be_bytes(), alice).expect("fp");
+        assert_eq!(computed(), after_bob + 1, "alice's oldest was evicted");
+        let alice_key = tls_encoded_key(&0u64.to_be_bytes()).expect("key");
+        assert_eq!(
+            first_alice,
+            signal_half(DEVICE_VERSION, &alice_key, alice.as_bytes())
+        );
+    }
+
     /// Each field of the key changed alone misses, and every result,
     /// hit or miss, is the uncached computation's, octet for octet.
     #[test]
     fn each_input_alone_misses_and_matches_uncached() {
-        let cache = HalfCache::new(cache::CAPACITY);
+        let cache = HalfCache::new(cache::PER_USER_CAPACITY);
         let scid = vector("scid_a").as_bytes();
         let other_scid = vector("scid_b").as_bytes();
         let uri = vector("uri_a").as_bytes();
@@ -738,32 +791,122 @@ mod tests {
         }
     }
 
-    /// The cache never holds more than [`cache::CAPACITY`] entries, and
+    /// The cache never holds more than [`cache::PER_USER_CAPACITY`] entries, and
     /// evicts the least recently used.
     #[test]
     fn cache_is_bounded_least_recently_used_first() {
-        let cache = HalfCache::new(cache::CAPACITY);
+        let cache = HalfCache::new(cache::PER_USER_CAPACITY);
         let half = Half(*b"000000000000000000000000000000");
         let inputs = |n: usize| Inputs::new(USER_VERSION, &n.to_be_bytes(), b"id");
-        for n in 0..cache::CAPACITY {
+        for n in 0..cache::PER_USER_CAPACITY {
             cache.get_or_compute(inputs(n), || half);
         }
-        assert_eq!(cache.len(), cache::CAPACITY);
+        assert_eq!(cache.len(), cache::PER_USER_CAPACITY);
         // Entry 0 used again, so entry 1 is now the least recently used.
         cache.get_or_compute(inputs(0), || unreachable!("cached"));
-        cache.get_or_compute(inputs(cache::CAPACITY), || half);
-        assert_eq!(cache.len(), cache::CAPACITY);
+        cache.get_or_compute(inputs(cache::PER_USER_CAPACITY), || half);
+        assert_eq!(cache.len(), cache::PER_USER_CAPACITY);
         assert!(cache.contains(&inputs(0)));
         assert!(!cache.contains(&inputs(1)));
         assert!(cache.contains(&inputs(2)));
-        assert!(cache.contains(&inputs(cache::CAPACITY)));
-        for n in cache::CAPACITY + 1..3 * cache::CAPACITY {
+        assert!(cache.contains(&inputs(cache::PER_USER_CAPACITY)));
+        for n in cache::PER_USER_CAPACITY + 1..3 * cache::PER_USER_CAPACITY {
             cache.get_or_compute(inputs(n), || half);
         }
-        assert_eq!(cache.len(), cache::CAPACITY);
+        assert_eq!(cache.len(), cache::PER_USER_CAPACITY);
         let empty = HalfCache::new(0);
         empty.get_or_compute(inputs(0), || half);
         assert_eq!(empty.len(), 0);
+    }
+
+    /// Each user's cache holds at most [`cache::PER_USER_CAPACITY`]
+    /// entries and evicts its own least recently used (bead
+    /// mimid-hehk.290).
+    #[test]
+    fn each_users_cache_is_bounded_least_recently_used_first() {
+        let caches = cache::UserCaches::new(cache::max_cached_users(1), cache::PER_USER_CAPACITY);
+        let half = Half(*b"000000000000000000000000000000");
+        let alice = b"mimi://a.example/u/alice";
+        let bob = b"mimi://b.example/u/bob";
+        let inputs = |n: usize| Inputs::new(USER_VERSION, &n.to_be_bytes(), alice);
+        let bob_inputs = |n: usize| Inputs::new(USER_VERSION, &n.to_be_bytes(), bob);
+        for n in 0..cache::PER_USER_CAPACITY {
+            caches.get_or_compute(inputs(n), || half);
+        }
+        assert_eq!(caches.user_len(alice), cache::PER_USER_CAPACITY);
+        // Entry 0 used again, so entry 1 is now the least recently used.
+        caches.get_or_compute(inputs(0), || unreachable!("cached"));
+        caches.get_or_compute(inputs(cache::PER_USER_CAPACITY), || half);
+        assert_eq!(caches.user_len(alice), cache::PER_USER_CAPACITY);
+        assert!(caches.user_contains(alice, &inputs(0)));
+        assert!(!caches.user_contains(alice, &inputs(1)));
+        assert!(caches.user_contains(alice, &inputs(2)));
+        assert!(caches.user_contains(alice, &inputs(cache::PER_USER_CAPACITY)));
+        // Bob's cache has a full capacity of its own beside Alice's.
+        for n in 0..cache::PER_USER_CAPACITY {
+            caches.get_or_compute(bob_inputs(n), || half);
+        }
+        assert_eq!(caches.user_len(bob), cache::PER_USER_CAPACITY);
+        assert_eq!(caches.user_len(alice), cache::PER_USER_CAPACITY);
+        assert!(caches.user_contains(alice, &inputs(0)));
+        assert!(caches.user_contains(bob, &bob_inputs(0)));
+    }
+
+    /// The process keeps at most [`cache::max_cached_users`] for the
+    /// running users, the least recently used user's dropped whole.
+    #[test]
+    fn the_users_caches_are_bounded_least_recently_used_first() {
+        let caches = cache::UserCaches::new(2, 4);
+        let half = Half(*b"000000000000000000000000000000");
+        let alice = b"mimi://a.example/u/alice".as_slice();
+        let bob = b"mimi://b.example/u/bob".as_slice();
+        let carol = b"mimi://c.example/u/carol".as_slice();
+        let inputs = |user: &[u8], n: usize| Inputs::new(USER_VERSION, &n.to_be_bytes(), user);
+        caches.get_or_compute(inputs(alice, 0), || half);
+        caches.get_or_compute(inputs(bob, 0), || half);
+        caches.get_or_compute(inputs(alice, 1), || half);
+        caches.get_or_compute(inputs(carol, 0), || half);
+        assert_eq!(caches.user_count(), 2);
+        assert!(caches.user_contains(alice, &inputs(alice, 0)));
+        assert!(caches.user_contains(alice, &inputs(alice, 1)));
+        assert!(!caches.user_contains(bob, &inputs(bob, 0)));
+        assert!(caches.user_contains(carol, &inputs(carol, 0)));
+    }
+
+    /// The user-cache bound is computed from the users running, and a
+    /// smaller one drops the least recently used users' caches at once
+    /// (bead mimid-hehk.290).
+    #[test]
+    fn the_users_cache_bound_follows_the_running_users() {
+        assert_eq!(
+            cache::max_cached_users(0),
+            cache::CACHED_USERS_PER_RUNNING_USER
+        );
+        assert_eq!(
+            cache::max_cached_users(1),
+            cache::CACHED_USERS_PER_RUNNING_USER
+        );
+        assert_eq!(
+            cache::max_cached_users(3),
+            3 * cache::CACHED_USERS_PER_RUNNING_USER
+        );
+        let caches = cache::UserCaches::new(2, 4);
+        let half = Half(*b"000000000000000000000000000000");
+        let alice = b"mimi://a.example/u/alice".as_slice();
+        let bob = b"mimi://b.example/u/bob".as_slice();
+        let inputs = |user: &[u8], n: usize| Inputs::new(USER_VERSION, &n.to_be_bytes(), user);
+        caches.get_or_compute(inputs(alice, 0), || half);
+        caches.get_or_compute(inputs(bob, 0), || half);
+        caches.get_or_compute(inputs(alice, 1), || half);
+        caches.set_max_users(1);
+        assert_eq!(caches.user_count(), 1);
+        assert!(caches.user_contains(alice, &inputs(alice, 0)));
+        assert!(caches.user_contains(alice, &inputs(alice, 1)));
+        assert!(!caches.user_contains(bob, &inputs(bob, 0)));
+        caches.set_max_users(0);
+        assert_eq!(caches.user_count(), 0);
+        caches.get_or_compute(inputs(alice, 2), || half);
+        assert_eq!(caches.user_count(), 0, "no user cache is kept at zero");
     }
 
     /// What a hit saves: `cargo test --release -p mimid-agent-core
