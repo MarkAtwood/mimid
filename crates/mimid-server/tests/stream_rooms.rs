@@ -34,7 +34,10 @@ use mimi_mls::{Identity, KeyPackageKind};
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADATA};
 use mimi_protocol::{FanoutEvent, FanoutMessage, IdentifierUri, RoomMetaData, Utf8String};
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
-use mimid_live::{AckResult, ChatEntry, ErrorMessage, code};
+use mimid_live::{
+    AckResult, ChatEntry, ClientHello, ClientMessage, ErrorMessage, OpKind, ProviderMessage,
+    Request, VERSION, code,
+};
 use mimid_server::admission::{Accounts, AdmissionLimits};
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
@@ -1180,4 +1183,172 @@ async fn add_carol(
         .await
         .unwrap();
     (carol, carol_group)
+}
+
+type RawSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn raw_send(socket: &mut RawSocket, message: &ClientMessage) {
+    use futures_util::SinkExt;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            message.encode().into(),
+        ))
+        .await
+        .unwrap();
+}
+
+/// The next message; the socket is the event.
+async fn raw_receive(socket: &mut RawSocket, kind: Option<OpKind>) -> Option<ProviderMessage> {
+    use futures_util::StreamExt;
+    loop {
+        match socket.next().await {
+            None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | Some(Err(_)) => {
+                return None;
+            }
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
+                return Some(ProviderMessage::decode(&bytes, |_| kind).unwrap());
+            }
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+fn raw_request(id: u64, op: Op) -> ClientMessage {
+    ClientMessage::Request(Request {
+        v: VERSION,
+        id,
+        op,
+        extra: Vec::new(),
+    })
+}
+
+/// A connection of Alice's, after the hello.
+async fn raw_open(f: &Fixture) -> RawSocket {
+    let (mut socket, _) = tokio_tungstenite::connect_async(live::url(&f.base))
+        .await
+        .unwrap();
+    raw_send(
+        &mut socket,
+        &ClientMessage::Hello(ClientHello {
+            versions: vec![VERSION],
+            token: f.token.expose_secret().to_owned(),
+            keepalive: None,
+            extra: Vec::new(),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        raw_receive(&mut socket, None).await,
+        Some(ProviderMessage::Hello(_))
+    ));
+    socket
+}
+
+/// A franked application message of `group` in `room`.
+fn send_op(group: &mut Member, alice: &Identity, room: &str, data: &[u8]) -> Op {
+    let tag = mimi_protocol::franking_tag(&[9; 16], data);
+    let message = group
+        .send(
+            alice,
+            data,
+            &[(mimi_protocol::component_id::FRANK_AAD, tag.to_vec())],
+        )
+        .unwrap();
+    Op::Send {
+        room: room.to_owned(),
+        message,
+        silent: None,
+    }
+}
+
+/// Bead mimid-hehk.236: with the room held so that 16 Sends wait in the
+/// hub, the connection holds 16 outstanding places and refuses the 17th
+/// `rateLimited`. Releasing the room answers all 16, and a refusal leaves
+/// no place behind: the same limit is reached again on the next round,
+/// and the request after the release is answered.
+#[tokio::test]
+async fn sixteen_sends_reach_the_outstanding_limit_and_refusals_do_not_leak() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id, mut group) = group_member(&f.hub, &alice, Spec::default());
+    assert!(matches!(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        Ok(AckResult::CreateRoom { .. })
+    ));
+    drop(live);
+    let mut socket = raw_open(&f).await;
+    let mut next_id = 1_u64;
+
+    for _round in 0..3 {
+        let mut sends = Vec::new();
+        for _ in 0..mimid_live::MAX_OUTSTANDING {
+            let id = next_id;
+            next_id += 1;
+            let data = format!("send {id}");
+            sends.push((id, send_op(&mut group, &alice, &room_id, data.as_bytes())));
+        }
+
+        let hold = f.hub.hold_room_for_test(&room_id).await.unwrap();
+        for (id, op) in &sends {
+            raw_send(&mut socket, &raw_request(*id, op.clone())).await;
+        }
+        // Barrier is handled in the connection's own loop, after the
+        // Sends: its answer proves all 16 have been read and hold their
+        // outstanding places, while their tasks wait for the room.
+        let barrier = next_id;
+        next_id += 1;
+        raw_send(&mut socket, &raw_request(barrier, Op::Barrier)).await;
+        match raw_receive(&mut socket, None).await {
+            Some(ProviderMessage::Error(error)) => {
+                assert_eq!(error.id, Some(barrier));
+                assert_eq!(error.code, code::INVALID_ARGUMENTS);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let refused = next_id;
+        next_id += 1;
+        let data = format!("send {refused}");
+        raw_send(
+            &mut socket,
+            &raw_request(
+                refused,
+                send_op(&mut group, &alice, &room_id, data.as_bytes()),
+            ),
+        )
+        .await;
+        match raw_receive(&mut socket, Some(OpKind::Send)).await {
+            Some(ProviderMessage::Error(error)) => {
+                assert_eq!(error.id, Some(refused));
+                assert_eq!(error.code, code::RATE_LIMITED);
+                // §5.1's outstanding-request refusal carries no
+                // retryAfter; the account limits' do.
+                assert_eq!(error.retry_after, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        drop(hold);
+        let mut answered = std::collections::BTreeSet::new();
+        while answered.len() < mimid_live::MAX_OUTSTANDING {
+            match raw_receive(&mut socket, Some(OpKind::Send)).await {
+                Some(ProviderMessage::Ack(ack)) => {
+                    assert!(answered.insert(ack.id), "duplicate answer to {}", ack.id);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let expected: std::collections::BTreeSet<u64> = sends.iter().map(|(id, _)| *id).collect();
+        assert_eq!(answered, expected);
+
+        let list = next_id;
+        next_id += 1;
+        raw_send(&mut socket, &raw_request(list, Op::ListChats)).await;
+        match raw_receive(&mut socket, Some(OpKind::ListChats)).await {
+            Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, list),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

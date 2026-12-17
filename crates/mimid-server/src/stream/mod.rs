@@ -409,6 +409,40 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bead mimid-hehk.236: an account may hold
+    /// [`MAX_CONCURRENT_UPLOAD`] uploads at once, the next one is refused,
+    /// and each place comes back when its guard drops, whether the upload
+    /// finished or failed. One account's full count does not touch
+    /// another's.
+    #[test]
+    fn upload_places_are_limited_per_account_and_come_back_when_guards_drop() {
+        let uploads = InFlight::with_limit(MAX_CONCURRENT_UPLOAD);
+        let mut alice = Vec::new();
+        for _ in 0..MAX_CONCURRENT_UPLOAD {
+            alice.push(uploads.admit("alice").expect("within the limit"));
+        }
+        assert!(uploads.admit("alice").is_none(), "at the limit");
+        assert!(uploads.admit("bob").is_some(), "another account");
+
+        drop(alice.pop());
+        assert!(
+            uploads.admit("alice").is_some(),
+            "a finished upload's guard released its place"
+        );
+
+        let failed = uploads.admit("alice").expect("one place free");
+        drop(failed);
+        assert!(
+            uploads.admit("alice").is_some(),
+            "a failed upload's guard released its place"
+        );
+    }
+}
+
 /// Tests only: where the requests of one connection have got to, so that
 /// a test can wait for the server's progress instead of a clock (bead
 /// mimid-hehk.54).

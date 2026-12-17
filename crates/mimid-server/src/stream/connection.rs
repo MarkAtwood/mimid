@@ -1716,6 +1716,10 @@ mod tests {
 
     impl Stack {
         async fn start() -> Self {
+            Self::start_with(StreamOptions::default()).await
+        }
+
+        async fn start_with(options: StreamOptions) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let domain = Domain::try_from("a.example".to_owned()).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1742,14 +1746,7 @@ mod tests {
             let account = store.create_account(&domain, ALICE, 1).await.unwrap();
             let token = store.issue_token(&account, 2).await.unwrap();
             store.create_account(&domain, BOB, 3).await.unwrap();
-            let state = super::super::state(
-                &base,
-                store.clone(),
-                hub,
-                follower,
-                StreamOptions::default(),
-            )
-            .unwrap();
+            let state = super::super::state(&base, store.clone(), hub, follower, options).unwrap();
             let app = super::super::routes(state.clone());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let url = format!(
@@ -2316,5 +2313,254 @@ mod tests {
                 .is_some_and(|detail| detail.contains("uploads")),
             "{error:?}"
         );
+    }
+
+    /// Bead mimid-hehk.236: a refusal at the outstanding limit must not
+    /// leave a place taken. The 17th request is refused, the 16 places it
+    /// did not take are still free once their guards drop, and the
+    /// connection can do it again.
+    #[test]
+    fn outstanding_refusals_do_not_accumulate() {
+        let outstanding = Outstanding::new();
+        for _ in 0..2 * MAX_OUTSTANDING {
+            let mut guards = Vec::new();
+            for _ in 0..MAX_OUTSTANDING {
+                guards.push(outstanding.claim().expect("within the limit"));
+            }
+            assert!(outstanding.claim().is_none(), "the limit is reached");
+            drop(guards);
+        }
+        assert!(
+            outstanding.claim().is_some(),
+            "no place leaked from a refusal"
+        );
+    }
+
+    /// Bead mimid-hehk.236: a request refused by the account's admission
+    /// queue goes out through `send_answer`, whose guard must release the
+    /// outstanding place too. With a queue that refuses everything, 20
+    /// refusals in a row still each carry the account queue's `retryAfter`;
+    /// a leaked place would turn them into the outstanding limit's
+    /// `rateLimited`, which has none, after 16.
+    #[tokio::test]
+    async fn account_queue_refusals_do_not_leak_outstanding_places() {
+        let admission = Arc::new(crate::admission::Accounts::new(
+            crate::admission::AdmissionLimits {
+                account_waiting: Some(0),
+                ..Default::default()
+            },
+        ));
+        let t = Stack::start_with(StreamOptions {
+            admission,
+            ..Default::default()
+        })
+        .await;
+        let mut socket = t.subscribe().await;
+        for id in 1..=20 {
+            send(&mut socket, &request(id, Op::ListChats)).await;
+            match receive(&mut socket, Some(OpKind::ListChats)).await {
+                Some(ProviderMessage::Error(error)) => {
+                    assert_eq!(error.id, Some(id));
+                    assert_eq!(error.code, code::RATE_LIMITED);
+                    assert!(
+                        error.retry_after.is_some(),
+                        "refusal {id} came from the outstanding limit, not the account queue"
+                    );
+                }
+                other => panic!("request {id}: unexpected {other:?}"),
+            }
+        }
+        // The connection still serves a request the account queue does not
+        // govern: Barrier is handled in the connection's own loop.
+        send(&mut socket, &request(21, Op::Barrier)).await;
+        match receive(&mut socket, Some(OpKind::Barrier)).await {
+            Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, 21),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Bead mimid-hehk.236: an Upload that fails after admission drops its
+    /// `MAX_CONCURRENT_UPLOAD` guard on the way out, so it does not hold a
+    /// place until the process restarts. A successful upload releases its
+    /// place too.
+    #[tokio::test]
+    async fn a_failed_upload_releases_its_concurrent_upload_place() {
+        let t = Stack::start().await;
+        let mut socket = t.subscribe().await;
+        let too_long = "a".repeat(crate::store::MAX_MEDIA_TYPE_LEN + 1);
+        send(
+            &mut socket,
+            &request(
+                2,
+                Op::Upload {
+                    data: vec![0; 8],
+                    media_type: Some(too_long),
+                },
+            ),
+        )
+        .await;
+        match receive(&mut socket, Some(OpKind::Upload)).await {
+            Some(ProviderMessage::Error(error)) => {
+                assert_eq!(error.id, Some(2));
+                assert_eq!(error.code, code::INVALID_ARGUMENTS);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let mut places = Vec::new();
+        for _ in 0..super::super::MAX_CONCURRENT_UPLOAD {
+            places.push(
+                t.state
+                    .0
+                    .uploads
+                    .admit(&t.account_id)
+                    .expect("the failed upload left a place taken"),
+            );
+        }
+        assert!(t.state.0.uploads.admit(&t.account_id).is_none());
+        drop(places);
+
+        send(
+            &mut socket,
+            &request(
+                3,
+                Op::Upload {
+                    data: b"hello".to_vec(),
+                    media_type: Some("text/plain".to_owned()),
+                },
+            ),
+        )
+        .await;
+        match receive(&mut socket, Some(OpKind::Upload)).await {
+            Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, 3),
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut places = Vec::new();
+        for _ in 0..super::super::MAX_CONCURRENT_UPLOAD {
+            places.push(
+                t.state
+                    .0
+                    .uploads
+                    .admit(&t.account_id)
+                    .expect("the finished upload left a place taken"),
+            );
+        }
+        assert!(t.state.0.uploads.admit(&t.account_id).is_none());
+    }
+
+    /// The next Pong, the answer to a Ping.
+    async fn pong<S: AsyncRead + AsyncWrite + Unpin>(
+        socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    ) {
+        loop {
+            match socket.next().await {
+                Some(Ok(WsMessage::Pong(_))) => return,
+                Some(Ok(WsMessage::Ping(_) | WsMessage::Frame(_))) => {}
+                other => panic!("expected a Pong, got {other:?}"),
+            }
+        }
+    }
+
+    /// Bead mimid-hehk.236: `HELLO_TIMEOUT` is one deadline for the whole
+    /// hello, not one per read. A client that answers the provider's
+    /// reads with Pings is still closed at it, and the close is at the
+    /// original deadline even when a Ping came just before.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_sends_only_pings_is_closed_at_the_whole_hello_deadline() {
+        tokio::time::resume();
+        let t = Stack::start().await;
+        tokio::time::pause();
+        let started = Instant::now();
+        let (client, provider) = tokio::io::duplex(4096);
+        let served = tokio::spawn(serve(t.state.clone(), provider));
+        let mut socket =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        socket
+            .send(WsMessage::Ping(Vec::new().into()))
+            .await
+            .unwrap();
+        pong(&mut socket).await;
+
+        // clock is the event: put a Ping one second before the one
+        // whole-hello deadline.
+        tokio::time::advance(HELLO_TIMEOUT - Duration::from_secs(1)).await;
+        socket
+            .send(WsMessage::Ping(Vec::new().into()))
+            .await
+            .unwrap();
+        pong(&mut socket).await;
+
+        // clock is the event: at the one whole-hello deadline the
+        // provider closes a client that sent only Pings.
+        let error = loop {
+            match socket.next().await {
+                Some(Ok(WsMessage::Binary(bytes))) => {
+                    break ProviderMessage::decode(&bytes, |_| None).unwrap();
+                }
+                Some(Ok(_)) => {}
+                other => panic!("no Error before the close: {other:?}"),
+            }
+        };
+        match error {
+            ProviderMessage::Error(error) => {
+                assert_eq!(error.id, None);
+                assert_eq!(error.code, code::BAD_MESSAGE);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            socket.next().await,
+            Some(Ok(WsMessage::Close(_))) | None
+        ));
+        served.await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            (HELLO_TIMEOUT..HELLO_TIMEOUT + Duration::from_secs(1)).contains(&elapsed),
+            "a Ping moved the deadline: {elapsed:?}"
+        );
+    }
+
+    /// Bead mimid-hehk.236: the one deadline leaves room for a complete
+    /// hello that arrives just before it.
+    #[tokio::test(start_paused = true)]
+    async fn a_complete_hello_just_before_the_deadline_is_accepted() {
+        tokio::time::resume();
+        let t = Stack::start().await;
+        tokio::time::pause();
+        let (client, provider) = tokio::io::duplex(4096);
+        let served = tokio::spawn(serve(t.state.clone(), provider));
+        let mut socket =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        // The server is in its hello loop, with the one deadline set from
+        // the paused clock, before the clock moves.
+        socket
+            .send(WsMessage::Ping(Vec::new().into()))
+            .await
+            .unwrap();
+        pong(&mut socket).await;
+
+        // clock is the event: put the complete hello one second before
+        // the one whole-hello deadline, then let the store's queries run
+        // in real time so the paused clock does not auto-advance their
+        // pool timeouts.
+        tokio::time::advance(HELLO_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::time::resume();
+        send(
+            &mut socket,
+            &ClientMessage::Hello(ClientHello {
+                versions: vec![VERSION],
+                token: t.token.clone(),
+                keepalive: None,
+                extra: Vec::new(),
+            }),
+        )
+        .await;
+        let answer = receive(&mut socket, None).await;
+        assert!(
+            matches!(answer, Some(ProviderMessage::Hello(_))),
+            "{answer:?}"
+        );
+        drop(socket);
+        served.await.unwrap();
     }
 }
