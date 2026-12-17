@@ -1450,7 +1450,11 @@ async fn a_call_room_is_not_a_chat() {
         .await;
     let chat_a = created["id"].as_str().unwrap().to_owned();
     bob.chat.agent().lock().await.allow(ALICE).await.unwrap();
-    bob.chat.sync().await.unwrap();
+    bob.sync_until(|r| {
+        let bob = &bob;
+        async move { (bob.get("Chat", None).await.len() == 1).then_some(r) }
+    })
+    .await;
     assert_eq!(bob.get("Chat", None).await.len(), 1, "the chat itself");
 
     // The call: a parent-dependent room of the chat, with bob in it.
