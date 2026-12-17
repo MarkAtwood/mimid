@@ -246,3 +246,85 @@ fn a_batch_reads_as_first_and_last_and_writes_back_the_same() {
         None
     );
 }
+
+/// Every proper prefix of every fixture and every single-octet
+/// replacement: no panic, and an accepted value's canonical encoding
+/// parses back to the same value.
+///
+/// A Structured Field is not a canonical encoding of its value: RFC 9651
+/// accepts `007`, spaces and parameters, `parse` ignores `last` (decision
+/// mimid-1wgh.363), and truncating `41` to `4` is a different valid
+/// sequence. So byte-identical re-encoding is required only of the
+/// writer's canonical form, which is what [`Sequences::field_value`]
+/// emits; requiring it of every accepted spelling would reject RFC
+/// 9651 itself. A panic or a canonical encoding that reads back as a
+/// different value is the failure this sweep looks for.
+#[test]
+fn generated_octets_do_not_panic_and_keep_the_parsed_value() {
+    fn check(candidate: &[u8], what: &str) {
+        let decoded = std::panic::catch_unwind(|| {
+            (
+                parse(candidate),
+                parse_sequences(candidate),
+                parse_lines([candidate]),
+                parse_lines_sequences([candidate]),
+            )
+        })
+        .unwrap_or_else(|_| panic!("{what}: parser panicked"));
+        let (one, sequences, lines, lines_sequences) = decoded;
+        // The one-line wrappers agree with the value parsers.
+        assert_eq!(lines, one.map(Some), "{what}: parse_lines");
+        assert_eq!(
+            lines_sequences,
+            sequences.map(Some),
+            "{what}: parse_lines_sequences"
+        );
+        if let Ok(sequence) = one {
+            let canonical = sequence.to_string();
+            assert_eq!(
+                parse(canonical.as_bytes()),
+                Ok(sequence),
+                "{what}: canonical integer reads back as another value"
+            );
+        }
+        if let Ok(sequences) = sequences {
+            let canonical = sequences
+                .field_value()
+                .unwrap_or_else(|| panic!("{what}: a parsed sequence has no field value"));
+            assert_eq!(
+                parse_sequences(canonical.as_bytes()),
+                Ok(sequences),
+                "{what}: canonical field value reads back as another value"
+            );
+            assert_eq!(
+                parse(canonical.as_bytes()),
+                Ok(sequences.first),
+                "{what}: canonical field value reads back as another first"
+            );
+        }
+    }
+
+    for (name, bytes) in [
+        ("one", &b"7"[..]),
+        ("batch", b"41;last=48"),
+        ("ignored parameter", b"5; chain=1; last=9"),
+        ("string parameter", b"7;note=\"hi\";last=9"),
+        ("byte sequence parameter", b"7;chain=:AQI=:;last=9"),
+        ("display string parameter", b"7;d=%\"%c3%a9\";last=9"),
+        ("token parameter", b"7;t=tok;last=9"),
+    ] {
+        for len in 0..bytes.len() {
+            check(&bytes[..len], &format!("{name}: truncated to {len}"));
+        }
+        for at in 0..bytes.len() {
+            for octet in 0..=u8::MAX {
+                let mut candidate = bytes.to_vec();
+                candidate[at] = octet;
+                check(
+                    &candidate,
+                    &format!("{name}: octet {at} set to {octet:#04x}"),
+                );
+            }
+        }
+    }
+}

@@ -653,3 +653,60 @@ fn a_frame_with_an_integer_key_is_refused() {
         mimid_live::DecodeError::Cbor(mimid_live::cbor::CborError::NonTextKey)
     );
 }
+
+/// Runs `check` on every proper prefix of `bytes` and on every
+/// single-octet replacement. Each call either sees a decode failure or
+/// checks the decoder's re-encoding, and a decode that panics fails the
+/// test with the mutation named.
+fn sweep(name: &str, bytes: &[u8], check: impl Fn(&[u8], &str)) {
+    for len in 0..bytes.len() {
+        check(&bytes[..len], &format!("{name}: truncated to {len}"));
+    }
+    for at in 0..bytes.len() {
+        for octet in 0..=u8::MAX {
+            let mut candidate = bytes.to_vec();
+            candidate[at] = octet;
+            check(
+                &candidate,
+                &format!("{name}: octet {at} set to {octet:#04x}"),
+            );
+        }
+    }
+}
+
+/// Map keys may arrive in any order (decision mimid-1wgh.76), so the
+/// oracle is not byte identity but that a decoded message re-encodes to
+/// bytes that decode back to the same message.
+#[test]
+fn generated_octets_keep_client_decode_encode_equal() {
+    let bytes = fixture("subscribe.hex");
+    let decoded = ClientMessage::decode(&bytes).expect("the fixture decodes");
+    assert_eq!(decoded.encode(), bytes, "the fixture re-encodes");
+    sweep("subscribe", &bytes, |candidate, what| {
+        let result = std::panic::catch_unwind(|| ClientMessage::decode(candidate))
+            .unwrap_or_else(|_| panic!("{what}: decoder panicked"));
+        if let Ok(message) = result {
+            let again = ClientMessage::decode(&message.encode())
+                .unwrap_or_else(|e| panic!("{what}: re-decoding the encoding fails: {e}"));
+            assert_eq!(again, message, "{what}: decode(encode(x)) != x");
+        }
+    });
+}
+
+#[test]
+fn generated_octets_keep_provider_decode_encode_equal() {
+    for name in ["provider-hello.hex", "position-unknown-member.hex"] {
+        let bytes = fixture(name);
+        let decoded = ProviderMessage::decode(&bytes, |_| None).expect("the fixture decodes");
+        assert_eq!(decoded.encode(), bytes, "{name}: the fixture re-encodes");
+        sweep(name, &bytes, |candidate, what| {
+            let result = std::panic::catch_unwind(|| ProviderMessage::decode(candidate, |_| None))
+                .unwrap_or_else(|_| panic!("{what}: decoder panicked"));
+            if let Ok(message) = result {
+                let again = ProviderMessage::decode(&message.encode(), |_| None)
+                    .unwrap_or_else(|e| panic!("{what}: re-decoding the encoding fails: {e}"));
+                assert_eq!(again, message, "{what}: decode(encode(x)) != x");
+            }
+        });
+    }
+}

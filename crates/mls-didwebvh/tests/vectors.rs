@@ -419,3 +419,63 @@ fn revocation_names_the_leaves_to_remove() {
     let after = vec![during[0]];
     rules::check_commit(&previous, &raised, &after).expect("v3 with d2 removed");
 }
+
+/// Runs `check` on every proper prefix of `bytes` and on every
+/// single-octet replacement, so a panic names the mutation that caused
+/// it.
+fn sweep_tls(name: &str, bytes: &[u8], check: impl Fn(&[u8], &str)) {
+    for len in 0..bytes.len() {
+        check(&bytes[..len], &format!("{name}: truncated to {len}"));
+    }
+    for at in 0..bytes.len() {
+        for octet in 0..=u8::MAX {
+            let mut candidate = bytes.to_vec();
+            candidate[at] = octet;
+            check(
+                &candidate,
+                &format!("{name}: octet {at} set to {octet:#04x}"),
+            );
+        }
+    }
+}
+
+/// Generated input for both users of the crate's TLS reader: the
+/// credential's two vectors and the heads record's nested vectors. An
+/// accepted value must re-encode to exactly the bytes it came from; the
+/// reader requires minimal lengths, so a second encoding is a finding.
+#[test]
+fn generated_octets_keep_tls_decodings_canonical() {
+    let credential =
+        DidWebvhCredential::new(vec![b'x'; 64], b"witness".to_vec()).expect("within the limits");
+    let bytes = credential.encode().expect("the credential encodes");
+    assert_eq!(
+        DidWebvhCredential::decode(&bytes).expect("the fixture decodes"),
+        credential
+    );
+    sweep_tls("credential", &bytes, |candidate, what| {
+        let result = std::panic::catch_unwind(|| DidWebvhCredential::decode(candidate))
+            .unwrap_or_else(|_| panic!("{what}: decoder panicked"));
+        if let Ok(decoded) = result {
+            let encoded = decoded
+                .encode()
+                .unwrap_or_else(|e| panic!("{what}: accepted value does not encode: {e}"));
+            assert_eq!(encoded, candidate, "{what}: re-encoding differs");
+        }
+    });
+
+    let vectors = vectors();
+    let value = &vectors["commits"][0]["resulting"];
+    let bytes = hex(str_of(value, "tls"));
+    let decoded = record(value);
+    assert_eq!(decoded.encode().expect("re-encode"), bytes);
+    sweep_tls("heads", &bytes, |candidate, what| {
+        let result = std::panic::catch_unwind(|| DidWebvhHeads::decode(candidate))
+            .unwrap_or_else(|_| panic!("{what}: decoder panicked"));
+        if let Ok(decoded) = result {
+            let encoded = decoded
+                .encode()
+                .unwrap_or_else(|e| panic!("{what}: accepted value does not encode: {e}"));
+            assert_eq!(encoded, candidate, "{what}: re-encoding differs");
+        }
+    });
+}

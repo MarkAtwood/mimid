@@ -1120,6 +1120,50 @@ fn invalid_utf8_is_rejected() {
     }
 }
 
+/// Truncates `bytes` at every octet and replaces every octet with every
+/// possible value. Each accepted result must encode to exactly the bytes it
+/// came from: a decoder that also accepts a non-deterministic encoding would
+/// re-encode to a different one. No decode may panic.
+fn sweep_encoding(name: &str, bytes: &[u8]) {
+    let check = |candidate: &[u8], what: &str| {
+        if let Ok(content) = MimiContent::decode(candidate) {
+            let encoded = content
+                .encode()
+                .unwrap_or_else(|e| panic!("{name}: {what}: accepted value does not encode: {e}"));
+            assert_eq!(encoded, candidate, "{name}: {what}: re-encoding differs");
+        }
+    };
+    // The fixture itself, in the direction AGENTS.md fixes.
+    let content = MimiContent::decode(bytes).unwrap_or_else(|e| panic!("{name}: decode: {e}"));
+    assert_eq!(content.encode().expect("re-encode"), bytes, "{name}");
+    for len in 0..bytes.len() {
+        check(&bytes[..len], &format!("truncated to {len}"));
+    }
+    for at in 0..bytes.len() {
+        for octet in 0..=u8::MAX {
+            let mut candidate = bytes.to_vec();
+            candidate[at] = octet;
+            check(&candidate, &format!("octet {at} set to {octet:#04x}"));
+        }
+    }
+}
+
+/// Generated input, not chosen examples: one fixture of each part kind and
+/// behavior, every truncation and every single-octet replacement.
+#[test]
+fn generated_octets_do_not_panic_and_accepted_encodings_are_canonical() {
+    for name in [
+        "delete",       // NullPart, replaces, inReplyTo
+        "expiring",     // Expiration
+        "attachment",   // ExternalPart
+        "multipart-1",  // MultiPart
+        "multipart-3",  // deepest MultiPart
+        "conferencing", // topicId, an empty ExternalPart
+    ] {
+        sweep_encoding(name, &fixture(name));
+    }
+}
+
 // Unknown extension keys (mimid-1wgh.2.4).
 
 /// §4.3 allows these keys, so they are kept with their values. Key 0 is

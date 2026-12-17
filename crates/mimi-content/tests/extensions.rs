@@ -725,3 +725,31 @@ fn encoder_rejects_out_of_range_keys() {
         );
     }
 }
+
+/// The T6 message's unknown extensions are exactly the bytes a decoder
+/// must preserve, so they are the fixture of the generated sweep too.
+#[test]
+fn generated_octets_of_the_extension_message_are_canonical() {
+    let bytes = hex(&t6_message_hex());
+    let check = |candidate: &[u8], what: &str| {
+        if let Ok(content) = MimiContent::decode(candidate) {
+            let encoded = content
+                .encode()
+                .unwrap_or_else(|e| panic!("{what}: accepted value does not encode: {e}"));
+            assert_eq!(encoded, candidate, "{what}: re-encoding differs");
+        }
+    };
+    let content = MimiContent::decode(&bytes).expect("decode T6 message");
+    assert_eq!(content, t6_message());
+    assert_eq!(content.encode().expect("re-encode"), bytes);
+    for len in 0..bytes.len() {
+        check(&bytes[..len], &format!("truncated to {len}"));
+    }
+    for at in 0..bytes.len() {
+        for octet in 0..=u8::MAX {
+            let mut candidate = bytes.clone();
+            candidate[at] = octet;
+            check(&candidate, &format!("octet {at} set to {octet:#04x}"));
+        }
+    }
+}

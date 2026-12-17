@@ -894,3 +894,140 @@ fn a_semiprivate_message_built_as_a_sender_reads_back() {
         .expect_err("keys that do not match the context hash must be refused");
     assert!(matches!(err, UnsealError::ContextHashMismatch), "{err:?}");
 }
+
+/// Runs `decode` on every proper prefix of `bytes` and every
+/// single-octet replacement. An accepted value must encode to exactly
+/// the bytes it came from, and neither decoding nor encoding may panic.
+fn sweep_tls<T>(
+    name: &str,
+    bytes: &[u8],
+    decode: impl Fn(&[u8]) -> Option<T>,
+    encode: impl Fn(&T) -> Vec<u8>,
+) {
+    let check = |candidate: &[u8], what: &str| {
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(candidate)))
+            .unwrap_or_else(|_| panic!("{what}: decoder panicked"));
+        if let Some(value) = decoded {
+            let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(&value)))
+                .unwrap_or_else(|_| panic!("{what}: encoder panicked"));
+            assert_eq!(encoded, candidate, "{what}: re-encoding differs");
+        }
+    };
+    let baseline = decode(bytes).unwrap_or_else(|| panic!("{name}: the fixture decodes"));
+    assert_eq!(encode(&baseline), bytes, "{name}: the fixture re-encodes");
+    for len in 0..bytes.len() {
+        check(&bytes[..len], &format!("{name}: truncated to {len}"));
+    }
+    for at in 0..bytes.len() {
+        for octet in 0..=u8::MAX {
+            let mut candidate = bytes.to_vec();
+            candidate[at] = octet;
+            check(
+                &candidate,
+                &format!("{name}: octet {at} set to {octet:#04x}"),
+            );
+        }
+    }
+}
+
+/// Generated input for every decoder of this module: the frame, the
+/// decrypted content, the external-receiver types, and the context the
+/// HPKE seal covers. Each accepted value re-encodes to the exact bytes
+/// it came from, so a non-canonical encoding the codec accepts is a
+/// failure, not just a panic.
+#[test]
+fn generated_octets_keep_semiprivate_decodings_canonical() {
+    sweep_tls(
+        "SemiPrivateMessage",
+        &message_wire(0x02),
+        |bytes| SemiPrivateMessage::decode(bytes).ok(),
+        |message| message.tls_serialize_detached().expect("encodes"),
+    );
+
+    sweep_tls(
+        "SemiPrivateMessageContent",
+        REMOVE_PROPOSAL_CONTENT,
+        |bytes| {
+            let SemiPrivateMessageContent::Proposal { proposal, auth } =
+                SemiPrivateMessageContent::decode(bytes, ContentType::Proposal).ok()?
+            else {
+                return None;
+            };
+            let mut encoded = proposal.tls_serialize_detached().expect("encodes");
+            encoded.extend(auth.tls_serialize_detached().expect("encodes"));
+            if encoded.len() <= bytes.len() {
+                encoded.resize(bytes.len(), 0);
+            }
+            Some(encoded)
+        },
+        |encoded| encoded.clone(),
+    );
+
+    sweep_tls(
+        "KeyForExternalReceiver",
+        KEY_FOR_RECEIVER,
+        |bytes| KeyForExternalReceiver::tls_deserialize_exact(bytes).ok(),
+        |entry| entry.tls_serialize_detached().expect("encodes"),
+    );
+
+    sweep_tls(
+        "ExternalReceiver",
+        ONE_RECEIVER,
+        |bytes| ExternalReceiver::tls_deserialize_exact(bytes).ok(),
+        |receiver| receiver.tls_serialize_detached().expect("encodes"),
+    );
+
+    let mut list = vec![u8::try_from(ONE_RECEIVER.len()).expect("short")];
+    list.extend_from_slice(ONE_RECEIVER);
+    sweep_tls(
+        "ExternalReceivers",
+        &list,
+        |bytes| ExternalReceivers::decode(bytes).ok(),
+        |receivers| receivers.tls_serialize_detached().expect("encodes"),
+    );
+
+    let keys = PerMessageKeyAndNonces {
+        key: vec![0x11; 32].into(),
+        nonce: vec![0x22; 12].into(),
+        reuse_guard: [0xaa, 0xbb, 0xcc, 0xdd],
+        sender_leaf_index: 3,
+    };
+    let bytes = keys.tls_serialize_detached().expect("encodes");
+    sweep_tls(
+        "PerMessageKeyAndNonces",
+        &bytes,
+        |bytes| PerMessageKeyAndNonces::tls_deserialize_exact(bytes).ok(),
+        |keys| keys.tls_serialize_detached().expect("encodes"),
+    );
+
+    let context = SemiPrivateMessageContext {
+        group_id: b"gid".to_vec().into(),
+        epoch: 7,
+        partial_context_hash: vec![1, 2].into(),
+    };
+    let bytes = context.tls_serialize_detached().expect("encodes");
+    sweep_tls(
+        "SemiPrivateMessageContext",
+        &bytes,
+        |bytes| SemiPrivateMessageContext::tls_deserialize_exact(bytes).ok(),
+        |context| context.tls_serialize_detached().expect("encodes"),
+    );
+
+    let entry = KeyForExternalReceiver::tls_deserialize_exact(KEY_FOR_RECEIVER).expect("an entry");
+    let aad = mimi_mls::wire::SemiPrivateContentAAD {
+        group_id: b"gid".to_vec().into(),
+        epoch: 7,
+        content_type: ContentType::Proposal,
+        authenticated_data: vec![0xde, 0xad].into(),
+        partial_context_hash: vec![0xbe, 0xef].into(),
+        keys_for_external_receivers: vec![entry],
+        framed_content_tbs_hash: vec![1, 2].into(),
+    };
+    let bytes = aad.tls_serialize_detached().expect("encodes");
+    sweep_tls(
+        "SemiPrivateContentAAD",
+        &bytes,
+        |bytes| mimi_mls::wire::SemiPrivateContentAAD::tls_deserialize_exact(bytes).ok(),
+        |aad| aad.tls_serialize_detached().expect("encodes"),
+    );
+}
