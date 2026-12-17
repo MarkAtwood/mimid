@@ -180,7 +180,10 @@ pub(super) async fn upload_core(
             media_type,
             body,
             state.0.clock.now_ms(),
-            state.0.blob_quota,
+            // The configured quota, lowered to this account's share of
+            // the free disk space as the blob sweep last found it
+            // (bead mimid-hehk.306).
+            state.0.store.effective_blob_quota(state.0.blob_quota),
         )
         .await;
     let blob_id = match stored {
@@ -440,12 +443,16 @@ impl BlobSweeper {
 
     /// Deletes every blob whose file's mtime, its upload time, is
     /// `lifetime` or longer ago, and logs how many: one event per sweep,
-    /// never one per blob.
+    /// never one per blob. Rechecks each account's share of the free
+    /// disk space ([`crate::store::Store::recheck_blob_quota`]) before
+    /// and after, so the upload quota follows the space the deletions
+    /// and everything else on the filesystem leave.
     ///
     /// # Errors
     ///
     /// Returns the store's error, already logged; what was deleted before
-    /// it stays deleted, and the next sweep tries again.
+    /// it stays deleted, and the next sweep tries again. A failed
+    /// recheck is logged and leaves the previous share in force.
     pub async fn sweep(&self) -> Result<crate::store::ExpiredBlobs, crate::store::StoreError> {
         let lifetime_ms = u64::try_from(self.lifetime.as_millis()).unwrap_or(u64::MAX);
         // Uploaded at or before now - lifetime: expired. A lifetime longer
@@ -455,7 +462,12 @@ impl BlobSweeper {
             .now_ms()
             .checked_sub(lifetime_ms)
             .map_or(0, |oldest_kept| oldest_kept.saturating_add(1));
-        match self.store.expire_blobs(cutoff_ms).await {
+        // Before, so a long pass does not leave the configured cap in
+        // force meanwhile; after, so the space it frees counts at once.
+        self.recheck_quota().await;
+        let expired = self.store.expire_blobs(cutoff_ms).await;
+        self.recheck_quota().await;
+        match expired {
             Ok(expired) if expired.count > 0 => {
                 tracing::info!(
                     name: "blob_sweep",
@@ -496,6 +508,18 @@ impl BlobSweeper {
                 let _ = self.sweep().await;
             }
         })
+    }
+
+    /// Rechecks the accounts' share of the free space, logging a
+    /// failure: the previous share stays in force until the next one.
+    async fn recheck_quota(&self) {
+        if let Err(error) = self.store.recheck_blob_quota().await {
+            tracing::warn!(
+                name: "blob_quota_recheck_failed",
+                error = &error as &dyn std::error::Error,
+                "the blob byte quota keeps its previous share; the next sweep retries"
+            );
+        }
     }
 }
 

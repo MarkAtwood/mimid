@@ -33,6 +33,26 @@
 //! rows. The check that decides and the insert are one transaction on
 //! the single writer, so concurrent uploads cannot overshoot the quota.
 //!
+//! # The byte quota's share of the disk
+//!
+//! The configured `max_bytes` is a ceiling, not the whole story: each
+//! account may hold the smaller of it and its share of the free space
+//! on the filesystem holding the database (bead mimid-hehk.306). The
+//! share is the free octets `statvfs` reports as available to an
+//! unprivileged user (`f_bavail` blocks of `f_frsize`), divided by the
+//! number of accounts, with one as the divisor when there are none,
+//! so there is no division by zero. [`Store::recheck_blob_quota`] works it out and
+//! [`Store::effective_blob_quota`] applies it; the blob sweep
+//! ([`crate::stream::blobs::BlobSweeper`]) rechecks it
+//! before and after each expiry pass, so a filling disk lowers what
+//! every account may hold and a pass that frees blobs raises it. Uploads use the share from
+//! the last recheck, not a fresh `statvfs` per upload. INVENTED, NOT
+//! FROM SPEC.
+//!
+//! The count quota ([`BlobQuota::max_count`]) stays the configured one:
+//! free space says nothing about how many zero-octet blobs fit, and the
+//! byte quota is what stands between the accounts and a full disk.
+//!
 //! # Expiry
 //!
 //! Blobs expire (decision mimid-1wgh.67): the server cannot read the
@@ -59,6 +79,16 @@
 //!   `created_at` is kept but not consulted.
 //! - A file with no row, from a crash, holds disk space until it is a
 //!   lifetime old; it does not count against any quota.
+//! - The byte quota's share is of the free space on the filesystem
+//!   holding the database, which is where [`BLOBS_DIR`] is unless it
+//!   is mounted separately; a separate filesystem is not measured.
+//!   The share leaves no headroom: if every account fills its quota,
+//!   the blobs can take all the space that was free at the last
+//!   recheck, the database's and logs' needs included. Between
+//!   rechecks, up to [`crate::stream::blobs::BLOB_SWEEP_INTERVAL`], an
+//!   account may still reach the previous, higher share. A free-space
+//!   reading that fails counts as zero, so new uploads are refused
+//!   until the next recheck.
 //! - Each sweep lists the directory and looks up every row's file.
 //! - The directory's owner is not checked, only its mode; files already
 //!   in it are not checked at all.
@@ -72,6 +102,7 @@ use std::fs::DirBuilder;
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -87,8 +118,10 @@ pub const BLOBS_DIR: &str = "blobs";
 /// FROM SPEC (bead mimid-1wgh.14): RFC 8620 §2 leaves it to the server.
 pub const MAX_BLOB_LEN: usize = 16 * 1024 * 1024;
 
-/// The most octets of blobs one account may hold. INVENTED, NOT FROM
-/// SPEC (bead mimid-1wgh.14).
+/// The most octets of blobs one account may hold as configured.
+/// INVENTED, NOT FROM SPEC (bead mimid-1wgh.14). The effective ceiling
+/// is the smaller of this and the account's share of the free disk
+/// space ([`Store::effective_blob_quota`]; bead mimid-hehk.306).
 pub const MAX_ACCOUNT_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The most blobs one account may hold. INVENTED, NOT FROM SPEC (bead
@@ -169,6 +202,11 @@ impl std::fmt::Display for BlobId {
 pub struct MalformedBlobId;
 
 /// The limits an upload is checked against.
+///
+/// The live stream lowers `max_bytes` to the account's share of the
+/// free disk space when that is smaller
+/// ([`Store::effective_blob_quota`]); a [`Store::insert_blob`] called
+/// with a quota applies exactly that quota.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BlobQuota {
@@ -496,6 +534,59 @@ impl Store {
         .fetch_one(executor)
         .await?;
         Ok((exists > 0, from_sql_int(count)?, from_sql_int(total)?))
+    }
+
+    /// `configured` with its byte ceiling lowered to the share of the
+    /// free disk space one account had at the last
+    /// [`Store::recheck_blob_quota`]: the smaller of the configured
+    /// `max_bytes` and that share. `max_len` and `max_count` are the
+    /// configured ones. Before any recheck the share is `u64::MAX`, so
+    /// the configured ceiling is the whole quota.
+    #[must_use]
+    pub fn effective_blob_quota(&self, configured: BlobQuota) -> BlobQuota {
+        let share = self.blob_byte_share.load(Ordering::Relaxed);
+        BlobQuota::new(
+            configured.max_len,
+            configured.max_bytes.min(share),
+            configured.max_count,
+        )
+    }
+
+    /// Rechecks the share of the free disk space each account's blob
+    /// byte quota may be: the free octets the store's free-space source
+    /// reports, divided by the number of accounts, one when there are
+    /// none (so there is no division by zero). Returns the share and
+    /// stores it for [`Store::effective_blob_quota`].
+    ///
+    /// A free-space reading that fails counts as zero and logs
+    /// `blob_free_space_unknown`: the quota fails closed, so no account
+    /// adds blobs against a cap that cannot be worked out, until a
+    /// later recheck reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the account count cannot be read
+    /// and [`StoreError::OutOfRange`] if it is negative; the share then
+    /// stays as it was.
+    pub async fn recheck_blob_quota(&self) -> Result<u64, StoreError> {
+        let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM account")
+            .fetch_one(&self.reader)
+            .await?;
+        let accounts = from_sql_int(accounts)?.max(1);
+        let free = match self.free_space.read() {
+            Ok(free) => free,
+            Err(error) => {
+                tracing::warn!(
+                    name: "blob_free_space_unknown",
+                    error = &error as &dyn std::error::Error,
+                    "free space not read; no blob byte quota until the next recheck"
+                );
+                0
+            }
+        };
+        let share = free / accounts;
+        self.blob_byte_share.store(share, Ordering::Relaxed);
+        Ok(share)
     }
 
     /// Stores `bytes`, of media type `media_type`, as a new blob of

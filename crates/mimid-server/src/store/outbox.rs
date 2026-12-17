@@ -173,9 +173,11 @@ fn reaches(value: u64, cap: u64, percent: u8) -> bool {
 }
 
 /// Where the store learns how many octets are free for the outbox to
-/// grow into ([`Store::with_free_space`]): by default the space the
-/// filesystem holding the database has free for an unprivileged user,
-/// `statvfs`'s `f_bavail` blocks of `f_frsize` octets.
+/// grow into ([`Store::with_free_space`]) and for the accounts' blob
+/// quotas to be shares of (`super::blobs::Store::recheck_blob_quota`):
+/// by default the space the filesystem holding the database has free
+/// for an unprivileged user, `statvfs`'s `f_bavail` blocks of
+/// `f_frsize` octets.
 #[derive(Clone)]
 pub struct FreeSpace(Arc<dyn Fn() -> std::io::Result<u64> + Send + Sync>);
 
@@ -194,12 +196,21 @@ impl FreeSpace {
         })
     }
 
+    /// The free octets the source reports now.
+    ///
+    /// The outbox ([`FreeSpace::now`]) and the blob quota
+    /// ([`super::blobs::Store::recheck_blob_quota`]) each read it and
+    /// decide what a failure means.
+    pub(super) fn read(&self) -> std::io::Result<u64> {
+        (self.0)()
+    }
+
     /// The free octets now, or 0 if they cannot be read, so that a
     /// destination with rows queued is shed rather than allowed past a
     /// cap that cannot be worked out (fail closed); its fanout is still
     /// kept for catch-up.
     fn now(&self) -> u64 {
-        (self.0)().unwrap_or_else(|error| {
+        self.read().unwrap_or_else(|error| {
             tracing::warn!(
                 name: "outbox_free_space_unknown",
                 error = &error as &dyn std::error::Error,
@@ -521,10 +532,13 @@ impl Store {
         self
     }
 
-    /// This handle, learning the free space the outbox's cap is a share
-    /// of from `free_space` rather than from the filesystem holding the
-    /// database: for tests, which cannot set what a disk has free. Like
-    /// the limits, it belongs to the handle and its later clones.
+    /// This handle, learning the free space the outbox's cap and each
+    /// account's blob byte quota are shares of from `free_space` rather
+    /// than from the filesystem holding the database: for tests, which
+    /// cannot set what a disk has free. Like the limits, it belongs to
+    /// the handle and its later clones. The outbox reads it at each
+    /// check; the blob quota takes its new share at the next
+    /// [`Store::recheck_blob_quota`] (the blob sweep's).
     #[must_use]
     pub fn with_free_space(mut self, free_space: FreeSpace) -> Self {
         self.free_space = free_space;

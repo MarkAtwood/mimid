@@ -280,8 +280,12 @@ pub struct StreamOptions {
     /// expiry, [`blobs::BlobSweeper`]) and tokens with their last use.
     /// The system clock by default.
     pub clock: Arc<dyn Clock>,
-    /// The limits every upload is checked against;
-    /// [`BlobQuota::default`] by default.
+    /// The configured limits every upload is checked against;
+    /// [`BlobQuota::default`] by default. The live stream holds each
+    /// account to the smaller of `max_bytes` and its share of the free
+    /// disk space, as the blob sweep last rechecked it
+    /// ([`Store::effective_blob_quota`]; bead mimid-hehk.306);
+    /// `max_len` and `max_count` apply as configured.
     pub blob_quota: BlobQuota,
     /// How long, in seconds, a blob stays at the asset server after its
     /// upload, stated as `ProviderHello`'s `assetLifetime`. It states

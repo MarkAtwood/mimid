@@ -28,7 +28,8 @@ use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
 use mimid_server::hub::Clock;
 use mimid_server::store::{
-    BLOBS_DIR, BearerToken, BlobId, BlobQuota, ExpiredBlobs, MAX_BLOB_LEN, Store,
+    BLOBS_DIR, BearerToken, BlobId, BlobQuota, ExpiredBlobs, FreeSpace, MAX_ACCOUNT_BLOB_BYTES,
+    MAX_ACCOUNT_BLOBS, MAX_BLOB_LEN, Store,
 };
 use mimid_server::stream::blobs::BlobSweeper;
 use mimid_server::stream::{self, StreamOptions};
@@ -69,6 +70,9 @@ struct Fixture {
     store: Store,
     base: String,
     clock: Arc<ManualClock>,
+    /// The free octets the store's quota share is read from, so no
+    /// test depends on the host's disk (bead mimid-hehk.306).
+    free: Arc<AtomicU64>,
     alice_id: String,
     alice_token: BearerToken,
     bob_id: String,
@@ -80,10 +84,15 @@ async fn fixture() -> Fixture {
 }
 
 /// a.example's stream with `options`, its clock replaced by a manual one
-/// starting at 10 000 ms.
+/// starting at 10 000 ms, and a free-space source the test sets.
 async fn fixture_with(mut options: StreamOptions) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let store = store.with_free_space(FreeSpace::new({
+        let free = Arc::clone(&free);
+        move || Ok(free.load(Ordering::SeqCst))
+    }));
     let alice_id = store.create_account(&domain(), ALICE, 1).await.unwrap();
     let alice_token = store.issue_token(&alice_id, 2).await.unwrap();
     let bob_id = store.create_account(&domain(), BOB, 3).await.unwrap();
@@ -106,6 +115,7 @@ async fn fixture_with(mut options: StreamOptions) -> Fixture {
         store,
         base,
         clock,
+        free,
         alice_id,
         alice_token,
         bob_id,
@@ -339,6 +349,111 @@ async fn expiry_frees_a_full_account() {
     let (id, _, _) = upload(&mut alice, b"x".to_vec(), None).await.unwrap();
     assert_eq!(f.asset(&id).await.2, b"x");
     f.store.close().await;
+}
+
+/// Bead mimid-hehk.306: an account's byte quota is the configured
+/// ceiling lowered to its share of the free space, divided among the
+/// accounts, and the blob sweep rechecks the share. The configured
+/// ceiling wins when it is lower; the count quota is untouched.
+///
+/// Oracle: free-space figures the test injects, and the shares worked
+/// out by hand from them.
+#[tokio::test]
+async fn the_blob_byte_quota_is_the_accounts_share_of_the_free_space() {
+    let f = fixture().await;
+    let configured = BlobQuota::default();
+    // Before the first sweep the configured ceiling is the whole quota.
+    assert_eq!(
+        f.store.effective_blob_quota(configured).max_bytes,
+        MAX_ACCOUNT_BLOB_BYTES
+    );
+
+    // 512 MiB between two accounts: 256 MiB each, under the ceiling.
+    f.free.store(MAX_ACCOUNT_BLOB_BYTES, Ordering::SeqCst);
+    let sweeper = f.sweeper();
+    sweeper.sweep().await.unwrap();
+    let quota = f.store.effective_blob_quota(configured);
+    assert_eq!(quota.max_bytes, MAX_ACCOUNT_BLOB_BYTES / 2);
+    assert_eq!(quota.max_len, MAX_BLOB_LEN);
+    assert_eq!(quota.max_count, MAX_ACCOUNT_BLOBS);
+
+    // The disk fills: the next sweep lowers the share.
+    f.free.store(MAX_ACCOUNT_BLOB_BYTES / 4, Ordering::SeqCst);
+    sweeper.sweep().await.unwrap();
+    assert_eq!(
+        f.store.effective_blob_quota(configured).max_bytes,
+        MAX_ACCOUNT_BLOB_BYTES / 8
+    );
+
+    // The configured ceiling wins below the computed share.
+    f.free.store(4 * MAX_ACCOUNT_BLOB_BYTES, Ordering::SeqCst);
+    sweeper.sweep().await.unwrap();
+    assert_eq!(
+        f.store.effective_blob_quota(configured).max_bytes,
+        MAX_ACCOUNT_BLOB_BYTES
+    );
+    f.store.close().await;
+}
+
+/// Bead mimid-hehk.306: uploads are refused past the share, each
+/// account has its own, and a lower configured ceiling still wins.
+#[tokio::test]
+async fn an_upload_is_held_to_the_free_space_share() {
+    let mut options = StreamOptions::default();
+    options.blob_quota = BlobQuota::new(MAX_BLOB_LEN, 5_000, 100);
+    let configured = options.blob_quota;
+    let f = fixture_with(options).await;
+    // Two accounts, 6 000 octets free: 3 000 each.
+    f.free.store(6_000, Ordering::SeqCst);
+    let sweeper = f.sweeper();
+    sweeper.sweep().await.unwrap();
+    assert_eq!(f.store.effective_blob_quota(configured).max_bytes, 3_000);
+
+    let mut alice = f.alice().await;
+    upload(&mut alice, vec![0; 3_000], None).await.unwrap();
+    assert_eq!(
+        upload(&mut alice, vec![0; 1], None).await,
+        Err("overQuota".to_owned())
+    );
+    // Bob's quota is his own.
+    let mut bob = Live::open(&f.base, &f.bob_token.expose_secret()).await;
+    upload(&mut bob, vec![0; 3_000], None).await.unwrap();
+    assert_eq!(
+        upload(&mut bob, vec![0; 1], None).await,
+        Err("overQuota".to_owned())
+    );
+
+    // 12 000 between two is 6 000 each, but the configured 5 000 wins.
+    f.free.store(12_000, Ordering::SeqCst);
+    sweeper.sweep().await.unwrap();
+    assert_eq!(f.store.effective_blob_quota(configured).max_bytes, 5_000);
+    upload(&mut alice, vec![0; 2_000], None).await.unwrap();
+    assert_eq!(
+        upload(&mut alice, vec![0; 1], None).await,
+        Err("overQuota".to_owned())
+    );
+    f.store.close().await;
+}
+
+/// Bead mimid-hehk.306: no accounts means no division by zero, and a
+/// free-space reading that fails closes the byte quota (fail closed).
+#[tokio::test]
+async fn no_accounts_do_not_divide_the_free_space_by_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain())
+        .await
+        .unwrap();
+    let configured = BlobQuota::new(MAX_BLOB_LEN, 500, 7);
+    let store = store.with_free_space(FreeSpace::new(|| Ok(1_000)));
+    // The one divisor: no account, so the configured ceiling applies.
+    assert_eq!(store.recheck_blob_quota().await.unwrap(), 1_000);
+    assert_eq!(store.effective_blob_quota(configured), configured);
+
+    let store = store.with_free_space(FreeSpace::new(|| Err(std::io::Error::other("statvfs"))));
+    assert_eq!(store.recheck_blob_quota().await.unwrap(), 0);
+    let quota = store.effective_blob_quota(configured);
+    assert_eq!((quota.max_bytes, quota.max_count), (0, 7));
+    store.close().await;
 }
 
 #[tokio::test]

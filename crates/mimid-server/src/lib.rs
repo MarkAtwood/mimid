@@ -53,7 +53,11 @@
 //!   (mimi-content-10 §4.5; `mimid-agent-core`'s
 //!   `ProviderHandle::upload_attachment`). room-policy-04's
 //!   `asset_policy` is not
-//!   consulted ([`hub::assets`]).
+//!   consulted ([`hub::assets`]). Each account's blob byte quota is the
+//!   smaller of its configured ceiling (512 MiB by default) and its
+//!   share of the free disk space, free octets divided by the number of
+//!   accounts, which the blob sweep rechecks (bead mimid-hehk.306); the
+//!   count quota stays 4096.
 //! - The follower runs no MLS Observer: it checks decoding and envelope
 //!   consistency only (decision mimid-1wgh.7.2). Its other limitations are
 //!   listed in [`follower`].

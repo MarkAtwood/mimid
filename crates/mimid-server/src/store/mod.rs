@@ -50,6 +50,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use sqlx::SqlitePool;
@@ -167,6 +168,12 @@ pub struct Store {
     /// The free space each destination's outbox queue has a share of
     /// ([`Store::with_free_space`]; bead mimid-hehk.303).
     free_space: FreeSpace,
+    /// The free octets each account's blob byte quota was lowered to
+    /// at the last blob sweep ([`Store::recheck_blob_quota`]): the
+    /// configured ceiling, `u64::MAX`, until the first one. Every clone
+    /// shares it, so the sweep's recheck reaches the stream's uploads
+    /// without a `statvfs` per upload (bead mimid-hehk.306).
+    blob_byte_share: Arc<AtomicU64>,
     /// The writes of accepted messages and their delivery, grouped into
     /// shared transactions (`group`; bead mimid-1wgh.6.85).
     committer: group::Committer,
@@ -341,6 +348,7 @@ impl Store {
                     .filter(|dir| !dir.as_os_str().is_empty())
                     .unwrap_or(Path::new(".")),
             ),
+            blob_byte_share: Arc::new(AtomicU64::new(u64::MAX)),
         })
     }
 
