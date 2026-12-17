@@ -752,7 +752,7 @@ fn temporary_sibling(path: &Path) -> PathBuf {
 
 /// Syncs the directory holding `path`, so a rename is durable before the
 /// next step (a power cut, not only a process crash).
-fn sync_parent(path: &Path) -> Result<(), TlsError> {
+pub(crate) fn sync_parent(path: &Path) -> Result<(), TlsError> {
     let dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

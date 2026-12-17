@@ -45,7 +45,9 @@
 //! 1. The account. Its credentials live in [`ACCOUNT_FILE`] in the state
 //!    directory, mode 0600, so the same account is used at every start;
 //!    the first start registers one with the contact `[tls.acme] contact`
-//!    gives, if any.
+//!    gives, if any. A directory change uses the account for that
+//!    directory instead, in its own 0600 file keyed by the directory URL,
+//!    and never the old directory's account.
 //! 2. An order for the `[tls] names`, all of them in one certificate.
 //! 3. For each authorization, the DNS-01 challenge's value
 //!    (`KeyAuthorization::dns_value`), written by the configured method,
@@ -56,6 +58,10 @@
 //!    ([`CERT_FILE`], [`KEY_FILE`]) and used by every TLS listener. Both
 //!    go to temporary siblings first and are renamed key first, so an
 //!    interruption cannot leave a new certificate with the old key.
+//!    [`CERT_META_FILE`] records the names and directory and is written
+//!    after them; it is removed before the pair is replaced, so an
+//!    interrupted renewal leaves no sidecar and is ordered again rather
+//!    than trusting a new certificate under old names.
 //!
 //! Renewal is the certificate's own schedule: the agent asks again once
 //! the certificate is past [`RENEW_AFTER`] of its lifetime, which is Let's
@@ -63,7 +69,11 @@
 //! certificate's own, read from its leaf ([`crate::validity`]), so a
 //! short-lived profile renews on its own schedule; [`ASSUMED_LIFETIME`]
 //! against the file's age is only the fallback for a certificate whose
-//! dates cannot be read.
+//! dates cannot be read. A stored certificate is reused only while its
+//! sidecar names the configured names and directory: changing either
+//! makes a new order due at once, and a state directory made by an older
+//! agent has no sidecar, so its first start under this code orders once
+//! before settling back into that schedule (bead mimid-hehk.85).
 //!
 //! # Limitations
 //!
@@ -87,7 +97,24 @@
 //!   has not expired** (bead mimid-hehk.98): the agent serves it, says so
 //!   at WARN, and tries again on [`RETRY`]'s schedule. With no stored
 //!   certificate, or an expired one, the start is refused, as
-//!   frontend-auth.md §5.4 says.
+//!   frontend-auth.md §5.4 says. When the order was needed because the
+//!   names or directory changed, that fallback can still be a certificate
+//!   for the old ones; it lasts until an order succeeds (bead
+//!   mimid-hehk.85).
+//! - **Accounts are per exact directory URL.** An account made at one
+//!   directory is never offered to another. Changing the URL's spelling,
+//!   even only a trailing slash, is a different account. The account
+//!   file for the first directory stays [`ACCOUNT_FILE`], so an existing
+//!   file is reused when its own recorded directory matches; accounts
+//!   for other directories are named by a hash of the URL and kept when
+//!   the directory changes back. Nothing deletes them: trying several
+//!   authorities leaves one 0600 file for each.
+//! - **An interrupted renewal costs an extra order.** The sidecar is
+//!   removed before the pair is replaced, so a crash between the pair and
+//!   the sidecar leaves no sidecar; the next start orders again even if
+//!   the new pair is for the configured names and directory. That is the
+//!   price of never trusting a certificate whose provenance was not
+//!   recorded (bead mimid-hehk.85).
 //! - **The hook is trusted completely.** It runs as the agent, with the
 //!   record name and value as arguments, and its zero exit is taken as
 //!   proof the record is live. The agent does not look up the record to
@@ -118,11 +145,14 @@ use instant_acme::{
     RetryPolicy,
 };
 use mimid_agent_core::backoff::Backoff;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::tls::TlsError;
 
-/// The ACME account's credentials, mode 0600.
+/// The ACME account's credentials, mode 0600. This is the account of
+/// the first directory used, or of the configured directory when that
+/// is the one. Other directories have their own files, keyed by the
+/// directory URL.
 pub const ACCOUNT_FILE: &str = "acme-account.json";
 
 /// The certificate chain the authority issued.
@@ -130,6 +160,37 @@ pub const CERT_FILE: &str = "acme-cert.pem";
 
 /// Its private key, mode 0600.
 pub const KEY_FILE: &str = "acme-key.pem";
+
+/// What the certificate was ordered for, mode 0644: the `[tls] names` and
+/// the `[tls.acme] directory`. It is removed before the pair is replaced
+/// and written after it, so its absence means that the pair cannot be
+/// trusted to belong to the configured names and directory (bead
+/// mimid-hehk.85).
+pub const CERT_META_FILE: &str = "acme-cert.json";
+
+/// The account file used for `directory` when [`ACCOUNT_FILE`] holds an
+/// account made at another one. The exact directory URL is already in
+/// the credentials; the file name is keyed by it too, so a change of
+/// authority cannot accidentally reuse the old account (bead
+/// mimid-hehk.85).
+fn account_file_for(directory: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    format!(
+        "acme-account-{}.json",
+        hex::encode(Sha256::digest(directory.as_bytes()))
+    )
+}
+
+/// [`CERT_META_FILE`]'s contents. It holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CertificateRecord {
+    /// The `[tls] names`, in their configured order.
+    names: Vec<String>,
+    /// The `[tls.acme] directory`, exactly as configured.
+    directory: String,
+}
 
 /// How much of a certificate's life passes before a new one is asked for:
 /// two thirds, which is Let's Encrypt's advice (§5.2).
@@ -301,8 +362,9 @@ impl std::fmt::Debug for AcmeCertificate {
 }
 
 /// Loads the certificate for `names` from `state_dir`, asking the
-/// authority for a new one when there is none or it is past
-/// [`RENEW_AFTER`] of [`ASSUMED_LIFETIME`].
+/// authority for a new one when there is none, when it is past
+/// [`RENEW_AFTER`] of its lifetime, or when [`CERT_META_FILE`] does not
+/// name this exact set of names and this directory.
 ///
 /// # Errors
 ///
@@ -313,7 +375,10 @@ pub async fn ensure(
     state_dir: &Path,
     names: &[String],
 ) -> Result<AcmeCertificate, TlsError> {
-    ensure_using(state_dir, names, || order(setting, state_dir, names)).await
+    ensure_using(state_dir, names, &setting.directory, || {
+        order(setting, state_dir, names)
+    })
+    .await
 }
 
 /// [`ensure`], with the order itself supplied by `request`, so a test can
@@ -321,6 +386,7 @@ pub async fn ensure(
 async fn ensure_using<F, Fut>(
     state_dir: &Path,
     names: &[String],
+    directory: &str,
     request: F,
 ) -> Result<AcmeCertificate, TlsError>
 where
@@ -335,19 +401,74 @@ where
     install_provider();
     let chain = state_dir.join(CERT_FILE);
     let key = state_dir.join(KEY_FILE);
-    if !past_renewal(&chain)
+    let recorded = certificate_record(state_dir);
+    let current = recorded
+        .is_some_and(|record| record.names.as_slice() == names && record.directory == directory);
+    if current
+        && !past_renewal(&chain)
         && let Some(stored) = stored_pair(&chain, &key)
     {
         return Ok(stored);
     }
     let fresh = request().await?;
+    // The sidecar is the proof that the pair belongs to this
+    // configuration. Take it away before the pair is replaced, and do
+    // not put it back until both new files are durable: a crash in
+    // between leaves no proof, which makes one more order due rather
+    // than letting a new certificate pass as the old one (bead
+    // mimid-hehk.85).
+    remove_certificate_record(state_dir)?;
     crate::local_ca::write_pair(&key, &fresh.key_pem, &chain, &fresh.chain_pem)?;
+    write_certificate_record(state_dir, names, directory)?;
     tracing::info!(
         name: "agent_acme_certificate",
         names = %names.join(", "),
+        directory = %directory,
         "a certificate was issued by the ACME authority"
     );
     Ok(fresh)
+}
+
+/// The parsed [`CERT_META_FILE`], or `None` when it is missing or
+/// malformed. Both mean the same to [`ensure_using`]: no proof, so the
+/// certificate is ordered again.
+fn certificate_record(state_dir: &Path) -> Option<CertificateRecord> {
+    let bytes = std::fs::read(state_dir.join(CERT_META_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Removes the sidecar before a pair is replaced, syncing the directory
+/// so the removal is durable first. A missing sidecar is already the
+/// state a failed or interrupted write leaves.
+fn remove_certificate_record(state_dir: &Path) -> Result<(), TlsError> {
+    let path = state_dir.join(CERT_META_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => crate::local_ca::sync_parent(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(TlsError::Write { path, source }),
+    }
+}
+
+/// Writes the names and directory a new pair was made for, after the
+/// pair itself. The directory entry is synced too: a power cut must not
+/// leave the pair without the proof that goes with it.
+fn write_certificate_record(
+    state_dir: &Path,
+    names: &[String],
+    directory: &str,
+) -> Result<(), TlsError> {
+    let record = CertificateRecord {
+        names: names.to_vec(),
+        directory: directory.to_owned(),
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|error| {
+        TlsError::Acme(format!(
+            "the certificate's sidecar could not be written: {error}"
+        ))
+    })?;
+    let path = state_dir.join(CERT_META_FILE);
+    crate::local_ca::write_public(&path, &bytes)?;
+    crate::local_ca::sync_parent(&path)
 }
 
 /// The stored pair, if both files can be read and TLS can use them
@@ -524,10 +645,53 @@ fn install_provider() {
     });
 }
 
-/// The account from [`ACCOUNT_FILE`], or a new one registered and written
-/// there.
+/// One stored account and the directory instant-acme recorded in it.
+///
+/// `AccountCredentials` keeps its `directory` private, so it is read
+/// from the serialized form before the opaque value is deserialized.
+/// Version 0.8.5's `from_credentials` builds its client from that
+/// directory (or from the legacy `urls` when it is absent), and never
+/// from the directory the caller configured; using credentials for
+/// another directory would therefore send the order to the old
+/// authority (bead mimid-hehk.85).
+struct StoredAccount {
+    credentials: AccountCredentials,
+    directory: Option<String>,
+}
+
+fn read_account(path: &Path) -> Result<StoredAccount, TlsError> {
+    let text = read(path)?;
+    let malformed = |error: serde_json::Error| {
+        TlsError::Acme(format!(
+            "{} is not an ACME account: {error}. Delete it to register again.",
+            path.display()
+        ))
+    };
+    let json: serde_json::Value = serde_json::from_slice(&text).map_err(malformed)?;
+    let directory = json
+        .get("directory")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let credentials = serde_json::from_value(json).map_err(malformed)?;
+    Ok(StoredAccount {
+        credentials,
+        directory,
+    })
+}
+
+/// The account for `setting.directory` from the file that records that
+/// exact directory, or a new account registered there and written to
+/// that file.
+///
+/// [`ACCOUNT_FILE`] is where the first account goes. If a later
+/// directory differs, its account goes to [`account_file_for`] instead
+/// and the old file is left alone, so switching back finds the old
+/// account. The credentials' own directory is checked before they are
+/// used: instant-acme ignores the configured directory on
+/// `from_credentials` and follows the one in the credentials.
 async fn account(setting: &AcmeSetting, state_dir: &Path) -> Result<Account, TlsError> {
-    let path = state_dir.join(ACCOUNT_FILE);
+    let legacy = state_dir.join(ACCOUNT_FILE);
+    let keyed = state_dir.join(account_file_for(&setting.directory));
     let builder = || match &setting.root {
         Some(root) => Account::builder_with_root(root).map_err(|error| {
             failed(
@@ -537,19 +701,42 @@ async fn account(setting: &AcmeSetting, state_dir: &Path) -> Result<Account, Tls
         }),
         None => Account::builder().map_err(|error| failed("no HTTP client could be built", &error)),
     };
-    if path.exists() {
-        let text = read(&path)?;
-        let credentials: AccountCredentials = serde_json::from_slice(&text).map_err(|error| {
-            TlsError::Acme(format!(
-                "{} is not an ACME account: {error}. Delete it to register again.",
-                path.display()
-            ))
-        })?;
+
+    if keyed.exists() {
+        let stored = read_account(&keyed)?;
+        if stored.directory.as_deref() != Some(setting.directory.as_str()) {
+            return Err(TlsError::Acme(format!(
+                "{} is not an account for {}; move it aside to register again",
+                keyed.display(),
+                setting.directory
+            )));
+        }
         return builder()?
-            .from_credentials(credentials)
+            .from_credentials(stored.credentials)
             .await
             .map_err(|error| failed("the stored ACME account was refused", &error));
     }
+
+    if legacy.exists() {
+        let stored = read_account(&legacy)?;
+        if stored.directory.as_deref() == Some(setting.directory.as_str()) {
+            return builder()?
+                .from_credentials(stored.credentials)
+                .await
+                .map_err(|error| failed("the stored ACME account was refused", &error));
+        }
+        tracing::info!(
+            name: "agent_acme_account_other_directory",
+            directory = %setting.directory,
+            path = %legacy.display(),
+            "the stored ACME account belongs to another directory and is kept"
+        );
+    }
+
+    // Keep a legacy account that belongs to another directory; a fresh
+    // state has no legacy file, and its first account stays where it has
+    // always been.
+    let path = if legacy.exists() { keyed } else { legacy };
     let contact: Vec<&str> = setting.contact.as_deref().into_iter().collect();
     let (account, credentials) = builder()?
         .create(
@@ -567,10 +754,27 @@ async fn account(setting: &AcmeSetting, state_dir: &Path) -> Result<Account, Tls
         .map_err(|error| failed("no ACME account could be registered", &error))?;
     let written = serde_json::to_vec(&credentials)
         .map_err(|error| TlsError::Acme(format!("the account could not be written: {error}")))?;
+    // Fail closed if the library ever stops recording the directory in
+    // new credentials: the next start could not prove where this
+    // account belongs, and would have to refuse it anyway.
+    let recorded = serde_json::from_slice::<serde_json::Value>(&written)
+        .ok()
+        .and_then(|json| {
+            json.get("directory")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    if recorded.as_deref() != Some(setting.directory.as_str()) {
+        return Err(TlsError::Acme(format!(
+            "the ACME account for {} does not record its directory",
+            setting.directory
+        )));
+    }
     crate::local_ca::write_secret(&path, &written)?;
     tracing::info!(
         name: "agent_acme_account",
         directory = %setting.directory,
+        path = %path.display(),
         "an ACME account was registered"
     );
     Ok(account)
@@ -775,6 +979,17 @@ mod tests {
         vec!["mimid.example".to_owned()]
     }
 
+    fn test_directory() -> &'static str {
+        "https://acme.example/directory"
+    }
+
+    /// Records a pair as an order made for [`names`] and
+    /// [`test_directory`], the state the current code reuses.
+    fn record_current_pair(state_dir: &Path) {
+        write_certificate_record(state_dir, &names(), test_directory())
+            .expect("the certificate sidecar");
+    }
+
     /// Oracle: §5.2 rank 1 and §5.4: renewal at [`RENEW_AFTER`] of the
     /// certificate's **own** lifetime. Measured against
     /// [`ASSUMED_LIFETIME`] instead, a short-lived certificate would be
@@ -836,7 +1051,7 @@ mod tests {
         // notice.
         std::fs::write(dir.path().join(CERT_FILE), &new.chain_pem).unwrap();
         let asked = Cell::new(false);
-        let got = ensure_using(dir.path(), &names(), || {
+        let got = ensure_using(dir.path(), &names(), test_directory(), || {
             asked.set(true);
             std::future::ready(Ok(new.clone()))
         })
@@ -871,7 +1086,7 @@ mod tests {
         // before the certificate.
         std::fs::write(dir.path().join(KEY_FILE), &new.key_pem).unwrap();
         let asked = Cell::new(false);
-        let got = ensure_using(dir.path(), &names(), || {
+        let got = ensure_using(dir.path(), &names(), test_directory(), || {
             asked.set(true);
             std::future::ready(Ok(new.clone()))
         })
@@ -901,16 +1116,21 @@ mod tests {
         let old = pair(90, 20);
         let new = pair(90, 85);
         store_certificate_then_key(dir.path(), &old);
+        record_current_pair(dir.path());
         let cert_tmp = dir.path().join(format!("{CERT_FILE}.tmp"));
         std::fs::create_dir(&cert_tmp).unwrap();
         let asked = Cell::new(false);
-        let result = ensure_using(dir.path(), &names(), || {
+        let result = ensure_using(dir.path(), &names(), test_directory(), || {
             asked.set(true);
             std::future::ready(Ok(new.clone()))
         })
         .await;
         assert!(result.is_err(), "the blocked certificate write fails");
         assert!(asked.get(), "an order was made");
+        assert!(
+            !dir.path().join(CERT_META_FILE).exists(),
+            "the old pair's sidecar was invalidated before the write"
+        );
         assert_eq!(
             std::fs::read(dir.path().join(CERT_FILE)).unwrap(),
             old.chain_pem,
@@ -948,6 +1168,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stored = pair(90, 80);
         store_certificate_then_key(dir.path(), &stored);
+        record_current_pair(dir.path());
         let cert = dir.path().join(CERT_FILE);
         let key = dir.path().join(KEY_FILE);
         let before = (
@@ -955,7 +1176,7 @@ mod tests {
             std::fs::metadata(&key).unwrap().modified().unwrap(),
         );
         let asked = Cell::new(false);
-        let got = ensure_using(dir.path(), &names(), || {
+        let got = ensure_using(dir.path(), &names(), test_directory(), || {
             asked.set(true);
             std::future::ready(Ok(pair(90, 85)))
         })
@@ -1036,7 +1257,7 @@ mod tests {
                 }
             }
             let asked = Cell::new(false);
-            let got = ensure_using(dir.path(), &names(), || {
+            let got = ensure_using(dir.path(), &names(), test_directory(), || {
                 asked.set(true);
                 std::future::ready(Ok(new.clone()))
             })

@@ -182,6 +182,10 @@ where
         if path == "/finalize" {
             seen.finalized = true;
         }
+        if path == "/new-order" {
+            // A second order at the same authority starts pending again.
+            seen.finalized = false;
+        }
         if path == "/update" {
             seen.updates.push((text.clone(), body.clone()));
         }
@@ -348,6 +352,54 @@ fn setting(authority: &Authority, script: &std::path::Path) -> mimid_agent::acme
     }
 }
 
+fn orders(authority: &Authority) -> usize {
+    authority
+        .paths()
+        .iter()
+        .filter(|path| path.ends_with("/new-order"))
+        .count()
+}
+
+fn accounts(authority: &Authority) -> usize {
+    authority
+        .paths()
+        .iter()
+        .filter(|path| path.ends_with("/new-account"))
+        .count()
+}
+
+/// Every `acme-account*.json` in `state`, as (file name, the directory
+/// instant-acme stored in the credentials). The account file is read as
+/// JSON here because instant-acme keeps its `directory` field private.
+fn account_directories(state: &std::path::Path) -> Vec<(String, Option<String>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(state).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("acme-account") || !name.ends_with(".json") {
+            continue;
+        }
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+        found.push((
+            name,
+            json.get("directory")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        ));
+    }
+    found.sort();
+    found
+}
+
+/// Replaces the fake's deliberately mismatched fixture chain with a
+/// certificate for the key `ensure` kept, so the next `ensure` sees a
+/// pair it can reuse.
+fn keep_a_matching_certificate(state: &std::path::Path, got: &mimid_agent::acme::AcmeCertificate) {
+    let matching = certificate_for(&got.key_pem);
+    std::fs::write(state.join(mimid_agent::acme::CERT_FILE), matching).unwrap();
+}
+
 /// A fresh self-signed certificate for the key `key_pem` holds, so the
 /// fake authority's deliberately mismatched fixture chain can be
 /// replaced by a pair `ensure` is willing to reuse.
@@ -402,6 +454,7 @@ async fn an_order_registers_writes_the_record_and_keeps_the_certificate() {
         (mimid_agent::acme::CERT_FILE, 0o644),
         (mimid_agent::acme::KEY_FILE, 0o600),
         (mimid_agent::acme::ACCOUNT_FILE, 0o600),
+        (mimid_agent::acme::CERT_META_FILE, 0o644),
     ] {
         let meta = std::fs::metadata(state.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(meta.permissions().mode() & 0o777, mode, "{file}");
@@ -440,6 +493,142 @@ async fn an_order_registers_writes_the_record_and_keeps_the_certificate() {
         1,
         "the stored account was reused: {after:?}"
     );
+}
+
+/// Oracle: bead mimid-hehk.85: the certificate is for the configured
+/// names, so changing `[tls] names` orders another one at once rather
+/// than serving the old certificate until its renewal point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_names_force_a_new_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let authority = Authority::start().await;
+    let (script, _) = hook(dir.path());
+    let setting = setting(&authority, &script);
+
+    let first = mimid_agent::acme::ensure(&setting, &state, &["chat.example.org".to_owned()])
+        .await
+        .expect("the first order completes");
+    keep_a_matching_certificate(&state, &first);
+    assert_eq!(orders(&authority), 1);
+
+    let changed = vec!["chat.example.org".to_owned(), "new.example.org".to_owned()];
+    mimid_agent::acme::ensure(&setting, &state, &changed)
+        .await
+        .expect("the order for the new names completes");
+    assert_eq!(orders(&authority), 2, "the names change is noticed");
+
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state.join("acme-cert.json")).expect("the certificate's sidecar"),
+    )
+    .unwrap();
+    assert_eq!(metadata["names"], serde_json::json!(changed));
+    assert_eq!(metadata["directory"], authority.directory);
+}
+
+/// Oracle: bead mimid-hehk.85: the sidecar names the authority too. A
+/// change from staging to production orders at production, and the
+/// account from staging is not handed to instant-acme for it: its
+/// credentials carry their own directory, which `from_credentials`
+/// follows. The old account stays available for a switch back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_directory_orders_at_the_new_authority_with_its_own_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staging = Authority::start().await;
+    let production = Authority::start().await;
+    let (script, _) = hook(dir.path());
+    let names = vec!["chat.example.org".to_owned()];
+
+    let first = mimid_agent::acme::ensure(&setting(&staging, &script), &state, &names)
+        .await
+        .expect("the staging order completes");
+    keep_a_matching_certificate(&state, &first);
+    assert_eq!(orders(&staging), 1);
+    let old: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state.join(mimid_agent::acme::ACCOUNT_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(old["directory"], staging.directory);
+
+    let at_production = mimid_agent::acme::ensure(&setting(&production, &script), &state, &names)
+        .await
+        .expect("the production order completes");
+    assert_eq!(orders(&staging), 1, "nothing more was ordered at staging");
+    assert_eq!(orders(&production), 1, "the production authority was used");
+    assert_eq!(
+        accounts(&production),
+        1,
+        "a production account was registered, not the staging account reused"
+    );
+    let account_files = account_directories(&state);
+    assert!(
+        account_files
+            .iter()
+            .any(|(_, directory)| directory.as_deref() == Some(staging.directory.as_str())),
+        "the staging account is kept: {account_files:?}"
+    );
+    assert!(
+        account_files
+            .iter()
+            .any(|(_, directory)| directory.as_deref() == Some(production.directory.as_str())),
+        "the production account is separate: {account_files:?}"
+    );
+    for (name, _) in &account_files {
+        let meta = std::fs::metadata(state.join(name)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+    }
+
+    // Switching back finds the account that was made there the first
+    // time, rather than registering again or using production's.
+    keep_a_matching_certificate(&state, &at_production);
+    mimid_agent::acme::ensure(&setting(&staging, &script), &state, &names)
+        .await
+        .expect("the order back at staging completes");
+    assert_eq!(orders(&staging), 2, "staging was asked again");
+    assert_eq!(accounts(&staging), 1, "with the account it already had");
+    assert_eq!(orders(&production), 1, "and production was not touched");
+}
+
+/// Oracle: bead mimid-hehk.85, migrating a state directory written by an
+/// older agent. With no sidecar the certificate cannot be tied to the
+/// configured names or directory, so the first start orders once and
+/// writes one. The next start with the same inputs reuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_certificate_without_a_sidecar_is_ordered_once_then_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let authority = Authority::start().await;
+    let (script, _) = hook(dir.path());
+    let setting = setting(&authority, &script);
+    let names = vec!["chat.example.org".to_owned()];
+
+    let first = mimid_agent::acme::ensure(&setting, &state, &names)
+        .await
+        .expect("the first order completes");
+    keep_a_matching_certificate(&state, &first);
+    // The state an older agent leaves: the certificate and account, but
+    // nothing saying what they were made for.
+    std::fs::remove_file(state.join("acme-cert.json")).ok();
+
+    let second = mimid_agent::acme::ensure(&setting, &state, &names)
+        .await
+        .expect("the migration order completes");
+    assert_eq!(orders(&authority), 2, "an unproven certificate is replaced");
+    assert!(
+        state.join("acme-cert.json").exists(),
+        "and the sidecar made"
+    );
+    keep_a_matching_certificate(&state, &second);
+
+    let third = mimid_agent::acme::ensure(&setting, &state, &names)
+        .await
+        .expect("the stored certificate is reused");
+    assert_eq!(orders(&authority), 2, "unchanged inputs order nothing");
+    assert_eq!(third.key_pem, second.key_pem, "the same pair is served");
 }
 
 /// Oracle: §5.2 rank 1 and the `[tls.acme]` table: a hook that refuses

@@ -1200,6 +1200,18 @@ mod reload_tests {
         let issued = params.self_signed(&key).unwrap();
         std::fs::write(state_dir.join(crate::acme::CERT_FILE), issued.pem()).unwrap();
         std::fs::write(state_dir.join(crate::acme::KEY_FILE), key.serialize_pem()).unwrap();
+        // The sidecar an order made by the current code leaves. These
+        // tests are about renewal and fallback, not about the one-time
+        // order a state directory from an older agent needs.
+        std::fs::write(
+            state_dir.join(crate::acme::CERT_META_FILE),
+            serde_json::json!({
+                "names": ["mimid.test"],
+                "directory": "https://127.0.0.1:1/directory",
+            })
+            .to_string(),
+        )
+        .unwrap();
         SystemTime::from(params.not_after)
     }
 
