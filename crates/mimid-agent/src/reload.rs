@@ -70,10 +70,40 @@ impl Reloader {
         }
     }
 
-    /// The invite setting in use, for a user the daemon starts while it
-    /// runs (bead mimid-vc8m.7.2): a reload may have changed it.
+    /// The invite setting in use, for a store being built. This is only its
+    /// starting value: `Reloader::attach_store` applies the setting in use
+    /// again, under the same lock a reload holds, before the store is
+    /// visible to a reload.
     pub(crate) async fn invites(&self) -> crate::config::Invites {
         self.running.lock().await.invites
+    }
+
+    /// Adds a user's `store` to the set a reload updates, with the invite
+    /// policy in use when it becomes visible.
+    ///
+    /// The invariant is that no store is published with a policy a
+    /// completed reload has already replaced. `running` is held from the
+    /// read of the policy through the insertion into `stores`, and a
+    /// reload holds it from its read of the stores through the update of
+    /// every one of them and of the setting in use. A start therefore
+    /// either inserts before a reload, which then updates the new store,
+    /// or after it, and reads the value it left. A store being built may
+    /// have read an older value; this is where it is corrected, before
+    /// anything can use it.
+    ///
+    /// `running` is always taken before `stores`, here and in a reload. In
+    /// this method the store's policy lock is taken and released before
+    /// `stores`, and the `Roster` lock is never taken at all: a slow user
+    /// open or network wait does not hold a lock a reload needs.
+    pub(crate) async fn attach_store(&self, store: Arc<mimid_agent_store::Store>) {
+        let running = self.running.lock().await;
+        store.set_invite_policy(running.invites.into());
+        self.stores
+            .write()
+            // The vector is the whole state: a panic in `push` leaves it
+            // either unchanged or with the store, never half changed.
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(store);
     }
 }
 

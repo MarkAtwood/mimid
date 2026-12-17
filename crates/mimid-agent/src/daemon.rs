@@ -67,6 +67,30 @@ use crate::http::{self, CHANGE_BUFFER, Listener, stopped};
 use crate::token::{LocalToken, TokenError};
 use mimid_agent_store::links::AttachmentLinks;
 
+/// The barrier a test uses to stop a user's start between reading the
+/// invite policy and publishing its store, so a reload can run in that
+/// window (bead mimid-hehk.137).
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::Arc;
+
+    use tokio::sync::Barrier;
+
+    pub(super) struct BeforeStore {
+        pub(super) reached: Barrier,
+        pub(super) release: Barrier,
+    }
+
+    impl BeforeStore {
+        pub(super) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                reached: Barrier::new(2),
+                release: Barrier::new(2),
+            })
+        }
+    }
+}
+
 /// A started daemon: the agent is open, its KeyPackages published and the
 /// listeners bound. [`Daemon::serve`] runs it.
 pub struct Daemon {
@@ -190,6 +214,11 @@ pub(crate) struct Roster {
     /// cut short leaves this list wrong, so its callers run each on a
     /// task of its own (`users::to_the_end`; bead mimid-hehk.96).
     running: tokio::sync::Mutex<Vec<User>>,
+    /// A test's barrier between building a store with its initial invite
+    /// policy and attaching it, so a reload can be run in that window
+    /// (bead mimid-hehk.137).
+    #[cfg(test)]
+    before_store: tokio::sync::Mutex<Option<Arc<test_hooks::BeforeStore>>>,
 }
 
 /// The HTTP endpoint: its listener and what its routes share.
@@ -630,6 +659,8 @@ impl Daemon {
             sync_interval: config.sync_interval(),
             key_packages: config.key_packages,
             running: tokio::sync::Mutex::default(),
+            #[cfg(test)]
+            before_store: tokio::sync::Mutex::new(None),
         });
         let mut users = Vec::with_capacity(opened.len());
         for agent in opened {
@@ -1235,11 +1266,19 @@ impl Roster {
         let tenant: Tenant = agent.tenant().clone();
         let user_uri = agent.user().to_owned();
         let stream_wake = agent.stream_wake();
-        // A reload may have changed the setting since the start.
+        // A reload may have changed the setting since the start. This is
+        // only the store's initial value: `try_attach` applies the value
+        // in use again before publishing the store, under the reload's
+        // lock (bead mimid-hehk.137).
         let invites = match &self.reload {
             Some(reload) => reload.invites().await,
             None => config.invites,
         };
+        #[cfg(test)]
+        if let Some(barrier) = self.before_store.lock().await.clone() {
+            barrier.reached.wait().await;
+            barrier.release.wait().await;
+        }
         // The store first, the front ends over it (docs/design/
         // agent-frontends.md §3 step 6): the decrypted records, kept
         // across restarts (bead mimid-1wgh.13.12), with the attachments
@@ -1326,6 +1365,12 @@ impl Roster {
         attached
     }
 
+    /// The attach itself. The store is the last thing published: with a
+    /// configuration file, [`crate::reload::Reloader::attach_store`] does
+    /// it under the reload's lock, so a `REHASH` running concurrently
+    /// either updates the new store or is followed by an attach that uses
+    /// the policy it just applied. No store is left on the policy a
+    /// successful reload replaced (bead mimid-hehk.137).
     async fn try_attach(&self, user: &mut User) -> Result<(), StartError> {
         for listener in [&self.http, &self.https].into_iter().flatten() {
             listener.add(
@@ -1350,10 +1395,20 @@ impl Roster {
                 user.tasks.push(("IRC Web Push delivery", task));
             }
         }
-        self.stores
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::clone(&user.store));
+        // Publish the store and its invite policy as one step with
+        // respect to a reload: it either sees this store and updates it,
+        // or has already finished and `attach_store` reads the policy it
+        // left. The store's first value, read while it was built, is not
+        // enough (bead mimid-hehk.137).
+        let store = Arc::clone(&user.store);
+        match &self.reload {
+            Some(reload) => reload.attach_store(store).await,
+            None => self
+                .stores
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(store),
+        }
         if let Some(frontend) = &self.frontend {
             frontend.add_user(Arc::clone(&user.store), Arc::clone(&user.credentials));
         }
@@ -1980,6 +2035,8 @@ async fn forward_feed(
     }
 }
 
+#[cfg(test)]
+mod race_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

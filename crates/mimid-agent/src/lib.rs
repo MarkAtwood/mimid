@@ -295,6 +295,11 @@
 
 #![forbid(unsafe_code)]
 
+// The daemon's own tests share tests/common, which names the crate the
+// way an integration test does.
+#[cfg(test)]
+extern crate self as mimid_agent;
+
 pub mod acme;
 pub mod app_password;
 pub mod cli;
