@@ -1180,3 +1180,62 @@ fn a_malformed_base_is_refused() {
     assert_eq!(decode(&bytes).unwrap(), state);
     assert_eq!(decode(&bytes).unwrap().encode().unwrap(), bytes);
 }
+
+/// The frame decoders' sweep (mimid-frontend-ctest's hostile.rs), on the
+/// self-state fixtures: every octet of every `.cbor` fixture replaced by
+/// every value. The `.hex` files hold the same bytes, as the fixture
+/// tests above check. Nothing may panic, and whatever decodes must
+/// re-encode to the exact bytes that were decoded, so no non-canonical
+/// form is accepted (docs/design/self-room.md §10 Codec).
+#[test]
+fn every_single_octet_replacement_of_a_fixture_round_trips_or_is_refused() {
+    let dir = Path::new(FIXTURE_DIR);
+    let mut fixtures: Vec<_> = fs::read_dir(dir)
+        .expect("list fixture directory")
+        .map(|entry| entry.expect("read directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "cbor"))
+        .collect();
+    fixtures.sort();
+    assert!(!fixtures.is_empty(), "no self-state fixtures");
+
+    let mut accepted = 0usize;
+    let mut refused = 0usize;
+    for path in fixtures {
+        let name = path
+            .file_name()
+            .expect("fixture name")
+            .to_string_lossy()
+            .into_owned();
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
+        for at in 0..bytes.len() {
+            for value in 0..=u8::MAX {
+                let mut changed = bytes.clone();
+                changed[at] = value;
+                let outcome = std::panic::catch_unwind(|| SelfState::decode(&changed));
+                let state = match outcome {
+                    Ok(Ok(state)) => state,
+                    Ok(Err(_)) => {
+                        refused += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        panic!("{name}: decode panicked with octet {at} replaced by {value:#04x}")
+                    }
+                };
+                accepted += 1;
+                let encoded = state.encode().unwrap_or_else(|e| {
+                    panic!(
+                        "{name}: octet {at} replaced by {value:#04x} decoded, but encoding \
+                         failed: {e}"
+                    )
+                });
+                assert_eq!(
+                    encoded, changed,
+                    "{name}: octet {at} replaced by {value:#04x} decoded but re-encoded \
+                     differently"
+                );
+            }
+        }
+    }
+    eprintln!("self-state sweep: {accepted} accepted, {refused} refused");
+}

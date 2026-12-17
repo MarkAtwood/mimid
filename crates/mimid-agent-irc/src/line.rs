@@ -413,6 +413,71 @@ pub fn pack(items: &[String], room: usize, sep: char) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// A fixed-seed xorshift64, copied from
+    /// `mimid-agent-store/src/self_state/merge_tests.rs`: a failure
+    /// repeats, and names its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+
+        /// Up to `most` characters of `alphabet`.
+        fn text(&mut self, alphabet: &[char], most: u64) -> String {
+            let len = self.below(most + 1) as usize;
+            (0..len)
+                .map(|_| alphabet[self.below(alphabet.len() as u64) as usize])
+                .collect()
+        }
+    }
+
+    /// What a peer may put in a parameter or a tag value: CR, LF, NUL,
+    /// other controls, bidi, zero-width and one- to four-octet non-ASCII.
+    const PEER: &[char] = &[
+        'a', 'Z', '0', ' ', ':', ';', '\\', '@', '+', '#', '/', '*', '!', '~', '-', '.', ',', '\'',
+        '"', '?', '&', '=', '\r', '\n', '\0', '\u{1}', '\u{7}', '\u{8}', '\t', '\u{b}', '\u{c}',
+        '\u{1f}', '\u{7f}', '\u{202e}', '\u{202c}', '\u{2066}', '\u{2069}', '\u{200f}', '\u{200e}',
+        '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', 'é', '€', '😀', '中', 'ß', '𝄞',
+    ];
+
+    /// What a caller may put in a source, command or tag key: a token,
+    /// so no space, and no CR or LF (names.rs makes nicks and hosts that
+    /// way; commands and tag keys are fixed by their callers). Every
+    /// other octet class is still generated.
+    const TOKEN: &[char] = &[
+        'a', 'Z', '0', ':', ';', '\\', '@', '+', '#', '/', '*', '!', '~', '-', '.', ',', '\'', '"',
+        '?', '&', '=', '\0', '\u{1}', '\u{7}', '\u{8}', '\t', '\u{b}', '\u{c}', '\u{1f}', '\u{7f}',
+        '\u{202e}', '\u{202c}', '\u{2066}', '\u{2069}', '\u{200f}', '\u{200e}', '\u{200b}',
+        '\u{200c}', '\u{200d}', '\u{feff}', 'é', '€', '😀', '中', 'ß', '𝄞',
+    ];
+
+    /// [`TOKEN`] with CR and LF: what a caller that passes a peer's name
+    /// through unsanitized would put in a source, command or tag key.
+    const TOKEN_WITH_BREAKS: &[char] = &[
+        'a', 'Z', '0', ':', ';', '\\', '@', '+', '#', '/', '*', '!', '~', '-', '.', ',', '\'', '"',
+        '?', '&', '=', '\r', '\n', '\0', '\u{1}', '\u{7}', '\u{8}', '\t', '\u{b}', '\u{c}',
+        '\u{1f}', '\u{7f}', '\u{202e}', '\u{202c}', '\u{2066}', '\u{2069}', '\u{200f}', '\u{200e}',
+        '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}', 'é', '€', '😀', '中', 'ß', '𝄞',
+    ];
+
+    /// Mixed one-, two-, three- and four-octet characters, with a space
+    /// and a NUL.
+    const MIXED: &[char] = &[
+        'a', '\0', 'é', 'ß', '中', '\u{200b}', '€', '😀', '𝄞', ' ', ':',
+    ];
+
+    fn count_crlf(text: &str) -> usize {
+        text.matches("\r\n").count()
+    }
+
     fn tags(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
             .iter()
@@ -741,5 +806,259 @@ mod tests {
             ],
         );
         assert!(out.to_wire(true).len() <= MAX_LINE, "{}", out.to_wire(true));
+    }
+
+    /// Oracle: [`Out::to_wire`] writes a caller's source, command and
+    /// tag keys as they are, and cleans every parameter; RFC 1459 §2.3
+    /// makes a line end at CR-LF, and the Modern IRC Client Protocol
+    /// §"Parameters" says what a parameter may hold.
+    ///
+    /// The property is the bead's: whatever text a peer supplies, the
+    /// wire holds one line, and [`parse`] reads back the same source,
+    /// command and number of parameters. Parameters and tag values are
+    /// drawn from [`PEER`], which includes CR, LF, NUL, controls, bidi,
+    /// zero-width and non-ASCII. Source, command and tag keys are tokens
+    /// ([`TOKEN`], no space or CR-LF); on odd cases they also hold CR and
+    /// LF ([`TOKEN_WITH_BREAKS`]), as a caller that passed a peer's name
+    /// through unsanitized would. Then a CR-LF the caller put in one of
+    /// those tokens is the only one that may appear: a parameter holding
+    /// CR LF cannot make a second line. At most [`MAX_PARAMS`] parameters
+    /// are generated, the most a line can carry.
+    #[test]
+    fn arbitrary_text_round_trips_one_line_and_cannot_inject_another() {
+        const SEED: u64 = 0x11ce_5eed_0bad_f00d;
+        let mut rng = Rng(SEED);
+        for case in 0..2_000u64 {
+            let breaks = case % 2 == 1;
+            let alphabet = if breaks { TOKEN_WITH_BREAKS } else { TOKEN };
+            let source = rng.text(alphabet, 12);
+            let mut command = rng.text(alphabet, 8);
+            if command.is_empty() {
+                command.push('X');
+            }
+            // `parse` takes the line ending off; a command ending in CR
+            // or LF would lose it. Callers' commands are fixed verbs.
+            while command.ends_with(['\r', '\n']) {
+                command.push('x');
+            }
+            let tags: Vec<(String, String)> = (0..rng.below(4))
+                .map(|_| {
+                    let mut key = rng.text(alphabet, 8);
+                    if key.is_empty() {
+                        key.push('+');
+                    }
+                    (key, rng.text(PEER, 24))
+                })
+                .collect();
+            let param_count = rng.below(MAX_PARAMS as u64 + 1) as usize;
+            let params: Vec<String> = (0..param_count).map(|_| rng.text(PEER, 24)).collect();
+            let with_tags = case % 3 != 0;
+            let caller_breaks = count_crlf(&source)
+                + count_crlf(&command)
+                + if with_tags {
+                    tags.iter().map(|(key, _)| count_crlf(key)).sum()
+                } else {
+                    0
+                };
+            let mut out = Out::new(&source, &command, params);
+            out.tags = tags;
+            let wire = out.to_wire(with_tags);
+            let context = || {
+                format!(
+                    "seed {SEED:#018x} case {case}: source {:?}, command {:?}, \
+                     tags {:?}, params {:?}, wire {wire:?}",
+                    out.source, out.command, out.tags, out.params
+                )
+            };
+
+            assert!(wire.ends_with("\r\n"), "{}", context());
+            let body = &wire[..wire.len() - 2];
+            if !breaks {
+                assert!(!body.contains(['\r', '\n']), "one line: {}", context());
+            }
+            assert_eq!(
+                wire.matches("\r\n").count(),
+                1 + caller_breaks,
+                "only a caller's own token may break a line: {}",
+                context()
+            );
+
+            let parsed = parse(&wire).unwrap_or_else(|| panic!("a command: {}", context()));
+            assert_eq!(
+                parsed.source.as_deref(),
+                Some(source.as_str()),
+                "{}",
+                context()
+            );
+            assert_eq!(parsed.command, command, "{}", context());
+            assert_eq!(parsed.params.len(), param_count, "{}", context());
+        }
+    }
+
+    /// Oracle: [`split_text`], [`pack_words`], [`pack`] and
+    /// [`Out::cut_to_fit`] state their own contracts: pieces join back to
+    /// the text, a line holds at most its limit, and a cut stays on a
+    /// UTF-8 character boundary. The generator mixes one- to four-octet
+    /// characters, and every limit from zero up is tried, so a cut lands
+    /// exactly on a boundary too.
+    #[test]
+    fn split_pack_and_cut_keep_the_text_and_stay_within_the_limit() {
+        const SEED: u64 = 0x5917_5eed_89ab_cdef;
+        let mut rng = Rng(SEED);
+
+        for case in 0..100u64 {
+            let text = rng.text(MIXED, 80);
+            let mut limits: Vec<usize> = (0..=text.len() + 2).collect();
+            limits.extend([MAX_LINE - 1, MAX_LINE, MAX_LINE + 1]);
+            for max in limits {
+                let pieces = split_text(&text, max);
+                assert_eq!(
+                    pieces.concat(),
+                    text,
+                    "seed {SEED:#018x} case {case}: max {max}, text {text:?}"
+                );
+                for piece in &pieces {
+                    assert!(
+                        !piece.is_empty(),
+                        "seed {SEED:#018x} case {case}: max {max}, text {text:?}"
+                    );
+                    assert!(
+                        piece.len() <= max || piece.chars().count() == 1,
+                        "seed {SEED:#018x} case {case}: max {max}, piece {piece:?}"
+                    );
+                    if max >= 4 {
+                        assert!(
+                            piece.len() <= max,
+                            "seed {SEED:#018x} case {case}: max {max}, piece {piece:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for case in 0..500u64 {
+            let item_count = 1 + rng.below(12) as usize;
+            let items: Vec<String> = (0..item_count)
+                .map(|_| {
+                    let len = 1 + rng.below(8) as usize;
+                    (0..len)
+                        .map(|_| MIXED[rng.below(MIXED.len() as u64) as usize])
+                        .collect()
+                })
+                .collect();
+            let widest = items.iter().map(String::len).max().unwrap_or(1);
+            let room = widest + rng.below(48) as usize;
+            let sep = if rng.below(2) == 0 { ' ' } else { ',' };
+            let sep_text = sep.to_string();
+            let context = || {
+                format!("seed {SEED:#018x} case {case}: room {room}, sep {sep:?}, items {items:?}")
+            };
+            let lines = pack(&items, room, sep);
+            assert_eq!(
+                lines.join(&sep_text),
+                items.join(&sep_text),
+                "{}",
+                context()
+            );
+            for line in &lines {
+                assert!(line.len() <= room, "{}: line {line:?}", context());
+            }
+            if sep == ' ' {
+                assert_eq!(pack_words(&items, room), lines, "{}", context());
+            }
+
+            // A room of exactly the first `k` items and their
+            // separators: that line is exactly at the limit.
+            let k = 1 + rng.below(item_count as u64) as usize;
+            let tight =
+                items[..k].iter().map(String::len).sum::<usize>() + (k - 1) * sep.len_utf8();
+            if tight >= widest {
+                let lines = pack(&items, tight, sep);
+                assert!(
+                    lines.iter().any(|line| line.len() == tight),
+                    "{}: no line exactly at {tight}: {lines:?}",
+                    context()
+                );
+                for line in &lines {
+                    assert!(
+                        line.len() <= tight,
+                        "{}: line {line:?} over {tight}",
+                        context()
+                    );
+                }
+            }
+        }
+
+        for case in 0..500u64 {
+            let text = rng.text(MIXED, 300);
+            let with_tags = rng.below(2) == 0;
+            let mut out = Out::new(
+                "srv.example",
+                "PRIVMSG",
+                vec!["#c".to_owned(), text.clone()],
+            );
+            if with_tags {
+                out = out.tag("msgid", "01J").tag("+draft/reply", "x y");
+            }
+            let room = out.room_for_trailing(with_tags);
+            out.cut_to_fit(with_tags);
+            let wire = out.to_wire(with_tags);
+            let last = out.params.last().expect("two parameters");
+            let context = || {
+                format!(
+                    "seed {SEED:#018x} case {case}: with_tags {with_tags}, text {text:?}, \
+                     room {room}, wire {wire:?}"
+                )
+            };
+            assert!(wire.len() <= MAX_LINE, "{}", context());
+            assert!(last.len() <= room, "{}", context());
+            assert!(text.starts_with(last.as_str()), "{}", context());
+            if text.len() <= room {
+                assert_eq!(last, &text, "a short text is left alone: {}", context());
+            }
+        }
+
+        // Boundaries exactly at the limit: a last parameter of exactly
+        // the room, one starting a four-octet character one octet before
+        // the cut, and one ending that character exactly at the cut.
+        let mut out = Out::new(
+            "srv.example",
+            "TOPIC",
+            vec!["#lobby".to_owned(), String::new()],
+        );
+        let room = out.room_for_trailing(false);
+        assert!(room > 8, "room {room}");
+
+        let mut at_limit = "a".repeat(room - 1);
+        at_limit.push(' '); // needs the trailing `:`, so the line is full
+        out.params[1] = at_limit.clone();
+        out.cut_to_fit(false);
+        assert_eq!(out.params[1], at_limit);
+        assert_eq!(out.to_wire(false).len(), MAX_LINE);
+
+        let mut straddling = "a".repeat(room - 1);
+        straddling.push('😀');
+        out.params[1] = straddling.clone();
+        out.cut_to_fit(false);
+        assert_eq!(out.params[1].len(), room - 1);
+        assert!(straddling.starts_with(&out.params[1]));
+        assert!(out.to_wire(false).len() <= MAX_LINE);
+
+        let mut ending = "a".repeat(room - 4);
+        ending.push('😀');
+        ending.push_str("tail");
+        out.params[1] = ending.clone();
+        out.cut_to_fit(false);
+        assert_eq!(out.params[1].len(), room);
+        assert!(ending.starts_with(&out.params[1]));
+        assert!(out.to_wire(false).len() <= MAX_LINE);
+
+        // A cut inside the first character empties the parameter.
+        out.params[1] = "😀é".to_owned();
+        out.cut_to_room(1);
+        assert_eq!(out.params[1], "");
+        out.params[1] = "😀é".to_owned();
+        out.cut_to_room(0);
+        assert_eq!(out.params[1], "");
     }
 }
