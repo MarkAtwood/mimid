@@ -949,9 +949,12 @@ impl Member {
     ///
     /// Returns [`MemberError::GroupNotFound`] if the store holds no group
     /// `group_id`, [`MemberError::Load`] if the stored group cannot be read
-    /// or decoded, and [`MemberError::WrongIdentity`] if the group's own
-    /// leaf has another signature key. A member that has been removed has
-    /// no own leaf, so its owner cannot be checked.
+    /// or decoded, and [`MemberError::WrongIdentity`] if the group is active
+    /// and its own leaf has another signature key. A removed member's own
+    /// leaf is not checked: the Commit that removed it may have given its
+    /// leaf index to a member it added (RFC 9420 §12.4.2), so its owner
+    /// cannot be checked from the tree, and it must stay loadable so that
+    /// the caller can delete the group (bead mimid-hehk.93).
     ///
     /// The loaded member is not out of sync, because that mark is not
     /// stored. A caller that saved one restores it with
@@ -963,9 +966,10 @@ impl Member {
         )
         .map_err(|e| MemberError::Load(e.into()))?
         .ok_or(MemberError::GroupNotFound)?;
-        if group
-            .own_leaf()
-            .is_some_and(|leaf| leaf.signature_key().as_slice() != identity.signature_public_key())
+        if group.is_active()
+            && group.own_leaf().is_some_and(|leaf| {
+                leaf.signature_key().as_slice() != identity.signature_public_key()
+            })
         {
             return Err(MemberError::WrongIdentity);
         }

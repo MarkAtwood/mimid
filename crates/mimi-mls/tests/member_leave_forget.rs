@@ -228,6 +228,60 @@ fn after_forgetting_the_commit_that_removes_the_leaver_is_processed() {
     }
 }
 
+/// A Commit removes bob (leaf 1) and adds dave, which reuses leaf 1
+/// (RFC 9420 §12.4.2: Removes, then Adds). Bob's own leaf is then dave's,
+/// and loading him must not compare dave's signature key with bob's: his
+/// own key is gone with his membership, and the state must stay loadable
+/// so that he can delete it (bead mimid-hehk.93).
+#[test]
+fn a_removed_member_loads_and_deletes_when_its_leaf_is_reused() {
+    let mut group = group();
+    let dave = identity(b"dave");
+    let dave_package = dave
+        .key_package(KeyPackageKind::OneTime)
+        .expect("KeyPackage");
+    let (alice, alice_group) = &mut group.alice;
+    let bundle = alice_group
+        .commit(alice, &[&dave_package], &[1], &[], no_components)
+        .expect("alice removes bob and adds dave");
+    alice_group.merge_pending_commit(alice).expect("merge");
+
+    let (bob, bob_group) = &mut group.bob;
+    assert_eq!(bob_group.own_leaf_index(), 1);
+    let group_id = bob_group.group_id().to_vec();
+    let incoming = bob_group
+        .process(bob, &bundle.commit, no_components)
+        .expect("bob processes his removal");
+    let Incoming::Commit(summary) = incoming else {
+        panic!("expected a Commit, got {incoming:?}");
+    };
+    assert!(summary.self_removed);
+    assert_eq!(summary.removed, [1]);
+    assert_eq!(summary.added, [b"dave".to_vec()]);
+    assert!(!bob_group.is_active());
+
+    // The Add took the removed leaf, and its key is not bob's.
+    let leaves = bob_group.leaves(bob);
+    let dave_leaf = leaves
+        .iter()
+        .find(|leaf| leaf.identity == b"dave")
+        .expect("dave is in the tree");
+    assert_eq!(dave_leaf.leaf, 1);
+    assert_ne!(dave_leaf.signature_key, bob.signature_public_key());
+
+    let loaded = Member::load(bob, &group_id).expect("the removed member loads");
+    assert!(!loaded.is_active());
+    assert_eq!(loaded.own_leaf_index(), 1);
+    loaded.delete(bob).expect("the removed member deletes");
+    assert!(
+        matches!(
+            Member::load(bob, &group_id),
+            Err(MemberError::GroupNotFound)
+        ),
+        "the deleted group is gone"
+    );
+}
+
 #[test]
 fn forgetting_with_a_commit_pending_is_refused() {
     let mut group = group();
