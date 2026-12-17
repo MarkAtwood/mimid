@@ -65,10 +65,9 @@
 //!   account can share rooms with it to raise the cap, one room per room
 //!   shared; the cap bounds rooms per account, not per person. Idle rooms
 //!   left to their creator or to no one are closed automatically
-//!   (`close.rs`), but a closed room's rows, its snapshot included, are
-//!   kept (decision mimid-1wgh.374), so the disk a user's closed rooms
-//!   take grows with time, at most a cap's worth of rooms per retention
-//!   window (bead mimid-hehk.302).
+//!   (`close.rs`): their rows are deleted and only a tombstone for the
+//!   room ID stays (bead mimid-hehk.335). An operator's close keeps the
+//!   rows for inspection (decision mimid-1wgh.374).
 
 mod abuse;
 pub mod assets;
@@ -924,8 +923,9 @@ impl Hub {
     /// Returns [`HubError::InvalidRoomId`] or [`HubError::ForeignRoom`] for
     /// a bad `room_id`, [`HubError::RoomExists`] or
     /// [`HubError::GroupExists`] if the room or its group is already
-    /// hosted (a closed room's ID included), [`HubError::InvalidGroupInfo`] if the group fails MLS
-    /// validation, [`HubError::UnsupportedCipherSuite`],
+    /// hosted (a closed room's ID included, and one the idle sweep
+    /// deleted with a tombstone), [`HubError::InvalidGroupInfo`] if the
+    /// group fails MLS validation, [`HubError::UnsupportedCipherSuite`],
     /// [`HubError::GroupInfoHasRatchetTree`],
     /// [`HubError::WrongExternalSenders`],
     /// [`HubError::MissingFrankingAgent`],
@@ -960,8 +960,12 @@ impl Hub {
             return Err(HubError::RoomExists);
         }
         // A closed room's ID stays taken: its log and fanout sequences are
-        // kept under it (decision mimid-1wgh.374).
-        if self.store.room_closed_at(room_id).await?.is_some() {
+        // kept under it (decision mimid-1wgh.374). An idle-closed room's
+        // rows are gone; its tombstone keeps the ID (bead
+        // mimid-hehk.335).
+        if self.store.room_closed_at(room_id).await?.is_some()
+            || self.store.room_tombstone(room_id).await?.is_some()
+        {
             return Err(HubError::RoomExists);
         }
         let mls_store = mimi_mls::Store::open_in_memory().map_err(HubError::MlsStore)?;
@@ -1068,10 +1072,13 @@ impl Hub {
         })
     }
 
-    /// A summary of every hosted room and every closed one, or only of
-    /// `room_id` when given (empty if it is neither), ordered by room ID.
-    /// A closed room is summarized from its stored state, rebuilt for the
-    /// purpose, with its `closed_at` (decision mimid-1wgh.374).
+    /// A summary of every hosted room and every room an operator closed,
+    /// or only of `room_id` when given (empty if it is neither), ordered
+    /// by room ID. A closed room is summarized from its stored state,
+    /// rebuilt for the purpose, with its `closed_at` (decision
+    /// mimid-1wgh.374). A room the idle sweep closed keeps only a
+    /// tombstone and has no state to summarize (bead mimid-hehk.335),
+    /// so it is not listed.
     ///
     /// # Errors
     ///
@@ -1844,7 +1851,9 @@ pub enum HubError {
         cap: usize,
     },
     /// An operator close ([`Hub::close_room`]) of a room closed already
-    /// (decision mimid-1wgh.374). INVENTED, NOT FROM SPEC.
+    /// (decision mimid-1wgh.374), or a room the idle sweep closed and
+    /// left a tombstone for (bead mimid-hehk.335). INVENTED, NOT FROM
+    /// SPEC.
     #[error("the room is closed already")]
     RoomClosed,
     /// The endpoint is not implemented yet.

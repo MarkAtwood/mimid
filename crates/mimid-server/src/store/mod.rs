@@ -87,7 +87,7 @@ pub use outbox::{
 pub use peer_observation::{MAX_OBSERVED_PEERS, PeerObservation, RecordedObservation};
 pub use projection::{ChatRow, MessageChanges, MessageRow, MetadataUpdate, ProjectionCursor};
 pub use retention::ExpiredEvents;
-pub use rooms::RoomSnapshot;
+pub use rooms::{RoomSnapshot, RoomTombstone};
 
 /// Permission bits that refuse a database file: any access by others. For
 /// a single-tenant container or VM, where nobody else should be on the
@@ -540,7 +540,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
             ]
         );
 

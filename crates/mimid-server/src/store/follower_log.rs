@@ -186,7 +186,8 @@ impl Store {
     /// Records that this provider follows the room `room_id`, hosted by
     /// `hub_domain`, first seen at `first_seen` (milliseconds since the UNIX
     /// epoch). Does nothing if the room is already followed: its hub domain
-    /// and first-seen time are kept.
+    /// and first-seen time are kept. A room the idle sweep closed keeps
+    /// only its tombstone (bead mimid-hehk.335), so it is not followed.
     ///
     /// # Errors
     ///
@@ -198,6 +199,18 @@ impl Store {
         hub_domain: &Domain,
         first_seen: u64,
     ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // The idle sweep may have deleted a room this provider hosted
+        // (bead mimid-hehk.335): its ID cannot be hosted again, so it is
+        // not followed either.
+        let tombstoned: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM room_tombstone WHERE room_id = ?")
+                .bind(room_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if tombstoned.is_some() {
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO follower_room (room_id, hub_domain, first_seen) VALUES (?, ?, ?) \
              ON CONFLICT (room_id) DO NOTHING",
@@ -205,8 +218,9 @@ impl Store {
         .bind(room_id)
         .bind(hub_domain.as_str())
         .bind(to_sql_int(first_seen)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -298,6 +312,27 @@ impl Store {
             .write(move |tx| {
                 Box::pin(async move {
                     let room_id = room_id.as_str();
+                    // The idle sweep may have closed this room while
+                    // the delivery was in flight (bead mimid-hehk.335).
+                    // Its rows, this projection included, are gone and
+                    // only its tombstone stays: do not rebuild a
+                    // follower's rows for a room that cannot be created
+                    // again. The write is in the same serialized
+                    // transaction as the tombstone's deletes, so either
+                    // it sees the tombstone or the delete takes these
+                    // rows.
+                    let tombstoned: Option<(i64,)> =
+                        sqlx::query_as("SELECT 1 FROM room_tombstone WHERE room_id = ?")
+                            .bind(room_id)
+                            .fetch_optional(&mut **tx)
+                            .await?;
+                    if tombstoned.is_some() {
+                        return Ok(AppendedFanout {
+                            new_seqs: Vec::new(),
+                            group_id: None,
+                            gap_from: None,
+                        });
+                    }
                     sqlx::query(
                         "INSERT INTO follower_room (room_id, hub_domain, first_seen) \
                          VALUES (?, ?, ?) ON CONFLICT (room_id) DO NOTHING",
@@ -521,6 +556,8 @@ impl Store {
     /// as [`Store::follow`] does with `now` as its first-seen time. A
     /// current membership is kept as it is. Returns whether a membership
     /// was added. The user's Chat for the room is created if it has none.
+    /// A room the idle sweep closed keeps only its tombstone
+    /// (bead mimid-hehk.335), so nothing is written for it.
     ///
     /// # Errors
     ///
@@ -539,6 +576,16 @@ impl Store {
         let since_seq = to_sql_int(since_seq)?;
         let now = to_sql_int(now)?;
         let mut tx = self.pool.begin().await?;
+        // The idle sweep may have deleted this room while its last
+        // delivery was in flight (bead mimid-hehk.335).
+        let tombstoned: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM room_tombstone WHERE room_id = ?")
+                .bind(room_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if tombstoned.is_some() {
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO follower_room (room_id, hub_domain, first_seen) VALUES (?, ?, ?) \
              ON CONFLICT (room_id) DO NOTHING",

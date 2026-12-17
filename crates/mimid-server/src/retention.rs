@@ -40,7 +40,9 @@
 //! With [`MessageSweeper::with_hub`], each sweep also closes the hub's
 //! rooms that have had no event for the same retention and that are
 //! abandoned or left to their creator alone
-//! ([`crate::hub::Hub::close_idle_rooms`]; bead mimid-hehk.302). With
+//! ([`crate::hub::Hub::close_idle_rooms`]; bead mimid-hehk.302). Unlike an
+//! operator's close, this deletes the room's rows and keeps only a
+//! tombstone for its ID (bead mimid-hehk.335). With
 //! unlimited retention there is no sweep and no room is closed this way.
 //!
 //! # Limitations

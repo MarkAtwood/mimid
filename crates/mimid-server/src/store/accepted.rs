@@ -91,6 +91,17 @@ impl Store {
         now: u64,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
+        // The idle sweep may have deleted the room while this request
+        // was in flight (bead mimid-hehk.335). Its replay cache is gone
+        // with it; do not leave a row behind.
+        let tombstoned: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM room_tombstone WHERE room_id = ?")
+                .bind(room_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if tombstoned.is_some() {
+            return Ok(());
+        }
         sqlx::query("DELETE FROM accepted_request WHERE recorded_at < ?")
             .bind(to_sql_int(now.saturating_sub(ACCEPTED_RETENTION_MS))?)
             .execute(&mut *tx)

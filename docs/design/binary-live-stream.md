@@ -1251,14 +1251,19 @@ rooms as members join and leave. The slack covers the user's self room
 (docs/design/self-room.md) and rooms made and not yet joined by anyone
 else; nothing is written for a refused request.
 
-A room the provider hosts is closed automatically, as `mimid admin
-close-room` closes one (decision mimid-1wgh.374 as amended 2026-12-12),
-once it has had no event accepted for the `messageRetention` interval
-(Section 4.2) and either its pending proposals remove every member or
-its creator is its only member. A user's self room (its GroupContext
-carries the self-room marker) is kept. With no `messageRetention`
-(unlimited), nothing is closed automatically. A closed room is answered
-as a room this provider does not host, and its Chat stays listed.
+A room the provider hosts is closed automatically (decision
+mimid-1wgh.374 as amended 2026-12-12 and 2026-12-13; beads
+mimid-hehk.302 and mimid-hehk.335) once it has had no event accepted for
+the `messageRetention` interval (Section 4.2) and either its pending
+proposals remove every member or its creator is its only member. A
+user's self room (its GroupContext carries the self-room marker) is
+kept. With no `messageRetention` (unlimited), nothing is closed
+automatically. A closed room is answered as a room this provider does
+not host. An operator's `close-room` keeps the room's rows, its Chat
+included, for inspection; the automatic close instead deletes them (the
+room's log, pending proposals, fanout, the users' Chats and stored
+Messages, and the accepted-request replay rows) and keeps only a
+tombstone for the room ID, so the ID cannot be created again.
 
 On success the provider hosts the room and creates a Chat bound to it,
 whatever kind of room it is: a Chat is a room's message container.

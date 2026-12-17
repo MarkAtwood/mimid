@@ -31,7 +31,9 @@ use mimid_server::config::Domain;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Hub, HubError};
 use mimid_server::peer::PeerClient;
-use mimid_server::store::Store;
+use mimid_server::store::{
+    AcceptedKind, FanoutKind, MetadataUpdate, NewFanout, RoomSnapshot, Store,
+};
 use tower::ServiceExt;
 use update::*;
 
@@ -101,6 +103,54 @@ async fn rows(store: &Store, room_id: &str) -> (Option<Option<u64>>, String) {
         store.room_closed_at(room_id).await.unwrap(),
         format!("{view:?}"),
     )
+}
+
+/// The rows each room table holds for `room_id`, and its tombstone.
+async fn room_row_counts(db: &sqlx::SqlitePool, room_id: &str) -> Vec<(&'static str, i64)> {
+    let mut counts = Vec::new();
+    for table in [
+        "room",
+        "room_event",
+        "pending_proposal",
+        "outbox",
+        "room_fanout",
+        "accepted_request",
+        "follower_room",
+        "follower_event",
+        "follower_member",
+        "follower_chat",
+        "room_tombstone",
+    ] {
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE room_id = ?"
+        )))
+        .bind(room_id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        counts.push((table, count));
+    }
+    counts
+}
+
+/// The `chat_private_metadata` rows of the Chat `chat_id`.
+async fn metadata_rows(db: &sqlx::SqlitePool, chat_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM chat_private_metadata WHERE chat_id = ?")
+        .bind(chat_id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// `welcome_ref` rows whose event is gone: a foreign key would refuse
+/// them, and the idle close must leave none behind.
+async fn orphan_welcome_refs(db: &sqlx::SqlitePool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM welcome_ref w LEFT JOIN follower_event e ON e.seq = w.event_seq WHERE e.seq IS NULL",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
 }
 
 /// The outbox rows queued for this provider's own domain.
@@ -226,10 +276,63 @@ async fn a_closed_room_stays_closed_after_a_restart() {
     let (store, hub) = open_hub(&path).await;
     abandoned(&hub, ABANDONED).await;
     let live = hosted(&hub, ROOM_ID, b"group-live").await;
+    let user = std::str::from_utf8(ALICE).unwrap();
+    store
+        .add_follower_member(ABANDONED, &domain(), user, 1, 0)
+        .await
+        .unwrap();
+    store
+        .append_fanout_at(
+            ABANDONED,
+            &domain(),
+            0,
+            &[NewFanout {
+                bytes: &[4, 5, 6],
+                hash: [7; 32],
+                message_hash: [8; 32],
+                sender_msg_id: [0; 16],
+                hub_timestamp: 0,
+                kind: FanoutKind::Application,
+                group_id: Some(b"group-abandoned"),
+                welcome_refs: Vec::new(),
+            }],
+            0,
+        )
+        .await
+        .unwrap();
+    store
+        .record_accepted(user, ABANDONED, AcceptedKind::Send, &[9; 32], b"ok", 0)
+        .await
+        .unwrap();
+    let db = connect(&path).await;
+    let chat_id: String = sqlx::query_scalar("SELECT chat_id FROM follower_chat WHERE room_id = ?")
+        .bind(ABANDONED)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let updated = store
+        .update_chat_private_metadata(user, &chat_id, |_| {
+            Ok::<_, std::convert::Infallible>(Some(r#"{"mimid.test":{}}"#.to_owned()))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(updated, MetadataUpdate::Written), "{updated:?}");
+    let before = room_row_counts(&db, ABANDONED).await;
+    assert_eq!(metadata_rows(&db, &chat_id).await, 1);
+
     let closed_at = hub.close_room(ABANDONED).await.unwrap();
+    // The operator's close keeps every row, including the local
+    // projection and the replay cache (decision mimid-1wgh.374).
+    assert_eq!(room_row_counts(&db, ABANDONED).await, before);
+    assert_eq!(metadata_rows(&db, &chat_id).await, 1);
+    drop(db);
     close_hub(store, hub).await;
 
     let (store, hub) = open_hub(&path).await;
+    let db = connect(&path).await;
+    assert_eq!(room_row_counts(&db, ABANDONED).await, before);
+    assert_eq!(metadata_rows(&db, &chat_id).await, 1);
+    drop(db);
     let error = hub.public_state(ABANDONED).await.unwrap_err();
     assert!(matches!(error, HubError::NoSuchRoom), "{error:?}");
     hub.public_state(ROOM_ID)
@@ -451,11 +554,11 @@ async fn is_hosted(store: &Store, hub: &Hub, room_id: &str) -> bool {
 
 /// An abandoned room, and one its creator is alone in, are closed once
 /// they have been idle for the retention window (bead mimid-hehk.302;
-/// decision mimid-1wgh.374 as amended), as an operator close would close
-/// them: answered as a room not hosted, not rebuilt at start. A room with
-/// someone besides its creator, one its creator was active in within the
-/// window, the user's self room, and a room whose creator the hub did
-/// not record are kept.
+/// decision mimid-1wgh.374 as amended), answered as a room not hosted
+/// and not rebuilt at start. Their rows are deleted and only a tombstone
+/// is kept (bead mimid-hehk.335). A room with someone besides its
+/// creator, one its creator was active in within the window, the user's
+/// self room, and a room whose creator the hub did not record are kept.
 #[tokio::test]
 async fn idle_rooms_left_to_their_creator_or_to_no_one_are_closed() {
     const T0: u64 = 1_700_000_000_000;
@@ -529,7 +632,13 @@ async fn idle_rooms_left_to_their_creator_or_to_no_one_are_closed() {
     }
     assert_eq!(
         store.room_closed_at(SOLO).await.unwrap(),
-        Some(Some(T0 + 1 + WINDOW_MS)),
+        None,
+        "the idle close deleted the room row"
+    );
+    let tombstone = store.room_tombstone(SOLO).await.unwrap().unwrap();
+    assert_eq!(
+        tombstone.closed_at,
+        T0 + 1 + WINDOW_MS,
         "closed at the hub's clock"
     );
 
@@ -557,5 +666,198 @@ async fn idle_rooms_left_to_their_creator_or_to_no_one_are_closed() {
         assert_eq!(is_hosted(&store, &hub, room).await, hosted, "{room}");
     }
     drop(shared);
+    close_hub(store, hub).await;
+}
+
+/// An idle close deletes every row of the room and keeps only its
+/// tombstone, so the room ID cannot be created again (bead
+/// mimid-hehk.335; decision mimid-1wgh.374 as amended 2026-12-13).
+#[tokio::test]
+async fn an_idle_close_deletes_the_rooms_rows_and_keeps_a_tombstone() {
+    const T0: u64 = 1_700_000_000_000;
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+    const WINDOW_MS: u64 = 3_600_000;
+    const SOLO: &str = "mimi://a.example/r/solo-delete";
+    const ABANDONED_IDLE: &str = "mimi://a.example/r/abandoned-delete";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let store = Store::open_without_fsync(&path, &domain()).await.unwrap();
+    let clock = common_fanout::ManualClock::new(T0);
+    let hub = Hub::open(store.clone(), domain(), clock.clone())
+        .await
+        .unwrap();
+    alone(&hub, SOLO, b"group-solo-delete", false).await;
+    abandoned(&hub, ABANDONED_IDLE).await;
+
+    // The local projection and replay rows a hosted room can have.
+    let user = std::str::from_utf8(ALICE).unwrap();
+    store
+        .add_follower_member(SOLO, &domain(), user, 1, T0)
+        .await
+        .unwrap();
+    store
+        .append_fanout_at(
+            SOLO,
+            &domain(),
+            T0,
+            &[NewFanout {
+                bytes: &[1, 2, 3],
+                hash: [1; 32],
+                message_hash: [2; 32],
+                sender_msg_id: [0; 16],
+                hub_timestamp: T0,
+                kind: FanoutKind::Welcome,
+                group_id: Some(b"group-solo-delete"),
+                welcome_refs: vec![b"ref"],
+            }],
+            1,
+        )
+        .await
+        .unwrap();
+    store
+        .record_accepted(user, SOLO, AcceptedKind::Send, &[3; 32], b"accepted", T0)
+        .await
+        .unwrap();
+    let db = connect(&path).await;
+    let chat_id: String = sqlx::query_scalar("SELECT chat_id FROM follower_chat WHERE room_id = ?")
+        .bind(SOLO)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let updated = store
+        .update_chat_private_metadata(user, &chat_id, |_| {
+            Ok::<_, std::convert::Infallible>(Some(r#"{"mimid.test":{}}"#.to_owned()))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(updated, MetadataUpdate::Written), "{updated:?}");
+    assert_eq!(metadata_rows(&db, &chat_id).await, 1);
+    for room in [SOLO, ABANDONED_IDLE] {
+        let counts = room_row_counts(&db, room).await;
+        assert!(
+            counts
+                .iter()
+                .any(|(table, count)| *table == "room" && *count == 1),
+            "{room}: {counts:?}"
+        );
+        assert!(
+            counts
+                .iter()
+                .all(|(table, count)| *table != "room_tombstone" || *count == 0),
+            "{room}: {counts:?}"
+        );
+    }
+
+    clock.set(T0 + 1 + WINDOW_MS);
+    assert_eq!(hub.close_idle_rooms(WINDOW).await.unwrap(), 2);
+
+    for room in [SOLO, ABANDONED_IDLE] {
+        let counts = room_row_counts(&db, room).await;
+        for (table, count) in &counts {
+            let expected = if *table == "room_tombstone" { 1 } else { 0 };
+            assert_eq!(*count, expected, "{room}: {table} after the idle close");
+        }
+        let tombstone = store.room_tombstone(room).await.unwrap().unwrap();
+        assert_eq!(tombstone.room_id, room);
+        assert_eq!(tombstone.closed_at, T0 + 1 + WINDOW_MS);
+        let error = hub.public_state(room).await.unwrap_err();
+        assert!(matches!(error, HubError::NoSuchRoom), "{room}: {error:?}");
+        assert!(hub.room_summaries(Some(room)).await.unwrap().is_empty());
+    }
+    assert_eq!(metadata_rows(&db, &chat_id).await, 0);
+    assert_eq!(orphan_welcome_refs(&db).await, 0);
+
+    // A delivery or an accepted-request record already in flight when
+    // the room was closed must not leave rows behind either.
+    store
+        .append_fanout_at(
+            SOLO,
+            &domain(),
+            T0 + 2,
+            &[NewFanout {
+                bytes: &[9, 9, 9],
+                hash: [9; 32],
+                message_hash: [9; 32],
+                sender_msg_id: [0; 16],
+                hub_timestamp: T0 + 2,
+                kind: FanoutKind::Application,
+                group_id: Some(b"group-solo-delete"),
+                welcome_refs: Vec::new(),
+            }],
+            2,
+        )
+        .await
+        .unwrap();
+    store
+        .record_accepted(user, SOLO, AcceptedKind::Send, &[10; 32], b"late", T0 + 2)
+        .await
+        .unwrap();
+    store.follow(SOLO, &domain(), T0 + 3).await.unwrap();
+    assert!(
+        !store
+            .add_follower_member(SOLO, &domain(), user, 2, T0 + 3)
+            .await
+            .unwrap()
+    );
+    for room in [SOLO, ABANDONED_IDLE] {
+        let counts = room_row_counts(&db, room).await;
+        for (table, count) in &counts {
+            let expected = if *table == "room_tombstone" { 1 } else { 0 };
+            assert_eq!(*count, expected, "{room}: {table} after late writes");
+        }
+    }
+
+    // The ID cannot be created again, and an operator close sees it as
+    // closed already.
+    let (_, group_info, tree) = member_group_with(
+        &hub,
+        b"group-reuse-deleted",
+        &members_list(&[ALICE, BOB]),
+        roles_list(),
+        base_room_policy(),
+    );
+    let error = hub
+        .create_room(SOLO, ALICE, &group_info, &tree)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::RoomExists), "{error:?}");
+    let error = hub.close_room(SOLO).await.unwrap_err();
+    assert!(matches!(error, HubError::RoomClosed), "{error:?}");
+    // The store itself refuses the ID too, for a writer that goes
+    // around the hub (migration 0038's trigger).
+    let reuse = RoomSnapshot {
+        room_id: SOLO.to_owned(),
+        group_id: vec![0xaa],
+        epoch: 0,
+        group_info: Vec::new(),
+        ratchet_tree: Vec::new(),
+        created_at: 0,
+    };
+    let error = store.insert_room(&reuse, ALICE).await.unwrap_err();
+    assert!(
+        matches!(error, mimid_server::store::StoreError::Sqlx(_)),
+        "{error:?}"
+    );
+
+    drop(db);
+    close_hub(store, hub).await;
+
+    // Restarted, the tombstone is all that remains, and the ID stays
+    // taken.
+    let (store, hub) = open_hub(&path).await;
+    let db = connect(&path).await;
+    for room in [SOLO, ABANDONED_IDLE] {
+        let counts = room_row_counts(&db, room).await;
+        for (table, count) in &counts {
+            let expected = if *table == "room_tombstone" { 1 } else { 0 };
+            assert_eq!(*count, expected, "{room}: {table} after a restart");
+        }
+    }
+    drop(db);
+    let error = hub
+        .create_room(SOLO, ALICE, &group_info, &tree)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::RoomExists), "{error:?}");
     close_hub(store, hub).await;
 }

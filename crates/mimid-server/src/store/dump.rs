@@ -150,7 +150,12 @@ impl Store {
 /// not a promise. What each says is what another provider or another
 /// user cannot get back, since that is what an operator cannot see from
 /// their own side.
-pub const INVARIANTS: [(&str, &str); 8] = [
+pub const INVARIANTS: [(&str, &str); 9] = [
+    (
+        "room_tombstone",
+        "the only record of a room the idle sweep closed, and what stops its ID being created again. \
+         Deleting a row lets the ID be reused",
+    ),
     (
         "peer_observation",
         "what each peer was seen doing, and the franking pins (docs/design/peer-posture.md \

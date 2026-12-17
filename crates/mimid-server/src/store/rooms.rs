@@ -2,6 +2,18 @@
 
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 
+/// What remains of a room the idle sweep closed: its ID and when
+/// (bead mimid-hehk.335; decision mimid-1wgh.374 as amended
+/// 2026-12-13). Every other row of the room is deleted, so there is no
+/// state to rebuild.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomTombstone {
+    /// The full room URI.
+    pub room_id: String,
+    /// When the idle sweep closed it, milliseconds since the UNIX epoch.
+    pub closed_at: u64,
+}
+
 /// A hosted room's snapshot: what its Observer is rebuilt from at startup
 /// (decision mimid-1wgh.6.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +110,9 @@ impl Store {
 
     /// Returns every closed room's snapshot with when it was closed, in
     /// milliseconds since the UNIX epoch, ordered by room ID (decision
-    /// mimid-1wgh.374).
+    /// mimid-1wgh.374). A room the idle sweep closed has no snapshot:
+    /// only its tombstone ([`Store::room_tombstone`]) remains
+    /// (bead mimid-hehk.335).
     ///
     /// # Errors
     ///
@@ -162,6 +176,131 @@ impl Store {
                 .execute(&self.pool)
                 .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// Deletes every row of the open room `room_id` and leaves a
+    /// [`RoomTombstone`], so that its ID cannot be created again
+    /// (bead mimid-hehk.335; decision mimid-1wgh.374 as amended
+    /// 2026-12-13). Returns whether it was: `false` if the room is not
+    /// stored or is closed already.
+    ///
+    /// The idle close uses this rather than [`Store::close_room`], which
+    /// keeps the rows for inspection. The rows go: the snapshot
+    /// (`room`), its log (`room_event`, and with it `room_fanout` through
+    /// the trigger of migration 0021), the `pending_proposal` and
+    /// `outbox` rows, the local follower projection of the room
+    /// (`follower_room`, `follower_event` and its `welcome_ref` rows,
+    /// `follower_member`, `follower_chat` and its
+    /// `chat_private_metadata`), and the `accepted_request` replay cache.
+    /// Consent entries and KeyPackage claims are not the room's rows: they
+    /// belong to the users and keys they name, and a claim still protects
+    /// a one-time KeyPackage after the room is gone.
+    ///
+    /// Everything is one transaction, so a failure leaves the room as it
+    /// was.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `at` exceeds `i64::MAX`, and
+    /// [`StoreError::Sqlx`] if a query fails.
+    pub async fn tombstone_room(&self, room_id: &str, at: u64) -> Result<bool, StoreError> {
+        let at = to_sql_int(at)?;
+        let mut tx = self.pool.begin().await?;
+        let open: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM room WHERE room_id = ? AND closed_at IS NULL")
+                .bind(room_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if open.is_none() {
+            return Ok(false);
+        }
+        // The local projection of the room for this provider's users.
+        // chat_private_metadata references follower_chat, and
+        // follower_chat and follower_member reference follower_room.
+        sqlx::query(
+            "DELETE FROM chat_private_metadata WHERE chat_id IN (SELECT chat_id FROM follower_chat WHERE room_id = ?)",
+        )
+        .bind(room_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM follower_chat WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM follower_member WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        // Its BEFORE DELETE trigger takes welcome_ref with it.
+        sqlx::query("DELETE FROM follower_event WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM follower_room WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        // The hub's rows. room_event's trigger takes the matching
+        // room_fanout rows; the direct delete also takes fanout whose
+        // event retention already deleted.
+        sqlx::query("DELETE FROM room_fanout WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM room_event WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM pending_proposal WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM outbox WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM accepted_request WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = sqlx::query("DELETE FROM room WHERE room_id = ? AND closed_at IS NULL")
+            .bind(room_id)
+            .execute(&mut *tx)
+            .await?;
+        if deleted.rows_affected() != 1 {
+            // The row was read open above and nothing else writes in
+            // this transaction.
+            return Err(StoreError::Corrupt("an open room did not delete"));
+        }
+        sqlx::query("INSERT INTO room_tombstone (room_id, closed_at) VALUES (?, ?)")
+            .bind(room_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The tombstone of `room_id`, if the idle sweep closed it
+    /// (bead mimid-hehk.335).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails, and
+    /// [`StoreError::OutOfRange`] if a stored integer is negative.
+    pub async fn room_tombstone(&self, room_id: &str) -> Result<Option<RoomTombstone>, StoreError> {
+        let row: Option<(String, i64)> =
+            sqlx::query_as("SELECT room_id, closed_at FROM room_tombstone WHERE room_id = ?")
+                .bind(room_id)
+                .fetch_optional(&self.reader)
+                .await?;
+        row.map(|(room_id, closed_at)| {
+            Ok(RoomTombstone {
+                room_id,
+                closed_at: from_sql_int(closed_at)?,
+            })
+        })
+        .transpose()
     }
 
     /// Returns the snapshot of the room `room_id`, if it is stored, closed

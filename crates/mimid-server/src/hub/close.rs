@@ -4,8 +4,12 @@
 //!
 //! A room whose pending proposals remove every member is abandoned: no
 //! member is left to commit them (RFC 9420 §12.4), so it never changes
-//! again ([`Observer::pending_removes_every_member`]). Closing marks it
-//! closed in the store and takes it out of the hub:
+//! again ([`Observer::pending_removes_every_member`]).
+//!
+//! # An operator's close
+//!
+//! [`Hub::close_room`] marks such a room closed in the store and takes it
+//! out of the hub:
 //!
 //! - every row of it is kept, for inspection;
 //! - the hub does not hold it in memory and does not rebuild it at start,
@@ -21,12 +25,12 @@
 //! A room with a member who could still commit is refused
 //! ([`HubError::NotAbandoned`]) and left as it was.
 //!
-//! # Closed without an operator
+//! # An idle close
 //!
-//! [`Hub::close_idle_rooms`] closes, in the same way, every hosted room
-//! that has had no event accepted for the retention window (the room's
-//! creation counts as one) and that either is abandoned or has its
-//! creator as its only member (Mark, 2026-12-12; bead mimid-hehk.302;
+//! [`Hub::close_idle_rooms`] closes every hosted room that has had no
+//! event accepted for the retention window (the room's creation counts
+//! as one) and that either is abandoned or has its creator as its only
+//! member (Mark, 2026-12-12; bead mimid-hehk.302;
 //! decision mimid-1wgh.374 as amended). The message sweep
 //! ([`crate::retention::MessageSweeper::with_hub`]) runs it; with
 //! unlimited retention nothing runs it. Kept:
@@ -40,11 +44,19 @@
 //!   that is not abandoned, since its creator is not known;
 //! - a room whose only member is a user other than its creator.
 //!
-//! Each auto-closed room is logged as `room_closed_idle`. Its rows are
-//! kept as for an operator close, so a closed room's snapshot stays on
-//! disk; the creator's cap on rooms ([`super::solo_room_cap`]) counts
-//! hosted rooms only.
+//! Each auto-closed room is logged as `room_closed_idle`.
 //!
+//! Unlike an operator's close, an idle close deletes every row of the
+//! room and keeps only a small [`RoomTombstone`]
+//! ([`crate::store::Store::tombstone_room`]): its snapshot, log,
+//! pending proposals, fanout, the local follower projection and the
+//! replay cache, so a CreateRoom loop does not grow the disk for good (bead mimid-hehk.335;
+//! decision mimid-1wgh.374 as amended 2026-12-13). The tombstone keeps
+//! the room ID from being created again ([`HubError::RoomExists`]); the
+//! room has no state to summarize, is not listed by `mimid admin rooms`,
+//! and every request for it is answered as for one not hosted here.
+//!
+//! [`RoomTombstone`]: crate::store::RoomTombstone
 //! [`Observer::pending_removes_every_member`]: mimi_mls::observer::Observer::pending_removes_every_member
 
 use std::time::Duration;
@@ -71,9 +83,12 @@ impl Hub {
         let mut held = match self.hold(room_id).await {
             Ok(held) => held,
             Err(HubError::NoSuchRoom) => {
-                return Err(match self.store.room_closed_at(room_id).await? {
-                    Some(Some(_)) => HubError::RoomClosed,
-                    _ => HubError::NoSuchRoom,
+                let closed = matches!(self.store.room_closed_at(room_id).await?, Some(Some(_)));
+                let tombstoned = self.store.room_tombstone(room_id).await?.is_some();
+                return Err(if closed || tombstoned {
+                    HubError::RoomClosed
+                } else {
+                    HubError::NoSuchRoom
                 });
             }
             Err(error) => return Err(error),
@@ -109,6 +124,9 @@ impl Hub {
     /// except a self room (the module documentation; bead
     /// mimid-hehk.302). Returns how many it closed.
     ///
+    /// Unlike [`Hub::close_room`], this deletes each room's rows and
+    /// leaves only a tombstone for its ID (bead mimid-hehk.335).
+    ///
     /// A room that fails here is logged and left as it was; the others
     /// go on.
     ///
@@ -143,7 +161,8 @@ impl Hub {
 
     /// Closes `room_id`, created by `creator` (`None` if not recorded),
     /// if it still has had no event since `cutoff` and is one
-    /// [`Hub::close_idle_rooms`] closes. Returns whether it did.
+    /// [`Hub::close_idle_rooms`] closes, deleting its rows and leaving
+    /// its tombstone. Returns whether it did.
     async fn close_if_idle(
         &self,
         room_id: &str,
@@ -180,14 +199,14 @@ impl Hub {
             return Ok(false);
         };
         let epoch = room.observer.epoch();
-        let at = self.close_held(room_id, held).await?;
+        let at = self.delete_held(room_id, held).await?;
         tracing::info!(
             name: "room_closed_idle",
             room_id,
             epoch,
             closed_at = at,
             reason = why,
-            "idle room closed: no event for the retention window; its rows are kept"
+            "idle room closed: no event for the retention window; its rows are deleted, its ID tombstoned"
         );
         Ok(true)
     }
@@ -197,6 +216,23 @@ impl Hub {
     async fn close_held(&self, room_id: &str, mut held: Held) -> Result<u64, HubError> {
         let at = self.clock.now_ms();
         if !self.store.close_room(room_id, at).await? {
+            // The room is held and in the registry, so its row is there
+            // and open; anything else is a store out of step with the hub.
+            return Err(HubError::Store(crate::store::StoreError::Corrupt(
+                "a hosted room is not open in the store",
+            )));
+        }
+        held.take();
+        self.rooms.remove(room_id, &held.slot);
+        Ok(at)
+    }
+
+    /// Deletes every row of the held room `room_id`, leaves its
+    /// tombstone, and takes it out of the hub (bead mimid-hehk.335).
+    /// Returns when, by the hub's clock.
+    async fn delete_held(&self, room_id: &str, mut held: Held) -> Result<u64, HubError> {
+        let at = self.clock.now_ms();
+        if !self.store.tombstone_room(room_id, at).await? {
             // The room is held and in the registry, so its row is there
             // and open; anything else is a store out of step with the hub.
             return Err(HubError::Store(crate::store::StoreError::Corrupt(

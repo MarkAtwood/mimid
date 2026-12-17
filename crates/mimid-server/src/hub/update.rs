@@ -173,9 +173,11 @@
 //!   the operator closes it with `mimid admin close-room`
 //!   ([`Hub::close_room`]; decision mimid-1wgh.374), which keeps its rows
 //!   and answers every later request for it as for a room not hosted
-//!   here. This is how a room ends that its creator left after an invite
-//!   was refused. It is reached only where the leaves keep every role's
-//!   minimums: in a room with a role whose
+//!   here, or until the idle sweep closes it, which deletes its rows and
+//!   keeps only a tombstone (bead mimid-hehk.335). This is how a room
+//!   ends that its creator left after an invite was refused. It is
+//!   reached only where the leaves keep every role's minimums: in a
+//!   room with a role whose
 //!   `minimum_active_participants_constraint` is above zero, the last
 //!   member's leave is refused on arrival (step 11), so the room keeps a
 //!   member and is never logged abandoned. Its last members cannot leave
@@ -454,7 +456,9 @@ async fn update_room(
             // Bead mimid-2pwx: with every member removed, no member is left
             // to commit, so the room stays as it is. protocol-07 has no
             // room deletion; the room is kept, and this says which, until
-            // the operator closes it (decision mimid-1wgh.374).
+            // an operator's `mimid admin close-room` or the idle sweep
+            // closes it (decision mimid-1wgh.374; bead
+            // mimid-hehk.335).
             match room.observer.pending_removes_every_member(&room.mls_store) {
                 Ok(true) => tracing::info!(
                     name: "room_abandoned",
@@ -462,7 +466,7 @@ async fn update_room(
                     epoch = accepted.epoch,
                     "room abandoned: its pending proposals remove every member, \
                      so no member can commit them; the room is kept until \
-                     `mimid admin close-room` closes it"
+                     `mimid admin close-room` or the idle sweep closes it"
                 ),
                 Ok(false) => {}
                 Err(error) => tracing::debug!(

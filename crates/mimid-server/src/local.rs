@@ -42,12 +42,13 @@
 //!   any other failure is `500`. Errors are RFC 9457 problem bodies with
 //!   only `type` and `status`, as everywhere else in mimid; the reason is
 //!   logged.
-//! - `GET /local/v1/rooms`: every hosted room and every closed one, as
-//!   `{"rooms": [summary, ...]}` ordered by room ID (bead
-//!   mimid-1wgh.47.2).
+//! - `GET /local/v1/rooms`: every hosted room and every room an
+//!   operator closed, as `{"rooms": [summary, ...]}` ordered by room ID
+//!   (bead mimid-1wgh.47.2). A room the idle sweep closed is not listed:
+//!   only its tombstone remains (bead mimid-hehk.335).
 //! - `GET /local/v1/rooms/{roomId}`: one room's summary, the room ID
 //!   percent-encoded as one path segment; `404` if it is neither hosted
-//!   nor closed here.
+//!   nor closed with its rows kept here.
 //!
 //! - `POST /local/v1/rooms/{roomId}/remove`: `{"user", "ban"}` (`ban`
 //!   optional, default false). The hub proposes the user's removal, or
@@ -163,8 +164,10 @@
 //! `{"index", "name"}` from `roles_list`, each `null` when the room has no
 //! such component or it does not decode. `closedAt` is when an operator
 //! closed the room, in milliseconds, and `null` while it is hosted; a
-//! closed room's summary is of its stored state. Identities, users and role names
-//! are JSON strings when they are UTF-8, else `{"base64url": ...}`; they
+//! closed room's summary is of its stored state. A room the idle sweep
+//! closed has no summary: only its tombstone remains (bead
+//! mimid-hehk.335). Identities, users and role names are JSON strings
+//! when they are UTF-8, else `{"base64url": ...}`; they
 //! are opaque in the drafts.
 
 use std::sync::Arc;
