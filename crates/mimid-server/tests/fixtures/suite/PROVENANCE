@@ -43,7 +43,14 @@
 #             (https://github.com/awslabs/mls-rs).
 #
 # Files:
-4c212565af9f7c38539c0d8c64c352527451d3a2e8f9ef606daf04d6aa815f09  generate.rs
+#
+# The executable code of generate.rs is the code that regenerated these
+# fixtures in mimid commit ffad5155e3c36c53e4085ada220b953903a86dbc;
+# mimid commit c0f3611c6f0e179de26172b152550a3ca649c7ae changed only its
+# mls-extensions citations and comments. mls-rs output is random, so the
+# exact fixture bytes cannot be regenerated; the generator is checked by
+# running it and the hub_foundation tests, then restoring these bytes.
+3d302b4827e3530ebe220a9f9f75e54a047f77e228da95cc84748bf17ab4539f  generate.rs
 b7708a5e102b9f6cdb4018cbd2087c3f162486f124c304b593eee514cd9f8484  group_info_suite1.bin
 a2430473a87c434be4dbf0d58b30dbd498ce4dce0d9ceeae42761c7deddf4730  ratchet_tree_suite1.bin
 0b8a81dc1a455f25927b4c42a7cd8a28220b8223b64c469ea2615fd6011bce4d  group_info_suite3.bin

@@ -31,6 +31,11 @@
 # in the extensions map, whose key type is a choice `int / tstr`.
 #
 # Files:
-d990423cc58a23403ee37fff3e0c51d0ba31df07081c771104eedde667525317  cddl_check.py
+#
+# cddl_check.py's hash was refreshed on 2026-12-17 for mimid-hehk.249.
+# The Ruby cddl tool was not installed in that environment, so the script
+# was syntax-checked but cddl_check.out was not regenerated; no output
+# bytes changed. The historical -10 run is recorded above.
+f4cacf377da4b5fc55e44015805fb1a43f94902c4c7849ed3aaf4aa286c86e56  cddl_check.py
 5d9c7f1d589dff9f594cab241c892ccde9b0c17d84e9585aeacae112c3ee4239  cddl_check.out
 f54945d0c6d7bc8d51391e9df961bf09c2dc2b33821a6fe450b32a4e0dfe91e1  t6-message.cbor

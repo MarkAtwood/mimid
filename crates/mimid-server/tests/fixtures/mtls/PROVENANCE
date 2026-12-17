@@ -1,6 +1,9 @@
-All files here except this one: made by make.sh in this directory with
-OpenSSL 3.0.22, 2026-11-19, issued by ../tls/ca.pem (the TLS test CA)
-except b-untrusted.pem, issued by untrusted-ca.pem, whose key was deleted.
+The fixture certificates and keys here: made by make.sh in this directory
+with OpenSSL 3.0.22, 2026-11-19, for mimid commit
+9356c2ea30f41d774dd7cf748ab18072b4b77436 ("test(provider-auth): mTLS
+between two mimid binaries"). make.sh is their generator, from the same
+commit. They were issued by ../tls/ca.pem (the TLS test CA) except
+b-untrusted.pem, issued by untrusted-ca.pem, whose key was deleted.
 
 - b-client.pem: SAN DNS:b.example, EKU clientAuth, valid 100 years.
 - b-untrusted.pem: the same names, from untrusted-ca.pem.
@@ -36,3 +39,4 @@ b604955eff26d89762be6da1215e1c4dda53c8266b974c6bca4779332607d951  b-expired.key
 098c1782ff676c461e90836f2f98eb9b8965313cda05995cbdbaf7291c761f6b  b-untrusted.pem
 93d26262e45fd653c999ac8f815bc69174a9c429b21c80494096b54b6fdaf0fd  b-untrusted.key
 4427a925724c6cb3f52e11640db4bda8059972e8619ac46fc8f3716eab690910  untrusted-ca.pem
+41b1368d634798c19d2714ad143eb2e3921bb1207da983d55f40c73a445da0a3  make.sh

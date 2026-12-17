@@ -12,7 +12,9 @@
 # gen/src/main.rs. gen/Cargo.lock pins every dependency. MLS objects inside
 # the fixtures are a hand-encoded RFC 9420 PrivateMessage (in main.rs) and
 # the mlswg vectors in crates/mimi-mls/tests/fixtures/mlswg (entry 000,
-# ciphersuite 0x0001; see that directory's PROVENANCE).
+# ciphersuite 0x0001; see that directory's PROVENANCE). The gen/ sources
+# are from mimid commit 0c98160b3eff6a07e619b90fc6bb805d0199204f
+# ("test(mimi-protocol): regenerate Haven fixtures from Haven 07ce96f").
 #
 # Command, from this directory's gen/ subdirectory (any private target dir):
 #   CARGO_TARGET_DIR=/home/mark/Cache/mimid-target-46.1.1 \
@@ -28,6 +30,9 @@
 #   key_material_response_exhausted.bin  mimid-1wgh.46.1.7 (Haven DIV-13)
 #
 # SHA-256
+9294fd69613138a81588e4ef4566f0f9380eb8d5ef3f3a52fbeb517a8b5a5230  gen/Cargo.lock
+5b92f8c38bbaf619c1720cdc891105f7245d3c7a254355327617f37052da8eeb  gen/Cargo.toml
+e8840d1a9d17c90d4a30e1d73d93cc9bcc8cd371bf6ab8db611e764170d3d804  gen/src/main.rs
 fee863dcc3bd37ed4c0aedef32c217100445ce00705aaeba443a4468851f06b1  abuse_report.bin
 4b2150dc2583070649e1b99a9c0daa3aa9aa3d1a2a9c7750524d5054a91ad763  consent_cancel.bin
 d349a398cb1557025bf0cb031e9211f7cf039420bb12cf4eaefe44c953ecf36b  consent_grant.bin

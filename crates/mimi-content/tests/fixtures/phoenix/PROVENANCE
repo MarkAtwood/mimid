@@ -17,7 +17,8 @@
 #                        -- write crates/mimi-content/tests/fixtures/phoenix
 #                    (writes the .cbor files only; VALUES and this file are
 #                    maintained by hand)
-# Inputs:            VALUES
+# Inputs:            VALUES (written by hand at mimid commit
+#                    fb025699c0d4028fb190b845648aefc4ac6907e2)
 #
 # SHA-256
 16b1b337683c679426807d895a3e256894a38113f31f7ed7beda4285de4f0662  markdown.cbor
@@ -26,3 +27,4 @@
 a63c20f5ccbaa864594e834087d8ba0643364618d64ef95d585c9efe4e329af6  multipart.cbor
 0e58daa09d6302f44724164401e1989ab4ca69cc61ed2dfe4c930d4d19b6e5c2  external.cbor
 57f71651d1603436bb5eb65115ac55cdac5936d2b00d6e0d19abb4789fa78ade  float.cbor
+04a0825116ac9b80c4890e6aa174befe763dd8f759ff6713c17d1fae56ebe77a  VALUES

@@ -45,3 +45,13 @@
 #   draft-ietf-mimi-room-policy-04.txt  sha256 b1ef890e7c858332d10143bbfdc28845c0395b7f3979d3ea2b307df11d5ea16f
 #   draft-ietf-mls-extensions-11.txt    sha256 27b7ab16237ac63ca706ab9cc8815e3f0bfb37959c9cc01cf96453610a1fef99
 #   rfc9420.txt                         sha256 251ab11076c43fd4b8dc080a068a8caaf55e2fc5e6aa61d4274961627f32624b
+#
+# The two 2026-12-04 files were written in mimid commit
+# 9497302964f1c0e008425b1ff91774b779128ee9, the two 2026-12-05 files in
+# 13b1ab3eaf3f2723e747ab343a0382322eb9b760.
+#
+# SHA-256:
+d9cb155b6b909b4d44d3cca5c9a71a8d3576f86a3928087ccaa840f5131b9c3e  base-room-policy-discoverable.hex
+dba9a74d7c7f5c3b63efd5fc705180378d2b4551a9736e8a32aed0175ddde3da  base-room-policy-not-discoverable.hex
+c393d3fdc8fe6aa5f6d72a66d549982d4e7a3d4e6cc05a7b3b8101dad91d29d9  roles-list-open-join.hex
+db932fca6c3230704e1013c12269d5333b9511989a9ab4e6dfd155f15d90e5a4  role-zero-open-join.hex

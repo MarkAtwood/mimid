@@ -1,0 +1,32 @@
+# PROVENANCE: mimid-server TLS listener test certificates and keys
+# (bead mimid-75nk.4; hashes added by mimid-hehk.249)
+#
+# Source: generated in this directory by make.sh with OpenSSL 3.0,
+# P-256 ECDSA, valid for 100 years. The private keys are test-only and
+# are not secret. Nothing here comes from outside mimid.
+#
+# Commits, all in this repository:
+# - ca.*, client.*, server.* and the first make.sh: edf30fcd6baa8a73244229c141d35e7f3c3e2ec4
+#   ("mimid-server: own TLS listener, or a client certificate from a
+#   trusted proxy").
+# - assets.*: b18f01ed7696f7872e2bd2f3ce76b8433b4152aa ("hub: serve
+#   proxyDownload").
+# - other-ca.* and the current make.sh: d909bb1b061751613a0107eafe3b462f8ac70da6
+#   ("fix(server): present the peer client certificate only to peers
+#   that ask").
+#
+# make.sh draws fresh keys and signatures, so a run writes new bytes;
+# these are the committed outputs of the runs above, unmodified.
+#
+# SHA-256:
+09e9a4a872cb5a017f333c5471ddc0dfc1ae1dd552548b06e173a4a1defaa655  assets.key
+385a98d0b8114da5247c08e3c0bfe16eb127801cfcc0e2967c400adf43fc0009  assets.pem
+23c572ebfe96a6f5b9c1b42ec96b9865360aa020e7914c4201654ca72101a8f6  ca.key
+1a4cd403f595a9d64191e0bd68c52a1a4b78cdae64db5fd8424668accd0c4c2f  ca.pem
+e6a645ce2b82f6c077863d701aab436004b06c7e62d064c314947b859a8d635f  client.key
+ba05c037208cee17c0c4d66a14bef7544fdc7c12f046c52be3093adb80feec34  client.pem
+9d394aed63a4847a9fc73b58b37eb4d0679dea09dd575127b807ba90f4b793db  make.sh
+727238ac89ec9df2c7f39581e16422c0750dc48c12852ed942e5eccd0ca41bda  other-ca.key
+444a2428aae981c4a030881adbacc8c6ead8115e4364eb6fa613e8c9ca3bd0c8  other-ca.pem
+b7e4c541f8ea6acbdb4df539f70adde1b18db0e55ab562966beaacbf1d3018c2  server.key
+c68152d234ee03be98c53a4bc9eeb9d0501a7fde1244c8398c5779e36dbee3aa  server.pem

@@ -1,20 +1,56 @@
-haven-root.pem, haven-client.pem: Haven's MIMI root CA and client
-certificate, as Jason Bolduc posted them in zulip.ietf.org #mimi, topic
-"remote MIMI interop table", messages 238225 and 238226, 2026-11-15; a copy
-of tools/interop/haven/certs (see its PROVENANCE for the checks made).
-RSA 4096, sha256WithRSAEncryption; client valid from 2026-11-15T16:28:43Z
-to 2029-02-17T16:28:43Z, SAN DNS:mimi.havenmessenger.com, EKU clientAuth.
-
-Everything else: made by make.sh in this directory with OpenSSL 3.0.
-
-ku-int-no-cert-sign.pem, ku-int-no-ku.pem, ku-leaf-no-cert-sign.pem,
-ku-leaf-no-ku.pem: made by make-key-usage.sh in this directory with
-OpenSSL 3.0 on 2026-12-16. The first intermediate has a critical KeyUsage
-without keyCertSign, the second has none, and the leaves each have a
-KeyUsage without keyCertSign, EKU clientAuth, and SAN DNS:a.example. They
-are the RFC 5280 §6.1.4(n) cases for the path webpki validates.
-
-eku-ku-root.pem, eku-ku-int-no-ku.pem, eku-ku-leaf-bad-eku.pem: PEM
-conversions of mimi-mls's tests/fixtures/x509/ku-root.der,
-ku-int-no-ku.der and ku-leaf-bad-eku.der (generate_key_usage.py), copied
-here for the provider's fail-closed EKU test on 2026-12-16.
+# PROVENANCE: certificates for PKIX/DANE provider authentication tests
+# (beads mimid-75nk.5 and mimid-t9ov; hashes added by mimid-hehk.249)
+#
+# haven-root.pem, haven-client.pem: Haven's MIMI root CA and client
+# certificate, as Jason Bolduc posted them in zulip.ietf.org #mimi, topic
+# "remote MIMI interop table", messages 238225 and 238226, 2026-11-15.
+# There is no source-repository commit for these two files. The copies in
+# tools/interop/haven/certs were added in mimid commit
+# 2af2dcebf8587b5a6695236f63e703c4eafa8a8a; the two files here, copied
+# into this directory in mimid commit
+# 5cbfb0c488d3c6fb01a469a59a6f15c181fa13e7, are byte-identical to them.
+# tools/interop/haven/certs/PROVENANCE records the OpenSSL checks. RSA
+# 4096, sha256WithRSAEncryption; client valid from 2026-11-15T16:28:43Z to
+# 2029-02-17T16:28:43Z, SAN DNS:mimi.havenmessenger.com, EKU clientAuth.
+#
+# Everything made by make.sh in this directory: OpenSSL 3.0, mimid commit
+# 5cbfb0c488d3c6fb01a469a59a6f15c181fa13e7 (2026-11-15). This covers
+# noeku.pem, a.example.pem, wildcard.pem, rsa1024.pem and other-ca.pem,
+# issued by ../tls/ca.pem (test-only key, not secret) as make.sh describes.
+#
+# ku-int-no-cert-sign.pem, ku-int-no-ku.pem, ku-leaf-no-cert-sign.pem,
+# ku-leaf-no-ku.pem: made by make-key-usage.sh in this directory with
+# OpenSSL 3.0 on 2026-12-16, mimid commit
+# 8f554fe653e29371435076260be494669a6280aa. The first intermediate has a
+# critical KeyUsage without keyCertSign, the second has none, and the
+# leaves each have a KeyUsage without keyCertSign, EKU clientAuth, and SAN
+# DNS:a.example. They are the RFC 5280 §6.1.4(n) cases for the path webpki
+# validates.
+#
+# eku-ku-root.pem, eku-ku-int-no-ku.pem, eku-ku-leaf-bad-eku.pem: PEM
+# conversions of mimi-mls's tests/fixtures/x509/ku-root.der,
+# ku-int-no-ku.der and ku-leaf-bad-eku.der (generate_key_usage.py), copied
+# here for the provider's fail-closed EKU test on 2026-12-16, mimid commit
+# 8f554fe653e29371435076260be494669a6280aa. That directory's PROVENANCE
+# records their source and hashes.
+#
+# make.sh and make-key-usage.sh draw fresh keys and signatures, so a run
+# writes new bytes; the rows below are the committed outputs, unmodified.
+#
+# SHA-256:
+5ea6b2de3c734eaa5d31aa8c841ab3dc4abd3266f1f3589e4a7f61b7016d6c3b  a.example.pem
+104cd0b0db4a8cbda23d1aebb431954801b5ec069a44edfc9647605546d65fac  eku-ku-int-no-ku.pem
+c0be50fa3103cc27c42525e9eccfc3de2385dd10237c0895db6c8386236941cc  eku-ku-leaf-bad-eku.pem
+4fd6ed21353ab40bb8760af81afcc695721bcbd19bdc2d73597e20a2fe717e44  eku-ku-root.pem
+d0ea0b4b2813fb4a37450a89f2d13b6136ecc8bb054942f5ccd27a5a05d4a0c5  haven-client.pem
+db436c31e857e0ab2cb2abad748c2657135b6374872197b4580e8317fd348d88  haven-root.pem
+9c5e3ed504d13e548846253db2f00451ae727ae9ca7c723013fd1308e8c97b83  ku-int-no-cert-sign.pem
+79e254c3e7f7b0635f2ae39bcee8edc3fbe4f0f51e9949eddb837220aa3cb64b  ku-int-no-ku.pem
+ddf1f41ee43247309db218a1bd0e419c0258e351702f6c61123338807d16df9d  ku-leaf-no-cert-sign.pem
+ea2e07dd4dd2a6f0584fd53ce7f87ceb6d5de7b696d4f7baafae4e6b7295147c  ku-leaf-no-ku.pem
+5a82c873946e3eef44c6eb1c70d0f0d8b7d2831b47a8c8369626177516023657  make-key-usage.sh
+27209a58e3c0770e85951ce18076810c9a01632dbebbef9103bbeff0bc8aa748  make.sh
+da74de69d941eca1cc9c85cbc00cea83158b1347c3a71519872352e2559cc374  noeku.pem
+8aa8dde51f8a2103f7633230af8c7866015eb026f98331578cd2428df162001d  other-ca.pem
+78881a7d96e650c9b00f82815f8739ce05f541681a542041ea0058787897c1a0  rsa1024.pem
+de7b8ef79f2dd1928f216c69f633abc907575e18a3f5e571a032ca17883a7ba1  wildcard.pem
