@@ -317,6 +317,13 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     let store = Arc::clone(&daemon.alice);
     assert_eq!(store.tenant(), &alice.tenant);
     assert_eq!(daemon.bob().tenant(), &bob.tenant);
+    // Bead mimid-hehk.317: the daemon gives every user's store the one
+    // lock of the shared blob directory, not a lock of its own; a store
+    // of an unrelated directory is not serialized with them.
+    let alice_blobs = store.blobs().unwrap();
+    assert!(alice_blobs.shares_lock(daemon.bob().blobs().unwrap()));
+    let elsewhere = BlobStore::open(dir.path().join("unrelated-blobs")).unwrap();
+    assert!(!alice_blobs.shares_lock(&elsewhere));
     {
         let state = store.state();
         let records = format!("{:?} {:?} {:?}", state.rooms, state.messages, state.people);

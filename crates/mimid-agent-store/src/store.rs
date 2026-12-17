@@ -998,7 +998,10 @@ impl Store {
     /// and the directory's total (bead mimid-hehk.292), records it
     /// ([`Store::record_upload`]), and returns its id, size and digest.
     /// The user's uploads take their turn here, so two at once cannot
-    /// both pass a share with room for one.
+    /// both pass a share with room for one; every user's upload then
+    /// takes the directory's one lock in [`BlobStore::put_upload`], so
+    /// two users at once cannot both pass the total with room for one
+    /// either (bead mimid-hehk.317).
     ///
     /// # Errors
     ///

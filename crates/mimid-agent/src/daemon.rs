@@ -51,7 +51,7 @@ use std::time::Duration;
 use mimid_agent_core::write_gate::WriteGate;
 use mimid_agent_core::{Agent, AgentConfig, AgentError, Tenant};
 use mimid_agent_irc::{IrcFrontEnd, IrcOptions, IrcRoster};
-use mimid_agent_jmap::{AgentChat, BlobStore, Options};
+use mimid_agent_jmap::{AgentChat, BlobLock, BlobStore, Options};
 use mimid_agent_store::Store;
 use mimid_agent_store::credentials::{AppPassword, Credentials, Logins};
 use mimid_agent_store::push::PushSubscriptions;
@@ -187,6 +187,10 @@ pub(crate) struct Roster {
     /// ([`StopOnWrongUser`]).
     me: std::sync::Weak<Roster>,
     config: Config,
+    /// The one lock of `<state_dir>/blobs`, which every user's store
+    /// holds (bead mimid-hehk.317): their sweeps, evictions, deletions,
+    /// upload admissions and send-time reads serialize across users.
+    blobs_lock: BlobLock,
     database: PathBuf,
     logins: Arc<Logins>,
     /// The state directory's lock, with no user configured: a user
@@ -647,6 +651,7 @@ impl Daemon {
         let roster = Arc::new_cyclic(|me| Roster {
             me: me.clone(),
             config: config.clone(),
+            blobs_lock: BlobLock::for_directory(config.state_dir.join(BLOBS_DIR)),
             database: database.clone(),
             logins: Arc::clone(&logins),
             lock,
@@ -1310,10 +1315,13 @@ impl Roster {
         // agent-frontends.md §3 step 6): the decrypted records, kept
         // across restarts (bead mimid-1wgh.13.12), with the attachments
         // (bead mimid-1wgh.14), in the one blob directory every user
-        // shares (docs/design/multi-user-agent.md §2.3).
+        // shares (docs/design/multi-user-agent.md §2.3) and under the
+        // one lock of that directory every user's store holds (bead
+        // mimid-hehk.317).
         let blobs =
             BlobStore::open_with_access(config.state_dir.join(BLOBS_DIR), config.world_access())?
-                .with_quota(config.blob_quota());
+                .with_quota(config.blob_quota())
+                .with_lock(self.blobs_lock.clone());
         let store = Store::new(agent, invites.into())
             .with_connections_per_user(config.connections_per_user)
             .with_download_limit(http::MAX_CONCURRENT_DOWNLOADS)

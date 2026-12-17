@@ -35,7 +35,10 @@
 //! ([`BlobError::OverQuota`]). A
 //! blob's time is reset whenever it is stored again
 //! ([`BlobStore::put`], [`BlobStore::put_upload`]) or read to be sent
-//! ([`BlobStore::touch`]). One lock serializes every write and deletion.
+//! ([`BlobStore::touch`]). One lock per directory, shared by every store
+//! of it in the process (the daemon gives each user's store the same
+//! one), serializes every write, deletion, upload admission and the
+//! touch and read of a blob a send references (bead mimid-hehk.317).
 //!
 //! The attachments of a chat deleted here are deleted at once
 //! ([`BlobStore::delete_if_unreferenced`], through
@@ -70,18 +73,23 @@
 //! - A user's share counts the uploads their store recorded, in memory:
 //!   after a restart, uploads from before it are no one's and count
 //!   against the total only, which they can fill, with fewer users
-//!   running than before, until their hour is up. Each user's store has
-//!   a lock of its own, so two users' uploads at once can each pass the
-//!   total and together go past it by one upload; a user's own uploads
-//!   are taken one at a time ([`crate::Store::put_blob`]).
+//!   running than before, until their hour is up. A user's own uploads
+//!   are taken one at a time ([`crate::Store::put_blob`]); all users'
+//!   uploads take the directory's one lock, so the total holds across
+//!   them (bead mimid-hehk.317).
 //! - The users running are counted as the stores alive in this process
 //!   that hold a store of this directory, by its path as given: a store
 //!   kept alive past its user's stop counts until it is dropped.
 //! - A sweep lists the directory and reads every record, and runs every
 //!   [`crate::runner::SWEEP_INTERVAL`] only, so a leftover lasts up to
-//!   its hour and that much more. Each user's store opens the directory
-//!   with a lock of its own, so a sweep can race another user's touch of
-//!   an old blob it is about to send, which then fails as not found.
+//!   its hour and that much more.
+//! - The directory's lock is one per process, by its path as given:
+//!   another process (such as `mimid-agent users remove`), or a store
+//!   that names the directory by another path, has a lock of its own,
+//!   and the total is only as exact as the stores that share it. It is
+//!   held for local file work only, never across the network I/O of an
+//!   attachment upload: a blob a send references is read into memory
+//!   under it first.
 //! - Referenced blobs (received attachments and those of kept Messages)
 //!   have no quota.
 //! - Each upload lists the directory, and the caller reads every stored
@@ -135,6 +143,30 @@ const ID_PREFIX: char = 's';
 /// Distinguishes the temporary files of concurrent writes.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
+/// Where a test pauses a blob operation, so the race of bead
+/// mimid-hehk.317 can be driven exactly: the caller holds the
+/// directory's lock at each point.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestPoint {
+    /// `put_upload` has passed its quota admission, before it writes.
+    UploadAdmitted,
+    /// `make_room` has chosen the blobs to evict, before it deletes them.
+    EvictionReady,
+    /// `sweep` has listed and statted the files, before it deletes.
+    SweepListed,
+    /// `delete_if_unreferenced` has inspected the blob, before it deletes.
+    DeleteChecked,
+    /// `touch_and_get` has touched the blob, before it reads it.
+    SendTouched,
+}
+
+/// Calls the calling thread's test hook, if it has one.
+#[cfg(test)]
+fn test_point(point: TestPoint) {
+    tests::at(point);
+}
+
 /// The blobs held by a [`Held`], by path, with how many holds each has:
 /// those a sync fetched that no saved record names yet. Process-wide,
 /// since every user's store in the daemon opens the shared directory on
@@ -164,6 +196,92 @@ static SHARES: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 /// change is one insert or decrement.
 fn shares_map() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, u64>> {
     SHARES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The lock of one blob directory, held by every [`BlobStore`] of it in
+/// this process (bead mimid-hehk.317). A clone is the same lock. It
+/// serializes writes, deletions, quota admission and a send's touch and
+/// read of a blob, so one user's sweep, eviction, chat deletion or upload
+/// cannot take a blob another is about to reference, and two uploads
+/// cannot both pass the directory's total. It is for local file work
+/// only: never held across network I/O.
+#[derive(Debug, Clone)]
+pub struct BlobLock(Arc<Mutex<()>>);
+
+impl Default for BlobLock {
+    /// A lock no store has yet; [`BlobLock::for_directory`] is the one
+    /// every store of a directory shares.
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(())))
+    }
+}
+
+impl BlobLock {
+    /// A lock no store has yet. Every store of one directory should
+    /// instead be given [`BlobLock::for_directory`]'s, or one the daemon
+    /// passes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The lock of `dir` for this process: every [`BlobStore`] that opens
+    /// `dir`, by that path, gets the same one, and the lock lives while
+    /// any store of it does. Stores of unrelated directories have
+    /// different locks, so one user's blob directory does not serialize
+    /// another's.
+    ///
+    /// A store may also be given a lock explicitly
+    /// ([`BlobStore::with_lock`]), as the daemon gives every user's store
+    /// the one it made for `<state_dir>/blobs`.
+    #[must_use]
+    pub fn for_directory(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let mut locks = locks_map();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&dir).and_then(std::sync::Weak::upgrade) {
+            return Self(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(dir, Arc::downgrade(&lock));
+        Self(lock)
+    }
+
+    /// Whether `other` is this same lock.
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Takes the lock, waiting for its holder.
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        // A panic cannot leave the directory's bookkeeping half changed:
+        // a write is a whole temporary file renamed, a deletion is one
+        // unlink, and the next operation lists the directory again.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The locks of the blob directories, by path.
+type DirectoryLocks = BTreeMap<PathBuf, std::sync::Weak<Mutex<()>>>;
+
+/// The lock of each blob directory, by path, held weakly so that a lock
+/// lives exactly as long as a store of its directory (bead
+/// mimid-hehk.317).
+///
+/// ponytail: one global map lock per open, and a linear sweep of the
+/// entries; the daemon opens one directory, so the map has one live
+/// entry. Per process: another process has locks of its own.
+static LOCKS: Mutex<DirectoryLocks> = Mutex::new(BTreeMap::new());
+
+/// Locks [`LOCKS`]. A panic cannot leave the map half changed: a change
+/// is one insert, removal or retain of whole entries.
+fn locks_map() -> std::sync::MutexGuard<'static, DirectoryLocks> {
+    LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -336,9 +454,10 @@ impl Default for BlobQuota {
 pub struct BlobStore {
     dir: PathBuf,
     quota: BlobQuota,
-    /// Held across every write and deletion, so an eviction cannot remove
-    /// a blob another thread is storing or touching.
-    writing: Arc<Mutex<()>>,
+    /// The directory's one lock (bead mimid-hehk.317): held across every
+    /// write, deletion, quota admission, and the touch and read of a blob
+    /// a send references. Every store of the directory shares it.
+    writing: BlobLock,
 }
 
 /// A stored blob no one references, for eviction.
@@ -402,10 +521,28 @@ impl BlobStore {
             }
         }
         Ok(Self {
-            dir,
+            dir: dir.clone(),
             quota: BlobQuota::default(),
-            writing: Arc::new(Mutex::new(())),
+            writing: BlobLock::for_directory(dir),
         })
+    }
+
+    /// This store held to `lock`, the one lock of its directory (bead
+    /// mimid-hehk.317): the daemon gives every user's store the one it
+    /// made for `<state_dir>/blobs`, so their sweeps, evictions,
+    /// deletions, uploads and sends serialize with each other. A store
+    /// given no lock uses its directory's ([`BlobLock::for_directory`]).
+    #[must_use]
+    pub fn with_lock(mut self, lock: BlobLock) -> Self {
+        self.writing = lock;
+        self
+    }
+
+    /// Whether this store and `other` are serialized by the same
+    /// directory lock (bead mimid-hehk.317).
+    #[must_use]
+    pub fn shares_lock(&self, other: &Self) -> bool {
+        self.writing.is_same(&other.writing)
     }
 
     /// This store with each user's unreferenced uploads held to `quota`,
@@ -499,6 +636,8 @@ impl BlobStore {
         let id = blob_id(&Sha256::digest(content).into());
         if !self.dir.join(&id).is_file() {
             self.make_room(content.len() as u64, referenced, own, now)?;
+            #[cfg(test)]
+            test_point(TestPoint::UploadAdmitted);
         }
         self.write(content, now)
     }
@@ -536,6 +675,11 @@ impl BlobStore {
             return Ok(false);
         }
         let _writing = self.lock();
+        self.touch_locked(id, now)
+    }
+
+    /// [`BlobStore::touch`] with the directory's lock held.
+    fn touch_locked(&self, id: &str, now: SystemTime) -> Result<bool, BlobError> {
         let path = self.dir.join(id);
         match set_modified(&path, now) {
             Ok(()) => Ok(true),
@@ -544,10 +688,65 @@ impl BlobStore {
         }
     }
 
+    /// Resets blob `id`'s time to `now` and returns its content, both under
+    /// one hold of the directory's lock: the reference a send takes before
+    /// its network I/O (bead mimid-hehk.317). Another user's sweep, eviction
+    /// or deletion therefore either finds the blob touched and keeps it, or
+    /// has deleted it before the touch, in which case this answers `None`;
+    /// it cannot delete the blob between the touch and the read, which made
+    /// the send fail as not found. `None` if the store has no such blob (or
+    /// `id` is not a blob id).
+    ///
+    /// # Errors
+    ///
+    /// [`BlobError::Io`] if the file exists but its time cannot be set or it
+    /// cannot be read, and [`BlobError::Unsafe`] if its content no longer
+    /// matches its id.
+    pub fn touch_and_get(&self, id: &str, now: SystemTime) -> Result<Option<Vec<u8>>, BlobError> {
+        let _writing = self.lock();
+        self.touch_and_get_locked(id, now)
+    }
+
+    /// [`BlobStore::touch_and_get`] for each of `ids`, all under one
+    /// hold of the directory's lock: the reference a send takes for all
+    /// its attachments before its network I/O, so another user's sweep,
+    /// eviction or deletion cannot take one of them between its touch
+    /// and its read, nor between two of them. The answers are in `ids`'
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BlobStore::touch_and_get`].
+    pub fn touch_and_get_all<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+        now: SystemTime,
+    ) -> Result<Vec<Option<Vec<u8>>>, BlobError> {
+        let _writing = self.lock();
+        ids.into_iter()
+            .map(|id| self.touch_and_get_locked(id, now))
+            .collect()
+    }
+
+    /// [`BlobStore::touch_and_get`] with the directory's lock held.
+    fn touch_and_get_locked(
+        &self,
+        id: &str,
+        now: SystemTime,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        if digest_of(id).is_none() {
+            return Ok(None);
+        }
+        if !self.touch_locked(id, now)? {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        test_point(TestPoint::SendTouched);
+        self.get_locked(id)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.writing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.writing.lock()
     }
 
     /// Refuses one more upload of `len` octets if the uploader's own
@@ -612,6 +811,10 @@ impl BlobStore {
         }
         if !fits(bytes, count) {
             return Err(BlobError::OverQuota);
+        }
+        #[cfg(test)]
+        if evict > 0 {
+            test_point(TestPoint::EvictionReady);
         }
         for blob in &unreferenced[..evict] {
             match std::fs::remove_file(&blob.path) {
@@ -690,7 +893,10 @@ impl BlobStore {
             blob || temporary
         };
         let mut swept = 0;
-        for file in self.files(unnamed)? {
+        let files = self.files(unnamed)?;
+        #[cfg(test)]
+        test_point(TestPoint::SweepListed);
+        for file in files {
             let old = now
                 .duration_since(file.modified)
                 .is_ok_and(|age| age >= MIN_UNREFERENCED_AGE);
@@ -787,6 +993,8 @@ impl BlobStore {
         if modified > stored_by {
             return Ok(false);
         }
+        #[cfg(test)]
+        test_point(TestPoint::DeleteChecked);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -801,6 +1009,7 @@ impl BlobStore {
     ///
     /// [`BlobError::Io`] if the file exists but cannot be inspected.
     pub fn info(&self, id: &str) -> Result<Option<BlobInfo>, BlobError> {
+        let _writing = self.lock();
         let Some(sha256) = digest_of(id) else {
             return Ok(None);
         };
@@ -825,6 +1034,12 @@ impl BlobStore {
     /// [`BlobError::Io`] if the file cannot be read, and
     /// [`BlobError::Unsafe`] if its content no longer matches its id.
     pub fn get(&self, id: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        let _writing = self.lock();
+        self.get_locked(id)
+    }
+
+    /// [`BlobStore::get`] with the directory's lock held.
+    fn get_locked(&self, id: &str) -> Result<Option<Vec<u8>>, BlobError> {
         let Some(sha256) = digest_of(id) else {
             return Ok(None);
         };
@@ -980,6 +1195,65 @@ fn split_parameters(text: &str) -> Option<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test's hook at a [`TestPoint`].
+    type Hook = dyn Fn(TestPoint);
+
+    thread_local! {
+        /// The calling thread's hook at the [`TestPoint`]s, set by
+        /// [`on_test_point`]: thread-local so a test's pause never holds
+        /// up another test running at the same time.
+        static HOOK: std::cell::RefCell<Option<Box<Hook>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Calls the calling thread's hook, if it set one.
+    pub(super) fn at(point: TestPoint) {
+        HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(point);
+            }
+        });
+    }
+
+    /// Makes the calling thread run `hook` at each [`TestPoint`] it
+    /// reaches, until the thread ends.
+    fn on_test_point(hook: impl Fn(TestPoint) + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// A hook that waits at `point` until `release` is told, first
+    /// telling `reached` it is there.
+    fn pause_at(
+        point: TestPoint,
+        reached: std::sync::mpsc::Sender<()>,
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    ) -> impl Fn(TestPoint) + 'static {
+        move |at| {
+            if at != point {
+                return;
+            }
+            let _ = reached.send(());
+            let (released, wake) = &*release;
+            let mut released = released
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*released {
+                released = wake
+                    .wait(released)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+
+    /// Lets every thread waiting in [`pause_at`] go.
+    fn release(release: &std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>) {
+        let (released, wake) = &**release;
+        *released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
+    }
 
     #[test]
     fn unhex_reads_either_case_and_refuses_the_rest() {
@@ -1202,6 +1476,257 @@ mod tests {
         assert_eq!(store.total(), BlobQuota::new(1000, 1));
         drop(alice);
         assert!(has(&store, &a) && has(&store, &b));
+    }
+
+    /// Bead mimid-hehk.317: every store of one blob directory shares its
+    /// one lock; a store of another directory has a lock of its own.
+    #[test]
+    fn a_directory_has_one_lock_shared_by_its_stores_only() {
+        let (dir, store) = store();
+        let same = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let (_other_dir, other) = self::store();
+
+        assert!(store.shares_lock(&same));
+        assert!(store.shares_lock(&store.clone()));
+        assert!(!store.shares_lock(&other));
+
+        let held = store.lock();
+        assert!(
+            same.writing.0.try_lock().is_err(),
+            "one directory, one lock"
+        );
+        assert!(
+            other.writing.0.try_lock().is_ok(),
+            "another directory, another lock"
+        );
+        drop(held);
+        assert!(same.writing.0.try_lock().is_ok());
+    }
+
+    /// Bead mimid-hehk.317 (regression): an upload no running user's
+    /// share counts leaves one place of the directory's total for two
+    /// users' simultaneous uploads. Without one lock both pass the total
+    /// and both write; with it the second is admitted only after the
+    /// first wrote, finds no room and is refused.
+    #[test]
+    fn two_users_uploading_at_once_cannot_pass_the_directory_total() {
+        let (dir, store) = quota_store(BlobQuota::new(1 << 20, 1));
+        let none = BTreeSet::new();
+        store.put_upload(b"orphan", &none, &none, t0()).unwrap();
+        let alice = BlobStore::open(dir.path().join("blobs"))
+            .unwrap()
+            .with_quota(BlobQuota::new(1 << 20, 1));
+        let bob = BlobStore::open(dir.path().join("blobs"))
+            .unwrap()
+            .with_quota(BlobQuota::new(1 << 20, 1));
+        assert!(alice.shares_lock(&bob));
+        let _alice_share = alice.share();
+        let _bob_share = bob.share();
+        let at = t0() + mins(1);
+
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let alice_thread = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                on_test_point(pause_at(TestPoint::UploadAdmitted, admitted_tx, gate));
+                alice.put_upload(b"alice", &BTreeSet::new(), &BTreeSet::new(), at)
+            })
+        };
+        // Alice passed the admission and is paused before her write.
+        admitted_rx.recv().unwrap();
+        let (calling_tx, calling_rx) = std::sync::mpsc::channel();
+        let bob_thread = std::thread::spawn(move || {
+            calling_tx.send(()).unwrap();
+            bob.put_upload(b"bob", &BTreeSet::new(), &BTreeSet::new(), at)
+        });
+        calling_rx.recv().unwrap();
+        assert!(
+            admitted_rx.try_recv().is_err(),
+            "bob was admitted while alice held the directory's lock"
+        );
+        release(&gate);
+        let alice_result = alice_thread.join().unwrap();
+        let bob_result = bob_thread.join().unwrap();
+        assert!(alice_result.is_ok(), "{alice_result:?}");
+        assert!(
+            matches!(bob_result, Err(BlobError::OverQuota)),
+            "{bob_result:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
+            2,
+            "the orphan and the one admitted upload"
+        );
+    }
+
+    /// Bead mimid-hehk.317 (regression): a send's touches and reads are one
+    /// reference under one hold of the directory's lock, so another
+    /// user's sweep cannot delete a blob between them.
+    #[test]
+    fn a_sends_touches_and_reads_are_one_reference_under_the_directory_lock() {
+        let (dir, store) = store();
+        let none = BTreeSet::new();
+        let first = store.put_upload(b"first", &none, &none, t0()).unwrap();
+        let second = store.put_upload(b"second", &none, &none, t0()).unwrap();
+        let sender = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let sweeper = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let at = t0() + MIN_UNREFERENCED_AGE;
+        let ids = [first.id.as_ref().to_owned(), second.id.as_ref().to_owned()];
+
+        let (touched_tx, touched_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let sending = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                on_test_point(pause_at(TestPoint::SendTouched, touched_tx, gate));
+                sender.touch_and_get_all(ids.iter().map(String::as_str), at)
+            })
+        };
+        // The send has touched its first blob and is paused before its
+        // read, holding the directory's lock.
+        touched_rx.recv().unwrap();
+        let (sweeping_tx, sweeping_rx) = std::sync::mpsc::channel();
+        let sweeping = std::thread::spawn(move || {
+            sweeping_tx.send(()).unwrap();
+            sweeper.sweep(&none, at)
+        });
+        sweeping_rx.recv().unwrap();
+        assert!(
+            store.writing.0.try_lock().is_err(),
+            "the send holds the directory's lock from its first touch to its last read"
+        );
+        release(&gate);
+        assert_eq!(
+            sending.join().unwrap().unwrap(),
+            vec![Some(b"first".to_vec()), Some(b"second".to_vec())]
+        );
+        // The sweep ran after both touches and found both blobs young.
+        assert_eq!(sweeping.join().unwrap().unwrap(), 0);
+        assert!(has(&store, &first) && has(&store, &second));
+    }
+
+    /// Bead mimid-hehk.317 (regression): a sweep that listed the blob
+    /// before the send's touch finishes its delete before the send can
+    /// touch, so the send finds nothing rather than a blob that vanishes
+    /// after a successful touch.
+    #[test]
+    fn a_sweep_that_listed_first_deletes_before_a_send_touches() {
+        let (dir, store) = store();
+        let none = BTreeSet::new();
+        let blob = store.put_upload(b"old", &none, &none, t0()).unwrap();
+        let sweeper = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let sender = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let at = t0() + MIN_UNREFERENCED_AGE;
+
+        let (listed_tx, listed_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let sweeping = {
+            let gate = Arc::clone(&gate);
+            let none = none.clone();
+            std::thread::spawn(move || {
+                on_test_point(pause_at(TestPoint::SweepListed, listed_tx, gate));
+                sweeper.sweep(&none, at)
+            })
+        };
+        // The sweep has statted the old blob and is paused before the
+        // delete; it holds the directory's lock.
+        listed_rx.recv().unwrap();
+        let id = blob.id.as_ref().to_owned();
+        let (calling_tx, calling_rx) = std::sync::mpsc::channel();
+        let sending = std::thread::spawn(move || {
+            calling_tx.send(()).unwrap();
+            sender.touch_and_get(&id, at)
+        });
+        calling_rx.recv().unwrap();
+        assert!(store.writing.0.try_lock().is_err());
+        release(&gate);
+        assert_eq!(sweeping.join().unwrap().unwrap(), 1);
+        assert_eq!(sending.join().unwrap().unwrap(), None);
+        assert!(!has(&store, &blob));
+    }
+
+    /// Bead mimid-hehk.317 (regression): an eviction that chose its
+    /// blobs before the send's touch finishes before the send can touch,
+    /// so the send finds nothing rather than a blob that vanishes after
+    /// a successful touch.
+    #[test]
+    fn an_eviction_that_chose_first_finishes_before_a_send_touches() {
+        let (dir, store) = quota_store(BlobQuota::new(1000, 1));
+        let none = BTreeSet::new();
+        let old = store.put_upload(b"old", &none, &none, t0()).unwrap();
+        let evictor = BlobStore::open(dir.path().join("blobs"))
+            .unwrap()
+            .with_quota(BlobQuota::new(1000, 1));
+        let sender = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let at = t0() + MIN_UNREFERENCED_AGE;
+
+        let (chosen_tx, chosen_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let evicting = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                on_test_point(pause_at(TestPoint::EvictionReady, chosen_tx, gate));
+                evictor.put_upload(b"new", &BTreeSet::new(), &BTreeSet::new(), at)
+            })
+        };
+        // The eviction has chosen the old blob and is paused before the
+        // delete, holding the directory's lock.
+        chosen_rx.recv().unwrap();
+        let id = old.id.as_ref().to_owned();
+        let (calling_tx, calling_rx) = std::sync::mpsc::channel();
+        let sending = std::thread::spawn(move || {
+            calling_tx.send(()).unwrap();
+            sender.touch_and_get(&id, at)
+        });
+        calling_rx.recv().unwrap();
+        assert!(store.writing.0.try_lock().is_err());
+        release(&gate);
+        let new = evicting.join().unwrap().unwrap();
+        assert_eq!(sending.join().unwrap().unwrap(), None);
+        assert!(!has(&store, &old));
+        assert!(has(&store, &new));
+    }
+
+    /// Bead mimid-hehk.317 (regression): a chat deletion that inspected
+    /// the blob before the send's touch finishes before the send can
+    /// touch, so the send finds nothing rather than a blob that vanishes
+    /// after a successful touch.
+    #[test]
+    fn a_deletion_that_inspected_first_finishes_before_a_send_touches() {
+        let (dir, store) = store();
+        let none = BTreeSet::new();
+        let blob = store.put_upload(b"old", &none, &none, t0()).unwrap();
+        let deleter = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let sender = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let at = t0() + MIN_UNREFERENCED_AGE;
+
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let deleting = {
+            let gate = Arc::clone(&gate);
+            let id = blob.id.as_ref().to_owned();
+            let none = none.clone();
+            std::thread::spawn(move || {
+                on_test_point(pause_at(TestPoint::DeleteChecked, checked_tx, gate));
+                deleter.delete_if_unreferenced(&id, &none, at)
+            })
+        };
+        // The deletion has inspected the old blob and is paused before
+        // the delete, holding the directory's lock.
+        checked_rx.recv().unwrap();
+        let id = blob.id.as_ref().to_owned();
+        let (calling_tx, calling_rx) = std::sync::mpsc::channel();
+        let sending = std::thread::spawn(move || {
+            calling_tx.send(()).unwrap();
+            sender.touch_and_get(&id, at)
+        });
+        calling_rx.recv().unwrap();
+        assert!(store.writing.0.try_lock().is_err());
+        release(&gate);
+        assert!(deleting.join().unwrap().unwrap());
+        assert_eq!(sending.join().unwrap().unwrap(), None);
+        assert!(!has(&store, &blob));
     }
 
     #[test]

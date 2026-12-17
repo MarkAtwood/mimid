@@ -427,8 +427,8 @@ pub use backend::{
     AgentChat, CHANGE_LOG_LIMIT, InvitePolicy, MAX_ATTACHMENTS_PER_MESSAGE, Options,
 };
 pub use mimid_agent_store::blobs::{
-    BlobError, BlobInfo, BlobQuota, BlobStore, MAX_ATTACHMENT_LEN, MAX_UNREFERENCED_BLOB_BYTES,
-    MAX_UNREFERENCED_BLOBS, MIN_UNREFERENCED_AGE, is_media_type,
+    BlobError, BlobInfo, BlobLock, BlobQuota, BlobStore, MAX_ATTACHMENT_LEN,
+    MAX_UNREFERENCED_BLOB_BYTES, MAX_UNREFERENCED_BLOBS, MIN_UNREFERENCED_AGE, is_media_type,
 };
 pub use persist::PersistError;
 pub use sync::{SyncError, SyncReport};

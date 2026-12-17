@@ -140,6 +140,12 @@ it fetched as in use, for every user's store in the process, until a
 save has written the records that name it (bead mimid-hehk.66);
 `mimid-agent users remove`, in a process of its own, cannot see the
 holds and spares any file younger than `MIN_UNREFERENCED_AGE` instead.
+One lock per directory, in the process, serializes the file operations
+of every store of it: the daemon gives each user's store the same one
+(bead mimid-hehk.317), so a sweep, eviction, chat deletion, upload
+admission or a send's touch and read cannot run in the middle of
+another's. It is held for local file work only, never across the
+network I/O of an attachment upload.
 
 Every blob file ends (bead mimid-hehk.291). A message deleted here, at
 its expiry or by a retraction, and a retry's fetch for a message deleted
@@ -961,7 +967,13 @@ user's upload for up to that hour. Now:
 - **One check.** `BlobStore::put_upload`, reached only through
   `Store::put_blob`, which every front end's upload takes (JMAP's upload
   too). A user's uploads take their turn there, so two at once cannot
-  both pass a share with room for one.
+  both pass a share with room for one. Every user's store in the agent
+  holds the one lock of the shared blob directory (bead
+  mimid-hehk.317), so two users at once cannot both pass the total with
+  room for one either; the same lock covers sweeps, evictions, chat
+  deletions and the touch and read of a blob a send references. It is
+  held for local file work only, never across an attachment upload's
+  network I/O.
 - **Refused:** as before, JMAP's upload is `403` with type
   `urn:ietf:params:jmap:error:overQuota`, and the front-end socket's
   `BlobPut` `forbidden`. The test is
@@ -970,9 +982,11 @@ user's upload for up to that hour. Now:
 - **Costs:** the uploads a user's store records are in memory, so after
   a restart those from before it are no one's: they count against the
   total only, and with fewer users running than before they can fill it
-  until their hour is up. Each user's store has a blob lock of its own,
-  so two users' uploads at once can together pass the total by one
-  upload. Referenced blobs (received attachments, those of kept
+  until their hour is up. The directory's lock is one per process, by
+  its path as given: another process (such as `mimid-agent users
+  remove`), or a store that names the directory by another path, has a
+  lock of its own, and the total is only as exact as the stores that
+  share it. Referenced blobs (received attachments, those of kept
   Messages) still have no bound but what the users keep.
 
 ## 8. Settled and open
