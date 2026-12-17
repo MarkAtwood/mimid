@@ -1699,7 +1699,8 @@ impl Store {
     ///
     /// This device's queued changes of the room's messages go too, with
     /// the content a queued retraction kept for its undo (bead
-    /// mimid-hehk.26); the agent's outbox still sends them.
+    /// mimid-hehk.26), and the bans a queued unban of it lifted (bead
+    /// mimid-hehk.297); the agent's outbox still sends them.
     pub async fn forget_room(&self, key: &str) -> Option<ForgottenRoom> {
         let _agent = self.agent.lock().await;
         let removed = self.state().remove_room(key)?;

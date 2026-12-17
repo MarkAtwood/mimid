@@ -20,8 +20,11 @@
 //! - The notice is made when the store reads the room's leaves
 //!   (`Store::refresh_clients`), after an epoch moves; a leaf that is
 //!   in the room for less than one sync is not reported.
-//! - While sending is paused the queue grows by one message per change
-//!   the user makes, with no bound but the user's own actions.
+//! - While sending is paused the queue is coalesced as changes are made
+//!   and before the pause is checked (bead mimid-hehk.297): it holds each
+//!   key's last op, packed into messages, not one message per change,
+//!   but still grows with the distinct keys the user changes, with no
+//!   bound but the user's own actions.
 //! - With a BasicCredential this device has no SCID to compare, and says
 //!   nothing here; every new device of the user's is announced with the
 //!   count instead (self-room.md §8.2).

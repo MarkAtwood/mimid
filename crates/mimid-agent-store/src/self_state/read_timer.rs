@@ -23,7 +23,8 @@
 //! sync round past the deadline puts every held read into the self-state
 //! queue as one Ops message (more only past
 //! [`super::codec::MAX_OPS_PER_MESSAGE`] rooms or
-//! [`super::snapshot::snapshot_budget`] octets), and the queue sends it
+//! [`super::snapshot::snapshot_budget`] octets), coalesced with what is
+//! already queued (bead mimid-hehk.297), and the queue sends it
 //! ([`super::queue`]). The runner's sync loop wakes at the deadline
 //! ([`Store::read_sync_wait`]; [`crate::runner`]). So the provider sees
 //! one message some two minutes after the user stopped reading, or ten
@@ -269,6 +270,12 @@ impl Store {
                 .push(QueuedSelfState::new(&body, false));
         }
         drop(state);
+        if count > 0 {
+            // Reads join the queue coalesced, so a queue waiting out a
+            // pause does not grow by one message per release (bead
+            // mimid-hehk.297).
+            self.coalesce_self_state_queue(budget);
+        }
         tracing::debug!(
             name: "self_state_reads_released",
             rooms = reads.len(),

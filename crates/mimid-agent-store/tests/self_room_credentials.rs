@@ -33,6 +33,7 @@ use mimid_agent_core::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
 use mimid_agent_core::{Agent, AgentConfig, RoomStatus};
 use mimid_agent_store::record::{NoticeKind, Sender};
 use mimid_agent_store::self_state::merge::Key as SelfKey;
+use mimid_agent_store::self_state::read_timer::{PendingRead, PendingReads};
 use mimid_agent_store::{InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -439,7 +440,11 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_pauses_sending() {
     assert!(a.block_person(&dave, true));
     a.sync().await.unwrap();
     a.sync().await.unwrap();
-    assert_eq!(a.state().self_state_queue.len(), 2, "held while paused");
+    assert_eq!(
+        a.state().self_state_queue.len(),
+        1,
+        "held while paused, coalesced"
+    );
     assert!(a.state().self_room_watch.due.is_some(), "still due");
 
     let reported = notices(&a, own_identity);
@@ -533,4 +538,95 @@ async fn basic_each_new_own_device_raises_one_notice_with_the_count() {
     a.sync().await.unwrap();
     assert!(a.leaves_read() > read, "the first sync read the leaves");
     assert_eq!(notices(&a, new_device).len(), 2, "after a restart");
+}
+
+/// Bead mimid-hehk.297: while sending into the self room is paused, the
+/// ops queued and the reads released stay one coalesced queue instead of
+/// one message per change; once the foreign leaf is forgotten, the queue
+/// goes and the other device has the ops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_queue_coalesces_ops_and_reads_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let changes = server.changes.clone();
+    let mut a = device(&server, dir, "a").await;
+    let mut b = device(&server, dir, "b").await;
+    let log = log(&[&a, &b]);
+    for d in [&mut a, &mut b] {
+        d.use_did_webvh_credential(log.credential().unwrap())
+            .await
+            .unwrap();
+    }
+    let room = make_self_room(&mut a).await;
+    join_self_room(&mut b, &room, &changes).await;
+    let mut ghost = device(&server, dir, "ghost").await;
+    join_self_room(&mut ghost, &room, &changes).await;
+    let ghost_signature = ghost.signature_public_key().to_vec();
+    let a = store_of(a).await;
+    let b = store_of(b).await;
+    until_store(&a, &changes, |s| leaves(s, &room) == 3).await;
+    a.set_share_reads(true);
+
+    // The first round that sees the foreign leaf is paused. Ops added
+    // after it coalesce at once, before any sync (bead mimid-hehk.297).
+    a.add_person("a-carol".to_owned(), CAROL, Some("Carol".to_owned()));
+    a.sync().await.unwrap();
+    let dave = a.add_person("a-dave".to_owned(), DAVE, None);
+    assert!(a.block_person(&dave.key, true));
+    assert!(a.block_person(&dave.key, false));
+    assert_eq!(
+        a.state().self_state_queue.len(),
+        1,
+        "ops added while paused coalesce"
+    );
+
+    // A read released in each of three rounds joins that one message,
+    // rather than adding one per read.
+    let read_room = "mimi://a.example/r/reads";
+    for read_at in 1..=3u64 {
+        {
+            let mut state = a.state();
+            state.pending_reads = PendingReads {
+                reads: BTreeMap::from([(
+                    read_room.to_owned(),
+                    PendingRead {
+                        room: read_room.to_owned(),
+                        accepted_at: read_at,
+                        message_id: "ab".repeat(32),
+                        read_at,
+                    },
+                )]),
+                due: Some(0),
+                first_held: Some(0),
+            };
+        }
+        a.sync().await.unwrap();
+        assert_eq!(
+            a.state().self_state_queue.len(),
+            1,
+            "the read released in round {read_at} coalesced"
+        );
+    }
+    assert!(
+        a.self_state()
+            .get(&SelfKey::Read(read_room.to_owned()))
+            .is_none(),
+        "nothing is sent while paused"
+    );
+
+    // The leaf gone, the whole queue goes, the reads with it.
+    forget(&a, &ghost_signature).await;
+    until_store(&a, &changes, |s| {
+        leaves(s, &room) == 2
+            && s.state().self_state_queue.is_empty()
+            && s.self_state()
+                .get(&SelfKey::Read(read_room.to_owned()))
+                .is_some()
+    })
+    .await;
+    until_store(&b, &changes, |s| {
+        has_contact_register(s, CAROL) && has_contact_register(s, DAVE)
+    })
+    .await;
 }

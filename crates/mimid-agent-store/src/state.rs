@@ -447,9 +447,10 @@ impl State {
     /// Deletes room `key` with everything the store keeps of it
     /// (docs/design/agent-frontends.md §7.9): the room record, its
     /// messages, bans and read positions, the attachments of its messages
-    /// waiting for a retry, the tombstones of its deleted messages, and
-    /// this device's queued changes of those messages, which could only
-    /// be undone on records that are gone (bead mimid-hehk.26). A
+    /// waiting for a retry, the tombstones of its deleted messages, the
+    /// bans an unban of it queued lifted (bead mimid-hehk.297), and this
+    /// device's queued changes of those messages, which could only be
+    /// undone on records that are gone (bead mimid-hehk.26). A
     /// [`Tombstone::Room`] takes their place, so that the journal
     /// delivering the room's events again does not store them again
     /// ([`State::is_forgotten`]). Returns what was deleted, or `None` if
@@ -539,6 +540,10 @@ impl State {
             .extract_if(.., |_, b| b.room == key)
             .map(|(k, _)| k)
             .collect();
+        // A lift's kept ban comes back only when the room's bans are
+        // mirrored (sync/bans.rs); a removed room's never are, so it goes
+        // with the room (bead mimid-hehk.297).
+        self.lifted_bans.retain(|b| b.room != key);
         self.read_positions.retain(|_, r| r.room != key);
         self.pending_attachments
             .retain(|p| p.room != room.uri && !messages.contains_key(&p.message));
@@ -1139,6 +1144,18 @@ mod tests {
         for (key, room) in [("B1", "R1"), ("B2", "R2")] {
             state.bans.insert(key.into(), ban(key, room));
         }
+        // An unban's kept record for each room, and queued edits of a
+        // message of each room (bead mimid-hehk.297).
+        for (key, room) in [("L1", "R1"), ("L2", "R2")] {
+            state.lifted_bans.push(ban(key, room));
+        }
+        for (n, message) in [(1, "M1"), (2, "M4")] {
+            state.queue_change(QueuedChange {
+                mimi_id: Octets([n; 32]),
+                message: message.into(),
+                undo: crate::queued::Undo::Edit { edited_at: None },
+            });
+        }
         for (key, room) in [("C1", "R1"), ("C2", "R2")] {
             state.read_positions.insert(
                 key.into(),
@@ -1172,6 +1189,14 @@ mod tests {
         assert_eq!(state.messages.keys().collect::<Vec<_>>(), ["M4"]);
         assert_eq!(state.bans.keys().collect::<Vec<_>>(), ["B2"]);
         assert_eq!(state.read_positions.keys().collect::<Vec<_>>(), ["C2"]);
+        let lifted: Vec<&str> = state.lifted_bans.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(lifted, ["L2"], "the left room's lifted ban goes");
+        let queued: Vec<&str> = state
+            .queued_changes
+            .iter()
+            .map(|q| q.message.as_str())
+            .collect();
+        assert_eq!(queued, ["M4"], "the left room's queued edit goes");
         let waiting: Vec<&str> = state
             .pending_attachments
             .iter()

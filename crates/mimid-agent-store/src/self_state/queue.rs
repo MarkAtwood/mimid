@@ -17,6 +17,10 @@
 //! through the journal as this device's own, and the merge records its
 //! hub version against the key ([`crate::self_state::receive`]).
 //!
+//! While sending is paused, the queue is coalesced as each op is added,
+//! and again before the pause is checked, so it stays bounded rather
+//! than growing by one message per change (bead mimid-hehk.297).
+//!
 //! Once the runner's stop signal is up ([`Store::stopping`]), no further
 //! message is sent: what is left stays in the queue, which is saved, and
 //! goes at the next start (decision mimid-1wgh.260).
@@ -359,7 +363,41 @@ impl Store {
         self.state()
             .self_state_queue
             .push(QueuedSelfState::new(&body, false));
+        // A queue being sent is coalesced by the sync that sends it; one
+        // waiting out a pause has no such send, so it is coalesced now,
+        // before the pause check of the next round (bead
+        // mimid-hehk.297).
+        if self.self_room_was_paused() {
+            self.coalesce_self_state_queue(self.queue_budget());
+        }
         self.want_sync();
+    }
+
+    /// The budget [`Store::queue_self_state`] coalesces with while the
+    /// agent is not at hand ([`Store::message_budget`] is the sending
+    /// one): the test override, else the most a self-state message
+    /// carries before the provider's own limit, which sending re-packs
+    /// to ([`super::snapshot::snapshot_budget`]).
+    fn queue_budget(&self) -> usize {
+        match self
+            .snapshot_budget_override
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => super::snapshot::snapshot_budget(None),
+            octets => octets,
+        }
+    }
+
+    /// The queued self-state messages, coalesced for `budget` octets
+    /// (module documentation), so a queue whose sending is paused does
+    /// not grow by one message per op (bead mimid-hehk.297).
+    pub(crate) fn coalesce_self_state_queue(&self, budget: usize) {
+        let mut state = self.state();
+        if state.self_state_queue.is_empty() {
+            return;
+        }
+        let queue = std::mem::take(&mut state.self_state_queue);
+        state.self_state_queue = coalesce(queue, budget);
     }
 
     /// `op` with its `base` ([`with_base`]), from the self-state table and
@@ -390,7 +428,8 @@ impl Store {
     /// [`Store::stopping`]. With `[self_room] enabled` off
     /// the queue is dropped (decision mimid-1wgh.245); with no self room,
     /// or while sending there is paused (`Store::self_room_paused`;
-    /// decision mimid-1wgh.249 A), it waits.
+    /// decision mimid-1wgh.249 A), it waits, coalesced before the pause
+    /// is checked (bead mimid-hehk.297).
     pub(crate) async fn send_self_state(&self, agent: &mut Agent, report: &mut SyncReport) {
         if self.state().self_state_queue.is_empty() {
             return;
@@ -405,16 +444,14 @@ impl Store {
         let Some(room) = agent.self_room() else {
             return;
         };
+        // Coalesced before the pause check: a queue waiting out a pause
+        // is bounded too (bead mimid-hehk.297).
+        let budget = self.message_budget(agent);
+        self.coalesce_self_state_queue(budget);
         // A leaf without this device's SCID is in the room: the queue
         // waits for it to go (decision mimid-1wgh.249 A).
         if self.self_room_paused(agent, &room) {
             return;
-        }
-        let budget = self.message_budget(agent);
-        {
-            let mut state = self.state();
-            let queue = std::mem::take(&mut state.self_state_queue);
-            state.self_state_queue = coalesce(queue, budget);
         }
         loop {
             // The queue is saved: what is left goes at the next start

@@ -59,6 +59,10 @@
 //!   with its room here is dropped then, with what it kept and no
 //!   notice: there is no record to undo it on. The agent's outbox still
 //!   sends it (bead mimid-hehk.26).
+//! - A queued unban's kept record is dropped with its room
+//!   ([`State::remove_room`]); only the sync that mirrors that room's
+//!   bans would otherwise end it, and a removed room's bans are never
+//!   mirrored again (bead mimid-hehk.297).
 
 use mimi_content::MessageId;
 use mimid_agent_core::Agent;

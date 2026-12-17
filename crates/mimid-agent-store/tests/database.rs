@@ -676,6 +676,72 @@ fn database_at(path: &std::path::Path) -> Database {
     Database::open(path, &bob_at(path)).unwrap()
 }
 
+/// Bead mimid-hehk.297: a room removed here takes the bans a queued
+/// unban of it lifted, and this device's queued changes of its messages,
+/// with it. The next save deletes those meta rows, and a reopened
+/// database writes nothing for them again.
+#[test]
+fn a_removed_rooms_queued_records_are_not_saved_again() {
+    use mimid_agent_store::queued::{QueuedChange, Undo};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::new(BOB);
+    state.insert_room(Room {
+        key: "R1".to_owned(),
+        uri: "mimi://a.example/r/one".to_owned(),
+        name: None,
+        subject: None,
+        subject_set: None,
+        status: RoomStatus::Active,
+        participants: Vec::new(),
+        role_names: BTreeMap::new(),
+        role_capabilities: BTreeMap::new(),
+        message_expiry_seconds: None,
+        direct: false,
+        parent: None,
+        call: false,
+        discoverable: false,
+        open_join: false,
+        access_set: None,
+        ext: BTreeMap::new(),
+    });
+    state.insert_message(message("M1", "R1", 1, Sender::User(ALICE.to_owned()), 1));
+    state.bans.insert(
+        "B1".to_owned(),
+        Ban {
+            key: "B1".to_owned(),
+            room: "R1".to_owned(),
+            user: CAROL.to_owned(),
+            banned_by: ALICE.to_owned(),
+            reason: Some("spam".to_owned()),
+            expires_at: None,
+            ext: BTreeMap::new(),
+        },
+    );
+    state.lifted_bans = state.bans.values().cloned().collect();
+    state.queue_change(QueuedChange {
+        mimi_id: Octets([7; 32]),
+        message: "M1".to_owned(),
+        undo: Undo::Edit {
+            edited_at: Some(1_700_000_000_000),
+        },
+    });
+    let mut db = database(&dir);
+    db.save(&state).unwrap();
+
+    state.remove_room("R1").unwrap();
+    assert!(state.lifted_bans.is_empty());
+    assert!(state.queued_changes.is_empty());
+    db.save(&state).unwrap();
+    drop(db);
+
+    let mut db = database(&dir);
+    let read = db.load(BOB).unwrap().unwrap();
+    assert_eq!(read, state);
+    assert!(read.lifted_bans.is_empty());
+    assert!(read.queued_changes.is_empty());
+    assert_eq!(db.save(&read).unwrap(), 0, "the meta rows stay gone");
+}
+
 #[test]
 fn a_damaged_row_is_refused() {
     let dir = tempfile::tempdir().unwrap();
