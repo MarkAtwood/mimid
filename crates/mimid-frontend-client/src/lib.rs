@@ -38,6 +38,15 @@
 //! keeps its names in its own database, not in the records (note §3.3
 //! item 1).
 //!
+//! The reader hands `Changed` frames to that hook through a queue of at
+//! most [`mimid_agent_store::feed::MAX_LOGGED_CHANGES`], the agent feed's
+//! own log size. A hook that holds the client while more than that many
+//! frames arrive overflows the queue: the reader stops and ends the
+//! connection, and the client loads the mirror anew on the next one
+//! before following the feed. That is the same recovery as the agent's
+//! `TooOld`, taken before the client can fall further behind, rather
+//! than an unbounded queue or a lost change (bead mimid-hehk.298).
+//!
 //! [`StoreApi::subscribe`]: mimid_agent_store::api::StoreApi::subscribe
 //! [`StoreApi::changes_since`]: mimid_agent_store::api::StoreApi::changes_since
 //!
@@ -88,6 +97,10 @@
 //!   lock, so an operation that holds that lock for longer than
 //!   [`IDLE_PONG_TIMEOUT`] can look like a dead peer. Any frame counts as
 //!   the answer, not only the `Ping`'s.
+//! - An overflowing change queue ends the connection at once, but the
+//!   reload waits for the running [`ChangeHook`] future to return: the
+//!   client cannot cancel the front end's hook. Until then no more frames
+//!   are read, so the queue and the mirror stay bounded.
 //! - A load whose connection ends after `Load` but before its
 //!   `Subscribe` is answered is not announced: [`ChangeHook::on_reload`]
 //!   does not run and no tick is sent for it. The next connection loads
@@ -163,9 +176,9 @@ use mimid_agent_store::api::{ApiFuture, RemoteError};
 use mimid_agent_store::credentials::limits::Limiter;
 use mimid_agent_store::{Boot, Change, State};
 use mimid_frontend::{AgentHello, AgentMessage, OLDEST_VERSION, Op, Payload, Secret, VERSION};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::link::{Call, Link, Pushed};
+use crate::link::{CHANGE_QUEUE, Call, Link, Pushed};
 use crate::mirror::LocalFeed;
 
 /// How long the client waits before it connects again after the
@@ -523,11 +536,12 @@ struct Shared {
     /// load is announced: set after the hook and the subscribers' tick
     /// (bead mimid-hehk.181).
     at: Mutex<Option<(Boot, u64)>>,
-    /// Whether the mirror was loaded anew and the load has not been
-    /// announced: the connection ended after `Load`, before
-    /// `Subscribe` was answered. The next connection loads again rather
-    /// than resuming `at`, so the state the subscribers are shown is
-    /// the one `on_reload` saw (bead mimid-hehk.181).
+    /// Whether the next connection must load the mirror anew before it
+    /// follows the feed: a load whose `Subscribe` was never answered left
+    /// state nobody was told about (bead mimid-hehk.181), or the reader's
+    /// bounded change queue overflowed and its frames were not applied
+    /// (bead mimid-hehk.298). Either way resuming `at` would show
+    /// subscribers something other than what the hook saw.
     reload_owed: AtomicBool,
     /// Whether a load has been announced: a later one is a reload.
     loaded: AtomicBool,
@@ -703,9 +717,10 @@ async fn begin(
     *lock(&shared.link) = Some(Arc::clone(&link));
     let saved = *lock(&shared.at);
     // A load whose Subscribe was never answered swapped the mirror but
-    // told no one: resuming `at` would leave the subscribers with no
-    // on_reload and no tick for the state they read (bead
-    // mimid-hehk.181).
+    // told no one, and an overflow ended the connection with changes
+    // unapplied: either way resuming `at` would leave the subscribers
+    // with a mirror that is not the state they were shown (beads
+    // mimid-hehk.181, mimid-hehk.298).
     let owed = shared.reload_owed.load(Ordering::SeqCst);
     let resumed = match saved {
         Some((boot, seq)) if !owed && boot == hello.boot => link.subscribe(seq).await?,
@@ -799,7 +814,7 @@ async fn reload(
 async fn apply_batch(
     shared: &Arc<Shared>,
     first: mimid_frontend::Changed,
-    queued: &mut tokio::sync::mpsc::UnboundedReceiver<mimid_frontend::Changed>,
+    queued: &mut mpsc::Receiver<mimid_frontend::Changed>,
 ) {
     let mut batch = vec![first];
     while batch.len() < MAX_BATCH {
@@ -871,11 +886,28 @@ async fn serve(shared: &Arc<Shared>, session: &mut Session, stop: &mut watch::Re
     // first `None`, so no queued revocation or change is left
     // (bead mimid-hehk.195).
     let mut changes_open = true;
+    let mut overflow_open = true;
     let mut revoked_open = true;
     while changes_open || revoked_open {
         tokio::select! {
             biased;
             () = link::until_set(stop) => break,
+            overflow = session.pushed.overflow.recv(), if overflow_open => match overflow {
+                Some(()) => {
+                    tracing::warn!(
+                        name: "frontend_client_change_overflow",
+                        capacity = CHANGE_QUEUE,
+                        "the change hook fell behind the agent's feed; loading the mirror again"
+                    );
+                    // The reader stopped and ended the connection. A live
+                    // subscription cannot be replaced on it, so this is
+                    // recovered as a TooOld is: the next connection loads
+                    // the mirror anew before following the feed.
+                    shared.reload_owed.store(true, Ordering::SeqCst);
+                    break;
+                }
+                None => overflow_open = false,
+            },
             changed = session.pushed.changes.recv(), if changes_open => match changed {
                 Some(first) => apply_batch(shared, first, &mut session.pushed.changes).await,
                 None => changes_open = false,
@@ -1057,20 +1089,31 @@ mod tests {
     }
 
     /// A session whose pushed channels are the test's; the returned
-    /// sender holds the subscription's frame stream open.
+    /// senders hold the subscription's frame stream open and can report
+    /// an overflow.
     fn session(
-        changes: mpsc::UnboundedReceiver<Changed>,
+        changes: mpsc::Receiver<Changed>,
         revoked: mpsc::UnboundedReceiver<i64>,
-    ) -> (Session, mpsc::UnboundedSender<AgentMessage>) {
+    ) -> (
+        Session,
+        mpsc::UnboundedSender<AgentMessage>,
+        mpsc::Sender<()>,
+    ) {
         let (subscription, sender) = Call::detached();
+        let (overflow_tx, overflow) = mpsc::channel(1);
         (
             Session {
                 link: Arc::new(Link::detached()),
-                pushed: Pushed { changes, revoked },
+                pushed: Pushed {
+                    changes,
+                    overflow,
+                    revoked,
+                },
                 subscription,
                 boot: [0; 16],
             },
             sender,
+            overflow_tx,
         )
     }
 
@@ -1126,7 +1169,7 @@ mod tests {
         let at = lock(&shared.deletions).mark();
         let image = message_image("M1", "R1");
         let message: Message = mirror::typed(&image, "Message").unwrap();
-        let (_tx, mut queued) = mpsc::unbounded_channel();
+        let (_tx, mut queued) = mpsc::channel(CHANGE_QUEUE);
 
         let added = Changed {
             seq: 1,
@@ -1193,7 +1236,7 @@ mod tests {
         };
         let at = lock(&shared.deletions).mark();
         let old: Message = mirror::typed(&message_image("M1", "R1"), "Message").unwrap();
-        let (_tx, mut queued) = mpsc::unbounded_channel();
+        let (_tx, mut queued) = mpsc::channel(CHANGE_QUEUE);
         let newer = Changed {
             seq: 1,
             change: Change::MessageAdded("M1".to_owned()),
@@ -1217,9 +1260,9 @@ mod tests {
     #[tokio::test]
     async fn a_revocation_queued_before_the_reader_ends_is_applied() {
         let shared = shared();
-        let (changes_tx, changes) = mpsc::unbounded_channel();
+        let (changes_tx, changes) = mpsc::channel(CHANGE_QUEUE);
         let (revoked_tx, revoked) = mpsc::unbounded_channel();
-        let (mut session, _subscription) = session(changes, revoked);
+        let (mut session, _subscription, _overflow) = session(changes, revoked);
         let (_stop_tx, mut stop) = watch::channel(false);
 
         revoked_tx.send(42).unwrap();
@@ -1240,12 +1283,12 @@ mod tests {
     #[tokio::test]
     async fn changes_and_a_revocation_queued_together_are_both_applied() {
         let shared = shared();
-        let (changes_tx, changes) = mpsc::unbounded_channel();
+        let (changes_tx, changes) = mpsc::channel(CHANGE_QUEUE);
         let (revoked_tx, revoked) = mpsc::unbounded_channel();
-        let (mut session, _subscription) = session(changes, revoked);
+        let (mut session, _subscription, _overflow) = session(changes, revoked);
         let (_stop_tx, mut stop) = watch::channel(false);
 
-        changes_tx.send(changed(1)).unwrap();
+        changes_tx.try_send(changed(1)).unwrap();
         revoked_tx.send(42).unwrap();
         drop(revoked_tx);
         drop(changes_tx);
@@ -1256,5 +1299,29 @@ mod tests {
         let queued = feed.since(0).unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].1, StoreChange::InvitePending(7));
+    }
+
+    /// An overflow is handled before the changes still queued behind it:
+    /// none of that connection's frames is applied to the old mirror, and
+    /// the next connection is told to load (bead mimid-hehk.298).
+    #[tokio::test]
+    async fn an_overflow_takes_the_reload_path_before_queued_changes() {
+        let shared = shared();
+        let (changes_tx, changes) = mpsc::channel(CHANGE_QUEUE);
+        let (_revoked_tx, revoked) = mpsc::unbounded_channel();
+        let (mut session, _subscription, overflow) = session(changes, revoked);
+        let (_stop_tx, mut stop) = watch::channel(false);
+
+        changes_tx.try_send(changed(1)).unwrap();
+        overflow.try_send(()).unwrap();
+        serve(&shared, &mut session, &mut stop).await;
+
+        assert!(shared.reload_owed.load(Ordering::SeqCst));
+        assert_eq!(lock(&shared.feed).last(), 0, "no stale change applied");
+        assert_eq!(
+            session.pushed.changes.len(),
+            1,
+            "the queued change waits for the reload"
+        );
     }
 }

@@ -13,6 +13,13 @@
 //! waits for a place rather than being refused by the agent. When the
 //! connection ends, every request still waiting is answered
 //! [`RemoteError::Lost`], and any request after it [`RemoteError::AgentDown`].
+//!
+//! `Changed` frames wait for the client's change hook in a queue of at
+//! most [`MAX_LOGGED_CHANGES`] (the feed's own log size). A queue that
+//! fills has more frames than the agent's log keeps: the reader reports
+//! the overflow and stops, and the client takes the reload path rather
+//! than growing without bound or losing the frame silently (bead
+//! mimid-hehk.298).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,6 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use mimid_agent_store::api::RemoteError;
+use mimid_agent_store::feed::MAX_LOGGED_CHANGES;
 use mimid_frontend::{
     AgentHello, AgentMessage, Changed, ErrorMessage, FrontEndHello, FrontEndMessage, MAX_FRAME_LEN,
     Op, Payload, RecordEntry, Request, Secret, flow, frame,
@@ -71,6 +79,14 @@ const LENGTH_PREFIX: usize = 4;
 /// INVENTED, NOT FROM SPEC: the outstanding requests and a few more.
 const WRITE_QUEUE: usize = flow::MAX_OUTSTANDING * 2;
 
+/// How many `Changed` frames the reader holds for the client task while
+/// its change hook runs: the feed's own log size.
+///
+/// Past this many queued frames the agent's log may no longer reach
+/// back to the mirror, so the client reloads instead of keeping frames
+/// the agent would answer `TooOld` for (bead mimid-hehk.298).
+pub(crate) const CHANGE_QUEUE: usize = MAX_LOGGED_CHANGES;
+
 /// How many octets the reader asks the socket for at once.
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -90,10 +106,39 @@ type Pending = Mutex<Option<HashMap<u64, mpsc::UnboundedSender<AgentMessage>>>>;
 
 /// What the agent pushes with no `id`, in the order it came.
 pub(crate) struct Pushed {
-    /// `Changed` frames.
-    pub(crate) changes: mpsc::UnboundedReceiver<Changed>,
+    /// `Changed` frames, at most [`CHANGE_QUEUE`] of them.
+    pub(crate) changes: mpsc::Receiver<Changed>,
+    /// One notice if `changes` overflowed: the reader has stopped and the
+    /// client must load the mirror again before it follows the feed.
+    pub(crate) overflow: mpsc::Receiver<()>,
     /// The ids of `CredentialRevoked` frames.
     pub(crate) revoked: mpsc::UnboundedReceiver<i64>,
+}
+
+/// The reader's bounded hand-off of `Changed` frames to the client task.
+struct ChangeSink {
+    changes: mpsc::Sender<Changed>,
+    overflow: mpsc::Sender<()>,
+}
+
+impl ChangeSink {
+    /// Queues `changed`; `false` once the reader must stop.
+    ///
+    /// A full queue is not a silently dropped change: it is the agent's
+    /// `TooOld` known without waiting for it. The overflow notice is sent
+    /// first, then the reader stops, which ends the connection. The
+    /// client task takes the reload path when it can run again, after
+    /// its hook.
+    fn send(&mut self, changed: Changed) -> bool {
+        match self.changes.try_send(changed) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let _ = self.overflow.try_send(());
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
 }
 
 /// One connection, past its hello.
@@ -201,15 +246,14 @@ fn take_body(
     body: &[u8],
     pending: &Pending,
     hello: &mut Option<oneshot::Sender<AgentMessage>>,
-    changes: &mpsc::UnboundedSender<Changed>,
+    changes: &mut ChangeSink,
     revoked: &mpsc::UnboundedSender<i64>,
     activity: &Notify,
 ) -> bool {
     match AgentMessage::decode(body) {
         Ok(message) => {
             activity.notify_one();
-            route(message, pending, hello, changes, revoked);
-            true
+            route(message, pending, hello, changes, revoked)
         }
         Err(error) => {
             tracing::warn!(
@@ -235,7 +279,7 @@ async fn read_frames(
     pending: Arc<Pending>,
     closer: Arc<watch::Sender<bool>>,
     mut hello: Option<oneshot::Sender<AgentMessage>>,
-    changes: mpsc::UnboundedSender<Changed>,
+    mut changes: ChangeSink,
     revoked: mpsc::UnboundedSender<i64>,
     activity: Arc<Notify>,
 ) {
@@ -253,7 +297,14 @@ async fn read_frames(
                             break 'read;
                         }
                     };
-                    if !take_body(&body, &pending, &mut hello, &changes, &revoked, &activity) {
+                    if !take_body(
+                        &body,
+                        &pending,
+                        &mut hello,
+                        &mut changes,
+                        &revoked,
+                        &activity,
+                    ) {
                         break 'read;
                     }
                 }
@@ -292,7 +343,14 @@ async fn read_frames(
                         );
                         break;
                     }
-                    if !take_body(&body, &pending, &mut hello, &changes, &revoked, &activity) {
+                    if !take_body(
+                        &body,
+                        &pending,
+                        &mut hello,
+                        &mut changes,
+                        &revoked,
+                        &activity,
+                    ) {
                         break;
                     }
                 }
@@ -385,9 +443,9 @@ fn route(
     message: AgentMessage,
     pending: &Pending,
     hello: &mut Option<oneshot::Sender<AgentMessage>>,
-    changes: &mpsc::UnboundedSender<Changed>,
+    changes: &mut ChangeSink,
     revoked: &mpsc::UnboundedSender<i64>,
-) {
+) -> bool {
     let id = match &message {
         AgentMessage::Hello(_) | AgentMessage::Error(ErrorMessage { id: None, .. }) => {
             match hello.take() {
@@ -396,17 +454,17 @@ fn route(
                 }
                 None => tracing::debug!(?message, "a frame without an id after the hello"),
             }
-            return;
+            return true;
         }
         AgentMessage::Changed(_) => {
             if let AgentMessage::Changed(changed) = message {
-                let _ = changes.send(changed);
+                return changes.send(changed);
             }
-            return;
+            return true;
         }
         AgentMessage::CredentialRevoked(r) => {
             let _ = revoked.send(r.credential);
-            return;
+            return true;
         }
         AgentMessage::Records(r) => r.id,
         AgentMessage::Loaded(l) => l.id,
@@ -415,7 +473,7 @@ fn route(
         AgentMessage::Error(ErrorMessage { id: Some(id), .. }) => *id,
         _ => {
             tracing::debug!("a message of a kind this client does not take");
-            return;
+            return true;
         }
     };
     let tx = lock(pending).as_ref().and_then(|p| p.get(&id).cloned());
@@ -425,6 +483,7 @@ fn route(
         }
         None => tracing::debug!(id, "an answer to no request outstanding"),
     }
+    true
 }
 
 impl Output {
@@ -615,7 +674,8 @@ impl Link {
         let (closer, closed) = watch::channel(false);
         let closer = Arc::new(closer);
         let (hello_tx, hello_rx) = oneshot::channel();
-        let (changes_tx, changes) = mpsc::unbounded_channel();
+        let (changes_tx, changes) = mpsc::channel(CHANGE_QUEUE);
+        let (overflow_tx, overflow) = mpsc::channel(1);
         let (revoked_tx, revoked) = mpsc::unbounded_channel();
         let (frames, frames_rx) = mpsc::channel(WRITE_QUEUE);
         let activity = Arc::new(Notify::new());
@@ -624,7 +684,10 @@ impl Link {
             Arc::clone(&pending),
             Arc::clone(&closer),
             Some(hello_tx),
-            changes_tx,
+            ChangeSink {
+                changes: changes_tx,
+                overflow: overflow_tx,
+            },
             revoked_tx,
             Arc::clone(&activity),
         ));
@@ -674,7 +737,15 @@ impl Link {
                     activity,
                 ));
                 lock(&link.tasks).push(prober);
-                Ok((link, hello, Pushed { changes, revoked }))
+                Ok((
+                    link,
+                    hello,
+                    Pushed {
+                        changes,
+                        overflow,
+                        revoked,
+                    },
+                ))
             }
             AgentMessage::Hello(hello) => Err(ConnectError::Protocol(format!(
                 "the agent answered a hello of version {version} with version {}",
@@ -935,5 +1006,36 @@ mod tests {
             let cause = std::error::Error::source(&error).map(ToString::to_string);
             assert_eq!(cause.as_deref(), Some("no agent here"), "{error}");
         }
+    }
+
+    fn changed(seq: u64) -> Changed {
+        Changed {
+            seq,
+            change: mimid_frontend::Change::InvitePending(7),
+            record: None,
+            stub: None,
+            extra: Vec::new(),
+        }
+    }
+
+    /// The reader's hand-off holds the feed's log size and no more. One
+    /// frame past it is an overflow, reported once, and stops the reader
+    /// rather than growing the queue or losing the frame silently.
+    #[test]
+    fn the_change_queue_is_bounded_and_overflows_once() {
+        assert_eq!(CHANGE_QUEUE, MAX_LOGGED_CHANGES);
+        let (changes, queued) = mpsc::channel(CHANGE_QUEUE);
+        let (overflow, mut overflowed) = mpsc::channel(1);
+        let mut sink = ChangeSink { changes, overflow };
+        for seq in 0..CHANGE_QUEUE as u64 {
+            assert!(sink.send(changed(seq)), "frame {seq} fits");
+        }
+        assert_eq!(queued.len(), CHANGE_QUEUE);
+        assert!(overflowed.try_recv().is_err(), "nothing overflowed");
+
+        assert!(!sink.send(changed(CHANGE_QUEUE as u64)), "the reader stops");
+        assert_eq!(queued.len(), CHANGE_QUEUE, "the queue stays bounded");
+        assert_eq!(overflowed.try_recv(), Ok(()), "the overflow is reported");
+        assert!(overflowed.try_recv().is_err(), "reported once");
     }
 }
