@@ -2344,9 +2344,8 @@ mod tests {
         std::fs::create_dir_all(&work.path)?;
         let server = Server::start(&work.path, &[]).await?;
         let mut stream = tokio::net::TcpStream::connect(server.addr).await?;
-        let request = format!(
-            "GET {ACCEPT_PROBE} HTTP/1.1\r\nHost: {DOMAIN}\r\nConnection: close\r\n\r\n"
-        );
+        let request =
+            format!("GET {ACCEPT_PROBE} HTTP/1.1\r\nHost: {DOMAIN}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await?;
         let mut response = String::new();
         tokio::time::timeout(
