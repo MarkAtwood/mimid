@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mimid_agent_core::write_gate::{MAX_BATCH_DELIVERIES, WriteGate};
@@ -300,8 +300,68 @@ async fn sync_until_stored(server: &Server, bob: &Store, texts: &[String]) {
     }
 }
 
+/// Syncs until a sync fails, and returns its error.
+async fn sync_until_failed(server: &Server, bob: &Store) -> SyncError {
+    let mut watch = server.changes.watch(bob);
+    loop {
+        if let Err(error) = bob.sync().await {
+            return error;
+        }
+        watch.again("a sync that fails").await;
+    }
+}
+
 fn texts(prefix: &str) -> Vec<String> {
-    (0..BACKLOG).map(|n| format!("{prefix}-{n}")).collect()
+    texts_n(prefix, BACKLOG)
+}
+
+fn texts_n(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("{prefix}-{n}")).collect()
+}
+
+/// Records how many messages each save that adds messages was handed.
+struct BatchSizes(Mutex<Vec<usize>>);
+
+impl Frontend for BatchSizes {
+    fn before_save<'a>(
+        &'a self,
+        _store: &'a Store,
+        changes: &'a [Change],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        let messages = changes
+            .iter()
+            .filter(|change| matches!(change, Change::MessageAdded(_)))
+            .count();
+        if messages > 0 {
+            self.0.lock().unwrap().push(messages);
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Fails the second save that adds messages, as a disk or front-end
+/// failure after the first catch-up batch committed.
+struct FailSecondBatch {
+    saves: AtomicUsize,
+    failed: AtomicBool,
+}
+
+impl Frontend for FailSecondBatch {
+    fn before_save<'a>(
+        &'a self,
+        _store: &'a Store,
+        changes: &'a [Change],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        let messages = changes
+            .iter()
+            .filter(|change| matches!(change, Change::MessageAdded(_)))
+            .count();
+        if messages > 0 && self.saves.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+            self.failed.store(true, Ordering::SeqCst);
+            return Box::pin(async { Err("the second catch-up batch's save".to_owned()) });
+        }
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Counts the whole deliveries bob's agent applies from now on.
@@ -352,6 +412,45 @@ async fn a_backlog_is_applied_in_fewer_transactions_than_deliveries() {
     const { assert!(BACKLOG <= MAX_BATCH_DELIVERIES) };
 }
 
+/// A catch-up round larger than the agent's batch cap is saved in
+/// several bounded store transactions, not one transaction for the whole
+/// round: each save that adds messages has at most
+/// [`MAX_BATCH_DELIVERIES`] of them (bead mimid-vc8m.14).
+#[tokio::test]
+async fn a_catch_up_round_is_saved_in_bounded_batches() {
+    const LARGE: usize = 2 * MAX_BATCH_DELIVERIES + 17;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let shared = Shared::make(&server, dir.path()).await;
+    let bob = shared.open(&server, BOB, &shared.bob).await;
+    let mut alice = Agent::open(config(&server, ALICE, dir.path().join("alice")))
+        .await
+        .unwrap();
+    let room = room_with_bob(&server, &mut alice, &bob).await;
+    let sizes = Arc::new(BatchSizes(Mutex::default()));
+    bob.add_frontend(Arc::clone(&sizes) as Arc<dyn Frontend>);
+    let sent = texts_n("bounded", LARGE);
+    backlog(&server, &mut alice, &room, &sent).await;
+
+    sync_until_stored(&server, &bob, &sent).await;
+
+    let sizes = sizes.0.lock().unwrap().clone();
+    assert!(
+        sizes.len() >= LARGE.div_ceil(MAX_BATCH_DELIVERIES),
+        "{sizes:?} saves for {LARGE} messages"
+    );
+    assert!(
+        sizes.iter().all(|&n| n <= MAX_BATCH_DELIVERIES),
+        "a store save held a whole round: {sizes:?}"
+    );
+    assert_eq!(sizes.iter().sum::<usize>(), LARGE, "{sizes:?}");
+    for text in &sent {
+        assert_eq!(stored(&bob, text), 1, "{text}");
+    }
+    assert_eq!(journal_rows(&shared.path(), &shared.bob), 0);
+    assert_eq!(WriteGate::of(&shared.path()).refused(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_users_write_waits_for_one_delivery_not_the_backlog() {
     let dir = tempfile::tempdir().unwrap();
@@ -366,14 +465,14 @@ async fn another_users_write_waits_for_one_delivery_not_the_backlog() {
         .await
         .unwrap();
     let room = room_with_bob(&server, &mut alice, &bob).await;
-    let sent = texts("fair");
+    let sent = texts_n("fair", 2 * MAX_BATCH_DELIVERIES + 1);
     backlog(&server, &mut alice, &room, &sent).await;
 
-    // After bob's fifth delivery, with his turn held: carol's write is
-    // started on a thread of its own, and bob goes on only once she is
-    // in the queue. She reads bob's count while she holds the turn her
-    // write commits under.
-    const QUEUED_AFTER: usize = 5;
+    // After the first delivery of the second batch, with his turn held:
+    // carol's write is started on a thread of its own, and bob goes on
+    // only once she is in the queue. She reads bob's count while she
+    // holds the turn her write commits under.
+    const QUEUED_AFTER: usize = MAX_BATCH_DELIVERIES + 1;
     let gate = WriteGate::of(&shared.path());
     let applied = Arc::new(AtomicUsize::new(0));
     let writer: Arc<Mutex<Option<std::thread::JoinHandle<usize>>>> = Arc::default();
@@ -385,8 +484,8 @@ async fn another_users_write_waits_for_one_delivery_not_the_backlog() {
         bob.agent()
             .lock()
             .await
-            .after_each_delivery(Some(Box::new(move |n| {
-                applied.store(n, Ordering::SeqCst);
+            .after_each_delivery(Some(Box::new(move |_| {
+                let n = applied.fetch_add(1, Ordering::SeqCst) + 1;
                 if n != QUEUED_AFTER {
                     return;
                 }
@@ -415,20 +514,68 @@ async fn another_users_write_waits_for_one_delivery_not_the_backlog() {
         .lock()
         .unwrap()
         .take()
-        .expect("bob applied five deliveries")
+        .expect("bob applied the second batch's first delivery")
         .join()
         .unwrap();
     let total = applied.load(Ordering::SeqCst);
     for text in &sent {
         assert_eq!(stored(&bob, text), 1, "{text}");
     }
-    assert!(total >= BACKLOG, "{total} deliveries applied");
+    assert!(total >= sent.len(), "{total} deliveries applied");
     assert!(
         carol_saw <= QUEUED_AFTER + 1,
         "carol's write waited for {} of bob's deliveries after she queued, of {total}",
         carol_saw - QUEUED_AFTER
     );
     assert_eq!(gate.refused(), 0);
+}
+
+/// A save that fails after one catch-up batch committed leaves that
+/// batch's records and acknowledgement together, and the next sync
+/// delivers the rest once: no lost delivery, no duplicate (bead
+/// mimid-vc8m.14).
+#[tokio::test]
+async fn a_failed_save_after_one_catch_up_batch_keeps_the_prefix_and_repeats_nothing() {
+    const LARGE: usize = 2 * MAX_BATCH_DELIVERIES + 17;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let shared = Shared::make(&server, dir.path()).await;
+    let mut bob = shared.open(&server, BOB, &shared.bob).await;
+    let mut alice = Agent::open(config(&server, ALICE, dir.path().join("alice")))
+        .await
+        .unwrap();
+    let room = room_with_bob(&server, &mut alice, &bob).await;
+    let fail = Arc::new(FailSecondBatch {
+        saves: AtomicUsize::new(0),
+        failed: AtomicBool::new(false),
+    });
+    bob.add_frontend(Arc::clone(&fail) as Arc<dyn Frontend>);
+    let sent = texts_n("split-save", LARGE);
+    backlog(&server, &mut alice, &room, &sent).await;
+
+    let error = sync_until_failed(&server, &bob).await;
+    assert!(matches!(error, SyncError::Save(_)), "{error:?}");
+    assert!(fail.failed.load(Ordering::SeqCst));
+    let journal = journal_rows(&shared.path(), &shared.bob);
+    assert!(journal > 0 && journal < LARGE as i64, "journal {journal}");
+
+    // The process dies with the failed save: what a new start reads is
+    // what committed. The first batch is there, the rest is not.
+    drop(bob);
+    bob = shared.open(&server, BOB, &shared.bob).await;
+    let kept = sent.iter().filter(|text| stored(&bob, text) == 1).count();
+    assert!(kept > 0 && kept < LARGE, "{kept} of {LARGE} kept");
+    for text in &sent {
+        assert!(stored(&bob, text) <= 1, "{text}");
+    }
+
+    sync_until_stored(&server, &bob, &sent).await;
+    for text in &sent {
+        assert_eq!(stored(&bob, text), 1, "{text}");
+    }
+    assert_eq!(stored(&bob, "before"), 1);
+    assert_eq!(journal_rows(&shared.path(), &shared.bob), 0);
+    assert_eq!(WriteGate::of(&shared.path()).refused(), 0);
 }
 
 #[tokio::test]

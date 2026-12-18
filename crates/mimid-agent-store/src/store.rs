@@ -604,7 +604,8 @@ impl Store {
     ///
     /// The store's write methods ([`crate::action`]) do not save: the
     /// front end that called one shows the result, then saves.
-    /// [`Store::sync`] saves after each round.
+    /// [`Store::sync`] saves after each bounded batch of a round, and after
+    /// its attachment retries.
     ///
     /// # Errors
     ///
@@ -617,7 +618,9 @@ impl Store {
     /// [`Store::save`], acknowledging what `delivered` names to the agent
     /// in the transaction that writes the records
     /// (`Agent::acknowledge_in`), or, without a database, after the save.
-    /// Only [`Store::sync`] passes a delivery.
+    /// Only [`Store::sync`] passes a delivery. With a bounded catch-up it
+    /// passes one batch's receipt at a time
+    /// ([`Agent::receive_bounded`]).
     ///
     /// Do not split this into a save and a later acknowledgement. The
     /// records, the self-state registers and the acknowledgement commit

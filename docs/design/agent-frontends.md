@@ -325,7 +325,7 @@ a trait, so this needs no write to crate-jmap.
 ```
 
 - `Store::sync` does what `AgentChat::sync` did. It holds the agent
-  lock for its rounds, each round's save included, and not where it
+  lock for its rounds, each batch's save included, and not where it
   asks the provider for records that change no MLS state (bead
   mimid-1wgh.177.1.40): those requests go through the provider handle
   (`Store::provider`), which needs no agent. The account's Chats and

@@ -13,7 +13,7 @@
 //! budget allow; bug mimid-pdcx, decision mimid-1wgh.260), then sends
 //! each queued message, oldest first, into the self room through the
 //! agent's outbox (`Agent::send_content`), and drops it from the queue
-//! once the outbox has it; the round's save writes the queue. The message comes back
+//! once the outbox has it; the round's saves write the queue. The message comes back
 //! through the journal as this device's own, and the merge records its
 //! hub version against the key ([`crate::self_state::receive`]).
 //!

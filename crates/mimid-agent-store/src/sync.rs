@@ -15,6 +15,12 @@
 //! so is one deleted here since: [`State::delete_message`] keeps a
 //! tombstone until the next acknowledgement).
 //!
+//! A round is applied and saved in bounded batches
+//! ([`Agent::receive_bounded`], bead mimid-vc8m.14): a catch-up's records
+//! are not one transaction. Each batch's records and its acknowledgement
+//! commit together, then the next batch is received, so another user's
+//! write waits behind one batch, not the round.
+//!
 //! A round has two phases (bead mimid-1wgh.177.1.40, plan C2). The first,
 //! under the agent, reads the agent's delivery, settles the tombstones of
 //! rooms deleted here, and reads the tombstone generation
@@ -90,9 +96,9 @@
 //!
 //! # Limitations
 //!
-//! - The sync holds the agent for its rounds, each round's save (with
+//! - The sync holds the agent for its rounds, each batch's save (with
 //!   every front end's part in it) included; not for the Chats and
-//!   Consent lists before them, the fetch of a round's attachments
+//!   Consent lists before them, the fetch of a batch's attachments
 //!   between its phases, or the attachment retries after the rounds.
 //!   Syncs are one at a time (`Store::sync_lock`, taken before the agent),
 //!   since a sync lets go of the agent mid-round.
@@ -405,161 +411,180 @@ impl Store {
         // it before receive can fail (bead mimid-hehk.24).
         self.expire_bans(&mut agent, &mut report.problems).await;
         for _ in 0..2 {
-            // Phase 1, under the agent: what the agent delivered, and the
-            // tombstone generation as it is now (invariant I6).
-            let (events, receipt) = agent.receive().await?;
+            // One fetch, in bounded batches: each batch's records and its
+            // acknowledgement commit together, and the turn goes to any
+            // other writer between them (bead mimid-vc8m.14).
             self.snapshot_round_begins();
-            let settled = self.settle_forgotten_rooms(&agent);
             let generation = self.state().tombstone_generation;
-            // The delivery's attachments, fetched without the agent so a
-            // front end's write need not wait for them (plan C2). The
-            // receipt stays good meanwhile: only this sync, which holds
-            // the sync lock, reads or acknowledges the journal, and what
-            // is journaled meanwhile comes after the delivery.
-            let wanted = self.attachments_wanted(&events);
-            let mut prefetched = Prefetched::new();
-            if !wanted.is_empty() {
-                drop(agent);
-                prefetched = self.prefetch(wanted).await;
-                agent = self.agent.lock().await;
-            }
-            // Phase 2, under the agent: the rest of the round.
-            let mut joined = self
-                .accept_invites(&mut agent, &mut report, changes)
-                .await?;
-            // This user's rooms that this device is not in yet: a new
-            // device joins them by external Commit (decision
-            // mimid-1wgh.61). After the invites, so a room this device
-            // was invited to is joined from its Welcome. From the Chats
-            // as last listed, against the agent's state as it is now
-            // (invariant I3).
-            match agent.join_known_own_rooms().await {
-                Ok(own) => {
-                    joined += own.joined.len();
-                    report.joined.extend(own.joined);
-                    report.problems.extend(
-                        own.failed
-                            .into_iter()
-                            .map(|(room, why)| format!("joining {room} from this device: {why}")),
-                    );
+            let mut settled = Vec::new();
+            let mut joined_in_round = 0usize;
+            loop {
+                // Phase 1, under the agent: what the agent delivered.
+                let (events, receipt, more) = agent
+                    .receive_bounded(
+                        mimid_agent_core::write_gate::MAX_BATCH_DELIVERIES,
+                        mimid_agent_core::write_gate::MAX_BATCH_OCTETS,
+                    )
+                    .await?;
+                settled.extend(self.settle_forgotten_rooms(&agent));
+                // The delivery's attachments, fetched without the agent so a
+                // front end's write need not wait for them (plan C2). The
+                // receipt stays good meanwhile: only this sync, which holds
+                // the sync lock, reads or acknowledges the journal, and what
+                // is journaled meanwhile comes after the delivery.
+                let wanted = self.attachments_wanted(&events);
+                let mut prefetched = Prefetched::new();
+                if !wanted.is_empty() {
+                    drop(agent);
+                    prefetched = self.prefetch(wanted).await;
+                    agent = self.agent.lock().await;
                 }
-                Err(e) => report
-                    .problems
-                    .push(format!("joining this user's rooms: {}", with_causes(&e))),
-            }
-            // A self room made or joined in this pass lets user actions
-            // queue their ops from now on.
-            self.note_self_room(&agent);
-            // This device's first self room: what it held before goes
-            // in, read before this round applies anything that came
-            // (crate::self_state::migrate; decision mimid-1wgh.255).
-            self.migrate_to_self_room(&agent);
-            self.fill_roles(&agent);
-            self.reconcile_rooms(&agent, changes);
-            let mut committers = bans::Committers::default();
-            // This device's queued changes the hub refused, undone once
-            // every event is in, newest first (crate::queued; bead
-            // mimid-7n7n.30).
-            let refused: Vec<mimi_content::MessageId> = events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Unsent { message_id, .. } => Some(*message_id),
-                    _ => None,
-                })
-                .collect();
-            for (index, event) in events.into_iter().enumerate() {
-                if let Event::MembersChanged {
-                    room, committer, ..
-                } = &event
-                {
-                    committers.saw(room, committer.as_deref());
-                    if agent.is_self_room(room).unwrap_or(false) {
-                        self.self_room_committed();
+                // Phase 2, under the agent: the rest of the round.
+                let mut joined = self
+                    .accept_invites(&mut agent, &mut report, changes)
+                    .await?;
+                // This user's rooms that this device is not in yet: a new
+                // device joins them by external Commit (decision
+                // mimid-1wgh.61). After the invites, so a room this device
+                // was invited to is joined from its Welcome. From the Chats
+                // as last listed, against the agent's state as it is now
+                // (invariant I3).
+                match agent.join_known_own_rooms().await {
+                    Ok(own) => {
+                        joined += own.joined.len();
+                        report.joined.extend(own.joined);
+                        report.problems.extend(
+                            own.failed.into_iter().map(|(room, why)| {
+                                format!("joining {room} from this device: {why}")
+                            }),
+                        );
                     }
+                    Err(e) => report
+                        .problems
+                        .push(format!("joining this user's rooms: {}", with_causes(&e))),
                 }
-                self.apply(
-                    &mut agent,
-                    event,
-                    (index, &mut prefetched),
-                    &mut report,
-                    changes,
-                )
-                .await;
+                // A self room made or joined in this pass lets user actions
+                // queue their ops from now on.
+                self.note_self_room(&agent);
+                // This device's first self room: what it held before goes
+                // in, read before this round applies anything that came
+                // (crate::self_state::migrate; decision mimid-1wgh.255).
+                self.migrate_to_self_room(&agent);
+                self.fill_roles(&agent);
+                self.reconcile_rooms(&agent, changes);
+                let mut committers = bans::Committers::default();
+                // This device's queued changes the hub refused, undone once
+                // every event is in, newest first (crate::queued; bead
+                // mimid-7n7n.30).
+                let refused: Vec<mimi_content::MessageId> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::Unsent { message_id, .. } => Some(*message_id),
+                        _ => None,
+                    })
+                    .collect();
+                for (index, event) in events.into_iter().enumerate() {
+                    if let Event::MembersChanged {
+                        room, committer, ..
+                    } = &event
+                    {
+                        committers.saw(room, committer.as_deref());
+                        if agent.is_self_room(room).unwrap_or(false) {
+                            self.self_room_committed();
+                        }
+                    }
+                    self.apply(
+                        &mut agent,
+                        event,
+                        (index, &mut prefetched),
+                        &mut report,
+                        changes,
+                    )
+                    .await;
+                }
+                self.undo_refused(&agent, &refused, changes);
+                self.mirror_bans(&agent, &committers, changes);
+                // A Commit or a join may bring or change a person's did_webvh
+                // leaves, and may add or remove the leaves whose count is
+                // their reachability and whose keys are the Client records.
+                // All are projections of leaf state, so all are refreshed on
+                // the same moved epoch. Each reads again
+                // only the leaves of the rooms whose epoch moved, the others
+                // coming from the cache ([`leaves`]; bead mimid-7n7n.24).
+                // The agent's binding generation too: an accepted pin or an
+                // x509 check that came out otherwise changes leaves' bindings
+                // with no epoch moving (bead mimid-7n7n.10.5). Each epoch is
+                // named by its authenticator as well, as the cache's are, so
+                // a group made again under one URI at the same epoch number
+                // moves it (bead mimid-7n7n.27).
+                let epochs = agent
+                    .rooms()
+                    .into_iter()
+                    .filter(|room| room.status != RoomStatus::Left)
+                    .filter_map(|room| {
+                        leaves::ReadAt::now(&agent, &room.uri).map(|at| (room.uri, at))
+                    })
+                    .collect::<BTreeMap<String, leaves::ReadAt>>();
+                let moved = {
+                    let mut last = self
+                        .did_epochs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let moved = *last != epochs;
+                    *last = epochs;
+                    moved
+                };
+                if moved {
+                    self.refresh_dids(&agent, None, changes);
+                    self.refresh_clients(&agent, changes);
+                    // Each room's access as its epoch now says it, for a
+                    // record made before it was kept (decision mimid-1wgh.328).
+                    self.refresh_access(&agent, changes);
+                    // Discoverable rooms, and the catalogue's rooms the user
+                    // is in, as of their epochs now (room-catalogue.md §3.1).
+                    self.sight_member_rooms(&agent, changes, &mut report.problems);
+                }
+                // The pins and the user's own SCID move without an epoch (an
+                // identity change seen, an accept), and reading them is a few
+                // lookups a person, so every round reads them
+                // (crate::identity_view).
+                self.refresh_identities(&agent, changes);
+                // This device's own changes to shared state, into the self
+                // room's outbox once the agent has read this delivery, so they
+                // go in the room's epoch as this device now has it; what left
+                // the queue is saved below (crate::self_state::queue).
+                // Held reads that are due join the queue first
+                // (crate::self_state::read_timer).
+                self.release_reads(&agent);
+                self.send_self_state(&mut agent, &mut report).await;
+                // A second self room folded into the kept one, and a snapshot
+                // for a new leaf (crate::self_state::snapshot).
+                self.tend_self_rooms(&mut agent, &mut report).await;
+                // Shown, then saved and acknowledged in one transaction.
+                self.record(std::mem::take(changes));
+                self.fetched_recorded();
+                self.save_acknowledging(Some((&mut agent, receipt)))
+                    .await
+                    .map_err(SyncError::Save)?;
+                joined_in_round = joined_in_round.saturating_add(joined);
+                if !more {
+                    break;
+                }
             }
-            self.undo_refused(&agent, &refused, changes);
-            self.mirror_bans(&agent, &committers, changes);
-            // A Commit or a join may bring or change a person's did_webvh
-            // leaves, and may add or remove the leaves whose count is
-            // their reachability and whose keys are the Client records.
-            // All are projections of leaf state, so all are refreshed on
-            // the same moved epoch. Each reads again
-            // only the leaves of the rooms whose epoch moved, the others
-            // coming from the cache ([`leaves`]; bead mimid-7n7n.24).
-            // The agent's binding generation too: an accepted pin or an
-            // x509 check that came out otherwise changes leaves' bindings
-            // with no epoch moving (bead mimid-7n7n.10.5). Each epoch is
-            // named by its authenticator as well, as the cache's are, so
-            // a group made again under one URI at the same epoch number
-            // moves it (bead mimid-7n7n.27).
-            let epochs = agent
-                .rooms()
-                .into_iter()
-                .filter(|room| room.status != RoomStatus::Left)
-                .filter_map(|room| leaves::ReadAt::now(&agent, &room.uri).map(|at| (room.uri, at)))
-                .collect::<BTreeMap<String, leaves::ReadAt>>();
-            let moved = {
-                let mut last = self
-                    .did_epochs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let moved = *last != epochs;
-                *last = epochs;
-                moved
-            };
-            if moved {
-                self.refresh_dids(&agent, None, changes);
-                self.refresh_clients(&agent, changes);
-                // Each room's access as its epoch now says it, for a
-                // record made before it was kept (decision mimid-1wgh.328).
-                self.refresh_access(&agent, changes);
-                // Discoverable rooms, and the catalogue's rooms the user
-                // is in, as of their epochs now (room-catalogue.md §3.1).
-                self.sight_member_rooms(&agent, changes, &mut report.problems);
-            }
-            // The pins and the user's own SCID move without an epoch (an
-            // identity change seen, an accept), and reading them is a few
-            // lookups a person, so every round reads them
-            // (crate::identity_view).
-            self.refresh_identities(&agent, changes);
-            // This device's own changes to shared state, into the self
-            // room's outbox once the agent has read this delivery, so they
-            // go in the room's epoch as this device now has it; what left
-            // the queue is saved below (crate::self_state::queue).
-            // Held reads that are due join the queue first
-            // (crate::self_state::read_timer).
-            self.release_reads(&agent);
-            self.send_self_state(&mut agent, &mut report).await;
-            // A second self room folded into the kept one, and a snapshot
-            // for a new leaf (crate::self_state::snapshot).
-            self.tend_self_rooms(&mut agent, &mut report).await;
-            // Shown, then saved and acknowledged in one transaction.
-            self.record(std::mem::take(changes));
-            self.fetched_recorded();
-            self.save_acknowledging(Some((&mut agent, receipt)))
-                .await
-                .map_err(SyncError::Save)?;
-            // Every event that stored a message deleted before the
-            // delivery was read is acknowledged now (receive returned all
-            // those not yet acknowledged), so none of them comes again. A
-            // message sent and deleted since, between the phases, has its
-            // copy still in the journal: its tombstone, of a later
-            // generation, stays (invariant I6).
+            // Every event that stored a message deleted before the round
+            // was read is acknowledged now (receive returned all those not
+            // yet acknowledged), so none of them comes again. A message
+            // sent and deleted since, between the phases, has its copy
+            // still in the journal: its tombstone, of a later generation,
+            // stays (invariant I6). With batches, this waits until the
+            // last one: a later batch may still carry the copy the
+            // tombstone keeps out.
             {
                 let mut state = self.state();
                 state.clear_message_tombstones(generation);
                 state.clear_room_tombstones(&settled);
             }
-            if joined == 0 {
+            if joined_in_round == 0 {
                 break;
             }
         }

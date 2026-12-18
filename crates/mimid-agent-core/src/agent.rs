@@ -1,7 +1,7 @@
 //! [`Agent`]: one user's MIMI client, reached through the user's mimid
 //! server's live stream.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -1362,6 +1362,14 @@ pub struct Agent {
     self_room_enabled: bool,
     /// [`Agent::messages_fetched`]. In memory only.
     messages_fetched: u64,
+    /// Messages one `receive` fetched from the provider and a bounded
+    /// [`Agent::receive_bounded`] has not handled yet, in the order they
+    /// came. In memory only: a crash loses them, the position stays before
+    /// them, and the next receive reads them again.
+    pending: VecDeque<Fetched>,
+    /// The provider position that covers `pending`, applied to
+    /// [`State::message_state`] once they are all handled.
+    pending_state: Option<String>,
     /// Per room whose outbox entry the provider answered `rateLimited`
     /// with a `retryAfter` the stream did not wait out, when its entries
     /// may be sent again ([`Agent::finish_outbox`];
@@ -1670,6 +1678,8 @@ impl Agent {
             chat_rooms: BTreeMap::new(),
             undelivered: Vec::new(),
             messages_fetched: 0,
+            pending: VecDeque::new(),
+            pending_state: None,
             #[cfg(feature = "fail-points")]
             fail_point: None,
             #[cfg(feature = "fail-points")]
@@ -7595,13 +7605,54 @@ impl Agent {
     /// rolled back, and the agent reads its state and groups again from
     /// the database. An item that cannot be handled is an
     /// [`Event::Problem`], not an error.
+    pub async fn receive(&mut self) -> Result<(Vec<Event>, Receipt), AgentError> {
+        let (events, receipt, more) = self.receive_inner(None).await?;
+        debug_assert!(!more, "an unbounded receive left fetched messages");
+        Ok((events, receipt))
+    }
+
+    /// [`Agent::receive`] of at most `max_deliveries` of the Messages one
+    /// fetch brought, or `max_octets` of their bodies, whichever comes
+    /// first; a single Message larger than `max_octets` is still handled
+    /// whole. The third result says whether fetched Messages are still
+    /// waiting: call again for the next batch, or use [`Agent::receive`]
+    /// to take them all.
+    ///
+    /// The store uses this to bound the transaction that writes a
+    /// catch-up round's records and acknowledges them
+    /// (docs/design/multi-user-agent.md §5.2): each call returns the
+    /// journal as it is then, with the receipt for it, so the caller can
+    /// commit one batch's records with its acknowledgement before the
+    /// next. A crash loses only what is in memory; the position is not
+    /// advanced until the whole fetch is handled, so the rest comes again.
+    ///
+    /// `max_deliveries` and `max_octets` are raised to at least one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Agent::receive`].
+    pub async fn receive_bounded(
+        &mut self,
+        max_deliveries: usize,
+        max_octets: usize,
+    ) -> Result<(Vec<Event>, Receipt, bool), AgentError> {
+        self.receive_inner(Some((max_deliveries.max(1), max_octets.max(1))))
+            .await
+    }
+
+    /// [`Agent::receive`], or one bounded batch of it. `None` takes every
+    /// Message of the fetch; `Some((deliveries, octets))` takes at most
+    /// that many and leaves the rest in [`Agent::pending`].
     #[tracing::instrument(
         level = "debug",
         name = "agent_receive",
         skip_all,
         fields(fetched = tracing::field::Empty)
     )]
-    pub async fn receive(&mut self) -> Result<(Vec<Event>, Receipt), AgentError> {
+    async fn receive_inner(
+        &mut self,
+        limit: Option<(usize, usize)>,
+    ) -> Result<(Vec<Event>, Receipt, bool), AgentError> {
         let _whole = crate::latency::ROUND_TRIP_RECEIVE.start();
         // What a crash or a lost answer left in the outbox goes first, so
         // a Commit of this device is merged before later Messages need its
@@ -7618,36 +7669,66 @@ impl Agent {
             self.deliver(recheck);
             self.save_now().await?;
         }
-        let since = self.state.message_state.clone();
-        // A device that has never received and whose key nothing names
-        // yet starts at the account's current position: what is stored
-        // before it is the account's other devices' and rooms', which it
-        // cannot open (`fromNow`, binary-live-stream.md §6.2; bead
-        // mimid-1wgh.177.1.38).
-        let from_now = self.state.is_fresh();
-        // The fetch and the handling below are separate spans for the
-        // same reason as the send's two halves: one is the provider's
-        // answer, the other this agent's decryption and writes (bead
-        // mimid-604m).
-        let timed = crate::latency::ROUND_TRIP_FETCH.start();
-        let fetched = self
-            .provider
-            .messages_since(since.as_deref(), &self.state.last_handled, from_now)
-            .instrument(tracing::debug_span!("provider_fetch"))
-            .await;
-        drop(timed);
-        let (state, messages) = fetched?;
-        tracing::Span::current().record("fetched", messages.len());
-        self.messages_fetched = self
-            .messages_fetched
-            .saturating_add(u64::try_from(messages.len()).unwrap_or(u64::MAX));
-        self.save_hello().await?;
-        if messages
-            .iter()
-            .any(|message| !self.chat_rooms.contains_key(&message.chat))
-        {
-            self.read_chat_rooms(&messages).await?;
+        // One fetch at a time: a bounded batch leaves the rest here, and
+        // the next call handles it before fetching anything newer.
+        let mut fetched = None;
+        if self.pending.is_empty() {
+            let since = self.state.message_state.clone();
+            // A device that has never received and whose key nothing names
+            // yet starts at the account's current position: what is stored
+            // before it is the account's other devices' and rooms', which it
+            // cannot open (`fromNow`, binary-live-stream.md §6.2; bead
+            // mimid-1wgh.177.1.38).
+            let from_now = self.state.is_fresh();
+            // The fetch and the handling below are separate spans for the
+            // same reason as the send's two halves: one is the provider's
+            // answer, the other this agent's decryption and writes (bead
+            // mimid-604m).
+            let timed = crate::latency::ROUND_TRIP_FETCH.start();
+            let fetched_now = self
+                .provider
+                .messages_since(since.as_deref(), &self.state.last_handled, from_now)
+                .instrument(tracing::debug_span!("provider_fetch"))
+                .await;
+            drop(timed);
+            let (state, messages) = fetched_now?;
+            tracing::Span::current().record("fetched", messages.len());
+            self.messages_fetched = self
+                .messages_fetched
+                .saturating_add(u64::try_from(messages.len()).unwrap_or(u64::MAX));
+            fetched = Some((state, messages));
         }
+        self.save_hello().await?;
+        if let Some((state, messages)) = fetched {
+            if messages
+                .iter()
+                .any(|message| !self.chat_rooms.contains_key(&message.chat))
+            {
+                self.read_chat_rooms(&messages).await?;
+            }
+            self.pending = messages.into();
+            self.pending_state = Some(state);
+        }
+        let take = match limit {
+            None => self.pending.len(),
+            Some((max_deliveries, max_octets)) => {
+                let mut take = 0;
+                let mut octets = 0usize;
+                for message in &self.pending {
+                    if take >= max_deliveries {
+                        break;
+                    }
+                    let len = message.body.len();
+                    if take > 0 && octets.saturating_add(len) > max_octets {
+                        break;
+                    }
+                    take += 1;
+                    octets = octets.saturating_add(len);
+                }
+                take
+            }
+        };
+        let messages: Vec<Fetched> = self.pending.iter().take(take).cloned().collect();
         // The Messages are handled in batches under the write gate
         // (`Agent::handle_fetched`), which stops before anything that
         // awaits: a leave Commit goes to the server between two
@@ -7696,14 +7777,24 @@ impl Agent {
         self.recover_gaps().await?;
         // With Messages left for a held room, the position stays before
         // them; those handled meanwhile are skipped when they come again
-        // (`State::handled`, `State::last_handled`).
-        if !deferred {
-            self.state.message_state = Some(state);
+        // (`State::handled`, `State::last_handled`). A bounded batch also
+        // leaves the position before the Messages still in `pending`.
+        let finishing = take == self.pending.len();
+        if !deferred && finishing {
+            if let Some(state) = self.pending_state.take() {
+                self.state.message_state = Some(state);
+            }
             self.state.handled.clear();
         }
         let _turn = self.turn().await;
         self.remember_sent()?;
-        journal::read(self.db()).map_err(|e| self.dir.database_error("reading the journal", e))
+        let (events, receipt) = journal::read(self.db())
+            .map_err(|e| self.dir.database_error("reading the journal", e))?;
+        self.pending.drain(..take);
+        if self.pending.is_empty() {
+            self.pending_state = None;
+        }
+        Ok((events, receipt, !self.pending.is_empty()))
     }
 
     /// Reads the `roomId` of every Chat of the account into

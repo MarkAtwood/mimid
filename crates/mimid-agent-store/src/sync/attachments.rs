@@ -23,7 +23,7 @@
 //!   fetch at the earliest ([`crate::Store::sweep_blobs`]); a retry that
 //!   arrives after its message was deleted or retracted has its blob
 //!   deleted after the save (beads mimid-hehk.291, mimid-hehk.23). A blob fetched is named by
-//!   no saved record until the round's save, and is held as in use
+//!   no saved record until its batch's save, and is held as in use
 //!   (`Store::blobs_in_use`) until a save that writes its records has
 //!   succeeded, so neither a chat's deletion, an expiry nor an upload's
 //!   eviction by any user's store in the process takes it meanwhile

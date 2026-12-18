@@ -556,9 +556,19 @@ it go.
   count does not bound that for large deliveries. A delivery that fails
   rolls back to its savepoint alone and the ones before it commit, as
   when each was a transaction of its own. The store's save of a round
-  (records, self-state and the acknowledgement) was already one
-  transaction for the whole round and stays one: splitting it would
-  split a delivery's records from its acknowledgement.
+  was one transaction for the whole round; bead mimid-vc8m.14 split it.
+  `Agent::receive_bounded` now hands the store one batch of the fetch at
+  a time, at most the same `MAX_BATCH_DELIVERIES` (64) and
+  `MAX_BATCH_OCTETS` (1 MiB) bounds, and `Store::sync` applies and saves
+  each batch with its own `Receipt`. A delivery's records, self-state
+  registers and acknowledgement still commit together, in the
+  transaction of their batch; the next batch is not received until that
+  save returns. Fetched Messages not handled yet stay in the agent's
+  memory and the provider position stays before them, so a crash loses
+  only what was not committed and the rest is fetched again; the
+  MessageId index and tombstones make the replay harmless. The same
+  per-batch save is what lets another user's queued write take a turn
+  between batches instead of behind the whole backlog.
 - **Crash safety, unchanged.** The journal entries of a batch's
   deliveries and their MLS state commit together or not at all, so a
   crash mid-batch leaves the position before the batch and every
@@ -589,9 +599,11 @@ it go.
   mimid-vc8m.12. A holder that awaited while holding the turn, which a
   spawned future cannot do (`Turn` is not `Send`) but `block_on`'s
   future or a `LocalSet` task could, would hold every writer behind it.
-  The gate is per process. The store's round save is not split, so a
-  large round holds the turn for its whole write. §5.2 measures it
-  under load (bead mimid-q13m).
+  The gate is per process. A catch-up batch is still one transaction of
+  up to 64 deliveries or 1 MiB of bodies, so it can hold the turn for
+  that write; the bound is the batch, not the whole round. §5.2 measures
+  it under load (bead mimid-q13m), including the before/after of bead
+  mimid-vc8m.14.
 
 ### 5.2 What the load test measured
 
@@ -707,6 +719,35 @@ the other users' p50/p99 were 46.5/115.9 ms at N=10 and 241.6/412.9 ms
 at N=30. The write gate does its job (no SQLITE_BUSY in any run); it
 does not make one file's writers parallel.
 
+**Bounding the catch-up save (bead mimid-vc8m.14).** The same scenario
+was run before and after the split, on the machine above, with no other
+workspace build or test running. `--out` and `--label` only captured the
+JSON; the measured commands were:
+
+```sh
+# before (checkout 9ccf5fbd)
+./tools/loadtest/run.sh catch-up --users 30 --backlog 500 --messages 100 --rate 20 --senders 8 \
+  --out /data/tmp/opencode/catchup-before.json --label catchup-before
+# after (bead mimid-vc8m.14)
+./tools/loadtest/run.sh catch-up --users 30 --backlog 500 --messages 100 --rate 20 --senders 8 \
+  --out /data/tmp/opencode/catchup-after-2.json --label catchup-after-2
+```
+
+| run | target caught up | other-user deliveries before target finished | others' p50 / p99 during catch-up | others' p50 / p99, whole phase | achieved msg/s | gate wait mean / max | gate hold max | SQLITE_BUSY |
+|---|---|---|---|---|---|---|---|---|
+| before | 1,112 ms | 206 | 203 / 297 ms | 251 / 729 ms | 6.18 | 25.0 / 508.9 ms | 264.7 ms | 0 |
+| after | 1,686 ms | 672 | 116 / 285 ms | 200 / 362 ms | 10.79 | 20.1 / 111.3 ms | 47.6 ms | 0 |
+
+Both runs delivered all 500 backlog messages to the target and all
+2,800 other-user copies (100 sends to 29 recipients), with no send
+failure, no duplicate and no lost delivery. The target takes longer
+after the split because the other senders get their turns between its
+batches; the other users' latency and the send rate improve, and the
+longest write-gate hold falls from 265 ms to 48 ms (the wait from
+509 ms to 111 ms). The after numbers are one run, as are the rows above;
+treat the difference as the shape of the bound, not a benchmark with
+confidence intervals.
+
 **OpenMLS state per local member.** Group-scoped blobs (`LENGTH` of
 `group_data`, epoch key pairs, own leaf nodes, proposals and VC
 tables; key packages and signature keys are user-scoped and excluded)
@@ -719,12 +760,13 @@ are logical blob bytes, not SQLite pages.
 
 **What bites first, and the follow-ups.** The gate's wait grows with
 N and room size even though SQLite never reports busy: one file, one
-writer. The one-room runs show the throughput ceiling, and the
-un-split store round save is the largest transaction left to bound
-(the catch-up runs measure it directly). The follow-ups, in the order
-the bead asked, are mimid-vc8m.14 (bound the catch-up transaction),
-.15 (stagger startup), .16 (shard users across database files). They
-are measurements to act on, not changes already made.
+writer. The one-room runs show the throughput ceiling. The store's
+round save was the largest transaction left to bound, and bead
+mimid-vc8m.14 split it into the same bounded batches the agent applies
+(see the before/after above); the remaining follow-ups, in the order the
+bead asked, are mimid-vc8m.15 (stagger startup) and .16 (shard users
+across database files). They are measurements to act on, not changes
+already made.
 
 **Run-to-run variation.** This is one machine with other work on it,
 and the numbers are from one recorded run per row, not a benchmark
