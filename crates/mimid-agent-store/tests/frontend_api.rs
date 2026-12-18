@@ -759,8 +759,11 @@ fn the_traits_cover_what_irc_calls() {
     // mimid-vc8m.4); outside it no `Tenant` crosses the socket. And the
     // user's connection count, which the cap is taken from in process
     // (bead mimid-vc8m.10); outside it the agent does not see the
-    // front end's clients.
-    let in_process: BTreeSet<&str> = ["add_frontend", "connections", "tenant"]
+    // front end's clients. And the daemon's operator commands (bead
+    // mimid-9pkw): out of process IRC sends the command to the agent,
+    // where the service's `SocketCaller` runs it, so no `Operator` crosses
+    // the socket.
+    let in_process: BTreeSet<&str> = ["add_frontend", "connections", "operator", "tenant"]
         .into_iter()
         .collect();
     let missing: Vec<_> = store_calls
