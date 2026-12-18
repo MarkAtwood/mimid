@@ -2962,3 +2962,183 @@ async fn a_forged_sender_uri_leaves_no_message_record() {
     assert_eq!(message.sender, Sender::User(CAROL.to_owned()));
     assert_eq!(message.mimi_id, Some(Octets(good.message_id.0)));
 }
+
+/// A store for a runner test, its database open as the daemon opens it.
+async fn runner_store(server: &Server, user: &'static str, dir: &Path) -> Arc<Store> {
+    let store = Arc::new(Store::new(
+        agent(server, user, dir).await,
+        InvitePolicy::Any,
+    ));
+    store.open_database().await.unwrap();
+    store
+}
+
+/// The first round a runner publishes, waited for on its event.
+async fn first_runner_round(
+    rounds: &mut tokio::sync::watch::Receiver<mimid_agent_store::runner::SyncRound>,
+) -> mimid_agent_store::runner::SyncRound {
+    loop {
+        let round = *rounds.borrow_and_update();
+        if round.number > 0 {
+            return round;
+        }
+        eprintln!("waiting for the runner's first round");
+        rounds.changed().await.expect("the store keeps its sender");
+    }
+}
+
+/// Bead mimid-vc8m.15: with a bound of two, one user's initial sync
+/// held forever in its hook leaves the other permit for the other
+/// users, who both finish their first rounds. Nothing waits on a clock:
+/// the hook's own notification says when the slow user holds a permit,
+/// and the other runners' rounds say when they are done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_slow_initial_sync_does_not_block_the_other_users() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use mimid_agent_store::runner::{BeforeSync, Runner, RunnerHooks, RunnerOptions, StartupGate};
+    use tokio::sync::{Notify, watch};
+
+    struct HoldFirst {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl BeforeSync for HoldFirst {
+        fn before_sync<'a>(
+            &'a mut self,
+            _store: &'a Store,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let alice = runner_store(&server, ALICE, dir.path()).await;
+    let bob = runner_store(&server, BOB, dir.path()).await;
+    let carol = runner_store(&server, CAROL, dir.path()).await;
+    let gate = Arc::new(StartupGate::new(2));
+    let (stop, stopped) = watch::channel(false);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let options =
+        || RunnerOptions::new(Duration::from_secs(3600), 1).with_startup(Some(Arc::clone(&gate)));
+
+    let alice_rounds = alice.sync_rounds();
+    let slow = Runner::start(
+        &alice,
+        options(),
+        &stopped,
+        RunnerHooks::new().before(Box::new(HoldFirst {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        })),
+    );
+    // The slow user is inside its first round and holds one of the two
+    // permits.
+    entered.notified().await;
+    let mut bob_rounds = bob.sync_rounds();
+    let mut carol_rounds = carol.sync_rounds();
+    let bob_runner = Runner::start(&bob, options(), &stopped, RunnerHooks::new());
+    let carol_runner = Runner::start(&carol, options(), &stopped, RunnerHooks::new());
+
+    // The other permit serves bob, then carol; a bound of one would
+    // leave both waiting behind the held user forever.
+    assert!(first_runner_round(&mut bob_rounds).await.succeeded);
+    assert!(first_runner_round(&mut carol_rounds).await.succeeded);
+    assert_eq!(alice_rounds.borrow().number, 0, "the slow user is held");
+
+    stop.send_replace(true);
+    release.notify_one();
+    for runner in [slow, bob_runner, carol_runner] {
+        runner.join().await;
+    }
+}
+
+/// Bead mimid-vc8m.15: a failed first sync returns its permit, so the
+/// next user still gets its first round. The failure comes from a front
+/// end refusing the save, which fails the sync without any network
+/// fault; the next user's round is the event that says the permit came
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_initial_sync_returns_its_startup_permit() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use mimid_agent_store::runner::{AfterSync, Runner, RunnerHooks, RunnerOptions, StartupGate};
+    use mimid_agent_store::{Change, Frontend, SyncError, SyncReport};
+    use tokio::sync::{Notify, watch};
+
+    /// Refuses every save, so the store's sync fails.
+    struct Refuse;
+
+    impl Frontend for Refuse {
+        fn before_save<'a>(
+            &'a self,
+            _store: &'a Store,
+            _changes: &'a [Change],
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Err("the front end refuses".to_owned()) })
+        }
+    }
+
+    /// Tells the test that the runner's first sync failed.
+    struct Failed(Arc<Notify>);
+
+    impl AfterSync for Failed {
+        fn after_sync<'a>(
+            &'a mut self,
+            _store: &'a Store,
+            outcome: Result<&'a SyncReport, &'a SyncError>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            let failed = Arc::clone(&self.0);
+            let is_failure = outcome.is_err();
+            Box::pin(async move {
+                if is_failure {
+                    failed.notify_one();
+                }
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = runner_store(&server, ALICE, dir.path()).await;
+    let bob = runner_store(&server, BOB, dir.path()).await;
+    alice.add_frontend(Arc::new(Refuse));
+    let gate = Arc::new(StartupGate::new(1));
+    let (stop, stopped) = watch::channel(false);
+    let options =
+        || RunnerOptions::new(Duration::from_secs(3600), 1).with_startup(Some(Arc::clone(&gate)));
+    let failed = Arc::new(Notify::new());
+    let mut alice_rounds = alice.sync_rounds();
+    let alice_runner = Runner::start(
+        &alice,
+        options(),
+        &stopped,
+        RunnerHooks::new().after(Box::new(Failed(Arc::clone(&failed)))),
+    );
+    // The failing user is inside its first round, holding the only
+    // permit.
+    failed.notified().await;
+    let mut bob_rounds = bob.sync_rounds();
+    let bob_runner = Runner::start(&bob, options(), &stopped, RunnerHooks::new());
+
+    // The failure ends the round and drops the permit; bob's round is
+    // the event that says it was not kept.
+    let round = first_runner_round(&mut bob_rounds).await;
+    assert!(round.succeeded);
+    let alice_round = first_runner_round(&mut alice_rounds).await;
+    assert!(!alice_round.succeeded, "{alice_round:?}");
+    stop.send_replace(true);
+    for runner in [alice_runner, bob_runner] {
+        runner.join().await;
+    }
+}

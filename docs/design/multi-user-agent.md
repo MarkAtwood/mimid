@@ -328,7 +328,9 @@ The daemon reads `users` at start and runs, per enabled user: the
 live-stream connection to this provider, the sync loop, expiry and
 KeyPackage top-up, each a task holding that user's `Tenant`. Tens of
 users is tens of task sets; nothing is put to sleep (Mark: tens, not
-thousands).
+thousands). Their first syncs and first KeyPackage top-ups share one
+`StartupGate`, whose permits bound how many run at once
+(§5.2; bead mimid-vc8m.15).
 
 One SQLite file has one writer. With WAL, tens of users' syncs, sends
 and top-ups queue on it, in the order they came, at the write gate
@@ -703,6 +705,133 @@ Those figures also include the users' first KeyPackages and OpenMLS
 state, so they are not a per-message cost like the one-room B/copy
 column.
 
+**Startup staggering (bead mimid-vc8m.15).**
+
+`RunnerOptions::startup` gives every user's runner a clone of one
+`StartupGate`. A runner's first round takes one permit before its
+`BeforeSync` hook and holds it through `Store::sync`, the `AfterSync`
+hook, the expiring-KeyPackage work and its first KeyPackage top-up.
+`Store::sync` drains the provider's fetch in bounded batches before it
+returns, so the permit's release is the event "this initial sync has
+drained", not a timer. The permit is dropped after a failed sync too,
+and a runner waiting for one also wakes at its stop signal. All users'
+runners are still spawned at the start; only their first rounds are
+admitted gradually. That preserves the existing failure isolation: a
+user whose agent cannot open at all takes no permit, one whose sync
+fails returns it, and one slow sync consumes only one of the bound's
+places. The write gate (§5.1) is unchanged.
+
+The daemon computes the bound from the host, once at start:
+
+```
+available_parallelism = std::thread::available_parallelism()
+startup_syncs = max(2, available_parallelism)
+```
+
+Every user's agent and store is already open before any runner starts,
+so this bound does not decide how many users are resident; it bounds
+the sync work in flight against the one SQLite writer. One sync can do
+MLS and provider I/O while another holds the writer, and a CPU can run
+one such sync at a time. Admitting one per available logical CPU keeps
+the writer fed without a queue of idle-but-started users; more than the
+CPUs can run would only lengthen that queue. The hub, the live streams
+and the front ends share those CPUs rather than having one reserved.
+Two is the floor because with one permit a single stuck initial sync
+would stop every other user's first sync; with two, one slow user
+leaves a place for all the others. The constant is INVENTED, NOT FROM
+SPEC; the write gate remains the place that orders writes.
+
+The machine was the one above (18 logical CPUs, 32 GiB of RAM), so the
+bound after the change was 18. **Before is the un-staggered code**, in
+two forms: the original pre-change runs at commit `1824c89f` (after
+bead mimid-vc8m.14's batching, before this bead), and a control binary
+built from this same checkout with only the
+`.with_startup(Some(Arc::clone(&self.startup)))` call in
+`Roster::start_loops` removed. **After is this checkout with the
+`StartupGate`**, bound 18. Both were built from the same sources apart
+from that one call, so the control has no staggering and the other
+does.
+
+The host was shared with other workspaces' builds throughout these
+runs; the load average was high and one after run was an outlier. To
+keep the comparison honest, the control and gated binaries were run
+back-to-back, alternating which went first, three times at each size.
+The table gives the median of each metric over those three runs, not a
+single lucky run. Absolute times are not comparable with the quieter
+rows above. The binaries and the build environment were:
+
+```sh
+export RUSTC_WRAPPER=sccache
+export SCCACHE_CACHE_SIZE=60G
+export CARGO_INCREMENTAL=0
+export SCCACHE_BASEDIRS=/data/cargo:/data/PROJECT/mimid:/home/mark/.local/share/opencode/worktree:/home/mark/Cache
+export CARGO_TARGET_DIR=/home/mark/Cache/mimid-target-startup-stagger
+
+# after: this checkout's gated source
+cargo build --release --locked --manifest-path tools/loadtest/Cargo.toml
+cp "$CARGO_TARGET_DIR/release/mimid-loadtest" /data/tmp/opencode/mimid-loadtest-staggered-k18
+# before: the same source with the one .with_startup(...) call removed
+cargo build --release --locked --manifest-path tools/loadtest/Cargo.toml
+cp "$CARGO_TARGET_DIR/release/mimid-loadtest" /data/tmp/opencode/mimid-loadtest-ungated
+```
+
+The original pre-change single runs (not the control binary) were:
+
+```sh
+./tools/loadtest/run.sh cold-start --users 30 --backlog 200 \
+  --out /data/tmp/opencode/startup-before-30.json --label startup-before-30
+./tools/loadtest/run.sh cold-start --users 10 --backlog 100 \
+  --out /data/tmp/opencode/startup-before-10.json --label startup-before-10 \
+  > /data/tmp/opencode/startup-before-10.stdout.json
+```
+
+N=30 took 2,767.6 ms to all caught up (2,621.5 ms from serve), and
+N=10 took 468.4 ms (423.1 ms). Those are the original before numbers;
+the controlled comparison below is the like-for-like one on this
+host.
+
+The exact controlled runs were:
+
+```sh
+run() { binary="$1"; tag="$2"; "$binary" cold-start --users 30 --backlog 200 \
+  --out "/data/tmp/opencode/$tag.json" --label "$tag" \
+  > "/data/tmp/opencode/$tag.stdout.json"; }
+run /data/tmp/opencode/mimid-loadtest-ungated before-controlled-30-1
+run /data/tmp/opencode/mimid-loadtest-staggered-k18 after-controlled-30-1
+run /data/tmp/opencode/mimid-loadtest-staggered-k18 after-controlled-30-2
+run /data/tmp/opencode/mimid-loadtest-ungated before-controlled-30-2
+run /data/tmp/opencode/mimid-loadtest-ungated before-controlled-30-3
+run /data/tmp/opencode/mimid-loadtest-staggered-k18 after-controlled-30-3
+
+run10() { binary="$1"; tag="$2"; "$binary" cold-start --users 10 --backlog 100 \
+  --out "/data/tmp/opencode/$tag.json" --label "$tag" \
+  > "/data/tmp/opencode/$tag.stdout.json"; }
+run10 /data/tmp/opencode/mimid-loadtest-ungated before-controlled-10-1
+run10 /data/tmp/opencode/mimid-loadtest-staggered-k18 after-controlled-10-1
+run10 /data/tmp/opencode/mimid-loadtest-staggered-k18 after-controlled-10-2
+run10 /data/tmp/opencode/mimid-loadtest-ungated before-controlled-10-2
+run10 /data/tmp/opencode/mimid-loadtest-ungated before-controlled-10-3
+run10 /data/tmp/opencode/mimid-loadtest-staggered-k18 after-controlled-10-3
+```
+
+| N | backlog per user | side | `Daemon::start` | all caught up | from serve | gate wait mean / max | gate hold mean / max | SQLITE_BUSY | wall |
+|---|---|---|---|---|---|---|---|---|---|
+| 30 | 200 | before: ungated control | 250.4 ms | 5,138.5 ms | 4,888.0 ms | 20.3 / 182.6 ms | 0.67 / 33.4 ms | 0 | 39.6 s |
+| 30 | 200 | after: bound 18 | 210.3 ms | 6,024.1 ms | 5,892.1 ms | 14.4 / 158.2 ms | 0.55 / 64.3 ms | 0 | 28.7 s |
+| 10 | 100 | before: ungated control | 116.7 ms | 1,380.5 ms | 1,253.2 ms | 8.3 / 66.3 ms | 0.97 / 37.1 ms | 0 | 10.5 s |
+| 10 | 100 | after: bound 18 | 76.3 ms | 804.4 ms | 728.1 ms | 5.1 / 43.3 ms | 0.57 / 18.8 ms | 0 | 10.1 s |
+
+Every user saw every backlog message in every run (200 of 200 at
+N=30, 100 of 100 at N=10), with no send failure and no
+`SQLITE_BUSY`. At N=30 the bound lowers the median writer wait (mean
+20.3 to 14.4 ms; max 182.6 to 158.2 ms) but moves some catch-up later,
+so the median all-caught-up time rises from 5.14 s to 6.02 s. That is
+the trade a permit makes: a shorter queue, not a faster last user. One
+after run took 27.6 s during a load spike; the median is over three
+runs, so that one does not set the table. At N=10, ten initial syncs
+fit under the bound of 18, so every user still starts at once; those
+rows are a control, and their difference is host load, not the gate.
+
 **One user's catch-up while others send.** Only user 0 is in the
 load generator's backlog room, so only user 0 has the large backlog;
 every other user sends in the shared room from the same serve start.
@@ -763,10 +892,10 @@ N and room size even though SQLite never reports busy: one file, one
 writer. The one-room runs show the throughput ceiling. The store's
 round save was the largest transaction left to bound, and bead
 mimid-vc8m.14 split it into the same bounded batches the agent applies
-(see the before/after above); the remaining follow-ups, in the order the
-bead asked, are mimid-vc8m.15 (stagger startup) and .16 (shard users
-across database files). They are measurements to act on, not changes
-already made.
+(see the before/after above). Startup is the next bound, bead
+mimid-vc8m.15, measured below; the remaining follow-up is
+mimid-vc8m.16 (shard users across database files), a measurement to act
+on, not a change already made.
 
 **Run-to-run variation.** This is one machine with other work on it,
 and the numbers are from one recorded run per row, not a benchmark

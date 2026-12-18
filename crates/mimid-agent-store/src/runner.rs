@@ -30,6 +30,16 @@
 //!   ([`crate::reachability`], beads mimid-7n7n.20, mimid-7n7n.28).
 //!   Last, it publishes the round as finished ([`Store::sync_rounds`]),
 //!   whether or not it wrote anything to the change feed.
+//!
+//! - With [`RunnerOptions::startup`] set, the first round of every runner
+//!   sharing the [`StartupGate`] takes one of its permits before its
+//!   first [`BeforeSync`] hook and holds it until after its first
+//!   KeyPackage top-up. A daemon gives all its users one gate, so a
+//!   bounded number of users do their initial sync and top-up at once
+//!   instead of the whole table queueing on the one SQLite writer
+//!   (docs/design/multi-user-agent.md §5.2; bead mimid-vc8m.15). The
+//!   permit is released however the round ends, including a failed
+//!   sync, and a waiting runner also wakes at its stop signal.
 //! - The expiry loop deletes messages at their expiry
 //!   ([`Store::expire_now`]): at once, then at each next deadline, when a
 //!   nearer one may have come ([`Store::expiry_wanted`]), and at least
@@ -85,7 +95,7 @@ use std::time::Duration;
 
 use mimid_agent_core::{Agent, AgentError, Notice};
 use mimid_telemetry::refusals::Refusal;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::Instrument;
 
@@ -139,6 +149,47 @@ pub struct SyncRound {
     pub last_success_ms: Option<u64>,
 }
 
+/// The shared bound on users' initial syncs and KeyPackage top-ups
+/// (docs/design/multi-user-agent.md §5.2; bead mimid-vc8m.15).
+///
+/// A daemon makes one gate for all its users and gives a clone to every
+/// user's [`Runner`]. Each runner takes one permit for its first round
+/// and returns it when that round, its hooks and its first KeyPackage
+/// top-up have finished. The gate is fair: a permit a runner returns
+/// goes to the runner that has waited longest, and a runner whose sync
+/// fails returns its permit like any other. Clones share one set of
+/// permits; a gate made for `initial_syncs` of zero still admits one,
+/// since no user can start without a permit.
+#[derive(Debug, Clone)]
+pub struct StartupGate {
+    bound: usize,
+    permits: Arc<Semaphore>,
+}
+
+impl StartupGate {
+    /// At most `initial_syncs` initial rounds at once, at least one.
+    #[must_use]
+    pub fn new(initial_syncs: usize) -> Self {
+        let bound = initial_syncs.max(1);
+        Self {
+            bound,
+            permits: Arc::new(Semaphore::new(bound)),
+        }
+    }
+
+    /// How many initial rounds this gate admits at once.
+    #[must_use]
+    pub fn bound(&self) -> usize {
+        self.bound
+    }
+
+    /// One permit, or `None` if the gate is closed (it never is: the
+    /// gate has no close operation).
+    async fn acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).acquire_owned().await.ok()
+    }
+}
+
 /// What a [`Runner`] runs with.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -151,17 +202,22 @@ pub struct RunnerOptions {
     /// with which no stream follower runs and the sync loop waits up to
     /// `sync_interval` between passes.
     pub stream_wake: Option<Arc<Notify>>,
+    /// The users' shared bound on initial rounds ([`StartupGate`]), or
+    /// `None`, with which this runner's first round starts at once.
+    pub startup: Option<Arc<StartupGate>>,
 }
 
 impl RunnerOptions {
     /// Syncing at least every `sync_interval`, keeping `key_packages`
-    /// KeyPackages outstanding, with no stream wake-up.
+    /// KeyPackages outstanding, with no stream wake-up and no startup
+    /// gate.
     #[must_use]
     pub fn new(sync_interval: Duration, key_packages: u32) -> Self {
         Self {
             sync_interval,
             key_packages,
             stream_wake: None,
+            startup: None,
         }
     }
 
@@ -169,6 +225,13 @@ impl RunnerOptions {
     #[must_use]
     pub fn with_stream_wake(mut self, wake: Option<Arc<Notify>>) -> Self {
         self.stream_wake = wake;
+        self
+    }
+
+    /// These options, with the first round taking a permit of `startup`.
+    #[must_use]
+    pub fn with_startup(mut self, startup: Option<Arc<StartupGate>>) -> Self {
+        self.startup = startup;
         self
     }
 }
@@ -262,6 +325,11 @@ impl Runner {
     /// [`RunnerOptions::stream_wake`], the stream follower, on the current
     /// Tokio runtime, each until `stop` turns `true`.
     ///
+    /// With [`RunnerOptions::startup`] set, the sync loop's first round
+    /// waits for a permit of that gate, so the callers that share the
+    /// gate bound their initial syncs and KeyPackage top-ups together
+    /// (module documentation). A stop signal ends the wait.
+    ///
     /// # Panics
     ///
     /// Outside a Tokio runtime.
@@ -289,6 +357,7 @@ impl Runner {
                         stop.clone(),
                         options.sync_interval,
                         options.key_packages,
+                        options.startup.clone(),
                         hooks,
                     )
                     .instrument(user.clone()),
@@ -740,14 +809,38 @@ async fn sync_loop(
     mut stop: watch::Receiver<bool>,
     interval: Duration,
     key_packages: u32,
+    startup: Option<Arc<StartupGate>>,
     mut hooks: RunnerHooks,
 ) {
     let sync_now = Arc::clone(store.sync_wanted());
     let mut reachability = Reachability::new();
+    let mut first_round = true;
     loop {
         if *stop.borrow() {
             return;
         }
+        // The first round holds one of the shared startup permits from
+        // before its first hook until after its first KeyPackage top-up
+        // (module documentation). Dropping it on every path, a failed
+        // sync included, lets the next user start.
+        let startup_permit = if first_round {
+            match &startup {
+                Some(gate) => {
+                    tokio::select! {
+                        biased;
+                        () = stopped(&mut stop) => return,
+                        permit = gate.acquire() => match permit {
+                            Some(permit) => Some(permit),
+                            // The gate has no close operation.
+                            None => return,
+                        },
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         if let Some(hook) = hooks.before_sync.as_mut() {
             hook.before_sync(&store).await;
         }
@@ -781,6 +874,8 @@ async fn sync_loop(
             store.forget_expired_key_packages(began).await;
         }
         store.round_finished(outcome.as_ref());
+        drop(startup_permit);
+        first_round = false;
         // A self-room snapshot due sooner than the next turn is sent by
         // the sync at its deadline (crate::self_state::snapshot), and so
         // are held reads (crate::self_state::read_timer).
@@ -893,6 +988,62 @@ mod tests {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use super::*;
+
+    /// A gate made for two admits two at a time, never a third, and a
+    /// returned permit is available to the next taker (bead
+    /// mimid-vc8m.15).
+    #[test]
+    fn a_startup_gate_admits_no_more_than_its_bound() {
+        let gate = StartupGate::new(2);
+        let first = Arc::clone(&gate.permits)
+            .try_acquire_owned()
+            .expect("the first permit");
+        let second = Arc::clone(&gate.permits)
+            .try_acquire_owned()
+            .expect("the second permit");
+        assert!(
+            Arc::clone(&gate.permits).try_acquire_owned().is_err(),
+            "a third initial sync started with a bound of two"
+        );
+        drop(first);
+        let third = Arc::clone(&gate.permits)
+            .try_acquire_owned()
+            .expect("the returned permit");
+        assert!(Arc::clone(&gate.permits).try_acquire_owned().is_err());
+        drop((second, third));
+
+        // Zero still admits one: no user could start otherwise.
+        let one = StartupGate::new(0);
+        assert_eq!(one.bound(), 1);
+        let only = Arc::clone(&one.permits)
+            .try_acquire_owned()
+            .expect("the one permit");
+        assert!(Arc::clone(&one.permits).try_acquire_owned().is_err());
+        drop(only);
+    }
+
+    /// A runner waiting for the one permit takes it when the holder
+    /// returns it: the permit is the event, not a timer (bead
+    /// mimid-vc8m.15).
+    #[tokio::test]
+    async fn a_returned_startup_permit_wakes_the_next_waiter() {
+        let gate = Arc::new(StartupGate::new(1));
+        let held = gate.acquire().await.expect("the one permit");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move {
+                let _permit = gate.acquire().await.expect("the gate stays open");
+                entered_tx.send(()).expect("the test waits");
+                release_rx.await.expect("the test releases");
+            }
+        });
+        drop(held);
+        entered_rx.await.expect("the waiter did not get the permit");
+        release_tx.send(()).expect("the waiter still waits");
+        waiter.await.unwrap();
+    }
 
     /// The text log `log_report` writes for `report`, through the format
     /// the binaries use when `[log] format` is text.

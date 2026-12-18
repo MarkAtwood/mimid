@@ -19,6 +19,13 @@
 //! listener (mimid-agent's `users` module), and [`Roster`] starts a user
 //! added or enabled, or stops one disabled, as one start does.
 //!
+//! At the start, every user's first sync and KeyPackage top-up takes a
+//! permit from one [`StartupGate`], so the whole table does not reach
+//! the one writer at once (docs/design/multi-user-agent.md §5.2; bead
+//! mimid-vc8m.15). The bound is computed from the host's logical CPUs.
+//! Each runner returns its permit when its first round ends, however
+//! that round ended.
+//!
 //! # Limitations
 //!
 //! - A user whose row is changed by another process while the daemon
@@ -56,7 +63,7 @@ use mimid_agent_store::Store;
 use mimid_agent_store::credentials::{AppPassword, Credentials, Logins};
 use mimid_agent_store::push::PushSubscriptions;
 use mimid_agent_store::runner::{
-    AfterSync, BeforeSync, Runner, RunnerHooks, RunnerOptions, top_up_key_packages,
+    AfterSync, BeforeSync, Runner, RunnerHooks, RunnerOptions, StartupGate, top_up_key_packages,
 };
 use mimid_agent_store::{SyncError, SyncReport};
 use tokio::net::TcpListener;
@@ -216,6 +223,10 @@ pub(crate) struct Roster {
     wrong_user: Arc<std::sync::Mutex<Option<String>>>,
     sync_interval: Duration,
     key_packages: u32,
+    /// The bound on the users' initial syncs and KeyPackage top-ups
+    /// (docs/design/multi-user-agent.md §5.2; bead mimid-vc8m.15),
+    /// shared by every user this daemon starts.
+    startup: Arc<StartupGate>,
     /// The users running, once the daemon serves. Held across a whole
     /// change, so the operator's commands apply one at a time. A change
     /// cut short leaves this list wrong, so its callers run each on a
@@ -673,6 +684,7 @@ impl Daemon {
             wrong_user: Arc::default(),
             sync_interval: config.sync_interval(),
             key_packages: config.key_packages,
+            startup: Arc::new(StartupGate::new(startup_sync_bound())),
             running: tokio::sync::Mutex::default(),
             #[cfg(test)]
             before_store: tokio::sync::Mutex::new(None),
@@ -962,6 +974,7 @@ impl Daemon {
             frontend_websocket = %self.frontend_websocket_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             frontend_websocket_jmap = self.https.as_ref().is_some_and(|https| https.endpoint.frontend.is_some()),
             users = self.users.len(),
+            startup_syncs = self.roster.startup.bound(),
             user = %self.users[0].store.user(),
             not_started = ?self.not_started,
             server_url = %self.server_url,
@@ -1170,6 +1183,31 @@ impl Daemon {
             .and(served_frontend_ws)
             .and(wrong_user.map_or(Ok(()), |error| Err(std::io::Error::other(error))))
     }
+}
+
+/// How many users may do their initial sync and first KeyPackage
+/// top-up at once, from the logical CPUs this process may use.
+///
+/// All users' agents and stores are opened before any of them syncs, so
+/// the choice does not decide how many users are resident. What it
+/// bounds is the work in flight against the one SQLite writer. One
+/// initial sync can keep one CPU busy with MLS and provider I/O while
+/// another sync's batch holds the writer; a sync per available CPU is
+/// enough to keep that pipeline fed, and more would only queue at the
+/// writer. The runtime's other work shares these CPUs rather than
+/// having one reserved.
+///
+/// At least two, so one user's slow initial sync cannot hold every
+/// permit. INVENTED, NOT FROM SPEC; the measurements are in
+/// docs/design/multi-user-agent.md §5.2.
+fn startup_sync_bound() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+    startup_sync_bound_for(cpus)
+}
+
+/// [`startup_sync_bound`] for a host with `cpus` logical CPUs.
+fn startup_sync_bound_for(cpus: usize) -> usize {
+    cpus.max(2)
 }
 
 /// What [`Daemon::start`] does to each user's agent before its store is
@@ -1512,7 +1550,8 @@ impl Roster {
         user.runner = Some(Runner::start(
             &user.store,
             RunnerOptions::new(self.sync_interval, self.key_packages)
-                .with_stream_wake(Some(Arc::clone(&user.stream_wake))),
+                .with_stream_wake(Some(Arc::clone(&user.stream_wake)))
+                .with_startup(Some(Arc::clone(&self.startup))),
             &stop,
             hooks,
         ));
@@ -2093,6 +2132,18 @@ mod race_tests;
 mod tests {
     use super::*;
     use mimid_agent_store::connections::Connections;
+
+    /// The startup bound grows with the CPUs this process may use, and
+    /// never leaves one user's stuck initial sync holding every place
+    /// (bead mimid-vc8m.15).
+    #[test]
+    fn startup_bound_follows_the_host_cpus() {
+        for (cpus, bound) in [(1, 2), (2, 2), (3, 3), (4, 4), (5, 5), (18, 18), (64, 64)] {
+            assert_eq!(startup_sync_bound_for(cpus), bound, "{cpus} CPUs");
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+        assert_eq!(startup_sync_bound(), startup_sync_bound_for(cpus));
+    }
 
     /// `[agent] token_file` is a bearer credential: read it at any mode, but
     /// warn when the group or every user can (bead mimid-hehk.82).
