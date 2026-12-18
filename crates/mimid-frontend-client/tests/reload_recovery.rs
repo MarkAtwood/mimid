@@ -318,6 +318,37 @@ async fn tick(what: &str, ticks: &mut broadcast::Receiver<u64>) -> u64 {
     }
 }
 
+/// The next tick for `ticks`, or `None` when the receiver lagged.
+///
+/// A lag is a wakeup, not a failure: the caller re-reads what it has not
+/// applied (here, `client.last_seq()`) and asks again. A closed channel
+/// and a timeout stay failures.
+async fn tick_or_lagged(what: &str, ticks: &mut broadcast::Receiver<u64>) -> Option<u64> {
+    match tokio::time::timeout(WAIT, ticks.recv()).await {
+        Ok(Ok(last)) => Some(last),
+        Ok(Err(broadcast::error::RecvError::Lagged(_))) => None,
+        Ok(Err(broadcast::error::RecvError::Closed)) => panic!("tick channel closed {what}"),
+        Err(_) => panic!("no tick {what}: timeout"),
+    }
+}
+
+#[tokio::test]
+async fn a_lagged_tick_is_a_wakeup_and_the_retained_tick_follows() {
+    let (sender, mut ticks) = broadcast::channel(1);
+    sender.send(1).unwrap();
+    sender.send(2).unwrap();
+    assert_eq!(
+        tick_or_lagged("after a lag", &mut ticks).await,
+        None,
+        "a lagging receiver reports a wakeup, not a failure"
+    );
+    assert_eq!(
+        tick_or_lagged("after a lag", &mut ticks).await,
+        Some(2),
+        "the tick the channel retained is still read"
+    );
+}
+
 /// A new run of the agent, whose `Load` succeeds but whose connection
 /// ends before its `Subscribe` is answered: the next connection loads
 /// again, the hook sees that second state once, and the subscribers are
@@ -708,7 +739,10 @@ async fn a_hook_that_keeps_up_sees_every_change_without_a_reload() {
     // that publication sends rather than assume it has happened.
     tokio::time::timeout(WAIT, async {
         while client.last_seq() < CHANGES {
-            tick("for the published changes", &mut ticks).await;
+            // A lag is a wakeup: recheck last_seq and ask for the next
+            // retained tick. Strict tick() is for tests that require a
+            // particular tick.
+            let _ = tick_or_lagged("for the published changes", &mut ticks).await;
         }
     })
     .await
