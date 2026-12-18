@@ -69,7 +69,9 @@ use mimid_agent_core::{Tenant, latency};
 use mimid_agent_store::Store;
 use mimid_agent_store::action::RoomAccess;
 use mimid_agent_store::record::RoomStatus;
+use mimid_server::budget::ConnectionBudget;
 use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::connections::{ConnectionLimits, Connections};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
@@ -90,6 +92,46 @@ use tokio::task::JoinHandle;
 /// those are all event-driven.
 const STUCK: Duration = Duration::from_secs(30 * 60);
 const DOMAIN: &str = "a.example";
+
+/// A request whose answer identifies the accept loop that served it.
+#[cfg(test)]
+const ACCEPT_PROBE: &str = "/__loadtest/accept-path";
+
+/// The answer to [`ACCEPT_PROBE`]: 204 through `mimid_server::net::serve`,
+/// 500 through a bare listener.
+#[cfg(test)]
+async fn accept_probe(request: axum::extract::Request) -> axum::http::StatusCode {
+    if request
+        .extensions()
+        .get::<mimid_server::connections::ConnectionHandle>()
+        .is_some()
+    {
+        axum::http::StatusCode::NO_CONTENT
+    } else {
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
+/// Accepts one real connection on `listener` through production's accept
+/// helper and requires Nagle's algorithm off on it. The same listener is
+/// then handed to `mimid_server::net::serve`. In a test build an
+/// `ACCEPT_PROBE` request checks that the server really uses that accept
+/// path.
+async fn assert_nodelay_on_accepted(listener: &tokio::net::TcpListener) {
+    let addr = listener.local_addr().unwrap();
+    let ((stream, _), client) = tokio::time::timeout(Duration::from_secs(10), async {
+        let accepted = mimid_server::net::accept(listener);
+        let connected = tokio::net::TcpStream::connect(addr);
+        tokio::join!(accepted, connected)
+    })
+    .await
+    .expect("the loopback nodelay probe connects");
+    let _client = client.unwrap();
+    assert!(
+        stream.nodelay().unwrap(),
+        "accepted socket does not have TCP_NODELAY"
+    );
+}
 
 #[derive(Debug, Clone)]
 struct Opt {
@@ -435,6 +477,8 @@ fn private_dir(path: &Path) -> Result<()> {
 /// issued for `users` in order.
 struct Server {
     base: String,
+    #[allow(dead_code)]
+    addr: std::net::SocketAddr,
     tokens: Vec<String>,
     #[allow(dead_code)]
     store: ServerStore,
@@ -446,7 +490,9 @@ impl Server {
     async fn start(dir: &Path, users: &[String]) -> Result<Self> {
         let domain = Domain::try_from(DOMAIN.to_owned())?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let base_text = format!("http://{}", listener.local_addr()?);
+        assert_nodelay_on_accepted(&listener).await;
+        let addr = listener.local_addr()?;
+        let base_text = format!("http://{addr}");
         let base = BaseUrl::try_from(base_text.clone())?;
         let store = ServerStore::open(&dir.join(format!("{DOMAIN}.sqlite")), &domain).await?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -494,9 +540,32 @@ impl Server {
             StreamOptions::default(),
         )?;
         let app = router(directory(&base), Arc::clone(&hub), follower).merge(live);
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        #[cfg(test)]
+        let app = app.route(ACCEPT_PROBE, axum::routing::get(accept_probe));
+        // INVENTED, NOT FROM SPEC: every local user shares one loopback
+        // source here. The production per-source ceiling is not what this
+        // harness measures and would refuse the documented 300-user
+        // scenario before it measures anything, so keep production's
+        // accept path but no source ceiling (bead mimid-5yke).
+        let source_limit = usize::MAX;
+        let connections = Arc::new(Connections::new(ConnectionLimits {
+            source_connections: source_limit,
+            source_handshakes: source_limit,
+            source_bodies: source_limit,
+            boxed_peer_connections: source_limit,
+            ..ConnectionLimits::default()
+        }));
+        tokio::spawn(mimid_server::net::serve(
+            listener,
+            None,
+            app,
+            connections,
+            ConnectionBudget::with_limit(usize::MAX),
+            std::future::pending(),
+        ));
         Ok(Self {
             base: base_text,
+            addr,
             tokens,
             store,
             hub,
@@ -2251,4 +2320,46 @@ fn unique_prefix(kind: &str) -> String {
 #[allow(dead_code)]
 fn tenant_name(tenant: &Tenant) -> String {
     tenant.user_id().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn harness_listener_sets_nodelay_and_uses_production_accept_path() -> Result<()> {
+        let unique = format!(
+            "mimid-loadtest-nodelay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let work = WorkDir {
+            path: std::env::temp_dir().join(unique),
+            keep: false,
+        };
+        std::fs::create_dir_all(&work.path)?;
+        let server = Server::start(&work.path, &[]).await?;
+        let mut stream = tokio::net::TcpStream::connect(server.addr).await?;
+        let request = format!(
+            "GET {ACCEPT_PROBE} HTTP/1.1\r\nHost: {DOMAIN}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .context("the harness server answered")?
+        .context("reading the harness server's answer")?;
+        assert!(
+            response.starts_with("HTTP/1.1 204"),
+            "the harness listener is not mimid_server::net::serve: {response:?}"
+        );
+        Ok(())
+    }
 }

@@ -108,6 +108,12 @@ forever, and `LOADTEST_DEBUG=1` shows which wait is outstanding.
   Latency ends when the recipient's store publishes the message, not
   when an IRC/JMAP client renders it. The hub uses its production
   `synchronous = FULL`; the agent uses its production settings.
+- The hub listener is `mimid_server::net::serve`, as it is in
+  production, so its accepted sockets have `TCP_NODELAY`. Runs recorded
+  before bead mimid-5yke used a bare `axum::serve` listener without it:
+  the write-gate counters are unaffected, but every latency/timing field
+  could include the Nagle/delayed-ACK mode (about 40 ms on Linux,
+  scheduling-dependent) and is not directly comparable with a new run.
 - `/proc/self/io` write bytes and CPU include the hub; peak RSS
   includes setup. Database file+WAL deltas can move bytes between the
   two files at a checkpoint and include free pages.

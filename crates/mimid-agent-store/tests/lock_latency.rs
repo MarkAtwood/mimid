@@ -59,6 +59,12 @@
 //! The numbers from before bead mimid-1wgh.177.1.40 are in the notes of
 //! mimid-1wgh.177.1.40.1; those from after it, beside them, in the notes
 //! of mimid-1wgh.177.1.40 and the close reason of mimid-1wgh.177.1.40.10.
+//! Those historical tables were measured through a bare `axum::serve`
+//! listener, which did not set `TCP_NODELAY`. They include the
+//! Nagle/delayed-ACK mode (about 40 ms on Linux, scheduling-dependent)
+//! and are kept exactly as recorded; the values are not a baseline for
+//! this harness's production accept path (bead mimid-5yke). The server
+//! here is `mimid_server::net::serve`, as in production.
 
 #![forbid(unsafe_code)]
 
@@ -76,7 +82,9 @@ use mimid_agent_store::blobs::BlobStore;
 use mimid_agent_store::record::Key;
 use mimid_agent_store::retry::PendingAttachment;
 use mimid_agent_store::{InvitePolicy, Store};
+use mimid_server::budget::ConnectionBudget;
 use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::connections::{ConnectionHandle, Connections};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
@@ -88,6 +96,7 @@ use mimid_server::peer::PeerClient;
 use mimid_server::store::BlobQuota;
 use mimid_server::stream::{self, StreamOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
@@ -106,6 +115,41 @@ const MISSING_KEY_PACKAGES: u32 = 4;
 
 /// The most tries at catching the work while it holds the agent.
 const CATCH_TRIES: usize = 50;
+
+/// A request whose answer identifies the accept loop that served it.
+/// `mimid_server::net::serve` adds `ConnectionHandle` to every request;
+/// a bare `axum::serve` does not.
+const ACCEPT_PROBE: &str = "/__lock-latency/accept-path";
+
+/// The answer to [`ACCEPT_PROBE`]: 204 through `mimid_server::net::serve`,
+/// 500 through a bare listener.
+async fn accept_probe(request: axum::extract::Request) -> axum::http::StatusCode {
+    if request.extensions().get::<ConnectionHandle>().is_some() {
+        axum::http::StatusCode::NO_CONTENT
+    } else {
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
+/// Accepts one real connection on `listener` through production's accept
+/// helper and requires Nagle's algorithm off on it. The same listener is
+/// then handed to `mimid_server::net::serve`. The [`ACCEPT_PROBE`] request
+/// checks that the server really uses that accept path.
+async fn assert_nodelay_on_accepted(listener: &TcpListener) {
+    let addr = listener.local_addr().unwrap();
+    let ((stream, _), client) = tokio::time::timeout(Duration::from_secs(10), async {
+        let accepted = mimid_server::net::accept(listener);
+        let connected = TcpStream::connect(addr);
+        tokio::join!(accepted, connected)
+    })
+    .await
+    .expect("the loopback nodelay probe connects");
+    let _client = client.unwrap();
+    assert!(
+        stream.nodelay().unwrap(),
+        "accepted socket does not have TCP_NODELAY"
+    );
+}
 
 /// What the proxy between bob's agent and the server models.
 #[derive(Clone, Copy)]
@@ -152,6 +196,7 @@ struct Server {
 async fn server(dir: &Path, users: &[&'static str]) -> Server {
     let domain = Domain::try_from("a.example".to_owned()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert_nodelay_on_accepted(&listener).await;
     let addr = listener.local_addr().unwrap();
     let base_text = format!("http://{addr}");
     let base = BaseUrl::try_from(base_text.clone()).unwrap();
@@ -206,8 +251,20 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), Arc::clone(&hub), follower).merge(stream_routes);
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let app = router(directory(&base), Arc::clone(&hub), follower)
+        .merge(stream_routes)
+        .route(ACCEPT_PROBE, axum::routing::get(accept_probe));
+    // Bead mimid-5yke: bare axum::serve leaves Nagle on, which put a
+    // scheduling-dependent ~40 ms delayed-ACK wait inside the measured
+    // lock hold. Use production's accept path.
+    tokio::spawn(mimid_server::net::serve(
+        listener,
+        None,
+        app,
+        Arc::new(Connections::default()),
+        ConnectionBudget::with_limit(usize::MAX),
+        std::future::pending(),
+    ));
     Server {
         base: base_text,
         addr,
@@ -340,6 +397,22 @@ fn spread(samples: &mut [Duration]) -> String {
         ms(samples[samples.len() / 2]),
         ms(samples[samples.len() - 1])
     )
+}
+
+/// One HTTP/1.1 GET over a fresh connection, the whole response as text.
+async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.read_to_string(&mut response),
+    )
+    .await
+    .expect("the harness server answered")
+    .unwrap();
+    response
 }
 
 /// One row of the table.
@@ -679,6 +752,17 @@ async fn measure(link: Link) {
             row.missed
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_listener_sets_nodelay_and_uses_production_accept_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[]).await;
+    let response = http_get(server.addr, ACCEPT_PROBE).await;
+    assert!(
+        response.starts_with("HTTP/1.1 204"),
+        "the harness listener is not mimid_server::net::serve: {response:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

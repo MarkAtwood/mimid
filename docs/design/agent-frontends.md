@@ -312,8 +312,15 @@ the agent's notices. It is the only caller of `Agent::receive` and
   only to apply a list, mint one KeyPackage and record its publication,
   and publishes between those without it (§8). How long a send waits
   behind each of these is measured by mimid-agent-store
-  `tests/lock_latency.rs`; the numbers before and after this work are
-  in bead mimid-1wgh.177.1.40.
+  `tests/lock_latency.rs`, through `mimid_server::net::serve`, so the
+  accepted sockets have `TCP_NODELAY` as in production. The numbers before
+  and after this work are in bead mimid-1wgh.177.1.40. Those historical
+  tables, and the S0 baseline in mimid-1wgh.177.1.40.1, were taken
+  through a bare `axum::serve` listener without `TCP_NODELAY`: they include
+  the Nagle/delayed-ACK mode (about 40 ms on Linux, scheduling-dependent)
+  and are left unchanged. Bead mimid-5yke records the harness correction; do
+  not compare those values with a run on the production accept path without
+  that caveat.
 
 
 ## 3. The migration: end state

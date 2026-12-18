@@ -628,6 +628,14 @@ JMAP transport, no client render, no network hop. Numbers below are
 from the runs of these exact commands; `wall` is the whole run,
 including setup and teardown, not the measured send phase.
 
+**Listener caveat (bead mimid-5yke).** The runs in this section predate
+the harness correction and used the tool's bare `axum::serve` listener,
+which did not set `TCP_NODELAY`. Their latency/timing columns can include
+the Nagle/delayed-ACK mode (about 40 ms on Linux, scheduling-dependent).
+The write-gate counters are unaffected, and all historical values are
+left as recorded. `tools/loadtest` now serves through
+`mimid_server::net::serve`, as production does.
+
 ```sh
 ./tools/loadtest/run.sh one-room --users 10  --group-size 10  --messages 100 --rate 20 --senders 4
 ./tools/loadtest/run.sh one-room --users 30  --group-size 30  --messages 200 --rate 30 --senders 8
