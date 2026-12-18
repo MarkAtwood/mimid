@@ -2532,6 +2532,7 @@ dependencies = [
  "jmap-server",
  "jmap-websocket",
  "mimi-mls",
+ "mimid-admin",
  "mimid-agent-core",
  "mimid-agent-irc",
  "mimid-agent-jmap",
