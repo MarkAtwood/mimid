@@ -1,7 +1,17 @@
 # purple-mimi: a libpurple protocol plugin for MIMI through mimid
 
+> **THE PLUGIN THAT RETURNS, 2026-12-02 (decision mimid-1wgh.200).**
+> purple-mimi comes back as a plain-C client of a running mimid-agent
+> over the front-end protocol, not as the embedded design below. Its
+> work is step 7 of the plan in bead `mimid-wmdj.1`
+> (docs/design/agent-frontend-protocol.md §5), in
+> `~/PROJECT/purple-mimi` under its own bead: libmimidfe (§5.8) and the
+> libpurple glue of §8 and §9. Section 13's step plan is the embedded
+> design's and is replaced by that step and its successors.
+>
 > **DROPPED, Mark 2026-11-29.** There will be no MIMI-native libpurple
-> plugin. Adium and Pidgin reach a mimid host over a protocol they
+> plugin that embeds mimid's engine. Adium and Pidgin reach a mimid
+> host over a protocol they
 > already speak -- IRC today, XMPP once mimid-wmdj exists, JMAP Chat
 > through a client that speaks it -- which is option (d) of §2.2, the
 > one that costs nothing because the IRC front end already works with
@@ -24,8 +34,9 @@
 > What also survives is the embedder shape itself: decision
 > mimid-1wgh.39's mobile app still embeds mimid-agent-core and
 > mimid-agent-store in its own process, and §5.1's reasoning about why
-> the store is taken whole still applies to it. Only the libpurple
-> plugin is gone.
+> the store is taken whole still applies to it. Only the embedded
+> libpurple plugin is gone; the one returning is the plain-C client of
+> §5.8 and holds no agent state.
 
 
 Design note, 2026-11-21 and 2026-11-22, for Mark's review. Epic

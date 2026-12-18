@@ -27,7 +27,7 @@ What it is for:
   not a refinement of it.
 - **A big front end does not grow the agent.** The XMPP front end
   (epic mimid-wmdj, decision mimid-1wgh.164) is the next one and is
-  large. IRC is 13,090 lines and the JMAP bridge 7,742 inside the
+  large. IRC is 22,634 lines and the JMAP bridge 10,912 inside the
   daemon already.
 - **A libpurple plugin can be plain C.** purple-mimi returns as a
   client of this protocol (decision mimid-1wgh.200), so the wire needs a
@@ -78,25 +78,27 @@ Smaller than the code it serves.
 | Piece | Size |
 |---|---|
 | The `Frontend` trait | 2 methods: `before_save`, `named_blobs` |
-| `Change` variants to encode | 19 |
-| `action.rs` public functions | 48, of which the user's own actions are about 30 |
-| `ext["irc"]` call sites to move | 29, all inside `mimid-agent-irc` |
-| The front ends themselves | unchanged: they call a client instead of a `Store` |
-| What `mimid-agent-irc` calls on its `Store` | 32 methods, and `agent()` for `PING` and `blobs()` for DCC: `mimid_agent_store::api::StoreApi`, 36 methods with `ping`, `blob_put`, `blob_get`, `blob_info` in place of those two |
-| What it calls on its `Credentials` | 7 methods: `api::Authenticator` (`check_plain`, `scram_start`, `scram_finish`, `changes`, `is_active`, `note_used`, `limiter`); `add` is the `*mimid` service's |
+| `Change` variants to encode | 25 |
+| `action.rs` public functions | 64, of which the user's own actions are about 40 |
+| `ext["irc"]` call sites to move | none: every name access is behind `NameStore`; `ExtNames` keeps it in `ext["irc"]` in process, `DbNames` in `irc.sqlite` outside it |
+| The front ends themselves | one source: they call `StoreApi` and `Authenticator`, implemented by `Store` and `Logins` in process and by a client over the socket |
+| What `mimid-agent-irc` calls on its `StoreApi` | 40 methods, with `ping` and `blob_put`, `blob_get`, `blob_info` in place of `agent()` and `blobs()`; `too_large` has no `Store` counterpart |
+| What it calls on its `Authenticator` | 8 methods: `api::Authenticator` (`check_plain`, `scram_start`, `scram_finish`, `changes`, `is_active`, `note_used`, `first_use`, `limiter`); `add` is the `*mimid` service's |
 
-The two traits are in `mimid-agent-store` and `Store` and
-`Credentials` implement them (bead mimid-wmdj.1.2); a test reads
-`mimid-agent-irc`'s source and fails on a call either trait lacks.
+The two traits are in `mimid-agent-store`; in process `Store` implements
+`StoreApi` and `Logins` implements `Authenticator`, and
+`mimid_frontend_client::Client` implements both over the socket (bead
+mimid-wmdj.1.2); a test reads `mimid-agent-irc`'s source and fails on a
+call either trait lacks.
 What a front end can answer from the records it holds stays a plain
 method; what writes, needs the agent or needs a key only the agent
 holds is a boxed future, because over the socket it is a request. A
-record goes out as its serde JSON form without `ext`, and nothing of
-the user's self room goes out at all, even if a record of it existed
-(`mimid_agent_store::projection`; decision mimid-1wgh.261). The
-`*mimid` commands a front end sends run at the agent through
-`service::run_for_socket`, which names users by URI or `name@domain`
-only (decision mimid-1wgh.265).
+record goes out as its serde JSON form without `ext` (and the system
+Chat's `contactExt`), and nothing of the user's self room goes out at
+all, even if a record of it existed (`mimid_agent_store::projection`;
+decision mimid-1wgh.261). The `*mimid` commands a front end sends run
+at the agent through `service::run_for_socket`, which names users by
+URI or `name@domain` only (decision mimid-1wgh.265).
 
 ### 3.1 The change feed is already the subscription
 
@@ -141,8 +143,25 @@ the hour, is `notFound` as one not kept, bead mimid-hehk.67); the PING that wait
 lock (`Ping`; decision mimid-1wgh.270); a user's password or SCRAM
 exchange, checked by the agent's credential table (`Login`,
 `ScramStart`, `ScramFinish`), with revocations pushed back
-(`CredentialRevoked`). The system Chat comes as records and changes like
-any room.
+(`CredentialRevoked`), and, from version 2, whether a credential is
+still active (`CredentialActive`; decision mimid-1wgh.382). The system
+Chat comes as a `SystemChat` record with its messages, and as changes:
+`SystemChatAdded` and `SystemChatForgotten`, the latter with its
+contact and message keys. The `PeerIdentify` request and `PeerName`
+result for Tailscale went before any release, with the tailnet
+integration (decision mimid-1wgh.384).
+Two things do not become requests: `REHASH`, which reads only the IRC
+process's own file and puts only its own certificate in use, and Web
+Push, whose subscriptions and VAPID key are in `irc.sqlite` (§5 step
+4).
+
+The user's self room is hidden by construction: the sync never makes a
+`Room` record for one, and `projection` hides any room that
+`Agent::is_self_room` or `Agent::left_self_room` names, with its
+messages, bans, read positions, invites and catalogue entry, even if
+such a record existed. A request that names the self room, or a record
+of it, is `notFound` like an unknown key (§4.5; decision
+mimid-1wgh.276).
 
 ### 3.3 The four pieces with real design content
 
@@ -151,9 +170,9 @@ any room.
    same save that creates the record. Out of process the front end
    assigns lazily, so it must cope with a room it has not named yet,
    keep nicks unique, and survive its own restart. It gets its own
-   SQLite database with its own tables, and `ext["irc"]` is retired
-   with the in-process path. Built in bead mimid-wmdj.1.5: what IRC
-   keeps is behind the trait `NameStore`
+   SQLite database with its own tables; `ext["irc"]` stays with the
+   in-process path, which remains the default. Built in bead
+   mimid-wmdj.1.5: what IRC keeps is behind the trait `NameStore`
    (`crates/mimid-agent-irc/src/name_store.rs`), which covers nicks and
    their history, channel names, closed queries, the system Chat's
    `systemShown` marks, and the push subscriptions and VAPID key.
@@ -179,12 +198,14 @@ any room.
    process.
 2. **Blob roots.** `named_blobs` is how the blob store learns which
    blobs a front end's `ext` still names, so that collection does not
-   take an attachment a front end is showing. Out of process, either
-   the front end declares its roots as a request, or collection looks
-   only at the agent's own records and front ends use attachment links,
-   which already exist and already hand any client a URL carrying its
-   own HMAC (agent-frontends.md §7.30). The second is better if it
-   holds: the front end then never names a blob at all.
+   take an attachment a front end is showing. Only the JMAP front end
+   implements it, and JMAP stays in the daemon. IRC names no blobs, so
+   a front end out of process has no roots to declare and there is no
+   request for them: collection looks at the agent's own records. Blob
+   content moves with `BlobPut`, `BlobGet` and `BlobInfo`, and clients
+   are handed attachment links (`AttachmentLink`), which already carry
+   their own HMAC (agent-frontends.md §7.30). Settled by decision
+   mimid-1wgh.268 and built in bead mimid-wmdj.1.3 (§6 item 2).
 3. **Credentials.** The front end stops holding verifiers and asks the
    agent to check a presented secret. AGENTS.md already says the IRC
    front end must check a password only through the credential table the
@@ -192,8 +213,8 @@ any room.
    the front end asks is `api::Authenticator` (§3): the plain check,
    the two SCRAM steps with the exchange's state kept by whoever
    started it, the revocation watch and the per-source limits.
-4. **Tests.** 15 of the test files under `crates/mimid-agent/tests`
-   reach into `alice.store` directly. They are the bill for this work,
+4. **Tests.** 43 of the test files under `crates/mimid-agent/tests`
+   name `alice.store` directly. They are the bill for this work,
    and §5 is how it is paid in instalments.
 
 ## 4. Transport
@@ -537,8 +558,11 @@ RecordStub = {type: record-type, key: key, tooLarge: true, size: uint,
 record-type = "Account" / "Room" / "Message" / "Person" / "Client" /
               "Ban" / "SystemChat" / "ReadPosition" / "Invite" /
               "Catalogue"
+; The agent sends no Account record: the user's URI is in AgentHello
+; and its projection has none (frontend_socket's module docs).
 ; The CBOR image of the record's serde JSON form in mimid-agent-store,
-; with no top-level "ext", no byte string, at most 13 levels deep
+; with no top-level "ext" (or "contactExt"), no byte string, at most 13
+; levels deep
 ; (decision mimid-1wgh.261). A Catalogue record is one catalogue room,
 ; catalogue::CatalogueRecord {room, sightings, ? details}, its room's ext
 ; left out too, keyed by its room URI; whether the user is in it follows
@@ -684,8 +708,7 @@ string.
 ### 4.5 The agent's side
 
 Built in mimid-agent's `frontend_socket` module (bead mimid-wmdj.1.3),
-behind `[frontend] enabled`, off by default (decision
-mimid-1wgh.277).
+with every transport off by default (decision mimid-1wgh.277).
 
 **Start.** After `Agent::open` has taken the state lock, the agent
 takes the socket's path, `<state_dir>/frontend.sock` or
@@ -807,7 +830,8 @@ are its readings.
 
 **The transport.** `Config::over` takes a `Transport`: the Unix socket,
 plain TCP, TLS with the caller's rustls `ClientConfig` and the name the
-agent's certificate must have, or a `ws:` or `wss:` URL (bead
+agent's certificate must have, or a `wss:` URL with that TLS config and
+an `Origin` in the agent's `allowed_origins` (bead
 mimid-wmdj.1.10). `Config::new` is the Unix socket, as before.
 
 **Timeouts and liveness.** An attempt to connect, including the TLS or
@@ -893,21 +917,24 @@ since superseded by decision mimid-1wgh.177).
    not know, and a C client reads them by key (§4.1; decision
    mimid-1wgh.261). Built as `mimid-frontend` (bead mimid-wmdj.1.1).
 2. **The agent's server side**, serving the protocol over the Unix
-   socket against its own `Store`. About 800 lines.
+   socket against its own `Store`. About 800 lines. Built as
+   `mimid-agent`'s `frontend_socket` module (bead mimid-wmdj.1.3), with
+   plain TCP, TLS and WebSocket transports added by bead
+   mimid-wmdj.1.10.
 3. **The front end's client side**, a `Store`-shaped client so that a
    front end's own code barely changes. About 600 lines. Built as
    `mimid-frontend-client` (bead mimid-wmdj.1.4; §4.6): a mirror of
    the records and `StoreApi` and `Authenticator` over the socket. It
    came to about 2,450 lines and 1,000 of tests, which run it against the
    agent's real socket server.
-4. **IRC moves out**, with its own name database: the 29 `ext` call
-   sites, plus about 400 lines of name store. IRC first because it has
-   every one of those call sites -- a design that survives IRC survives
-   anything. Built in three beads. The names went behind a trait, with
+4. **IRC moves out**, with its own name database: every `ext["irc"]`
+   access, and a name store. IRC first because it had every one of
+   those call sites -- a design that survives IRC survives anything.
+   Built in three beads. The names went behind a trait, with
    `irc.sqlite` for an instance out of process (bead mimid-wmdj.1.5).
    Then IRC itself (bead mimid-wmdj.1.6): it holds `Arc<dyn StoreApi>`
-   and `Arc<dyn Authenticator>`, the daemon's `Store` and `Credentials`
-   in process and a `mimid-frontend-client` `Client` outside it
+   and `Arc<dyn Authenticator>`, the daemon's `Store` and `Logins` in
+   process and a `mimid-frontend-client` `Client` outside it
    (`IrcFrontEnd::connect`), and calls nothing else of either. `PING`
    waits on `ping`, DCC and XDCC move bytes with `blob_put`,
    `blob_get` and `blob_info`, and the `*mimid` commands that mean the
@@ -919,9 +946,9 @@ since superseded by decision mimid-1wgh.177).
    when the agent cannot do a request, and how IRC answers what the
    protocol does not carry (the user's own DID), is decision
    mimid-1wgh.301; a test runs one scenario on both paths and requires
-   the same lines. A call has no request of its own either, but
-   `*mimid call` goes to the agent as `Service`, the channel sent as
-   the room's URI, as the other room commands do (bead
+   the same lines. `*mimid call` has no request of its own either, but
+   it goes to the agent as `Service`, the channel sent as the room's
+   URI, as the other room commands do (bead
    mimid-1wgh.138.21, which supersedes .301's refusal of it). Then the program (bead mimid-wmdj.1.7; decision
    mimid-1wgh.303): `mimid-irc`, the crate `crates/mimid-irc` (a crate
    and not a bin of mimid-agent-irc, so the library the agent links
@@ -936,7 +963,8 @@ since superseded by decision mimid-1wgh.177).
    restart that reaches the agent before it has seen the old
    connection end is answered `busy`, so the program tries again three
    times over 7 s. The agent's in-process `[irc]` stays the default,
-   and may run beside any number of `mimid-irc`s. The scenario test
+   and may run beside several `mimid-irc`s, up to the front-end
+   connection limits (§4.5). The scenario test
    runs a third time through the program and requires the same lines
    again (`crates/mimid-agent/tests/irc_two_paths.rs`);
    `crates/mimid-agent/tests/irc_program.rs` and
@@ -973,13 +1001,16 @@ lands.
   looks at the agent's own records; a front end out of process moves
   blob content with `BlobPut`, `BlobGet` and `BlobInfo` and hands its
   clients attachment links (`AttachmentLink`).
-- **Whether the JMAP bridge should move**, or whether a front end a
-  stock client can replace is better left in the daemon.
+- ~~Whether the JMAP bridge should move~~, or whether a front end a
+  stock client can replace is better left in the daemon. Settled by
+  decision mimid-1wgh.269: it stays in the daemon for this work, with
+  no out-of-process path; §5 step 6 is where a later move would be
+  decided.
 - ~~Whether two front ends may assign names at once.~~ Settled by
   decision mimid-1wgh.266 (D6): names belong to one instance. The agent
   refuses a second connection with the same `instance` (§4.5); two
   instances, or the in-process IRC beside one out of process, name
-  independently, each in its own store (§3.3 item 1). Bead
+  independently, each in its own name store (§3.3 item 1). Bead
   mimid-wmdj.1.5 built the stores and tests that what one keeps the
   other neither reads nor overwrites. Bead mimid-wmdj.1.7 built the
   IRC process's state lock, which keeps one `irc.sqlite` to one

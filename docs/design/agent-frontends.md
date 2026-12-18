@@ -366,8 +366,10 @@ a trait, so this needs no write to crate-jmap.
   as it unwinds, and what the save took is put back before anything
   recorded since, so the next save publishes it and hands it to the
   front ends again (bead mimid-hehk.21). A front end's `before_save`
-  must therefore come out the same when run twice on the same changes,
-  as the JMAP projection, which writes only what differs, does.
+  (in process only; out of process the client's `ChangeHook`,
+  agent-frontend-protocol.md §4.6) must therefore come out the same when
+  run twice on the same changes, as the JMAP projection, which writes
+  only what differs, does.
 - Any number of consumers can subscribe: the projector, each IRC
   connection, and later front ends. None of them acknowledges anything to
   the agent. The store acknowledges once, after its own save, so the
@@ -846,10 +848,13 @@ step runs the full check list in AGENTS.md before its commit.
      against (§7.25); the check stays outside the front end. Modules as
      in §4, except that `names.rs` holds the casemapping and `conn.rs`
      the keepalive.
-   - Names: the front end registers a `Frontend` whose `before_save`
-     gives each person a nick and each active room a channel, kept in
-     the name store (§4 "Names"; in process `ext["irc"]`, `{"nick"}`,
-     `{"channel"}`). The user's own nick is reserved first, and one kept
+   - Names: in process the front end registers a `Frontend` whose
+     `before_save` gives each person a nick and each active room a
+     channel, kept in the name store (§4 "Names"; in process
+     `ext["irc"]`, `{"nick"}`, `{"channel"}`). Out of process there is
+     no `Frontend`; the client's `ChangeHook` names what its mirror
+     brings, in `irc.sqlite` (agent-frontend-protocol.md §4.6). The
+     user's own nick is reserved first, and one kept
      in their own person record is read back (decision mimid-1wgh.285). A
      user with no person record (an inviter, a user invited by URI) has a
      nick in memory until the record is made. A room no longer active
@@ -1192,7 +1197,10 @@ outside those traits, except, in process only, registering its
 `Frontend` and handing the `*mimid` service's `Caller` the `Store`
 itself; outside it those commands go to the agent as `Service`. What its
 users see when the agent cannot do a request is decision
-mimid-1wgh.301. No IRC library: the parser is small, and
+mimid-1wgh.301. `Frontend::before_save` is the in-process path only:
+out of process no `Frontend` is registered, and the client's
+`ChangeHook` runs when its mirror applies a batch (agent-frontend-protocol.md
+§4.6). No IRC library: the parser is small, and
 docs/irc-lessons.md lists exact behaviour that a library would hide.
 
 ```text
