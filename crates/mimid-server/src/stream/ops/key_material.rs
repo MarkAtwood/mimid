@@ -122,9 +122,11 @@ pub(crate) async fn fetch_core(
                 _ => super::room_common::unavailable(&error),
             })
         }
-        // Bead mimid-7yn7.10: the hub serves a local target in process,
-        // so this provider's own inbound keyMaterial limit arrives as a
-        // LocalKeyMaterial error. It is a rate limit, not a server fault.
+        // Bead mimid-7yn7.10: a KeyPackages rate limit from the hub's
+        // in-process route is a rate limit, not a server fault. The
+        // provider's own domain is not charged now (bead
+        // mimid-7yn7.10.1), so the usual local request does not take this
+        // arm, but another LocalKeyMaterial implementation can.
         Err(FollowerError::Relay(RelayError::Hub(crate::hub::HubError::LocalKeyMaterial(
             error,
         )))) => {

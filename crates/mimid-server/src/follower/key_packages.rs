@@ -29,12 +29,15 @@
 //!    ([`consent::refusal`]; bead mimid-1wgh.12.43).
 //! 6. The target user must have a client; an unknown user gets
 //!    `noConsent` (decision mimid-1wgh.7.9).
-//! 7. The request is charged to the From domain's bucket and to the
-//!    (From domain, `targetUser`) bucket
-//!    ([`KeyPackages::with_inbound_key_material_limits`]). A request over
-//!    either limit is refused with `429` and `Retry-After` before any
-//!    KeyPackage is claimed; a request under both is the only kind that
-//!    can exhaust key material.
+//! 7. A request whose `From` domain is another provider's is charged to
+//!    that From domain's bucket and to the (From domain, `targetUser`)
+//!    bucket ([`KeyPackages::with_inbound_key_material_limits`]). A request
+//!    from this provider's own domain is not charged: its users already
+//!    have the per-account `KeyMaterial/fetch` limit on the live stream
+//!    (bead mimid-7yn7.10.1). A request over either limit is refused with
+//!    `429` and `Retry-After` before any KeyPackage is claimed; only an
+//!    uncharged request from this provider's own domain, or an external
+//!    request under both limits, can claim key material.
 //! 8. For each client, the stored KeyPackages that are unexpired, still
 //!    verify, and suit the request
 //!    ([`mimi_mls::wire::VerifiedKeyPackageInfo::satisfies`], and, when it
@@ -87,10 +90,12 @@
 //!   2026-12-06).
 //! - Consent is implicit ([`consent`]).
 //! - Inbound keyMaterial rate limits (step 7) are token buckets held in
-//!   memory: a restart fills them, and no record survives it. A bucket is
-//!   keyed by the `From` domain, which is the room's hub (decision
-//!   mimid-1wgh.7.10), so users of one hub share that hub's bucket, not
-//!   their provider's. At most
+//!   memory: a restart fills them, and no record survives it. They charge
+//!   only requests from other providers; a request whose `From` domain is
+//!   this provider's is governed by the live-stream per-account limit
+//!   instead. A bucket is keyed by the `From` domain, which is the room's
+//!   hub (decision mimid-1wgh.7.10), so users of one hub share that hub's
+//!   bucket, not their provider's. At most
 //!   [`MAX_INBOUND_KEY_MATERIAL_RATE_ENTRIES`] buckets are kept per key
 //!   space; a new key past that is refused until a full bucket can be
 //!   dropped. The limits are on by default
@@ -241,47 +246,49 @@ fn base32(bytes: &[u8]) -> String {
 pub const DEFAULT_MAX_CLIENTS: u64 = 10;
 
 /// The burst of the default per-(From domain, target user) inbound
-/// keyMaterial limit. INVENTED, NOT FROM SPEC: protocol-07 §5.2 leaves
-/// the limit to the target provider. Haven allows five requests an hour
-/// per provider and target user; that is the evidence for the size, not
-/// a conformance requirement. Five lets one inviter fetch the target's
-/// devices for a few rooms or retry a failed join, while one request
-/// every
+/// keyMaterial limit for requests from other providers. INVENTED, NOT FROM
+/// SPEC: protocol-07 §5.2 leaves the limit to the target provider. Haven
+/// allows five requests an hour per provider and target user; that is the
+/// evidence for the size, not a conformance requirement. Five lets one
+/// inviter fetch the target's devices for a few rooms or retry a failed
+/// join, while one request every
 /// [`DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS`] keeps a hostile
 /// provider from taking a whole account's KeyPackages in one burst.
 pub const DEFAULT_INBOUND_KEY_MATERIAL_TARGET_BURST: u32 = 5;
 
 /// The refill of the default per-(From domain, target user) inbound
-/// keyMaterial limit: one request every twelve minutes, five an hour
-/// sustained. INVENTED, NOT FROM SPEC. The target's agent is told about
-/// each hand-out and can publish replacements; a steady five an hour
-/// leaves it time to do so, where a tight per-second limit would not.
+/// keyMaterial limit for requests from other providers: one request every
+/// twelve minutes, five an hour sustained. INVENTED, NOT FROM SPEC. The
+/// target's agent is told about each hand-out and can publish replacements;
+/// a steady five an hour leaves it time to do so, where a tight per-second
+/// limit would not.
 pub const DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS: u64 = 12 * 60 * 1_000;
 
-/// The burst of the default per-From-domain inbound keyMaterial limit.
-/// INVENTED, NOT FROM SPEC. A provider is the `From` of every request
-/// through rooms it hosts, so it needs more than one target's allowance:
-/// sixty at once lets it serve a batch of users, and
-/// [`DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS`] then gives one more a
-/// minute (sixty an hour), twelve times the per-target sustained rate.
-/// The total is what stops a provider from rotating target users to get
-/// around the per-target limit. Operators serving a larger population
-/// raise it.
+/// The burst of the default per-From-domain inbound keyMaterial limit for
+/// requests from other providers. INVENTED, NOT FROM SPEC. A provider is
+/// the `From` of every request through rooms it hosts, so it needs more
+/// than one target's allowance: sixty at once lets it serve a batch of
+/// users, and [`DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS`] then gives
+/// one more a minute (sixty an hour), twelve times the per-target
+/// sustained rate. The total is what stops a provider from rotating target
+/// users to get around the per-target limit. Operators serving a larger
+/// population raise it.
 pub const DEFAULT_INBOUND_KEY_MATERIAL_FROM_BURST: u32 = 60;
 
-/// The refill of the default per-From-domain inbound keyMaterial limit:
-/// one request a minute. INVENTED, NOT FROM SPEC.
+/// The refill of the default per-From-domain inbound keyMaterial limit for
+/// requests from other providers: one request a minute. INVENTED, NOT FROM
+/// SPEC.
 pub const DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS: u64 = 60 * 1_000;
 
-/// The default limit on keyMaterial requests for one target user from
-/// one `From` domain. INVENTED, NOT FROM SPEC.
+/// The default limit on keyMaterial requests for one target user from one
+/// external `From` domain. INVENTED, NOT FROM SPEC.
 pub const DEFAULT_INBOUND_KEY_MATERIAL_TARGET_LIMIT: RateLimit = RateLimit {
     burst: DEFAULT_INBOUND_KEY_MATERIAL_TARGET_BURST,
     refill_ms: DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS,
 };
 
-/// The default limit on all keyMaterial requests from one `From` domain.
-/// INVENTED, NOT FROM SPEC.
+/// The default limit on all keyMaterial requests from one external `From`
+/// domain. INVENTED, NOT FROM SPEC.
 pub const DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT: RateLimit = RateLimit {
     burst: DEFAULT_INBOUND_KEY_MATERIAL_FROM_BURST,
     refill_ms: DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS,
@@ -293,16 +300,17 @@ pub const DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT: RateLimit = RateLimit {
 /// so the maps cannot grow without bound (mimid-7yn7.10).
 pub const MAX_INBOUND_KEY_MATERIAL_RATE_ENTRIES: usize = 10_000;
 
-/// The two inbound keyMaterial rate limits: per (From domain,
-/// `targetUser`), and per From domain alone (bead mimid-7yn7.10). `None`
-/// turns that limit off; the default is
+/// The two inbound keyMaterial rate limits for requests from other
+/// providers: per (From domain, `targetUser`), and per From domain alone
+/// (bead mimid-7yn7.10). `None` turns that limit off; the default is
 /// [`DEFAULT_INBOUND_KEY_MATERIAL_TARGET_LIMIT`] and
-/// [`DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT`].
+/// [`DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT`]. Requests from this
+/// provider's own domain are not charged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InboundKeyMaterialLimits {
-    /// The bucket shared by each (From domain, `targetUser`) pair.
+    /// The bucket shared by each (external From domain, `targetUser`) pair.
     pub per_target: Option<RateLimit>,
-    /// The bucket shared by every target user of one From domain.
+    /// The bucket shared by every target user of one external From domain.
     pub per_from: Option<RateLimit>,
 }
 
@@ -514,8 +522,8 @@ pub struct KeyPackages {
     reuse_last_resort: bool,
     /// `maxClients` ([`KeyPackages::with_max_clients`]).
     max_clients: Option<u64>,
-    /// The inbound keyMaterial token buckets, if any limit is on
-    /// ([`KeyPackages::with_inbound_key_material_limits`]).
+    /// The inbound keyMaterial token buckets for other providers, if any
+    /// limit is on ([`KeyPackages::with_inbound_key_material_limits`]).
     inbound_key_material: Option<InboundKeyMaterialRateLimiter>,
     /// Announces the user whose stored KeyPackages may have changed.
     changes: tokio::sync::broadcast::Sender<String>,
@@ -565,7 +573,9 @@ impl KeyPackages {
     /// Sets the inbound keyMaterial limits per (From domain, `targetUser`)
     /// and per From domain alone (bead mimid-7yn7.10), replacing
     /// [`InboundKeyMaterialLimits::default`]. [`InboundKeyMaterialLimits::UNLIMITED`]
-    /// turns both off.
+    /// turns both off. Only requests from other providers are charged; the
+    /// provider's own domain is governed by the live-stream per-account
+    /// `KeyMaterial/fetch` limit (bead mimid-7yn7.10.1).
     #[must_use]
     pub fn with_inbound_key_material_limits(mut self, limits: InboundKeyMaterialLimits) -> Self {
         let limits = limits.enabled();
@@ -1094,8 +1104,11 @@ impl KeyPackages {
         }
         // Charge the request before anything is claimed: a request over
         // either limit must not exhaust the target's KeyPackages
-        // (bead mimid-7yn7.10).
-        if let Some(limiter) = &self.inbound_key_material
+        // (bead mimid-7yn7.10). The provider's own domain is not charged:
+        // its accounts already have the live-stream KeyMaterial/fetch
+        // limit (bead mimid-7yn7.10.1).
+        if from != &self.domain
+            && let Some(limiter) = &self.inbound_key_material
             && let Err(retry_after_s) = limiter.take(from, target_user)
         {
             tracing::debug!(
@@ -1337,9 +1350,9 @@ pub enum KeyMaterialError {
     /// The request body does not decode.
     #[error("undecodable request")]
     InvalidRequest(#[source] mimi_mls::tls_codec::Error),
-    /// The request is over the From domain's or the (From domain,
-    /// `targetUser`)'s rate limit (bead mimid-7yn7.10). Nothing was
-    /// claimed.
+    /// The request is over the external From domain's or the (external
+    /// From domain, `targetUser`)'s rate limit (bead mimid-7yn7.10).
+    /// Nothing was claimed.
     #[error("keyMaterial rate limit exceeded; retry after {retry_after_s} s")]
     RateLimited {
         /// Whole seconds until a token is available.

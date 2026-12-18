@@ -25,8 +25,10 @@
 //! burst = 30
 //! refill_ms = 1000
 //!
-//! # Optional: inbound keyMaterial limits per provider (From domain) and
-//! # target user (bead mimid-7yn7.10). burst = 0 turns one off.
+//! # Optional: inbound keyMaterial limits for requests from other
+//! # providers (From domain) and target user (bead mimid-7yn7.10). The
+//! # local domain is not charged; its accounts use [key_material_rate].
+//! # burst = 0 turns one off.
 //! [inbound_key_material_rate]
 //! per_target_burst = 5
 //! per_target_refill_ms = 720000
@@ -344,9 +346,11 @@ pub struct Config {
     /// sets no limit.
     #[serde(default = "default_key_material_rate")]
     pub key_material_rate: KeyMaterialRate,
-    /// How much inbound keyMaterial a provider may ask for (bead
-    /// mimid-7yn7.10; [`crate::follower::key_packages`]): per (From domain,
-    /// `targetUser`) and per From domain alone. Defaults to
+    /// How much inbound keyMaterial a provider other than this one may ask
+    /// for (bead mimid-7yn7.10; [`crate::follower::key_packages`]): per
+    /// (From domain, `targetUser`) and per From domain alone. Requests from
+    /// this provider's own domain are not charged; its accounts use
+    /// [`Config::key_material_rate`] instead. Defaults to
     /// [`InboundKeyMaterialRate::default`].
     #[serde(default = "default_inbound_key_material_rate")]
     pub inbound_key_material_rate: InboundKeyMaterialRate,
@@ -661,19 +665,23 @@ fn default_key_material_rate() -> KeyMaterialRate {
 }
 
 /// The `[inbound_key_material_rate]` table (bead mimid-7yn7.10): the
-/// token buckets that limit what one provider asks of local users'
-/// KeyPackages. Each key may be left out for its default. A `burst` of 0
-/// turns that bucket off.
+/// token buckets that limit what one external provider asks of local
+/// users' KeyPackages. The local provider's own domain is not charged;
+/// its accounts have the live-stream [`KeyMaterialRate`] limit instead.
+/// Each key may be left out for its default. A `burst` of 0 turns that
+/// bucket off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct InboundKeyMaterialRate {
-    /// Requests for one target user from one From domain allowed at once
+    /// Requests for one target user from one external From domain allowed
+    /// at once
     /// ([`crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_TARGET_BURST`]).
     pub per_target_burst: u32,
     /// Milliseconds after which that pair may make one more request
     /// ([`crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS`]).
     pub per_target_refill_ms: u64,
-    /// Requests for all target users from one From domain allowed at once
+    /// Requests for all target users from one external From domain allowed
+    /// at once
     /// ([`crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_FROM_BURST`]).
     pub per_from_burst: u32,
     /// Milliseconds after which that domain may make one more request

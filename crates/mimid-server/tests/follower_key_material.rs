@@ -688,6 +688,68 @@ async fn inbound_key_material_target_limits_are_independent_per_target_and_provi
     );
 }
 
+/// Bead mimid-7yn7.10.1: the provider's own domain is not charged to the
+/// inbound limit: its users already have the live-stream per-account
+/// KeyMaterial/fetch limit. Another provider is still limited.
+#[tokio::test]
+async fn inbound_key_material_does_not_charge_the_providers_own_domain() {
+    let p = Provider::open_configured(
+        Some(true),
+        InboundKeyMaterialLimits {
+            per_target: Some(RateLimit {
+                burst: 1,
+                refill_ms: 60_000,
+            }),
+            per_from: Some(RateLimit {
+                burst: 1,
+                refill_ms: 60_000,
+            }),
+        },
+    )
+    .await;
+    let last_resort = key_package(&client(TARGET, 30 * DAY, &[]), true);
+    p.upload(TARGET, &last_resort).await;
+    let local = request(&Ask {
+        room_id: "mimi://b.example/r/local",
+        ..ask()
+    });
+
+    for _ in 0..3 {
+        let response = p
+            .key_packages
+            .serve_key_material(&domain("b.example"), TARGET, &local)
+            .await
+            .unwrap();
+        assert_eq!(
+            decode(&response).user_status,
+            KeyMaterialUserCode::Success,
+            "the provider's own domain is not charged"
+        );
+    }
+
+    let external = request(&ask());
+    let response = p
+        .key_packages
+        .serve_key_material(&hub_domain(), TARGET, &external)
+        .await
+        .unwrap();
+    assert_eq!(
+        decode(&response).user_status,
+        KeyMaterialUserCode::Success,
+        "another provider's first request has its own buckets"
+    );
+    let error = p
+        .key_packages
+        .serve_key_material(&hub_domain(), TARGET, &external)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, KeyMaterialError::RateLimited { retry_after_s } if retry_after_s == 60),
+        "{error:?}"
+    );
+    assert_eq!(p.claims().await.len(), 4);
+}
+
 /// Bead mimid-7yn7.10: the per-From-domain limit bounds target rotation,
 /// and another provider has its own bucket.
 #[tokio::test]
