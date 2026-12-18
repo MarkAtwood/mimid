@@ -1304,6 +1304,14 @@ pub struct Agent {
     /// was recorded before any list this agent can still be given. In
     /// memory only.
     key_package_sequences: BTreeMap<String, u64>,
+    /// KeyPackages [`Agent::mint_key_packages`] gave whose publish got
+    /// no answer ([`Agent::key_package_not_published`]): the provider may
+    /// hold one, so its keys stay, and the next mint gives it again rather
+    /// than a new one (bead mimid-hehk.176). In memory only.
+    unsent_key_packages: Vec<Vec<u8>>,
+    /// The KeyPackage the last mint gave again from `unsent_key_packages`,
+    /// so a refusal of it is known for the refusal of a resend.
+    resent_key_package: Option<Vec<u8>>,
     /// The `roomId` of each Chat a Message came from, `None` for a Chat
     /// without one (docs/design/binary-live-stream.md §8.1), so that
     /// a Welcome is known by the room it was stored for (bead
@@ -1675,6 +1683,8 @@ impl Agent {
             not_joinable: std::collections::BTreeSet::new(),
             chats: None,
             key_package_sequences: BTreeMap::new(),
+            unsent_key_packages: Vec::new(),
+            resent_key_package: None,
             chat_rooms: BTreeMap::new(),
             undelivered: Vec::new(),
             messages_fetched: 0,
@@ -3315,7 +3325,13 @@ impl Agent {
         }
         for _ in 0..n {
             for bytes in self.mint_key_packages(1).await? {
-                let published = self.provider.handle().publish_key_package(&bytes).await?;
+                let published = match self.provider.handle().publish_key_package(&bytes).await {
+                    Ok(published) => published,
+                    Err(error) => {
+                        self.key_package_not_published(bytes, &error).await;
+                        return Err(error);
+                    }
+                };
                 self.record_published(published.id, published.sequence)
                     .await?;
             }
@@ -3327,7 +3343,13 @@ impl Agent {
     /// [`ProviderHandle::publish_key_package`], each then recorded with
     /// [`Agent::record_published`]: the first part of
     /// [`Agent::publish_key_packages`]. Their private keys are in the
-    /// agent's database from now on.
+    /// agent's database from now on; a caller whose publish of one fails
+    /// hands it to [`Agent::key_package_not_published`].
+    ///
+    /// The first are the KeyPackages whose publishes got no answer
+    /// ([`Agent::key_package_not_published`]), if any, rather than new
+    /// ones, so a provider that cannot be reached does not cost a set of
+    /// private keys per attempt (bead mimid-hehk.176).
     ///
     /// # Errors
     ///
@@ -3338,19 +3360,86 @@ impl Agent {
     /// [`Agent::publish_key_packages`]), before anything is minted, and
     /// [`AgentError::Mls`] if minting fails.
     pub async fn mint_key_packages(&mut self, n: u32) -> Result<Vec<Vec<u8>>, AgentError> {
-        if n > 0 {
-            self.require_provider("publishing KeyPackages")?;
-            self.check_credential_type()?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        self.require_provider("publishing KeyPackages")?;
+        self.check_credential_type()?;
+        // The KeyPackages whose publishes got no answer first, oldest
+        // first, then new ones (bead mimid-hehk.176).
+        let take = (n as usize).min(self.unsent_key_packages.len());
+        let mut minted: Vec<_> = self.unsent_key_packages.drain(..take).collect();
+        if let Some(unsent) = minted.first() {
+            self.resent_key_package = Some(unsent.clone());
         }
         // OpenMLS writes each KeyPackage's keys, a statement at a time.
         let _turn = self.turn().await;
-        (0..n)
-            .map(|_| {
+        while minted.len() < n as usize {
+            minted.push(
                 self.identity
                     .key_package(KeyPackageKind::OneTime)
-                    .map_err(|e| AgentError::mls("minting a KeyPackage", e))
-            })
-            .collect()
+                    .map_err(|e| AgentError::mls("minting a KeyPackage", e))?,
+            );
+        }
+        Ok(minted)
+    }
+
+    /// Settles a KeyPackage [`Agent::mint_key_packages`] gave whose
+    /// publish failed with `error`, so that failing publishes do not pile
+    /// up private keys (bead mimid-hehk.176):
+    ///
+    /// - answered by the provider with a refusal or a "later"
+    ///   ([`AgentError::request_outcome`] not
+    ///   [`RequestOutcome::Unknown`]; decision mimid-1wgh.349), a
+    ///   KeyPackage sent for the first time is not held there, and its
+    ///   private keys are deleted;
+    /// - refused when it was sent again, its keys stay: the provider may
+    ///   have taken the first send, whose answer was lost, and refused this
+    ///   one as a duplicate;
+    /// - an `Unknown` outcome (the stream, `serverFail`, a malformed
+    ///   answer) leaves it unknown whether the provider took it, so its
+    ///   keys stay and the next [`Agent::mint_key_packages`] gives it
+    ///   again.
+    ///
+    /// A deletion that fails is logged; the keys then go at the
+    /// KeyPackage's expiry ([`Agent::forget_expired_key_packages`]).
+    pub async fn key_package_not_published(&mut self, key_package: Vec<u8>, error: &AgentError) {
+        let resent = self
+            .resent_key_package
+            .take()
+            .is_some_and(|resent| resent == key_package);
+        if error.request_outcome() == RequestOutcome::Unknown {
+            if !self.unsent_key_packages.contains(&key_package) {
+                self.unsent_key_packages.push(key_package);
+            }
+            return;
+        }
+        if resent {
+            return;
+        }
+        if let Err(error) = self.forget_key_package(&key_package).await {
+            tracing::warn!(
+                name: "agent_key_package_keys_kept",
+                error = &error as &dyn std::error::Error,
+                "the private keys of a refused KeyPackage could not be deleted; \
+                 they go at its expiry"
+            );
+        }
+    }
+
+    /// Deletes the private keys of this device's KeyPackage `key_package`
+    /// (its bytes, as minted).
+    async fn forget_key_package(&mut self, key_package: &[u8]) -> Result<(), AgentError> {
+        let verified = mimi_mls::wire::KeyPackage::tls_deserialize_exact(key_package)
+            .map_err(|e| AgentError::mls("decoding a minted KeyPackage", e))?
+            .verify(SystemTime::now())
+            .map_err(|e| AgentError::mls("reading a minted KeyPackage", e))?;
+        // OpenMLS deletes the keys a statement at a time.
+        let _turn = self.turn().await;
+        self.identity
+            .store()
+            .delete_key_package(verified.reference())
+            .map_err(|e| AgentError::mls("deleting a refused KeyPackage", e))
     }
 
     /// Records that the provider took this device's KeyPackage `id`, its

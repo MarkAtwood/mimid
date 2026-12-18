@@ -577,7 +577,11 @@ impl Store {
     ///    invariant I3).
     /// 2. For each one missing: one is minted under the agent
     ///    (`Agent::mint_key_packages`), published without it, and
-    ///    recorded under it (`Agent::record_published`).
+    ///    recorded under it (`Agent::record_published`). A publish that
+    ///    fails settles the minted KeyPackage
+    ///    (`Agent::key_package_not_published`): a refusal or a "later"
+    ///    deletes its private keys, an unanswered publish keeps them and
+    ///    the next pass sends the same bytes again (bead mimid-hehk.176).
     ///
     /// A list or publish that fails sets the notice again (invariant I4),
     /// and a top-up that ends short lists at the next one. Failures are
@@ -727,8 +731,9 @@ impl Store {
         let mut published = 0;
         let mut failure = Ok(());
         for _ in 0..wanted {
-            // One at a time, so a publish that fails leaves at most one
-            // minted KeyPackage that was never sent.
+            // One at a time, so a publish that fails leaves one minted
+            // KeyPackage unsettled, which `Agent::key_package_not_published`
+            // then deletes or keeps to send again (bead mimid-hehk.176).
             let minted = self.agent.lock().await.mint_key_packages(1).await;
             let bytes = match minted.map(|mut minted| minted.pop()) {
                 Ok(Some(bytes)) => bytes,
@@ -749,6 +754,11 @@ impl Store {
                 Err(error) => {
                     // What the provider holds is not known now.
                     provider.mark_changed(Notice::KeyPackage);
+                    self.agent
+                        .lock()
+                        .await
+                        .key_package_not_published(bytes, &error)
+                        .await;
                     Err(error)
                 }
             };

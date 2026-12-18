@@ -197,6 +197,13 @@
 //!   in one lifetime. One a pending invite's Welcome names is kept while
 //!   the invite is. Deleting trusts that a sync that succeeded received
 //!   every Welcome the hub took before the sync began.
+//! - Any KeyPackages whose publishes got no answer are kept in memory
+//!   and sent again ([`Agent::key_package_not_published`]; bead
+//!   mimid-hehk.176): a restart forgets them, and their keys then wait
+//!   for their expiry, one set per restart at most. One the provider
+//!   refuses when sent again keeps its keys likewise, as the first send
+//!   may have been taken; and one taken that way is not counted as
+//!   outstanding, so the next top-up publishes one more than it needs.
 //! - A KeyPackage is renewed ahead of its expiry only by a caller that
 //!   asks [`Agent::key_packages_expiring`] and destroys what it names
 //!   before topping up, as mimid-agent-store's runner does each round
