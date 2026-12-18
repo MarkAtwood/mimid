@@ -86,6 +86,7 @@ use crate::config::Domain;
 use crate::directory::{self, Directory};
 use crate::fanout_sequence::Sequences;
 use crate::follower::consent::ConsentViolation;
+use crate::follower::key_packages::KeyMaterialError;
 use crate::follower::{Follower, FollowerError};
 use crate::hub::{Hub, HubError, identity_domain};
 use crate::peer::RejectionFields;
@@ -930,6 +931,15 @@ fn respond_follower(result: Result<Response, FollowerError>) -> Response {
             return problem(StatusCode::FORBIDDEN, "not-room-hub");
         }
         FollowerError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
+        // Bead mimid-7yn7.10: the inbound keyMaterial rate limit, checked
+        // before any KeyPackage is claimed.
+        FollowerError::KeyMaterial(KeyMaterialError::RateLimited { retry_after_s }) => {
+            tracing::debug!(
+                retry_after_s = *retry_after_s,
+                "keyMaterial refused by the inbound rate limit"
+            );
+            return too_many_requests(*retry_after_s);
+        }
         FollowerError::Store(_)
         | FollowerError::Encode(_)
         | FollowerError::KeyMaterial(_)
@@ -987,6 +997,22 @@ fn respond(result: Result<Vec<u8>, HubError>) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY,
             "unverified-abusive-message",
         ),
+        // Bead mimid-7yn7.10: the local target's rate limit. The
+        // follower answers it directly; this is the hub's in-process
+        // route to the same KeyPackages.
+        HubError::LocalKeyMaterial(source) => {
+            if let Some(KeyMaterialError::RateLimited { retry_after_s }) =
+                source.downcast_ref::<KeyMaterialError>()
+            {
+                return too_many_requests(*retry_after_s);
+            }
+            tracing::error!(
+                name: "hub_request_failed",
+                error = &error as &dyn Error,
+                "hub request failed"
+            );
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal-error");
+        }
         // Decision mimid-1wgh.6.64. The hub could not complete the request
         // it proxied, so this operation failed: ERROR (it was WARN before
         // bead mimid-bfzm).
@@ -1071,6 +1097,25 @@ mod tests {
     use crate::follower::relay::RelayError;
     use crate::peer::{PeerError, rejected_update};
     use mimid_telemetry::logging::testing::lines;
+
+    /// Bead mimid-7yn7.10: the hub's in-process route to a local target
+    /// answers a KeyPackages rate limit as 429 with Retry-After too.
+    #[test]
+    fn local_key_material_rate_limit_is_429_with_retry_after() {
+        let response = respond(Err(HubError::LocalKeyMaterial(Box::new(
+            KeyMaterialError::RateLimited { retry_after_s: 7 },
+        ))));
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "7"
+        );
+    }
 
     /// The captured lines at INFO or above.
     fn above_debug(lines: &[Value]) -> Vec<&Value> {

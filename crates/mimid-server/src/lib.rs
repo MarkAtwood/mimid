@@ -23,8 +23,9 @@
 //!   serves HTTPS and asks for client certificates ([`tls`]).
 //! - keyMaterial for users of this provider is served from the KeyPackages
 //!   they upload, with implicit consent ([`follower::key_packages`];
-//!   decision mimid-1wgh.7.9). The hub proxies keyMaterial for users of
-//!   other providers. reportAbuse checks `canReportAbuse`, validates
+//!   decision mimid-1wgh.7.9), and limited per (From domain, target user)
+//!   and per From domain (bead mimid-7yn7.10). The hub proxies keyMaterial
+//!   for users of other providers. reportAbuse checks `canReportAbuse`, validates
 //!   franks, counts unfranked messages (mimid's own `abuse_extensions`
 //!   component 0xF020, INVENTED, NOT FROM SPEC; decision mimid-1wgh.60) as
 //!   unverified and logs the outcome; no action follows (decision

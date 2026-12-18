@@ -29,7 +29,13 @@
 //!    ([`consent::refusal`]; bead mimid-1wgh.12.43).
 //! 6. The target user must have a client; an unknown user gets
 //!    `noConsent` (decision mimid-1wgh.7.9).
-//! 7. For each client, the stored KeyPackages that are unexpired, still
+//! 7. The request is charged to the From domain's bucket and to the
+//!    (From domain, `targetUser`) bucket
+//!    ([`KeyPackages::with_inbound_key_material_limits`]). A request over
+//!    either limit is refused with `429` and `Retry-After` before any
+//!    KeyPackage is claimed; a request under both is the only kind that
+//!    can exhaust key material.
+//! 8. For each client, the stored KeyPackages that are unexpired, still
 //!    verify, and suit the request
 //!    ([`mimi_mls::wire::VerifiedKeyPackageInfo::satisfies`], and, when it
 //!    requires `did_webvh`, [`mimi_didwebvh::key_package_lists_record`];
@@ -44,7 +50,7 @@
 //!    (protocol-07 §5.2, bead mimid-gunw); with reuse on, whenever its
 //!    client has no other ([`KeyPackages::with_last_resort_reuse`]). Every
 //!    claim is recorded (decision mimid-1wgh.7.15).
-//! 8. A client with usable KeyPackages but no suitable one is
+//! 9. A client with usable KeyPackages but no suitable one is
 //!    `nothingCompatible`; a client that got none otherwise, including one
 //!    whose candidates concurrent requests claimed first, is
 //!    `keyMaterialExhausted`. `userStatus` is
@@ -80,6 +86,16 @@
 //!   can claim its users (decision mimid-1wgh.6.9, as revised
 //!   2026-12-06).
 //! - Consent is implicit ([`consent`]).
+//! - Inbound keyMaterial rate limits (step 7) are token buckets held in
+//!   memory: a restart fills them, and no record survives it. A bucket is
+//!   keyed by the `From` domain, which is the room's hub (decision
+//!   mimid-1wgh.7.10), so users of one hub share that hub's bucket, not
+//!   their provider's. At most
+//!   [`MAX_INBOUND_KEY_MATERIAL_RATE_ENTRIES`] buckets are kept per key
+//!   space; a new key past that is refused until a full bucket can be
+//!   dropped. The limits are on by default
+//!   ([`DEFAULT_INBOUND_KEY_MATERIAL_TARGET_LIMIT`],
+//!   [`DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT`]).
 //! - `nothingCompatible` never carries the client's capabilities.
 //! - Since KeyPackages must use suite 1 and requests must accept suite 1
 //!   (decision mimid-1wgh.5.61), only `requiredCapabilities` and the
@@ -96,7 +112,8 @@
 
 use mimi_mls::didwebvh as mimi_didwebvh;
 use mimi_mls::mls_didwebvh::CodePoints;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimi_mls::tls_codec::{Deserialize, Serialize};
@@ -118,6 +135,10 @@ use crate::store::{
     ClaimCandidate, ClientBinding, ClientRow, InsertOptions, KeyPackageClaim, KeyPackageInsert,
     NewKeyPackage, Store, StoreError, StoredKeyPackage,
 };
+
+/// The token-bucket shape of the inbound keyMaterial limits, shared with
+/// the live stream's per-account limit ([`crate::stream::rate::RateLimit`]).
+pub use crate::stream::rate::RateLimit;
 
 /// A stored KeyPackage, as its owner sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +240,254 @@ fn base32(bytes: &[u8]) -> String {
 /// the provider; ten devices of one person.
 pub const DEFAULT_MAX_CLIENTS: u64 = 10;
 
+/// The burst of the default per-(From domain, target user) inbound
+/// keyMaterial limit. INVENTED, NOT FROM SPEC: protocol-07 §5.2 leaves
+/// the limit to the target provider. Haven allows five requests an hour
+/// per provider and target user; that is the evidence for the size, not
+/// a conformance requirement. Five lets one inviter fetch the target's
+/// devices for a few rooms or retry a failed join, while one request
+/// every
+/// [`DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS`] keeps a hostile
+/// provider from taking a whole account's KeyPackages in one burst.
+pub const DEFAULT_INBOUND_KEY_MATERIAL_TARGET_BURST: u32 = 5;
+
+/// The refill of the default per-(From domain, target user) inbound
+/// keyMaterial limit: one request every twelve minutes, five an hour
+/// sustained. INVENTED, NOT FROM SPEC. The target's agent is told about
+/// each hand-out and can publish replacements; a steady five an hour
+/// leaves it time to do so, where a tight per-second limit would not.
+pub const DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS: u64 = 12 * 60 * 1_000;
+
+/// The burst of the default per-From-domain inbound keyMaterial limit.
+/// INVENTED, NOT FROM SPEC. A provider is the `From` of every request
+/// through rooms it hosts, so it needs more than one target's allowance:
+/// sixty at once lets it serve a batch of users, and
+/// [`DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS`] then gives one more a
+/// minute (sixty an hour), twelve times the per-target sustained rate.
+/// The total is what stops a provider from rotating target users to get
+/// around the per-target limit. Operators serving a larger population
+/// raise it.
+pub const DEFAULT_INBOUND_KEY_MATERIAL_FROM_BURST: u32 = 60;
+
+/// The refill of the default per-From-domain inbound keyMaterial limit:
+/// one request a minute. INVENTED, NOT FROM SPEC.
+pub const DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS: u64 = 60 * 1_000;
+
+/// The default limit on keyMaterial requests for one target user from
+/// one `From` domain. INVENTED, NOT FROM SPEC.
+pub const DEFAULT_INBOUND_KEY_MATERIAL_TARGET_LIMIT: RateLimit = RateLimit {
+    burst: DEFAULT_INBOUND_KEY_MATERIAL_TARGET_BURST,
+    refill_ms: DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS,
+};
+
+/// The default limit on all keyMaterial requests from one `From` domain.
+/// INVENTED, NOT FROM SPEC.
+pub const DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT: RateLimit = RateLimit {
+    burst: DEFAULT_INBOUND_KEY_MATERIAL_FROM_BURST,
+    refill_ms: DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS,
+};
+
+/// The most token buckets kept in either inbound keyMaterial rate-limit
+/// map. INVENTED, NOT FROM SPEC. A bucket is dropped once it has
+/// refilled; at the cap, a new key is refused until one can be dropped,
+/// so the maps cannot grow without bound (mimid-7yn7.10).
+pub const MAX_INBOUND_KEY_MATERIAL_RATE_ENTRIES: usize = 10_000;
+
+/// The two inbound keyMaterial rate limits: per (From domain,
+/// `targetUser`), and per From domain alone (bead mimid-7yn7.10). `None`
+/// turns that limit off; the default is
+/// [`DEFAULT_INBOUND_KEY_MATERIAL_TARGET_LIMIT`] and
+/// [`DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundKeyMaterialLimits {
+    /// The bucket shared by each (From domain, `targetUser`) pair.
+    pub per_target: Option<RateLimit>,
+    /// The bucket shared by every target user of one From domain.
+    pub per_from: Option<RateLimit>,
+}
+
+impl InboundKeyMaterialLimits {
+    /// No inbound keyMaterial rate limit.
+    pub const UNLIMITED: Self = Self {
+        per_target: None,
+        per_from: None,
+    };
+
+    /// `self` with a zero-burst bucket treated as off, as
+    /// [`crate::config::KeyMaterialRate::limit`] treats one.
+    fn enabled(self) -> Self {
+        let enabled = |limit: Option<RateLimit>| limit.filter(|limit| limit.burst > 0);
+        Self {
+            per_target: enabled(self.per_target),
+            per_from: enabled(self.per_from),
+        }
+    }
+}
+
+impl Default for InboundKeyMaterialLimits {
+    fn default() -> Self {
+        Self {
+            per_target: Some(DEFAULT_INBOUND_KEY_MATERIAL_TARGET_LIMIT),
+            per_from: Some(DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT),
+        }
+    }
+}
+
+/// The token buckets of the inbound keyMaterial limits, one set per
+/// [`KeyPackages`] (bead mimid-7yn7.10).
+struct InboundKeyMaterialRateLimiter {
+    limits: InboundKeyMaterialLimits,
+    clock: Arc<dyn Clock>,
+    buckets: Mutex<InboundKeyMaterialBuckets>,
+}
+
+#[derive(Debug, Default)]
+struct InboundKeyMaterialBuckets {
+    /// By (From domain, target user URI).
+    targets: HashMap<(Domain, String), Bucket>,
+    /// By From domain.
+    from: HashMap<Domain, Bucket>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: u32,
+    /// When `tokens` was last set.
+    at_ms: u64,
+}
+
+impl std::fmt::Debug for InboundKeyMaterialRateLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundKeyMaterialRateLimiter")
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InboundKeyMaterialRateLimiter {
+    fn new(limits: InboundKeyMaterialLimits, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            limits,
+            clock,
+            buckets: Mutex::new(InboundKeyMaterialBuckets::default()),
+        }
+    }
+
+    /// Takes one token from each configured bucket for `from` and
+    /// `target_user`, or answers the whole seconds until both have one.
+    /// Both are checked before either is changed, so a refusal by the
+    /// per-From bucket does not consume the target's token.
+    fn take(&self, from: &Domain, target_user: &str) -> Result<(), u64> {
+        let now = self.clock.now_ms();
+        // A panic cannot leave a bucket half updated: each update is one
+        // assignment under this lock, and every map stays a valid map.
+        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let target_key = (from.clone(), target_user.to_owned());
+        let target_wait = self.limits.per_target.map_or(0, |limit| {
+            wait_for_token(buckets.targets.get(&target_key), limit, now)
+        });
+        let from_wait = self.limits.per_from.map_or(0, |limit| {
+            wait_for_token(buckets.from.get(from), limit, now)
+        });
+        let wait = target_wait.max(from_wait);
+        if wait > 0 {
+            return Err(wait);
+        }
+        // Both buckets have a token. Make room for any new key before
+        // changing either, so a map at its cap cannot leave one bucket
+        // charged and the other not.
+        if let Some(limit) = self.limits.per_target
+            && !buckets.targets.contains_key(&target_key)
+            && buckets.targets.len() >= MAX_INBOUND_KEY_MATERIAL_RATE_ENTRIES
+        {
+            drop_full_buckets(&mut buckets.targets, limit, now);
+            if buckets.targets.len() >= MAX_INBOUND_KEY_MATERIAL_RATE_ENTRIES {
+                return Err(refill_seconds(limit));
+            }
+        }
+        if let Some(limit) = self.limits.per_from
+            && !buckets.from.contains_key(from)
+            && buckets.from.len() >= MAX_INBOUND_KEY_MATERIAL_RATE_ENTRIES
+        {
+            drop_full_buckets(&mut buckets.from, limit, now);
+            if buckets.from.len() >= MAX_INBOUND_KEY_MATERIAL_RATE_ENTRIES {
+                return Err(refill_seconds(limit));
+            }
+        }
+        if let Some(limit) = self.limits.per_target {
+            let bucket = buckets.targets.entry(target_key).or_insert(Bucket {
+                tokens: limit.burst,
+                at_ms: now,
+            });
+            take_token(bucket, limit, now);
+        }
+        if let Some(limit) = self.limits.per_from {
+            let bucket = buckets.from.entry(from.clone()).or_insert(Bucket {
+                tokens: limit.burst,
+                at_ms: now,
+            });
+            take_token(bucket, limit, now);
+        }
+        Ok(())
+    }
+}
+
+/// `bucket` refilled to `now`: its tokens, and when they were last set.
+fn refill(bucket: &Bucket, limit: RateLimit, now: u64) -> (u32, u64) {
+    let refill = limit.refill_ms.max(1);
+    let elapsed = now.saturating_sub(bucket.at_ms);
+    let earned = elapsed / refill;
+    if earned == 0 {
+        return (bucket.tokens, bucket.at_ms);
+    }
+    let tokens = u64::from(bucket.tokens)
+        .saturating_add(earned)
+        .min(u64::from(limit.burst));
+    let mut at_ms = bucket.at_ms.saturating_add(earned.saturating_mul(refill));
+    if tokens == u64::from(limit.burst) {
+        at_ms = now;
+    }
+    (u32::try_from(tokens).unwrap_or(limit.burst), at_ms)
+}
+
+/// Whole seconds until `bucket` has a token, or 0 if it has one now (or
+/// would be created full).
+fn wait_for_token(bucket: Option<&Bucket>, limit: RateLimit, now: u64) -> u64 {
+    if limit.burst == 0 {
+        return 0;
+    }
+    let Some(bucket) = bucket else {
+        return 0;
+    };
+    let (tokens, at_ms) = refill(bucket, limit, now);
+    if tokens > 0 {
+        return 0;
+    }
+    let refill = limit.refill_ms.max(1);
+    refill
+        .saturating_sub(now.saturating_sub(at_ms))
+        .div_ceil(1_000)
+        .max(1)
+}
+
+/// Takes a token `wait_for_token` promised.
+fn take_token(bucket: &mut Bucket, limit: RateLimit, now: u64) {
+    let (tokens, at_ms) = refill(bucket, limit, now);
+    bucket.tokens = tokens.saturating_sub(1);
+    bucket.at_ms = at_ms;
+}
+
+/// Drops buckets that are full again: they are indistinguishable from a
+/// key never seen, so keeping them only costs memory.
+fn drop_full_buckets<K>(buckets: &mut HashMap<K, Bucket>, limit: RateLimit, now: u64) {
+    buckets.retain(|_, bucket| refill(bucket, limit, now).0 < limit.burst);
+}
+
+/// The `Retry-After` of a refusal caused by a rate-limit map being full.
+fn refill_seconds(limit: RateLimit) -> u64 {
+    limit.refill_ms.max(1).div_ceil(1_000).max(1)
+}
+
 /// RFC 9420 §17.5: the `basic` credential type, which an upload accepts
 /// when its identity is the user's URI (decision mimid-1wgh.6.1).
 pub const BASIC_CREDENTIAL_TYPE: u16 = 0x0001;
@@ -245,6 +514,9 @@ pub struct KeyPackages {
     reuse_last_resort: bool,
     /// `maxClients` ([`KeyPackages::with_max_clients`]).
     max_clients: Option<u64>,
+    /// The inbound keyMaterial token buckets, if any limit is on
+    /// ([`KeyPackages::with_inbound_key_material_limits`]).
+    inbound_key_material: Option<InboundKeyMaterialRateLimiter>,
     /// Announces the user whose stored KeyPackages may have changed.
     changes: tokio::sync::broadcast::Sender<String>,
 }
@@ -274,6 +546,10 @@ struct ClientPlan<'a> {
 impl KeyPackages {
     /// KeyPackages of the users of provider `domain`, kept in `store`.
     pub fn new(store: Store, domain: Domain, clock: Arc<dyn Clock>) -> Self {
+        let inbound_key_material = InboundKeyMaterialRateLimiter::new(
+            InboundKeyMaterialLimits::default(),
+            Arc::clone(&clock),
+        );
         Self {
             store,
             domain,
@@ -281,8 +557,31 @@ impl KeyPackages {
             did_webvh: CodePoints::DEFAULT,
             reuse_last_resort: false,
             max_clients: Some(DEFAULT_MAX_CLIENTS),
+            inbound_key_material: Some(inbound_key_material),
             changes: tokio::sync::broadcast::channel(KEY_PACKAGE_CHANGES_CAPACITY).0,
         }
+    }
+
+    /// Sets the inbound keyMaterial limits per (From domain, `targetUser`)
+    /// and per From domain alone (bead mimid-7yn7.10), replacing
+    /// [`InboundKeyMaterialLimits::default`]. [`InboundKeyMaterialLimits::UNLIMITED`]
+    /// turns both off.
+    #[must_use]
+    pub fn with_inbound_key_material_limits(mut self, limits: InboundKeyMaterialLimits) -> Self {
+        let limits = limits.enabled();
+        self.inbound_key_material = (limits.per_target.is_some() || limits.per_from.is_some())
+            .then(|| InboundKeyMaterialRateLimiter::new(limits, Arc::clone(&self.clock)));
+        self
+    }
+
+    /// The inbound keyMaterial limits in force.
+    #[must_use]
+    pub fn inbound_key_material_limits(&self) -> InboundKeyMaterialLimits {
+        self.inbound_key_material
+            .as_ref()
+            .map_or(InboundKeyMaterialLimits::UNLIMITED, |limiter| {
+                limiter.limits
+            })
     }
 
     /// Sets `maxClients`, the most signature keys one user may bind
@@ -793,6 +1092,20 @@ impl KeyPackages {
             // Decision mimid-1wgh.7.9.
             return refuse(target_user, "unknown user");
         }
+        // Charge the request before anything is claimed: a request over
+        // either limit must not exhaust the target's KeyPackages
+        // (bead mimid-7yn7.10).
+        if let Some(limiter) = &self.inbound_key_material
+            && let Err(retry_after_s) = limiter.take(from, target_user)
+        {
+            tracing::debug!(
+                from = %from,
+                target_user,
+                retry_after_s,
+                "inbound keyMaterial rate limited"
+            );
+            return Err(KeyMaterialError::RateLimited { retry_after_s });
+        }
 
         let now_ms = self.now_ms();
         let now = at(now_ms);
@@ -1024,6 +1337,14 @@ pub enum KeyMaterialError {
     /// The request body does not decode.
     #[error("undecodable request")]
     InvalidRequest(#[source] mimi_mls::tls_codec::Error),
+    /// The request is over the From domain's or the (From domain,
+    /// `targetUser`)'s rate limit (bead mimid-7yn7.10). Nothing was
+    /// claimed.
+    #[error("keyMaterial rate limit exceeded; retry after {retry_after_s} s")]
+    RateLimited {
+        /// Whole seconds until a token is available.
+        retry_after_s: u64,
+    },
     /// The store failed.
     #[error("database error")]
     Store(#[from] StoreError),
@@ -1035,6 +1356,91 @@ pub enum KeyMaterialError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ManualClock(Mutex<u64>);
+
+    impl Clock for ManualClock {
+        fn now_ms(&self) -> u64 {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// The per-target buckets are independent, and so is another
+    /// provider's; a refusal by the per-From bucket does not consume the
+    /// target's token; both refill.
+    #[test]
+    fn inbound_key_material_buckets_are_keyed_and_refill() {
+        let clock = Arc::new(ManualClock(Mutex::new(10_000)));
+        let limiter = InboundKeyMaterialRateLimiter::new(
+            InboundKeyMaterialLimits {
+                per_target: Some(RateLimit {
+                    burst: 2,
+                    refill_ms: 1_500,
+                }),
+                per_from: Some(RateLimit {
+                    burst: 3,
+                    refill_ms: 500,
+                }),
+            },
+            clock.clone(),
+        );
+        let a = Domain::try_from("a.example".to_owned()).unwrap();
+        let c = Domain::try_from("c.example".to_owned()).unwrap();
+
+        assert_eq!(limiter.take(&a, "t1"), Ok(()));
+        assert_eq!(limiter.take(&a, "t1"), Ok(()));
+        assert_eq!(limiter.take(&a, "t1"), Err(2));
+        // Another target of the same provider: its own bucket.
+        assert_eq!(limiter.take(&a, "t2"), Ok(()));
+        // The provider's bucket is now empty; another target is refused
+        // by it, without taking a token from that target's bucket.
+        assert_eq!(limiter.take(&a, "t3"), Err(1));
+        // Another provider has its own buckets.
+        assert_eq!(limiter.take(&c, "t3"), Ok(()));
+
+        *clock.0.lock().unwrap() = 11_500;
+        // The target bucket has one token again, and the provider's has
+        // refilled to its burst.
+        assert_eq!(limiter.take(&a, "t1"), Ok(()));
+        assert_eq!(limiter.take(&a, "t3"), Ok(()));
+    }
+
+    #[test]
+    fn a_from_refusal_does_not_spend_the_targets_token() {
+        let clock = Arc::new(ManualClock(Mutex::new(0)));
+        let limiter = InboundKeyMaterialRateLimiter::new(
+            InboundKeyMaterialLimits {
+                per_target: Some(RateLimit {
+                    burst: 1,
+                    refill_ms: 10_000,
+                }),
+                per_from: Some(RateLimit {
+                    burst: 1,
+                    refill_ms: 500,
+                }),
+            },
+            clock.clone(),
+        );
+        let a = Domain::try_from("a.example".to_owned()).unwrap();
+        assert_eq!(limiter.take(&a, "t1"), Ok(()));
+        // t2 is refused by the From bucket alone.
+        assert_eq!(limiter.take(&a, "t2"), Err(1));
+        // The From bucket has a token again; t2's bucket was not touched
+        // by the refusal, so t2 is allowed at once.
+        *clock.0.lock().unwrap() = 500;
+        assert_eq!(limiter.take(&a, "t2"), Ok(()));
+    }
+
+    #[test]
+    fn unlimited_inbound_key_material_limits_take_nothing() {
+        let clock = Arc::new(ManualClock(Mutex::new(0)));
+        let limiter =
+            InboundKeyMaterialRateLimiter::new(InboundKeyMaterialLimits::UNLIMITED, clock);
+        let from = Domain::try_from("a.example".to_owned()).unwrap();
+        for _ in 0..10 {
+            assert_eq!(limiter.take(&from, "target"), Ok(()));
+        }
+    }
 
     #[test]
     fn base32_matches_rfc_4648_test_vectors() {

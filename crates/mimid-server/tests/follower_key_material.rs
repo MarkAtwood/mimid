@@ -37,7 +37,9 @@ use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{Capability, Role, RoleData};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
-use mimid_server::follower::key_packages::{KeyPackages, UploadError};
+use mimid_server::follower::key_packages::{
+    InboundKeyMaterialLimits, KeyMaterialError, KeyPackages, RateLimit, UploadError,
+};
 use mimid_server::follower::relay::LocalUser;
 use mimid_server::follower::{Follower, FollowerError};
 use mimid_server::http::router;
@@ -51,6 +53,12 @@ const TARGET: &str = "mimi://b.example/u/bob";
 const REQUESTER: &str = "mimi://a.example/u/alice";
 /// The room, hosted by a.example.
 const ROOM: &str = "mimi://a.example/r/one";
+/// Another target user of b.example.
+const OTHER_TARGET: &str = "mimi://b.example/u/erin";
+/// Another room, also hosted by a.example.
+const OTHER_ROOM: &str = "mimi://a.example/r/two";
+/// A room hosted by a different provider, c.example.
+const OTHER_HUB_ROOM: &str = "mimi://c.example/r/one";
 
 /// A b.example user, as the JMAP layer would authenticate them.
 fn local(uri: &str) -> LocalUser {
@@ -91,8 +99,10 @@ struct Provider {
 }
 
 impl Provider {
-    /// With KeyPackages' defaults: a last-resort KeyPackage is served
-    /// once (protocol-07 §5.2; bead mimid-gunw).
+    /// With no inbound keyMaterial rate limit, so a test can make as
+    /// many requests as its scenario needs, and with KeyPackages'
+    /// defaults otherwise: a last-resort KeyPackage is served once
+    /// (protocol-07 §5.2; bead mimid-gunw).
     async fn open() -> Self {
         Self::open_with(None).await
     }
@@ -104,7 +114,17 @@ impl Provider {
         Self::open_with(Some(reuse)).await
     }
 
+    /// With `limits` on inbound keyMaterial and KeyPackages' defaults
+    /// otherwise.
+    async fn open_limited(limits: InboundKeyMaterialLimits) -> Self {
+        Self::open_configured(None, limits).await
+    }
+
     async fn open_with(reuse: Option<bool>) -> Self {
+        Self::open_configured(reuse, InboundKeyMaterialLimits::UNLIMITED).await
+    }
+
+    async fn open_configured(reuse: Option<bool>, limits: InboundKeyMaterialLimits) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
         let store = Store::open_without_fsync(&path, &domain("b.example"))
@@ -114,7 +134,8 @@ impl Provider {
             store.clone(),
             domain("b.example"),
             Arc::new(FixedClock(now_ms())),
-        );
+        )
+        .with_inbound_key_material_limits(limits);
         if let Some(reuse) = reuse {
             key_packages = key_packages.with_last_resort_reuse(reuse);
         }
@@ -530,6 +551,261 @@ async fn without_reuse_last_resort_is_served_after_one_time_ones_and_once() {
     }
     assert_eq!(p.listed().await, BTreeSet::from([reference(&last_resort)]));
     assert_eq!(p.claims().await.len(), 2);
+}
+
+/// Bead mimid-7yn7.10: a burst from one provider past the per-target
+/// limit is refused before any KeyPackage is claimed, so it cannot
+/// exhaust the target's key material.
+#[tokio::test]
+async fn an_inbound_key_material_burst_is_refused_before_it_exhausts_the_target() {
+    let p = Provider::open_limited(InboundKeyMaterialLimits {
+        per_target: Some(RateLimit {
+            burst: 2,
+            refill_ms: 60_000,
+        }),
+        per_from: Some(RateLimit {
+            burst: 100,
+            refill_ms: 1,
+        }),
+    })
+    .await;
+    let phone = client(TARGET, 30 * DAY, &[]);
+    let uploaded: Vec<_> = (0..5).map(|_| key_package(&phone, false)).collect();
+    for kp in &uploaded {
+        p.upload(TARGET, kp).await;
+    }
+    let body = request(&ask());
+
+    for _ in 0..2 {
+        let response = p
+            .key_packages
+            .serve_key_material(&hub_domain(), TARGET, &body)
+            .await
+            .unwrap();
+        assert_eq!(decode(&response).user_status, KeyMaterialUserCode::Success);
+    }
+    for _ in 0..3 {
+        let error = p
+            .key_packages
+            .serve_key_material(&hub_domain(), TARGET, &body)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, KeyMaterialError::RateLimited { retry_after_s } if retry_after_s > 0),
+            "{error:?}"
+        );
+    }
+    assert_eq!(p.claims().await.len(), 2, "only the first two were claimed");
+    assert_eq!(
+        p.listed().await.len(),
+        3,
+        "the burst did not take the remaining KeyPackages"
+    );
+}
+
+/// Bead mimid-7yn7.10: the per-target buckets are independent, including
+/// for another provider, and a request refused by the per-From bucket
+/// does not consume the target's.
+#[tokio::test]
+async fn inbound_key_material_target_limits_are_independent_per_target_and_provider() {
+    let p = Provider::open_limited(InboundKeyMaterialLimits {
+        per_target: Some(RateLimit {
+            burst: 1,
+            refill_ms: 60_000,
+        }),
+        per_from: None,
+    })
+    .await;
+    let phone = client(TARGET, 30 * DAY, &[]);
+    let other = client(OTHER_TARGET, 30 * DAY, &[]);
+    for (target, kp) in [
+        (TARGET, key_package(&phone, false)),
+        (TARGET, key_package(&phone, false)),
+        (OTHER_TARGET, key_package(&other, false)),
+    ] {
+        p.upload(target, &kp).await;
+    }
+
+    let target_body = request(&ask());
+    assert_eq!(
+        decode(
+            &p.key_packages
+                .serve_key_material(&hub_domain(), TARGET, &target_body)
+                .await
+                .unwrap()
+        )
+        .user_status,
+        KeyMaterialUserCode::Success
+    );
+    assert!(matches!(
+        p.key_packages
+            .serve_key_material(&hub_domain(), TARGET, &target_body)
+            .await
+            .unwrap_err(),
+        KeyMaterialError::RateLimited { .. }
+    ));
+
+    // The same From domain, another target: its own bucket.
+    let other_body = request(&Ask {
+        target_user: OTHER_TARGET,
+        room_id: OTHER_ROOM,
+        ..ask()
+    });
+    assert_eq!(
+        decode(
+            &p.key_packages
+                .serve_key_material(&hub_domain(), OTHER_TARGET, &other_body)
+                .await
+                .unwrap()
+        )
+        .user_status,
+        KeyMaterialUserCode::Success,
+        "the other target has its own per-target bucket"
+    );
+
+    // Another provider, the same target: its From domain is a different
+    // key, so it is unaffected by a.example's bucket.
+    let other_provider_body = request(&Ask {
+        target_user: TARGET,
+        room_id: OTHER_HUB_ROOM,
+        ..ask()
+    });
+    assert_eq!(
+        decode(
+            &p.key_packages
+                .serve_key_material(&domain("c.example"), TARGET, &other_provider_body,)
+                .await
+                .unwrap()
+        )
+        .user_status,
+        KeyMaterialUserCode::Success,
+        "a second provider is unaffected"
+    );
+    assert_eq!(p.claims().await.len(), 3);
+    assert!(
+        p.listed().await.is_empty(),
+        "both targets' KeyPackages served"
+    );
+}
+
+/// Bead mimid-7yn7.10: the per-From-domain limit bounds target rotation,
+/// and another provider has its own bucket.
+#[tokio::test]
+async fn inbound_key_material_from_limit_bounds_target_rotation() {
+    let p = Provider::open_limited(InboundKeyMaterialLimits {
+        per_target: None,
+        per_from: Some(RateLimit {
+            burst: 1,
+            refill_ms: 60_000,
+        }),
+    })
+    .await;
+    let target = client(TARGET, 30 * DAY, &[]);
+    let other = client(OTHER_TARGET, 30 * DAY, &[]);
+    p.upload(TARGET, &key_package(&target, false)).await;
+    p.upload(OTHER_TARGET, &key_package(&other, false)).await;
+
+    assert_eq!(
+        decode(
+            &p.key_packages
+                .serve_key_material(&hub_domain(), TARGET, &request(&ask()))
+                .await
+                .unwrap()
+        )
+        .user_status,
+        KeyMaterialUserCode::Success
+    );
+    let other_body = request(&Ask {
+        target_user: OTHER_TARGET,
+        room_id: OTHER_ROOM,
+        ..ask()
+    });
+    let error = p
+        .key_packages
+        .serve_key_material(&hub_domain(), OTHER_TARGET, &other_body)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, KeyMaterialError::RateLimited { retry_after_s } if retry_after_s == 60),
+        "{error:?}"
+    );
+    assert_eq!(
+        p.key_packages
+            .list_key_packages(&local(OTHER_TARGET))
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the refused request claimed nothing"
+    );
+
+    let other_provider_body = request(&Ask {
+        target_user: OTHER_TARGET,
+        room_id: OTHER_HUB_ROOM,
+        ..ask()
+    });
+    assert_eq!(
+        decode(
+            &p.key_packages
+                .serve_key_material(&domain("c.example"), OTHER_TARGET, &other_provider_body,)
+                .await
+                .unwrap()
+        )
+        .user_status,
+        KeyMaterialUserCode::Success,
+        "a second provider has its own per-From bucket"
+    );
+    assert_eq!(p.claims().await.len(), 2);
+}
+
+/// Bead mimid-7yn7.10: the HTTP answer is 429 with Retry-After, as
+/// PeerClient expects, and the limited request claims nothing.
+#[tokio::test]
+async fn an_inbound_key_material_429_carries_retry_after() {
+    let p = Provider::open_limited(InboundKeyMaterialLimits {
+        per_target: Some(RateLimit {
+            burst: 1,
+            refill_ms: 60_000,
+        }),
+        per_from: None,
+    })
+    .await;
+    p.upload(TARGET, &key_package(&client(TARGET, 30 * DAY, &[]), false))
+        .await;
+    let clock = Arc::new(FixedClock(now_ms()));
+    let hub = Hub::open(p.store.clone(), domain("b.example"), clock.clone())
+        .await
+        .unwrap();
+    let follower = Follower::new(domain("b.example"), p.store.clone(), clock)
+        .with_key_packages(Arc::clone(&p.key_packages));
+    let base = BaseUrl::try_from("https://mimi.b.example".to_owned()).unwrap();
+    let app = router(directory(&base), Arc::new(hub), Arc::new(follower));
+    let body = request(&ask());
+    let post = || {
+        Request::post("/v1/keyMaterial/mimi%3A%2F%2Fb.example%2Fu%2Fbob")
+            .header(header::FROM, "mimi@a.example")
+            .body(Body::from(body.clone()))
+            .unwrap()
+    };
+
+    let response = app.clone().oneshot(post()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app.oneshot(post()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .expect("a 429 carries Retry-After")
+            .to_str()
+            .unwrap(),
+        "60"
+    );
+    assert_eq!(
+        p.claims().await.len(),
+        1,
+        "the refused request claimed nothing"
+    );
 }
 
 /// With reuse on (mls-extensions-11 §6.4), the last-resort KeyPackage is

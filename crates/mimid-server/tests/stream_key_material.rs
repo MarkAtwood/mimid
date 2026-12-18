@@ -201,6 +201,35 @@ async fn a_local_target_is_served_from_the_key_package_store() {
     );
 }
 
+/// Bead mimid-7yn7.10: the hub's in-process route to a local target
+/// answers this provider's own inbound keyMaterial limit as
+/// `rateLimited`, not `serverFail`.
+#[tokio::test]
+async fn a_local_target_over_the_inbound_limit_is_rate_limited() {
+    let f = fixture().await;
+    let body = request(&ask(ZED, ROOM_ID));
+    let fetch = || f.fetch(ROOM_ID, &body);
+    let first = KeyMaterialResponse::tls_deserialize_exact(&fetch().await.unwrap()[..]).unwrap();
+    assert_eq!(first.user_status, KeyMaterialUserCode::Success);
+    // The one-time KeyPackage is gone; these are answered exhausted,
+    // and each still counts against the target's inbound bucket.
+    for _ in 0..4 {
+        let response =
+            KeyMaterialResponse::tls_deserialize_exact(&fetch().await.unwrap()[..]).unwrap();
+        assert_eq!(
+            response.user_status,
+            KeyMaterialUserCode::NoCompatibleMaterial
+        );
+    }
+    // The sixth request is over the default per-target limit.
+    let error = fetch().await.unwrap_err();
+    assert_eq!(error.code, code::RATE_LIMITED, "{error:?}");
+    assert!(
+        error.retry_after.is_some_and(|seconds| seconds > 0),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_unreachable_target_provider_is_server_unavailable() {
     let f = fixture().await;

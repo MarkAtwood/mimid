@@ -508,6 +508,18 @@ refill_ms = 1000  # then one more each second
 
 The table may be left out; if it is given, both keys are required. Each account has a bucket of `burst` requests, refilled by one every `refill_ms` milliseconds. A request that finds it empty is answered `rateLimited`, with `retryAfter` the whole seconds until one is back, at least 1, not jittered, and is logged at INFO as `rate_limited`. `burst = 0` sets no limit. The buckets are in memory, so a restart fills them again. A change takes effect at restart.
 
+That limit is on the server's own accounts. A different one protects a local user's KeyPackages from another provider (bead mimid-7yn7.10). A `POST /keyMaterial/{targetUser}` that reaches a local user with clients is charged to two token buckets before any KeyPackage is claimed, one for its `(From domain, targetUser)` pair and one for its `From` domain alone. A request that finds either empty is answered `429 Too Many Requests` with `Retry-After`, the whole seconds until both have a token, at least 1, and nothing is claimed. The `From` domain is the room's hub, which is who sends the request, not necessarily the provider of the user named as `requestingUser`. These limits are separate from the consent decision and from provider authentication, which are unchanged.
+
+```toml
+[inbound_key_material_rate]
+per_target_burst = 5         # the defaults
+per_target_refill_ms = 720000  # then one every 12 minutes
+per_from_burst = 60          # one provider, all target users
+per_from_refill_ms = 60000   # then one every minute
+```
+
+Every key may be left out. The defaults are INVENTED, NOT FROM SPEC: protocol-07 §5.2 leaves the limit to the target provider. Haven's five requests an hour per provider and target user is the evidence for the per-target size, not a requirement. Five at once lets an inviter fetch a target's devices for a few rooms or retry a failed join; one every twelve minutes is five an hour sustained, slow enough for the target's agent to be told of each hand-out and publish replacements. A provider is the `From` of every request through rooms it hosts, so its own bucket is larger: sixty at once, then one a minute, twelve times the per-target sustained rate. That total is what stops a provider rotating target users to get around the per-target limit. An operator serving a larger population raises it. A `burst` of 0 turns that bucket off; `refill_ms` is in milliseconds, and 0 is treated as 1. The buckets are in memory, so a restart fills them again. At most 10,000 buckets are kept per key space; a new key past that is refused until a full bucket can be dropped. A change takes effect at restart.
+
 ### Limits before authentication
 
 Until provider authentication has checked a request, its `From` header is only a claim. mimid never limits or penalises by a claim, since anyone could get an innocent peer limited by writing its name. Before authentication it limits each source address, which the TCP connection proves (decision mimid-1wgh.365). An IPv6 source is its /64; an IPv4-mapped address is its IPv4 address.

@@ -299,7 +299,8 @@ async fn main() -> anyhow::Result<()> {
     let key_packages = Arc::new(
         KeyPackages::new(store.clone(), config.domain.clone(), Arc::clone(&clock))
             .with_did_webvh(config.did_webvh)
-            .with_last_resort_reuse(config.reuse_last_resort_key_packages),
+            .with_last_resort_reuse(config.reuse_last_resort_key_packages)
+            .with_inbound_key_material_limits(config.inbound_key_material_rate.limits()),
     );
     let follower = Arc::new(
         Follower::new(config.domain.clone(), store.clone(), Arc::clone(&clock))

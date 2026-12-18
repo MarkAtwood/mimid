@@ -25,6 +25,14 @@
 //! burst = 30
 //! refill_ms = 1000
 //!
+//! # Optional: inbound keyMaterial limits per provider (From domain) and
+//! # target user (bead mimid-7yn7.10). burst = 0 turns one off.
+//! [inbound_key_material_rate]
+//! per_target_burst = 5
+//! per_target_refill_ms = 720000
+//! per_from_burst = 60
+//! per_from_refill_ms = 60000
+//!
 //! # Optional: fixed ceilings on how much the hub queues for one
 //! # destination before it sheds fanout for it (crate::store, decision
 //! # mimid-1wgh.360). Without them, each destination's share of the free
@@ -336,6 +344,12 @@ pub struct Config {
     /// sets no limit.
     #[serde(default = "default_key_material_rate")]
     pub key_material_rate: KeyMaterialRate,
+    /// How much inbound keyMaterial a provider may ask for (bead
+    /// mimid-7yn7.10; [`crate::follower::key_packages`]): per (From domain,
+    /// `targetUser`) and per From domain alone. Defaults to
+    /// [`InboundKeyMaterialRate::default`].
+    #[serde(default = "default_inbound_key_material_rate")]
+    pub inbound_key_material_rate: InboundKeyMaterialRate,
     /// Fixed ceilings on each fanout destination's outbox queue, under
     /// its share of free space (bead mimid-1wgh.6.89, bead
     /// mimid-hehk.303; decision mimid-1wgh.360). Defaults to
@@ -644,6 +658,67 @@ fn default_key_material_rate() -> KeyMaterialRate {
         burst: limit.burst,
         refill_ms: limit.refill_ms,
     }
+}
+
+/// The `[inbound_key_material_rate]` table (bead mimid-7yn7.10): the
+/// token buckets that limit what one provider asks of local users'
+/// KeyPackages. Each key may be left out for its default. A `burst` of 0
+/// turns that bucket off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct InboundKeyMaterialRate {
+    /// Requests for one target user from one From domain allowed at once
+    /// ([`crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_TARGET_BURST`]).
+    pub per_target_burst: u32,
+    /// Milliseconds after which that pair may make one more request
+    /// ([`crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS`]).
+    pub per_target_refill_ms: u64,
+    /// Requests for all target users from one From domain allowed at once
+    /// ([`crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_FROM_BURST`]).
+    pub per_from_burst: u32,
+    /// Milliseconds after which that domain may make one more request
+    /// ([`crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS`]).
+    pub per_from_refill_ms: u64,
+}
+
+impl Default for InboundKeyMaterialRate {
+    fn default() -> Self {
+        Self {
+            per_target_burst:
+                crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_TARGET_BURST,
+            per_target_refill_ms:
+                crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_TARGET_REFILL_MS,
+            per_from_burst: crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_FROM_BURST,
+            per_from_refill_ms:
+                crate::follower::key_packages::DEFAULT_INBOUND_KEY_MATERIAL_FROM_REFILL_MS,
+        }
+    }
+}
+
+impl InboundKeyMaterialRate {
+    /// The limits for
+    /// [`crate::follower::key_packages::KeyPackages::with_inbound_key_material_limits`].
+    #[must_use]
+    pub fn limits(self) -> crate::follower::key_packages::InboundKeyMaterialLimits {
+        crate::follower::key_packages::InboundKeyMaterialLimits {
+            per_target: (self.per_target_burst > 0).then_some(
+                crate::follower::key_packages::RateLimit {
+                    burst: self.per_target_burst,
+                    refill_ms: self.per_target_refill_ms,
+                },
+            ),
+            per_from: (self.per_from_burst > 0).then_some(
+                crate::follower::key_packages::RateLimit {
+                    burst: self.per_from_burst,
+                    refill_ms: self.per_from_refill_ms,
+                },
+            ),
+        }
+    }
+}
+
+fn default_inbound_key_material_rate() -> InboundKeyMaterialRate {
+    InboundKeyMaterialRate::default()
 }
 
 /// The `[did_webvh]` table.
@@ -1126,6 +1201,7 @@ mod tests {
             catch_up_probe_secs: crate::follower::DEFAULT_CATCH_UP_PROBE_SECS,
             client_idle_unbind_secs: crate::client_idle::ClientIdle::default(),
             key_material_rate: default_key_material_rate(),
+            inbound_key_material_rate: default_inbound_key_material_rate(),
             fanout_outbox: FanoutOutbox::default(),
             admission: Admission::default(),
             fanout_batch: FanoutBatch::default(),
@@ -1635,6 +1711,55 @@ mod tests {
             with("burst = 5\nrefill_ms = 200\nper = 1"),
             Err(ConfigError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn inbound_key_material_rate_defaults_overrides_and_turns_off() {
+        use crate::follower::key_packages::{
+            DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT, DEFAULT_INBOUND_KEY_MATERIAL_TARGET_LIMIT,
+            InboundKeyMaterialLimits,
+        };
+        let with = |table: &str| {
+            Config::parse(&format!("{VALID}\n[inbound_key_material_rate]\n{table}\n"))
+        };
+        let default = Config::parse(VALID).unwrap().inbound_key_material_rate;
+        assert_eq!(default, InboundKeyMaterialRate::default());
+        assert_eq!(
+            default.limits(),
+            InboundKeyMaterialLimits {
+                per_target: Some(DEFAULT_INBOUND_KEY_MATERIAL_TARGET_LIMIT),
+                per_from: Some(DEFAULT_INBOUND_KEY_MATERIAL_FROM_LIMIT),
+            }
+        );
+        let set = with(concat!(
+            "per_target_burst = 2\n",
+            "per_target_refill_ms = 100\n",
+            "per_from_burst = 3\n",
+            "per_from_refill_ms = 200",
+        ))
+        .unwrap()
+        .inbound_key_material_rate;
+        assert_eq!(
+            set.limits(),
+            InboundKeyMaterialLimits {
+                per_target: Some(crate::stream::rate::RateLimit {
+                    burst: 2,
+                    refill_ms: 100,
+                }),
+                per_from: Some(crate::stream::rate::RateLimit {
+                    burst: 3,
+                    refill_ms: 200,
+                }),
+            }
+        );
+        assert_eq!(
+            with("per_target_burst = 0\nper_from_burst = 0")
+                .unwrap()
+                .inbound_key_material_rate
+                .limits(),
+            InboundKeyMaterialLimits::UNLIMITED
+        );
+        assert!(matches!(with("per_target = 1"), Err(ConfigError::Parse(_))));
     }
 
     #[test]

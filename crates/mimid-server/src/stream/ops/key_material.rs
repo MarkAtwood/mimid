@@ -31,6 +31,7 @@
 use mimi_mls::tls_codec::Deserialize;
 use mimi_protocol::KeyMaterialRequest;
 
+use crate::follower::key_packages::KeyMaterialError;
 use crate::follower::relay::RelayError;
 use crate::follower::{Follower, FollowerError};
 use crate::peer::PeerError;
@@ -113,6 +114,21 @@ pub(crate) async fn fetch_core(
                 }
                 _ => super::room_common::unavailable(&error),
             })
+        }
+        // Bead mimid-7yn7.10: the hub serves a local target in process,
+        // so this provider's own inbound keyMaterial limit arrives as a
+        // LocalKeyMaterial error. It is a rate limit, not a server fault.
+        Err(FollowerError::Relay(RelayError::Hub(crate::hub::HubError::LocalKeyMaterial(
+            error,
+        )))) => {
+            if let Some(KeyMaterialError::RateLimited { retry_after_s }) =
+                error.downcast_ref::<KeyMaterialError>()
+            {
+                return Err(OpError::rate_limited(*retry_after_s));
+            }
+            Err(server_fail(&RelayError::Hub(
+                crate::hub::HubError::LocalKeyMaterial(error),
+            )))
         }
         Err(FollowerError::Relay(
             error @ (RelayError::WrongIdentity { .. }
