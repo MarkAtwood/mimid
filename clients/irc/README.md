@@ -10,9 +10,14 @@ setup URL and QR code). A pack adds only the commands IRC has no verb for.
 ```
 clients/irc/
   verbs.json                 the common catalogue, for tooling
-  weechat/mimi_commands.py   Python data loaded by the WeeChat pack
-  irssi/mimi_commands.pl     Perl data loaded by the irssi pack
-  goguma/COMMANDS.md         the config-only Goguma command card
+  weechat/mimi.py            WeeChat's /mimi loader
+  weechat/mimi_commands.py   Python data it loads
+  weechat/README.md          WeeChat installation and tests
+  irssi/mimi.pl              irssi's /mimi loader
+  irssi/mimi_commands.pl     Perl data it loads
+  irssi/README.md            irssi installation and tests
+  goguma/README.md           the config-only pack
+  goguma/COMMANDS.md         its generated command card
   harness/sent_lines.py      exact sent-line assertions for Python tests
   harness/MIMI/Test/SentLines.pm
                              the same helper for Perl tests
@@ -20,7 +25,9 @@ clients/irc/
 
 The client-specific loaders and their README files are the WeeChat, irssi
 and Goguma packs. They install alongside the generated table they read;
-there is no build step for a user.
+there is no build step for a user. WeeChat and irssi provide
+`/mimi <verb>`; Goguma has no extension API and uses the command card
+with `/quote MIMID` or `/msg *mimid`.
 
 `verbs.json` is an object with a `verbs` array. Each entry has `name`,
 `usage` and `summary`, sorted by name. The Python table is
