@@ -1,6 +1,9 @@
 //! draft-atwood-mls-didwebvh-credential-01 end to end over OpenMLS: two
 //! users whose devices carry `did_webvh` credentials share a group, and
 //! revoking one of Alice's devices in her log removes it from the group.
+//! The virtual-client tests cover one shared key as one leaf in two rooms,
+//! and the removal of an emulator by rotating that key: the group rules
+//! remove the old leaf (draft-ietf-mls-virtual-clients-02 §5, §6.3, §7.5).
 //!
 //! Oracles: the logs are written by `mls_didwebvh::controller`, whose
 //! output the mls-didwebvh tests check against an independent did:webvh
@@ -510,5 +513,197 @@ fn leaves_agree_with_the_logs_and_the_single_accessors() {
             .map(|l| (l.leaf, l.identity.clone()))
             .collect::<Vec<_>>(),
         b1.members()
+    );
+}
+
+/// draft-ietf-mls-virtual-clients-02 §5: one virtual client is one leaf
+/// in each higher-level group. draft-atwood-mls-didwebvh-credential-01
+/// §5.3 binds that leaf's signature key to an authorized key of the log;
+/// it does not require the key to belong to only one device or to appear
+/// in only one group (RFC 9420 §7.3's uniqueness check is per group).
+/// So the same shared key, and the same log head, can be the user's one
+/// leaf in two rooms. Adding an emulator does not need a log entry: the
+/// emulation group admits it (Open Issues 7 and 9).
+#[test]
+fn one_shared_key_leaf_in_two_rooms() {
+    let mut vc = device();
+    let mut bob = device();
+    let vc_log = Controller::create("alice-vc", 10, &[key(&vc)]);
+    vc.set_did_webvh_credential(CP, vc_log.credential())
+        .expect("vc takes the log");
+    let bob_log = Controller::create("bob", 50, &[key(&bob)]);
+    bob.set_did_webvh_credential(CP, bob_log.credential())
+        .expect("bob takes the log");
+
+    let mut vc_room1 = Member::create(&vc, b"room-one", &[], &[]).expect("vc creates room one");
+    let mut vc_room2 = Member::create(&vc, b"room-two", &[], &[]).expect("vc creates room two");
+
+    let join_bob = |vc_member: &mut Member| {
+        let bob_kp = bob.key_package(KeyPackageKind::OneTime).expect("bob kp");
+        let bundle = vc_member
+            .commit(&vc, &[&bob_kp], &[], &[], no_components)
+            .expect("add bob");
+        vc_member.merge_pending_commit(&vc).expect("merge");
+        let tree = vc_member.ratchet_tree().expect("tree");
+        Member::join_welcome(&bob, &bundle.welcome.expect("Welcome"), Some(&tree))
+            .expect("bob joins")
+            .member
+    };
+    let mut bob_room1 = join_bob(&mut vc_room1);
+    let mut bob_room2 = join_bob(&mut vc_room2);
+
+    // Each room has exactly one leaf for the shared key, carrying the same
+    // SCID and log head; Bob's credential does not make it two leaves.
+    for vc_member in [&vc_room1, &vc_room2] {
+        let leaves = vc_member.leaves(&vc);
+        let vc_leaves: Vec<_> = leaves
+            .iter()
+            .filter(|leaf| leaf.signature_key == vc.signature_public_key())
+            .collect();
+        assert_eq!(vc_leaves.len(), 1, "{leaves:?}");
+        assert_eq!(
+            vc_leaves[0].scid.as_deref(),
+            Some(vc_log.log.verified().scid())
+        );
+        assert_eq!(
+            vc_leaves[0].did.as_deref(),
+            Some(vc_log.log.verified().head_did())
+        );
+        let heads = vc_member
+            .did_webvh_heads(&vc)
+            .expect("heads")
+            .expect("record");
+        assert_eq!(
+            heads
+                .get(vc_log.log.verified().scid())
+                .expect("vc entry")
+                .version_id(),
+            vc_log.log.verified().head_version_id()
+        );
+    }
+
+    // The one virtual-client leaf can act in both rooms.
+    let message1 = vc_room1.send(&vc, b"from room one", &[]).expect("send");
+    assert!(matches!(
+        bob_room1.process(&bob, &message1, no_components),
+        Ok(Incoming::Application { ref data, .. }) if data == b"from room one"
+    ));
+    let message2 = vc_room2.send(&vc, b"from room two", &[]).expect("send");
+    assert!(matches!(
+        bob_room2.process(&bob, &message2, no_components),
+        Ok(Incoming::Application { ref data, .. }) if data == b"from room two"
+    ));
+}
+
+/// draft-ietf-mls-virtual-clients-02 §6.3 and §7.5: removing an emulator
+/// requires new credential and authentication key material, because the
+/// removed emulator keeps the old shared key and could otherwise rejoin a
+/// higher-level group by external Commit. With did:webvh the application
+/// rotates the shared key in the log. draft-atwood-mls-didwebvh-credential-01
+/// §5.5.3 then makes the Commit that raises the recorded head remove the
+/// old leaf, since the new head no longer authorizes it. Another member
+/// commits, because the virtual client cannot remove its own leaf
+/// (RFC 9420 §12.2; §5.5.3).
+#[test]
+fn removing_an_emulator_rotates_the_shared_key_and_removes_the_old_leaf() {
+    let mut old_vc = device();
+    let mut new_vc = device();
+    let mut bob = device();
+    let mut vc_log = Controller::create("alice-vc", 10, &[key(&old_vc)]);
+    old_vc
+        .set_did_webvh_credential(CP, vc_log.credential())
+        .expect("old vc takes the log");
+    let bob_log = Controller::create("bob", 50, &[key(&bob)]);
+    bob.set_did_webvh_credential(CP, bob_log.credential())
+        .expect("bob takes the log");
+
+    let mut vc_member =
+        Member::create(&old_vc, b"room-rotation", &[], &[]).expect("vc creates the room");
+    let bob_kp = bob.key_package(KeyPackageKind::OneTime).expect("bob kp");
+    let bundle = vc_member
+        .commit(&old_vc, &[&bob_kp], &[], &[], no_components)
+        .expect("add bob");
+    vc_member.merge_pending_commit(&old_vc).expect("merge");
+    let tree = vc_member.ratchet_tree().expect("tree");
+    let mut bob_member = Member::join_welcome(&bob, &bundle.welcome.expect("Welcome"), Some(&tree))
+        .expect("bob joins")
+        .member;
+    let old_leaf = vc_member.own_leaf_index();
+
+    // One emulator is removed. The remaining emulator gets a fresh shared
+    // signature key, which the user's log now authorizes in place of the
+    // old one; the emulation group's own epoch change is not enough.
+    vc_log.set_devices(&[key(&new_vc)]);
+    new_vc
+        .set_did_webvh_credential(CP, vc_log.credential())
+        .expect("new vc takes the rotated log");
+    let new_kp = new_vc
+        .key_package(KeyPackageKind::OneTime)
+        .expect("new vc kp");
+
+    // Bob commits the new shared leaf. The rules add the Remove of the old
+    // leaf and the did_webvh_heads update, though Bob asked for neither.
+    let bundle = bob_member
+        .commit(&bob, &[&new_kp], &[], &[], no_components)
+        .expect("key-rotation Commit");
+    bob_member.merge_pending_commit(&bob).expect("merge");
+
+    // The old emulator sees its own leaf removed by the group rules.
+    let Incoming::Commit(summary) = vc_member
+        .process(&old_vc, &bundle.commit, no_components)
+        .expect("old emulator processes the rotation")
+    else {
+        panic!("not a Commit");
+    };
+    assert_eq!(summary.removed, vec![old_leaf]);
+    assert!(summary.self_removed);
+    assert!(!vc_member.is_active());
+    // Forget the removed group's local state, as an emulator would after
+    // being removed; the identity, its old key and its old log remain.
+    vc_member.delete(&old_vc).expect("forget the old room");
+
+    // The room now has the new shared key only, and its record authorizes
+    // the new key, not the old one.
+    let keys = bob_member.member_signature_keys();
+    assert!(!keys.iter().any(|(_, k)| k == old_vc.signature_public_key()));
+    assert_eq!(
+        keys.iter()
+            .filter(|(_, k)| k == new_vc.signature_public_key())
+            .count(),
+        1
+    );
+    let heads = bob_member
+        .did_webvh_heads(&bob)
+        .expect("heads")
+        .expect("record");
+    let head = heads.get(vc_log.log.verified().scid()).expect("vc entry");
+    assert_eq!(head.version_id(), vc_log.log.verified().head_version_id());
+    assert!(head.authorizes(&key(&new_vc)));
+    assert!(!head.authorizes(&key(&old_vc)));
+
+    // The remaining emulator joins under the new shared key and can talk.
+    let tree = bob_member.ratchet_tree().expect("tree");
+    let mut new_member =
+        Member::join_welcome(&new_vc, &bundle.welcome.expect("Welcome"), Some(&tree))
+            .expect("new emulator joins")
+            .member;
+    let message = new_member.send(&new_vc, b"rotated", &[]).expect("send");
+    assert!(matches!(
+        bob_member.process(&bob, &message, no_components),
+        Ok(Incoming::Application { ref data, .. }) if data == b"rotated"
+    ));
+
+    // The removed emulator still has its old credential and key, but the
+    // record no longer authorizes that key, so the rules refuse its
+    // external-Commit rejoin (§7.5 of the virtual-clients draft).
+    let refused = Member::join_external(&old_vc, &bundle.group_info, Some(&tree));
+    assert!(
+        matches!(
+            refused,
+            Err(MemberError::DidWebvh(DidWebvhError::Rule(
+                mimi_mls::mls_didwebvh::rules::RuleError::Unauthorized { .. }
+            )))
+        ),
+        "{refused:?}"
     );
 }
