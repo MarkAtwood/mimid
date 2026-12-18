@@ -1,0 +1,94 @@
+# IRC client packs
+
+This directory holds the generated MIMI command layer for stock IRC
+clients. It does not configure a connection: `mimid-agent <config> setup
+<client> <device>` prints the TLS, SASL and server settings (and Goguma's
+setup URL and QR code). A pack adds only the commands IRC has no verb for.
+
+## Layout
+
+```
+clients/irc/
+  verbs.json                 the common catalogue, for tooling
+  weechat/mimi_commands.py   Python data loaded by the WeeChat pack
+  irssi/mimi_commands.pl     Perl data loaded by the irssi pack
+  goguma/COMMANDS.md         the config-only Goguma command card
+  harness/sent_lines.py      exact sent-line assertions for Python tests
+  harness/MIMI/Test/SentLines.pm
+                             the same helper for Perl tests
+```
+
+The client-specific loaders and their README files are the WeeChat, irssi
+and Goguma packs. They install alongside the generated table they read;
+there is no build step for a user.
+
+`verbs.json` is an object with a `verbs` array. Each entry has `name`,
+`usage` and `summary`, sorted by name. The Python table is
+`MIMI_COMMANDS`, a dict keyed by name; the Perl table is
+`%MIMI::Commands::COMMANDS`. Both map a name to `usage` and `summary`.
+Goguma's card is the same common set as a Markdown table.
+
+The harness helpers build the three service forms (`mimid_line`,
+`squery_line`, `privmsg_line`), compare the lines a client-API stub
+captured exactly (`assert_sent_lines`), and extract the service's NOTICE
+texts (`service_reply_texts`). Pack tests use them rather than re-parsing
+IRC or accepting a line that is nearly right.
+
+## Regeneration
+
+The catalogue lives in `mimid-agent-irc/src/client_pack.rs`. From a
+repository checkout, regenerate all four artifacts with:
+
+```sh
+cargo run -p mimid-agent-irc --example client_packs
+```
+
+Check that the committed files are current without writing anything:
+
+```sh
+cargo run -p mimid-agent-irc --example client_packs -- --check
+```
+
+The example finds this directory from `CARGO_MANIFEST_DIR`, never from
+the caller's working directory, and Cargo does not run it during a build.
+`mimid-agent-irc`'s `client_packs` conformance test reads the committed
+files and fails if they differ from the generator.
+
+## Installation model
+
+Connection setup stays with `mimid-agent setup`. The pack is then loaded
+into the client: WeeChat loads its Python script, irssi loads its Perl
+script, and Goguma has no extension API, so its pack is configuration and
+a command card. `/mimi <verb>` is the client-side alias where a script
+exists. The underlying forms are:
+
+- `MIMID <command>` for a script or `/quote`;
+- `SQUERY *mimid :<command>` where the client permits the service target;
+- `PRIVMSG *mimid :<command>` (normally `/msg *mimid <command>`), whose
+  answers arrive in the service query window.
+
+Packs do not remap ordinary IRC commands that already mean something
+else. Secret, media, operator and transport-specific commands stay out of
+the common tables.
+
+## Excluded commands
+
+The generated common tables deliberately contain none of these:
+
+- **Secret:** `password`, `passwords` and `media-secret`. Their answers
+  include app passwords, the agent token, or input keying material.
+  Client command history and logs may retain both a command and its
+  answer, so no common pack gives them an alias or completion. Never send
+  one to a room; use the `*mimid` service query when it must be run, and
+  treat the client log as sensitive afterwards.
+- **Media:** `call`, `start-call`, `call-signal` and `rekey`. They drive a
+  real-time media stack and call-room URIs that a generic IRC pack does
+  not provide. `media-secret` is also secret, so it is in the list above.
+- **Operator:** `users` and its subcommands manage the agent's users and
+  require the operator flag; they are not ordinary chat commands.
+- **Transport-only:** `dcc` and `xdcc` act on this IRC connection's file
+  transfers, not on a MIMI room operation.
+
+The full classification, including these entries, is in
+`mimid-agent-irc/src/client_pack.rs`; a conformance test holds it to
+`mimid_agent_store::service::VERBS` and the service help.

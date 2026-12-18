@@ -326,6 +326,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod client_pack;
 mod command;
 mod conn;
 mod dcc;

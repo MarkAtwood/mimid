@@ -1,0 +1,239 @@
+{
+  "verbs": [
+    {
+      "name": "accept",
+      "usage": "accept <user> <scid>",
+      "summary": "Accept a new did:webvh identity a contact presents; accepting is not verifying."
+    },
+    {
+      "name": "access",
+      "usage": "access <room> [discoverable|private] [open|invite] [public]",
+      "summary": "Show or change whether a room can be found and joined."
+    },
+    {
+      "name": "allow",
+      "usage": "allow <user>",
+      "summary": "Let this user's invites in, joined at the next sync."
+    },
+    {
+      "name": "ban",
+      "usage": "ban <room> <user> [<expiry>] [<reason>]",
+      "summary": "Ban a user with the room's banned role, an optional expiry and a local reason."
+    },
+    {
+      "name": "burn",
+      "usage": "burn #channel <text>",
+      "summary": "Send text each mimid recipient deletes after reading once."
+    },
+    {
+      "name": "catalogue",
+      "usage": "catalogue [<text>]",
+      "summary": "List rooms you have met, newest first and numbered."
+    },
+    {
+      "name": "consent",
+      "usage": "consent request <user>",
+      "summary": "Ask a user for consent to invite them, or cancel that request."
+    },
+    {
+      "name": "consents",
+      "usage": "consents",
+      "summary": "List the consent records your provider holds."
+    },
+    {
+      "name": "contact",
+      "usage": "contact add <user> [<name>]",
+      "summary": "Add, rename, block, unblock or forget a local contact."
+    },
+    {
+      "name": "contacts",
+      "usage": "contacts",
+      "summary": "List the contacts kept here and your names for them."
+    },
+    {
+      "name": "create",
+      "usage": "create #name [discoverable] [open] [public]",
+      "summary": "Host a new room that may be discoverable, open, or both."
+    },
+    {
+      "name": "decline",
+      "usage": "decline <invite>",
+      "summary": "Turn down a pending invite by leaving as leave or unplug does."
+    },
+    {
+      "name": "delete-local",
+      "usage": "delete-local <room>",
+      "summary": "Delete a room's messages and record from this agent only."
+    },
+    {
+      "name": "deny",
+      "usage": "deny <user>",
+      "summary": "Refuse a user's invites at your provider."
+    },
+    {
+      "name": "devices",
+      "usage": "devices [<user>]",
+      "summary": "List your devices or a contact's, each with its fingerprint."
+    },
+    {
+      "name": "did-webvh",
+      "usage": "did-webvh refresh",
+      "summary": "Read the configured did:webvh log now and take a newer log."
+    },
+    {
+      "name": "edit",
+      "usage": "edit #channel <msgid> <text>",
+      "summary": "Replace one of your messages with new text."
+    },
+    {
+      "name": "epoch",
+      "usage": "epoch <room>",
+      "summary": "Show a room's MLS epoch and epoch authenticator here."
+    },
+    {
+      "name": "expire",
+      "usage": "expire #channel [<duration>|off]",
+      "summary": "Show or set how long messages are kept here."
+    },
+    {
+      "name": "forget-device",
+      "usage": "forget-device <id>",
+      "summary": "Forget a lost device, unbind it and remove it from your rooms."
+    },
+    {
+      "name": "forget-read",
+      "usage": "forget-read <room>",
+      "summary": "Forget where you read up to in a room here."
+    },
+    {
+      "name": "forget-room",
+      "usage": "forget-room <room>",
+      "summary": "Delete a room from the catalogue."
+    },
+    {
+      "name": "help",
+      "usage": "help",
+      "summary": "List the service commands."
+    },
+    {
+      "name": "identity",
+      "usage": "identity <user>",
+      "summary": "Show a user's DID, comparison code and devices."
+    },
+    {
+      "name": "invites",
+      "usage": "invites",
+      "summary": "List pending invites, which JOIN of their channel accepts."
+    },
+    {
+      "name": "join",
+      "usage": "join <room>",
+      "summary": "Join a room from outside, or come back to one you were kicked from."
+    },
+    {
+      "name": "key-packages",
+      "usage": "key-packages",
+      "summary": "Count this device's KeyPackages, or publish more now."
+    },
+    {
+      "name": "kick",
+      "usage": "kick #channel <nick> [<reason>]",
+      "summary": "Take someone's devices out of a room while they stay a participant."
+    },
+    {
+      "name": "leave",
+      "usage": "leave <room>",
+      "summary": "Stop being a participant, with every device, until a new invite."
+    },
+    {
+      "name": "link",
+      "usage": "link #channel <msgid> [<n>]",
+      "summary": "Make an expiring browser link to an attachment."
+    },
+    {
+      "name": "lookup",
+      "usage": "lookup <room> [again]",
+      "summary": "Ask a room's hub what the room is now."
+    },
+    {
+      "name": "msgid",
+      "usage": "msgid <id>",
+      "summary": "Resolve a shown msgid or message ID to its message details."
+    },
+    {
+      "name": "plug",
+      "usage": "plug <room>",
+      "summary": "Bring this device back into a room it unplugged."
+    },
+    {
+      "name": "push",
+      "usage": "push",
+      "summary": "List Web Push subscriptions or drop one by number."
+    },
+    {
+      "name": "remove",
+      "usage": "remove #channel <nick> [<reason>]",
+      "summary": "Take someone off a room's participant list and remove their devices."
+    },
+    {
+      "name": "report",
+      "usage": "report #channel <msgid>... [<reason>]",
+      "summary": "Report messages to a room's hub as abusive."
+    },
+    {
+      "name": "resync",
+      "usage": "resync <room>",
+      "summary": "Rejoin an out-of-sync room or one behind a gap."
+    },
+    {
+      "name": "role",
+      "usage": "role <room> [<user> [<role>]]",
+      "summary": "List room roles or give a user a role."
+    },
+    {
+      "name": "rooms",
+      "usage": "rooms",
+      "summary": "List your rooms and their state."
+    },
+    {
+      "name": "status",
+      "usage": "status",
+      "summary": "Show queued sends, out-of-sync rooms and gaps."
+    },
+    {
+      "name": "sync",
+      "usage": "sync",
+      "summary": "Sync now and say what the last sync did."
+    },
+    {
+      "name": "unban",
+      "usage": "unban <room> <user>",
+      "summary": "Give a banned user the room's member role again."
+    },
+    {
+      "name": "unplug",
+      "usage": "unplug <room>",
+      "summary": "Take every device of yours out of a room and stay a participant."
+    },
+    {
+      "name": "unverify",
+      "usage": "unverify <user> [<digits>]",
+      "summary": "Take back an identity or device verification."
+    },
+    {
+      "name": "verify",
+      "usage": "verify <user> code <check>",
+      "summary": "Confirm an identity comparison code or a device fingerprint."
+    },
+    {
+      "name": "version",
+      "usage": "version",
+      "summary": "Show this agent's version."
+    },
+    {
+      "name": "whoami",
+      "usage": "whoami",
+      "summary": "Show your user, provider, state location and binding."
+    }
+  ]
+}
