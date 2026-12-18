@@ -13,15 +13,13 @@ works with existing clients and users and ecosystems."
 
 It builds on client-survey.md decisions S1 (a TLS listener on an
 address the user names, off by default, the same token, no start
-without TLS) and S3 (SASL PLAIN and PASS in IRC), both on branch
-`store-groundwork`, not yet on main. Values marked INVENTED are open to
-change. Sizes marked *estimate* are guesses against mimid-agent-irc
-(about 4,200 lines). Built so far: the credential table and SCRAM
+without TLS) and S3 (SASL PLAIN and PASS in IRC), both built. Values
+marked INVENTED are open to change. The credential table and SCRAM
 verifiers (`mimid-agent-store/src/credentials/`), the TLS core, ACME
-DNS-01 and the local CA (`mimid-agent/src/{tls,acme,local_ca}.rs`), with
-tests in `mimid-agent/tests/`. Epic mimid-e13m records which step each section
-became; §9's step plan is the record of the plan, not work outstanding.
-Nothing here was posted anywhere.
+DNS-01, the local CA (`mimid-agent/src/{tls,acme,local_ca}.rs`) and the
+front-end login paths are in place, with tests in `mimid-agent/tests/`.
+Epic mimid-e13m records which step each section became; §9 is its
+status, not work outstanding. Nothing here was posted anywhere.
 
 ## Sources
 
@@ -651,8 +649,7 @@ credential on the wire, and SASL SCRAM-SHA-256 is what avoids that.
 - Not offered: SCRAM-SHA-1 and SCRAM-SHA-512 (no verifiers, A2),
   EXTERNAL with client certificates (soju's device certificates; a
   later option, since Goguma cannot do it), OAUTHBEARER.
-- irc-lessons.md "No SASL" and agent-frontends.md §4 change to say
-  this (S3).
+- irc-lessons.md and agent-frontends.md §4 now say this (S3).
 
 ### 4.2 JMAP Chat
 
@@ -1253,37 +1250,33 @@ start (decision A9).
 - push relays seeing metadata (S4 and client-survey.md §1.2);
 - traffic analysis on a private network or the internet.
 
-## 9. Step plan and effort
+## 9. Step status
 
-Steps 1 to 6, 8, 9 and 11 are built, and epic mimid-e13m closed on
-them: what it was for -- one credential model across the front ends, the
-TLS a client trusts, onboarding, per-device revocation -- is in this
-note and in its decisions A1 to A5, A9 and A10.
+The plan's estimates are gone with the work they estimated. Steps 1
+to 6, 8, 9, 11 and 12 are built, and epic mimid-e13m is closed on them:
+the credential store and CLI, TLS, IRC SASL and SCRAM, management and
+setup output, JMAP over the network, ACME DNS-01 and the local CA.
+Step 12 was Tailnet identity; it was later removed with the Tailscale
+integration (commit 33ab4461) and is not part of the current design.
+RFC 2136 was dropped (bead mimid-e13m.8.1): an operator with their own
+nameserver writes a hook calling `nsupdate`, which is the same protocol
+driven by an installed tool, instead of mimid owning 400 to 600 lines
+of DNS wire format and TSIG. Step 8 therefore shipped acme-dns and
+hook only.
 
-The steps that remain are tracked under the epic that gates each, since
-each waits on something outside this one: step 7 (Matrix login) under
-mimid-rvqk, step 10 (XMPP SASL) under mimid-wmdj, steps 15 and 16
-(social login, and the device flow over NOTICE) under mimid-hb5z, the
-provider's authorization server, and `createdBy` naming the asking
-credential under mimid-1wgh, since it waits on step 7's `CallerCtx`
-change. Their bead ids still begin `mimid-e13m.`, which is where they
-were filed and not where they now live. Every row carries the size estimated before
-the work: a forecast for steps 7 and 10, and for a built step the figure
-its work was measured against, as step 8's row records.
+What is not built is tracked under the epic that gates it, not here.
+The bead ids still begin `mimid-e13m.`, which is where they were
+filed:
 
-| Step | What | Size | Needed before |
-|---|---|---|---|
-| 1 | **Credential store.** The table (§3.1), secret generation and normalisation (§3.2), SCRAM-SHA-256 verifiers and the plain check against them (§3.3), the Bearer cache, `agent-token` as a credential (§3.4), `last_used`. The daemon's one check per boundary becomes `Credentials::check_plain(secret) -> Option<CredentialId>`, handed to each front end in place of `PasswordCheck`. JMAP and IRC switch to it with no change a client can see. The canary test grows. | 700 to 1,000 | IRC v2 |
-| 2 | **CLI and revocation.** `mimid-agent <config> app-password list/add/revoke/rotate-token`; the `data_version` watch; closing IRC connections and EventSource streams of a revoked credential. | 400 to 600 | IRC v2 |
-| 3 | **TLS core.** `[tls]` with `source = "files"`, `listen_tls` for IRC, certificate swap without dropping connections, the Host check taking `[tls] names`, refusal to start without TLS on a non-loopback address (S1). agent.md and AGENTS.md change with it. | 600 to 900 | IRC v2 |
-| 4 | **IRC SASL.** `sasl=PLAIN` in CAP, AUTHENTICATE PLAIN (pipelined, as Goguma sends it), `soju.im/account-required` and ISUPPORT `draft/ACCOUNTREQUIRED`, `FAIL * ACCOUNT_REQUIRED`, PASS kept, PASS and SASL together accepted, 903/904/905/906/907/908, the rate limiter and connection caps of §7 as a shared module. irc-lessons.md updated (S3). | 500 to 700 | IRC v2 |
-| 5 | **Management in IRC and setup output.** `/msg *mimid passwords`, `password add` (decision A5), `password revoke`; `mimid-agent <config> setup <client> <device>` printing the per-client text and a terminal QR code (§6). | 400 to 600 | IRC v2 |
-| 6 | **JMAP over the network.** `listen_tls` for HTTP, Basic beside Bearer, the `…:mimid:app-passwords` capability with `AppPassword/get` and `/set`. | 400 to 600 | Matrix (it shares the HTTPS listener) |
-| 7 | **Matrix login.** `/login` (GET and POST, `m.login.password`), per-device access tokens, `/logout`, `/logout/all`, `/devices` and `DELETE /devices/{id}` (with the UIA answer of §4.3), `/whoami`, soft logout never, hard logout on revoke, `.well-known/matrix/client`. | 600 to 900 | Matrix |
-| 8 | **ACME DNS-01.** `source = "acme"` with acme-dns and hook; account key and order state in the state directory; renewal. RFC 2136 was dropped (see rank 1), so this came in under the estimate. | 800 to 1,200 | none; after IRC v2 |
-| 9 | **Local CA.** `source = "local-ca"`, the name-constrained CA, leaf renewal, the setup page serving the CA for iOS and Android with fingerprints (§6.6). | 500 to 800 | none |
-| 10 | **XMPP SASL.** SASL1 SCRAM-SHA-256 and PLAIN; SASL2 with SCRAM-SHA-256; FAST tokens; `tls-exporter` and -PLUS with XEP-0440. | 900 to 1,300 | XMPP |
-| 11 | **IRC SCRAM-SHA-256** (decision A3: with step 4, before IRC v2). | 150 to 250 | IRC v2 |
+| Step | What remains | Tracked under |
+|---|---|---|
+| 7 | Matrix login: `/login`, per-device access tokens, logout and devices, UIA, `.well-known/matrix/client` | mimid-rvqk |
+| 10 | XMPP SASL: SASL1 and SASL2 with SCRAM-SHA-256, FAST, `tls-exporter` and -PLUS with XEP-0440 | mimid-wmdj |
+| 15, 16 | Social login, and the device flow over NOTICE | mimid-hb5z, the provider's authorization server |
+| (unnumbered) | `createdBy` naming the asking credential; waits on step 7's `CallerCtx` change | mimid-1wgh |
+
+Steps 15 and 16 were filed after the table above, which is why the
+original plan has no rows for them.
 
 ## 10. Decisions (Mark, 2026-11-21)
 
@@ -1303,8 +1296,8 @@ the note first recommended, the item says so.
   with PLAIN over TLS. 4,096 iterations.
 - **A3. SCRAM in IRC: yes, now.** IRC offers SASL PLAIN, SASL
   SCRAM-SHA-256 and PASS. This differs from the recommendation (PLAIN
-  and PASS only, SCRAM if a user asks): step 11 is scheduled with the
-  IRC SASL work, before IRC v2.
+  and PASS only, SCRAM if a user asks): step 11 was built with the IRC
+  SASL work, before IRC v2.
 - **A4. User-chosen passwords: later.** XMPP preauth QR codes come
   later, through one-time tokens, and a chosen password needs at least
   12 characters.
