@@ -695,6 +695,112 @@ async fn registration_queries_and_refusals() {
     assert_eq!(rest.last().map(String::as_str), Some("ERROR"));
 }
 
+/// Bead mimid-1wgh.140.11: a NICK is taken only where
+/// `names::is_nick` accepts it. The burst writes the asked nick raw as
+/// the source of the NICK line that changes it to the user's, so an
+/// invalid one must be answered 432 and never reach `client_nick`, and a
+/// valid one after it must still register.
+///
+/// Oracle: Modern's "NICK message" (ERR_ERRONEUSNICKNAME for a nick the
+/// server does not accept, ERR_NONICKNAMEGIVEN without one). The test
+/// client refuses any line over 512 octets as it reads, so every reply
+/// and every line of the burst is checked against LINELEN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invalid_nick_cannot_split_or_overrun_the_registration_burst() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+    let mut irc = Irc::connect(alice.irc).await;
+    irc.send("CAP LS 302").await;
+    irc.send(&format!("PASS {}", alice.token)).await;
+    irc.send("USER visitor 0 * :a test client").await;
+
+    let over = "n".repeat(mimid_agent_irc::names::NICKLEN + 1);
+    let huge = "n".repeat(mimid_agent_irc::line::MAX_ECHO + 1);
+    let invalid = [
+        "NICK :two words".to_owned(),
+        "NICK :carriage\rreturn".to_owned(),
+        "NICK :bell\u{7}inside".to_owned(),
+        "NICK :\u{202e}bidi".to_owned(),
+        "NICK :\u{200b}zero-width".to_owned(),
+        format!("NICK :{over}"),
+        format!("NICK :{huge}"),
+    ];
+    for line in &invalid {
+        irc.send(line).await;
+    }
+    // A CR without LF stays in one line, so the parser hands the NICK
+    // parameter the CR and what follows: it must not become a command.
+    irc.send("NICK :injected\rNICK pwned").await;
+    irc.send("NICK").await;
+    irc.send("NICK :").await;
+    // End negotiation with no valid NICK: none of the invalid ones may
+    // have been kept, so nothing registers yet.
+    irc.send("CAP END").await;
+    let replies = irc.sync().await;
+    let refused: Vec<&Msg> = replies.iter().filter(|m| m.command == "432").collect();
+    assert_eq!(refused.len(), invalid.len() + 1, "{replies:#?}");
+    for msg in &refused {
+        assert_eq!(msg.text(), "Erroneous nickname", "{}", msg.raw);
+    }
+    assert_eq!(
+        replies.iter().filter(|m| m.command == "431").count(),
+        2,
+        "{replies:#?}"
+    );
+    assert!(
+        replies.iter().all(|m| m.command != "001"),
+        "no invalid NICK registered: {replies:#?}"
+    );
+
+    // A valid NICK after them registers. At NICKLEN it is at the limit
+    // the front end advertises, which it must accept.
+    let valid = "v".repeat(mimid_agent_irc::names::NICKLEN);
+    let first = irc.seen.len();
+    irc.send(&format!("NICK {valid}")).await;
+    irc.until_command("422").await;
+    let burst = &irc.seen[first..];
+    assert!(burst.iter().any(|m| m.command == "001"), "{burst:#?}");
+    let changed: Vec<&Msg> = burst.iter().filter(|m| m.command == "NICK").collect();
+    assert_eq!(changed.len(), 1, "{burst:#?}");
+    assert_eq!(
+        changed[0].source,
+        format!("{valid}!alice@a.example"),
+        "{}",
+        changed[0].raw
+    );
+    assert_eq!(changed[0].params, [ALICE_NICK], "{}", changed[0].raw);
+    assert!(
+        burst.iter().all(|m| m.raw.len() <= 512),
+        "every burst line fits LINELEN: {burst:#?}"
+    );
+    assert!(
+        burst.iter().all(|m| !m.raw.contains("two words")
+            && !m.raw.contains("injected")
+            && !m.raw.contains(over.as_str())
+            && !m.raw.contains(huge.as_str())),
+        "nothing an invalid NICK carried reaches the burst: {burst:#?}"
+    );
+
+    // Registered, the same rule rejects an invalid change and no
+    // nickname is still 431 (Modern, "NICK message").
+    irc.send("NICK :two words").await;
+    assert_eq!(
+        irc.until_command("432").await.text(),
+        "Erroneous nickname",
+        "the invalid nick is refused"
+    );
+    irc.send(&format!("NICK :{huge}")).await;
+    assert_eq!(
+        irc.until_command("432").await.text(),
+        "Erroneous nickname",
+        "and its answer fits the line"
+    );
+    irc.send("NICK").await;
+    assert_eq!(irc.until_command("431").await.text(), "No nickname given");
+    alice.stop().await;
+}
+
 /// Oracle: §7.1 (JOIN hosts, PART leaves), §7.2 (no queries), §4 "The
 /// mapping" (PRIVMSG with msgid and time, echo-message, splitting), with
 /// a JMAP client of alice's daemon reading the same messages.

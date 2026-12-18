@@ -7,17 +7,20 @@
 //!   off; a `CAP REQ` is acknowledged or refused as a whole; `CAP LS` or
 //!   `CAP REQ` before registration holds it until `CAP END`. The CAP
 //!   target is `*` until registered, then the nick.
-//! - Registration ends once NICK and USER came and CAP is not being
-//!   negotiated. A successful SASL login decides, and a failed SASL
-//!   exchange is not answered by trying PASS. Without either outcome,
-//!   the last PASS must be a credential the nick may use -- the agent
-//!   token while the agent has one user, or an app password whose user's
-//!   name the nick is -- or the client gets 464 (or
+//! - NICK is taken only where [`is_nick`] accepts it; an invalid one is
+//!   answered with 432 and ignored, so a later valid NICK still registers
+//!   (bead mimid-1wgh.140.11). Registration ends once NICK and USER came
+//!   and CAP is not being negotiated. A successful SASL login decides,
+//!   and a failed SASL exchange is not answered by trying PASS. Without
+//!   either outcome, the last PASS must be a credential the nick may use
+//!   -- the agent token while the agent has one user, or an app password
+//!   whose user's name the nick is -- or the client gets 464 (or
 //!   `FAIL * ACCOUNT_REQUIRED` if it turned `sasl` on and sent no
-//!   credential at all) and `ERROR`, and the connection closes. PASS is not checked when it arrives: its parameter is kept,
-//!   the last one is checked once at the end of registration, and a
-//!   client that leaves before then has a wrong PASS counted, slowed and
-//!   logged at close (bead mimid-hehk.162).
+//!   credential at all) and `ERROR`, and the connection closes. PASS is
+//!   not checked when it arrives: its parameter is kept, the last one is
+//!   checked once at the end of registration, and a client that leaves
+//!   before then has a wrong PASS counted, slowed and logged at close
+//!   (bead mimid-hehk.162).
 //! - The burst: 001 (`Welcome to the mimid IRC Network nick!user@host`,
 //!   to the user's own nick), a NICK change from the client's nick if it
 //!   differs, 002 to 004, 005 ([`isupport`]), 900 with the user URI, 422.
@@ -32,7 +35,7 @@ use crate::conn::{Caps, Session, Shared, VERSION, Wire, one_line};
 use crate::line::{Line, MAX_LINE, Out, pack_words};
 use crate::lobby::{Lobby, Routes};
 use crate::monitor::MAX_MONITOR;
-use crate::names::{CHANNELLEN, NICKLEN};
+use crate::names::{CHANNELLEN, NICKLEN, is_nick};
 use mimid_agent_store::credentials::Login;
 
 /// The capabilities offered: only those that are wired up
@@ -440,7 +443,17 @@ impl Unregistered {
                 None => self.numeric("461", &["PASS", "Not enough parameters"]),
             },
             "NICK" => match line.param(0).filter(|n| !n.is_empty()) {
-                Some(nick) => self.client_nick = Some(nick.to_owned()),
+                // The burst writes the asked nick as the source of the
+                // NICK line that changes it to the user's, raw: the
+                // source is every octet of it, and `Out::to_wire` cannot
+                // clean a token. Only a nick this module could have
+                // minted may be kept (bead mimid-1wgh.140.11). An
+                // invalid one is ignored, leaving a previous valid one
+                // and registration usable.
+                Some(nick) if is_nick(nick) => self.client_nick = Some(nick.to_owned()),
+                Some(nick) => {
+                    self.numeric("432", &[crate::line::echoed(nick), "Erroneous nickname"])
+                }
                 None => self.numeric("431", &["No nickname given"]),
             },
             "USER" => {
@@ -1419,6 +1432,82 @@ mod tests {
             [("SASL", "agent-unreachable")],
             "{lines:?}"
         );
+    }
+
+    /// Bead mimid-1wgh.140.11. Oracle: Modern's "NICK message", that a
+    /// server which does not accept a nickname as valid answers
+    /// ERR_ERRONEUSNICKNAME (432) and ignores the command; `NICK` with no
+    /// nickname is 431. Every answer is one line of at most
+    /// [`MAX_LINE`] octets, because the burst's NICK source is the asked
+    /// nick raw.
+    #[tokio::test(start_paused = true)]
+    async fn an_invalid_nick_is_answered_and_never_kept() {
+        let over = "n".repeat(NICKLEN + 1);
+        let huge = "n".repeat(crate::line::MAX_ECHO + 1);
+        for bad in [
+            "two words",
+            "carriage\rreturn",
+            "line\nfeed",
+            "nul\0inside",
+            "bell\u{7}inside",
+            "\u{202e}bidi",
+            "\u{200b}zero-width",
+            "1starts-with-digit",
+            "-starts-with-dash",
+            over.as_str(),
+            huge.as_str(),
+        ] {
+            let auth = Arc::new(FakeAuth::new());
+            let mut pre = unregistered(&auth);
+            line(&mut pre, &format!("NICK :{bad}")).await;
+            assert!(pre.client_nick.is_none(), "{bad:?}");
+            assert!(!pre.closing, "{bad:?}");
+            assert!(pre.registration.is_none(), "{bad:?}");
+            let wire = String::from_utf8(std::mem::take(pre.out())).unwrap();
+            assert_eq!(wire.matches("\r\n").count(), 1, "{bad:?}: {wire:?}");
+            assert!(
+                wire.len() <= MAX_LINE,
+                "{bad:?}: {} octets: {wire:?}",
+                wire.len()
+            );
+            let parsed = crate::line::parse(wire.trim_end_matches("\r\n")).unwrap();
+            assert_eq!(parsed.command, "432", "{bad:?}: {wire:?}");
+            assert_eq!(
+                parsed.params.last().map(String::as_str),
+                Some("Erroneous nickname"),
+                "{bad:?}: {wire:?}"
+            );
+        }
+        for missing in ["NICK", "NICK :"] {
+            let auth = Arc::new(FakeAuth::new());
+            let mut pre = unregistered(&auth);
+            line(&mut pre, missing).await;
+            assert!(pre.client_nick.is_none(), "{missing:?}");
+            let wire = String::from_utf8(std::mem::take(pre.out())).unwrap();
+            let parsed = crate::line::parse(wire.trim_end_matches("\r\n")).unwrap();
+            assert_eq!(parsed.command, "431", "{missing:?}: {wire:?}");
+            assert!(pre.registration.is_none(), "{missing:?}");
+        }
+    }
+
+    /// Bead mimid-1wgh.140.11: an invalid NICK is ignored, so a valid one
+    /// before or after it is the one registration keeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_valid_nick_before_or_after_an_invalid_one_is_kept() {
+        let auth = Arc::new(FakeAuth::new());
+        let mut pre = unregistered(&auth);
+        line(&mut pre, "NICK :two words").await;
+        assert!(pre.client_nick.is_none());
+        line(&mut pre, "NICK visitor").await;
+        assert_eq!(pre.client_nick.as_deref(), Some("visitor"));
+        line(&mut pre, "NICK :bad\0nick").await;
+        assert_eq!(
+            pre.client_nick.as_deref(),
+            Some("visitor"),
+            "an invalid NICK does not replace the valid one"
+        );
+        assert!(!pre.closing);
+        assert!(pre.registration.is_none(), "no USER yet");
     }
 
     /// Oracles: the capability name each of

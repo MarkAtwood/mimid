@@ -82,8 +82,8 @@ use mimid_agent_store::record::Key;
 use crate::conn::{Session, VERSION, Wire, one_line};
 use crate::line::{Line, Out, echoed};
 use crate::names::{
-    Held, SERVICE_NICK, SERVICE_USER, fold, is_channel_name, is_service_nick, parse_user_address,
-    parse_user_uri,
+    Held, SERVICE_NICK, SERVICE_USER, fold, is_channel_name, is_nick, is_service_nick,
+    parse_user_address, parse_user_uri,
 };
 use crate::render::server_time;
 
@@ -634,10 +634,20 @@ impl Session {
             "PASS" | "USER" => self.numeric("462", &["You may not reregister"]),
             "NICK" => {
                 let me = self.me();
-                if let Some(nick) = line.param(0)
-                    && nick != me.nick
-                {
-                    self.numeric("432", &[nick, "Nicks are given by mimid: yours is fixed"]);
+                match line.param(0).filter(|nick| !nick.is_empty()) {
+                    // The same rule as before registration
+                    // (`register::Unregistered`), so a nick is either one
+                    // this module could have minted or it is not taken as
+                    // one. A valid different nick still gets the fixed
+                    // answer below.
+                    Some(nick) if !is_nick(nick) => {
+                        self.numeric("432", &[echoed(nick), "Erroneous nickname"]);
+                    }
+                    Some(nick) if nick != me.nick => {
+                        self.numeric("432", &[nick, "Nicks are given by mimid: yours is fixed"]);
+                    }
+                    Some(_) => {}
+                    None => self.numeric("431", &["No nickname given"]),
                 }
             }
             "QUIT" => {
