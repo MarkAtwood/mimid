@@ -225,7 +225,7 @@ impl SemiPrivateMessage {
         OpenMlsFrame::new(
             GroupId::from_slice(self.group_id.as_slice()),
             self.epoch.into(),
-            self.content_type.into(),
+            self.content_type.to_openmls(),
             self.authenticated_data.clone(),
             self.partial_context_hash.clone(),
             self.keys_for_external_receivers
@@ -264,7 +264,7 @@ impl SemiPrivateMessage {
         Ok(Self {
             group_id: frame.group_id().as_slice().to_vec().into(),
             epoch: frame.epoch().as_u64(),
-            content_type: frame.content_type().into(),
+            content_type: ContentType::from_openmls(frame.content_type()),
             authenticated_data: frame.authenticated_data().to_vec().into(),
             partial_context_hash: frame.partial_context_hash().to_vec().into(),
             keys_for_external_receivers: receivers
@@ -341,24 +341,36 @@ impl Deserialize for SemiPrivateContentAAD {
 /// [`SemiPrivateMessageContent::decode`] rather than through
 /// [`Deserialize`]. §3.1 says the content is never an application
 /// message, which [`SemiPrivateMessage`] enforces at the frame.
+///
+/// The decoded Proposal or Commit and its auth data are the MLS
+/// backend's own types, so they are private: this type exposes the
+/// content type and the signature, and
+/// [`SemiPrivateMessageContent::decode_parts`] exposes the content
+/// bytes as they arrived. No caller has to name an OpenMLS type to read
+/// a SemiPrivateMessageContent.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub enum SemiPrivateMessageContent {
-    /// `case proposal`.
+pub struct SemiPrivateMessageContent {
+    kind: SemiPrivateMessageContentKind,
+}
+
+/// The decoded content, in the MLS backend's types.
+///
+/// Kept behind [`SemiPrivateMessageContent`]'s private field so the
+/// backend can change without changing the public API (bead
+/// mimid-hehk.18).
+#[derive(Debug, Clone, PartialEq)]
+enum SemiPrivateMessageContentKind {
+    /// `case proposal`: the proposal, as received and unvalidated, and
+    /// its `FramedContentAuthData` (a signature, no confirmation tag).
     Proposal {
-        /// The proposal, as received and unvalidated.
         proposal: Box<ProposalIn>,
-        /// `FramedContentAuthData` for a proposal: a signature, no
-        /// confirmation tag.
         auth: FramedContentAuthData,
     },
-    /// `case commit`.
+    /// `case commit`: the commit, unvalidated, and its
+    /// `FramedContentAuthData` (a signature and a confirmation tag).
     Commit {
-        /// The commit, unvalidated. OpenMLS keeps its fields private
-        /// until `CommitIn::validate` has run against a group.
         commit: Box<CommitIn>,
-        /// `FramedContentAuthData` for a commit: a signature and a
-        /// confirmation tag.
         auth: FramedContentAuthData,
     },
 }
@@ -381,6 +393,44 @@ impl SemiPrivateMessageContent {
         Self::decode_parts(bytes, content_type).map(|(content, _)| content)
     }
 
+    /// Which of §3.1's two content arms this is: the frame's
+    /// `content_type`, which is not itself in the decoded bytes.
+    #[must_use]
+    pub fn content_type(&self) -> ContentType {
+        match &self.kind {
+            SemiPrivateMessageContentKind::Proposal { .. } => ContentType::Proposal,
+            SemiPrivateMessageContentKind::Commit { .. } => ContentType::Commit,
+        }
+    }
+
+    /// Re-encodes the decoded `content` field followed by its
+    /// `FramedContentAuthData` (semiprivatemessage-08 §3.1), without the
+    /// zero padding.
+    ///
+    /// This is a re-encoding, not necessarily the bytes that arrived: a
+    /// non-canonical encoding a decoder accepted, or a different valid
+    /// encoding of the same structure, need not come back unchanged.
+    /// Hashes and signatures cover the received bytes, which
+    /// [`SemiPrivateMessageContent::decode_parts`] returns.
+    ///
+    /// # Errors
+    ///
+    /// [`tls_codec::Error`] if the decoded structure cannot be encoded.
+    pub fn encode_without_padding(&self) -> Result<Vec<u8>, tls_codec::Error> {
+        let mut encoded = match &self.kind {
+            SemiPrivateMessageContentKind::Proposal { proposal, .. } => {
+                proposal.tls_serialize_detached()?
+            }
+            SemiPrivateMessageContentKind::Commit { commit, .. } => {
+                commit.tls_serialize_detached()?
+            }
+        };
+        let (SemiPrivateMessageContentKind::Proposal { auth, .. }
+        | SemiPrivateMessageContentKind::Commit { auth, .. }) = &self.kind;
+        encoded.extend(auth.tls_serialize_detached()?);
+        Ok(encoded)
+    }
+
     /// As [`SemiPrivateMessageContent::decode`], also returning the
     /// spans of the `content` field and of the signature, exactly as
     /// they arrived.
@@ -398,7 +448,7 @@ impl SemiPrivateMessageContent {
         content_type: ContentType,
     ) -> Result<(Self, ContentSpans<'_>), tls_codec::Error> {
         let mut reader = bytes;
-        let (content, content_len) = match content_type {
+        let (kind, content_len) = match content_type {
             ContentType::Application => {
                 return Err(tls_codec::Error::DecodingError(
                     "a SemiPrivateMessageContent is a proposal or a commit".to_owned(),
@@ -413,7 +463,10 @@ impl SemiPrivateMessageContent {
                     &mut reader,
                     openmls::framing::ContentType::Proposal,
                 )?;
-                (Self::Proposal { proposal, auth }, content_len)
+                (
+                    SemiPrivateMessageContentKind::Proposal { proposal, auth },
+                    content_len,
+                )
             }
             ContentType::Commit => {
                 let commit = Box::new(CommitIn::tls_deserialize(&mut reader)?);
@@ -422,7 +475,10 @@ impl SemiPrivateMessageContent {
                     &mut reader,
                     openmls::framing::ContentType::Commit,
                 )?;
-                (Self::Commit { commit, auth }, content_len)
+                (
+                    SemiPrivateMessageContentKind::Commit { commit, auth },
+                    content_len,
+                )
             }
         };
         if reader.iter().any(|byte| *byte != 0) {
@@ -431,7 +487,7 @@ impl SemiPrivateMessageContent {
             ));
         }
         let spans = ContentSpans::new(bytes, content_len)?;
-        Ok((content, spans))
+        Ok((Self { kind }, spans))
     }
 }
 
@@ -1003,9 +1059,13 @@ impl SemiPrivateMessageContent {
     /// The `signature` of this content's `FramedContentAuthData`
     /// (RFC 9420 §6.1), which signs the FramedContentTBS under the
     /// label `"FramedContentTBS"`.
+    ///
+    /// The decoded auth data stays private, like the decoded Proposal or
+    /// Commit; this is the one piece of it a caller reads.
     #[must_use]
     pub fn signature(&self) -> &[u8] {
-        let (Self::Proposal { auth, .. } | Self::Commit { auth, .. }) = self;
+        let (SemiPrivateMessageContentKind::Proposal { auth, .. }
+        | SemiPrivateMessageContentKind::Commit { auth, .. }) = &self.kind;
         auth.signature().as_slice()
     }
 }
@@ -1015,16 +1075,16 @@ impl SemiPrivateMessageContent {
 ///
 /// The received bytes, not a re-encoding: `framed_content_tbs_hash`
 /// covers a FramedContent holding `content`, and re-encoding a decoded
-/// `ProposalIn` or `CommitIn` need not reproduce the sender's bytes.
+/// Proposal or Commit need not reproduce the sender's bytes.
 ///
 /// The bytes as received, which is what `framed_content_tbs_hash`
-/// covers: re-encoding a decoded `ProposalIn` or `CommitIn` need not
-/// reproduce the sender's bytes.
+/// covers: re-encoding a decoded Proposal or Commit need not reproduce
+/// the sender's bytes.
 ///
 /// The signature is not here. It is opaque bytes with nothing to
 /// preserve, so [`SemiPrivateMessageContent::signature`] reads it from
-/// OpenMLS's `FramedContentAuthData` rather than this type tracking an
-/// offset into the buffer.
+/// the decoded auth data rather than this type tracking an offset into
+/// the buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentSpans<'a> {
     /// The `content` field of RFC 9420 §6.1's FramedContent: the encoded

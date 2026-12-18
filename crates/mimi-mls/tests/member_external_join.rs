@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use mimi_mls::member::{ComponentOp, ExternalJoin, Member, MemberError, Sender};
 use mimi_mls::observer::{Observed, Observer, ObserverStart};
-use mimi_mls::{ErrorSource, Identity, Store};
+use mimi_mls::{Connection, ErrorSource, Identity, Store};
 use mls_rs::client_builder::MlsConfig;
 use mls_rs::extension::ExtensionType;
 use mls_rs::group::ReceivedMessage;
@@ -31,7 +31,6 @@ use mls_rs::{
 };
 use mls_rs_core::identity::MemberValidationContext;
 use mls_rs_crypto_rustcrypto::RustCryptoProvider;
-use openmls_sqlite_storage::Connection;
 
 /// RFC 9420 §17.1: ciphersuite 0x0001.
 const SUITE_1: CipherSuite = CipherSuite::CURVE25519_AES128;

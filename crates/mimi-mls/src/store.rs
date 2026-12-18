@@ -4,9 +4,9 @@ use std::path::Path;
 
 use openmls::prelude::OpenMlsProvider;
 use openmls_rust_crypto::RustCrypto;
-use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
+use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 
-use crate::Error;
+use crate::{Connection, Error};
 
 /// Serializes OpenMLS storage entities as JSON.
 #[derive(Default)]
@@ -102,6 +102,10 @@ impl Store {
     /// A store over `connection`, which the caller has already opened and
     /// configured.
     ///
+    /// The type is this crate's [`Connection`] ([`rusqlite::Connection`],
+    /// re-exported), so the caller's own tables can share the database
+    /// without pinning a second SQLite version.
+    ///
     /// [`Store::open`] configures nothing, so its migrations run under
     /// SQLite's defaults: a rollback journal at `synchronous = FULL`,
     /// whatever the database is set to afterwards. A caller that sets
@@ -148,6 +152,11 @@ impl Store {
     /// open takes in OpenMLS's writes too, and a rollback undoes them.
     /// Leave OpenMLS's tables (`openmls_*`, `vc_*` and the migration
     /// history) to it.
+    ///
+    /// This is [`crate::Connection`], the re-exported
+    /// [`crate::rusqlite::Connection`]; use that path in the caller so
+    /// the connection it opens is the same type without pinning a
+    /// second `rusqlite` version.
     #[must_use]
     pub fn connection(&self) -> &Connection {
         &self.connection

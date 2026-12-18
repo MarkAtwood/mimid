@@ -8,7 +8,7 @@ use mimi_mls::member::{
     AppDataUpdate, ComponentOp, ExternalSender, Incoming, Member, MemberError, Sender, WelcomeJoin,
 };
 use mimi_mls::observer::{Observer, ObserverError, ObserverStart};
-use mimi_mls::{ErrorSource, Identity, KeyPackageKind, Store};
+use mimi_mls::{Connection, ErrorSource, Identity, KeyPackageKind, Store};
 use mls_rs::extension::ExtensionType;
 use mls_rs::group::{CommitEffect, ExportedTree, ReceivedMessage};
 use mls_rs::identity::SigningIdentity;
@@ -19,7 +19,6 @@ use mls_rs::{
 use mls_rs_crypto_rustcrypto::RustCryptoProvider;
 use openmls::component::ComponentData;
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal};
-use openmls_sqlite_storage::Connection;
 
 /// RFC 9420 §17.1: ciphersuite 0x0001.
 const SUITE_1: CipherSuite = CipherSuite::CURVE25519_AES128;

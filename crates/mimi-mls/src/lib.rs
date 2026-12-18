@@ -179,8 +179,31 @@ mod x509_tests;
 
 pub use identity::{CredentialSnapshot, Identity, KeyPackageKind};
 pub use mls_didwebvh;
+
+/// An MLS component id (mls-extensions-11 §3), the 16-bit `ComponentId`
+/// of the MLS backend.
+///
+/// Exported so a caller can name the component ids in [`member`] and
+/// [`observer`]'s public API without a dependency on OpenMLS.
+pub type ComponentId = u16;
+
+/// The SQLite library of the connection [`Store`] shares with its callers.
+///
+/// A caller that opens the database itself and hands the connection to
+/// [`Store::from_connection`] (or takes one from [`Store::connection`])
+/// must use this exact crate, not a `rusqlite` it pins separately. Naming
+/// `mimi_mls::rusqlite` is what keeps it the same type when the MLS
+/// backend's SQLite storage moves version. The version is otherwise an
+/// implementation detail of the backend.
+pub use rusqlite;
 pub use store::{Store, StoredKeyPackage};
 pub use tls_codec;
+
+/// The SQLite connection type [`Store`] and its callers share.
+///
+/// This is [`rusqlite::Connection`], re-exported so the caller need not
+/// name the backend's storage crate.
+pub use rusqlite::Connection;
 
 /// The boxed underlying cause carried by [`Error`] variants.
 ///

@@ -1,6 +1,6 @@
 //! Client identity and KeyPackage generation.
 
-use openmls::component::{ComponentId, ComponentsList};
+use openmls::component::ComponentsList;
 use openmls::grease::random_grease_value;
 use openmls::prelude::{
     AppDataDictionary, AppDataDictionaryExtension, BasicCredential, Capabilities, Ciphersuite,
@@ -17,7 +17,7 @@ use mls_didwebvh::{CodePoints, DidWebvhCredential, VerifiedLog};
 use crate::didwebvh::{DidWebvhError, openmls_credential};
 use crate::store::Provider;
 use crate::x509::{self, TrustStore, X509Credential};
-use crate::{Error, Store};
+use crate::{ComponentId, Error, Store};
 
 /// RFC 9420 suite 1, the only suite mimid supports (decision mimid-1wgh.23).
 pub(crate) const CIPHERSUITE: Ciphersuite =

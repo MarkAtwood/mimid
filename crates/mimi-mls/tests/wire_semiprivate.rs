@@ -259,14 +259,57 @@ const REMOVE_PROPOSAL_CONTENT: &[u8] = &[
     0x02, 0xaa, 0xbb, //             FramedContentAuthData.signature<V>
 ];
 
+/// An empty Commit and the auth data of a commit.
+///
+/// RFC 9420 §12.4: `ProposalOrRef proposals<V>` then `optional<UpdatePath>`
+/// (a zero octet for absent, RFC 9420 §2.1.1); §6.1: a commit's
+/// `FramedContentAuthData` is a signature and a confirmation tag.
+const EMPTY_COMMIT_CONTENT: &[u8] = &[
+    0x00, //                               proposals<V>: empty
+    0x00, //                               path: absent
+    0x02, 0xaa, 0xbb, //                   signature<V>
+    0x02, 0xcc, 0xdd, //                   confirmation_tag<V>
+];
+
 #[test]
 fn a_proposal_content_decodes_with_the_frame_s_content_type() {
     let content = SemiPrivateMessageContent::decode(REMOVE_PROPOSAL_CONTENT, ContentType::Proposal)
         .expect("the fixture decodes");
-    assert!(
-        matches!(content, SemiPrivateMessageContent::Proposal { .. }),
+    assert_eq!(
+        content.content_type(),
+        ContentType::Proposal,
         "a proposal content_type gives the proposal arm"
     );
+}
+
+/// The accessors expose both arms without naming the MLS backend's
+/// decoded types, and `decode_parts` keeps the exact content span the
+/// signature is checked over.
+#[test]
+fn a_commit_content_has_the_commit_content_type_and_its_auth() {
+    let (content, spans) =
+        SemiPrivateMessageContent::decode_parts(EMPTY_COMMIT_CONTENT, ContentType::Commit)
+            .expect("the fixture decodes");
+    assert_eq!(content.content_type(), ContentType::Commit);
+    assert_eq!(content.signature(), [0xaa, 0xbb]);
+    assert_eq!(
+        content.encode_without_padding().expect("re-encodes"),
+        EMPTY_COMMIT_CONTENT,
+        "the structure re-encodes to the bytes it was decoded from"
+    );
+    assert_eq!(spans.content, &EMPTY_COMMIT_CONTENT[..2]);
+    assert_eq!(
+        &EMPTY_COMMIT_CONTENT[spans.content.len()..],
+        &[0x02, 0xaa, 0xbb, 0x02, 0xcc, 0xdd],
+        "the auth data follows the content span"
+    );
+
+    // A proposal's auth data has no confirmation tag, and the same
+    // accessor works for the other arm.
+    let proposal =
+        SemiPrivateMessageContent::decode(REMOVE_PROPOSAL_CONTENT, ContentType::Proposal)
+            .expect("the fixture decodes");
+    assert_eq!(proposal.signature(), [0xaa, 0xbb]);
 }
 
 /// Oracle: RFC 9420 §6.3.2 requires a PrivateMessageContent's padding to
@@ -819,8 +862,9 @@ fn a_semiprivate_message_built_as_a_sender_reads_back() {
         })
         .expect("the external receiver reads the handshake");
     assert_eq!(opened.sender_leaf_index, sender_leaf_index);
-    assert!(
-        matches!(opened.content, SemiPrivateMessageContent::Proposal { .. }),
+    assert_eq!(
+        opened.content.content_type(),
+        ContentType::Proposal,
         "a Remove proposal came back"
     );
 
@@ -948,13 +992,11 @@ fn generated_octets_keep_semiprivate_decodings_canonical() {
         "SemiPrivateMessageContent",
         REMOVE_PROPOSAL_CONTENT,
         |bytes| {
-            let SemiPrivateMessageContent::Proposal { proposal, auth } =
-                SemiPrivateMessageContent::decode(bytes, ContentType::Proposal).ok()?
-            else {
+            let content = SemiPrivateMessageContent::decode(bytes, ContentType::Proposal).ok()?;
+            if content.content_type() != ContentType::Proposal {
                 return None;
-            };
-            let mut encoded = proposal.tls_serialize_detached().expect("encodes");
-            encoded.extend(auth.tls_serialize_detached().expect("encodes"));
+            }
+            let mut encoded = content.encode_without_padding().ok()?;
             if encoded.len() <= bytes.len() {
                 encoded.resize(bytes.len(), 0);
             }

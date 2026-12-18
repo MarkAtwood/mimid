@@ -2203,6 +2203,7 @@ dependencies = [
  "openmls_rust_crypto",
  "openmls_sqlite_storage",
  "openmls_traits",
+ "rusqlite",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",

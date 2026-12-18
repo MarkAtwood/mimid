@@ -4,7 +4,6 @@ use std::io::{Read, Write};
 use std::time::SystemTime;
 
 use openmls::ciphersuite::hash_ref::make_key_package_ref;
-use openmls::component::ComponentId;
 use openmls::credentials::CredentialType;
 use openmls::extensions::RequiredCapabilitiesExtension;
 use openmls::framing::{MlsMessageBodyIn, MlsMessageIn};
@@ -16,7 +15,7 @@ use openmls_rust_crypto::RustCrypto;
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
 use super::{decode_canonical, impl_encoding_from_bytes, opaque_wire_type};
-use crate::ErrorSource;
+use crate::{ComponentId, ErrorSource};
 
 /// RFC 9420 §17.1: `uint16 CipherSuite`.
 ///
@@ -716,18 +715,19 @@ impl Deserialize for ContentType {
     }
 }
 
-impl From<ContentType> for openmls::framing::ContentType {
-    fn from(content_type: ContentType) -> Self {
-        match content_type {
-            ContentType::Application => Self::Application,
-            ContentType::Proposal => Self::Proposal,
-            ContentType::Commit => Self::Commit,
+impl ContentType {
+    /// This content type as the MLS backend's. Private so the backend's
+    /// type does not enter the public API.
+    pub(crate) fn to_openmls(self) -> openmls::framing::ContentType {
+        match self {
+            Self::Application => openmls::framing::ContentType::Application,
+            Self::Proposal => openmls::framing::ContentType::Proposal,
+            Self::Commit => openmls::framing::ContentType::Commit,
         }
     }
-}
 
-impl From<openmls::framing::ContentType> for ContentType {
-    fn from(content_type: openmls::framing::ContentType) -> Self {
+    /// The MLS backend's content type as this crate's.
+    pub(crate) fn from_openmls(content_type: openmls::framing::ContentType) -> Self {
         match content_type {
             openmls::framing::ContentType::Application => Self::Application,
             openmls::framing::ContentType::Proposal => Self::Proposal,
@@ -906,7 +906,7 @@ impl Deserialize for MLSMessage {
         };
         match body {
             MlsMessageBodyIn::PublicMessage(m) => {
-                message.content_type = Some(m.content_type().into());
+                message.content_type = Some(ContentType::from_openmls(m.content_type()));
                 message.group_id = Some(m.group_id().as_slice().to_vec());
                 message.epoch = Some(m.epoch().as_u64());
                 if matches!(m.sender(), openmls::prelude::Sender::NewMemberCommit)
@@ -925,7 +925,7 @@ impl Deserialize for MLSMessage {
             }
             MlsMessageBodyIn::PrivateMessage(m) => {
                 message.wire_format = WireFormat::MlsPrivateMessage;
-                message.content_type = Some(m.content_type().into());
+                message.content_type = Some(ContentType::from_openmls(m.content_type()));
                 message.group_id = Some(m.group_id().as_slice().to_vec());
                 message.epoch = Some(m.epoch().as_u64());
                 message.authenticated_data = Some(m.aad().to_vec());
@@ -935,7 +935,7 @@ impl Deserialize for MLSMessage {
             MlsMessageBodyIn::KeyPackage(_) => message.wire_format = WireFormat::MlsKeyPackage,
             MlsMessageBodyIn::SemiPrivateMessage(m) => {
                 message.wire_format = WireFormat::MlsSemiPrivateMessage;
-                message.content_type = Some(m.content_type().into());
+                message.content_type = Some(ContentType::from_openmls(m.content_type()));
                 message.group_id = Some(m.group_id().as_slice().to_vec());
                 message.epoch = Some(m.epoch().as_u64());
                 message.authenticated_data = Some(m.authenticated_data().to_vec());

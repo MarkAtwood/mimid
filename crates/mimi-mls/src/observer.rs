@@ -83,7 +83,6 @@
 //!   credential is a BasicCredential; [`crate::wire::Credential::identity`]
 //!   is `None` for any other type.
 
-use openmls::component::ComponentId;
 use openmls::group::{
     LeafNodeLifetimePolicy, ProposalStore, PublicGroup, QueuedProposal, StagedCommit,
 };
@@ -112,7 +111,7 @@ use crate::wire::{
     ExternalSender, GroupInfo, KeyPackageRef, PartialGroupInfo, ProposalRef, RatchetTreePresence,
     WireFormats, check_safe_aad,
 };
-use crate::{ErrorSource, Store, label};
+use crate::{ComponentId, ErrorSource, Store, label};
 
 /// RFC 9420 §6: the MLSMessage header for a GroupInfo, `version` mls10
 /// (0x0001) and `wire_format` mls_group_info (0x0004).

@@ -10,6 +10,12 @@ openmls.workspace = true
 openmls_rust_crypto.workspace = true
 openmls_sqlite_storage.workspace = true
 openmls_traits.workspace = true
+# The SQLite library whose Connection the Store shares with its callers.
+# Re-exported as `mimi_mls::rusqlite`, so no caller has to pin the version
+# OpenMLS's storage happens to use. It must stay the version
+# openmls_sqlite_storage depends on, or the two Connections are different
+# types.
+rusqlite = "=0.37.0"
 # Exact pin: must be the version openmls 0.9.2 itself depends on.
 openmls_basic_credential = "=0.6.0"
 mls-didwebvh = { path = "../mls-didwebvh" }

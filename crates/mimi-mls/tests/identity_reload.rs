@@ -5,13 +5,12 @@
 use std::path::{Path, PathBuf};
 
 use mimi_mls::member::{ComponentOp, Incoming, Member, MemberError, WelcomeJoin};
-use mimi_mls::{Error, ErrorSource, Identity, KeyPackageKind, Store};
+use mimi_mls::{Connection, Error, ErrorSource, Identity, KeyPackageKind, Store};
 use mls_rs::group::ReceivedMessage;
 use mls_rs::identity::SigningIdentity;
 use mls_rs::identity::basic::{BasicCredential, BasicIdentityProvider};
 use mls_rs::{CipherSuite, CipherSuiteProvider, Client, CryptoProvider, MlsMessage};
 use mls_rs_crypto_rustcrypto::RustCryptoProvider;
-use openmls_sqlite_storage::Connection;
 
 /// RFC 9420 suite 1: `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`.
 const SUITE_1: CipherSuite = CipherSuite::CURVE25519_AES128;

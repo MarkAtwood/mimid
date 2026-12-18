@@ -172,7 +172,7 @@
 use std::collections::BTreeSet;
 
 use openmls::ciphersuite::hash_ref::make_proposal_ref;
-use openmls::component::{ComponentData, ComponentId, ComponentsList};
+use openmls::component::{ComponentData, ComponentsList};
 use openmls::framing::SafeAadItem;
 use openmls::grease::random_grease_value;
 use openmls::group::QueuedProposal;
@@ -202,7 +202,7 @@ use crate::identity::{
 use crate::store::Provider;
 use crate::wire::check_safe_aad;
 use crate::x509::{ChainProblem, TrustStore, X509Credential, X509Error};
-use crate::{ErrorSource, Identity};
+use crate::{ComponentId, ErrorSource, Identity};
 
 /// One current member whose credential is `x509`, as
 /// [`Member::x509_members`] found it.
