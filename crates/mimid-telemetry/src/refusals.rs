@@ -39,9 +39,10 @@
 //!   refusal of the same kind. The metric still counts both.
 //! - A process that lives less than [`WINDOW`] logs the first of each
 //!   kind and nothing more.
-//! - The counts and the windows are process-global, so a test that
-//!   asserts on one of these lines must be the first thing in its test
-//!   binary to provoke that kind.
+//! - The counts and the windows are process-global. A test that
+//!   asserts on one of these lines is the first thing in its process to
+//!   provoke that kind (nextest runs one test per process), or makes
+//!   itself so with [`Refusal::reset_for_test`] in a `testing` build.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -151,11 +152,95 @@ pub enum Refusal {
     /// process of the agent's own user decides when, by holding enough
     /// connections open.
     FrontendSocketAcceptFailed,
+    /// mimid-server: a stream operation refused over its account's rate
+    /// limit, once per call (`stream::rate`). The account decides how
+    /// many (bead mimid-hehk.199).
+    RateLimited,
+    /// mimid-server: a fanout that names an MLS group other than the
+    /// room's, once per delivery (`follower::notify`). The sending hub
+    /// decides how many (bead mimid-hehk.199).
+    FanoutGroupMismatch,
+    /// mimid-server: a catch-up answer that does not pass what was
+    /// asked for, once per answer (`follower::notify`). The room's hub
+    /// decides how many (bead mimid-hehk.199).
+    CatchUpDidNotAdvance,
+    /// mimid-server: a catch-up that failed, once per attempt
+    /// (`follower::notify`). The room's hub decides how many (bead
+    /// mimid-hehk.199).
+    CatchUpFailed,
+    /// mimid-server: a catch-up refused as older than the hub holds,
+    /// once per request (`hub::catchup`). The requester decides how many
+    /// (bead mimid-hehk.199).
+    CatchUpOutOfWindow,
+    /// mimid-server: an abuse report refused because the reporter may
+    /// not report, or a reported message does not verify, once per
+    /// report (`hub::abuse`). The reporter decides how many (bead
+    /// mimid-hehk.199).
+    AbuseReportRefused,
+    /// mimid-server: an abuse report's unverified-messages component
+    /// dropped as malformed, once per report (`hub::abuse`). The
+    /// reporter decides how many (bead mimid-hehk.199).
+    AbuseReportExtensionDropped,
+    /// mimid-server: an abuse report accepted, once per report
+    /// (`hub::abuse`). The reporter decides how many (bead
+    /// mimid-hehk.199).
+    AbuseReportAccepted,
+    /// mimid-server: a peer's `notFound` answer to an identifier query
+    /// that arrived as HTTP 404, once per query (`peer`). The peer
+    /// decides how many (bead mimid-hehk.199).
+    IdentifierQueryNotFoundAs404,
+    /// mimid-server: a keyMaterial answer that departs from
+    /// protocol-07 §5.2, relayed as sent, once per answer
+    /// (`hub::key_material`, `follower::relay`). The target provider
+    /// decides how many (bead mimid-hehk.199).
+    KeyMaterialPeerDivergence,
+    /// mimid-server: a request the hub proxied that its peer could not
+    /// complete, once per request (`http`). The peer decides how many
+    /// (bead mimid-hehk.199).
+    PeerProviderFailed,
+    /// mimid-agent: a front-end connection refused before or at its
+    /// hello, once per connection (`frontend_socket::connection`). On a
+    /// TLS listener anyone who can reach it decides how many (bead
+    /// mimid-hehk.199).
+    FrontendSocketRefused,
+    /// mimid-agent-core: a message for a later epoch than the group's,
+    /// once per message (`agent`). A room member decides how many (bead
+    /// mimid-hehk.199).
+    RoomGapFound,
+    /// mimid-agent-core: a member's X.509 certificate that does not
+    /// validate, once per leaf checked (`x509`). A room member decides
+    /// how many (bead mimid-hehk.199).
+    X509CertificateUnverified,
+    /// mimid-agent-jmap: a push service's refusal of a push, once per
+    /// push (`push_deliver`). The push service decides how many (bead
+    /// mimid-hehk.199).
+    AgentJmapPushRefused,
+    /// mimid-agent-jmap: a push service that could not be reached, once
+    /// per push (`push_deliver`). The push service decides how many
+    /// (bead mimid-hehk.199).
+    AgentJmapPushUnreachable,
+    /// mimid-agent-irc: a push that failed, once per failure
+    /// (`webpush`). The push service, and the subscriptions' state,
+    /// decide how many (bead mimid-hehk.199).
+    AgentIrcPushFailed,
+    /// mimid-agent-irc: a push subscription gone, once per push
+    /// (`webpush`). The push service decides how many (bead
+    /// mimid-hehk.199).
+    AgentIrcPushGone,
+    /// mimid-agent-irc: a push service's refusal of a push, once per
+    /// push (`webpush`). The push service decides how many (bead
+    /// mimid-hehk.199).
+    AgentIrcPushRefused,
+    /// mimid-agent: a record left out of a front-end answer, or sent as
+    /// its stub, because its image fits no frame, once per record
+    /// (`frontend_socket::request`). A peer decides how many (bead
+    /// mimid-hehk.199).
+    FrontendRecordTooLarge,
 }
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 40] = [
         Self::AgentMessageDiscarded,
         Self::AgentSyncProblem,
         Self::AgentJmapPushTooLarge,
@@ -176,6 +261,26 @@ impl Refusal {
         Self::AgentIrcAcceptFailed,
         Self::FrontendNetAcceptFailed,
         Self::FrontendSocketAcceptFailed,
+        Self::RateLimited,
+        Self::FanoutGroupMismatch,
+        Self::CatchUpDidNotAdvance,
+        Self::CatchUpFailed,
+        Self::CatchUpOutOfWindow,
+        Self::AbuseReportRefused,
+        Self::AbuseReportExtensionDropped,
+        Self::AbuseReportAccepted,
+        Self::IdentifierQueryNotFoundAs404,
+        Self::KeyMaterialPeerDivergence,
+        Self::PeerProviderFailed,
+        Self::FrontendSocketRefused,
+        Self::RoomGapFound,
+        Self::X509CertificateUnverified,
+        Self::AgentJmapPushRefused,
+        Self::AgentJmapPushUnreachable,
+        Self::AgentIrcPushFailed,
+        Self::AgentIrcPushGone,
+        Self::AgentIrcPushRefused,
+        Self::FrontendRecordTooLarge,
     ];
 
     /// The stable event name of the line this refusal logs, and the
@@ -203,6 +308,26 @@ impl Refusal {
             Self::AgentIrcAcceptFailed => "agent_irc_accept_failed",
             Self::FrontendNetAcceptFailed => "frontend_net_accept_failed",
             Self::FrontendSocketAcceptFailed => "frontend_socket_accept_failed",
+            Self::RateLimited => "rate_limited",
+            Self::FanoutGroupMismatch => "fanout_group_mismatch",
+            Self::CatchUpDidNotAdvance => "catch_up_did_not_advance",
+            Self::CatchUpFailed => "catch_up_failed",
+            Self::CatchUpOutOfWindow => "catch_up_out_of_window",
+            Self::AbuseReportRefused => "abuse_report_refused",
+            Self::AbuseReportExtensionDropped => "abuse_report_extension_dropped",
+            Self::AbuseReportAccepted => "abuse_report_accepted",
+            Self::IdentifierQueryNotFoundAs404 => "identifier_query_not_found_as_404",
+            Self::KeyMaterialPeerDivergence => "key_material_peer_divergence",
+            Self::PeerProviderFailed => "peer_provider_failed",
+            Self::FrontendSocketRefused => "frontend_socket_refused",
+            Self::RoomGapFound => "room_gap_found",
+            Self::X509CertificateUnverified => "x509_certificate_unverified",
+            Self::AgentJmapPushRefused => "agent_jmap_push_refused",
+            Self::AgentJmapPushUnreachable => "agent_jmap_push_unreachable",
+            Self::AgentIrcPushFailed => "agent_irc_push_failed",
+            Self::AgentIrcPushGone => "agent_irc_push_gone",
+            Self::AgentIrcPushRefused => "agent_irc_push_refused",
+            Self::FrontendRecordTooLarge => "frontend_record_too_large",
         }
     }
 
@@ -230,6 +355,19 @@ impl Refusal {
         // `as usize` is the discriminant, and the table has one entry
         // per variant.
         &TABLE[self as usize]
+    }
+
+    /// Makes this refusal the first of its process again, count and
+    /// window, for a test that needs its own first line (`testing`
+    /// builds only). A test uses it instead of depending on being the
+    /// first test of its binary to provoke the kind.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn reset_for_test(self) {
+        let counted = self.counted();
+        counted.total.store(0, Ordering::Relaxed);
+        counted.suppressed.store(0, Ordering::Relaxed);
+        counted.last_ms.store(Counted::NEVER, Ordering::Relaxed);
     }
 }
 
@@ -283,11 +421,39 @@ pub(crate) fn window_ms() -> u64 {
     u64::try_from(WINDOW.as_millis()).unwrap_or(u64::MAX)
 }
 
+// Milliseconds this thread's test clock is ahead of the real one, so a
+// test can cross a window without waiting (`testing` builds only).
+#[cfg(feature = "testing")]
+thread_local! {
+    static TEST_CLOCK_OFFSET_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Moves this thread's window clock forward by `by`, so a test can read
+/// the line after a window and the `suppressed` it carries. Each thread
+/// has its own offset; a test resets it with [`reset_test_clock`].
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn advance_test_clock(by: Duration) {
+    let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+    TEST_CLOCK_OFFSET_MS.with(|offset| offset.set(offset.get().saturating_add(by)));
+}
+
+/// Puts this thread's window clock back on the real one.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn reset_test_clock() {
+    TEST_CLOCK_OFFSET_MS.with(|offset| offset.set(0));
+}
+
 /// Milliseconds since this function was first called. Monotonic, so a
 /// clock the operator moves cannot close or reopen a window.
 pub(crate) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+    let now =
+        u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX);
+    #[cfg(feature = "testing")]
+    let now = now.saturating_add(TEST_CLOCK_OFFSET_MS.with(std::cell::Cell::get));
+    now
 }
 
 /// Registers `mimid.refusals`, a counter of every refusal by `event`,
@@ -398,5 +564,100 @@ mod tests {
             Refusal::FrontendSocketAcceptFailed.event(),
             "frontend_socket_accept_failed"
         );
+    }
+
+    /// The events bead mimid-hehk.199 brought under the window keep
+    /// their names, which is what the call sites pass.
+    #[test]
+    fn hehk_199_events_keep_their_names() {
+        for (refusal, name) in [
+            (Refusal::RateLimited, "rate_limited"),
+            (Refusal::FanoutGroupMismatch, "fanout_group_mismatch"),
+            (Refusal::CatchUpDidNotAdvance, "catch_up_did_not_advance"),
+            (Refusal::CatchUpFailed, "catch_up_failed"),
+            (Refusal::CatchUpOutOfWindow, "catch_up_out_of_window"),
+            (Refusal::AbuseReportRefused, "abuse_report_refused"),
+            (
+                Refusal::AbuseReportExtensionDropped,
+                "abuse_report_extension_dropped",
+            ),
+            (Refusal::AbuseReportAccepted, "abuse_report_accepted"),
+            (
+                Refusal::IdentifierQueryNotFoundAs404,
+                "identifier_query_not_found_as_404",
+            ),
+            (
+                Refusal::KeyMaterialPeerDivergence,
+                "key_material_peer_divergence",
+            ),
+            (Refusal::PeerProviderFailed, "peer_provider_failed"),
+            (Refusal::FrontendSocketRefused, "frontend_socket_refused"),
+            (Refusal::RoomGapFound, "room_gap_found"),
+            (
+                Refusal::X509CertificateUnverified,
+                "x509_certificate_unverified",
+            ),
+            (Refusal::AgentJmapPushRefused, "agent_jmap_push_refused"),
+            (
+                Refusal::AgentJmapPushUnreachable,
+                "agent_jmap_push_unreachable",
+            ),
+            (Refusal::AgentIrcPushFailed, "agent_irc_push_failed"),
+            (Refusal::AgentIrcPushGone, "agent_irc_push_gone"),
+            (Refusal::AgentIrcPushRefused, "agent_irc_push_refused"),
+            (Refusal::FrontendRecordTooLarge, "frontend_record_too_large"),
+        ] {
+            assert_eq!(refusal.event(), name);
+        }
+    }
+
+    /// A burst of one of the bead's kinds logs its first, counts the
+    /// rest, and gives the next line after the window the count.
+    #[test]
+    fn a_burst_logs_the_first_and_carries_the_suppressed() {
+        for refusal in [
+            Refusal::RateLimited,
+            Refusal::FanoutGroupMismatch,
+            Refusal::CatchUpDidNotAdvance,
+            Refusal::CatchUpFailed,
+            Refusal::CatchUpOutOfWindow,
+            Refusal::AbuseReportRefused,
+            Refusal::AbuseReportExtensionDropped,
+            Refusal::AbuseReportAccepted,
+            Refusal::IdentifierQueryNotFoundAs404,
+            Refusal::KeyMaterialPeerDivergence,
+            Refusal::PeerProviderFailed,
+            Refusal::FrontendSocketRefused,
+            Refusal::RoomGapFound,
+            Refusal::X509CertificateUnverified,
+            Refusal::AgentJmapPushRefused,
+            Refusal::AgentJmapPushUnreachable,
+            Refusal::AgentIrcPushFailed,
+            Refusal::AgentIrcPushGone,
+            Refusal::AgentIrcPushRefused,
+            Refusal::FrontendRecordTooLarge,
+        ] {
+            let counted = refusal.counted();
+            assert_eq!(
+                counted.count_at(1_000_000),
+                Some(0),
+                "{}: the first is logged",
+                refusal.event()
+            );
+            for _ in 1..1_000 {
+                assert_eq!(
+                    counted.count_at(1_000_001),
+                    None,
+                    "{}: within the window",
+                    refusal.event()
+                );
+            }
+            assert_eq!(
+                counted.count_at(1_060_000),
+                Some(999),
+                "{}: the next line carries the 999 suppressed",
+                refusal.event()
+            );
+        }
     }
 }

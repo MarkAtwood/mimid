@@ -58,6 +58,7 @@ use mimid_frontend::{
     ErrorMessage, Loaded, MAX_FRAME_LEN, MAX_KEY_LEN, Op, Payload, Record, RecordEntry,
     RecordImage, RecordStub, RecordType, Records, Role, SignalKind, TooOld, Topic, flow,
 };
+use mimid_telemetry::refusals::Refusal;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::Instant as TokioInstant;
 
@@ -721,17 +722,26 @@ fn fitted(value: &serde_json::Value) -> Result<RecordImage, usize> {
 /// The image of JSON form `value`, if it is one that fits in a frame:
 /// for an answer's record, which holds images only; its `Changed`
 /// carries the stub (decision mimid-1wgh.346 item 3).
+///
+/// One window for the event, not one per record: a record's key may be
+/// a peer's URI, so a window per record would need a bounded map of
+/// peer-chosen keys, and one noisy record would still hide another's.
+/// The line that is written names the record and its key, and
+/// `mimid.refusals` counts every one (bead mimid-hehk.199).
 fn image_of_json(value: &serde_json::Value, what: &str, key: &str) -> Option<RecordImage> {
     match fitted(value) {
         Ok(image) => Some(image),
         Err(size) => {
-            tracing::warn!(
-                name: "frontend_record_too_large",
-                record = what,
-                key,
-                size,
-                "a record is left out of an answer of the front-end socket: it is no image or does not fit in a frame"
-            );
+            if let Some(suppressed) = Refusal::FrontendRecordTooLarge.count() {
+                tracing::warn!(
+                    name: "frontend_record_too_large",
+                    record = what,
+                    key,
+                    size,
+                    suppressed,
+                    "a record is left out of an answer of the front-end socket: it is no image or does not fit in a frame"
+                );
+            }
             None
         }
     }
@@ -752,22 +762,28 @@ fn stub_of(
         // A catalogue room's key is its URI, which may be longer than a
         // stub's key; its bounded rows make this unreachable in practice
         // (decision mimid-1wgh.345 item 4).
+        if let Some(suppressed) = Refusal::FrontendRecordTooLarge.count() {
+            tracing::warn!(
+                name: "frontend_record_too_large",
+                record = what,
+                key,
+                size,
+                suppressed,
+                "a record does not fit in a frame of the front-end socket and its key does not fit in a stub: it is left out"
+            );
+        }
+        return None;
+    }
+    if let Some(suppressed) = Refusal::FrontendRecordTooLarge.count() {
         tracing::warn!(
             name: "frontend_record_too_large",
             record = what,
             key,
             size,
-            "a record does not fit in a frame of the front-end socket and its key does not fit in a stub: it is left out"
+            suppressed,
+            "a record does not fit in a frame of the front-end socket and is sent as its stub"
         );
-        return None;
     }
-    tracing::warn!(
-        name: "frontend_record_too_large",
-        record = what,
-        key,
-        size,
-        "a record does not fit in a frame of the front-end socket and is sent as its stub"
-    );
     let room = value
         .get("room")
         .and_then(serde_json::Value::as_str)
@@ -2351,5 +2367,39 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(uploads.expire(Instant::now()), (1, 64));
         assert!(uploads.open.is_empty());
+    }
+
+    /// A burst of records too large for a frame writes one line, the
+    /// first, and counts every one (bead mimid-hehk.199). The window is
+    /// process-global, so this is the only test in this binary that
+    /// provokes it, as nextest runs it.
+    #[test]
+    fn oversized_records_are_one_line_per_window() {
+        use super::{RecordType, Refusal, stub_of};
+
+        let value = serde_json::json!({});
+        let before = Refusal::FrontendRecordTooLarge.total();
+        mimid_telemetry::refusals::reset_test_clock();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            for _ in 0..1_000 {
+                assert!(
+                    stub_of(RecordType::Message, "Message", "key", &value, 2_000_000).is_some()
+                );
+            }
+            mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+            assert!(stub_of(RecordType::Message, "Message", "key", &value, 2_000_000).is_some());
+        });
+        mimid_telemetry::refusals::reset_test_clock();
+        assert_eq!(Refusal::FrontendRecordTooLarge.total() - before, 1_001);
+        assert_eq!(captured.len(), 2, "{captured:#?}");
+        assert_eq!(captured[0]["level"], "WARN");
+        assert_eq!(captured[0]["event"], "frontend_record_too_large");
+        assert_eq!(captured[0]["fields"]["record"], "Message");
+        assert_eq!(captured[0]["fields"]["key"], "key");
+        assert_eq!(captured[0]["fields"]["suppressed"], 0);
+        assert_eq!(
+            captured[1]["fields"]["suppressed"], 999,
+            "the line after the window carries the 999 suppressed"
+        );
     }
 }

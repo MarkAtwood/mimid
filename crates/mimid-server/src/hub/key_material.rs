@@ -68,6 +68,7 @@ use mimi_protocol::{
     IdentifierUri, KeyMaterialRequest, KeyMaterialResponse, KeyMaterialUserCode,
     MAX_REQUIRED_COMPONENTS, Protocol, RequiredComponents,
 };
+use mimid_telemetry::refusals::Refusal;
 
 use super::policy;
 use super::state::{identity_domain, room_state};
@@ -212,13 +213,20 @@ pub(super) async fn key_material(
     let (relayed, divergence) = KeyMaterialResponse::decode_for_requester(response.as_slice())
         .map_err(HubError::InvalidPeerResponse)?;
     if let Some(divergence) = divergence {
-        tracing::warn!(
-            name: "key_material_peer_divergence",
-            room_id = tbs.room_id.as_str(),
-            target_domain = %target_domain,
-            ?divergence,
-            "keyMaterial answer departs from protocol-07 §5.2; relayed as sent"
-        );
+        // One line per window: a target provider can answer any number
+        // of keyMaterial requests this way (bead mimid-hehk.199). Not
+        // `peer_deviation`: the peer-posture catalogue has no kind for
+        // this, and the event's name is what an operator alerts on.
+        if let Some(suppressed) = Refusal::KeyMaterialPeerDivergence.count() {
+            tracing::warn!(
+                name: "key_material_peer_divergence",
+                room_id = tbs.room_id.as_str(),
+                target_domain = %target_domain,
+                ?divergence,
+                suppressed,
+                "keyMaterial answer departs from protocol-07 §5.2; relayed as sent"
+            );
+        }
     }
     tracing::info!(
         name: "key_material_relayed",

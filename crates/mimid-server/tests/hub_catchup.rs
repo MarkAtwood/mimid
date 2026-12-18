@@ -22,6 +22,9 @@
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/logging.rs"]
+mod logging;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/submit.rs"]
 mod submit;
 
@@ -42,6 +45,7 @@ use mimid_server::config::Domain;
 use mimid_server::http::MAX_BODY_LEN;
 use mimid_server::hub::{Hub, HubError};
 use mimid_server::store::{EventKind, NewEvent, OutboxEntry, Store};
+use mimid_telemetry::refusals::Refusal;
 use submit::*;
 
 const START_MS: u64 = 1_800_000_000_000;
@@ -333,6 +337,49 @@ async fn an_out_of_window_request_is_refused_and_not_served_short() {
     );
     assert!(!served.entries().is_empty(), "in window, so served");
     assert!(assigned > 0);
+}
+
+/// A burst of out-of-window refusals writes one line, the first, and
+/// counts every one (bead mimid-hehk.199). The window is process-global,
+/// so this is the only test in this binary that provokes it, as nextest
+/// runs it.
+#[tokio::test]
+async fn out_of_window_refusals_are_one_line_per_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = hub_with_messages(&dir, 3).await;
+    store
+        .delete_expired_events(START_MS + 2_000, 1)
+        .await
+        .unwrap();
+    let before = Refusal::CatchUpOutOfWindow.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = logging::JsonCapture::start();
+    for _ in 0..100 {
+        let refused = answer(
+            &hub.catch_up(ROOM_ID, &from("b.example"), &ask(0, 256))
+                .await
+                .expect("a refusal is an answer, not an error"),
+        );
+        assert!(matches!(refused.result, CatchUpResult::OutOfWindow { .. }));
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    let refused = answer(
+        &hub.catch_up(ROOM_ID, &from("b.example"), &ask(0, 256))
+            .await
+            .expect("a refusal is an answer, not an error"),
+    );
+    assert!(matches!(refused.result, CatchUpResult::OutOfWindow { .. }));
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "catch_up_out_of_window")
+        .collect();
+    assert_eq!(Refusal::CatchUpOutOfWindow.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "INFO");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
 }
 
 /// Oracle: §8.2 and bead mimid-hehk.237. A provider that was never a

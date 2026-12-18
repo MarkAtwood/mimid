@@ -15,6 +15,9 @@
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/logging.rs"]
+mod logging;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/submit.rs"]
 mod submit;
 
@@ -39,6 +42,7 @@ use mimid_server::follower::Follower;
 use mimid_server::http::router;
 use mimid_server::hub::{Hub, HubError};
 use mimid_server::store::Store;
+use mimid_telemetry::refusals::Refusal;
 use submit::*;
 use tower::ServiceExt;
 
@@ -478,6 +482,8 @@ async fn unknown_room_and_undecodable_report() {
 #[tokio::test]
 async fn log_canary() {
     let logs = capture_logs();
+    Refusal::AbuseReportAccepted.reset_for_test();
+    Refusal::AbuseReportRefused.reset_for_test();
     let mut f = fixture().await;
     let salt = [4; 16];
     let data = content(salt, BODY_CANARY);
@@ -528,6 +534,126 @@ fn encode_with(
     }
     .tls_serialize_detached()
     .unwrap()
+}
+
+/// A burst of accepted abuse reports writes one line, the first, and
+/// counts every one (bead mimid-hehk.199). The window is process-global,
+/// so this is the only test in this binary that provokes it, as nextest
+/// runs it.
+#[tokio::test]
+async fn accepted_reports_are_one_line_per_window() {
+    let mut f = fixture().await;
+    let salt = [4; 16];
+    let genuine = f.send(&content(salt, "reported"), salt).await;
+    let before = Refusal::AbuseReportAccepted.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = logging::JsonCapture::start();
+    for _ in 0..100 {
+        assert_eq!(
+            f.hub
+                .report_abuse(ROOM_ID, &from("b.example"), &encode(vec![genuine.clone()]))
+                .await
+                .unwrap(),
+            b""
+        );
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    f.hub
+        .report_abuse(ROOM_ID, &from("b.example"), &encode(vec![genuine]))
+        .await
+        .unwrap();
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "abuse_report_accepted")
+        .collect();
+    assert_eq!(Refusal::AbuseReportAccepted.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "INFO");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
+}
+
+/// A burst of abuse reports a bad frank refuses writes one line, the
+/// first, and counts every one (bead mimid-hehk.199). The window is
+/// process-global, so this is the only test in this binary that
+/// provokes it, as nextest runs it.
+#[tokio::test]
+async fn refused_reports_are_one_line_per_window() {
+    let mut f = fixture().await;
+    let salt = [5; 16];
+    let genuine = f.send(&content(salt, "reported"), salt).await;
+    let mut broken = genuine;
+    broken.frank.server_frank[0] ^= 0x01;
+    let before = Refusal::AbuseReportRefused.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = logging::JsonCapture::start();
+    for _ in 0..100 {
+        assert!(matches!(
+            f.hub
+                .report_abuse(ROOM_ID, &from("b.example"), &encode(vec![broken.clone()]))
+                .await,
+            Err(HubError::UnverifiedAbusiveMessage { .. })
+        ));
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    assert!(matches!(
+        f.hub
+            .report_abuse(ROOM_ID, &from("b.example"), &encode(vec![broken]))
+            .await,
+        Err(HubError::UnverifiedAbusiveMessage { .. })
+    ));
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "abuse_report_refused")
+        .collect();
+    assert_eq!(Refusal::AbuseReportRefused.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "INFO");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
+}
+
+/// A burst of abuse reports with a malformed unverified-messages
+/// component writes one line, the first, and counts every one (bead
+/// mimid-hehk.199). The window is process-global, so this is the only
+/// test in this binary that provokes it, as nextest runs it.
+#[tokio::test]
+async fn dropped_report_extensions_are_one_line_per_window() {
+    let f = fixture().await;
+    let body = encode_with(
+        "mimi://a.example/u/mallory",
+        Vec::new(),
+        AppDataDictionary::new(&[(0xf020, &[0x00])]).unwrap(),
+    );
+    let before = Refusal::AbuseReportExtensionDropped.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = logging::JsonCapture::start();
+    for _ in 0..100 {
+        f.hub
+            .report_abuse(ROOM_ID, &from("b.example"), &body)
+            .await
+            .unwrap();
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    f.hub
+        .report_abuse(ROOM_ID, &from("b.example"), &body)
+        .await
+        .unwrap();
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "abuse_report_extension_dropped")
+        .collect();
+    assert_eq!(Refusal::AbuseReportExtensionDropped.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "INFO");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
 }
 
 /// Unfranked messages travel in mimid's `abuse_extensions` component 0xF020
@@ -583,6 +709,9 @@ async fn unfranked_messages_are_recorded_unverified() {
         ),
     ];
     for (case, messages, extensions) in accepted {
+        // Each case's line is read back below, so give each its own
+        // window (bead mimid-hehk.199).
+        Refusal::AbuseReportAccepted.reset_for_test();
         assert_eq!(
             report(case, messages, extensions).await.unwrap(),
             b"",

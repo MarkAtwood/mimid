@@ -45,6 +45,7 @@ use mimid_server::follower::Follower;
 use mimid_server::http::router;
 use mimid_server::hub::{Hub, HubError};
 use mimid_server::peer::{PeerClient, PeerError};
+use mimid_telemetry::refusals::Refusal;
 use tower::ServiceExt;
 
 /// A listed user whose role holds `canAddParticipant`; a member.
@@ -755,6 +756,38 @@ async fn every_client_exhausted_answer_is_relayed_as_sent() {
     assert_eq!(relayed, exhausted);
 }
 
+/// A burst of keyMaterial answers that depart from protocol-07 §5.2
+/// writes one line, the first, and counts every one (bead
+/// mimid-hehk.199). The window is process-global, so this is the only
+/// test in this binary that provokes it, as nextest runs it.
+#[tokio::test]
+async fn key_material_divergences_are_one_line_per_window() {
+    let exhausted = include_bytes!(
+        "../../mimi-protocol/tests/fixtures/haven/key_material_response_exhausted.bin"
+    )
+    .to_vec();
+    let f = fixture(vec![ok(exhausted); 101]).await;
+    let before = Refusal::KeyMaterialPeerDivergence.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = JsonCapture::start();
+    for _ in 0..100 {
+        assert!(f.ask("b.example", &request(&Ask::default())).await.is_ok());
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    assert!(f.ask("b.example", &request(&Ask::default())).await.is_ok());
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "key_material_peer_divergence")
+        .collect();
+    assert_eq!(Refusal::KeyMaterialPeerDivergence.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "WARN");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
+}
+
 #[tokio::test]
 async fn target_provider_failures_are_502() {
     let undecodable = [success_response(&mls_rs_key_package()), vec![0x00]].concat();
@@ -784,6 +817,45 @@ async fn target_provider_failures_are_502() {
         .post(CATHY_ENCODED, "b.example", request(&Ask::default()))
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
+/// A burst of requests the target provider fails writes one line, the
+/// first, and counts every one (bead mimid-hehk.199). The window is
+/// process-global, so this is the only test in this binary that
+/// provokes it, as nextest runs it.
+#[tokio::test]
+async fn peer_provider_failures_are_one_line_per_window() {
+    let body = no_consent(CATHY);
+    let reply = Reply {
+        status: StatusCode::BAD_REQUEST,
+        body,
+    };
+    let f = fixture(vec![reply; 101]).await;
+    let before = Refusal::PeerProviderFailed.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = JsonCapture::start();
+    for _ in 0..100 {
+        let (status, _) = f
+            .post(CATHY_ENCODED, "b.example", request(&Ask::default()))
+            .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    let (status, _) = f
+        .post(CATHY_ENCODED, "b.example", request(&Ask::default()))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "peer_provider_failed")
+        .collect();
+    assert_eq!(Refusal::PeerProviderFailed.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "ERROR");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
 }
 
 #[tokio::test]

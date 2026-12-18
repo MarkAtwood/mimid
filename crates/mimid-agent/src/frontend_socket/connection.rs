@@ -22,6 +22,7 @@ use mimid_frontend::{
     AgentHello, AgentMessage, DecodeError, ErrorCode, ErrorMessage, FrontEndMessage, MAX_FRAME_LEN,
     OLDEST_VERSION, Request, VERSION, flow,
 };
+use mimid_telemetry::refusals::Refusal;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -458,13 +459,19 @@ impl RequestTasks {
 }
 
 fn refused(peer: Peer, reason: &'static str) {
-    tracing::info!(
-        name: "frontend_socket_refused",
-        transport = peer.transport(),
-        peer = %peer.source(),
-        reason,
-        "a front-end connection was refused"
-    );
+    // One line per window: on a TLS listener anyone who can reach it
+    // can open connections and time out or fail a hello (bead
+    // mimid-hehk.199).
+    if let Some(suppressed) = Refusal::FrontendSocketRefused.count() {
+        tracing::info!(
+            name: "frontend_socket_refused",
+            transport = peer.transport(),
+            peer = %peer.source(),
+            reason,
+            suppressed,
+            "a front-end connection was refused"
+        );
+    }
 }
 
 /// Admits a connection that came as `peer`, and serves it until it
@@ -482,13 +489,16 @@ pub(crate) async fn admit(
     if let Peer::Unix { uid, agent_uid } = peer
         && !super::peer_allowed(uid, agent_uid)
     {
-        tracing::info!(
-            name: "frontend_socket_refused",
-            transport = peer.transport(),
-            reason = "peer-uid",
-            peer_uid = ?uid,
-            "a front-end connection was refused"
-        );
+        if let Some(suppressed) = Refusal::FrontendSocketRefused.count() {
+            tracing::info!(
+                name: "frontend_socket_refused",
+                transport = peer.transport(),
+                reason = "peer-uid",
+                peer_uid = ?uid,
+                suppressed,
+                "a front-end connection was refused"
+            );
+        }
         return;
     }
     let (tx, rx) = mpsc::channel(OUT_QUEUE);
@@ -1179,6 +1189,35 @@ mod tests {
         actions.abort_all();
         while actions.join_next().await.is_some() {}
         assert!(flags[2].load(Ordering::SeqCst));
+    }
+
+    /// A burst of refused front-end connections writes one line, the
+    /// first, and counts every one (bead mimid-hehk.199). The window is
+    /// process-global, so this is the only test in this binary that
+    /// provokes it, as nextest runs it.
+    #[test]
+    fn frontend_refusals_are_one_line_per_window() {
+        let peer = Peer::Tcp("127.0.0.1:12345".parse().unwrap());
+        let before = Refusal::FrontendSocketRefused.total();
+        mimid_telemetry::refusals::reset_test_clock();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            for _ in 0..1_000 {
+                refused(peer, "test");
+            }
+            mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+            refused(peer, "test");
+        });
+        mimid_telemetry::refusals::reset_test_clock();
+        assert_eq!(Refusal::FrontendSocketRefused.total() - before, 1_001);
+        assert_eq!(captured.len(), 2, "{captured:#?}");
+        assert_eq!(captured[0]["level"], "INFO");
+        assert_eq!(captured[0]["event"], "frontend_socket_refused");
+        assert_eq!(captured[0]["fields"]["reason"], "test");
+        assert_eq!(captured[0]["fields"]["suppressed"], 0);
+        assert_eq!(
+            captured[1]["fields"]["suppressed"], 999,
+            "the line after the window carries the 999 suppressed"
+        );
     }
 
     /// A panicked request's task is reaped with the id the front end

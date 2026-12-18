@@ -22,6 +22,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use mimid_telemetry::refusals::Refusal;
+
 use crate::hub::Clock;
 use crate::stream::OpError;
 
@@ -107,12 +109,18 @@ impl RateLimiter {
     /// [`RateLimiter::take`] as the operation error.
     pub(crate) fn check(&self, method: &'static str, account_id: &str) -> Result<(), OpError> {
         self.take(account_id).map_err(|retry_after| {
-            tracing::info!(
-                name: "rate_limited",
-                method,
-                retry_after,
-                "a call over the account's rate limit"
-            );
+            // One line per window: an account over its limit would
+            // otherwise write one per call, and the limiter spared the
+            // database, not the log (bead mimid-hehk.199).
+            if let Some(suppressed) = Refusal::RateLimited.count() {
+                tracing::info!(
+                    name: "rate_limited",
+                    method,
+                    retry_after,
+                    suppressed,
+                    "a call over the account's rate limit"
+                );
+            }
             OpError::rate_limited(retry_after)
         })
     }
@@ -161,6 +169,42 @@ mod tests {
         assert_eq!(
             (error.code, error.retry_after),
             (mimid_live::code::RATE_LIMITED, Some(2))
+        );
+    }
+
+    /// A burst of calls over an account's limit writes one line, the
+    /// first, and counts every one (bead mimid-hehk.199). The window is
+    /// process-global, so this is the only test in this binary that
+    /// provokes it.
+    #[test]
+    fn rate_limited_is_one_line_per_window() {
+        let clock = Arc::new(Manual(Mutex::new(10_000)));
+        let limiter = RateLimiter::new(
+            RateLimit {
+                burst: 0,
+                refill_ms: 1000,
+            },
+            clock as Arc<dyn Clock>,
+        );
+        let before = Refusal::RateLimited.total();
+        mimid_telemetry::refusals::reset_test_clock();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            for _ in 0..1_000 {
+                assert!(limiter.check("KeyMaterial/fetch", "A").is_err());
+            }
+            mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+            assert!(limiter.check("KeyMaterial/fetch", "A").is_err());
+        });
+        mimid_telemetry::refusals::reset_test_clock();
+        assert_eq!(Refusal::RateLimited.total() - before, 1_001);
+        assert_eq!(captured.len(), 2, "{captured:#?}");
+        assert_eq!(captured[0]["level"], "INFO");
+        assert_eq!(captured[0]["event"], "rate_limited");
+        assert_eq!(captured[0]["fields"]["method"], "KeyMaterial/fetch");
+        assert_eq!(captured[0]["fields"]["suppressed"], 0);
+        assert_eq!(
+            captured[1]["fields"]["suppressed"], 999,
+            "the line after the window carries the 999 suppressed"
         );
     }
 }

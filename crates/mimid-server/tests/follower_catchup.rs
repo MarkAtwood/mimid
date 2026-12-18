@@ -18,6 +18,9 @@ mod common_notify;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "fixtures/notify/generate.rs"]
 mod generate;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/logging.rs"]
+mod logging;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +36,7 @@ use common_notify::*;
 use mimi_protocol::tls_codec::Deserialize;
 use mimi_protocol::{CatchUpEntry, CatchUpRequest, CatchUpResponse, FanoutMessage};
 use mimid_server::config::BaseUrl;
+use mimid_telemetry::refusals::Refusal;
 
 /// A directory with every protocol-07 §5.1 member and no `catchUp`: a
 /// hub that does not support catch-up.
@@ -1140,4 +1144,88 @@ async fn a_peer_that_fails_is_not_asked_again_this_round() {
         1,
         "the dead peer's second room was asked after its first failed"
     );
+}
+
+/// A burst of answers that do not advance writes one line, the first,
+/// and counts every one (bead mimid-hehk.199). The window is
+/// process-global, so this is the only test in this binary that
+/// provokes it, as nextest runs it.
+#[tokio::test]
+async fn non_advancing_answers_are_one_line_per_window() {
+    let hub = MockHub::start_repeating(CatchUpResponse::served(
+        100,
+        vec![entry(1, &application_fanout(T1, APPLICATION_1))],
+    ))
+    .await;
+    let p = follower_of(&hub).await;
+    p.follower
+        .accept_fanout_at(
+            ROOM,
+            &domain_of("a.example"),
+            &application_fanout(T1, APPLICATION_1),
+            2,
+        )
+        .await
+        .unwrap();
+    p.follower
+        .accept_fanout_at(
+            ROOM,
+            &domain_of("a.example"),
+            &commit_fanout(T3, COMMIT_CAROL),
+            50,
+        )
+        .await
+        .unwrap();
+
+    let before = Refusal::CatchUpDidNotAdvance.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = logging::JsonCapture::start();
+    for _ in 0..100 {
+        p.follower.fill_gap(ROOM).await.unwrap();
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    p.follower.fill_gap(ROOM).await.unwrap();
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "catch_up_did_not_advance")
+        .collect();
+    assert_eq!(Refusal::CatchUpDidNotAdvance.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "WARN");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
+}
+
+/// A burst of failed catch-up fills writes one line, the first, and
+/// counts every one (bead mimid-hehk.199). The window is process-global,
+/// so this is the only test in this binary that provokes it, as nextest
+/// runs it.
+#[tokio::test]
+async fn failed_catch_ups_are_one_line_per_window() {
+    let hub = MockHub::start(true, Vec::new()).await;
+    let p = follower_of(&hub).await;
+    with_a_gap(&p).await;
+    hub.fail_next(1_000);
+
+    let before = Refusal::CatchUpFailed.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = logging::JsonCapture::start();
+    for _ in 0..100 {
+        let _ = p.follower.probe_all().await.unwrap();
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    let _ = p.follower.probe_all().await.unwrap();
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "catch_up_failed")
+        .collect();
+    assert_eq!(Refusal::CatchUpFailed.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "WARN");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
 }

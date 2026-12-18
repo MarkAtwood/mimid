@@ -48,6 +48,8 @@ tracing.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+# The JSON capture of `logging::testing`, for the push events' tests.
+mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
 axum.workspace = true
 mimi-content = { path = "../mimi-content" }
 mimi-mls = { path = "../mimi-mls" }

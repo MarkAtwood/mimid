@@ -59,6 +59,8 @@ use reqwest::header::{
 };
 use reqwest::{StatusCode, redirect};
 
+use mimid_telemetry::refusals::Refusal;
+
 use crate::config::{BaseUrl, Domain};
 use crate::directory::DIRECTORY_PATH;
 use crate::fanout_sequence::Sequences;
@@ -798,11 +800,16 @@ impl PeerClient {
             && answer.response_code == IdentifierQueryCode::NotFound
             && response.len == Some(response.preview.len())
         {
-            tracing::warn!(
-                name: "identifier_query_not_found_as_404",
-                peer = %domain,
-                "peer answered notFound with HTTP 404; read as a notFound answer"
-            );
+            // One line per window: a peer can answer any number of queries
+            // this way (bead mimid-hehk.199).
+            if let Some(suppressed) = Refusal::IdentifierQueryNotFoundAs404.count() {
+                tracing::warn!(
+                    name: "identifier_query_not_found_as_404",
+                    peer = %domain,
+                    suppressed,
+                    "peer answered notFound with HTTP 404; read as a notFound answer"
+                );
+            }
             return Ok(response.preview.clone());
         }
         result

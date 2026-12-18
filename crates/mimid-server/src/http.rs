@@ -1018,15 +1018,21 @@ fn respond(result: Result<Vec<u8>, HubError>) -> Response {
         // bead mimid-bfzm).
         HubError::Peer(_) | HubError::InvalidPeerResponse(_) => {
             let rejection = RejectionFields::of(&error);
-            tracing::error!(
-                name: "peer_provider_failed",
-                error = &error as &dyn Error,
-                status = rejection.status,
-                response_len = rejection.response_len,
-                response_code = rejection.response_code,
-                error_description = rejection.error_description,
-                "peer provider failed"
-            );
+            // One line per window: a peer that fails every proxied
+            // request would otherwise write one per request (bead
+            // mimid-hehk.199).
+            if let Some(suppressed) = Refusal::PeerProviderFailed.count() {
+                tracing::error!(
+                    name: "peer_provider_failed",
+                    error = &error as &dyn Error,
+                    status = rejection.status,
+                    response_len = rejection.response_len,
+                    response_code = rejection.response_code,
+                    error_description = rejection.error_description,
+                    suppressed,
+                    "peer provider failed"
+                );
+            }
             return problem(StatusCode::BAD_GATEWAY, "peer-provider-failed");
         }
         _ => {
@@ -1272,6 +1278,7 @@ mod tests {
                 "fields": {
                     "error": "peer provider request failed",
                     "error.sources": ["invalid header value"],
+                    "suppressed": 0,
                 },
             })]
         );

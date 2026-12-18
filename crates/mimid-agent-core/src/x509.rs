@@ -45,6 +45,7 @@ use mimi_mls::Identity;
 use mimi_mls::member::Member;
 use mimi_mls::x509::ChainProblem;
 pub use mimi_mls::x509::TrustStore;
+use mimid_telemetry::refusals::Refusal;
 
 use crate::Event;
 use crate::binding::SenderBinding;
@@ -134,15 +135,21 @@ pub(crate) fn certificate_events(room: &str, checks: &BTreeMap<u32, LeafCheck>) 
         .filter_map(|(leaf, check)| {
             let (expired, problem) = check.problem.clone()?;
             // The chain error may include certificate text the peer
-            // chose: record it as an escaped string value.
-            tracing::warn!(
-                name: "x509_certificate_unverified",
-                room_id = %room,
-                user = check.user.as_deref(),
-                leaf = *leaf,
-                problem = problem.as_str(),
-                "a member's X.509 certificate does not validate; the member stays"
-            );
+            // chose: record it as an escaped string value. One line per
+            // window: a room can hold any number of leaves, and the
+            // check runs again with every Commit (bead
+            // mimid-hehk.199).
+            if let Some(suppressed) = Refusal::X509CertificateUnverified.count() {
+                tracing::warn!(
+                    name: "x509_certificate_unverified",
+                    room_id = %room,
+                    user = check.user.as_deref(),
+                    leaf = *leaf,
+                    problem = problem.as_str(),
+                    suppressed,
+                    "a member's X.509 certificate does not validate; the member stays"
+                );
+            }
             Some(Event::CertificateUnverified {
                 room: room.to_owned(),
                 user: check.user.clone().unwrap_or_default(),
@@ -229,5 +236,53 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    /// A room with many leaves that do not validate writes one line, the
+    /// first, and counts every one (bead mimid-hehk.199). The window is
+    /// process-global, so this is the only test in this binary that
+    /// provokes it, as nextest runs it.
+    #[test]
+    fn unverified_certificates_are_one_line_per_window() {
+        let checks: BTreeMap<u32, LeafCheck> = (0..1_000)
+            .map(|leaf| {
+                (
+                    leaf,
+                    LeafCheck::new(
+                        Some("mimi://b.example/u/mallory".to_owned()),
+                        [0xab; 32],
+                        Some(&ChainProblem::Untrusted("no anchor".to_owned())),
+                    ),
+                )
+            })
+            .collect();
+        let before = Refusal::X509CertificateUnverified.total();
+        mimid_telemetry::refusals::reset_test_clock();
+        let mut events = Vec::new();
+        let log = text_log(|| {
+            events = certificate_events("mimi://a.example/r/x", &checks);
+            mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+            events.extend(certificate_events("mimi://a.example/r/x", &checks));
+        });
+        mimid_telemetry::refusals::reset_test_clock();
+        assert_eq!(events.len(), 2_000, "every leaf is reported to the caller");
+        assert_eq!(
+            Refusal::X509CertificateUnverified.total() - before,
+            2_000,
+            "every leaf is counted"
+        );
+        assert_eq!(log.lines().count(), 2, "{log}");
+        let mut lines = log.lines();
+        let first = lines.next().unwrap();
+        assert!(
+            first.contains("a member's X.509 certificate does not validate"),
+            "{first}"
+        );
+        assert!(first.contains("suppressed=0"), "{first}");
+        let second = lines.next().unwrap();
+        assert!(
+            second.contains("suppressed=999"),
+            "the line after the window carries the 999 suppressed: {second}"
+        );
     }
 }

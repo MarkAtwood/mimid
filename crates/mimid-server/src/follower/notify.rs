@@ -346,12 +346,17 @@ impl Follower {
                 .group_id()
                 .is_some_and(|group_id| Some(group_id) != appended.group_id.as_deref())
         }) {
-            tracing::warn!(
-                name: "fanout_group_mismatch",
-                room_id,
-                %from,
-                "fanout names an MLS group other than the room's"
-            );
+            // One line per window: a hub can send any number of
+            // fanouts (bead mimid-hehk.199).
+            if let Some(suppressed) = Refusal::FanoutGroupMismatch.count() {
+                tracing::warn!(
+                    name: "fanout_group_mismatch",
+                    room_id,
+                    %from,
+                    suppressed,
+                    "fanout names an MLS group other than the room's"
+                );
+            }
         }
         // INFO, and named: a delivery stored is what an operator wants
         // from the log, and it is what a reader outside this process can
@@ -595,15 +600,21 @@ impl Follower {
             // progress. §5's primitive serves what FOLLOWS `from`, so a
             // conforming hub never lands here.
             if last <= from {
-                tracing::warn!(
-                    name: "catch_up_did_not_advance",
-                    room_id,
-                    %hub,
-                    asked_from = from,
-                    highest_given = last,
-                    "the room's hub answered catch-up without passing what \
-                     was asked for; giving up on this gap for now"
-                );
+                // One line per window: a hub that never advances
+                // would otherwise write one per answer (bead
+                // mimid-hehk.199).
+                if let Some(suppressed) = Refusal::CatchUpDidNotAdvance.count() {
+                    tracing::warn!(
+                        name: "catch_up_did_not_advance",
+                        room_id,
+                        %hub,
+                        asked_from = from,
+                        highest_given = last,
+                        suppressed,
+                        "the room's hub answered catch-up without passing what \
+                         was asked for; giving up on this gap for now"
+                    );
+                }
                 break;
             }
             from = last;
@@ -828,13 +839,19 @@ impl Follower {
                     Ok(found) => recovered += found,
                     Err(error) => {
                         unanswered = no_answer(&error);
-                        tracing::warn!(
-                            name: "catch_up_failed",
-                            room_id,
-                            error = &error as &dyn std::error::Error,
-                            "could not fill the gap in this room's fanout; it stays \
-                             recorded and the next probe tries again"
-                        );
+                        // One line per window: a hub that is down
+                        // would otherwise write one per room per probe
+                        // (bead mimid-hehk.199).
+                        if let Some(suppressed) = Refusal::CatchUpFailed.count() {
+                            tracing::warn!(
+                                name: "catch_up_failed",
+                                room_id,
+                                error = &error as &dyn std::error::Error,
+                                suppressed,
+                                "could not fill the gap in this room's fanout; it stays \
+                                 recorded and the next probe tries again"
+                            );
+                        }
                     }
                 }
             }
@@ -891,13 +908,18 @@ impl Follower {
                     recovered,
                     "recovered fanout this provider had missed"
                 ),
-                Err(error) => tracing::warn!(
-                    name: "catch_up_failed",
-                    room_id,
-                    error = &error as &dyn std::error::Error,
-                    "could not fill the gap in this room's fanout; it stays \
-                     recorded and the next probe tries again"
-                ),
+                Err(error) => {
+                    if let Some(suppressed) = Refusal::CatchUpFailed.count() {
+                        tracing::warn!(
+                            name: "catch_up_failed",
+                            room_id,
+                            error = &error as &dyn std::error::Error,
+                            suppressed,
+                            "could not fill the gap in this room's fanout; it stays \
+                             recorded and the next probe tries again"
+                        );
+                    }
+                }
             }
         });
     }

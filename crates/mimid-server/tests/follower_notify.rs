@@ -16,6 +16,9 @@ mod common;
 mod common_notify;
 #[path = "fixtures/notify/generate.rs"]
 mod generate;
+#[allow(dead_code, reason = "shared helpers; this test binary uses a subset")]
+#[path = "common/logging.rs"]
+mod logging;
 
 use axum::http::StatusCode;
 use common::{assert_secret_absent, capture_logs, problem_kind};
@@ -24,6 +27,7 @@ use mimid_server::fanout_sequence::Sequences;
 use mimid_server::follower::FollowerError;
 use mimid_server::hub::fanout::LocalDelivery;
 use mimid_server::store::FanoutKind;
+use mimid_telemetry::refusals::Refusal;
 use sha2::{Digest, Sha256};
 
 const A: &str = "a.example";
@@ -393,6 +397,54 @@ async fn logs_never_contain_bodies() {
         // The last 32 bytes alone, as a logged slice of ciphertext.
         assert_secret_absent(&text, &bytes[bytes.len() - 32..], name);
     }
+}
+
+/// A burst of fanouts naming another MLS group writes one line, the
+/// first, and counts every one (bead mimid-hehk.199). The window is
+/// process-global, so this is the only test in this binary that
+/// provokes it, as nextest runs it.
+#[tokio::test]
+async fn fanout_group_mismatches_are_one_line_per_window() {
+    let p = Provider::start(FOLLOWER_DOMAIN).await;
+    assert_eq!(
+        p.notify(ROOM_ENCODED, A, commit_fanout(T1, COMMIT_CAROL))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    // The fixture's group id, `notify-fixture`, replaced by another of
+    // the same length, so the fanout still decodes.
+    let mut other = APPLICATION_1.to_vec();
+    let at = other
+        .windows(b"notify-fixture".len())
+        .position(|window| window == b"notify-fixture")
+        .expect("the fixture's group id");
+    other[at..at + b"notify-fixture".len()].copy_from_slice(b"other-fixture!");
+    let body = application_fanout(T2, &other);
+
+    let before = Refusal::FanoutGroupMismatch.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = logging::JsonCapture::start();
+    for _ in 0..100 {
+        assert_eq!(
+            p.notify(ROOM_ENCODED, A, body.clone()).await.0,
+            StatusCode::CREATED
+        );
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    assert_eq!(p.notify(ROOM_ENCODED, A, body).await.0, StatusCode::CREATED);
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "fanout_group_mismatch")
+        .collect();
+    assert_eq!(Refusal::FanoutGroupMismatch.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "WARN");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
+    p.close().await;
 }
 
 // --- the follower's own position in a room's fanout (§10) ---

@@ -72,6 +72,7 @@ use mimi_protocol::{
     AbuseReport, AbusiveMessage, FrankingAgentData, IdentifierUri, ServerFrankingContext,
     franking_tag, verify_server_frank,
 };
+use mimid_telemetry::refusals::Refusal;
 
 use super::state::{identity_domain, room_state};
 use super::{Hub, HubError, policy, room};
@@ -147,15 +148,20 @@ pub(super) async fn report_abuse(
                 "room policy state unusable; abuse report refused"
             );
         }
-        tracing::info!(
-            name: "abuse_report_refused",
-            room_id,
-            reporting_user,
-            alleged_abuser,
-            from = from.as_str(),
-            reason,
-            "abuse report refused: the reporter may not report"
-        );
+        // One line per window: a reporter can send any number of reports
+        // (bead mimid-hehk.199).
+        if let Some(suppressed) = Refusal::AbuseReportRefused.count() {
+            tracing::info!(
+                name: "abuse_report_refused",
+                room_id,
+                reporting_user,
+                alleged_abuser,
+                from = from.as_str(),
+                reason,
+                suppressed,
+                "abuse report refused: the reporter may not report"
+            );
+        }
         return Err(HubError::ReportNotAllowed);
     }
     // Decision mimid-1wgh.60: the INVENTED component of unfranked
@@ -163,27 +169,35 @@ pub(super) async fn report_abuse(
     let unfranked = match report.unverified_messages() {
         Ok(messages) => messages.map_or(0, |list| list.messages.len()),
         Err(error) => {
-            tracing::info!(
-                name: "abuse_report_extension_dropped",
-                room_id,
-                error = &error as &dyn std::error::Error,
-                "unverified_abusive_messages component malformed; dropped"
-            );
+            // One line per window: a reporter can send any number of
+            // reports (bead mimid-hehk.199).
+            if let Some(suppressed) = Refusal::AbuseReportExtensionDropped.count() {
+                tracing::info!(
+                    name: "abuse_report_extension_dropped",
+                    room_id,
+                    error = &error as &dyn std::error::Error,
+                    suppressed,
+                    "unverified_abusive_messages component malformed; dropped"
+                );
+            }
             0
         }
     };
     if let Some(franking_agent) = &franking_agent {
         for (index, message) in report.messages.iter().enumerate() {
             if let Err(reason) = verify(hub, franking_agent, message) {
-                tracing::info!(
-                    name: "abuse_report_refused",
-                    room_id,
-                    reporting_user,
-                    alleged_abuser,
-                    index,
-                    reason,
-                    "abuse report refused: a reported message does not verify"
-                );
+                if let Some(suppressed) = Refusal::AbuseReportRefused.count() {
+                    tracing::info!(
+                        name: "abuse_report_refused",
+                        room_id,
+                        reporting_user,
+                        alleged_abuser,
+                        index,
+                        reason,
+                        suppressed,
+                        "abuse report refused: a reported message does not verify"
+                    );
+                }
                 // The report is refused whole (decision mimid-1wgh.6.65).
                 return Err(HubError::UnverifiedAbusiveMessage { index });
             }
@@ -196,16 +210,21 @@ pub(super) async fn report_abuse(
     } else {
         (0, report.messages.len() + unfranked)
     };
-    tracing::info!(
-        name: "abuse_report_accepted",
-        room_id,
-        reporting_user,
-        alleged_abuser,
-        reason_code = report.reason_code.0,
-        verified,
-        unverified,
-        "abuse report accepted; no action taken (decision mimid-1wgh.21)"
-    );
+    // One line per window: a reporter can send any number of reports
+    // (bead mimid-hehk.199).
+    if let Some(suppressed) = Refusal::AbuseReportAccepted.count() {
+        tracing::info!(
+            name: "abuse_report_accepted",
+            room_id,
+            reporting_user,
+            alleged_abuser,
+            reason_code = report.reason_code.0,
+            verified,
+            unverified,
+            suppressed,
+            "abuse report accepted; no action taken (decision mimid-1wgh.21)"
+        );
+    }
     // §5.9: no response body (decision mimid-1wgh.6.65).
     Ok(Vec::new())
 }

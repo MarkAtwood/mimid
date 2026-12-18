@@ -77,6 +77,7 @@ use mimi_protocol::tls_codec::Deserialize;
 use mimi_protocol::{
     CatchUpEntry, CatchUpRequest, CatchUpResponse, CatchUpResult, FanoutMessage, Utf8String,
 };
+use mimid_telemetry::refusals::Refusal;
 
 use crate::config::Domain;
 use crate::http::MAX_BODY_LEN;
@@ -140,15 +141,21 @@ pub(super) async fn catch_up(
         } else {
             0
         };
-        tracing::info!(
-            name: "catch_up_out_of_window",
-            room_id,
-            %from,
-            wanted,
-            oldest = room_oldest,
-            oldest_held,
-            "refusing catch-up: the range asked for is older than this hub holds"
-        );
+        // One line per window: this is written before the check that the
+        // caller may ask for the room, so anyone who can reach the hub
+        // can drive it (bead mimid-hehk.199).
+        if let Some(suppressed) = Refusal::CatchUpOutOfWindow.count() {
+            tracing::info!(
+                name: "catch_up_out_of_window",
+                room_id,
+                %from,
+                wanted,
+                oldest = room_oldest,
+                oldest_held,
+                suppressed,
+                "refusing catch-up: the range asked for is older than this hub holds"
+            );
+        }
         return refuse(CatchUpResult::OutOfWindow { oldest_held });
     }
 

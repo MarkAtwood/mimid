@@ -8,6 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/logging.rs"]
+mod logging;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +22,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::{any, get};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::peer::{PeerClient, PeerError};
+use mimid_telemetry::refusals::Refusal;
 
 const REQUEST: &[u8] =
     include_bytes!("../../mimi-protocol/tests/fixtures/haven/identifier_request.bin");
@@ -144,6 +149,49 @@ async fn a_404_carrying_not_found_is_read_as_that_answer() {
         client.identifier_query(&peer, REQUEST.to_vec()).await,
         Err(PeerError::Rejected { status: 404, .. })
     ));
+}
+
+/// A peer answering `notFound` with HTTP 404 is read as that answer,
+/// but a burst of such answers writes one line, the first, and counts
+/// every one (bead mimid-hehk.199). The window is process-global, so
+/// this is the only test in this binary that provokes it, as nextest
+/// runs it.
+#[tokio::test]
+async fn not_found_as_404_is_one_line_per_window() {
+    let (base, _) = start_with(StatusCode::NOT_FOUND, NOT_FOUND, IDENTIFIER_KEY).await;
+    let peer = Domain::try_from("b.example".to_owned()).unwrap();
+    let client = client(&peer, base);
+    let before = Refusal::IdentifierQueryNotFoundAs404.total();
+    mimid_telemetry::refusals::reset_test_clock();
+    let capture = logging::JsonCapture::start();
+    for _ in 0..100 {
+        assert_eq!(
+            client
+                .identifier_query(&peer, REQUEST.to_vec())
+                .await
+                .unwrap(),
+            NOT_FOUND
+        );
+    }
+    mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+    assert_eq!(
+        client
+            .identifier_query(&peer, REQUEST.to_vec())
+            .await
+            .unwrap(),
+        NOT_FOUND
+    );
+    mimid_telemetry::refusals::reset_test_clock();
+    let lines: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["event"] == "identifier_query_not_found_as_404")
+        .collect();
+    assert_eq!(Refusal::IdentifierQueryNotFoundAs404.total() - before, 101);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(lines[0]["level"], "WARN");
+    assert_eq!(lines[0]["fields"]["suppressed"], 0);
+    assert_eq!(lines[1]["fields"]["suppressed"], 99);
 }
 
 #[tokio::test]

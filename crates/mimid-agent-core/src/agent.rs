@@ -39,6 +39,7 @@ use mimi_room_policy::{
     BANNED_ROLE_INDEX, BaseRoomPolicy, Bool, Capability, NO_ROLE_INDEX, Role, RoleData,
     SingleSourceRoleChangeTargets, Uri,
 };
+use mimid_telemetry::refusals::Refusal;
 
 use crate::AgentError;
 use crate::binding::{LeafCache, RoomLeaves, SenderBinding, leaf_binding};
@@ -1483,6 +1484,22 @@ impl std::fmt::Debug for Agent {
             .field("user", &self.me)
             .field("rooms", &self.state.rooms.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// The `room_gap_found` line: a message for a later epoch than the
+/// group's, rate limited to one line per window because a room member
+/// can send any number of them (bead mimid-hehk.199).
+fn log_room_gap(user: &str, room: &str, epoch: Option<u64>) {
+    if let Some(suppressed) = Refusal::RoomGapFound.count() {
+        tracing::info!(
+            name: "room_gap_found",
+            user = %user,
+            room_id = %room,
+            epoch,
+            suppressed,
+            "a message for a later epoch than the group's: Commits were missed"
+        );
     }
 }
 
@@ -10317,13 +10334,7 @@ impl Agent {
                     to: accepted_at,
                 });
             gap.to = gap.to.max(accepted_at);
-            tracing::info!(
-                name: "room_gap_found",
-                user = %self.me,
-                room_id = %room,
-                epoch = message.epoch(),
-                "a message for a later epoch than the group's: Commits were missed"
-            );
+            log_room_gap(&self.me, &room, message.epoch());
             return;
         }
         self.state.last_seen.insert(room.clone(), accepted_at);
@@ -11888,6 +11899,40 @@ mod tests {
         assert_eq!(line["fields"]["room_id"], "mimi://a.example/r/one");
         assert_eq!(line["fields"]["user"], "mimi://b.example/u/bob");
         assert_eq!(line["fields"]["epoch"], 7);
+    }
+
+    /// A burst of later-epoch messages writes one line, the first, and
+    /// counts every one; the line after the window carries the
+    /// suppressed count (bead mimid-hehk.199). The window is
+    /// process-global, so this is the only test in this binary that
+    /// provokes it, as nextest runs it.
+    #[test]
+    fn room_gaps_are_one_line_per_window() {
+        let before = Refusal::RoomGapFound.total();
+        mimid_telemetry::refusals::reset_test_clock();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            for _ in 0..1_000 {
+                log_room_gap(
+                    "mimi://a.example/u/alice",
+                    "mimi://a.example/r/one",
+                    Some(3),
+                );
+            }
+            mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+            log_room_gap(
+                "mimi://a.example/u/alice",
+                "mimi://a.example/r/one",
+                Some(3),
+            );
+        });
+        mimid_telemetry::refusals::reset_test_clock();
+        assert_eq!(Refusal::RoomGapFound.total() - before, 1_001);
+        assert_eq!(captured.len(), 2, "{captured:#?}");
+        assert_eq!(captured[0]["level"], "INFO");
+        assert_eq!(captured[0]["event"], "room_gap_found");
+        assert_eq!(captured[0]["fields"]["user"], "mimi://a.example/u/alice");
+        assert_eq!(captured[0]["fields"]["suppressed"], 0);
+        assert_eq!(captured[1]["fields"]["suppressed"], 999);
     }
 
     /// Regression test for bead mimid-hehk.90: the hub's acceptance of a

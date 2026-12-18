@@ -80,6 +80,7 @@ use crate::conn::{Agent, Session, Shared, Wire, stopped};
 use crate::line::{Line, Out, unescape_tag_value};
 use crate::render::{data, no_ctcp, no_dcc, server_time};
 use mimid_agent_store::push_crypto::{self, ClientKeys, SecretKey};
+use mimid_telemetry::refusals::Refusal;
 
 /// The front end's name on its subscriptions.
 pub(crate) const FRONT_END: &str = "irc";
@@ -146,6 +147,75 @@ pub enum WebPushError {
     Client(#[source] reqwest::Error),
 }
 
+/// One window per push event, not one per subscription: a user can
+/// register many subscriptions, and a window each would multiply the
+/// lines by however many they register. The line that is written names
+/// its host, and `mimid.refusals` counts every one (bead
+/// mimid-hehk.199).
+fn push_failed_info(host: &str, error: &(dyn std::error::Error + 'static), message: &'static str) {
+    if let Some(suppressed) = Refusal::AgentIrcPushFailed.count() {
+        tracing::info!(
+            name: "agent_irc_push_failed",
+            host = %host,
+            error,
+            suppressed,
+            "{message}"
+        );
+    }
+}
+
+/// [`push_failed_info`] at WARN, with `host` when the failure has one.
+fn push_failed_warn(
+    host: Option<&str>,
+    error: &(dyn std::error::Error + 'static),
+    message: &'static str,
+) {
+    if let Some(suppressed) = Refusal::AgentIrcPushFailed.count() {
+        match host {
+            Some(host) => tracing::warn!(
+                name: "agent_irc_push_failed",
+                host = %host,
+                error,
+                suppressed,
+                "{message}"
+            ),
+            None => tracing::warn!(
+                name: "agent_irc_push_failed",
+                error,
+                suppressed,
+                "{message}"
+            ),
+        }
+    }
+}
+
+/// The `agent_irc_push_gone` line, rate limited as [`push_failed_info`].
+fn push_gone(host: &str, status: u16) {
+    if let Some(suppressed) = Refusal::AgentIrcPushGone.count() {
+        tracing::info!(
+            name: "agent_irc_push_gone",
+            host = %host,
+            status,
+            suppressed,
+            "a push subscription is gone; dropped"
+        );
+    }
+}
+
+/// The `agent_irc_push_refused` line, rate limited as
+/// [`push_failed_info`].
+fn push_refused(host: &str, status: u16) {
+    if let Some(suppressed) = Refusal::AgentIrcPushRefused.count() {
+        tracing::info!(
+            name: "agent_irc_push_refused",
+            host = %host,
+            status,
+            suppressed,
+            "a push service refused a push"
+        );
+    }
+}
+
 impl WebPush {
     /// The sender over `subscriptions`, with the VAPID key kept in the
     /// file, made now if there is none. The key is the process's and no
@@ -199,12 +269,7 @@ impl WebPush {
         let body = match push_crypto::encrypt(line.as_bytes(), &keys, PAD_TO) {
             Ok(body) => body,
             Err(error) => {
-                tracing::warn!(
-                    name: "agent_irc_push_failed",
-                    host = %host,
-                    error = &error as &dyn std::error::Error,
-                    "a push was not encrypted"
-                );
+                push_failed_warn(Some(&host), &error, "a push was not encrypted");
                 return;
             }
         };
@@ -230,41 +295,26 @@ impl WebPush {
                 tracing::debug!(host = %host, "pushed a line");
             }
             Ok(response) if matches!(response.status().as_u16(), 404 | 410) => {
-                tracing::info!(
-                    name: "agent_irc_push_gone",
-                    host = %host,
-                    status = response.status().as_u16(),
-                    "a push subscription is gone; dropped"
-                );
+                push_gone(&host, response.status().as_u16());
                 if let Err(error) = self
                     .subscriptions
                     .unregister(FRONT_END, &subscription.endpoint)
                     .await
                 {
-                    tracing::warn!(
-                        name: "agent_irc_push_failed",
-                        error = &error as &dyn std::error::Error,
-                        "a push subscription that is gone was not dropped"
+                    push_failed_warn(
+                        None,
+                        &error,
+                        "a push subscription that is gone was not dropped",
                     );
                 }
             }
-            Ok(response) => tracing::info!(
-                name: "agent_irc_push_refused",
-                host = %host,
-                status = response.status().as_u16(),
-                "a push service refused a push"
-            ),
+            Ok(response) => push_refused(&host, response.status().as_u16()),
             Err(error) => {
                 // The endpoint is a capability: `reqwest::Error`'s
                 // Display appends the URL, path included. The host is
                 // logged beside it, which is all the log needs.
                 let error = error.without_url();
-                tracing::info!(
-                    name: "agent_irc_push_failed",
-                    host = %host,
-                    error = &error as &dyn std::error::Error,
-                    "a push did not reach its push service"
-                );
+                push_failed_info(&host, &error, "a push did not reach its push service");
             }
         }
     }
@@ -390,11 +440,7 @@ impl Session {
                         self.webpush_fail("INVALID_PARAMS", &[&sub, &endpoint], &error.to_string());
                     }
                     Err(error) => {
-                        tracing::warn!(
-                            name: "agent_irc_push_failed",
-                            error = &error as &dyn std::error::Error,
-                            "a push subscription was not kept"
-                        );
+                        push_failed_warn(None, &error, "a push subscription was not kept");
                         self.webpush_fail(
                             "INTERNAL_ERROR",
                             &[&sub, &endpoint],
@@ -596,11 +642,7 @@ async fn active(shared: &Shared, push: &WebPush) -> Option<Vec<Subscription>> {
     {
         Ok(subscriptions) => Some(subscriptions),
         Err(error) => {
-            tracing::warn!(
-                name: "agent_irc_push_failed",
-                error = &error as &dyn std::error::Error,
-                "the push subscriptions could not be read"
-            );
+            push_failed_warn(None, &error, "the push subscriptions could not be read");
             None
         }
     }
@@ -618,11 +660,7 @@ async fn ask_agent(client: &mimid_frontend_client::Client, push: &WebPush) {
     let credentials: std::collections::BTreeSet<_> = match push.subscriptions.list(FRONT_END) {
         Ok(subscriptions) => subscriptions.iter().map(|s| s.credential).collect(),
         Err(error) => {
-            tracing::warn!(
-                name: "agent_irc_push_failed",
-                error = &error as &dyn std::error::Error,
-                "the push subscriptions could not be read"
-            );
+            push_failed_warn(None, &error, "the push subscriptions could not be read");
             return;
         }
     };
@@ -1071,6 +1109,65 @@ mod tests {
             1,
             "two deliveries of one subscription ran at once"
         );
+    }
+
+    /// A burst of push outcomes writes one line per event, the first,
+    /// and counts every one; the line after the window carries the
+    /// suppressed count (bead mimid-hehk.199). The windows are
+    /// process-global, so this is the only test in this binary that
+    /// provokes them, as nextest runs it.
+    #[test]
+    fn push_events_are_one_line_per_window() {
+        let failed_before = Refusal::AgentIrcPushFailed.total();
+        let gone_before = Refusal::AgentIrcPushGone.total();
+        let refused_before = Refusal::AgentIrcPushRefused.total();
+        let error = std::io::Error::other("push failed");
+        mimid_telemetry::refusals::reset_test_clock();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            for _ in 0..1_000 {
+                push_failed_info(
+                    "push.example",
+                    &error,
+                    "a push did not reach its push service",
+                );
+                push_failed_warn(Some("push.example"), &error, "a push was not encrypted");
+                push_gone("push.example", 410);
+                push_refused("push.example", 500);
+            }
+            mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+            push_failed_info(
+                "push.example",
+                &error,
+                "a push did not reach its push service",
+            );
+            push_gone("push.example", 410);
+            push_refused("push.example", 500);
+        });
+        mimid_telemetry::refusals::reset_test_clock();
+        assert_eq!(Refusal::AgentIrcPushFailed.total() - failed_before, 2_001);
+        assert_eq!(Refusal::AgentIrcPushGone.total() - gone_before, 1_001);
+        assert_eq!(Refusal::AgentIrcPushRefused.total() - refused_before, 1_001);
+        for (event, level) in [
+            ("agent_irc_push_failed", "INFO"),
+            ("agent_irc_push_gone", "INFO"),
+            ("agent_irc_push_refused", "INFO"),
+        ] {
+            let lines: Vec<_> = captured
+                .iter()
+                .filter(|line| line["event"] == event)
+                .collect();
+            assert_eq!(lines.len(), 2, "{event}: {captured:#?}");
+            assert_eq!(lines[0]["level"], level, "{event}");
+            assert_eq!(lines[0]["fields"]["suppressed"], 0, "{event}");
+            // `agent_irc_push_failed` is counted twice per round: an
+            // INFO and a WARN site share the one window.
+            let suppressed = if event == "agent_irc_push_failed" {
+                1_999
+            } else {
+                999
+            };
+            assert_eq!(lines[1]["fields"]["suppressed"], suppressed, "{event}");
+        }
     }
 
     /// Bead mimid-hehk.131: `run`'s shutdown aborts and reaps a send

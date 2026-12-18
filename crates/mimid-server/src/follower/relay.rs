@@ -58,6 +58,7 @@ use mimi_protocol::{
     AbuseReport, GroupInfoRequest, GroupInfoResponse, KeyMaterialRequest, KeyMaterialResponse,
     SubmitMessageRequest, SubmitMessageResponse, UpdateRequest, UpdateRoomResponse,
 };
+use mimid_telemetry::refusals::Refusal;
 use std::sync::Arc;
 
 use crate::config::Domain;
@@ -288,13 +289,21 @@ impl Relay {
         let (_, divergence) = KeyMaterialResponse::decode_for_requester(&response)
             .map_err(RelayError::InvalidResponse)?;
         if let Some(divergence) = divergence {
-            tracing::warn!(
-                name: "key_material_peer_divergence",
-                room_id,
-                target_user,
-                ?divergence,
-                "keyMaterial answer departs from protocol-07 §5.2; relayed as sent"
-            );
+            // One line per window: a target provider can answer any
+            // number of keyMaterial requests this way (bead
+            // mimid-hehk.199). Not `peer_deviation`: the peer-posture
+            // catalogue has no kind for this, and the event's name is
+            // what an operator alerts on.
+            if let Some(suppressed) = Refusal::KeyMaterialPeerDivergence.count() {
+                tracing::warn!(
+                    name: "key_material_peer_divergence",
+                    room_id,
+                    target_user,
+                    ?divergence,
+                    suppressed,
+                    "keyMaterial answer departs from protocol-07 §5.2; relayed as sent"
+                );
+            }
         }
         relayed("keyMaterial", user, room_id);
         Ok(response)

@@ -79,6 +79,7 @@ use mimid_server::hub::{Clock, Hub, HubRequirements, SystemClock};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
 use mimid_server::stream::{self, StreamOptions};
+use mimid_telemetry::refusals::Refusal;
 use serde_json::{Value, json};
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -464,6 +465,8 @@ fn assert_fields(line: &str, fields: &[&str]) {
 #[tokio::test]
 async fn reports_reach_the_hub_through_the_reporters_provider() {
     logs();
+    Refusal::AbuseReportAccepted.reset_for_test();
+    Refusal::AbuseReportRefused.reset_for_test();
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (bind("a.example").await, bind("b.example").await);
     let peers_of_a = BTreeMap::from([(b.domain.clone(), b.base.clone())]);
@@ -585,6 +588,10 @@ async fn reports_reach_the_hub_through_the_reporters_provider() {
     // 1b. The same message twice through bob's agent, once franked and
     // once as if unfranked (decision mimid-1wgh.60): a.example verifies the
     // first and records the second unverified.
+    // The second accepted report is in the first's window, so it is
+    // counted and not logged; give it its own line to read (bead
+    // mimid-hehk.199).
+    Refusal::AbuseReportAccepted.reset_for_test();
     let unfranked = UnverifiedAbusiveMessage {
         message_content: message.message_content.clone(),
         accepted_timestamp: message.accepted_timestamp,

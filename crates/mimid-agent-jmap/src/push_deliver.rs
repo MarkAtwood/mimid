@@ -503,6 +503,36 @@ async fn configs(
         .collect()
 }
 
+/// The `agent_jmap_push_refused` line, rate limited (bead
+/// mimid-hehk.199): one window for the event, not one per subscription,
+/// since a user can register many subscriptions and a window each would
+/// multiply the lines by however many they register.
+fn log_refused(host: &str, status: u16) {
+    if let Some(suppressed) = Refusal::AgentJmapPushRefused.count() {
+        tracing::warn!(
+            name: "agent_jmap_push_refused",
+            host = %host,
+            status,
+            suppressed,
+            "a push service refused a push"
+        );
+    }
+}
+
+/// The `agent_jmap_push_unreachable` line, rate limited as
+/// [`log_refused`] is (bead mimid-hehk.199).
+fn log_unreachable(host: &str, error: &(dyn std::error::Error + 'static)) {
+    if let Some(suppressed) = Refusal::AgentJmapPushUnreachable.count() {
+        tracing::warn!(
+            name: "agent_jmap_push_unreachable",
+            host = %host,
+            error,
+            suppressed,
+            "a push service could not be reached"
+        );
+    }
+}
+
 /// POSTs one encrypted push to a subscription's endpoint.
 async fn send(
     chat: &Arc<AgentChat>,
@@ -572,25 +602,68 @@ async fn send(
                 let _ = store.unregister(FRONT_END, &subscription.endpoint).await;
             }
         }
-        Ok(response) => {
-            tracing::warn!(
-                name: "agent_jmap_push_refused",
-                host = %host,
-                status = response.status().as_u16(),
-                "a push service refused a push"
-            );
-        }
+        Ok(response) => log_refused(&host, response.status().as_u16()),
         Err(error) => {
             // The endpoint is a capability: `reqwest::Error`'s Display
             // appends the URL, path included. The host is logged beside
             // it, which is all the log needs.
-            let error = error.without_url();
-            tracing::warn!(
-                name: "agent_jmap_push_unreachable",
-                host = %host,
-                error = &error as &dyn std::error::Error,
-                "a push service could not be reached"
-            );
+            log_unreachable(&host, &error.without_url());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("unreachable for the test")]
+    struct Unreachable;
+
+    /// A burst of push-service failures writes one line per event, the
+    /// first, and counts every one (bead mimid-hehk.199). The windows
+    /// are process-global, so this is the only test in this binary that
+    /// provokes them, as nextest runs it.
+    #[test]
+    fn push_failures_are_one_line_per_window() {
+        let refused_before = Refusal::AgentJmapPushRefused.total();
+        let unreachable_before = Refusal::AgentJmapPushUnreachable.total();
+        mimid_telemetry::refusals::reset_test_clock();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            for _ in 0..1_000 {
+                log_refused("push.example", 500);
+                log_unreachable("push.example", &Unreachable);
+            }
+            mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
+            log_refused("push.example", 500);
+            log_unreachable("push.example", &Unreachable);
+        });
+        mimid_telemetry::refusals::reset_test_clock();
+        assert_eq!(
+            Refusal::AgentJmapPushRefused.total() - refused_before,
+            1_001
+        );
+        assert_eq!(
+            Refusal::AgentJmapPushUnreachable.total() - unreachable_before,
+            1_001
+        );
+        let refused: Vec<_> = captured
+            .iter()
+            .filter(|line| line["event"] == "agent_jmap_push_refused")
+            .collect();
+        let unreachable: Vec<_> = captured
+            .iter()
+            .filter(|line| line["event"] == "agent_jmap_push_unreachable")
+            .collect();
+        assert_eq!(refused.len(), 2, "{captured:#?}");
+        assert_eq!(unreachable.len(), 2, "{captured:#?}");
+        for line in &refused {
+            assert_eq!(line["level"], "WARN");
+            assert_eq!(line["fields"]["host"], "push.example");
+        }
+        assert_eq!(refused[0]["fields"]["suppressed"], 0);
+        assert_eq!(refused[1]["fields"]["suppressed"], 999);
+        assert_eq!(unreachable[0]["fields"]["suppressed"], 0);
+        assert_eq!(unreachable[1]["fields"]["suppressed"], 999);
     }
 }
