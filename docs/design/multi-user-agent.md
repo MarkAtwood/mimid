@@ -909,6 +909,226 @@ the table, and there is no clean rate sweep. Treat the rows as
 evidence of where the writer's time goes and of the shape of the
 curve, not as a latency promise.
 
+#### Sharding prototype (bead mimid-vc8m.16)
+
+The design is in §5.3 below; the bead's design field has the longer
+version. A full implementation was not made here: it changes the Agent's
+path handling, user placement and mirroring, the roster, credentials and
+push placement, blob-reference visibility, removal, dump/danger, and
+migration, and a half-sharded daemon is worse than none. What was
+measured is the write-scaling question, with a load-test-only prototype.
+
+**Prototype.** `--shards K` in `tools/loadtest` starts K ordinary
+multi-user `Daemon`s in the same process, each with a disjoint subset of
+the users in its own state directory and its own `mimid.sqlite`. The
+users keep their global ids, so OpenMLS `owner`s are the ones the design
+would use. This gives each shard the production agent/store schema, WAL
+and `WriteGate::of(path)` queue. It is not the designed daemon: each
+shard also has its own `users`, credentials and global tables, its own
+blob directory, and its own listener set; no cross-shard login, shared
+credential, blob-reference or migration path is exercised. It is an
+upper-bound measurement of the write path, not a half-built production
+sharding mode.
+
+The checkout was `d4aaacbe` plus the load-test-only prototype; the
+machine was the 18-logical-CPU, 32 GiB host above, on local NVMe, with
+the same release-build environment as the startup-staggering runs
+(`sccache`, `CARGO_INCREMENTAL=0`,
+`CARGO_TARGET_DIR=/home/mark/Cache/mimid-target-shard-users`). Each
+one-room row is one run; the mixed rows are medians of three
+alternating runs per shard count. The JSON files are under
+`/data/tmp/opencode/`: `one-room-100-shards-K.json`,
+`one-room-300x100-shards-K.json`, and
+`mixed-30-shards-K-rep-R.json` (the mixed tables give the median of
+`R = 1, 2, 3`). Commands:
+
+```sh
+./tools/loadtest/run.sh one-room --users 100 --group-size 100 \
+  --messages 100 --rate 20 --senders 8 --shards K
+./tools/loadtest/run.sh one-room --users 300 --group-size 100 \
+  --messages 100 --rate 20 --senders 16 --shards K
+./tools/loadtest/run.sh mixed-rooms --users 30 --rooms 3 --room-size 10 \
+  --messages 200 --rate 30 --senders 4 --shards K
+```
+
+**One room.** `wait` and `hold` are aggregated over every shard's gate
+(the global `gate-metrics` counters); `B/copy` is the sum of the shard
+database files plus WALs, divided by delivered recipient copies. All
+100 sends reached all 99 recipients (9,900 copies), with no send failure
+and no `SQLITE_BUSY`, in every row.
+
+| N local users | G in room | shards | achieved msg/s | send-to-visible p50 | p99 | gate wait mean / max | gate hold mean / max | B/copy | CPU | peak RSS | wall |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 100 | 100 | 1 | 2.21 | 1,100 ms | 1,432 ms | 106.3 / 351.2 ms | 0.45 / 71.2 ms | 1,432 | 129% | 828 MiB | 87.5 s |
+| 100 | 100 | 4 | 5.49 | 322 ms | 542 ms | 34.3 / 202.2 ms | 0.57 / 119.9 ms | 1,412 | 444% | 557 MiB | 43.5 s |
+| 100 | 100 | 8 | 9.17 | 198 ms | 322 ms | 18.7 / 86.1 ms | 0.55 / 24.4 ms | 1,416 | 982% | 483 MiB | 33.6 s |
+| 100 | 100 | 16 | 4.90 | 279 ms | 457 ms | 4.0 / 87.6 ms | 0.57 / 66.4 ms | 1,395 | 1,272% | 449 MiB | 44.9 s |
+| 100 | 100 | 100 | 4.20 | 334 ms | 553 ms | ~0 / 1.0 ms | 0.47 / 63.7 ms | 2,985 | 1,307% | 465 MiB | 55.6 s |
+| 300 | 100 | 1 | 2.33 | 1,038 ms | 1,499 ms | 113.4 / 369.2 ms | 0.17 / 22.3 ms | 1,476 | 146% | 1,050 MiB | 108.0 s |
+| 300 | 100 | 8 | 8.66 | 238 ms | 375 ms | 22.8 / 101.8 ms | 0.36 / 26.1 ms | 1,443 | 1,007% | 705 MiB | 56.4 s |
+| 300 | 100 | 12 | 6.06 | 287 ms | 441 ms | 14.6 / 75.3 ms | 0.41 / 31.7 ms | 1,427 | 1,303% | 679 MiB | 61.9 s |
+| 300 | 100 | 18 | 4.04 | 366 ms | 573 ms | 4.8 / 80.0 ms | 0.35 / 24.5 ms | 1,468 | 1,262% | 675 MiB | 73.7 s |
+
+**Mixed rooms.** 30 local users, three disjoint rooms of ten, 200
+sends at offered 30 msg/s, 1,800 recipient copies. Medians of the three
+runs:
+
+| shards | achieved msg/s | send-to-visible p50 | p99 | max | gate wait mean / max | gate hold mean / max | B/copy | CPU | peak RSS | wall |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 28.52 | 44.4 ms | 113.2 ms | 129.7 ms | 4.74 / 30.7 ms | 0.14 / 11.5 ms | 1,404 | 157% | 160 MiB | 12.6 s |
+| 3 | 28.90 | 31.0 ms | 67.9 ms | 86.8 ms | 0.90 / 39.9 ms | 0.19 / 26.3 ms | 1,623 | 178% | 145 MiB | 13.0 s |
+| 6 | 29.35 | 28.5 ms | 59.0 ms | 69.5 ms | 0.24 / 26.1 ms | 0.21 / 27.0 ms | 1,602 | 198% | 140 MiB | 14.4 s |
+| 30 | 29.89 | 28.6 ms | 47.8 ms | 70.0 ms | ~0 / 0.04 ms | 0.23 / 27.3 ms | 50,422 | 218% | 144 MiB | 13.9 s |
+
+What the numbers say:
+
+- The one-file writer is a real bound. With 100 users in one room,
+  eight shards raised achieved sends from 2.21 to 9.17 msg/s and cut
+  send-to-visible p50 from 1.10 s to 198 ms; with 300 local users and
+  100 in the room, eight shards raised 2.33 to 8.66 msg/s and cut
+  1.04 s to 238 ms.
+- More files than CPUs' worth of useful parallelism is not better.
+  At 16 and 100 shards the N=100 case used 12.7 and 13.1 CPUs and lost
+  throughput to scheduling, per-file WAL and per-daemon overhead; at
+  18 shards the N=300 case did the same. The mixed case had less work
+  per send and kept improving latency, but its B/copy figure shows
+  the cost of 30 WALs and 30 full auth/state databases in the
+  prototype: 50 KB per copy against about 1.4 KB at one or six
+  shards. The designed daemon would have one shared auth database,
+  not 30, but it would still pay per-shard WAL and page costs.
+- The prototype's B/copy is the target design's worst case, because
+  each simulated shard carries a complete second `users`,
+  credentials and global schema in its own file and its own blob
+  directory. Up to 18 shards it stayed at the single-file 1.4 KB per
+  copy, so the WAL overhead is not the main one-room cost.
+- The runs are single runs on a shared host (three for mixed), not
+  confidence intervals. They are comparable with each other, not
+  with the older absolute rows above; the N=300 single-file row is
+  108 s wall here, not the 648 s of the earlier pre-startup-gate run.
+  The startup gate and host load both moved since then.
+
+The recommendation is that sharding is worth implementing, with the
+shared catalog and per-shard hot tables of §5.3, but not as a partial
+change. The first implementation should pick a conservative shard
+count from the host (8 on this 18-CPU machine is a starting
+measurement, not a constant) and must land the migration and
+cross-shard tests before it is used.
+
+### 5.3 Sharding users across database files
+
+Status: design only (bead mimid-vc8m.16). The prototype above is the
+measurement; nothing in the daemon reads this layout yet. The design
+keeps one daemon, one login surface, one user directory and one blob
+directory, while giving independent users' hot writes separate
+writers.
+
+**Layout and activation.** A top-level `shards = N` (INVENTED, NOT FROM
+SPEC) defaults to 1, which is exactly today's `<state_dir>/mimid.sqlite`
+and the only mode the existing tests use. It is meaningful only for
+the users-table mode (no `user_uri`/`token_file`). For N>1:
+
+```
+<state_dir>/
+  lock                       # the one ownership lock
+  agent-token
+  mimid.sqlite               # shared catalog: users, auth, global state
+  blobs/                     # one content-addressed store
+  shards/0000/mimid.sqlite
+  shards/0001/mimid.sqlite
+  ...
+```
+
+The root lock covers every shard; shard files have no second
+ownership lock, and each has its own WAL and `WriteGate::of(path)`.
+Shard files keep the current agent/store/OpenMLS schema versions
+(5/16). The root has a `shard_layout` row and agent/store version
+markers above what an old binary reads, so an old binary refuses it
+rather than opening the shared catalog as user state. A
+`users.shard INTEGER NOT NULL DEFAULT 0` records stable placement; a
+new user goes to the least populated shard (ties lowest). Placement is
+explicit, not hashed, so it can be inspected and packed later.
+
+**Shared tables** (root): `users` (the authoritative live token,
+SCRAM salt, disabled/operator flags and `shard`), `credentials`,
+`operator_token`, `credential_secrets`, `push_subscriptions`,
+`push_keys`, `push_server_keys`, `edits`, `schema_version`, and the
+layout/migration bookkeeping. Keeping credentials whole leaves
+`Logins` and its fake-salt behaviour unchanged; credential writes are
+not on the sync/send path. Push stays with auth because it is
+low-volume, tied to credential lifetime, and needs one process VAPID
+key. `blob_refs` is not shared (§Blob refs below).
+
+**Per-shard tables:** OpenMLS's owner-keyed tables; `agent_state`,
+`journal`, `outbox`, `peer_observation`, `pending_invite`,
+`awaiting_tree`, `consumed_welcome`, `held_message`; the store's
+`meta`, `rooms`, `people`, `clients`, `messages`, `bans`,
+`read_positions`, `pending_attachments`, `tombstones`, `self_state`,
+`self_state_watermark`, `catalogue_*`; `blob_refs`; and the file's
+`schema_version`. Each row keeps its global user id, so
+`UserId::mls_owner` is unchanged. A local `users` mirror holds only the
+users assigned to that shard, with their root ids, so the existing
+foreign keys and `Agent::open_for` keep working; the root is
+authoritative and the mirror is rebuilt from it, never used for a
+login.
+
+**Opening and routing.** `AgentConfig` gains an optional database
+path; `StateDir` keeps the root directory for the lock and private-mode
+checks but opens the shard file. `Daemon::start` reads `users` and
+`shard` from the root and opens each user's agent at
+`shards/<shard>/mimid.sqlite`; `Store::open_database` follows the
+agent. A login still returns one `Login::tenant`, and the existing
+per-user HTTP/IRC routers still select that user's one store. No store
+transaction spans files.
+
+**Cross-user operations.** Add writes the root row and its shard
+choice first, mirrors the row into that shard, then opens the agent
+and makes identity/KeyPackages/password, extending today's
+non-transactional, resumable enrolment. Disable/enable/password/
+operator write the root; enable refreshes the mirror before opening
+the user, and a mirror is never an authorization source. Remove
+leaves rooms through the user's shard, deletes the shard rows, then
+the root credentials/push and user row; a crash between leaves a
+disabled user that a rerun finishes. `dump`, `danger`, `users list`
+and usage resolve a name through the root and read the named shard;
+`danger sql` acts on the root unless `--user` selects a shard.
+
+**Blob references and deletion.** `blob_refs` stays in the user's
+shard and commits with the records that name it. The daemon adds a
+shared in-memory `BlobRefIndex`, keyed by global user id and rebuilt
+from every shard at start. Each save publishes `old ∪ new` before its
+shard commit (so additions are visible), commits records and refs
+together, then publishes `new` (so removals become visible only
+after the commit); a failed save restores `old`. A delete reads its
+own current refs, the index and the process-wide held blobs. The
+existing `BlobLock`, upload records, `Held` and `stored_by`/mtime
+checks remain. Offline tools (`users remove`, `users list`, `dump`)
+enumerate `blob_refs` in every shard instead; removal keeps today's
+conservative age rule while other users run. The required test is
+that an attachment named on two shards survives deletion on one and
+disappears only after the last reference goes.
+
+**Migration and compatibility.** With `shards = 1`, an existing
+single-file agent needs nothing. With `shards > 1` and a legacy
+single-file database, start refuses and names an offline
+`mimid-agent <config> shards migrate`; there is no silent split. The
+command takes `StateLock::acquire` and uses a resumable manifest: assign
+`users.shard`; create each shard's schema and users mirror; copy
+per-user rows by `user_id`, OpenMLS rows by `owner`, and the user's
+`blob_refs`; verify per-user/per-table counts; then, after every shard
+is copied, cut over by removing the per-user rows from the root and
+writing the old-binary-refusing markers. The root is authoritative
+until cutover and the shards after it, so a failure before cutover can
+be discarded and one after it resumed; no transaction spans files.
+The operator backs up the state directory first. Changing N or moving
+a user later uses the same offline copy/verify/cutover mechanism;
+there is no online rebalance.
+
+**Required before this is built:** the single-file suite unchanged,
+a sharded tenant canary, a held gate on shard A not blocking a save on
+shard B, cross-shard add/disable/enable/password/operator/removal and
+credentials/push, the blob cases above, and a populated-single-file
+migration test. The load-test prototype's numbers are the case for
+doing that work, not evidence that it is done.
 ## 6. Enrolment
 
 `mimid-agent <config> users add <name>`:

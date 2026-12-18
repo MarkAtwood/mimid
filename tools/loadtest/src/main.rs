@@ -106,6 +106,7 @@ struct Opt {
     storm_users: Option<usize>,
     key_packages: u32,
     sync_ms: u64,
+    shards: usize,
     work_dir: Option<PathBuf>,
     out: Option<PathBuf>,
     keep: bool,
@@ -128,6 +129,7 @@ impl Opt {
             storm_users: None,
             key_packages: 3,
             sync_ms: 100,
+            shards: 1,
             work_dir: None,
             out: None,
             keep: false,
@@ -170,6 +172,7 @@ impl Opt {
                     "storm-users" => opt.storm_users = Some(number("storm-users")?),
                     "key-packages" => opt.key_packages = number("key-packages")? as u32,
                     "sync-ms" => opt.sync_ms = number("sync-ms")? as u64,
+                    "shards" => opt.shards = number("shards")?,
                     "work-dir" => opt.work_dir = Some(PathBuf::from(value)),
                     "out" => opt.out = Some(PathBuf::from(value)),
                     "label" => opt.label = Some(value),
@@ -220,6 +223,10 @@ impl Opt {
 
     fn backlog(&self) -> usize {
         self.backlog.unwrap_or(200)
+    }
+
+    fn shards(&self) -> usize {
+        self.shards.max(1)
     }
 
     fn commits(&self) -> usize {
@@ -334,6 +341,9 @@ async fn run(opt: Opt) -> Result<Value> {
     if users == 0 {
         bail!("--users must be at least 1");
     }
+    if opt.shards() > users {
+        bail!("--shards cannot exceed --users");
+    }
     let uris: Vec<String> = (0..users).map(|i| user_uri(&format!("load-{i}"))).collect();
     let loadgen_uri = user_uri("loadgen");
     let mut server_users = uris.clone();
@@ -341,8 +351,7 @@ async fn run(opt: Opt) -> Result<Value> {
     let server_dir = work.path.join("hub");
     std::fs::create_dir_all(&server_dir)?;
     let server = Server::start(&server_dir, &server_users).await?;
-    let agent_state = work.path.join("agent");
-    enrol(&agent_state, &uris, &server.tokens[..users]).await?;
+    let layout = Layout::make(&work, &server, &opt, &uris).await?;
     let loadgen_state = work.path.join("loadgen");
     let loadgen = start_single(
         &loadgen_state,
@@ -354,33 +363,11 @@ async fn run(opt: Opt) -> Result<Value> {
     .await?;
 
     let outcome = match opt.scenario.as_str() {
-        "one-room" => one_room(&opt, &work, &server, &uris, &agent_state).await?,
-        "mixed-rooms" => mixed_rooms(&opt, &work, &server, &uris, &agent_state).await?,
-        "commit-storm" => commit_storm(&opt, &work, &server, &uris, &agent_state).await?,
-        "cold-start" => {
-            cold_start(
-                &opt,
-                &work,
-                &server,
-                &uris,
-                &agent_state,
-                &loadgen,
-                &loadgen_uri,
-            )
-            .await?
-        }
-        "catch-up" => {
-            catch_up(
-                &opt,
-                &work,
-                &server,
-                &uris,
-                &agent_state,
-                &loadgen,
-                &loadgen_uri,
-            )
-            .await?
-        }
+        "one-room" => one_room(&opt, &work, &uris, &layout).await?,
+        "mixed-rooms" => mixed_rooms(&opt, &work, &uris, &layout).await?,
+        "commit-storm" => commit_storm(&opt, &work, &uris, &layout).await?,
+        "cold-start" => cold_start(&opt, &work, &uris, &layout, &loadgen, &loadgen_uri).await?,
+        "catch-up" => catch_up(&opt, &work, &uris, &layout, &loadgen, &loadgen_uri).await?,
         other => bail!("unknown scenario {other}"),
     };
 
@@ -402,6 +389,12 @@ async fn run(opt: Opt) -> Result<Value> {
         "storm_users": opt.storm_users(),
         "key_packages": opt.key_packages,
         "sync_ms": opt.sync_ms,
+        "shards": opt.shards(),
+    });
+    result["storage_layout"] = json!(if opt.shards() == 1 {
+        "single-file"
+    } else {
+        "prototype: one daemon per shard, each with a disjoint users table"
     });
     result["machine"] = json!({
         "logical_cpus": std::thread::available_parallelism().map_or(0, |n| n.get()),
@@ -560,30 +553,33 @@ fn single_config(
     ))?)
 }
 
-/// Makes the users' rows, as `mimid-agent users add` does: the first
-/// makes the database, the rest are added beside it.
-async fn enrol(state: &Path, uris: &[String], tokens: &[String]) -> Result<()> {
+/// Makes the users' rows, as `mimid-agent users add` does, with their
+/// global ids: the prototype gives every shard one authoritative id
+/// space, as the design's root directory does. The first makes the
+/// database, the rest are added beside it.
+async fn enrol(state: &Path, uris: &[String], tokens: &[String], ids: &[i64]) -> Result<()> {
     let path = state.join(mimid_agent::DATABASE_FILE);
+    mimid_agent_core::create_database_file(&path)?;
     let gate = WriteGate::of(&path);
-    for (i, (uri, token)) in uris.iter().zip(tokens).enumerate() {
-        let turn = gate.turn().await;
-        if i == 0 {
-            mimid_agent_core::users::single_user_at(&path, uri, token)?;
-        } else {
-            let connection = rusqlite::Connection::open(&path)?;
-            mimid_agent_core::users::add(&connection, uri, token)?;
-        }
-        drop(turn);
+    let turn = gate.turn().await;
+    let connection = rusqlite::Connection::open(&path)?;
+    connection.execute_batch(mimid_agent_core::users::SCHEMA)?;
+    for ((uri, token), id) in uris.iter().zip(tokens).zip(ids) {
+        let name = uri.rsplit('/').next().unwrap_or(uri);
+        connection.execute(
+            "INSERT INTO users (id, name, user_uri, live_token, scram_salt, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+            rusqlite::params![id, name, uri, token, &[0u8; 16][..]],
+        )?;
     }
+    drop(turn);
     Ok(())
 }
 
 struct Running {
     stores: Vec<Arc<Store>>,
-    #[allow(dead_code)]
-    addr: std::net::SocketAddr,
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<std::io::Result<()>>>,
+    stop: Vec<oneshot::Sender<()>>,
+    tasks: Vec<JoinHandle<std::io::Result<()>>>,
 }
 
 impl Running {
@@ -592,43 +588,110 @@ impl Running {
     }
 
     async fn stop(mut self) -> Result<()> {
-        if let Some(stop) = self.stop.take() {
+        for stop in self.stop.drain(..) {
             let _ = stop.send(());
         }
-        if let Some(task) = self.task.take() {
+        for task in self.tasks.drain(..) {
             task.await??;
         }
         Ok(())
     }
 }
 
-/// Starts the daemon in the background and serves it. The stores are
-/// ordered by `uris`.
-async fn start_multi(config: &Config, uris: &[String]) -> Result<Running> {
-    let daemon = Daemon::start(config).await?;
-    let addr = daemon
-        .local_addr()
-        .context("the load test needs the daemon's loopback listener")?;
-    let mut stores = Vec::with_capacity(uris.len());
-    for uri in uris {
-        let store = daemon
-            .store_of(uri)
-            .with_context(|| format!("{uri} did not start"))?;
-        stores.push(Arc::clone(store));
+/// One simulated shard: a state directory with its own users table and
+/// `mimid.sqlite`, opened by an existing multi-user `Daemon`.
+///
+/// This is a measurement prototype, not the production sharding design:
+/// it uses one daemon per shard and therefore also duplicates the
+/// shared auth/global tables. The hot state writers, WALs and write
+/// gates are one per shard exactly as the design proposes.
+struct Shard {
+    state: PathBuf,
+    config: Config,
+    uris: Vec<String>,
+}
+
+/// The daemon(s) under test. One shard is the production single-file
+/// layout at the path earlier runs used; several are the prototype.
+struct Layout {
+    shards: Vec<Shard>,
+}
+
+impl Layout {
+    /// Enrols the users, round-robin over `opt.shards()` disjoint state
+    /// directories, and builds each shard's daemon configuration.
+    async fn make(work: &WorkDir, server: &Server, opt: &Opt, uris: &[String]) -> Result<Self> {
+        let count = opt.shards();
+        let mut shards = Vec::with_capacity(count);
+        for shard in 0..count {
+            let state = if count == 1 {
+                work.path.join("agent")
+            } else {
+                work.path.join("agent-shards").join(format!("{shard:04}"))
+            };
+            private_dir(&state)?;
+            let indices: Vec<usize> = (shard..uris.len()).step_by(count).collect();
+            let shard_uris: Vec<String> = indices.iter().map(|&i| uris[i].clone()).collect();
+            let tokens: Vec<String> = indices.iter().map(|&i| server.tokens[i].clone()).collect();
+            let ids: Vec<i64> = indices.iter().map(|&i| i as i64 + 1).collect();
+            enrol(&state, &shard_uris, &tokens, &ids).await?;
+            let config = table_config(server, &state, opt)?;
+            shards.push(Shard {
+                state,
+                config,
+                uris: shard_uris,
+            });
+        }
+        Ok(Self { shards })
     }
-    if !daemon.not_started().is_empty() {
-        bail!("users did not start: {:?}", daemon.not_started());
+
+    /// Starts every shard and returns the stores ordered by `uris`.
+    async fn start(&self, uris: &[String]) -> Result<Running> {
+        let mut running = Running {
+            stores: Vec::new(),
+            stop: Vec::new(),
+            tasks: Vec::new(),
+        };
+        let mut by_uri: BTreeMap<String, Arc<Store>> = BTreeMap::new();
+        for shard in &self.shards {
+            let daemon = Daemon::start(&shard.config).await?;
+            if !daemon.not_started().is_empty() {
+                bail!("users did not start: {:?}", daemon.not_started());
+            }
+            for uri in &shard.uris {
+                let store = daemon
+                    .store_of(uri)
+                    .with_context(|| format!("{uri} did not start"))?;
+                by_uri.insert(uri.clone(), Arc::clone(store));
+            }
+            let (stop, stopped) = oneshot::channel();
+            running.tasks.push(tokio::spawn(daemon.serve(async move {
+                let _ = stopped.await;
+            })));
+            running.stop.push(stop);
+        }
+        for uri in uris {
+            let store = by_uri
+                .remove(uri)
+                .with_context(|| format!("{uri} has no store"))?;
+            running.stores.push(store);
+        }
+        Ok(running)
     }
-    let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(daemon.serve(async move {
-        let _ = stopped.await;
-    }));
-    Ok(Running {
-        stores,
-        addr,
-        stop: Some(stop),
-        task: Some(task),
-    })
+
+    fn state_paths(&self) -> Vec<PathBuf> {
+        self.shards
+            .iter()
+            .map(|shard| shard.state.clone())
+            .collect()
+    }
+
+    fn database_paths(&self) -> Vec<PathBuf> {
+        self.state_paths()
+            .into_iter()
+            .map(|state| state.join(mimid_agent::DATABASE_FILE))
+            .collect()
+    }
 }
 
 async fn start_single(
@@ -640,7 +703,7 @@ async fn start_single(
 ) -> Result<Running> {
     let config = single_config(server, state, uri, token, opt)?;
     let daemon = Daemon::start(&config).await?;
-    let addr = daemon
+    let _addr = daemon
         .local_addr()
         .context("the load test needs the load generator's listener")?;
     let stores = vec![Arc::clone(daemon.store())];
@@ -650,9 +713,8 @@ async fn start_single(
     }));
     Ok(Running {
         stores,
-        addr,
-        stop: Some(stop),
-        task: Some(task),
+        stop: vec![stop],
+        tasks: vec![task],
     })
 }
 
@@ -1189,15 +1251,14 @@ struct DbSnapshot {
     page_bytes: u64,
 }
 
-fn db_snapshot(state: &Path) -> DbSnapshot {
-    let path = state.join(mimid_agent::DATABASE_FILE);
+fn db_snapshot_file(path: &Path) -> DbSnapshot {
     let size = |suffix: &str| {
         std::fs::metadata(format!("{}{suffix}", path.display()))
             .map(|metadata| metadata.len())
             .unwrap_or(0)
     };
     let page_bytes = rusqlite::Connection::open_with_flags(
-        &path,
+        path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()
@@ -1216,6 +1277,21 @@ fn db_snapshot(state: &Path) -> DbSnapshot {
         wal_bytes: size("-wal"),
         page_bytes,
     }
+}
+
+fn db_snapshot_all(paths: &[PathBuf]) -> DbSnapshot {
+    let mut all = DbSnapshot {
+        file_bytes: 0,
+        wal_bytes: 0,
+        page_bytes: 0,
+    };
+    for path in paths {
+        let one = db_snapshot_file(path);
+        all.file_bytes = all.file_bytes.saturating_add(one.file_bytes);
+        all.wal_bytes = all.wal_bytes.saturating_add(one.wal_bytes);
+        all.page_bytes = all.page_bytes.saturating_add(one.page_bytes);
+    }
+    all
 }
 
 fn db_json(before: DbSnapshot, after: DbSnapshot, copies: u64) -> Value {
@@ -1238,13 +1314,13 @@ fn db_json(before: DbSnapshot, after: DbSnapshot, copies: u64) -> Value {
 /// OpenMLS's group-scoped blobs, by owner and group, with a per-group
 /// summary. Key packages, signature keys and PSKs are user-scoped and
 /// not in this number.
-fn openmls_state(state: &Path) -> Value {
+fn openmls_groups(state: &Path, groups: &mut BTreeMap<(String, String), u64>) {
     let path = state.join(mimid_agent::DATABASE_FILE);
     let Ok(connection) = rusqlite::Connection::open_with_flags(
         &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
-        return Value::Null;
+        return;
     };
     let tables = [
         ("openmls_group_data", "group_data"),
@@ -1254,7 +1330,6 @@ fn openmls_state(state: &Path) -> Value {
         ("openmls_vc_emulation_bindings", "bindings"),
         ("openmls_vc_operation_trees", "operation_tree"),
     ];
-    let mut groups: BTreeMap<(String, String), u64> = BTreeMap::new();
     for (table, column) in tables {
         let exists: bool = connection
             .query_row(
@@ -1294,6 +1369,13 @@ fn openmls_state(state: &Path) -> Value {
                 .collect::<String>();
             *groups.entry((owner, group)).or_default() += bytes;
         }
+    }
+}
+
+fn openmls_state(states: &[PathBuf]) -> Value {
+    let mut groups: BTreeMap<(String, String), u64> = BTreeMap::new();
+    for state in states {
+        openmls_groups(state, &mut groups);
     }
     let mut per_group: Vec<u64> = groups.values().copied().collect();
     per_group.sort_unstable();
@@ -1464,23 +1546,25 @@ struct Phase {
     instruments: Value,
 }
 
-fn phase_before(state: &Path) -> Phase {
+fn phase_before(layout: &Layout) -> Phase {
     reset_measurements();
+    let paths = layout.database_paths();
     Phase {
         proc: proc_snapshot(),
-        db: db_snapshot(state),
+        db: db_snapshot_all(&paths),
         gate: gate_before(),
-        gate_commits: WriteGate::of(&state.join(mimid_agent::DATABASE_FILE)).commits(),
+        gate_commits: paths.iter().map(|path| WriteGate::of(path).commits()).sum(),
         busy: write_gate::busy_waits(),
         instruments: instruments_json(),
     }
 }
 
-fn phase_after(state: &Path, before: &Phase, copies: u64) -> Value {
+fn phase_after(layout: &Layout, before: &Phase, copies: u64) -> Value {
     let proc = proc_snapshot();
-    let db = db_snapshot(state);
+    let paths = layout.database_paths();
+    let db = db_snapshot_all(&paths);
     let gate = write_gate::metrics();
-    let gate_commits = WriteGate::of(&state.join(mimid_agent::DATABASE_FILE)).commits();
+    let gate_commits: u64 = paths.iter().map(|path| WriteGate::of(path).commits()).sum();
     json!({
         "process": proc_json(before.proc, proc),
         "storage": db_json(before.db, db, copies),
@@ -1494,22 +1578,15 @@ fn phase_after(state: &Path, before: &Phase, copies: u64) -> Value {
             "after": instruments_json(),
             "note": "counts are 1-minute window counts, not phase deltas; p50/p99 are the window's at the end",
         },
-        "openmls_state": openmls_state(state),
+        "openmls_state": openmls_state(&layout.state_paths()),
     })
 }
 
-async fn one_room(
-    opt: &Opt,
-    work: &WorkDir,
-    server: &Server,
-    uris: &[String],
-    state: &Path,
-) -> Result<Value> {
+async fn one_room(opt: &Opt, work: &WorkDir, uris: &[String], layout: &Layout) -> Result<Value> {
     let users = opt.users();
     let group = opt.group_size().min(users);
     let members: Vec<usize> = (0..group).collect();
-    let config = table_config(server, state, opt)?;
-    let running = start_multi(&config, uris).await?;
+    let running = layout.start(uris).await?;
     let rooms = make_rooms(&running.stores, uris, std::slice::from_ref(&members), "one").await?;
     let keys = room_keys(&running.stores, &rooms)?;
     let plan = plan(&rooms, opt.senders(), opt.messages(), users);
@@ -1528,7 +1605,7 @@ async fn one_room(
         &expected,
     );
     barrier.wait().await;
-    let before = phase_before(state);
+    let before = phase_before(layout);
     let stats = send_plan(
         &board,
         &plan,
@@ -1544,7 +1621,7 @@ async fn one_room(
         observed.push(observer.await?);
     }
     let phase = phase_after(
-        state,
+        layout,
         &before,
         stats.sent as u64 * group.saturating_sub(1) as u64,
     );
@@ -1564,13 +1641,7 @@ async fn one_room(
     Ok(result)
 }
 
-async fn mixed_rooms(
-    opt: &Opt,
-    work: &WorkDir,
-    server: &Server,
-    uris: &[String],
-    state: &Path,
-) -> Result<Value> {
+async fn mixed_rooms(opt: &Opt, work: &WorkDir, uris: &[String], layout: &Layout) -> Result<Value> {
     let users = opt.users();
     let rooms_count = opt.rooms().max(1);
     let room_size = opt.room_size().min(users).max(1);
@@ -1585,8 +1656,7 @@ async fn mixed_rooms(
         }
         members.push(room_members);
     }
-    let config = table_config(server, state, opt)?;
-    let running = start_multi(&config, uris).await?;
+    let running = layout.start(uris).await?;
     let rooms = make_rooms(&running.stores, uris, &members, "mixed").await?;
     let keys = room_keys(&running.stores, &rooms)?;
     let plan = plan(&rooms, opt.senders(), opt.messages(), users);
@@ -1611,7 +1681,7 @@ async fn mixed_rooms(
         &expected,
     );
     barrier.wait().await;
-    let before = phase_before(state);
+    let before = phase_before(layout);
     let stats = send_plan(
         &board,
         &plan,
@@ -1632,7 +1702,7 @@ async fn mixed_rooms(
         .filter(|item| item.sender < running.stores.len())
         .map(|item| rooms[item.room].members.len().saturating_sub(1) as u64)
         .sum();
-    let phase = phase_after(state, &before, copies);
+    let phase = phase_after(layout, &before, copies);
     let result = json!({
         "scenario_detail": {
             "users": users,
@@ -1652,16 +1722,14 @@ async fn mixed_rooms(
 async fn commit_storm(
     opt: &Opt,
     work: &WorkDir,
-    server: &Server,
     uris: &[String],
-    state: &Path,
+    layout: &Layout,
 ) -> Result<Value> {
     let users = opt.users();
     let group = opt.group_size().min(users);
     let members: Vec<usize> = (0..group).collect();
     let storm_users = opt.storm_users().min(group).max(1);
-    let config = table_config(server, state, opt)?;
-    let running = start_multi(&config, uris).await?;
+    let running = layout.start(uris).await?;
     let rooms = make_rooms(
         &running.stores,
         uris,
@@ -1670,7 +1738,7 @@ async fn commit_storm(
     )
     .await?;
     let room = rooms[0].clone();
-    let before = phase_before(state);
+    let before = phase_before(layout);
     let mut operation_us = Vec::new();
     let mut failures = Vec::new();
     let mut failed = 0usize;
@@ -1754,7 +1822,7 @@ async fn commit_storm(
         )
         .await;
     }
-    let phase = phase_after(state, &before, 0);
+    let phase = phase_after(layout, &before, 0);
     operation_us.sort_unstable();
     let result = json!({
         "scenario_detail": {
@@ -1809,15 +1877,13 @@ async fn send_backlog(
 async fn cold_start(
     opt: &Opt,
     work: &WorkDir,
-    server: &Server,
     uris: &[String],
-    state: &Path,
+    layout: &Layout,
     loadgen: &Running,
     loadgen_uri: &str,
 ) -> Result<Value> {
     let users = opt.users();
-    let config = table_config(server, state, opt)?;
-    let running = start_multi(&config, uris).await?;
+    let running = layout.start(uris).await?;
     // One room on the load generator's agent, which the N users join.
     let loadgen_store = loadgen.store(0);
     let key = loadgen_store.new_key();
@@ -1867,10 +1933,10 @@ async fn cold_start(
     }
     backlog_board.done.send_replace(true);
 
-    let before = phase_before(state);
+    let before = phase_before(layout);
     let restart = Instant::now();
     let restart_us = backlog_board.epoch.elapsed().as_micros() as u64;
-    let restarted = start_multi(&config, uris).await?;
+    let restarted = layout.start(uris).await?;
     let start_returned = Instant::now();
     let expected: Arc<Vec<AtomicUsize>> =
         Arc::new((0..users).map(|_| AtomicUsize::new(sent)).collect());
@@ -1896,7 +1962,7 @@ async fn cold_start(
         .max()
         .unwrap_or(0);
     let all_caught_up = backlog_board.epoch + Duration::from_micros(last_finished_us);
-    let phase = phase_after(state, &before, sent as u64 * users as u64);
+    let phase = phase_after(layout, &before, sent as u64 * users as u64);
     let per_user: Vec<Value> = observed
         .iter()
         .map(|observation| {
@@ -1948,9 +2014,8 @@ async fn cold_start(
 async fn catch_up(
     opt: &Opt,
     work: &WorkDir,
-    server: &Server,
     uris: &[String],
-    state: &Path,
+    layout: &Layout,
     loadgen: &Running,
     loadgen_uri: &str,
 ) -> Result<Value> {
@@ -1963,11 +2028,10 @@ async fn catch_up(
     }
     let target = 0usize;
     let others: Vec<usize> = (1..users).collect();
-    let config = table_config(server, state, opt)?;
     if std::env::var_os("LOADTEST_DEBUG").is_some() {
         eprintln!("catch: starting the N-user daemon");
     }
-    let running = start_multi(&config, uris).await?;
+    let running = layout.start(uris).await?;
     // The shared room: every local user.
     if std::env::var_os("LOADTEST_DEBUG").is_some() {
         eprintln!("catch: making shared room");
@@ -2036,9 +2100,9 @@ async fn catch_up(
     if std::env::var_os("LOADTEST_DEBUG").is_some() {
         eprintln!("catch: backlog sent; restarting");
     }
-    let before = phase_before(state);
+    let before = phase_before(layout);
     let restart = Instant::now();
-    let restarted = start_multi(&config, uris).await?;
+    let restarted = layout.start(uris).await?;
     if std::env::var_os("LOADTEST_DEBUG").is_some() {
         eprintln!("catch: restarted");
     }
@@ -2144,7 +2208,7 @@ async fn catch_up(
             .as_micros(),
     )
     .unwrap_or(u64::MAX);
-    let phase = phase_after(state, &before, 0);
+    let phase = phase_after(layout, &before, 0);
     let during_catch_up: Vec<Sample> = observed_shared
         .iter()
         .flat_map(|observation| observation.samples.iter().copied())

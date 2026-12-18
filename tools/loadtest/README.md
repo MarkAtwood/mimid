@@ -128,6 +128,16 @@ forever, and `LOADTEST_DEBUG=1` shows which wait is outstanding.
   local users are not in that room), then sends from every other user
   in the shared room. It is not a one-user-at-a-time disable/enable of
   a running daemon; a restart is what creates the backlog.
+- `--shards N` is a prototype for bead mimid-vc8m.16, not a daemon
+  feature. It starts N ordinary multi-user daemons, each over a
+  disjoint subset of the users in its own state directory, and merges
+  their stores. The per-shard agent/store writes, WALs and write gates
+  are therefore the ones a sharded daemon would use. It also
+  duplicates the shared auth/global tables and gives each shard its
+  own blob directory, so it does not exercise cross-shard logins,
+  shared credentials, shared blob references, migration, or the
+  single-daemon roster. Read it as an upper-bound write-scaling
+  measurement, not as the design being complete.
 
 ## Recorded runs
 
