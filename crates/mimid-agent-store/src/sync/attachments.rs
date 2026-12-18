@@ -32,7 +32,7 @@
 use std::collections::BTreeMap;
 
 use mimi_content::ExternalPart;
-use mimid_agent_core::{CallSignal, Event, ReceivedMessage};
+use mimid_agent_core::{CallSignal, Event, ReceivedMessage, with_causes};
 
 use super::{SyncReport, now_ms};
 use crate::blobs::{hex, is_media_type};
@@ -217,14 +217,14 @@ impl Store {
         };
         let plaintext = self.provider().fetch_part(room, part).await.map_err(|e| {
             (
-                e.to_string(),
+                with_causes(&e),
                 crate::retry::may_pass(&e),
                 crate::retry::retry_after(&e),
             )
         })?;
         let (info, held) = crate::store::offload(move || blobs.put_held(&plaintext))
             .await
-            .map_err(|e| (e.to_string(), true, None))?;
+            .map_err(|e| (with_causes(&e), true, None))?;
         self.fetched
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

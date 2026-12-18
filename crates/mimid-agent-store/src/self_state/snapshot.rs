@@ -91,7 +91,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mimid_agent_core::self_room::SELF_STATE_PAD_BUCKET;
-use mimid_agent_core::{Agent, AgentError};
+use mimid_agent_core::{Agent, AgentError, with_causes};
 use serde::{Deserialize, Serialize};
 
 use super::codec::{MAX_OPS_PER_MESSAGE, SelfState, Snapshot, VersionedEntry};
@@ -487,9 +487,10 @@ impl Store {
                     self.state().self_room_watch.leaves.remove(room);
                 }
                 Ok(false) => {}
-                Err(error) => report
-                    .problems
-                    .push(format!("leaving the other self room: {error}")),
+                Err(error) => report.problems.push(format!(
+                    "leaving the other self room: {}",
+                    with_causes(&error)
+                )),
             }
         }
     }
@@ -516,9 +517,10 @@ impl Store {
                     "switched back on after missing self-state messages; asked for a snapshot"
                 );
             }
-            Err(error) => report
-                .problems
-                .push(format!("asking the other devices for a snapshot: {error}")),
+            Err(error) => report.problems.push(format!(
+                "asking the other devices for a snapshot: {}",
+                with_causes(&error)
+            )),
         }
     }
 
@@ -547,9 +549,10 @@ impl Store {
             let content = match super::queue::self_state_content(agent.user(), room, body) {
                 Ok(content) => content,
                 Err(error) => {
-                    report
-                        .problems
-                        .push(format!("sending a snapshot to the self room: {error}"));
+                    report.problems.push(format!(
+                        "sending a snapshot to the self room: {}",
+                        with_causes(&error)
+                    ));
                     return false;
                 }
             };
@@ -560,9 +563,10 @@ impl Store {
                     return false;
                 }
                 Err(error) => {
-                    report
-                        .problems
-                        .push(format!("sending a snapshot to the self room: {error}"));
+                    report.problems.push(format!(
+                        "sending a snapshot to the self room: {}",
+                        with_causes(&error)
+                    ));
                     return false;
                 }
             }

@@ -25,6 +25,7 @@
 //! - The marker is a message's time, so a marker set between two
 //!   messages comes back as the earlier one's time.
 
+use mimid_agent_core::with_causes;
 use mimid_agent_store::history::{Direction, Point};
 use mimid_agent_store::record::Key;
 
@@ -140,7 +141,10 @@ impl Session {
             self.markread_fail(
                 "INTERNAL_ERROR",
                 &[&target],
-                &format!("The read timestamp could not be set: {error}"),
+                &format!(
+                    "The read timestamp could not be set: {}",
+                    with_causes(&error)
+                ),
             );
             return;
         }

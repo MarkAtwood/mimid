@@ -29,8 +29,8 @@ use mimi_mls::{Identity, Store};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::AgentError;
 use crate::users::UserId;
+use crate::{AgentError, with_causes};
 
 /// Every group in the database at `path`, as JSON.
 ///
@@ -59,10 +59,10 @@ pub fn describe_groups(path: &Path, user: Option<&str>) -> Result<Value, AgentEr
             connection.busy_timeout(crate::state::BUSY_TIMEOUT)?;
             Ok(connection)
         })
-        .map_err(|error| error.to_string())
+        .map_err(|error| with_causes(&error))
         .and_then(|connection| {
             Store::from_connection_for(connection, user.mls_owner())
-                .map_err(|error| error.to_string())
+                .map_err(|error| with_causes(&error))
         })
         .map_err(|error| AgentError::State {
             path: path.to_owned(),
@@ -72,7 +72,10 @@ pub fn describe_groups(path: &Path, user: Option<&str>) -> Result<Value, AgentEr
     let identity =
         Identity::load(user_uri.as_bytes(), &key, store).map_err(|error| AgentError::State {
             path: path.to_owned(),
-            detail: format!("the identity the agent_state row names could not be loaded: {error}"),
+            detail: format!(
+                "the identity the agent_state row names could not be loaded: {}",
+                with_causes(&error)
+            ),
             source: None,
         })?;
     let mut groups = Vec::new();
@@ -102,7 +105,7 @@ pub fn describe_groups(path: &Path, user: Option<&str>) -> Result<Value, AgentEr
             Err(error) => json!({
                 "groupId": group_id_hex,
                 "room": room,
-                "error": error.to_string(),
+                "error": with_causes(&error),
             }),
         };
         groups.push(value);

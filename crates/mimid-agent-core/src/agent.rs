@@ -41,7 +41,6 @@ use mimi_room_policy::{
 };
 use mimid_telemetry::refusals::Refusal;
 
-use crate::AgentError;
 use crate::binding::{LeafCache, RoomLeaves, SenderBinding, leaf_binding};
 use crate::call_signal::CallSignal;
 use crate::didwebvh::{DidWebvhConfig, Pin, RoomClient, check_pin, required_capabilities};
@@ -58,6 +57,7 @@ use crate::provider::{
 use crate::state::{Held, HeldOctets, Room, RoomStatus, State, StateDir};
 use crate::uri::{normalized_uri, user_uri_domain};
 use crate::write_gate;
+use crate::{AgentError, with_causes};
 use mimi_protocol::components::apply_commit_op;
 use tracing::Instrument;
 
@@ -1121,7 +1121,7 @@ pub enum Event {
     Problem {
         /// The room, when known.
         room: Option<String>,
-        /// What went wrong.
+        /// What went wrong, with any causes beneath it.
         description: String,
     },
 }
@@ -1761,7 +1761,7 @@ impl Agent {
                 ),
                 Err(e) => self.deliver(vec![Event::Problem {
                     room: Some(uri.clone()),
-                    description: format!("cannot reload the MLS group: {e}"),
+                    description: format!("cannot reload the MLS group: {}", with_causes(&e)),
                 }]),
             }
         }
@@ -2018,7 +2018,7 @@ impl Agent {
                 self.transaction(|agent| agent.drop_invite(number)).await?;
                 return Ok(Declined::Kept {
                     room: chat_room,
-                    why: NotSent::Unusable(error.to_string()),
+                    why: NotSent::Unusable(with_causes(&error)),
                 });
             }
             Err(error) => return Err(error),
@@ -2054,7 +2054,7 @@ impl Agent {
                 .await?;
                 return Ok(Declined::Kept {
                     room: Some(room),
-                    why: NotSent::Refused(error.to_string()),
+                    why: NotSent::Refused(with_causes(&error)),
                 });
             }
         };
@@ -2145,7 +2145,7 @@ impl Agent {
         self.finish_leaving(&room);
         DeclinedAfterJoin::Done(Declined::Kept {
             room: Some(room),
-            why: NotSent::Refused(error.to_string()),
+            why: NotSent::Refused(with_causes(&error)),
         })
     }
 
@@ -2197,10 +2197,7 @@ impl Agent {
         self.state.consume_welcome(discarded.digest);
         // The whole chain: MemberError::Join alone says only "cannot
         // join the group".
-        let why = std::iter::successors(Some(why as &dyn std::error::Error), |e| e.source())
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(": ");
+        let why = with_causes(why);
         tracing::warn!(
             name: "agent_invite_discarded",
             number,
@@ -2528,7 +2525,8 @@ impl Agent {
                 }
                 Ok(Offered::Proposed) => applied.proposed.push(room),
                 Err(e) => {
-                    let description = format!("offering the new did_webvh credential: {e}");
+                    let description =
+                        format!("offering the new did_webvh credential: {}", with_causes(&e));
                     events.push(Event::Problem {
                         room: Some(room.clone()),
                         description: description.clone(),
@@ -2741,7 +2739,7 @@ impl Agent {
             }
             match self.moderate(&room, &leaves, &[], "forget device").await {
                 Ok(()) => outcome.removed_from.push(room),
-                Err(error) => outcome.failed.push((room, error.to_string())),
+                Err(error) => outcome.failed.push((room, with_causes(&error))),
             }
         }
         tracing::info!(
@@ -3837,8 +3835,8 @@ impl Agent {
         }
         for (room, group_id) in hosted {
             let member = hex::decode(&group_id)
-                .map_err(|e| e.to_string())
-                .and_then(|id| Member::load(&self.identity, &id).map_err(|e| e.to_string()));
+                .map_err(|e| with_causes(&e))
+                .and_then(|id| Member::load(&self.identity, &id).map_err(|e| with_causes(&e)));
             match member {
                 Ok(member) => {
                     tracing::info!(
@@ -3957,7 +3955,8 @@ impl Agent {
                 let x509 = match self.identity.x509_trust() {
                     Some(trust) => info.x509(trust, unix_now()).map_err(|e| {
                         AgentError::Invalid(format!(
-                            "an X.509 KeyPackage for {user} does not validate: {e}"
+                            "an X.509 KeyPackage for {user} does not validate: {}",
+                            with_causes(&e)
                         ))
                     })?,
                     None => None,
@@ -3969,7 +3968,10 @@ impl Agent {
                     Some(code_points) => info.did_webvh(code_points).map_err(|e| {
                         AgentError::malformed(
                             "KeyMaterial/fetch",
-                            format!("a did_webvh KeyPackage does not verify: {e}"),
+                            format!(
+                                "a did_webvh KeyPackage does not verify: {}",
+                                with_causes(&e)
+                            ),
                         )
                     })?,
                     None => None,
@@ -4617,9 +4619,9 @@ impl Agent {
                         self.not_joinable.insert(room.clone());
                     }
                     if why == NotJoined::Skip {
-                        outcome.skipped.push((room, error.to_string()));
+                        outcome.skipped.push((room, with_causes(&error)));
                     } else {
-                        outcome.failed.push((room, error.to_string()));
+                        outcome.failed.push((room, with_causes(&error)));
                     }
                 }
             }
@@ -5568,11 +5570,15 @@ impl Agent {
                 });
             }
             let description = if removed.is_some() {
-                format!("this device missed changes to the room, and they removed it ({error})")
+                format!(
+                    "this device missed changes to the room, and they removed it ({})",
+                    with_causes(error)
+                )
             } else {
                 format!(
-                    "this device missed changes to the room and could not rejoin it ({error}); \
-                     it needs a new invite"
+                    "this device missed changes to the room and could not rejoin it ({}); \
+                     it needs a new invite",
+                    with_causes(error)
                 )
             };
             events.push(Event::Problem {
@@ -9645,7 +9651,10 @@ impl Agent {
         entry: &outbox::Pending,
         error: &AgentError,
     ) -> Result<(), AgentError> {
-        let why = format!("the hub accepted it, but this device cannot apply it: {error}");
+        let why = format!(
+            "the hub accepted it, but this device cannot apply it: {}",
+            with_causes(error)
+        );
         if entry.kind == outbox::Kind::ExternalCommit {
             if self.update_refused(entry, false, &why)? {
                 return Ok(());
@@ -9806,7 +9815,7 @@ impl Agent {
                 ),
                 Err(e) => events.push(Event::Problem {
                     room: None,
-                    description: format!("a Welcome: {e}"),
+                    description: format!("a Welcome: {}", with_causes(&e)),
                 }),
             },
         }
@@ -10025,7 +10034,8 @@ impl Agent {
                         room: None,
                         description: format!(
                             "a Welcome came without its ratchet tree, and the tree \
-                             could not be fetched from the room's hub: {error}"
+                             could not be fetched from the room's hub: {}",
+                            with_causes(&error)
                         ),
                     });
                 }
@@ -10276,7 +10286,7 @@ impl Agent {
             Err(e) => {
                 events.push(Event::Problem {
                     room: Some(room),
-                    description: e.to_string(),
+                    description: with_causes(&e),
                 });
                 return;
             }
@@ -10288,7 +10298,7 @@ impl Agent {
                     Err(e) => {
                         events.push(Event::Problem {
                             room: Some(room),
-                            description: e.to_string(),
+                            description: with_causes(&e),
                         });
                         return;
                     }
@@ -10537,7 +10547,7 @@ impl Agent {
             Ok(_) => {}
             Err(e) => events.push(Event::Problem {
                 room: Some(room),
-                description: format!("cannot process a message: {e}"),
+                description: format!("cannot process a message: {}", with_causes(&e)),
             }),
         }
     }
@@ -10669,7 +10679,7 @@ impl Agent {
                 } else {
                     events.push(Event::Problem {
                         room: Some(room.to_owned()),
-                        description: format!("committing a leave: {e}"),
+                        description: format!("committing a leave: {}", with_causes(&e)),
                     });
                 }
             }

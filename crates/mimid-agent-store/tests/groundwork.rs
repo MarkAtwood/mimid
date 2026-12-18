@@ -1323,6 +1323,16 @@ async fn an_invite_whose_welcome_fails_for_good_is_discarded_and_told_once() {
             .count()
     };
     assert_eq!(told(&report.problems), 1, "{:?}", report.problems);
+    // The report keeps the cause under the invite error, not only the
+    // outer "could not be verified" (bead mimid-hehk.124).
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains("No matching key package")),
+        "{:?}",
+        report.problems
+    );
     assert!(bob.agent().lock().await.invites().is_empty());
     assert!(bob.state().invites.is_empty(), "the store shows no invite");
     assert!(report.pending_invites.is_empty());

@@ -6,6 +6,7 @@
 use jmap_chat_server::memory::MemoryError;
 use jmap_server::BackendSetError;
 use mimid_agent_core::AgentError;
+use mimid_agent_core::with_causes;
 use mimid_agent_store::Store;
 
 pub use mimid_agent_store::SyncReport;
@@ -66,7 +67,7 @@ impl AgentChat {
             mimid_agent_store::SyncError::Save(e) => {
                 SyncError::Persist(crate::persist::save_error(e))
             }
-            e => SyncError::Store(e.to_string()),
+            e => SyncError::Store(with_causes(&e)),
         })
     }
 }

@@ -384,7 +384,7 @@ pub use agent::{
 pub use binding::SenderBinding;
 pub use call_signal::{CallSignal, SignalKind};
 pub use didwebvh::{DidWebvhConfig, RoomClient};
-pub use error::{AgentError, RequestOutcome, Source};
+pub use error::{AgentError, RequestOutcome, Source, with_causes};
 pub use file_mode::WorldAccess;
 pub use journal::Receipt;
 pub use lock::{LOCK_FILE, REMOVAL_LOCK_FILE, StateLock};

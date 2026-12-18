@@ -71,7 +71,7 @@
 use std::collections::BTreeMap;
 
 use mimi_content::{Disposition, Extensions, MimiContent, NestedPart, Part};
-use mimid_agent_core::{Agent, AgentError};
+use mimid_agent_core::{Agent, AgentError, with_causes};
 use serde::{Deserialize, Serialize};
 
 use super::codec::{Base, MAX_OPS_PER_MESSAGE, Op, Read, SELF_STATE_MEDIA_TYPE, SelfState};
@@ -472,7 +472,7 @@ impl Store {
                 Err(error) => {
                     report
                         .problems
-                        .push(format!("sending to the self room: {error}"));
+                        .push(format!("sending to the self room: {}", with_causes(&error)));
                     return;
                 }
             };
@@ -493,13 +493,14 @@ impl Store {
                     self.want_sync();
                     return;
                 }
-                Err(refused @ AgentError::Refused { .. }) => report
-                    .problems
-                    .push(format!("the self room refused a change: {refused}")),
+                Err(refused @ AgentError::Refused { .. }) => report.problems.push(format!(
+                    "the self room refused a change: {}",
+                    with_causes(&refused)
+                )),
                 Err(error) => {
                     report
                         .problems
-                        .push(format!("sending to the self room: {error}"));
+                        .push(format!("sending to the self room: {}", with_causes(&error)));
                     return;
                 }
             }

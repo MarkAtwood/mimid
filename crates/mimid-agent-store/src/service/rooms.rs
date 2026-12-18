@@ -41,6 +41,8 @@
 //!   stored notice that every client of the account reads, as the
 //!   attachment itself is.
 
+use mimid_agent_core::with_causes;
+
 use super::catalogue::label;
 use super::leave::active_room;
 use super::{Caller, parse_duration, show_duration};
@@ -84,7 +86,7 @@ fn shown<C: Caller + Send>(caller: &mut C, uri: &str) -> String {
 /// Saves the store, saying so if it fails.
 async fn save<C: Caller + Send>(caller: &mut C) {
     if let Err(error) = caller.store().save().await {
-        caller.say(&format!("  saving failed: {error}"));
+        caller.say(&format!("  saving failed: {}", with_causes(&error)));
     }
 }
 
@@ -221,7 +223,7 @@ pub(super) async fn burn<C: Caller + Send>(caller: &mut C, name: &str, text: &st
             caller.command_sent(&room, &sent);
             save(caller).await;
         }
-        Err(error) => caller.say(&format!("{room}: not sent: {error}")),
+        Err(error) => caller.say(&format!("{room}: not sent: {}", with_causes(&error))),
     }
 }
 
@@ -252,7 +254,7 @@ pub(super) async fn call<C: Caller + Send>(
             caller.command_sent(&room, &sent);
             save(caller).await;
         }
-        Err(error) => caller.say(&format!("{room}: not sent: {error}")),
+        Err(error) => caller.say(&format!("{room}: not sent: {}", with_causes(&error))),
     }
 }
 
@@ -302,7 +304,7 @@ pub(super) async fn report<C: Caller + Send>(caller: &mut C, name: &str, rest: &
             keys.len()
         )),
         Err(error) => {
-            caller.say(&format!("report failed: {error}"));
+            caller.say(&format!("report failed: {}", with_causes(&error)));
             caller.say(
                 "  a message you sent, or one stored before franks were kept, cannot be reported",
             );
@@ -360,7 +362,10 @@ pub(super) async fn take_out<C: Caller + Send>(
             "removed {users} from {room}: only a new invite brings them back"
         )),
         Err(error) => {
-            caller.say(&format!("{command} {users} from {room} failed: {error}"));
+            caller.say(&format!(
+                "{command} {users} from {room} failed: {}",
+                with_causes(&error)
+            ));
             return;
         }
     }
@@ -411,7 +416,10 @@ pub(super) async fn edit<C: Caller + Send>(caller: &mut C, name: &str, id: &str,
              it, shown as edited (mimi-content-10 §5.5)"
         )),
         Err(error) => {
-            caller.say(&format!("{room}: {msgid} not edited: {error}"));
+            caller.say(&format!(
+                "{room}: {msgid} not edited: {}",
+                with_causes(&error)
+            ));
             return;
         }
     }

@@ -45,6 +45,8 @@
 //! [`Store::save`]: crate::Store::save
 //! [`Store::hide_room`]: crate::Store::hide_room
 
+use mimid_agent_core::with_causes;
+
 use super::catalogue::label;
 use super::leave::room_named;
 use super::{Caller, Dialect, RoomName};
@@ -114,7 +116,7 @@ fn invite_named<C: Caller + Send>(caller: &mut C, name: &str) -> Option<(Invite,
 /// Saves the store, saying so if it fails.
 async fn save<C: Caller + Send>(caller: &mut C) {
     if let Err(error) = caller.store().save().await {
-        caller.say(&format!("  saving failed: {error}"));
+        caller.say(&format!("  saving failed: {}", with_causes(&error)));
     }
 }
 
@@ -148,7 +150,10 @@ pub(super) async fn decline<C: Caller + Send>(caller: &mut C, name: &str) {
     let declined = match caller.store().decline_invite(number).await {
         Ok(declined) => declined,
         Err(error) => {
-            caller.say(&format!("invite {number} was not declined: {error}"));
+            caller.say(&format!(
+                "invite {number} was not declined: {}",
+                with_causes(&error)
+            ));
             return;
         }
     };

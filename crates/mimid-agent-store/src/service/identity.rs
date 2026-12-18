@@ -62,6 +62,7 @@
 use mimid_agent_core::SenderBinding;
 use mimid_agent_core::fingerprint::{GROUP_DIGITS, HALF_DIGITS, device_fingerprint, user_half};
 use mimid_agent_core::uri::normalized_uri;
+use mimid_agent_core::with_causes;
 
 use super::{Caller, one_line_data, shown_time as server_time};
 use crate::action::{Code, Comparison};
@@ -497,7 +498,7 @@ pub async fn identity_command<C: Caller + Send>(caller: &mut C, name: &str) {
         },
         Err(ActionError::NoUserIdentity(_)) => Shown::NoIdentity,
         Err(error) => {
-            caller.say(&format!("identity {user} failed: {error}"));
+            caller.say(&format!("identity {user} failed: {}", with_causes(&error)));
             return;
         }
     };
@@ -564,7 +565,7 @@ pub async fn devices_command<C: Caller + Send>(caller: &mut C, name: Option<&str
                 ));
             }
         }
-        Err(error) => caller.say(&format!("devices failed: {error}")),
+        Err(error) => caller.say(&format!("devices failed: {}", with_causes(&error))),
     }
 }
 
@@ -621,7 +622,7 @@ pub async fn verify_command<C: Caller + Send>(caller: &mut C, name: &str, rest: 
             let comparison = match store.comparison_code(&user).await {
                 Ok(comparison) => comparison,
                 Err(error) => {
-                    caller.say(&format!("verify {nick} failed: {error}"));
+                    caller.say(&format!("verify {nick} failed: {}", with_causes(&error)));
                     return;
                 }
             };
@@ -664,7 +665,7 @@ pub async fn verify_command<C: Caller + Send>(caller: &mut C, name: &str, rest: 
                     "{nick}'s identity changed while you verified it. Nothing was \
                      verified; run identity {nick} and compare again."
                 )),
-                Err(error) => caller.say(&format!("verify {nick} failed: {error}")),
+                Err(error) => caller.say(&format!("verify {nick} failed: {}", with_causes(&error))),
             }
         }
         digits => {
@@ -687,7 +688,7 @@ pub async fn verify_command<C: Caller + Send>(caller: &mut C, name: &str, rest: 
                 Ok(false) => caller.say(&format!(
                     "the device of {nick} with fingerprint {group} ... was verified already"
                 )),
-                Err(error) => caller.say(&format!("verify {nick} failed: {error}")),
+                Err(error) => caller.say(&format!("verify {nick} failed: {}", with_causes(&error))),
             }
         }
     }
@@ -728,7 +729,7 @@ pub async fn unverify_command<C: Caller + Send>(caller: &mut C, name: &str, rest
             "the device of {nick} with fingerprint {} ... was not verified",
             rest.concat()
         )),
-        Err(error) => caller.say(&format!("unverify {nick} failed: {error}")),
+        Err(error) => caller.say(&format!("unverify {nick} failed: {}", with_causes(&error))),
     }
 }
 
@@ -736,7 +737,7 @@ pub async fn unverify_command<C: Caller + Send>(caller: &mut C, name: &str, rest
 /// if it fails.
 async fn save<C: Caller + Send>(caller: &mut C, store: &Store) {
     if let Err(error) = store.save().await {
-        caller.say(&format!("  saving failed: {error}"));
+        caller.say(&format!("  saving failed: {}", with_causes(&error)));
     }
 }
 
@@ -793,7 +794,7 @@ pub async fn accept_identity<C: Caller + Send>(caller: &mut C, name: &str, rest:
                 one_line_data(scid)
             ));
         }
-        Err(error) => caller.say(&format!("accept {nick} failed: {error}")),
+        Err(error) => caller.say(&format!("accept {nick} failed: {}", with_causes(&error))),
     }
 }
 

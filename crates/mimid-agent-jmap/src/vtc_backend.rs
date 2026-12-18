@@ -41,6 +41,7 @@ use jmap_server::{
 };
 use jmap_vtc_server::{CallSignalRequest, EpochMoved, MediaSecret, StatefulObject, VtcBackend};
 use jmap_vtc_types::{VtcCall, VtcCapability};
+use mimid_agent_core::with_causes;
 
 use jmap_chat_server::memory::MemoryError;
 use sha2::{Digest, Sha256};
@@ -159,12 +160,12 @@ impl AgentChat {
             Err(mimid_agent_store::ActionError::NoSuchRoom(_)) => {
                 return Err(refuse(SetErrorType::NotFound, "no such call"));
             }
-            Err(e) => return Err(refuse(SetErrorType::Forbidden, e.to_string())),
+            Err(e) => return Err(refuse(SetErrorType::Forbidden, with_causes(&e))),
         }
         self.store()
             .save()
             .await
-            .map_err(|e| refuse(SetErrorType::Forbidden, e.to_string()))?;
+            .map_err(|e| refuse(SetErrorType::Forbidden, with_causes(&e)))?;
         Ok(())
     }
 
@@ -364,11 +365,11 @@ impl VtcBackend for AgentChat {
         self.store()
             .send_call_signal(&room, kind, &sdp)
             .await
-            .map_err(|e| refuse(SetErrorType::Forbidden, e.to_string()))?;
+            .map_err(|e| refuse(SetErrorType::Forbidden, with_causes(&e)))?;
         self.store()
             .save()
             .await
-            .map_err(|e| refuse(SetErrorType::Forbidden, e.to_string()))?;
+            .map_err(|e| refuse(SetErrorType::Forbidden, with_causes(&e)))?;
         Ok(())
     }
 
@@ -412,13 +413,13 @@ impl VtcBackend for AgentChat {
                 self.store()
                     .rekey(&room)
                     .await
-                    .map_err(|e| refuse(SetErrorType::Forbidden, e.to_string()))?;
+                    .map_err(|e| refuse(SetErrorType::Forbidden, with_causes(&e)))?;
                 self.store()
                     .media_secret(&room)
                     .await
-                    .map_err(|e| refuse(SetErrorType::Forbidden, e.to_string()))?
+                    .map_err(|e| refuse(SetErrorType::Forbidden, with_causes(&e)))?
             }
-            Err(e) => return Err(refuse(SetErrorType::Forbidden, e.to_string())),
+            Err(e) => return Err(refuse(SetErrorType::Forbidden, with_causes(&e))),
         };
         // The client named an epoch that has ended: tell it which one is
         // current rather than hand it a secret nobody else is using.
@@ -514,11 +515,11 @@ impl VtcBackend for AgentChat {
             .store()
             .start_call_with(self.store().new_key(), chat.as_ref(), &options)
             .await
-            .map_err(|e| refuse(SetErrorType::Forbidden, e.to_string()))?;
+            .map_err(|e| refuse(SetErrorType::Forbidden, with_causes(&e)))?;
         self.store()
             .save()
             .await
-            .map_err(|e| refuse(SetErrorType::Forbidden, e.to_string()))?;
+            .map_err(|e| refuse(SetErrorType::Forbidden, with_causes(&e)))?;
         let Some(call) = self.call_in_room(&room.key) else {
             // start_call_with made it, so this is unreachable short of a
             // concurrent leave; the refusal is better than a panic.

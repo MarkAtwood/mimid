@@ -6,6 +6,24 @@ use std::path::PathBuf;
 /// A boxed error source.
 pub type Source = Box<dyn StdError + Send + Sync + 'static>;
 
+/// `error` followed by each of its sources, joined with `: `, so a
+/// reporting boundary does not lose the reason behind an outer error.
+///
+/// This is for the agent's own logs and the text it shows its user or
+/// operator. Text sent to a peer or hub must not use it: an error's
+/// sources can name local paths and other details that are not theirs.
+#[must_use]
+pub fn with_causes(error: &dyn StdError) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 /// Why an [`crate::Agent`] operation failed.
 ///
 /// Not every error means that what was asked was not done:
@@ -244,9 +262,9 @@ pub enum AgentError {
         source: Source,
     },
     /// A fetched attachment could not be opened. The reason is in the
-    /// message and is not a source: the places that show this error to
-    /// the user show its message alone (bead mimid-hehk.124), and the
-    /// reason has no cause of its own (bead mimid-hehk.160).
+    /// message and is not a source: showing the message alone or with
+    /// [`with_causes`] gives the same text, and the reason has no cause of
+    /// its own (beads mimid-hehk.124, mimid-hehk.160).
     #[error("the attachment: {0}")]
     Asset(crate::asset::AssetError),
     /// An MLS operation failed.
@@ -413,6 +431,56 @@ fn list_credential_types(types: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("saving {path}")]
+    struct Save {
+        path: String,
+        #[source]
+        source: Open,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("opening the database")]
+    struct Open(#[source] std::io::Error);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error(transparent)]
+    struct Transparent(#[from] Save);
+
+    /// Each reporting boundary shows the outer context and the reason
+    /// beneath it, not the outer message alone (bead mimid-hehk.124).
+    #[test]
+    fn with_causes_renders_every_source() {
+        let error = Save {
+            path: "mimid.sqlite".to_owned(),
+            source: Open(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk is full",
+            )),
+        };
+        assert_eq!(
+            with_causes(&error),
+            "saving mimid.sqlite: opening the database: disk is full"
+        );
+    }
+
+    /// A transparent wrapper forwards its inner error's source, so its own
+    /// message is not repeated before that source (bead mimid-hehk.124).
+    #[test]
+    fn with_causes_does_not_repeat_a_transparent_wrapper() {
+        let error = Transparent(Save {
+            path: "mimid.sqlite".to_owned(),
+            source: Open(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk is full",
+            )),
+        });
+        assert_eq!(
+            with_causes(&error),
+            "saving mimid.sqlite: opening the database: disk is full"
+        );
+    }
 
     fn method(kind: &str) -> AgentError {
         AgentError::Method {

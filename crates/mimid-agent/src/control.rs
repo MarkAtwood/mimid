@@ -24,6 +24,8 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use mimid_agent_core::with_causes;
+
 use crate::http::Endpoint;
 
 /// The path a forced sync is asked for at.
@@ -85,7 +87,7 @@ pub(crate) async fn post_sync(State(endpoint): State<Arc<Endpoint>>) -> Response
         .into_response(),
         Err(error) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
+            Json(json!({"error": with_causes(&error)})),
         )
             .into_response(),
     }

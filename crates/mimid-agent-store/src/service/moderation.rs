@@ -45,6 +45,8 @@
 
 use super::catalogue::label;
 use super::leave::active_room;
+use mimid_agent_core::with_causes;
+
 use super::{Caller, parse_duration, shown_time};
 use crate::action::{ActionError, Outcome};
 use crate::record::Key;
@@ -128,9 +130,12 @@ fn terms(reason: Option<&str>, expires_at: Option<u64>) -> String {
 /// another error stopped the change.
 fn failed(error: &ActionError, what: &str) -> String {
     if error.refused_by_hub_or_policy() {
-        format!("the room refused {what}: {error}; nothing changed")
+        format!(
+            "the room refused {what}: {}; nothing changed",
+            with_causes(error)
+        )
     } else {
-        format!("{what} was not made: {error}")
+        format!("{what} was not made: {}", with_causes(error))
     }
 }
 

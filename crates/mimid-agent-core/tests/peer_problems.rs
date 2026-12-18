@@ -385,6 +385,13 @@ async fn an_unprocessable_commit_marks_the_room_out_of_sync_and_keeps_the_group(
         problems[0].starts_with("cannot process a message"),
         "{problems:?}"
     );
+    // The cause is kept with the problem, not only logged: the component
+    // error and the codec's reason beneath it (bead mimid-hehk.124).
+    assert!(
+        problems[0].contains("component 0x0023 data does not decode"),
+        "{problems:?}"
+    );
+    assert!(problems[0].contains("EndOfStream"), "{problems:?}");
     let marked = bob.backlog().unwrap().out_of_sync;
     assert_eq!(marked.len(), 1, "{marked:?}");
     assert_eq!(marked[0].room, room);

@@ -79,6 +79,7 @@ use crate::command::Who;
 use crate::conn::{Agent, Session, VERSION, Wire, one_line};
 use crate::line::Out;
 use crate::locks::Locks;
+use mimid_agent_core::with_causes;
 use mimid_agent_store::Store;
 use mimid_agent_store::api::{BlobAccessError, RemoteError};
 use mimid_agent_store::credentials::Credentials;
@@ -158,7 +159,9 @@ impl Session {
                      `mimid-agent <config> app-password add` instead",
                 );
             }
-            Err(error) => self.service_says(&format!("password add failed: {error}")),
+            Err(error) => {
+                self.service_says(&format!("password add failed: {}", with_causes(&error)))
+            }
         }
     }
 
@@ -323,7 +326,7 @@ impl Session {
                     }
                     _ => match push.subscriptions.list_all() {
                         Ok(all) => service::push::listing(&all, label),
-                        Err(error) => vec![format!("push failed: {error}")],
+                        Err(error) => vec![format!("push failed: {}", with_causes(&error))],
                     },
                 };
                 for line in lines {
@@ -966,7 +969,7 @@ pub(crate) fn agent_did_not_answer(error: &RemoteError) -> String {
 pub(crate) fn blob_failed(what: &str, error: &BlobAccessError) -> String {
     match error {
         BlobAccessError::NoBlobStore => error.to_string(),
-        _ => format!("{what}: {error}"),
+        _ => format!("{what}: {}", with_causes(error)),
     }
 }
 

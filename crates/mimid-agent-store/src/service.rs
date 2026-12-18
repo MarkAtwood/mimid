@@ -149,6 +149,8 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use mimid_agent_core::with_causes;
+
 use crate::Store;
 use crate::action::RoomAccess;
 use crate::change::Change;
@@ -1598,7 +1600,10 @@ pub async fn run<'a, C: Caller + Send>(
                         caller.say(&format!("not removed from {room}: {why}"));
                     }
                 }
-                Err(error) => caller.say(&format!("forget-device {id} failed: {error}")),
+                Err(error) => caller.say(&format!(
+                    "forget-device {id} failed: {}",
+                    with_causes(&error)
+                )),
             }
         }
         Command::Passwords => match caller.credentials() {
@@ -1619,7 +1624,9 @@ pub async fn run<'a, C: Caller + Send>(
                 Ok(info) => {
                     caller.say(&format!("revoked {}: its connections close now", info.name))
                 }
-                Err(error) => caller.say(&format!("password revoke failed: {error}")),
+                Err(error) => {
+                    caller.say(&format!("password revoke failed: {}", with_causes(&error)))
+                }
             }
         }
         Command::Push => push::list(caller),
@@ -1780,7 +1787,10 @@ async fn allow_or_deny<C: Caller + Send>(caller: &mut C, command: &str, name: &s
         Ok(()) => caller.say(&format!(
             "denied {user}: they may not fetch your keys to invite you, and their invites are not joined"
         )),
-        Err(error) => caller.say(&format!("{command} {user} failed: {error}")),
+        Err(error) => caller.say(&format!(
+            "{command} {user} failed: {}",
+            with_causes(&error)
+        )),
     }
 }
 
@@ -1812,7 +1822,7 @@ async fn sync<C: Caller + Send>(caller: &mut C) {
             }
         }
         Err(error) => {
-            caller.say(&format!("sync failed: {error}"));
+            caller.say(&format!("sync failed: {}", with_causes(&error)));
             caller.say("  nothing is lost: what was not acknowledged comes again");
         }
     }
@@ -2016,7 +2026,9 @@ pub async fn run_for_socket(
                         info.name,
                         password.shown()
                     )),
-                    Err(error) => caller.say(&format!("password add failed: {error}")),
+                    Err(error) => {
+                        caller.say(&format!("password add failed: {}", with_causes(&error)))
+                    }
                 }
             }
             None => caller.say(NO_CREDENTIALS),

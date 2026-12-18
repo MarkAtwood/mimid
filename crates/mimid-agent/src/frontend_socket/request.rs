@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use mimid_agent_core::AgentError;
+use mimid_agent_core::with_causes;
 use mimid_agent_store::action::{
     ActionError, MemberChanges, Outcome as StoreOutcome, OutgoingFile as StoreFile,
     Role as StoreRole, RoomAccess, SendOptions, Topic as StoreTopic,
@@ -168,7 +169,7 @@ fn action_refused(error: &ActionError) -> Refused {
     Refused {
         capability,
         hub,
-        ..refused(code, error.to_string())
+        ..refused(code, with_causes(&error))
     }
 }
 
@@ -1265,7 +1266,7 @@ fn blob_access_failed(operation: &'static str, error: BlobAccessError) -> Refuse
             ErrorCode::ServerFail
         }
     };
-    refused(code, error.to_string())
+    refused(code, with_causes(&error))
 }
 
 /// A page of history cut to fit one frame, keeping the messages nearest
@@ -2130,8 +2131,8 @@ async fn blob_put(
             e @ mimid_agent_store::api::BlobAccessError::Blob(
                 mimid_agent_store::blobs::BlobError::OverQuota,
             ),
-        ) => Err(refused(ErrorCode::Forbidden, e.to_string())),
-        Err(e) => Err(refused(ErrorCode::ServerFail, e.to_string())),
+        ) => Err(refused(ErrorCode::Forbidden, with_causes(&e))),
+        Err(e) => Err(refused(ErrorCode::ServerFail, with_causes(&e))),
     }
 }
 

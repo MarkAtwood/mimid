@@ -62,6 +62,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use mimid_agent_core::with_causes;
 use mimid_agent_store::action::MemberChanges;
 use mimid_agent_store::blobs::MAX_ATTACHMENT_LEN;
 use serde::Deserialize;
@@ -357,20 +358,20 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let room = store
                 .create_room(store.new_key(), &name, &users)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"key": room.key, "uri": room.uri, "name": room.name}))
         }
         Command::Dm { user, then } => {
             let (room, made) = store
                 .open_direct(store.new_key(), &user)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             let sent = match then {
                 Some(text) => Some(
                     store
                         .send(store.new_key(), &room.key, &text, &[])
                         .await
-                        .map_err(|error| error.to_string())?
+                        .map_err(|error| with_causes(&error))?
                         .seq,
                 ),
                 None => None,
@@ -382,7 +383,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let message = store
                 .send(store.new_key(), &key, &text, &[])
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"key": message.key, "seq": message.seq}))
         }
         Command::Invite { room, users } => {
@@ -392,7 +393,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             store
                 .change_members(&key, &changes)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"invited": true}))
         }
         Command::Kick { room, users } => {
@@ -400,7 +401,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             store
                 .kick(&key, &users)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"kicked": true}))
         }
         Command::Remove { room, users } => {
@@ -410,7 +411,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             store
                 .change_members(&key, &changes)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"removed": true}))
         }
         Command::Ban { room, user } => {
@@ -418,12 +419,15 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             store
                 .ban(store.new_key(), &key, &user, None, None)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"banned": true}))
         }
         Command::Leave { room } => {
             let key = find_room(endpoint, &room)?;
-            store.leave(&key).await.map_err(|error| error.to_string())?;
+            store
+                .leave(&key)
+                .await
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"left": true}))
         }
         Command::Invites => {
@@ -445,14 +449,14 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let key = store
                 .accept_invite(number)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"key": key}))
         }
         Command::Decline { number } => {
             store
                 .decline_invite(number)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"declined": true}))
         }
         Command::Attach {
@@ -470,7 +474,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             // blob. `put` refuses content over MAX_ATTACHMENT_LEN.
             let info = store
                 .put_blob(&content)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             let file = mimid_agent_store::action::OutgoingFile::new(
                 info.id.clone(),
                 media_type(&name),
@@ -485,7 +489,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                     mimid_agent_store::record::MessageExpiry::default(),
                 )
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({
                 "seq": message.seq,
                 "blob": info.id,
@@ -515,7 +519,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             // attachment arrives as a reference and the content follows.
             let content = blobs
                 .get(&blob_id)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| with_causes(&error))?
                 .ok_or_else(|| format!("{blob_id} is not here yet"))?;
             Ok(json!({
                 "name": name,
@@ -528,7 +532,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             store
                 .set_subject(&key, &text)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"subject": text}))
         }
         Command::Edit { room, seq, text } => {
@@ -536,7 +540,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let (edited, _) = store
                 .edit(&message, &text, mimid_agent_store::content::BodyType::Plain)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"seq": edited.seq, "text": edited.body}))
         }
         Command::Retract { room, seq } => {
@@ -544,7 +548,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let (gone, _) = store
                 .retract(&message)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"seq": gone.seq, "retracted": true}))
         }
         Command::React {
@@ -559,7 +563,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             store
                 .react(key.clone(), &message, None, &reaction)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"reacted": reaction, "key": key}))
         }
         Command::Unreact {
@@ -588,7 +592,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             store
                 .unreact(&message, &key)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"unreacted": reaction}))
         }
         Command::Changes { since } => {
@@ -621,14 +625,14 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 ConsentVerb::Allow => store.allow(&user).await,
                 ConsentVerb::Deny => store.deny(&user).await,
             };
-            done.map_err(|error| error.to_string())?;
+            done.map_err(|error| with_causes(&error))?;
             Ok(json!({"consent": verb_name(verb), "user": user}))
         }
         Command::Consents => {
             let records = store
                 .consents_now()
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!(
                 records
                     .iter()
@@ -643,7 +647,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             ))
         }
         Command::Peers => {
-            let views = store.peers().await.map_err(|error| error.to_string())?;
+            let views = store.peers().await.map_err(|error| with_causes(&error))?;
             Ok(json!(
                 views
                     .iter()
@@ -670,7 +674,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let removed = store
                 .forget_peer(&peer, kind.as_deref())
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| with_causes(&error))?;
             Ok(json!({"peer": peer, "removed": removed}))
         }
     }

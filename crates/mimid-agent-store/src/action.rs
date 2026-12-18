@@ -92,7 +92,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mimid_agent_core::frank::{decode_abusive_message, decode_unverified_message};
 use mimid_agent_core::{
     AbuseType, AgentError, Declined, HostOptions, MediaSecret, Notice, OutgoingAttachment,
-    ReportOutcome, ReportedMessage, RoomStatus,
+    ReportOutcome, ReportedMessage, RoomStatus, with_causes,
 };
 use sha2::{Digest, Sha256};
 
@@ -138,7 +138,7 @@ impl Sending {
             Err(AgentError::Queued { message_id, cause }) => {
                 // A provider's answer text may carry control characters:
                 // record it as an escaped string value.
-                let reason = cause.to_string();
+                let reason = with_causes(cause.as_ref());
                 tracing::info!(
                     name: "store_send_queued",
                     reason = reason.as_str(),
@@ -231,7 +231,7 @@ fn update_outcome(result: Result<(), AgentError>) -> Result<Outcome, AgentError>
         Err(AgentError::UpdateQueued { what, cause }) => {
             // The provider's answer, and the room named in `what`, may
             // carry control characters: record both as escaped strings.
-            let reason = cause.to_string();
+            let reason = with_causes(cause.as_ref());
             tracing::info!(
                 name: "store_update_queued",
                 operation = what.as_str(),

@@ -17,7 +17,7 @@ use jmap_server::{
     BackendSetError, Dispatcher, GetObject, Id, JmapAccounts, JmapObject, JmapReads, SetError,
     SetErrorType, SetObject, UTCDate,
 };
-use mimid_agent_core::{Agent, AgentError, MAX_TEXT_LEN};
+use mimid_agent_core::{Agent, AgentError, MAX_TEXT_LEN, with_causes};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -283,7 +283,7 @@ impl AgentChat {
     ) -> Result<std::collections::BTreeSet<String>, crate::PersistError> {
         self.store
             .blobs_in_use()
-            .map_err(|e| crate::PersistError::Store(e.to_string()))
+            .map_err(|e| crate::PersistError::Store(with_causes(&e)))
     }
 
     /// `invalidProperties` on the property of `object` (a create or a
@@ -1434,7 +1434,7 @@ pub(crate) fn agent_set_failure(e: AgentError) -> SetFailure {
         | AgentError::NotReached { .. } => SetErrorType::Forbidden,
         AgentError::NoSuchRoom(_) => SetErrorType::NotFound,
         AgentError::Invalid(_) => SetErrorType::InvalidProperties,
-        _ => return SetFailure::Other(MemoryError::new(e.to_string())),
+        _ => return SetFailure::Other(MemoryError::new(with_causes(&e))),
     };
     SetFailure::set(set_error(kind, e.to_string()))
 }
@@ -1505,7 +1505,7 @@ pub(crate) fn action_set_failure(e: ActionError) -> SetFailure {
                     .with_properties([property]),
             )
         }
-        e => SetFailure::Other(MemoryError::new(e.to_string())),
+        e => SetFailure::Other(MemoryError::new(with_causes(&e))),
     }
 }
 
@@ -1780,7 +1780,10 @@ impl ChatStore for AgentChat {
                         .accept_invite_as(number, id.as_ref().to_owned())
                         .await
                         .map_err(|e| {
-                            forbidden(&format!("the invitation could not be accepted: {e}"))
+                            forbidden(&format!(
+                                "the invitation could not be accepted: {}",
+                                with_causes(&e)
+                            ))
                         })?;
                 } else if self.room_of_chat(id).is_some() {
                     let value = serde_json::to_value(&patch).map_err(serde_failure)?;
@@ -2213,7 +2216,7 @@ impl ChatResolvers for AgentChat {
         let refused = |e: BackendSetError<MemoryError>| match e {
             BackendSetError::SetError(e) => Ok(Err(*e)),
             BackendSetError::Other(e) => Err(e),
-            e => Err(MemoryError::new(e.to_string())),
+            e => Err(MemoryError::new(with_causes(&e))),
         };
         let Some(blobs) = self.store.blobs().filter(|_| *account_id == self.account) else {
             return refused(no_blob(None));
@@ -2226,7 +2229,7 @@ impl ChatResolvers for AgentChat {
         match blobs.info(blob_id.as_ref()) {
             Ok(Some(info)) => Ok(Ok(Some(AttachmentBlob::new(info.size, info.sha256)))),
             Ok(None) => refused(no_blob(Some(blob_id.as_ref()))),
-            Err(e) => Err(MemoryError::new(e.to_string())),
+            Err(e) => Err(MemoryError::new(with_causes(&e))),
         }
     }
 }

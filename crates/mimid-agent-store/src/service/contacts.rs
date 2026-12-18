@@ -46,6 +46,7 @@
 //! [`Store::forget_person`]: crate::Store::forget_person
 
 use mimid_agent_core::uri::normalized_uri;
+use mimid_agent_core::with_causes;
 
 use super::{Caller, Command};
 use crate::record::{Key, Person};
@@ -166,7 +167,7 @@ pub(super) async fn consents<C: Caller + Send>(caller: &mut C) {
     let records = match store.consents_now().await {
         Ok(records) => records,
         Err(error) => {
-            caller.say(&format!("consents failed: {error}"));
+            caller.say(&format!("consents failed: {}", with_causes(&error)));
             return;
         }
     };
@@ -255,7 +256,10 @@ pub(super) async fn consent<C: Caller + Send>(caller: &mut C, verb: ConsentVerb,
                      {handle} withdraws it"
                 ));
             }
-            Err(error) => caller.say(&format!("consent request {user} failed: {error}")),
+            Err(error) => caller.say(&format!(
+                "consent request {user} failed: {}",
+                with_causes(&error)
+            )),
         },
         ConsentVerb::Cancel => match store.cancel_consent(&user).await {
             Ok(()) => {
@@ -265,7 +269,10 @@ pub(super) async fn consent<C: Caller + Send>(caller: &mut C, verb: ConsentVerb,
                      the request is no longer shown to them; an answer they already gave stays",
                 );
             }
-            Err(error) => caller.say(&format!("consent cancel {user} failed: {error}")),
+            Err(error) => caller.say(&format!(
+                "consent cancel {user} failed: {}",
+                with_causes(&error)
+            )),
         },
     }
 }
@@ -481,6 +488,6 @@ pub(super) async fn contact<C: Caller + Send>(
 /// Saves the store, saying so if it fails.
 async fn save<C: Caller + Send>(caller: &mut C) {
     if let Err(error) = caller.store().save().await {
-        caller.say(&format!("  saving failed: {error}"));
+        caller.say(&format!("  saving failed: {}", with_causes(&error)));
     }
 }

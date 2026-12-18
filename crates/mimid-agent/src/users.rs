@@ -91,7 +91,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mimid_agent_core::write_gate::WriteGate;
-use mimid_agent_core::{Agent, AgentError, StateLock, Tenant};
+use mimid_agent_core::{Agent, AgentError, StateLock, Tenant, with_causes};
 use mimid_agent_store::credentials::{AppPassword, CredentialError, Credentials};
 use mimid_agent_store::operator::{NOT_YOURSELF, UsersCommand};
 
@@ -840,7 +840,7 @@ pub(crate) async fn list_with<W: Write + ?Sized>(
         writeln!(
             out,
             "The running daemon could not be asked which users it runs: {}",
-            chain(&error)
+            with_causes(&error)
         )?;
     }
     Ok(())
@@ -899,7 +899,7 @@ async fn to_the_end(request: axum::extract::Request, next: axum::middleware::Nex
     match tokio::spawn(next.run(request)).await {
         Ok(response) => response,
         // A panic: the task is never aborted.
-        Err(error) => refusal(StatusCode::INTERNAL_SERVER_ERROR, &chain(&error)),
+        Err(error) => refusal(StatusCode::INTERNAL_SERVER_ERROR, &with_causes(&error)),
     }
 }
 
@@ -1001,23 +1001,12 @@ fn answer(done: Result<serde_json::Value, UsersError>) -> Response {
                 }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            refusal(status, &chain(&error))
+            refusal(status, &with_causes(&error))
         }
     }
 }
 
-/// `error` and its sources on one line.
-fn chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
-}
-
+/// A refusal with `status` and the JSON error `why`.
 fn refusal(status: StatusCode, why: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": why }))).into_response()
 }

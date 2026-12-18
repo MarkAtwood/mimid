@@ -24,6 +24,7 @@
 //!   the rest.
 
 use mimid_agent_core::AgentError;
+use mimid_agent_core::with_causes;
 
 use super::Caller;
 use crate::action::{ActionError, Outcome, RoomAccess};
@@ -289,7 +290,7 @@ pub(super) async fn lookup<C: Caller + Send>(caller: &mut C, room: &str, again: 
                  lookup {typed} again asks its hub once more"
             ));
         }
-        Err(error) => caller.say(&format!("lookup of {uri} failed: {error}")),
+        Err(error) => caller.say(&format!("lookup of {uri} failed: {}", with_causes(&error))),
     }
 }
 
@@ -310,9 +311,12 @@ pub(super) async fn join<C: Caller + Send>(caller: &mut C, room: &str) {
              for an invite"
         )),
         Err(error) if error.refused_by_hub_or_policy() => {
-            caller.say(&format!("join of {uri} failed: {error}; {JOIN_REFUSED}"));
+            caller.say(&format!(
+                "join of {uri} failed: {}; {JOIN_REFUSED}",
+                with_causes(&error)
+            ));
         }
-        Err(error) => caller.say(&format!("join of {uri} failed: {error}")),
+        Err(error) => caller.say(&format!("join of {uri} failed: {}", with_causes(&error))),
     }
 }
 
@@ -368,7 +372,7 @@ pub(super) async fn create<C: Caller + Send>(caller: &mut C, name: &str, access:
                 access_words(access.discoverable, access.open_join)
             ));
         }
-        Err(error) => caller.say(&format!("create {name:?} failed: {error}")),
+        Err(error) => caller.say(&format!("create {name:?} failed: {}", with_causes(&error))),
     }
 }
 
@@ -437,6 +441,9 @@ pub(super) async fn access<C: Caller + Send>(
                 "your role in {room} may not change its access ({capability}); nothing was sent"
             ))
         }
-        Err(error) => caller.say(&format!("the access of {room} was not changed: {error}")),
+        Err(error) => caller.say(&format!(
+            "the access of {room} was not changed: {}",
+            with_causes(&error)
+        )),
     }
 }

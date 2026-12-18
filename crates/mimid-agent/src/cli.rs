@@ -23,6 +23,7 @@
 
 use std::io::{BufRead, Write};
 
+use mimid_agent_core::{AgentError, with_causes};
 use mimid_agent_store::credentials::{CredentialError, Credentials, describe};
 
 use crate::config::Config;
@@ -119,7 +120,7 @@ pub fn open_credentials(config: &Config) -> Result<Credentials, CliError> {
     }
     let path = config.state_dir.join(mimid_agent_core::DATABASE_FILE);
     let live_token = crate::daemon::read_server_token(&config.token_file)
-        .map_err(|e| CliError::Agent(mimid_agent_core::AgentError::Invalid(e.to_string())))?;
+        .map_err(|e| CliError::Agent(AgentError::Invalid(with_causes(&e))))?;
     let user = mimid_agent_core::users::single_user_at(&path, &config.user_uri, &live_token)?;
     Ok(Credentials::open(&path, &user)?)
 }

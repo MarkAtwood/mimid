@@ -62,6 +62,7 @@ use jmap_server::{BackendSetError, Dispatcher, SetError, SetErrorType};
 use jmap_server::{DelegateJmapAccounts, DelegateJmapReads};
 use jmap_server::{PushSubscriptionBackend, StoredPushSubscription};
 use jmap_types::{Id, PushSubscription};
+use mimid_agent_core::with_causes;
 use mimid_agent_store::credentials::CredentialId;
 use mimid_agent_store::push::{PushError, PushSubscriptions, Subscription};
 use serde::{Deserialize, Serialize};
@@ -182,7 +183,7 @@ fn set_error(error: PushError) -> BackendSetError<MemoryError> {
         PushError::TooLong => BackendSetError::SetError(Box::new(
             SetError::new(SetErrorType::InvalidProperties).with_properties(["url".to_owned()]),
         )),
-        other => BackendSetError::Other(MemoryError::new(other.to_string())),
+        other => BackendSetError::Other(MemoryError::new(with_causes(&other))),
     }
 }
 
@@ -401,7 +402,7 @@ impl PushSubscriptionBackend for PushBackend {
                 error = &error as &dyn std::error::Error,
                 "the push subscriptions could not be read"
             );
-            MemoryError::new(error.to_string())
+            MemoryError::new(with_causes(&error))
         })?;
         // A row that is no PushSubscription is left out, as push_rows
         // leaves out one whose ext is not ours, and logged.

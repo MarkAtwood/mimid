@@ -19,6 +19,7 @@
 
 use mimid_agent_core::AgentError;
 use mimid_agent_core::backlog::{Backlog, OutboxRoom};
+use mimid_agent_core::with_causes;
 
 use super::Caller;
 use super::catalogue::label;
@@ -49,7 +50,12 @@ pub fn status_lines(store: &Store) -> Vec<String> {
 fn lines(read: Result<Backlog, AgentError>, mut name: impl FnMut(&str) -> String) -> Vec<String> {
     let backlog = match read {
         Ok(backlog) => backlog,
-        Err(error) => return vec![format!("the outbox and the groups cannot be read: {error}")],
+        Err(error) => {
+            return vec![format!(
+                "the outbox and the groups cannot be read: {}",
+                with_causes(&error)
+            )];
+        }
     };
     let mut out = Vec::new();
     let entries: usize = backlog.outbox.iter().map(OutboxRoom::total).sum();

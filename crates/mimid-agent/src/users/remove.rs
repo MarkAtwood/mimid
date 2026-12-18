@@ -52,11 +52,13 @@ use std::time::SystemTime;
 
 use mimid_agent_core::uri::{room_uri_domain, user_uri_domain};
 use mimid_agent_core::write_gate::WriteGate;
-use mimid_agent_core::{Agent, AgentError, RoomStatus, StateLock, StoredRooms, Tenant, rooms_at};
+use mimid_agent_core::{
+    Agent, AgentError, RoomStatus, StateLock, StoredRooms, Tenant, rooms_at, with_causes,
+};
 use mimid_agent_store::blobs::{BlobStore, MIN_UNREFERENCED_AGE};
 use mimid_agent_store::remove::delete_user;
 
-use super::{Admin, UsersError, Writer, chain, database, take_removal, write_disabled, writer};
+use super::{Admin, UsersError, Writer, database, take_removal, write_disabled, writer};
 use crate::config::Config;
 
 /// The user being removed, disabled, with the locks that keep it so.
@@ -187,7 +189,7 @@ async fn abandon_with<W: Write + ?Sized>(
         Ok(stored) => left_behind(&stored, &removal.others_in()),
         Err(error) => vec![format!(
             "rooms that cannot be named, since the agent's state cannot be read: {}",
-            chain(&error)
+            with_causes(&error)
         )],
     };
     match Admin::of(config) {
@@ -203,7 +205,7 @@ async fn abandon_with<W: Write + ?Sized>(
                 Err(error) => left.push(format!(
                     "perhaps rooms the hub still holds with no member left, which it could \
                      not be asked for: {}",
-                    chain(&error)
+                    with_causes(&error)
                 )),
             }
             if let Err(error) = admin.delete_account(user_uri).await {
@@ -475,7 +477,7 @@ fn account_left(user_uri: &str, error: &UsersError) -> String {
     format!(
         "the hub's account for {user_uri} (mimid admin <hub config> delete-user {user_uri} \
          deletes it): {}",
-        chain(error)
+        with_causes(error)
     )
 }
 

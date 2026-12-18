@@ -152,6 +152,7 @@ use instant_acme::{
     RetryPolicy,
 };
 use mimid_agent_core::backoff::Backoff;
+use mimid_agent_core::with_causes;
 use serde::{Deserialize, Serialize};
 
 use crate::tls::TlsError;
@@ -835,10 +836,12 @@ async fn update_acme_dns(
         })?;
         client = client.add_root_certificate(certificate);
     }
-    let client = client
-        .timeout(ACME_DNS_WITHIN)
-        .build()
-        .map_err(|error| TlsError::Acme(format!("no HTTP client could be built: {error}")))?;
+    let client = client.timeout(ACME_DNS_WITHIN).build().map_err(|error| {
+        TlsError::Acme(format!(
+            "no HTTP client could be built: {}",
+            with_causes(&error)
+        ))
+    })?;
     let url = format!("{}/update", setting.url.trim_end_matches('/'));
     // acme-dns's own API: the two headers from the registration, and a
     // body of the subdomain and the value (*unverified* against a
@@ -862,7 +865,10 @@ async fn update_acme_dns(
         .map_err(|error| {
             // The error may carry the URL but never a header, so there is
             // no credential in it.
-            TlsError::Acme(format!("acme-dns at {url} could not be reached: {error}"))
+            TlsError::Acme(format!(
+                "acme-dns at {url} could not be reached: {}",
+                with_causes(&error)
+            ))
         })?;
     let status = answer.status();
     if !status.is_success() {
@@ -923,7 +929,7 @@ async fn run_hook(hook: &Path, record: &str, value: &str) -> Result<(), TlsError
 /// own problem document is the useful part, and `instant_acme::Error`
 /// carries it.
 fn failed(doing: &str, error: &dyn std::error::Error) -> TlsError {
-    TlsError::Acme(format!("{doing}: {error}"))
+    TlsError::Acme(format!("{doing}: {}", with_causes(error)))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, TlsError> {

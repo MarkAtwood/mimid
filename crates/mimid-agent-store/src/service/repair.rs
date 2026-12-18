@@ -38,6 +38,8 @@
 //! [`Store::epoch`]: crate::Store::epoch
 //! [`Store::resync`]: crate::Store::resync
 
+use mimid_agent_core::with_causes;
+
 use super::Caller;
 use super::catalogue::label;
 use super::leave::active_room;
@@ -100,7 +102,8 @@ pub(super) async fn key_packages<C: Caller + Send>(caller: &mut C, verb: KeyPack
                 plural(published, "KeyPackage", "KeyPackages")
             )),
             Err(error) => caller.say(&format!(
-                "published {published} of {n} KeyPackages, then: {error}"
+                "published {published} of {n} KeyPackages, then: {}",
+                with_causes(&error)
             )),
         }
     }
@@ -115,7 +118,8 @@ pub(super) async fn key_packages<C: Caller + Send>(caller: &mut C, verb: KeyPack
                 .map(|backlog| format!("; {} as last counted", backlog.key_packages))
                 .unwrap_or_default();
             caller.say(&format!(
-                "the provider could not be asked for the KeyPackages: {error}{last}"
+                "the provider could not be asked for the KeyPackages: {}{last}",
+                with_causes(&error)
             ));
         }
     }
@@ -150,7 +154,8 @@ pub(super) async fn did_webvh_refresh<C: Caller + Send>(caller: &mut C) {
             }
         }
         Err(error) => caller.say(&format!(
-            "the did:webvh log file was not taken, and nothing changed: {error}"
+            "the did:webvh log file was not taken, and nothing changed: {}",
+            with_causes(&error)
         )),
     }
 }
@@ -183,7 +188,10 @@ pub(super) async fn epoch<C: Caller + Send>(caller: &mut C, name: &str) {
                  match only if your devices are in the same group (RFC 9420 §8.7)",
             );
         }
-        Err(error) => caller.say(&format!("{room} has no epoch here: {error}")),
+        Err(error) => caller.say(&format!(
+            "{room} has no epoch here: {}",
+            with_causes(&error)
+        )),
     }
 }
 
@@ -211,6 +219,6 @@ pub(super) async fn resync<C: Caller + Send>(caller: &mut C, name: &str) {
                  sent while the group was stuck is not read here"
             ));
         }
-        Err(error) => caller.say(&format!("{room} was not resynced: {error}")),
+        Err(error) => caller.say(&format!("{room} was not resynced: {}", with_causes(&error))),
     }
 }

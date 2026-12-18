@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 
-use mimid_agent_core::{Agent, RoomStatus};
+use mimid_agent_core::{Agent, RoomStatus, with_causes};
 
 use crate::change::Change;
 use crate::record::Ban;
@@ -201,7 +201,11 @@ impl Store {
             .collect();
         for ban in expired {
             if let Err(e) = self.lift_ban(agent, &ban).await {
-                problems.push(format!("lifting the expired ChatBan {}: {e}", ban.key));
+                problems.push(format!(
+                    "lifting the expired ChatBan {}: {}",
+                    ban.key,
+                    with_causes(&e)
+                ));
                 continue;
             }
             self.state().bans.remove(&ban.key);

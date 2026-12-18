@@ -47,6 +47,8 @@
 //! [`Store::rejoin_unplugged`]: crate::Store::rejoin_unplugged
 //! [`Store::hide_room`]: crate::Store::hide_room
 
+use mimid_agent_core::with_causes;
+
 use super::Caller;
 use super::catalogue::label;
 use crate::action::{ActionError, Outcome};
@@ -190,7 +192,7 @@ pub(super) async fn leave<C: Caller + Send>(caller: &mut C, name: &str) {
              unplug {name} takes all your devices out of it instead, which §5 allows; nothing \
              was sent"
         )),
-        Err(error) => caller.say(&format!("{room} was not left: {error}")),
+        Err(error) => caller.say(&format!("{room} was not left: {}", with_causes(&error))),
     }
 }
 
@@ -227,7 +229,10 @@ pub(super) async fn unplug<C: Caller + Send>(caller: &mut C, name: &str) {
              the participant list still names you. You receive nothing from it until plug {back} \
              on this device brings your devices back"
         )),
-        Err(error) => caller.say(&format!("{room} was not unplugged: {error}")),
+        Err(error) => caller.say(&format!(
+            "{room} was not unplugged: {}",
+            with_causes(&error)
+        )),
     }
 }
 
@@ -254,6 +259,9 @@ pub(super) async fn plug<C: Caller + Send>(caller: &mut C, name: &str) {
              your device back, and the participant list is as it was. A new device of yours \
              joins it too; your other devices that unplug took out stay out"
         )),
-        Err(error) => caller.say(&format!("{room} was not plugged back in: {error}")),
+        Err(error) => caller.say(&format!(
+            "{room} was not plugged back in: {}",
+            with_causes(&error)
+        )),
     }
 }

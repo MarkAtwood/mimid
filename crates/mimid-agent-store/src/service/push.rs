@@ -28,6 +28,8 @@
 
 use std::sync::Arc;
 
+use mimid_agent_core::with_causes;
+
 use super::Caller;
 use crate::credentials::{CredentialId, Credentials};
 use crate::push::{PushSubscriptions, Subscription};
@@ -99,7 +101,7 @@ pub async fn drop_numbered(
     // its numbers (Caller::keep_numbers).
     let all = match push.list_all() {
         Ok(all) => all,
-        Err(error) => return format!("push drop failed: {error}"),
+        Err(error) => return format!("push drop failed: {}", with_causes(&error)),
     };
     let Some(subscription) = n.checked_sub(1).and_then(|at| all.get(at)) else {
         return match all.len() {
@@ -115,7 +117,7 @@ pub async fn drop_numbered(
         Ok(true) => format!("dropped {line}"),
         // Unregistered, or registered again, between the two reads.
         Ok(false) => format!("not dropped: {line} was gone already; push lists them again"),
-        Err(error) => format!("push drop failed: {error}"),
+        Err(error) => format!("push drop failed: {}", with_causes(&error)),
     }
 }
 
@@ -141,7 +143,7 @@ pub(super) fn list<C: Caller>(caller: &mut C) {
     let credentials = caller.credentials();
     let lines = match push.list_all() {
         Ok(all) => listing(&all, |id| credential_label(credentials.as_deref(), id)),
-        Err(error) => vec![format!("push failed: {error}")],
+        Err(error) => vec![format!("push failed: {}", with_causes(&error))],
     };
     for line in lines {
         caller.say(&line);

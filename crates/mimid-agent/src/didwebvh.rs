@@ -90,7 +90,7 @@ use axum::response::{IntoResponse, Response};
 use mimid_agent_core::mls_didwebvh::{
     CredentialError, DidWebvhCredential, MAX_DID_LOG_LENGTH, MAX_WITNESS_FILE_LENGTH,
 };
-use mimid_agent_core::{AgentError, DidWebvhApplied};
+use mimid_agent_core::{AgentError, DidWebvhApplied, with_causes};
 use mimid_agent_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -200,19 +200,6 @@ fn refused(status: StatusCode, reason: &str) -> Response {
     (status, Json(json!({"applied": false, "reason": reason}))).into_response()
 }
 
-/// Every message in an error's source chain, joined, so the reason says
-/// what the agent found (for example that the log is not a successor).
-fn reason(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
-}
-
 /// `POST /mimid/did-webvh/log` (see the module documentation).
 pub(crate) async fn post_log(
     State(endpoint): State<Arc<Endpoint>>,
@@ -245,11 +232,11 @@ pub(crate) async fn post_log(
         request.witness_file.unwrap_or_default().into_bytes(),
     ) {
         Ok(credential) => credential,
-        Err(error) => return refused(StatusCode::UNPROCESSABLE_ENTITY, &reason(&error)),
+        Err(error) => return refused(StatusCode::UNPROCESSABLE_ENTITY, &with_causes(&error)),
     };
     match apply_log(&endpoint.store, credential, Source::Endpoint).await {
         Ok(applied) => (StatusCode::OK, Json(applied_body(&applied))).into_response(),
-        Err(error) => refused(StatusCode::UNPROCESSABLE_ENTITY, &reason(&error)),
+        Err(error) => refused(StatusCode::UNPROCESSABLE_ENTITY, &with_causes(&error)),
     }
 }
 

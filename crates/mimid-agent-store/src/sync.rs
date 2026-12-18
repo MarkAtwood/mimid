@@ -126,7 +126,7 @@ use mimid_agent_core::fingerprint::{client_id, device_fingerprint};
 use mimid_agent_core::uri::normalized_uri;
 use mimid_agent_core::{
     Agent, AgentError, Event, Notice, ReceivedMessage, ReportedMessage, RoomClient, RoomStatus,
-    SenderBinding,
+    SenderBinding, with_causes,
 };
 use mimid_telemetry::refusals::Refusal;
 
@@ -191,7 +191,7 @@ pub struct SyncReport {
     /// The agent's problems ([`Event::Problem`]), received attachments
     /// left out or waiting for a retry because they could not be fetched,
     /// opened or stored, and edits and retractions refused (not by the
-    /// original sender), as text.
+    /// original sender), as text with any causes beneath them.
     pub problems: Vec<String>,
     /// Attachments fetched on a retry and added to their messages
     /// ([`crate::retry`]).
@@ -374,7 +374,7 @@ impl Store {
         if let Err(e) = self.list_consents().await {
             report
                 .problems
-                .push(format!("listing the consent records: {e}"));
+                .push(format!("listing the consent records: {}", with_causes(&e)));
         }
         let mut agent = self.agent.lock().await;
         let fetched_before = agent.messages_fetched();
@@ -445,7 +445,7 @@ impl Store {
                 }
                 Err(e) => report
                     .problems
-                    .push(format!("joining this user's rooms: {e}")),
+                    .push(format!("joining this user's rooms: {}", with_causes(&e))),
             }
             // A self room made or joined in this pass lets user actions
             // queue their ops from now on.
@@ -608,7 +608,7 @@ impl Store {
                 provider.mark_changed(Notice::Chat);
                 report
                     .problems
-                    .push(format!("listing this user's rooms: {e}"));
+                    .push(format!("listing this user's rooms: {}", with_causes(&e)));
                 None
             }
         }
@@ -719,9 +719,11 @@ impl Store {
                     InvitePolicy::FromAllowed => match &details {
                         Ok(details) => allowed.contains(&details.inviter),
                         Err(e) => {
-                            report
-                                .problems
-                                .push(format!("invite {}: {e}", invite.number));
+                            report.problems.push(format!(
+                                "invite {}: {}",
+                                invite.number,
+                                with_causes(&e)
+                            ));
                             false
                         }
                     },
@@ -744,9 +746,11 @@ impl Store {
                     report.joined.push(room);
                     settled += 1;
                 }
-                Err(e) => report
-                    .problems
-                    .push(format!("joining invite {}: {e}", invite.number)),
+                Err(e) => report.problems.push(format!(
+                    "joining invite {}: {}",
+                    invite.number,
+                    with_causes(&e)
+                )),
             }
         }
         self.set_invites(pending, changes);
@@ -2407,8 +2411,9 @@ pub(crate) fn keep_reportable(
         // error, since the message itself is stored.
         Err(e) => {
             report.problems.push(format!(
-                "{}: a message was not kept for reports, so it cannot be reported: {e}",
-                received.room
+                "{}: a message was not kept for reports, so it cannot be reported: {}",
+                received.room,
+                with_causes(&e)
             ));
             None
         }

@@ -74,6 +74,7 @@
 //!   gets the NOTICE alone (§7.38). `RESTART` is 481, the one numeric
 //!   Modern gives a command it calls optional.
 
+use mimid_agent_core::with_causes;
 use mimid_agent_store::action::{ActionError, MemberChanges, Outcome, Role, SendOptions};
 use mimid_agent_store::convert::MessageRef;
 use mimid_agent_store::record::Key;
@@ -1220,7 +1221,10 @@ impl Session {
             Err(error) => {
                 self.numeric(
                     "403",
-                    &[target, &one_line(&format!("Cannot host the room: {error}"))],
+                    &[
+                        target,
+                        &one_line(&format!("Cannot host the room: {}", with_causes(&error))),
+                    ],
                 );
             }
         }
@@ -1263,7 +1267,8 @@ impl Session {
                      back in, and is still listed under its URI (/msg *mimid rooms)"
                 ));
                 self.server_notice_cut(&format!(
-                    "mimid: {error}; {}",
+                    "mimid: {}; {}",
+                    with_causes(&error),
                     mimid_agent_store::service::catalogue::JOIN_REFUSED
                 ));
                 self.host(target).await;
@@ -1275,8 +1280,9 @@ impl Session {
                     &[
                         target,
                         &one_line(&format!(
-                            "Cannot join {uri}, the room you left: {error}; JOIN another name to \
-                             host a new room"
+                            "Cannot join {uri}, the room you left: {}; JOIN another name to \
+                             host a new room",
+                            with_causes(&error)
                         )),
                     ],
                 );
@@ -1312,7 +1318,8 @@ impl Session {
                         &[
                             target,
                             &one_line(&format!(
-                                "Cannot join channel (+i): {error}; {}",
+                                "Cannot join channel (+i): {}; {}",
+                                with_causes(&error),
                                 mimid_agent_store::service::catalogue::JOIN_REFUSED
                             )),
                         ],
@@ -1320,7 +1327,10 @@ impl Session {
                 } else {
                     self.numeric(
                         "403",
-                        &[target, &one_line(&format!("Cannot join: {error}"))],
+                        &[
+                            target,
+                            &one_line(&format!("Cannot join: {}", with_causes(&error))),
+                        ],
                     );
                 }
             }
@@ -1364,7 +1374,13 @@ impl Session {
                 } else {
                     "No such invite"
                 };
-                self.numeric("403", &[target, &one_line(&format!("{why}: {error}"))]);
+                self.numeric(
+                    "403",
+                    &[
+                        target,
+                        &one_line(&format!("{why}: {}", with_causes(&error))),
+                    ],
+                );
                 false
             }
         }
@@ -1459,7 +1475,10 @@ impl Session {
                     .channels
                     .get(key)
                     .map_or_else(|| key.to_owned(), |view| view.name.clone());
-                self.server_notice(&format!("mimid: leaving {channel} failed: {error}"));
+                self.server_notice(&format!(
+                    "mimid: leaving {channel} failed: {}",
+                    with_causes(&error)
+                ));
             }
         }
     }
@@ -1523,7 +1542,10 @@ impl Session {
                         if !notice {
                             self.numeric(
                                 "404",
-                                &[target, &one_line(&format!("Cannot send: {error}"))],
+                                &[
+                                    target,
+                                    &one_line(&format!("Cannot send: {}", with_causes(&error))),
+                                ],
                             );
                         }
                         return;
@@ -1631,7 +1653,10 @@ impl Session {
                 if !notice {
                     self.numeric(
                         "404",
-                        &[target, &one_line(&format!("Cannot send: {error}"))],
+                        &[
+                            target,
+                            &one_line(&format!("Cannot send: {}", with_causes(&error))),
+                        ],
                     );
                 }
             }
@@ -1711,7 +1736,8 @@ impl Session {
             // user may not, and the redaction spec has no code for a
             // server that cannot act now (decision mimid-1wgh.301).
             Err(error @ ActionError::Remote(_)) => self.server_notice(&format!(
-                "mimid: the message in {target} was not deleted: {error}"
+                "mimid: the message in {target} was not deleted: {}",
+                with_causes(&error)
             )),
             Err(error) => fail(
                 self,
@@ -1719,7 +1745,10 @@ impl Session {
                     "REDACT_FORBIDDEN".into(),
                     target,
                     msgid,
-                    one_line(&format!("The message was not deleted: {error}")),
+                    one_line(&format!(
+                        "The message was not deleted: {}",
+                        with_causes(&error)
+                    )),
                 ],
             ),
         }
@@ -1798,7 +1827,7 @@ impl Session {
                 self.save().await;
             }
             Err(error) => {
-                let text = one_line(&format!("Reaction not sent: {error}"));
+                let text = one_line(&format!("Reaction not sent: {}", with_causes(&error)));
                 let server = self.shared.server.clone();
                 self.send(&Out::new(&server, "NOTICE", vec![target.to_owned(), text]));
             }
@@ -1913,7 +1942,8 @@ impl Session {
                 );
             }
             Err(error) => self.server_notice(&format!(
-                "mimid: the modes of {channel} were not changed: {error}"
+                "mimid: the modes of {channel} were not changed: {}",
+                with_causes(&error)
             )),
         }
     }
@@ -1990,7 +2020,10 @@ impl Session {
                 ));
                 self.save().await;
             }
-            Err(error) => self.server_notice(&format!("mimid: {mask} in {channel}: {error}")),
+            Err(error) => self.server_notice(&format!(
+                "mimid: {mask} in {channel}: {}",
+                with_causes(&error)
+            )),
         }
     }
 
@@ -2021,11 +2054,14 @@ impl Session {
                         channel,
                         "o",
                         nick,
-                        &format!("Cannot {mode} {nick}: {error}"),
+                        &format!("Cannot {mode} {nick}: {}", with_causes(&error)),
                     ],
                 );
             }
-            Err(error) => self.server_notice(&format!("mimid: {nick} in {channel}: {error}")),
+            Err(error) => self.server_notice(&format!(
+                "mimid: {nick} in {channel}: {}",
+                with_causes(&error)
+            )),
         }
     }
 
@@ -2066,7 +2102,8 @@ impl Session {
                 );
             }
             Err(error) => self.server_notice(&format!(
-                "mimid: the subject of {channel} was not changed: {error}"
+                "mimid: the subject of {channel} was not changed: {}",
+                with_causes(&error)
             )),
         }
     }
@@ -2387,7 +2424,10 @@ impl Session {
                 return;
             }
             Ok(Err(error)) => {
-                self.service_says(&format!("that transfer could not be read: {error}"));
+                self.service_says(&format!(
+                    "that transfer could not be read: {}",
+                    with_causes(&error)
+                ));
                 return;
             }
             Err(_) => {
@@ -2438,7 +2478,10 @@ impl Session {
             }
             Err(error) => {
                 self.own_sends.remove(&message_key);
-                self.service_says(&format!("that attachment was not sent: {error}"));
+                self.service_says(&format!(
+                    "that attachment was not sent: {}",
+                    with_causes(&error)
+                ));
             }
         }
     }
@@ -3401,7 +3444,13 @@ impl Session {
         let room = match self.direct_for(&uri).await {
             Ok(key) => key,
             Err(error) => {
-                self.numeric("404", &[&nick, &one_line(&format!("Cannot send: {error}"))]);
+                self.numeric(
+                    "404",
+                    &[
+                        &nick,
+                        &one_line(&format!("Cannot send: {}", with_causes(&error))),
+                    ],
+                );
                 return;
             }
         };
@@ -3425,7 +3474,13 @@ impl Session {
             }
             Err(error) => {
                 self.own_sends.remove(&message_key);
-                self.numeric("404", &[&nick, &one_line(&format!("Cannot send: {error}"))]);
+                self.numeric(
+                    "404",
+                    &[
+                        &nick,
+                        &one_line(&format!("Cannot send: {}", with_causes(&error))),
+                    ],
+                );
             }
         }
     }
@@ -3624,7 +3679,10 @@ impl Session {
                 self.numeric("401", &[&nick, "No such nick/channel"]);
             }
             Err(TakeOutError::Failed(error)) => {
-                self.server_notice(&format!("mimid: removing {nicks} from {channel}: {error}"));
+                self.server_notice(&format!(
+                    "mimid: removing {nicks} from {channel}: {}",
+                    with_causes(&error)
+                ));
             }
         }
     }
@@ -3683,9 +3741,10 @@ impl Session {
                 self.numeric("341", &[&who.nick, &name]);
                 self.save().await;
             }
-            Err(error) => {
-                self.server_notice(&format!("mimid: inviting {nick} to {channel}: {error}"))
-            }
+            Err(error) => self.server_notice(&format!(
+                "mimid: inviting {nick} to {channel}: {}",
+                with_causes(&error)
+            )),
         }
     }
 

@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use mimid_agent_core::with_causes;
 use mimid_agent_store::Store;
 use mimid_agent_store::api::{Authenticator, StoreApi};
 use mimid_agent_store::record::Key;
@@ -774,7 +775,7 @@ impl Session {
     /// Saves the store after a write; a failure is told to the client.
     pub(crate) async fn save(&mut self) {
         if let Err(error) = self.shared.store.save().await {
-            self.server_notice(&format!("mimid: saving failed: {error}"));
+            self.server_notice(&format!("mimid: saving failed: {}", with_causes(&error)));
         }
     }
 
@@ -808,7 +809,8 @@ impl Session {
         if let Some(error) = failed {
             self.server_notice(&format!(
                 "mimid: a message shown here could not be marked read, so its read rule \
-                 has not run: {error}"
+                 has not run: {}",
+                with_causes(&error)
             ));
         }
     }
