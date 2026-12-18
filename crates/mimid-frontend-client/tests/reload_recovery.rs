@@ -700,8 +700,19 @@ async fn a_hook_that_keeps_up_sees_every_change_without_a_reload() {
         .await
         .unwrap();
     until_up(&client).await;
+    let mut ticks = client.subscribe();
     sent_rx.await.unwrap();
     seen.until_changes(CHANGES as usize).await;
+    // The hook runs before the feed publishes the batch, so the changes
+    // it saw and `last_seq` are not the same event. Wait for the tick
+    // that publication sends rather than assume it has happened.
+    tokio::time::timeout(WAIT, async {
+        while client.last_seq() < CHANGES {
+            tick("for the published changes", &mut ticks).await;
+        }
+    })
+    .await
+    .expect("the feed publishes the hooked changes");
 
     assert_eq!(seen.change_count(), CHANGES as usize);
     assert_eq!(seen.count(), 1, "only the first load");
