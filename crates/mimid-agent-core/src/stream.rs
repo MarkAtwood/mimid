@@ -1048,6 +1048,9 @@ struct Link {
     closed: AtomicBool,
     /// The notices every connection sets ([`Stream::take_changed`]).
     notices: Arc<Notices>,
+    /// This provider's retry budget, breaker and slow start (module
+    /// [`crate::recovery`]).
+    recovery: Arc<crate::recovery::Recovery>,
     /// The connection attachments go over ([`Stream::transfer`]).
     bulk: Bulk,
     /// Test only: the requests counted and held ([`Stream::hold_next`]).
@@ -1360,6 +1363,7 @@ impl Link {
             lost,
             closed: AtomicBool::new(false),
             notices,
+            recovery: Arc::new(crate::recovery::Recovery::new()),
             bulk: Bulk::new(),
             #[cfg(feature = "fail-points")]
             points: FailPoints::default(),
@@ -1382,7 +1386,11 @@ impl Link {
     /// Opens a connection whose reader and writer notify `lost` when
     /// they end, and takes its hello ([`Link::adopt`]); a connection
     /// whose hello is not taken is closed.
-    async fn open_connection(&self, lost: &Arc<Notify>) -> Result<Connection, AgentError> {
+    async fn open_connection(
+        &self,
+        lost: &Arc<Notify>,
+        main: bool,
+    ) -> Result<Connection, AgentError> {
         let (connection, hello) = Connection::open(
             &self.url,
             &self.tls,
@@ -1392,7 +1400,7 @@ impl Link {
             &self.notices,
         )
         .await?;
-        if let Err(error) = self.adopt(hello) {
+        if let Err(error) = self.adopt(hello, main) {
             connection.close().await;
             return Err(error);
         }
@@ -1411,7 +1419,7 @@ impl Link {
     /// every later call fails with [`AgentError::WrongUser`]. A hello
     /// whose `hubSender` does not parse is not taken either, as at the
     /// first connection, and the stream stays as it was.
-    fn adopt(&self, hello: ProviderHello) -> Result<(), AgentError> {
+    fn adopt(&self, hello: ProviderHello, main: bool) -> Result<(), AgentError> {
         let mut current = lock(&self.hello);
         if normalized_uri(&hello.user_uri) != normalized_uri(&current.user_uri) {
             tracing::error!(
@@ -1449,7 +1457,10 @@ impl Link {
             );
         }
         *current = hello;
-        self.reached.store(true, Ordering::SeqCst);
+        let reconnected = self.reached.swap(true, Ordering::SeqCst);
+        if main && reconnected {
+            self.recovery.reconnected();
+        }
         Ok(())
     }
 
@@ -1692,7 +1703,7 @@ impl Stream {
             tokio::time::sleep_until(until).await;
             current = link.connection.lock().await;
         }
-        let connection = link.open_connection(&link.lost).await?;
+        let connection = link.open_connection(&link.lost, true).await?;
         *current = Arc::new(connection);
         // The new connection is not subscribed: the sync subscribes it
         // (module documentation).
@@ -1718,7 +1729,7 @@ impl Stream {
             tokio::time::sleep_until(until).await;
             current = link.connection.lock().await;
         }
-        let connection = link.open_connection(&link.lost).await?;
+        let connection = link.open_connection(&link.lost, true).await?;
         *current = Arc::new(connection);
         Ok(Arc::clone(&current))
     }
@@ -1761,7 +1772,7 @@ impl Stream {
                 // Never subscribed, so it wakes no sync: nothing is
                 // delivered on it, and no Changed (binary-live-stream.md
                 // Sections 4.6, 7).
-                let opened = link.open_connection(&bulk.lost).await;
+                let opened = link.open_connection(&bulk.lost, false).await;
                 let connection = match opened {
                     Ok(opened) => {
                         *lock(&bulk.reopen) = Reopen::default();
@@ -1823,19 +1834,48 @@ impl Stream {
     ) -> Result<Result<AckResult, ErrorMessage>, AgentError> {
         let mut attempt = 0;
         loop {
+            // Admitted first: a request refused here is not sent, and
+            // its caller keeps it for the next sync or action. The
+            // connection for attachments is exempt: it has its own
+            // open backoff (decision mimid-1wgh.184), and its failures
+            // are not the main connection's.
+            let mut pass = if bulk {
+                None
+            } else {
+                Some(self.link.recovery.admit(method).await?)
+            };
             #[cfg(feature = "fail-points")]
             self.link.points.saw(&op);
-            self.link.before_request(op.kind()).await?;
+            let before = self.link.before_request(op.kind()).await;
+            crate::recovery::record_opt(&mut pass, &before);
+            before?;
             #[cfg(feature = "fail-points")]
             if let Some(error) = self.link.points.answer_instead(&op) {
+                if let Some(pass) = pass.as_mut() {
+                    pass.record(crate::recovery::Outcome::of_error(&method_error(
+                        method, &error,
+                    )));
+                }
                 return Ok(Err(error));
             }
             let answer = if bulk {
                 let (connection, _in_use) = self.bulk().await?;
                 connection.call(method, op.clone()).await?
             } else {
-                self.connection().await?.call(method, op.clone()).await?
+                let connection = self.connection().await;
+                crate::recovery::record_opt(&mut pass, &connection);
+                let connection = connection?;
+                let answer = connection.call(method, op.clone()).await;
+                crate::recovery::record_opt(&mut pass, &answer);
+                answer?
             };
+            let health = match &answer {
+                Ok(_) => crate::recovery::Outcome::Answered,
+                Err(error) => crate::recovery::Outcome::of_error(&method_error(method, error)),
+            };
+            if let Some(pass) = pass {
+                pass.finish(health);
+            }
             let wait = match &answer {
                 Err(error) if error.code == mimid_live::code::RATE_LIMITED => {
                     crate::provider::rate_limited_wait(attempt, error.retry_after)
@@ -1864,6 +1904,23 @@ impl Stream {
             .get(&kind)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Test only: the most requests in flight to the provider now
+    /// (slow start; module [`crate::recovery`]).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recovery_window(&self) -> usize {
+        self.link.recovery.window()
+    }
+
+    /// Test only: whether the provider's breaker is open or probing.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recovery_paused(&self) -> bool {
+        self.link.recovery.paused()
     }
 
     /// Test only: the reconnection task's steps so far, in order, once
@@ -1992,16 +2049,30 @@ impl Stream {
     /// call sends is such a point already.
     pub async fn barrier(&self) -> Result<(), AgentError> {
         const WHAT: &str = "Barrier";
-        let connection = self.connection().await?;
+        let mut pass = self.link.recovery.admit(WHAT).await?;
+        let connection = self.connection().await;
+        crate::recovery::record(&mut pass, &connection);
+        let connection = connection?;
         if !lock(&connection.shared.feed).subscribed {
+            pass.finish(crate::recovery::Outcome::Answered);
             return Ok(());
         }
-        self.link.before_request(OpKind::Barrier).await?;
-        connection
-            .call(WHAT, Op::Barrier)
-            .await?
-            .map(drop)
-            .map_err(|error| method_error(WHAT, &error))
+        let before = self.link.before_request(OpKind::Barrier).await;
+        crate::recovery::record(&mut pass, &before);
+        before?;
+        let answer = connection.call(WHAT, Op::Barrier).await;
+        crate::recovery::record(&mut pass, &answer);
+        let answer = answer?;
+        let result = match answer {
+            Ok(_) => Ok(()),
+            Err(error) => Err(method_error(WHAT, &error)),
+        };
+        let health = match &result {
+            Ok(()) => crate::recovery::Outcome::Answered,
+            Err(error) => crate::recovery::Outcome::of_error(error),
+        };
+        pass.finish(health);
+        result
     }
 
     /// The Messages stored since `since` (every Message when `None`, or
@@ -2016,14 +2087,19 @@ impl Stream {
         from_now: bool,
     ) -> Result<(String, Vec<Fetched>), AgentError> {
         const WHAT: &str = "Subscribe";
-        let mut connection = self.connection().await?;
+        let mut pass = self.link.recovery.admit(WHAT).await?;
+        let connection = self.connection().await;
+        crate::recovery::record(&mut pass, &connection);
+        let mut connection = connection?;
         let current = {
             let feed = lock(&connection.shared.feed);
             feed.subscribed && feed.cursor.as_deref() == since
         };
         if !current {
             if lock(&connection.shared.feed).subscribed {
-                connection = self.reconnect().await?;
+                let reconnected = self.reconnect().await;
+                crate::recovery::record(&mut pass, &reconnected);
+                connection = reconnected?;
             }
             let from_now = from_now && since.is_none();
             let first_after = if since.is_none() && !from_now {
@@ -2031,17 +2107,33 @@ impl Stream {
             } else {
                 None
             };
-            match subscribe(&self.link, &connection, since, first_after, from_now).await? {
+            let subscribed = subscribe(&self.link, &connection, since, first_after, from_now).await;
+            crate::recovery::record(&mut pass, &subscribed);
+            match subscribed? {
                 Ok(()) => {}
                 // findings log F12: only what followed the last Message
                 // handled in each Chat.
                 Err(error) if error.code == code::CANNOT_RESUME && since.is_some() => {
-                    connection = self.reconnect().await?;
-                    subscribe(&self.link, &connection, None, Some(after), false)
-                        .await?
-                        .map_err(|error| method_error(WHAT, &error))?;
+                    let reconnected = self.reconnect().await;
+                    crate::recovery::record(&mut pass, &reconnected);
+                    connection = reconnected?;
+                    let subscribed =
+                        subscribe(&self.link, &connection, None, Some(after), false).await;
+                    crate::recovery::record(&mut pass, &subscribed);
+                    match subscribed? {
+                        Ok(()) => {}
+                        Err(error) => {
+                            let error = method_error(WHAT, &error);
+                            pass.record(crate::recovery::Outcome::of_error(&error));
+                            return Err(error);
+                        }
+                    }
                 }
-                Err(error) => return Err(method_error(WHAT, &error)),
+                Err(error) => {
+                    let error = method_error(WHAT, &error);
+                    pass.record(crate::recovery::Outcome::of_error(&error));
+                    return Err(error);
+                }
             }
         }
         let mut feed = lock(&connection.shared.feed);
@@ -2050,6 +2142,7 @@ impl Stream {
             .iter()
             .rposition(|item| matches!(item, Item::Position(_)))
         else {
+            pass.finish(crate::recovery::Outcome::Answered);
             return Ok((feed.cursor.clone().unwrap_or_default(), Vec::new()));
         };
         let mut messages = Vec::new();
@@ -2065,6 +2158,7 @@ impl Stream {
             }
         }
         feed.cursor = Some(state.clone());
+        pass.finish(crate::recovery::Outcome::Answered);
         Ok((state, messages))
     }
 }
@@ -2536,6 +2630,97 @@ pub(crate) mod tests {
         }
     }
 
+    /// Bead mimid-1wgh.6.98, item 4: after a reconnect the first
+    /// subscription resumes from the saved message state, not from the
+    /// account's whole history, and it is the one request slow start
+    /// lets through before the provider has answered.
+    #[cfg(feature = "fail-points")]
+    #[tokio::test]
+    async fn the_first_request_after_a_reconnect_resumes_and_starts_slow() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(
+            Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                .await
+                .unwrap(),
+        );
+        let mut socket = accepted.recv().await.unwrap();
+        let after = BTreeMap::new();
+
+        // The subscription the agent makes from its saved state.
+        let call = {
+            let stream = Arc::clone(&stream);
+            tokio::spawn(async move {
+                stream
+                    .messages_since(Some("saved-state"), &after, false)
+                    .await
+            })
+        };
+        let request = next_request(&mut socket).await;
+        assert!(
+            matches!(
+                &request.op,
+                Op::Subscribe { since: Some(since), .. } if since == "saved-state"
+            ),
+            "{:?}",
+            request.op
+        );
+        send(
+            &mut socket,
+            ack(
+                request.id,
+                AckResult::Subscribe {
+                    state: "state-after".to_owned(),
+                },
+            ),
+        )
+        .await;
+        call.await.unwrap().unwrap();
+        assert_eq!(stream.recovery_window(), crate::recovery::MAX_IN_FLIGHT);
+
+        // The provider goes away. The next request opens a new
+        // connection, whose subscription is held before it is sent: one
+        // request in flight, at the slow-start window.
+        drop(socket);
+        let lost = stream.reconnections(1).await;
+        assert!(matches!(lost[0], Reconnection::Lost { .. }), "{lost:?}");
+        let mut held = stream.hold_next(OpKind::Subscribe);
+        let call = {
+            let stream = Arc::clone(&stream);
+            let after = BTreeMap::new();
+            tokio::spawn(async move {
+                stream
+                    .messages_since(Some("saved-state"), &after, false)
+                    .await
+            })
+        };
+        held.reached().await;
+        let mut socket = accepted.recv().await.unwrap();
+        assert_eq!(stream.recovery_window(), 1, "slow start after reconnect");
+        held.release();
+        let request = next_request(&mut socket).await;
+        assert!(
+            matches!(
+                &request.op,
+                Op::Subscribe { since: Some(since), .. } if since == "saved-state"
+            ),
+            "the first request after a reconnect pulled more than the saved state: {:?}",
+            request.op
+        );
+        send(
+            &mut socket,
+            ack(
+                request.id,
+                AckResult::Subscribe {
+                    state: "state-after".to_owned(),
+                },
+            ),
+        )
+        .await;
+        call.await.unwrap().unwrap();
+        assert_eq!(stream.recovery_window(), 2, "the answer doubles it");
+        stream.close().await;
+    }
+
     /// Bead mimid-hehk.333: a connection-level `rateLimited` with a
     /// `retryAfter` is waited out before a new connection is opened.
     #[cfg(feature = "fail-points")]
@@ -2948,7 +3133,7 @@ pub(crate) mod tests {
         next.fetches_assets = false;
         next.accepted_rooms = true;
         let captured = mimid_telemetry::logging::testing::lines(|| {
-            stream.link.adopt(next).unwrap();
+            stream.link.adopt(next, true).unwrap();
         });
         let event = captured
             .iter()

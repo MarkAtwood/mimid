@@ -690,6 +690,24 @@ impl ProviderHandle {
         self.stream().requests(kind)
     }
 
+    /// Test only (feature `fail-points`): the most requests in flight
+    /// to the provider now (slow start; module `recovery`).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recovery_window(&self) -> usize {
+        self.stream().recovery_window()
+    }
+
+    /// Test only (feature `fail-points`): whether the provider's
+    /// breaker is open or probing.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recovery_paused(&self) -> bool {
+        self.stream().recovery_paused()
+    }
+
     /// Test only (feature `fail-points`): the steps of the stream's
     /// reconnection task so far, once there are at least `count`: each
     /// loss it saw with the delay it drew, and each delay that ran out

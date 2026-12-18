@@ -84,6 +84,11 @@
 //!   Commit, proposal, join, room, invite and KeyPackage is refused
 //!   ([`AgentError::NotReached`]), and a did:webvh credential taken at
 //!   such a start is offered to no room. A first start needs the provider.
+//! - A provider's retry budget, circuit breaker and slow-start window
+//!   (module `recovery`; decision mimid-1wgh.6.98.1) are in memory, one
+//!   per agent: a restart starts closed at the full window with a fresh
+//!   budget. The attachment connection is outside them: it has its own
+//!   open backoff (decision mimid-1wgh.184).
 //! - With a BasicCredential the identity is the user URI, so the devices
 //!   of one user present the same identity: mimid members accept that,
 //!   but mls-rs refuses two leaves with the same identity (the
@@ -354,6 +359,7 @@ pub mod media;
 mod outbox;
 pub mod peers;
 mod provider;
+mod recovery;
 pub mod self_room;
 mod server_tls;
 mod state;
