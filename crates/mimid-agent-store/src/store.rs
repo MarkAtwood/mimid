@@ -40,8 +40,11 @@ pub trait Frontend: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Why it could not, as text; the save then writes nothing. The
-    /// changes are not handed to it again.
+    /// Why it could not, with its sources; the save then writes nothing.
+    /// The changes are not handed to it again. A front end's failure is
+    /// kept whole in [`FileError::Frontend`], so a local report or log
+    /// shows the reason beneath the outer error (bead mimid-hehk.354);
+    /// text sent to a peer or the hub must not use it.
     ///
     /// A save whose future is dropped part way publishes nothing and
     /// hands the same changes again at the next save (bead
@@ -51,7 +54,7 @@ pub trait Frontend: Send + Sync {
         &'a self,
         store: &'a Store,
         changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), crate::FrontendError>> + Send + 'a>>;
 
     /// The blob ids this front end's `ext` in `state` names, which the
     /// blob store must keep ([`Store::blobs_in_use`]) and the user may

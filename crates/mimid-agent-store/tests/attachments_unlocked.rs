@@ -442,7 +442,8 @@ impl Frontend for Seen {
         &'a self,
         store: &'a Store,
         changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+    {
         for change in changes {
             match change {
                 Change::MessageAdded(key) => {
@@ -675,7 +676,8 @@ impl Frontend for ParksAtAdded {
         &'a self,
         _store: &'a Store,
         changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+    {
         let parked = if changes.iter().any(|c| matches!(c, Change::MessageAdded(_))) {
             self.armed.lock().unwrap().take()
         } else {

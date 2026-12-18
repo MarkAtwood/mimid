@@ -1704,11 +1704,12 @@ async fn each_round_of_the_runner_is_published_once() {
             &'a self,
             _store: &'a Store,
             _changes: &'a [Change],
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+        {
             let fail = self.0.load(Ordering::SeqCst);
             Box::pin(async move {
                 if fail {
-                    Err("the front end refuses".to_owned())
+                    Err("the front end refuses".into())
                 } else {
                     Ok(())
                 }
@@ -1921,6 +1922,7 @@ async fn the_runner_reports_each_sync_outcome_to_the_hook() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use mimid_agent_core::with_causes;
     use mimid_agent_store::runner::{AfterSync, Runner, RunnerHooks, RunnerOptions};
     use mimid_agent_store::{Change, Frontend, SyncError, SyncReport};
 
@@ -1935,7 +1937,9 @@ async fn the_runner_reports_each_sync_outcome_to_the_hook() {
             _store: &'a Store,
             outcome: Result<&'a SyncReport, &'a SyncError>,
         ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-            let entry = outcome.map(|r| r.messages).map_err(ToString::to_string);
+            let entry = outcome
+                .map(|r| r.messages)
+                .map_err(|error| with_causes(error));
             let seen = Arc::clone(&self.0);
             let pushed = Arc::clone(&self.1);
             Box::pin(async move {
@@ -1956,11 +1960,12 @@ async fn the_runner_reports_each_sync_outcome_to_the_hook() {
             &'a self,
             _store: &'a Store,
             _changes: &'a [Change],
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+        {
             let fail = self.0.load(Ordering::Relaxed);
             Box::pin(async move {
                 if fail {
-                    Err("the front end refuses".to_owned())
+                    Err("the front end refuses".into())
                 } else {
                     Ok(())
                 }
@@ -3084,8 +3089,9 @@ async fn a_failed_initial_sync_returns_its_startup_permit() {
             &'a self,
             _store: &'a Store,
             _changes: &'a [Change],
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-            Box::pin(async { Err("the front end refuses".to_owned()) })
+        ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+        {
+            Box::pin(async { Err("the front end refuses".into()) })
         }
     }
 

@@ -155,7 +155,8 @@ impl Frontend for IrcExt {
         &'a self,
         store: &'a Store,
         changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+    {
         Box::pin(async move {
             note_changes(
                 &StoreLocks {

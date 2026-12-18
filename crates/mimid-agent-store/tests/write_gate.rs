@@ -327,7 +327,8 @@ impl Frontend for BatchSizes {
         &'a self,
         _store: &'a Store,
         changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+    {
         let messages = changes
             .iter()
             .filter(|change| matches!(change, Change::MessageAdded(_)))
@@ -351,14 +352,15 @@ impl Frontend for FailSecondBatch {
         &'a self,
         _store: &'a Store,
         changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+    {
         let messages = changes
             .iter()
             .filter(|change| matches!(change, Change::MessageAdded(_)))
             .count();
         if messages > 0 && self.saves.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
             self.failed.store(true, Ordering::SeqCst);
-            return Box::pin(async { Err("the second catch-up batch's save".to_owned()) });
+            return Box::pin(async { Err("the second catch-up batch's save".into()) });
         }
         Box::pin(async { Ok(()) })
     }
@@ -654,7 +656,8 @@ impl Frontend for TurnWatch {
         &'a self,
         _store: &'a Store,
         _changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+    {
         Box::pin(async { Ok(()) })
     }
 

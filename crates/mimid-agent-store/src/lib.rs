@@ -153,6 +153,11 @@ pub mod sync;
 pub use action::ActionError;
 pub use change::Change;
 pub use db::FileError;
+/// A front end's failure in [`Frontend::before_save`], kept whole so a
+/// local report or log can show every error beneath its outer message
+/// (bead mimid-hehk.354). Never `anyhow::Error`: this is a library's
+/// open-ended error (AGENTS.md).
+pub type FrontendError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub use expiry::ExpiryError;
 pub use feed::{Boot, Stale, TooOld};
 pub use history::{Direction, Page, Point};

@@ -150,11 +150,12 @@ impl Frontend for FailingSaves {
         &'a self,
         _store: &'a Store,
         _changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+    {
         let failing = self.0.load(Ordering::SeqCst);
         Box::pin(async move {
             if failing {
-                Err("this test fails the save".to_owned())
+                Err("this test fails the save".into())
             } else {
                 Ok(())
             }

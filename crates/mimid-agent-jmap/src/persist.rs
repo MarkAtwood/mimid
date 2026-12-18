@@ -72,7 +72,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use mimid_agent_store::record::{self, Ext, RoomStatus};
-use mimid_agent_store::{Change, FileError, Frontend, State, Store};
+use mimid_agent_store::{Change, FileError, Frontend, FrontendError, State, Store};
 
 use crate::backend::AgentChat;
 use crate::project::{delivery_json, delivery_state};
@@ -102,6 +102,12 @@ pub enum PersistError {
     /// The in-memory store refused a read.
     #[error("reading the objects to store: {0}")]
     Store(String),
+    /// A front end could not bring its part of the records up to date
+    /// before a save ([`mimid_agent_store::Frontend`]); its error is the
+    /// source, so the reason beneath it reaches the local report or log
+    /// (bead mimid-hehk.354).
+    #[error("a front end's part of the plaintext store")]
+    Frontend(#[source] mimid_agent_store::FrontendError),
 }
 
 /// The backend's objects by type name and id.
@@ -122,7 +128,7 @@ fn file_error(path: &Path, error: FileError) -> PersistError {
             source: std::io::Error::other(source),
         },
         FileError::Malformed(reason) => malformed(path, reason),
-        FileError::Frontend(reason) => PersistError::Store(reason),
+        FileError::Frontend(source) => PersistError::Frontend(source),
         e => malformed(path, e.to_string()),
     }
 }
@@ -488,11 +494,11 @@ impl Frontend for JmapExt {
         &'a self,
         store: &'a Store,
         changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), FrontendError>> + Send + 'a>> {
         Box::pin(async move {
             self.project(store, changes)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| Box::new(e) as FrontendError)?;
             if !store.has_database() {
                 return Ok(());
             }
@@ -608,8 +614,12 @@ pub(crate) fn unreadable_blob(store: &Store, object: &Map<String, Value>) -> Opt
 }
 
 impl JmapExt {
-    async fn all<O: GetObject + Serialize + Send + Sync>(&self) -> Result<Vec<Value>, String> {
-        let failed = |e: &dyn std::fmt::Display| format!("reading the objects to store: {e}");
+    async fn all<O: GetObject + Serialize + Send + Sync>(
+        &self,
+    ) -> Result<Vec<Value>, FrontendError> {
+        let failed = |e: &dyn std::fmt::Display| {
+            FrontendError::from(format!("reading the objects to store: {e}"))
+        };
         let (objects, _) = self
             .inner
             .get_objects::<O>(&self.account, &self.account, None, None)
@@ -824,5 +834,31 @@ mod error_tests {
             Some(rusqlite::ErrorCode::DiskFull)
         );
         assert!(std::error::Error::source(&error).is_some());
+    }
+
+    /// Bead mimid-hehk.354: a front end's failure keeps the reason
+    /// beneath its outer error when a JMAP sync reports it, too.
+    #[test]
+    fn a_frontend_failure_keeps_its_source_in_the_sync_error() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("showing the changes")]
+        struct Show(#[source] Cause);
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("the front end's storage is unavailable")]
+        struct Cause;
+
+        let error = file_error(
+            Path::new("the plaintext store"),
+            FileError::Frontend(Box::new(Show(Cause))),
+        );
+        assert!(matches!(error, PersistError::Frontend(_)), "{error:?}");
+        let error = crate::sync::SyncError::Persist(error);
+        let text = mimid_agent_core::with_causes(&error);
+        assert!(text.contains("showing the changes"), "{text}");
+        assert!(
+            text.contains("the front end's storage is unavailable"),
+            "{text}"
+        );
     }
 }

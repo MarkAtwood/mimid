@@ -139,9 +139,11 @@ pub enum FileError {
     #[error("the plaintext store is malformed: {0}")]
     Malformed(String),
     /// A front end could not bring its part of the records up to date
-    /// before a save ([`crate::Frontend`]).
-    #[error("a front end's part of the plaintext store: {0}")]
-    Frontend(String),
+    /// before a save ([`crate::Frontend`]). The error it failed with is
+    /// the source, so a local report or log shows the reason beneath it
+    /// (bead mimid-hehk.354).
+    #[error("a front end's part of the plaintext store")]
+    Frontend(#[source] crate::FrontendError),
     /// The agent could not acknowledge what the save stored; nothing was
     /// written, and the agent delivers it again.
     #[error("acknowledging what the agent delivered")]

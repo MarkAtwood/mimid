@@ -848,12 +848,7 @@ async fn sync_loop(
         let outcome = store.sync().await;
         match &outcome {
             Ok(report) => log_report(store.user(), report),
-            Err(error) => tracing::warn!(
-                name: "agent_sync_failed",
-                user = %store.user(),
-                error = error as &dyn std::error::Error,
-                "sync with the server failed"
-            ),
+            Err(error) => log_sync_failed(store.user(), error),
         }
         // Before the hook, so an embedder's hook sees the notice the
         // front ends do (bead mimid-7n7n.20).
@@ -951,6 +946,18 @@ async fn follow_stream(store: Arc<Store>, wake: Arc<Notify>, mut stop: watch::Re
     }
 }
 
+/// A failed sync, with the error whole: the subscriber renders the
+/// error's sources beneath it, so a front end's own reason reaches the
+/// log as it does the hook ([`SyncError`]; bead mimid-hehk.354).
+fn log_sync_failed(user: &str, error: &SyncError) {
+    tracing::warn!(
+        name: "agent_sync_failed",
+        user = %user,
+        error = error as &dyn std::error::Error,
+        "sync with the server failed"
+    );
+}
+
 fn log_report(user: &str, report: &SyncReport) {
     for room in &report.joined {
         tracing::info!(
@@ -1045,9 +1052,9 @@ mod tests {
         waiter.await.unwrap();
     }
 
-    /// The text log `log_report` writes for `report`, through the format
-    /// the binaries use when `[log] format` is text.
-    fn text_log(report: &SyncReport) -> String {
+    /// The text log `emit` writes, through the format the binaries use
+    /// when `[log] format` is text.
+    fn text_of(emit: impl FnOnce()) -> String {
         #[derive(Clone, Default)]
         struct Sink(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {
@@ -1071,15 +1078,23 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            log_report("mimi://a.example/u/alice", report)
-        });
+        tracing::subscriber::with_default(subscriber, emit);
         let bytes = sink
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// The text log `log_report` writes for `report`.
+    fn text_log(report: &SyncReport) -> String {
+        text_of(|| log_report("mimi://a.example/u/alice", report))
+    }
+
+    /// The text log a failed sync writes.
+    fn sync_failure_log(error: &SyncError) -> String {
+        text_of(|| log_sync_failed("mimi://a.example/u/alice", error))
     }
 
     fn problems(problems: Vec<String>) -> SyncReport {
@@ -1131,5 +1146,27 @@ mod tests {
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(!log.contains('\u{1b}'), "{log}");
         assert!(log.contains(r"x\n2026"), "{log}");
+    }
+
+    /// Bead mimid-hehk.354: a front end's failure reaches the sync log
+    /// with the outer error and the source it failed from, not the
+    /// outer message alone.
+    #[test]
+    fn a_failed_sync_logs_the_front_end_error_and_its_source() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("the test front end could not show the changes")]
+        struct Outer(#[source] Inner);
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("its change feed is closed")]
+        struct Inner;
+
+        let error = SyncError::Save(crate::FileError::Frontend(Box::new(Outer(Inner))));
+        let log = sync_failure_log(&error);
+        assert!(
+            log.contains("the test front end could not show the changes"),
+            "{log}"
+        );
+        assert!(log.contains("its change feed is closed"), "{log}");
     }
 }

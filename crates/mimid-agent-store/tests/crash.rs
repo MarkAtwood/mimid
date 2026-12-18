@@ -38,7 +38,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mimid_agent_core::{Agent, AgentConfig, FailPoint, HostOptions};
+use mimid_agent_core::{Agent, AgentConfig, FailPoint, HostOptions, with_causes};
 use mimid_agent_store::{Change, FileError, Frontend, InvitePolicy, Store, SyncError};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -151,17 +151,29 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
 #[derive(Default)]
 struct FailingSaves(AtomicBool);
 
+/// The outer error a failing save reports.
+#[derive(Debug, thiserror::Error)]
+#[error("this test's front end could not show the changes")]
+struct Show(#[source] ShowSource);
+
+/// The source beneath it.
+#[derive(Debug, thiserror::Error)]
+#[error("its local change feed is closed")]
+struct ShowSource;
+
 impl Frontend for FailingSaves {
     fn before_save<'a>(
         &'a self,
         _store: &'a Store,
         changes: &'a [Change],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), mimid_agent_store::FrontendError>> + Send + 'a>>
+    {
         let failing = self.0.load(Ordering::SeqCst)
             && changes.iter().any(|c| matches!(c, Change::MessageAdded(_)));
         Box::pin(async move {
             if failing {
-                Err("this test fails the save".to_owned())
+                let error: Box<dyn std::error::Error + Send + Sync> = Box::new(Show(ShowSource));
+                Err(error)
             } else {
                 Ok(())
             }
@@ -244,6 +256,48 @@ async fn sync_until_failed(store: &Store, server: &Server) -> SyncError {
         }
         watch.again("a sync that fails").await;
     }
+}
+
+/// Bead mimid-hehk.354: a front end's failure reaches the sync's error
+/// with the outer error and the source it failed from, not the outer
+/// message alone, so a local report or log can show both.
+#[tokio::test]
+async fn a_frontend_failure_keeps_its_source_in_the_sync_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    {
+        let mut bob_agent = agent(&server, BOB, dir.path()).await;
+        bob_agent.publish_key_packages(2).await.unwrap();
+    }
+    let (bob, saves) = open_bob(&server, dir.path()).await;
+    let room = alice
+        .host_room(&HostOptions::named("frontend error"))
+        .await
+        .unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let mut watch = server.changes.watch(&bob);
+    while bob.state().room_of_uri(&room).is_none() {
+        bob.sync().await.unwrap();
+        if bob.state().room_of_uri(&room).is_some() {
+            break;
+        }
+        watch.again("bob to join the room").await;
+    }
+
+    saves.0.store(true, Ordering::SeqCst);
+    alice.send_text(&room, "msg-source").await.unwrap();
+    let error = sync_until_failed(&bob, &server).await;
+    let SyncError::Save(FileError::Frontend(source)) = &error else {
+        panic!("not a front end's failure: {error:?}");
+    };
+    assert!(source.is::<Show>(), "{source:?}");
+    let text = with_causes(&error);
+    assert!(
+        text.contains("this test's front end could not show the changes"),
+        "{text}"
+    );
+    assert!(text.contains("its local change feed is closed"), "{text}");
 }
 
 #[tokio::test]

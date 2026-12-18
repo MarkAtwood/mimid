@@ -165,7 +165,13 @@ impl Frontend for BlockingGate {
         &'a self,
         _store: &'a Store,
         _changes: &'a [Change],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), mimid_agent_store::FrontendError>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(std::future::ready(Ok(())))
     }
 
