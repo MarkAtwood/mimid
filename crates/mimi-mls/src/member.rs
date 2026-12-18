@@ -4195,19 +4195,62 @@ mod forget {
             );
         }
 
+        /// The shape OpenMLS stores comes from OpenMLS itself, not a
+        /// hand-written copy: the exact shape is pinned, so any change to it
+        /// fails this test (bead mimid-1wgh.215).
+        #[test]
+        fn the_shape_openmls_stores_is_known() {
+            use openmls::prelude::OpenMlsProvider as _;
+            use openmls_traits::storage::StorageProvider as _;
+
+            use crate::member::Member;
+            use crate::{Identity, Store};
+
+            let identity = Identity::generate(b"shape", Store::open_in_memory().expect("store"))
+                .expect("identity");
+            let member = Member::create(&identity, b"room", &[], &[]).expect("group");
+            let group_id = openmls::prelude::GroupId::from_slice(member.group_id());
+            let provider = identity.provider();
+            let mut stored: StoredEpochSecrets = provider
+                .storage()
+                .group_epoch_secrets(&group_id)
+                .expect("read epoch secrets")
+                .expect("the new group has epoch secrets");
+            let init = stored
+                .0
+                .get("init_secret")
+                .expect("the stored epoch secrets have an init_secret");
+            let octets = init
+                .pointer("/secret/value/vec")
+                .and_then(serde_json::Value::as_array)
+                .expect("init_secret is {secret: {value: {vec: [...]}}}");
+            assert_eq!(
+                init,
+                &serde_json::json!({"secret": {"value": {"vec": octets}}}),
+                "OpenMLS's stored init_secret shape changed"
+            );
+            overwrite_init_secret(&mut stored, |n| Ok(vec![9; n]))
+                .expect("OpenMLS's stored init_secret shape is the one known here");
+        }
+
         #[test]
         fn an_unknown_shape_is_refused() {
             for init in [
                 serde_json::json!({"secret": {"value": {"vec": octets(7, 31)}}}),
                 serde_json::json!({"a": octets(7, 32), "b": octets(7, 32)}),
+                serde_json::json!({"secret": {"value": {"vec": octets(7, 32), "extra": []}}}),
                 serde_json::json!({"secret": {"value": {"vec": octets(256, 32)}}}),
                 serde_json::json!("secret"),
             ] {
                 let mut stored = secrets(init);
+                let before = stored.0.clone();
                 assert!(overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).is_err());
+                assert_eq!(stored.0, before);
             }
             let mut stored = StoredEpochSecrets(serde_json::json!({}));
+            let before = stored.0.clone();
             assert!(overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).is_err());
+            assert_eq!(stored.0, before);
         }
     }
 }
