@@ -1330,6 +1330,11 @@ pub struct Agent {
     /// [`Agent::fail_next`].
     #[cfg(feature = "fail-points")]
     fail_point: Option<FailPoint>,
+    /// Test only: how many acknowledgements
+    /// [`Agent::fail_acknowledge_after`] lets pass before
+    /// [`FailPoint::Acknowledge`] fires.
+    #[cfg(feature = "fail-points")]
+    acknowledge_pass: usize,
     /// Test only: called after each whole delivery [`Agent::receive`]
     /// applies, with the turn held ([`Agent::after_each_delivery`]).
     #[cfg(feature = "fail-points")]
@@ -1519,6 +1524,29 @@ fn log_room_gap(user: &str, room: &str, epoch: Option<u64>) {
     }
 }
 
+/// How many Messages of `pending` one bounded receive handles: at most
+/// `max_deliveries`, and at most `max_octets` of their bodies, except
+/// that the first Message is always handled whole. Both limits are
+/// raised to at least one.
+fn bounded_take(pending: &VecDeque<Fetched>, max_deliveries: usize, max_octets: usize) -> usize {
+    let max_deliveries = max_deliveries.max(1);
+    let max_octets = max_octets.max(1);
+    let mut take = 0;
+    let mut octets = 0usize;
+    for message in pending {
+        if take >= max_deliveries {
+            break;
+        }
+        let len = message.body.len();
+        if take > 0 && octets.saturating_add(len) > max_octets {
+            break;
+        }
+        take += 1;
+        octets = octets.saturating_add(len);
+    }
+    take
+}
+
 impl Agent {
     /// Takes the state directory's lock ([`crate::StateLock`]), connects
     /// to the server (the live stream's hello),
@@ -1692,6 +1720,8 @@ impl Agent {
             pending_state: None,
             #[cfg(feature = "fail-points")]
             fail_point: None,
+            #[cfg(feature = "fail-points")]
+            acknowledge_pass: 0,
             #[cfg(feature = "fail-points")]
             delivery_hook: None,
             #[cfg(feature = "fail-points")]
@@ -7801,20 +7831,7 @@ impl Agent {
         let take = match limit {
             None => self.pending.len(),
             Some((max_deliveries, max_octets)) => {
-                let mut take = 0;
-                let mut octets = 0usize;
-                for message in &self.pending {
-                    if take >= max_deliveries {
-                        break;
-                    }
-                    let len = message.body.len();
-                    if take > 0 && octets.saturating_add(len) > max_octets {
-                        break;
-                    }
-                    take += 1;
-                    octets = octets.saturating_add(len);
-                }
-                take
+                bounded_take(&self.pending, max_deliveries, max_octets)
             }
         };
         let messages: Vec<Fetched> = self.pending.iter().take(take).cloned().collect();
@@ -8218,10 +8235,14 @@ impl Agent {
         // has brought the message a test sent, has nothing to lose.
         #[cfg(feature = "fail-points")]
         if self.fail_point == Some(FailPoint::Acknowledge) && receipt.through > 0 {
-            self.fail_point = None;
-            return Err(AgentError::Invalid(
-                "fail point: acknowledging in the caller's transaction".to_owned(),
-            ));
+            if self.acknowledge_pass > 0 {
+                self.acknowledge_pass -= 1;
+            } else {
+                self.fail_point = None;
+                return Err(AgentError::Invalid(
+                    "fail point: acknowledging in the caller's transaction".to_owned(),
+                ));
+            }
         }
         journal::remove(self.tenant.on(transaction), &receipt)
             .map_err(|e| self.dir.database_error("acknowledging", e))
@@ -8247,6 +8268,18 @@ impl Agent {
     #[doc(hidden)]
     pub fn fail_next(&mut self, point: FailPoint) {
         self.fail_point = Some(point);
+        self.acknowledge_pass = 0;
+    }
+
+    /// Test only: lets `successful` acknowledgements with journal entries
+    /// pass, then makes the next one fail at [`FailPoint::Acknowledge`]
+    /// (feature `fail-points`), for a test that fails the acknowledgement
+    /// of a batch after earlier batches committed.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn fail_acknowledge_after(&mut self, successful: usize) {
+        self.fail_point = Some(FailPoint::Acknowledge);
+        self.acknowledge_pass = successful;
     }
 
     /// Test only: `hook` is called after each whole delivery
@@ -12038,6 +12071,42 @@ mod tests {
             assert!(printed.contains(field), "{field} is missing: {printed}");
         }
         assert!(printed.contains("mimi.example"), "{printed}");
+    }
+
+    fn fetched(body_octets: usize) -> Fetched {
+        Fetched {
+            id: String::new(),
+            chat: String::new(),
+            body: vec![0; body_octets],
+        }
+    }
+
+    /// [`bounded_take`] takes a prefix: the count cap, the octet cap
+    /// (an exact fit included), a first Message larger than the octet
+    /// cap whole, and limits below one raised to one.
+    #[test]
+    fn a_bounded_receive_takes_a_prefix_by_count_and_octets() {
+        let pending = VecDeque::from([fetched(400), fetched(400), fetched(400)]);
+        assert_eq!(bounded_take(&pending, 2, 10_000), 2);
+        assert_eq!(bounded_take(&pending, 10, 800), 2, "an exact fit");
+        assert_eq!(bounded_take(&pending, 10, 799), 1);
+        assert_eq!(bounded_take(&pending, 0, 0), 1, "limits below one");
+        assert_eq!(bounded_take(&VecDeque::new(), 10, 10), 0);
+
+        let oversized = VecDeque::from([fetched(2 * crate::write_gate::MAX_BATCH_OCTETS)]);
+        assert_eq!(
+            bounded_take(&oversized, 10, crate::write_gate::MAX_BATCH_OCTETS),
+            1,
+            "the first Message is handled whole"
+        );
+
+        let many: VecDeque<Fetched> = (0..=crate::write_gate::MAX_BATCH_DELIVERIES)
+            .map(|_| fetched(1))
+            .collect();
+        assert_eq!(
+            bounded_take(&many, crate::write_gate::MAX_BATCH_DELIVERIES, usize::MAX),
+            crate::write_gate::MAX_BATCH_DELIVERIES
+        );
     }
 
     /// Bead mimid-hehk.203: a group-state deletion failure names the agent's

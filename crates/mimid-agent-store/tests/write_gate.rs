@@ -56,7 +56,7 @@ use mimid_agent_core::{
     Agent, AgentConfig, DATABASE_FILE, FailPoint, HostOptions, StateLock, Tenant, WorldAccess,
 };
 use mimid_agent_store::credentials::Credentials;
-use mimid_agent_store::{Change, Frontend, InvitePolicy, State, Store, SyncError};
+use mimid_agent_store::{Change, FileError, Frontend, InvitePolicy, State, Store, SyncError};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -567,6 +567,53 @@ async fn a_failed_save_after_one_catch_up_batch_keeps_the_prefix_and_repeats_not
     bob = shared.open(&server, BOB, &shared.bob).await;
     let kept = sent.iter().filter(|text| stored(&bob, text) == 1).count();
     assert!(kept > 0 && kept < LARGE, "{kept} of {LARGE} kept");
+    for text in &sent {
+        assert!(stored(&bob, text) <= 1, "{text}");
+    }
+
+    sync_until_stored(&server, &bob, &sent).await;
+    for text in &sent {
+        assert_eq!(stored(&bob, text), 1, "{text}");
+    }
+    assert_eq!(stored(&bob, "before"), 1);
+    assert_eq!(journal_rows(&shared.path(), &shared.bob), 0);
+    assert_eq!(WriteGate::of(&shared.path()).refused(), 0);
+}
+
+/// A failure of the acknowledgement of the second batch, after the
+/// first batch's records and acknowledgement committed, rolls the
+/// second batch's records back with its acknowledgement and leaves its
+/// journal entries. A restart keeps the prefix and delivers the rest
+/// once (bead mimid-vc8m.14).
+#[tokio::test]
+async fn a_failed_second_batch_acknowledgement_keeps_the_prefix_and_repeats_nothing() {
+    const LARGE: usize = 2 * MAX_BATCH_DELIVERIES + 17;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let shared = Shared::make(&server, dir.path()).await;
+    let mut bob = shared.open(&server, BOB, &shared.bob).await;
+    let mut alice = Agent::open(config(&server, ALICE, dir.path().join("alice")))
+        .await
+        .unwrap();
+    let room = room_with_bob(&server, &mut alice, &bob).await;
+    let sent = texts_n("ack-batch", LARGE);
+    backlog(&server, &mut alice, &room, &sent).await;
+
+    bob.agent().lock().await.fail_acknowledge_after(1);
+    let error = bob.sync().await.unwrap_err();
+    assert!(
+        matches!(error, SyncError::Save(FileError::Acknowledge(_))),
+        "{error:?}"
+    );
+    let journal = journal_rows(&shared.path(), &shared.bob);
+    assert!(journal > 0 && journal < LARGE as i64, "journal {journal}");
+
+    // The process dies: the first batch is committed with its
+    // acknowledgement, the second's records rolled back with its.
+    drop(bob);
+    bob = shared.open(&server, BOB, &shared.bob).await;
+    let kept = sent.iter().filter(|text| stored(&bob, text) == 1).count();
+    assert_eq!(kept, MAX_BATCH_DELIVERIES, "{kept} of {LARGE} kept");
     for text in &sent {
         assert!(stored(&bob, text) <= 1, "{text}");
     }

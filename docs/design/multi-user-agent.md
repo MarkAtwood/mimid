@@ -589,9 +589,14 @@ it go.
   service, reentrancy, a write outside a turn refused);
   `crates/mimid-agent-store/tests/write_gate.rs` (a backlog applied in
   fewer transactions than deliveries, counted by the commit hook;
+  a catch-up round saved in bounded batches with its journal emptied;
   another user's write queued mid-backlog commits before the batching
-  user applies another delivery; a crash mid-batch and a failed delivery
-  mid-batch neither lose nor repeat a delivery);
+  user applies another delivery; a crash mid-batch, a failed delivery
+  mid-batch, a failed second-batch save and a failed second-batch
+  acknowledgement after the first batch committed neither lose nor
+  repeat a delivery); `mimid-agent-core`'s `bounded_take` test (the
+  count and octet caps, an exact octet fit, an oversized first Message,
+  and limits below one);
   `crates/mimid-agent/tests/write_gate.rs` (two users sending at once
   through the daemon with both sync loops running: no busy wait, no
   write refused).
@@ -857,7 +862,7 @@ JSON; the measured commands were:
 # before (checkout 9ccf5fbd)
 ./tools/loadtest/run.sh catch-up --users 30 --backlog 500 --messages 100 --rate 20 --senders 8 \
   --out /data/tmp/opencode/catchup-before.json --label catchup-before
-# after (bead mimid-vc8m.14)
+# after (bead mimid-vc8m.14, commit 1824c89f)
 ./tools/loadtest/run.sh catch-up --users 30 --backlog 500 --messages 100 --rate 20 --senders 8 \
   --out /data/tmp/opencode/catchup-after-2.json --label catchup-after-2
 ```
