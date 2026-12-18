@@ -736,6 +736,7 @@ impl Loaded {
 }
 
 /// The key of the fake salts. Its `Debug` output is redacted.
+#[derive(Clone)]
 struct ServerSecret([u8; SERVER_SECRET_LEN]);
 
 impl std::fmt::Debug for ServerSecret {
@@ -761,9 +762,9 @@ pub struct Logins {
     gate: Arc<WriteGate>,
     /// The key of the fake salts.
     server_secret: ServerSecret,
-    loaded: Mutex<Loaded>,
+    loaded: Arc<Mutex<Loaded>>,
     /// SHA-256 of a token that passed a Bearer check, and its login.
-    cache: Mutex<HashMap<[u8; 32], Login>>,
+    cache: Arc<Mutex<HashMap<[u8; 32], Login>>>,
     /// When `last_used_at` was last written, by credential.
     last_written: Mutex<HashMap<CredentialId, u64>>,
     /// The credentials that have logged in since the agent started
@@ -780,12 +781,38 @@ pub struct Logins {
     /// and storing them, so a test can put another reload there, or make
     /// the reload fail by returning an error.
     #[cfg(test)]
-    after_read: Mutex<Option<AfterRead>>,
+    after_read: Arc<Mutex<Option<AfterRead>>>,
+    /// Run once by the next check just before its PBKDF2 derivation, so
+    /// a test can make a cache miss wait there.
+    #[cfg(test)]
+    before_derive: Arc<Mutex<Option<BeforeDerive>>>,
 }
+
+/// [`Logins::before_derive`]'s hook.
+#[cfg(test)]
+type BeforeDerive = Box<dyn FnOnce() + Send>;
 
 /// [`Logins::after_read`]'s hook.
 #[cfg(test)]
 type AfterRead = Box<dyn FnOnce() -> Result<(), CredentialError> + Send>;
+
+/// The part of [`Logins`] a credential check reads and writes. Cloning it
+/// shares the database connection, the loaded rows and the Bearer cache
+/// with the table, so an offloaded check sees the same state as one on
+/// the caller's thread.
+#[derive(Clone)]
+struct CheckState {
+    path: PathBuf,
+    connection: Arc<Mutex<Connection>>,
+    server_secret: ServerSecret,
+    loaded: Arc<Mutex<Loaded>>,
+    cache: Arc<Mutex<HashMap<[u8; 32], Login>>>,
+    changes: watch::Sender<u64>,
+    #[cfg(test)]
+    after_read: Arc<Mutex<Option<AfterRead>>>,
+    #[cfg(test)]
+    before_derive: Arc<Mutex<Option<BeforeDerive>>>,
+}
 
 impl std::fmt::Debug for Logins {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -954,6 +981,22 @@ fn read_rows(
 }
 
 impl Logins {
+    /// The state a check uses, shared with this table.
+    fn check_state(&self) -> CheckState {
+        CheckState {
+            path: self.path.clone(),
+            connection: Arc::clone(&self.connection),
+            server_secret: self.server_secret.clone(),
+            loaded: Arc::clone(&self.loaded),
+            cache: Arc::clone(&self.cache),
+            changes: self.changes.clone(),
+            #[cfg(test)]
+            after_read: Arc::clone(&self.after_read),
+            #[cfg(test)]
+            before_derive: Arc::clone(&self.before_derive),
+        }
+    }
+
     /// The connection with the write gate's turn, for a write: the turn
     /// first, then the connection's lock, the order every writer of the
     /// file keeps (`mimid_agent_core::write_gate`). The turn is the
@@ -1113,15 +1156,17 @@ impl Logins {
             connection: Arc::new(Mutex::new(connection)),
             gate,
             server_secret: ServerSecret(server_secret),
-            loaded: Mutex::new(Loaded::default()),
-            cache: Mutex::new(HashMap::new()),
+            loaded: Arc::new(Mutex::new(Loaded::default())),
+            cache: Arc::new(Mutex::new(HashMap::new())),
             last_written: Mutex::new(HashMap::new()),
             used_this_run: Mutex::new(BTreeSet::new()),
             changes: watch::Sender::new(0),
             limiter: Arc::new(limits::Limiter::new()),
             tickets: tickets::Tickets::new(),
             #[cfg(test)]
-            after_read: Mutex::new(None),
+            after_read: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_derive: Arc::new(Mutex::new(None)),
         };
         logins.reload()?;
         Ok(logins)
@@ -1180,70 +1225,7 @@ impl Logins {
     /// taken in the order connection, `loaded`, `cache`; nothing takes
     /// `connection` while holding `loaded`.
     fn reload(&self) -> Result<bool, CredentialError> {
-        let connection = lock(&self.connection);
-        let data_version: i64 = connection
-            .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .map_err(self.database_error())?;
-        let accounts =
-            mimid_agent_core::users::accounts(&connection).map_err(self.database_error())?;
-        let operator: Option<(i64, Vec<u8>)> = connection
-            .query_row(
-                "SELECT id, digest FROM operator_token ORDER BY id DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(self.database_error())?;
-        let read = read_rows(&connection, "revoked_at IS NULL", []);
-        #[cfg(test)]
-        {
-            let hook = lock(&self.after_read).take();
-            if let Some(hook) = hook {
-                hook()?;
-            }
-        }
-        let read = read.map_err(|e| self.read_error(e))?;
-        let mut rows: BTreeMap<UserId, Vec<Row>> = BTreeMap::new();
-        let mut owners = HashMap::new();
-        for (user, info, verifier) in read {
-            // A row of a user not in `users` cannot be: the foreign key
-            // keeps it out. Kept out of every check all the same.
-            let Some(user) = accounts
-                .iter()
-                .map(|a| a.tenant().user_id())
-                .find(|u| u.get() == user)
-            else {
-                continue;
-            };
-            owners.insert(info.id, user);
-            rows.entry(user).or_default().push(Row { info, verifier });
-        }
-        let operator = match operator {
-            Some((id, digest)) => Some(Operator {
-                id: CredentialId(-id),
-                digest: digest.try_into().map_err(|_| {
-                    CredentialError::Malformed("the agent token's digest".to_owned())
-                })?,
-            }),
-            None => None,
-        };
-        let mut loaded = lock(&self.loaded);
-        let before = loaded.active_ids();
-        *loaded = Loaded {
-            accounts,
-            rows,
-            owners,
-            operator,
-            data_version: Some(data_version),
-        };
-        let changed = loaded.active_ids() != before;
-        lock(&self.cache).retain(|_, login| loaded.still_valid(login));
-        drop(loaded);
-        drop(connection);
-        if changed {
-            self.changes.send_modify(|n| *n = n.wrapping_add(1));
-        }
-        Ok(changed)
+        self.check_state().reload()
     }
 
     /// Reads the tables again if another connection wrote the database
@@ -1255,13 +1237,7 @@ impl Logins {
     ///
     /// The database's, or a malformed row.
     pub fn refresh(&self) -> Result<bool, CredentialError> {
-        let version: i64 = lock(&self.connection)
-            .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .map_err(self.database_error())?;
-        if Some(version) == lock(&self.loaded).data_version {
-            return Ok(false);
-        }
-        self.reload()
+        self.check_state().refresh()
     }
 
     /// [`Logins::reload`] after this connection committed a write, which
@@ -1271,26 +1247,13 @@ impl Logins {
     /// again. Until one succeeds, checks go by the rows read before the
     /// write.
     fn reload_after_write(&self) {
-        if let Err(error) = self.reload() {
-            lock(&self.loaded).data_version = None;
-            tracing::warn!(
-                name: "agent_credentials_unreadable",
-                error = &error as &dyn std::error::Error,
-                "the credential table could not be read again"
-            );
-        }
+        self.check_state().reload_after_write();
     }
 
     /// [`Logins::refresh`] before a check: a failure is logged, and the
     /// check goes by what was read before.
     fn refresh_quietly(&self) {
-        if let Err(error) = self.refresh() {
-            tracing::warn!(
-                name: "agent_credentials_unreadable",
-                error = &error as &dyn std::error::Error,
-                "the credential table could not be read again"
-            );
-        }
+        self.check_state().refresh_quietly();
     }
 
     /// A receiver that sees a new value whenever the set of active
@@ -1321,18 +1284,12 @@ impl Logins {
     /// so asking twice does not tell a made-up salt from a real one.
     #[must_use]
     pub fn fake_salt(&self, name: &str) -> [u8; SALT_LEN] {
-        let mac = hmac_sha256(&self.server_secret.0, name.as_bytes());
-        let mut salt = [0u8; SALT_LEN];
-        salt.copy_from_slice(&mac[..SALT_LEN]);
-        salt
+        self.check_state().fake_salt(name)
     }
 
     /// The salt for `name`: its user's, enabled or not, or the fake one.
     fn salt_for(&self, loaded: &Loaded, name: &str) -> Vec<u8> {
-        match loaded.by_name(name) {
-            Some(account) => account.scram_salt().to_vec(),
-            None => self.fake_salt(name).to_vec(),
-        }
+        self.check_state().salt_for(loaded, name)
     }
 
     /// Makes `token` the operator's agent token: kept if the current one
@@ -1411,53 +1368,7 @@ impl Logins {
     /// neither form, or past [`MAX_PRESENTED_LEN`].
     #[must_use]
     pub fn check_plain(&self, presented: &[u8], username: Option<&[u8]>) -> Option<Login> {
-        self.refresh_quietly();
-        if presented.is_empty() || presented.len() > MAX_PRESENTED_LEN {
-            return None;
-        }
-        if !presented.contains(&b'.') {
-            let loaded = lock(&self.loaded);
-            let id = loaded.operator_is(presented)?;
-            let account = loaded.sole_user()?;
-            return Some(Login::checked(
-                id,
-                AGENT_TOKEN_NAME.to_owned(),
-                Some(account.tenant().clone()),
-            ));
-        }
-        let (name, secret) = split_app_password(presented)?;
-        let token = format!("{name}.{secret}");
-        let (salt, candidates, account) = {
-            let loaded = lock(&self.loaded);
-            let account = loaded.by_name(name).cloned();
-            let candidates: Vec<(CredentialId, String, Verifier)> = account
-                .as_ref()
-                .map(|a| {
-                    loaded
-                        .active_of(a.tenant().user_id())
-                        .iter()
-                        .map(|r| (r.info.id, r.info.name.clone(), r.verifier.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            (self.salt_for(&loaded, name), candidates, account)
-        };
-        // The same work whether or not the name is a user's.
-        let derived = Verifier::derive(token.as_bytes(), &salt, ITERATIONS);
-        let mut found = None;
-        for (id, credential, verifier) in &candidates {
-            if verifier.salt() == salt.as_slice()
-                && verifier.iterations() == ITERATIONS
-                && verifier.has_stored_key(derived.stored_key())
-                && found.is_none()
-            {
-                found = Some((*id, credential.clone()));
-            }
-        }
-        let (id, credential) = found?;
-        let account = account?;
-        username_is(username, account.name())
-            .then(|| Login::checked(id, credential, Some(account.tenant().clone())))
+        self.check_state().check_plain(presented, username)
     }
 
     /// [`Logins::check_plain`] for a token sent with every request (HTTP
@@ -1481,34 +1392,51 @@ impl Logins {
         presented: &[u8],
         username: Option<&[u8]>,
     ) -> Option<(Login, bool)> {
-        // No database read on a hit: changes reach the cache through the
-        // daemon's timed refresh and this crate's own writes.
-        let digest: [u8; 32] = Sha256::digest(presented).into();
-        let cached = lock(&self.cache).get(&digest).cloned();
-        if let Some(login) = cached {
-            let loaded = lock(&self.loaded);
-            let user = login
-                .tenant
-                .as_ref()
-                .and_then(|tenant| loaded.account(tenant.user_id()));
-            let named =
-                login.is_operator() || user.is_some_and(|a| username_is(username, a.name()));
-            if loaded.still_valid(&login) && named {
-                tracing::trace!(credential = %login.name, "bearer credential from the cache");
-                return Some((login, true));
-            }
-            if loaded.still_valid(&login) {
-                // The right token under another username.
-                return None;
+        self.check_state()
+            .check_bearer_with_cache(presented, username)
+    }
+
+    /// [`Logins::check_plain`] for an async caller, on Tokio's blocking
+    /// pool: a cache miss's PBKDF2 and any reload happen there rather
+    /// than on a runtime worker.
+    pub(crate) async fn check_plain_offloaded(
+        &self,
+        presented: &[u8],
+        username: Option<&[u8]>,
+    ) -> Option<Login> {
+        let state = self.check_state();
+        let presented = presented.to_vec();
+        let username = username.map(<[u8]>::to_vec);
+        crate::store::offload(move || state.check_plain(&presented, username.as_deref())).await
+    }
+
+    /// [`Logins::check_bearer_with_cache`] for an async caller. A cache
+    /// hit is answered here, as it is cheap; a miss, which derives a key,
+    /// runs on Tokio's blocking pool.
+    ///
+    /// # Panics
+    ///
+    /// When polled outside a Tokio runtime, as `spawn_blocking` does.
+    pub async fn check_bearer_with_cache_offloaded(
+        &self,
+        presented: &[u8],
+        username: Option<&[u8]>,
+    ) -> Option<(Login, bool)> {
+        let state = self.check_state();
+        match state.cached_bearer(presented, username) {
+            CachedBearer::Hit(login) => Some((login, true)),
+            CachedBearer::Refused => None,
+            CachedBearer::Miss => {
+                let presented = presented.to_vec();
+                let username = username.map(<[u8]>::to_vec);
+                crate::store::offload(move || {
+                    let login = state.check_plain(&presented, username.as_deref())?;
+                    state.remember_bearer(&presented, &login);
+                    Some((login, false))
+                })
+                .await
             }
         }
-        let login = self.check_plain(presented, username)?;
-        let mut cache = lock(&self.cache);
-        if cache.len() >= MAX_CACHED {
-            cache.clear();
-        }
-        cache.insert(digest, login.clone());
-        Some((login, false))
     }
 
     /// The credential of a front end's `FrontEndHello`
@@ -1745,6 +1673,259 @@ impl Logins {
                 write(&lock(&self.connection));
             }
         }
+    }
+}
+
+/// What a Bearer cache lookup found.
+enum CachedBearer {
+    /// A valid cached login.
+    Hit(Login),
+    /// A valid login under a different username: refused without a
+    /// derivation, as before.
+    Refused,
+    /// No answer from the cache: check the credential.
+    Miss,
+}
+
+impl CheckState {
+    fn database_error(&self) -> impl FnOnce(rusqlite::Error) -> CredentialError + '_ {
+        |source| CredentialError::Database {
+            path: self.path.clone(),
+            source,
+        }
+    }
+
+    fn read_error(&self, error: ReadError) -> CredentialError {
+        match error {
+            ReadError::Database(e) => self.database_error()(e),
+            ReadError::Malformed(id) => CredentialError::Malformed(format!("credential {id}")),
+        }
+    }
+
+    /// [`Logins::reload`].
+    fn reload(&self) -> Result<bool, CredentialError> {
+        let connection = lock(&self.connection);
+        let data_version: i64 = connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(self.database_error())?;
+        let accounts =
+            mimid_agent_core::users::accounts(&connection).map_err(self.database_error())?;
+        let operator: Option<(i64, Vec<u8>)> = connection
+            .query_row(
+                "SELECT id, digest FROM operator_token ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(self.database_error())?;
+        let read = read_rows(&connection, "revoked_at IS NULL", []);
+        #[cfg(test)]
+        {
+            let hook = lock(&self.after_read).take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
+        }
+        let read = read.map_err(|e| self.read_error(e))?;
+        let mut rows: BTreeMap<UserId, Vec<Row>> = BTreeMap::new();
+        let mut owners = HashMap::new();
+        for (user, info, verifier) in read {
+            // A row of a user not in `users` cannot be: the foreign key
+            // keeps it out. Kept out of every check all the same.
+            let Some(user) = accounts
+                .iter()
+                .map(|a| a.tenant().user_id())
+                .find(|u| u.get() == user)
+            else {
+                continue;
+            };
+            owners.insert(info.id, user);
+            rows.entry(user).or_default().push(Row { info, verifier });
+        }
+        let operator = match operator {
+            Some((id, digest)) => Some(Operator {
+                id: CredentialId(-id),
+                digest: digest.try_into().map_err(|_| {
+                    CredentialError::Malformed("the agent token's digest".to_owned())
+                })?,
+            }),
+            None => None,
+        };
+        let mut loaded = lock(&self.loaded);
+        let before = loaded.active_ids();
+        *loaded = Loaded {
+            accounts,
+            rows,
+            owners,
+            operator,
+            data_version: Some(data_version),
+        };
+        let changed = loaded.active_ids() != before;
+        lock(&self.cache).retain(|_, login| loaded.still_valid(login));
+        drop(loaded);
+        drop(connection);
+        if changed {
+            self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        Ok(changed)
+    }
+
+    /// [`Logins::refresh`].
+    fn refresh(&self) -> Result<bool, CredentialError> {
+        let version: i64 = lock(&self.connection)
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(self.database_error())?;
+        if Some(version) == lock(&self.loaded).data_version {
+            return Ok(false);
+        }
+        self.reload()
+    }
+
+    /// [`Logins::reload_after_write`].
+    fn reload_after_write(&self) {
+        if let Err(error) = self.reload() {
+            lock(&self.loaded).data_version = None;
+            tracing::warn!(
+                name: "agent_credentials_unreadable",
+                error = &error as &dyn std::error::Error,
+                "the credential table could not be read again"
+            );
+        }
+    }
+
+    /// [`Logins::refresh_quietly`].
+    fn refresh_quietly(&self) {
+        if let Err(error) = self.refresh() {
+            tracing::warn!(
+                name: "agent_credentials_unreadable",
+                error = &error as &dyn std::error::Error,
+                "the credential table could not be read again"
+            );
+        }
+    }
+
+    /// [`Logins::fake_salt`].
+    fn fake_salt(&self, name: &str) -> [u8; SALT_LEN] {
+        let mac = hmac_sha256(&self.server_secret.0, name.as_bytes());
+        let mut salt = [0u8; SALT_LEN];
+        salt.copy_from_slice(&mac[..SALT_LEN]);
+        salt
+    }
+
+    /// The salt for `name`: its user's, enabled or not, or the fake one.
+    fn salt_for(&self, loaded: &Loaded, name: &str) -> Vec<u8> {
+        match loaded.by_name(name) {
+            Some(account) => account.scram_salt().to_vec(),
+            None => self.fake_salt(name).to_vec(),
+        }
+    }
+
+    /// [`Logins::check_plain`].
+    fn check_plain(&self, presented: &[u8], username: Option<&[u8]>) -> Option<Login> {
+        self.refresh_quietly();
+        if presented.is_empty() || presented.len() > MAX_PRESENTED_LEN {
+            return None;
+        }
+        if !presented.contains(&b'.') {
+            let loaded = lock(&self.loaded);
+            let id = loaded.operator_is(presented)?;
+            let account = loaded.sole_user()?;
+            return Some(Login::checked(
+                id,
+                AGENT_TOKEN_NAME.to_owned(),
+                Some(account.tenant().clone()),
+            ));
+        }
+        let (name, secret) = split_app_password(presented)?;
+        let token = format!("{name}.{secret}");
+        let (salt, candidates, account) = {
+            let loaded = lock(&self.loaded);
+            let account = loaded.by_name(name).cloned();
+            let candidates: Vec<(CredentialId, String, Verifier)> = account
+                .as_ref()
+                .map(|a| {
+                    loaded
+                        .active_of(a.tenant().user_id())
+                        .iter()
+                        .map(|r| (r.info.id, r.info.name.clone(), r.verifier.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (self.salt_for(&loaded, name), candidates, account)
+        };
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.before_derive).take() {
+            hook();
+        }
+        // The same work whether or not the name is a user's.
+        let derived = Verifier::derive(token.as_bytes(), &salt, ITERATIONS);
+        let mut found = None;
+        for (id, credential, verifier) in &candidates {
+            if verifier.salt() == salt.as_slice()
+                && verifier.iterations() == ITERATIONS
+                && verifier.has_stored_key(derived.stored_key())
+                && found.is_none()
+            {
+                found = Some((*id, credential.clone()));
+            }
+        }
+        let (id, credential) = found?;
+        let account = account?;
+        username_is(username, account.name())
+            .then(|| Login::checked(id, credential, Some(account.tenant().clone())))
+    }
+
+    /// [`Logins::check_bearer_with_cache`].
+    fn check_bearer_with_cache(
+        &self,
+        presented: &[u8],
+        username: Option<&[u8]>,
+    ) -> Option<(Login, bool)> {
+        match self.cached_bearer(presented, username) {
+            CachedBearer::Hit(login) => Some((login, true)),
+            CachedBearer::Refused => None,
+            CachedBearer::Miss => {
+                let login = self.check_plain(presented, username)?;
+                self.remember_bearer(presented, &login);
+                Some((login, false))
+            }
+        }
+    }
+
+    /// The Bearer cache's answer, without deriving.
+    fn cached_bearer(&self, presented: &[u8], username: Option<&[u8]>) -> CachedBearer {
+        // No database read on a hit: changes reach the cache through the
+        // daemon's timed refresh and this crate's own writes.
+        let digest: [u8; 32] = Sha256::digest(presented).into();
+        let cached = lock(&self.cache).get(&digest).cloned();
+        if let Some(login) = cached {
+            let loaded = lock(&self.loaded);
+            let user = login
+                .tenant
+                .as_ref()
+                .and_then(|tenant| loaded.account(tenant.user_id()));
+            let named =
+                login.is_operator() || user.is_some_and(|a| username_is(username, a.name()));
+            if loaded.still_valid(&login) && named {
+                tracing::trace!(credential = %login.name, "bearer credential from the cache");
+                return CachedBearer::Hit(login);
+            }
+            if loaded.still_valid(&login) {
+                // The right token under another username.
+                return CachedBearer::Refused;
+            }
+        }
+        CachedBearer::Miss
+    }
+
+    /// Records a fresh Bearer login in the cache.
+    fn remember_bearer(&self, presented: &[u8], login: &Login) {
+        let digest: [u8; 32] = Sha256::digest(presented).into();
+        let mut cache = lock(&self.cache);
+        if cache.len() >= MAX_CACHED {
+            cache.clear();
+        }
+        cache.insert(digest, login.clone());
     }
 }
 
@@ -2201,6 +2382,70 @@ mod tests {
             alice_password,
             bob_password,
         }
+    }
+
+    /// Makes the next PBKDF2 wait until a task on the runtime releases
+    /// it, and returns the task's two ends.
+    fn arm_derive(
+        logins: &Logins,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *logins.before_derive.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        (entered_rx, release_tx)
+    }
+
+    /// Runs `check` while a task on the runtime must make progress for
+    /// it to finish: the check is in PBKDF2, and only that task releases
+    /// it.
+    async fn check_off_the_worker(
+        entered: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+        check: impl std::future::Future<Output = Option<Login>> + Send + 'static,
+    ) -> Option<Login> {
+        let ticker = tokio::spawn(async move {
+            entered.await.unwrap();
+            release.send(()).unwrap();
+        });
+        let check = tokio::spawn(check);
+        ticker.await.unwrap();
+        check.await.unwrap()
+    }
+
+    /// Bead mimid-hehk.149: a cache miss runs PBKDF2 on the blocking
+    /// pool, so a runtime worker stays free for another task.
+    #[test]
+    fn credential_cache_misses_leave_the_runtime_worker_free() {
+        let two = two();
+
+        let (entered, release) = arm_derive(&two.logins);
+        let logins = Arc::clone(&two.logins);
+        let shown = two.alice_password.shown();
+        let presented = shown.as_bytes().to_vec();
+        let login = now(check_off_the_worker(entered, release, async move {
+            crate::api::Authenticator::check_plain(&*logins, &presented, None).await
+        }))
+        .expect("the app password checks");
+        assert_eq!(login.name, "phone");
+
+        let (entered, release) = arm_derive(&two.logins);
+        let logins = Arc::clone(&two.logins);
+        let shown = two.bob_password.shown();
+        let presented = shown.as_bytes().to_vec();
+        let login = now(check_off_the_worker(entered, release, async move {
+            logins
+                .check_bearer_with_cache_offloaded(&presented, None)
+                .await
+                .map(|(login, _)| login)
+        }))
+        .expect("the bearer credential checks");
+        assert_eq!(login.name, "phone");
     }
 
     /// The SCRAM client of RFC 5802 §3, written here from the RFC's

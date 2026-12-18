@@ -11,7 +11,7 @@ use mimid_agent_core::{Agent, Receipt};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
 use crate::action::ForgottenRoom;
-use crate::blobs::BlobStore;
+use crate::blobs::{BlobInfo, BlobStore};
 use crate::change::Change;
 use crate::db::{Database, FileError, Prepared};
 use crate::feed::{Feed, Stale, TooOld};
@@ -130,13 +130,13 @@ pub struct Store {
     /// the daemon's configuration reload may change while it runs
     /// (docs/design/agent-frontends.md §7.38).
     invites: Mutex<InvitePolicy>,
-    pub(crate) blobs: OnceLock<BlobStore>,
+    pub(crate) blobs: Arc<OnceLock<BlobStore>>,
     /// The agent's database ([`Agent::database_path`]), where
     /// [`Store::open_database`] keeps the records.
     database: PathBuf,
     /// [`Store::backlog`]'s reader, which needs no hold of the agent.
     backlog: mimid_agent_core::backlog::BacklogReader,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     /// The self-state registers (crate::self_state), loaded with the
     /// records and written by the save that writes them.
     self_state: Mutex<crate::self_state::merge::SelfStateTable>,
@@ -151,13 +151,13 @@ pub struct Store {
     pub(crate) leaf_cache: Mutex<crate::sync::leaves::LeafCache>,
     keys: Mutex<ulid::Generator>,
     /// The database, once opened.
-    file: Mutex<Option<Database>>,
+    file: Arc<Mutex<Option<Database>>>,
     /// Held through each save, so saves are one at a time.
     save_lock: AsyncMutex<()>,
     /// [`Store::self_state_turn`]'s lock.
     self_state_turn: Mutex<()>,
     /// The front ends whose `ext` each save brings up to date.
-    frontends: Mutex<Vec<Arc<dyn Frontend>>>,
+    frontends: Arc<Mutex<Vec<Arc<dyn Frontend>>>>,
     /// The changes not yet published, and the log of those that were.
     feed: Mutex<Feed>,
     /// Wakes the subscribers with the last sequence number published.
@@ -200,10 +200,10 @@ pub struct Store {
     // ponytail: in memory, so a restart forgets them and an upload no
     // message names yet is the uploader's no more; the upgrade is a
     // per-user table, which needs a schema version.
-    uploads: Mutex<BTreeMap<String, std::time::SystemTime>>,
+    uploads: Arc<Mutex<BTreeMap<String, std::time::SystemTime>>>,
     /// Held across one upload ([`Store::put_blob_at`]), so the user's
     /// uploads are counted against their share one at a time.
-    upload_turn: Mutex<()>,
+    upload_turn: Arc<Mutex<()>>,
     /// This user's share of the blob directory's quota of unreferenced
     /// blobs while the store holds a blob store ([`BlobStore::share`];
     /// bead mimid-hehk.292).
@@ -282,6 +282,129 @@ impl std::fmt::Debug for Store {
     }
 }
 
+/// The store's blob state, cloned so a blocking task can use it without
+/// borrowing the store: a future a front end holds must be `'static` when
+/// it goes to [`tokio::task::spawn_blocking`]. Every field is shared with
+/// the store, so the task takes the same locks and writes the same
+/// records.
+#[derive(Clone)]
+pub(crate) struct StoreIo {
+    blobs: Arc<OnceLock<BlobStore>>,
+    /// Serializes one user's uploads through quota admission, as
+    /// [`Store::put_blob_at`] does on the caller's thread.
+    upload_turn: Arc<Mutex<()>>,
+    uploads: Arc<Mutex<BTreeMap<String, std::time::SystemTime>>>,
+    state: Arc<Mutex<State>>,
+    frontends: Arc<Mutex<Vec<Arc<dyn Frontend>>>>,
+    file: Arc<Mutex<Option<Database>>>,
+}
+
+impl StoreIo {
+    /// The blob store, once the store has one.
+    pub(crate) fn blobs(&self) -> Option<&BlobStore> {
+        self.blobs.get()
+    }
+
+    /// [`Store::may_read_blob`], under the same locks.
+    pub(crate) fn may_read_blob(&self, id: &str) -> bool {
+        let now = std::time::SystemTime::now();
+        let uploaded = lock(self.uploads.as_ref())
+            .get(id)
+            .is_some_and(|at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
+        uploaded || self.own_blobs().contains(id)
+    }
+
+    /// [`Store::blobs_in_use`], under the same locks.
+    pub(crate) fn blobs_in_use(&self) -> Result<BTreeSet<String>, FileError> {
+        let mut ids = self.blobs.get().map(BlobStore::held).unwrap_or_default();
+        ids.extend(self.own_blobs());
+        let others = lock(self.file.as_ref())
+            .as_ref()
+            .map(Database::blobs_of_others)
+            .transpose()?;
+        ids.extend(others.into_iter().flatten());
+        Ok(ids)
+    }
+
+    /// [`Store::put_blob_at`].
+    pub(crate) fn put_blob_at(
+        &self,
+        content: &[u8],
+        now: std::time::SystemTime,
+    ) -> Result<BlobInfo, crate::api::BlobAccessError> {
+        let blobs = self
+            .blobs
+            .get()
+            .ok_or(crate::api::BlobAccessError::NoBlobStore)?;
+        // Only uploads take it, and a panic under it leaves nothing half
+        // changed: the record is made after the write.
+        let _turn = lock(self.upload_turn.as_ref());
+        let in_use = self
+            .blobs_in_use()
+            .map_err(crate::api::BlobAccessError::InUse)?;
+        let own: BTreeSet<String> = lock(self.uploads.as_ref())
+            .iter()
+            .filter(|(_, at)| now < **at + crate::blobs::MIN_UNREFERENCED_AGE)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let info = blobs.put_upload(content, &in_use, &own, now)?;
+        self.record_upload(info.id.as_ref(), now);
+        Ok(info)
+    }
+
+    /// [`Store::record_upload`].
+    fn record_upload(&self, id: &str, now: std::time::SystemTime) {
+        let mut uploads = lock(self.uploads.as_ref());
+        uploads.retain(|_, at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
+        uploads.insert(id.to_owned(), now);
+    }
+
+    /// The store's and front ends' blob ids, under the state lock.
+    fn own_blobs(&self) -> BTreeSet<String> {
+        self.own_blobs_in(&lock(self.state.as_ref()))
+    }
+
+    /// The store's and front ends' blob ids of `state`, under the
+    /// caller's state lock.
+    fn own_blobs_in(&self, state: &State) -> BTreeSet<String> {
+        named_blobs_of(state, self.frontends.as_ref())
+    }
+
+    /// Blob `id`'s content, if the user may read it.
+    pub(crate) fn blob_get(
+        &self,
+        id: &str,
+    ) -> Result<Option<Vec<u8>>, crate::api::BlobAccessError> {
+        let blobs = self
+            .blobs
+            .get()
+            .ok_or(crate::api::BlobAccessError::NoBlobStore)?;
+        // Another user's blob is not kept, for this user (bead
+        // mimid-hehk.67).
+        if !self.may_read_blob(id) {
+            return Ok(None);
+        }
+        Ok(blobs.get(id)?)
+    }
+
+    /// Blob `id`'s size and digest, if the user may read it.
+    pub(crate) fn blob_info(
+        &self,
+        id: &str,
+    ) -> Result<Option<BlobInfo>, crate::api::BlobAccessError> {
+        let blobs = self
+            .blobs
+            .get()
+            .ok_or(crate::api::BlobAccessError::NoBlobStore)?;
+        // Another user's blob is not kept, for this user (bead
+        // mimid-hehk.67).
+        if !self.may_read_blob(id) {
+            return Ok(None);
+        }
+        Ok(blobs.info(id)?)
+    }
+}
+
 impl Store {
     /// An empty store over `agent`, joining the invites `invites` allows.
     #[must_use]
@@ -325,19 +448,19 @@ impl Store {
             backlog,
             sync_lock: AsyncMutex::new(()),
             agent: Arc::new(AsyncMutex::new(agent)),
-            state: Mutex::new(State::new(user.clone())),
+            state: Arc::new(Mutex::new(State::new(user.clone()))),
             self_state: Mutex::new(crate::self_state::merge::SelfStateTable::new()),
             user,
             tenant,
             invites: Mutex::new(invites),
-            blobs: OnceLock::new(),
+            blobs: Arc::new(OnceLock::new()),
             did_epochs: Mutex::new(BTreeMap::new()),
             leaf_cache: Mutex::new(crate::sync::leaves::LeafCache::default()),
             keys: Mutex::new(ulid::Generator::new()),
-            file: Mutex::new(None),
+            file: Arc::new(Mutex::new(None)),
             save_lock: AsyncMutex::new(()),
             self_state_turn: Mutex::new(()),
-            frontends: Mutex::new(Vec::new()),
+            frontends: Arc::new(Mutex::new(Vec::new())),
             feed: Mutex::new(Feed::default()),
             published: broadcast::channel(FEED_WAKEUPS).0,
             wake: Arc::new(Notify::new()),
@@ -346,8 +469,8 @@ impl Store {
             dropped_blobs: Mutex::new(Vec::new()),
             fetched: Mutex::new(Vec::new()),
             unsaved: Mutex::new(Vec::new()),
-            uploads: Mutex::new(BTreeMap::new()),
-            upload_turn: Mutex::new(()),
+            uploads: Arc::new(Mutex::new(BTreeMap::new())),
+            upload_turn: Arc::new(Mutex::new(())),
             blob_share: OnceLock::new(),
             expiry_wake: Arc::new(Notify::new()),
             silent_edits: std::sync::atomic::AtomicBool::new(true),
@@ -881,42 +1004,12 @@ impl Store {
     /// The [`FileError`] of reading another user's rows: the caller then
     /// deletes nothing, since it cannot tell what is in use.
     pub fn blobs_in_use(&self) -> Result<BTreeSet<String>, FileError> {
-        let mut ids = self
-            .blobs
-            .get()
-            .map(crate::blobs::BlobStore::held)
-            .unwrap_or_default();
-        ids.extend(self.own_blobs());
-        let others = self
-            .file
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(Database::blobs_of_others)
-            .transpose()?;
-        ids.extend(others.into_iter().flatten());
-        Ok(ids)
+        self.io_parts().blobs_in_use()
     }
 
-    /// Every blob id the store and its front ends name
-    /// ([`Store::referenced_blobs`], and each [`Frontend::named_blobs`]):
-    /// this user's `blob_refs` rows.
-    fn own_blobs(&self) -> BTreeSet<String> {
-        self.own_blobs_in(&self.state())
-    }
-
-    /// [`Store::own_blobs`] of `state`.
+    /// The blob ids the store and its front ends name, of `state`.
     fn own_blobs_in(&self, state: &State) -> BTreeSet<String> {
-        let frontends = self
-            .frontends
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let mut ids = referenced_blobs_of(state);
-        for frontend in &frontends {
-            ids.extend(frontend.named_blobs(state));
-        }
-        ids
+        named_blobs_of(state, &self.frontends)
     }
 
     /// Every blob id a message's attachments name: the referenced blobs
@@ -955,14 +1048,7 @@ impl Store {
     // index by blob id kept with the records.
     #[must_use]
     pub fn may_read_blob(&self, id: &str) -> bool {
-        let now = std::time::SystemTime::now();
-        let uploaded = self
-            .uploads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-            .is_some_and(|at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
-        uploaded || self.own_blobs().contains(id)
+        self.io_parts().may_read_blob(id)
     }
 
     /// Records blob `id` as uploaded by this user at `now`, which
@@ -971,9 +1057,7 @@ impl Store {
     /// forgets uploads older than that. Every upload path calls it:
     /// [`Store::put_blob_at`].
     pub fn record_upload(&self, id: &str, now: std::time::SystemTime) {
-        let mut uploads = self.uploads.lock().unwrap_or_else(PoisonError::into_inner);
-        uploads.retain(|_, at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
-        uploads.insert(id.to_owned(), now);
+        self.io_parts().record_upload(id, now);
     }
 
     /// [`Store::put_blob_at`] now. Every upload of every front end comes
@@ -1016,29 +1100,7 @@ impl Store {
         content: &[u8],
         now: std::time::SystemTime,
     ) -> Result<crate::blobs::BlobInfo, crate::api::BlobAccessError> {
-        let blobs = self
-            .blobs()
-            .ok_or(crate::api::BlobAccessError::NoBlobStore)?;
-        // Only uploads take it, and a panic under it leaves nothing half
-        // changed: the record is made after the write.
-        let _turn = self
-            .upload_turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let in_use = self
-            .blobs_in_use()
-            .map_err(crate::api::BlobAccessError::InUse)?;
-        let own: BTreeSet<String> = self
-            .uploads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(_, at)| now < **at + crate::blobs::MIN_UNREFERENCED_AGE)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let info = blobs.put_upload(content, &in_use, &own, now)?;
-        self.record_upload(info.id.as_ref(), now);
-        Ok(info)
+        self.io_parts().put_blob_at(content, now)
     }
 
     /// Caps the user's long-lived connections at `max` instead of
@@ -1259,6 +1321,18 @@ impl Store {
         self.blobs.get()
     }
 
+    /// The store's blob state, for a blocking task ([`StoreIo`]).
+    pub(crate) fn io_parts(&self) -> StoreIo {
+        StoreIo {
+            blobs: Arc::clone(&self.blobs),
+            upload_turn: Arc::clone(&self.upload_turn),
+            uploads: Arc::clone(&self.uploads),
+            state: Arc::clone(&self.state),
+            frontends: Arc::clone(&self.frontends),
+            file: Arc::clone(&self.file),
+        }
+    }
+
     /// The self-state registers (crate::self_state::merge), as merged
     /// so far: what the self room has brought this device
     /// (docs/design/self-room.md §5).
@@ -1404,6 +1478,21 @@ impl Store {
     }
 }
 
+/// Runs blocking work on Tokio's blocking pool, so a runtime worker can
+/// run other tasks while it waits. A panic in `work` is resumed on the
+/// caller, as if it had run there; a task cancelled because the runtime
+/// is shutting down is a panic here.
+pub(crate) async fn offload<T>(work: impl FnOnce() -> T + Send + 'static) -> T
+where
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("a blocking task was cancelled: {error}"),
+    }
+}
+
 /// Locks `mutex`, through a poisoning: what it guards is a list a panic
 /// cannot leave half changed.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1413,6 +1502,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The blob ids `attachments` name.
 pub(crate) fn blobs_of(attachments: &[crate::record::Attachment]) -> BTreeSet<String> {
     attachments.iter().map(|a| a.blob_id.clone()).collect()
+}
+
+/// The blob ids `state` and the front ends in `frontends` name.
+fn named_blobs_of(state: &State, frontends: &Mutex<Vec<Arc<dyn Frontend>>>) -> BTreeSet<String> {
+    let frontends = lock(frontends).clone();
+    let mut ids = referenced_blobs_of(state);
+    for frontend in &frontends {
+        ids.extend(frontend.named_blobs(state));
+    }
+    ids
 }
 
 /// [`Store::referenced_blobs`] of `state`.

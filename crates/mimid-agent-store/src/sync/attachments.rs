@@ -212,7 +212,7 @@ impl Store {
     /// Fetches, opens and stores one attachment. The error says whether it
     /// may pass ([`crate::retry`]; a blob store write failure may).
     async fn fetch_one(&self, room: &str, part: &ExternalPart) -> Fetched {
-        let Some(blobs) = self.blobs.get() else {
+        let Some(blobs) = self.blobs.get().cloned() else {
             return Err(("no blob store".to_owned(), false, None));
         };
         let plaintext = self.provider().fetch_part(room, part).await.map_err(|e| {
@@ -222,8 +222,8 @@ impl Store {
                 crate::retry::retry_after(&e),
             )
         })?;
-        let (info, held) = blobs
-            .put_held(&plaintext)
+        let (info, held) = crate::store::offload(move || blobs.put_held(&plaintext))
+            .await
             .map_err(|e| (e.to_string(), true, None))?;
         self.fetched
             .lock()

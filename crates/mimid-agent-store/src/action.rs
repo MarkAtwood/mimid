@@ -107,7 +107,7 @@ use crate::record::{
 };
 use crate::self_state::codec::{Block, Contact, Op};
 use crate::state::RemovedRoom;
-use crate::store::{Store, blobs_of};
+use crate::store::{Store, StoreIo, blobs_of, offload};
 use crate::sync::{MAX_ALIASES, RoomRoles, now_ms};
 
 pub mod identity;
@@ -1905,7 +1905,7 @@ impl Store {
             None => None,
         };
         let topic = self.sent_topic(options)?;
-        let (outgoing, attachments) = self.read_files(files)?;
+        let (outgoing, attachments) = self.read_files(files).await?;
         // Uploaded before the agent is locked, through the connection for
         // attachments, so that an upload keeps no other send or sync
         // waiting (decision mimid-1wgh.184). Text too long to send
@@ -2103,45 +2103,16 @@ impl Store {
     /// read, or between two attachments, before the message that names
     /// them is recorded (decision mimid-1wgh.68; bead mimid-hehk.317).
     /// The lock is let go before any network I/O.
-    fn read_files(
+    async fn read_files(
         &self,
         files: &[OutgoingFile],
     ) -> Result<(Vec<OutgoingAttachment>, Vec<Attachment>), ActionError> {
         if files.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let blobs = self.blobs.get().ok_or(ActionError::NoBlobStore)?;
-        let now = std::time::SystemTime::now();
-        for file in files {
-            // Another user's blob is no such blob (bead mimid-hehk.67).
-            if !self.may_read_blob(&file.blob_id) {
-                return Err(ActionError::NoSuchBlob(file.blob_id.clone()));
-            }
-        }
-        // One hold of the directory's lock for every attachment: no
-        // other user's sweep, eviction or deletion can take one between
-        // its touch and its read, or between two of them (bead
-        // mimid-hehk.317). It is let go before the upload's network I/O.
-        let contents =
-            blobs.touch_and_get_all(files.iter().map(|file| file.blob_id.as_str()), now)?;
-        let mut outgoing = Vec::with_capacity(files.len());
-        let mut attachments = Vec::with_capacity(files.len());
-        for (file, content) in files.iter().zip(contents) {
-            let content = content.ok_or_else(|| ActionError::NoSuchBlob(file.blob_id.clone()))?;
-            attachments.push(Attachment {
-                blob_id: file.blob_id.clone(),
-                file_name: file.file_name.clone(),
-                media_type: file.media_type.clone(),
-                size: content.len() as u64,
-                sha256: hex(&Sha256::digest(&content)),
-            });
-            outgoing.push(OutgoingAttachment {
-                content,
-                content_type: file.media_type.clone(),
-                filename: file.file_name.clone(),
-            });
-        }
-        Ok((outgoing, attachments))
+        let io = self.io_parts();
+        let files = files.to_vec();
+        offload(move || read_files_io(&io, &files)).await
     }
 
     /// The room URI and first MIMI message ID of message `key`, which the
@@ -3136,6 +3107,48 @@ impl Store {
         self.want_sync();
         Ok(declined)
     }
+}
+
+/// [`Store::read_files`] on the blocking pool: the blob reads, their
+/// SHA-256 and the one hold of the directory's lock.
+fn read_files_io(
+    io: &StoreIo,
+    files: &[OutgoingFile],
+) -> Result<(Vec<OutgoingAttachment>, Vec<Attachment>), ActionError> {
+    if files.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let blobs = io.blobs().ok_or(ActionError::NoBlobStore)?;
+    let now = std::time::SystemTime::now();
+    for file in files {
+        // Another user's blob is no such blob (bead mimid-hehk.67).
+        if !io.may_read_blob(&file.blob_id) {
+            return Err(ActionError::NoSuchBlob(file.blob_id.clone()));
+        }
+    }
+    // One hold of the directory's lock for every attachment: no other
+    // user's sweep, eviction or deletion can take one between its touch
+    // and its read, or between two of them (bead mimid-hehk.317). It is
+    // let go before the upload's network I/O.
+    let contents = blobs.touch_and_get_all(files.iter().map(|file| file.blob_id.as_str()), now)?;
+    let mut outgoing = Vec::with_capacity(files.len());
+    let mut attachments = Vec::with_capacity(files.len());
+    for (file, content) in files.iter().zip(contents) {
+        let content = content.ok_or_else(|| ActionError::NoSuchBlob(file.blob_id.clone()))?;
+        attachments.push(Attachment {
+            blob_id: file.blob_id.clone(),
+            file_name: file.file_name.clone(),
+            media_type: file.media_type.clone(),
+            size: content.len() as u64,
+            sha256: hex(&Sha256::digest(&content)),
+        });
+        outgoing.push(OutgoingAttachment {
+            content,
+            content_type: file.media_type.clone(),
+            filename: file.file_name.clone(),
+        });
+    }
+    Ok((outgoing, attachments))
 }
 
 #[cfg(test)]

@@ -77,7 +77,7 @@ use crate::history::{Direction, Page, Point};
 use crate::projection::Kind;
 use crate::record::{Ban, Call, Key, Message, MessageExpiry, ReadPosition, Room, SystemChat};
 use crate::state::State;
-use crate::store::{RecordCounts, Store};
+use crate::store::{RecordCounts, Store, offload};
 
 /// A boxed future, as [`crate::Frontend::before_save`] returns, so that
 /// [`StoreApi`] and [`Authenticator`] are object safe.
@@ -671,43 +671,37 @@ impl StoreApi for Store {
         &'a self,
         content: &'a [u8],
     ) -> ApiFuture<'a, Result<BlobInfo, BlobAccessError>> {
-        Box::pin(std::future::ready(self.put_blob(content)))
+        if self.blobs().is_none() {
+            return Box::pin(std::future::ready(Err(BlobAccessError::NoBlobStore)));
+        }
+        let io = self.io_parts();
+        let content = content.to_vec();
+        let now = std::time::SystemTime::now();
+        Box::pin(offload(move || io.put_blob_at(&content, now)))
     }
 
     fn blob_get<'a>(
         &'a self,
         id: &'a str,
     ) -> ApiFuture<'a, Result<Option<Vec<u8>>, BlobAccessError>> {
-        Box::pin(std::future::ready(
-            self.blobs()
-                .ok_or(BlobAccessError::NoBlobStore)
-                .and_then(|blobs| {
-                    // Another user's blob is not kept, for this user
-                    // (bead mimid-hehk.67).
-                    if !self.may_read_blob(id) {
-                        return Ok(None);
-                    }
-                    Ok(blobs.get(id)?)
-                }),
-        ))
+        if self.blobs().is_none() {
+            return Box::pin(std::future::ready(Err(BlobAccessError::NoBlobStore)));
+        }
+        let io = self.io_parts();
+        let id = id.to_owned();
+        Box::pin(offload(move || io.blob_get(&id)))
     }
 
     fn blob_info<'a>(
         &'a self,
         id: &'a str,
     ) -> ApiFuture<'a, Result<Option<BlobInfo>, BlobAccessError>> {
-        Box::pin(std::future::ready(
-            self.blobs()
-                .ok_or(BlobAccessError::NoBlobStore)
-                .and_then(|blobs| {
-                    // Another user's blob is not kept, for this user
-                    // (bead mimid-hehk.67).
-                    if !self.may_read_blob(id) {
-                        return Ok(None);
-                    }
-                    Ok(blobs.info(id)?)
-                }),
-        ))
+        if self.blobs().is_none() {
+            return Box::pin(std::future::ready(Err(BlobAccessError::NoBlobStore)));
+        }
+        let io = self.io_parts();
+        let id = id.to_owned();
+        Box::pin(offload(move || io.blob_info(&id)))
     }
 }
 
@@ -807,9 +801,7 @@ impl Authenticator for Logins {
         presented: &'a [u8],
         username: Option<&'a [u8]>,
     ) -> ApiFuture<'a, Option<Login>> {
-        Box::pin(std::future::ready(Logins::check_plain(
-            self, presented, username,
-        )))
+        Box::pin(self.check_plain_offloaded(presented, username))
     }
 
     fn scram_start<'a>(

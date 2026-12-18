@@ -1177,21 +1177,37 @@ async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Respo
         }
         None => Duration::ZERO,
     };
-    let (login, from_cache) = match presented.as_ref().and_then(|presented| match presented {
-        // A ticket is spent on this request: a fresh login, not one
-        // answered from the Bearer cache.
-        Presented::Ticket(ticket) => endpoint
-            .logins
-            .redeem_ticket(ticket)
-            .map(|login| (login, false)),
-        Presented::Bearer(secret) => endpoint.logins.check_bearer_with_cache(secret, None),
-        Presented::Basic { username, secret } => endpoint.logins.check_bearer_with_cache(
-            secret,
-            (!username.is_empty()).then_some(username.as_slice()),
-        ),
-    }) {
-        Some((login, from_cache)) => (Some(login), from_cache),
+    let (login, from_cache) = match presented.as_ref() {
         None => (None, false),
+        Some(presented) => {
+            let checked = match presented {
+                // A ticket is spent on this request: a fresh login, not
+                // one answered from the Bearer cache.
+                Presented::Ticket(ticket) => endpoint
+                    .logins
+                    .redeem_ticket(ticket)
+                    .map(|login| (login, false)),
+                Presented::Bearer(secret) => {
+                    endpoint
+                        .logins
+                        .check_bearer_with_cache_offloaded(secret, None)
+                        .await
+                }
+                Presented::Basic { username, secret } => {
+                    endpoint
+                        .logins
+                        .check_bearer_with_cache_offloaded(
+                            secret,
+                            (!username.is_empty()).then_some(username.as_slice()),
+                        )
+                        .await
+                }
+            };
+            match checked {
+                Some((login, from_cache)) => (Some(login), from_cache),
+                None => (None, false),
+            }
+        }
     };
     drop(waiting);
     // docs/design/multi-user-agent.md §3, §5: a login is bound to the

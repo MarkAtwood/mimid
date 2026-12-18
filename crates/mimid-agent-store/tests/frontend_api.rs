@@ -13,13 +13,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mimid_agent_core::{Agent, AgentConfig, HostOptions};
 use mimid_agent_store::api::{Authenticator, StoreApi};
+use mimid_agent_store::blobs::BlobStore;
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::projection::{self, Kind, Projected};
-use mimid_agent_store::{Change, InvitePolicy, Stale, Store};
+use mimid_agent_store::{Change, Frontend, InvitePolicy, Stale, State, Store};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -125,6 +126,77 @@ async fn open(server: &Server, dir: &Path, name: &str) -> Store {
     let store = Store::new(agent(server, dir, name).await, InvitePolicy::Any);
     store.open_database().await.unwrap();
     store
+}
+
+/// A front end whose `named_blobs` stops until a task on the runtime
+/// releases it: an operation that runs `named_blobs` on a runtime worker
+/// cannot let that task run, and one on the blocking pool can.
+struct BlockingGate {
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl BlockingGate {
+    fn new() -> Self {
+        Self {
+            entered: Mutex::new(None),
+            release: Mutex::new(None),
+        }
+    }
+
+    /// Arms the gate, returning the receiver that says it was entered
+    /// and the sender that lets it finish.
+    fn arm(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self.entered.lock().unwrap() = Some(entered_tx);
+        *self.release.lock().unwrap() = Some(release_rx);
+        (entered_rx, release_tx)
+    }
+}
+
+impl Frontend for BlockingGate {
+    fn before_save<'a>(
+        &'a self,
+        _store: &'a Store,
+        _changes: &'a [Change],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn named_blobs(&self, _state: &State) -> BTreeSet<String> {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        if let Some(release) = self.release.lock().unwrap().take() {
+            let _ = release.recv();
+        }
+        BTreeSet::new()
+    }
+}
+
+/// Runs `operation` while a task on the runtime must make progress for
+/// it to finish: the operation has entered the blocking gate, and only
+/// that task can release it.
+async fn off_the_worker<F, Fut>(gate: &Arc<BlockingGate>, operation: F) -> Fut::Output
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    let (entered, release) = gate.arm();
+    let ticker = tokio::spawn(async move {
+        entered.await.unwrap();
+        release.send(()).unwrap();
+    });
+    let call = tokio::spawn(async move { operation().await });
+    ticker.await.unwrap();
+    call.await.unwrap()
 }
 
 /// Publishes `n` changes and returns the last sequence number: read
@@ -550,6 +622,46 @@ async fn the_traits_answer_as_the_store_and_the_table() {
         auth.scram_finish(&foreign, proof.as_bytes()).await,
         Err(mimid_agent_store::credentials::scram::ScramError::Malformed)
     ));
+}
+
+/// Bead mimid-hehk.149: the blob methods run their file I/O, hashing
+/// and quota work on the blocking pool, not on a runtime worker.
+#[tokio::test]
+async fn blob_calls_leave_the_runtime_worker_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let blobs = BlobStore::open(dir.path().join("blobs")).unwrap();
+    let store = Arc::new(open(&server, dir.path(), "alice").await.with_blobs(blobs));
+    let gate = Arc::new(BlockingGate::new());
+    store.add_frontend(gate.clone());
+
+    let content = vec![0x5a; 1024 * 1024];
+    let size = content.len() as u64;
+    let put = off_the_worker(&gate, {
+        let store = Arc::clone(&store);
+        move || async move { store.blob_put(&content).await.unwrap() }
+    })
+    .await;
+    assert_eq!(put.size, size);
+
+    // A missing blob is not in this user's uploads, so the read check
+    // walks the front ends: the gate is entered there.
+    let missing = format!("s{}", "0".repeat(64));
+    let got = off_the_worker(&gate, {
+        let store = Arc::clone(&store);
+        let id = missing.clone();
+        move || async move { store.blob_get(&id).await.unwrap() }
+    })
+    .await;
+    assert_eq!(got, None);
+
+    let info = off_the_worker(&gate, {
+        let store = Arc::clone(&store);
+        let id = missing.clone();
+        move || async move { store.blob_info(&id).await.unwrap() }
+    })
+    .await;
+    assert_eq!(info, None);
 }
 
 /// The source of mimid-agent-irc, its files joined with line ends
