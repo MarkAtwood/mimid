@@ -1338,6 +1338,15 @@ impl Roster {
             store.set_attachment_links(links.clone());
         }
         let store = Arc::new(store);
+        // Bead mimid-9pkw: the operator commands run in the daemon, for
+        // this user; whether they may is the user's row's flag.
+        store.set_operator(Arc::new(crate::users::OperatorUsers::new(
+            config,
+            self.me.clone(),
+            tenant.clone(),
+            user_uri.clone(),
+            self.database.clone(),
+        )));
         // Both write (purging revoked rows, the push tables): under a
         // turn.
         let turn = WriteGate::of(&self.database).turn().await;

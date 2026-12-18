@@ -67,6 +67,7 @@
 //! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) | yes |
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) | refused (decision mimid-1wgh.221) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
+//! | `users list`, `users add <name>`, ... | the operator's user management (bead mimid-9pkw; [`operator`]): the CLI's `users` commands through the daemon's roster, after one check of the user's operator flag | yes, except `users add` and `users password`, whose new password may not be stored in a system Chat notice (decision mimid-1wgh.221) |
 //! | `push` | lists the user's Web Push subscriptions, numbered, oldest first: front end, the credential that registered it, when made, and the push service's host only, never the endpoint's path or keys ([`push`]; bead mimid-hehk.254) | yes |
 //! | `push drop <n>` | drops subscription `n` of that listing, naming it (`PushSubscriptions::unregister`) | yes |
 //! | `remove <room> <user>[,<user>...] [<reason>]` | as IRC's `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182; [`rooms`]) | yes |
@@ -120,6 +121,10 @@
 //!   those it takes ([`help_for_system_chat`]) with prose of its own.
 //! - The commands that act on the IRC connection are IRC's alone
 //!   ([`IRC_ONLY`]): `dcc` and `xdcc`.
+//! - The operator's `users` commands are the daemon's, and only when the
+//!   user's row carries the operator flag (bead mimid-9pkw; decision
+//!   mimid-oqje). They answer as service messages only; `users add` and
+//!   `users password` are refused where the answer would be stored.
 
 pub mod catalogue;
 pub mod contacts;
@@ -150,6 +155,7 @@ use crate::change::Change;
 use crate::convert::MessageRef;
 use crate::credentials::Credentials;
 use crate::notice::agent_notice;
+use crate::operator::{self, UsersCommand};
 use crate::record::{Key, Message, NoticeKind, Sender};
 use crate::sync::now_ms;
 
@@ -164,6 +170,11 @@ pub const MAX_COMMAND_BYTES: usize = 1024;
 /// mimid-1wgh.138.14, which gave every other command the system Chat
 /// too). Lowercase command words.
 pub const IRC_ONLY: &[&str] = &["dcc", "xdcc"];
+
+/// The usage line of the operator's `users` commands (bead
+/// mimid-9pkw). The operator flag itself is set from the CLI only.
+pub const USERS_USAGE: &str = "usage: users list | users add <name> | users disable <name> | users \
+     enable <name> | users password <name> | users remove <name> [--abandon]";
 
 /// Every command word [`parse`] takes, lowercase and in alphabetical
 /// order: the one list of the service's verbs. IRC's CTCP surface reads
@@ -219,6 +230,7 @@ pub const VERBS: &[&str] = &[
     "unban",
     "unplug",
     "unverify",
+    "users",
     "verify",
     "version",
     "whoami",
@@ -249,6 +261,15 @@ pub const HELP: &[&str] = &[
     "  passwords     list your app passwords and the agent token",
     "  password add <name>  make an app password for a device; shown once",
     "  password revoke <name>  revoke one; its connections close",
+    "  users         operator: list the users, their state and what their rows hold",
+    "  users add <name>  operator: enrol a user of this provider; its app password",
+    "                is shown once, to you only, and never in the system Chat",
+    "  users disable <name>  operator: refuse the user's logins and stop it",
+    "  users enable <name>  operator: let the user's logins work and start it",
+    "  users password <name>  operator: replace the user's enrolment app password,",
+    "                shown once, to you only, and never in the system Chat",
+    "  users remove <name> [--abandon]  operator: take the user out of its rooms,",
+    "                then delete its account and rows; --abandon skips the rooms",
     "  push          list your Web Push subscriptions, numbered: the front end,",
     "                the password that registered it, when, and the push",
     "                service's host",
@@ -391,6 +412,7 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "forget-device",
         "passwords",
         "password revoke",
+        "users",
         "push",
         "identity",
         "verify",
@@ -708,6 +730,9 @@ pub enum Command<'a> {
     PasswordAdd(&'a str),
     /// `password revoke <name>`.
     PasswordRevoke(&'a str),
+    /// `users ...`: the operator's user-management commands (bead
+    /// mimid-9pkw; [`operator`]).
+    Users(UsersCommand<'a>),
     /// `push`: the user's push subscriptions, numbered ([`push`]; bead
     /// mimid-hehk.254).
     Push,
@@ -973,6 +998,49 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         ("password", _) => Command::Usage(
             "usage: passwords, password add <name>, password revoke <name>".to_owned(),
         ),
+        // Bead mimid-9pkw: the operator's users commands. The operator
+        // flag itself is set from the CLI, never here.
+        ("users", sub) => {
+            let sub = sub.unwrap_or_default().to_ascii_lowercase();
+            match sub.as_str() {
+                "list" if words.next().is_none() => Command::Users(UsersCommand::List),
+                "add" => match (words.next(), words.next()) {
+                    (Some(name), None) => Command::Users(UsersCommand::Add(name)),
+                    _ => Command::Usage(USERS_USAGE.to_owned()),
+                },
+                "disable" => match (words.next(), words.next()) {
+                    (Some(name), None) => Command::Users(UsersCommand::Disable(name)),
+                    _ => Command::Usage(USERS_USAGE.to_owned()),
+                },
+                "enable" => match (words.next(), words.next()) {
+                    (Some(name), None) => Command::Users(UsersCommand::Enable(name)),
+                    _ => Command::Usage(USERS_USAGE.to_owned()),
+                },
+                "password" => match (words.next(), words.next()) {
+                    (Some(name), None) => Command::Users(UsersCommand::Password(name)),
+                    _ => Command::Usage(USERS_USAGE.to_owned()),
+                },
+                "remove" => match words.collect::<Vec<_>>().as_slice() {
+                    [name] => Command::Users(UsersCommand::Remove {
+                        name,
+                        abandon: false,
+                    }),
+                    [name, flag] | [flag, name] if flag.eq_ignore_ascii_case("--abandon") => {
+                        Command::Users(UsersCommand::Remove {
+                            name,
+                            abandon: true,
+                        })
+                    }
+                    _ => Command::Usage(USERS_USAGE.to_owned()),
+                },
+                "operator" => Command::Usage(
+                    "the operator flag is set from the CLI only: mimid-agent <config> users \
+                     operator <name> [on|off]"
+                        .to_owned(),
+                ),
+                _ => Command::Usage(USERS_USAGE.to_owned()),
+            }
+        }
         // Bead mimid-hehk.254. `n` is digits only: a sign, a word or a
         // number past usize is the usage line.
         ("push", None) => Command::Push,
@@ -1381,6 +1449,20 @@ pub trait Caller {
     fn store(&self) -> Arc<Store>;
     /// The credential table, if this front end was given one.
     fn credentials(&self) -> Option<Arc<Credentials>>;
+    /// The operator commands of the user's store, if the daemon installed
+    /// them (bead mimid-9pkw). `None` by default, for an embedder's store.
+    fn operator(&mut self) -> Option<Arc<dyn operator::Operator>> {
+        None
+    }
+    /// Whether a line said through [`Caller::say`] reaches only the user
+    /// who asked and is kept nowhere: IRC's service notices, or an answer
+    /// over the front-end socket. False by default, and for JMAP's system
+    /// Chat, whose answer is a stored notice for every client of the
+    /// account (decision mimid-1wgh.221). A command that makes a password
+    /// is run only where this is true.
+    fn secrets_shown_once(&self) -> bool {
+        false
+    }
     /// The user's push subscriptions, if this front end was given them
     /// (`push`, `push drop`); `None` by default, which those commands
     /// answer with [`push::NO_PUSH`].
@@ -1542,6 +1624,7 @@ pub async fn run<'a, C: Caller + Send>(
         }
         Command::Push => push::list(caller),
         Command::PushDrop(n) => push::drop(caller, n).await,
+        Command::Users(command) => users_command(caller, command).await,
         // docs/design/room-catalogue.md §6.1 (the `catalogue` module).
         Command::Catalogue(filter) => catalogue::list(caller, filter),
         Command::Lookup { room, again } => catalogue::lookup(caller, room, again).await,
@@ -1607,6 +1690,77 @@ pub async fn run<'a, C: Caller + Send>(
 /// The answer to a credential command where no credential table was
 /// given.
 const NO_CREDENTIALS: &str = "this front end was given no credential table";
+
+/// `users ...` (bead mimid-9pkw): the one place an operator command is
+/// authorized and audited. The front end says whether its answer can
+/// carry a password shown once; the daemon's [`operator::Operator`] says
+/// whether this user is an operator and runs the command.
+async fn users_command<C: Caller + Send>(caller: &mut C, command: UsersCommand<'_>) {
+    let store = caller.store();
+    let user = store.user().to_owned();
+    let name = command.name();
+    let target = one_line_data(command.target().unwrap_or(""));
+    let audit = |outcome: &str| {
+        tracing::info!(
+            name: "agent_operator_command",
+            user = %user,
+            command = name,
+            target = %target,
+            outcome,
+            "operator command"
+        );
+    };
+    let Some(operator) = caller.operator() else {
+        audit("unavailable");
+        caller.say(operator::NO_OPERATOR);
+        return;
+    };
+    if !operator.is_operator() {
+        audit("refused");
+        tracing::warn!(
+            name: "agent_operator_refused",
+            user = %user,
+            command = name,
+            target = %target,
+            "a user who is not an operator ran an operator command"
+        );
+        caller.say(operator::NOT_OPERATOR);
+        return;
+    }
+    // Decision mimid-1wgh.221: an answer stored for every client of the
+    // account is no place for a secret.
+    if command.makes_password() && !caller.secrets_shown_once() {
+        audit("secret-refused");
+        caller.say(operator::NO_STORED_SECRET);
+        return;
+    }
+    let outcome = match operator.run(command).await {
+        Ok(lines) => {
+            for line in lines {
+                caller.say(&line);
+            }
+            "ok"
+        }
+        Err(error) => {
+            caller.say(&error_chain(error.as_ref()));
+            "failed"
+        }
+    };
+    audit(outcome);
+}
+
+/// `error` and its sources on one line, as the CLI's `users` commands
+/// print a failure. No secret is in a `UsersError`.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
 
 /// `allow <name>` or `deny <name>` (`command`).
 async fn allow_or_deny<C: Caller + Send>(caller: &mut C, command: &str, name: &str) {
@@ -1702,6 +1856,14 @@ impl Caller for SocketCaller {
 
     fn credentials(&self) -> Option<Arc<Credentials>> {
         self.credentials.clone()
+    }
+
+    fn operator(&mut self) -> Option<Arc<dyn crate::operator::Operator>> {
+        self.store.operator()
+    }
+
+    fn secrets_shown_once(&self) -> bool {
+        true
     }
 
     fn say(&mut self, line: &str) {

@@ -234,7 +234,13 @@
 //!   only, as `users disable` does but with its row left enabled, logged
 //!   as `agent_user_stopping_wrong_user` (bead mimid-hehk.278); nothing
 //!   tries it again until `users enable <name>`.
-//! - The JMAP endpoint authenticates the credential a client presents
+//! - The operator's user-management commands run from IRC and JMAP's
+//!   system Chat only for a user whose row's `operator` flag the CLI set
+//!   (bead mimid-9pkw; decision mimid-oqje). They are not an IRC OPER:
+//!   there is no per-connection operator state and no fresh
+//!   re-authentication. `users add` and `users password` are refused in
+//!   the system Chat, whose answer is a stored notice (decision
+//!   mimid-1wgh.221).
 //!   (an app password, or the local token while it is a user's login),
 //!   not peer credentials on a Unix socket: any process that can read
 //!   the token file can present it. The front-end socket of

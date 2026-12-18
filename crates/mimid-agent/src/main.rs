@@ -13,9 +13,9 @@
 //! (`log_level_changed`; bead mimid-1wgh.196).
 //! `mimid-agent <config.toml> app-password list | add <name> | revoke
 //! <name> | rotate-token` manages the credentials, `users add <name> |
-//! list | disable <name> | enable <name> | password <name> | remove
-//! <name> [--abandon]` enrols and removes the users of an agent of
-//! several ([`mimid_agent::users`]), `dump ...` reads the
+//! list | disable <name> | enable <name> | password <name> | operator
+//! <name> [on|off] | remove <name> [--abandon]` enrols and removes the
+//! users of an agent of several ([`mimid_agent::users`]), `dump ...` reads the
 //! database out, `dump live` asks the running daemon and `dump sync`
 //! makes it sync now, `setup ca` shows where to install the local
 //! certificate authority ([`mimid_agent::local_ca`]) and `setup

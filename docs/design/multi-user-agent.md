@@ -113,7 +113,8 @@ users(
   live_token TEXT NOT NULL,         -- the live-stream bearer token
   scram_salt BLOB NOT NULL,         -- 16 random octets, this user's (§4)
   created_ms INTEGER NOT NULL,
-  disabled INTEGER NOT NULL DEFAULT 0)
+  disabled INTEGER NOT NULL DEFAULT 0,
+  operator INTEGER NOT NULL DEFAULT 0)  -- bead mimid-9pkw; CLI only
 ```
 
 **The live-stream token is plaintext in the row** (Mark, 2026-12-09).
@@ -784,7 +785,9 @@ As built (bead mimid-vc8m.7.1; mimid-agent's `users` module):
 - **`[provider]`.** `admin` is the hub's `local_listen`, refused unless
   loopback (the API is plain HTTP and may carry the hub's token);
   `admin_token_file` holds the hub's `local_token`, sent as a bearer
-  token. The daemon reads neither. `users add` without `admin` is
+  token. The daemon's users endpoint reads neither; the inline operator
+  commands do, in the daemon, for `users add` and `users remove` from a
+  session (bead mimid-9pkw). `users add` without `admin` is
   refused.
 - **The user URI** is `mimi://<domain>/u/<name>`, the domain read from
   the hub (`GET /local/v1/hub-sender`, its identity `mimi://<domain>`),
@@ -888,6 +891,52 @@ As built (bead mimid-vc8m.7.2; the daemon's `Roster`, mimid-agent's
   the last user leaves a daemon of none, which serves no login; it
   refuses to start that way.
 - **Tests**: `crates/mimid-agent/tests/users_live.rs`.
+
+As built (bead mimid-9pkw; the inline operator commands):
+
+- **Who is an operator.** `users.operator`, off by default and written
+  only by `mimid-agent <config> users operator <name> [on|off]`. The
+  command writes the row beside a running daemon, under the file's write
+  gate; every inline check reads the flag for its own user at the time
+  it runs, so no reload or restart is needed. A database made before the
+  column gains it, default 0, when opened for writing; the multi-user
+  schema stays version 5.
+- **The commands.** `users list`, `users add <name>`, `users disable
+  <name>`, `users enable <name>`, `users password <name>` and `users
+  remove <name> [--abandon]` are parsed by mimid-agent-store's `service`
+  and run by one handler, `service::users_command`, on both front ends:
+  IRC's `*mimid`, `MIMID` (QUOTE) and `SQUERY`, and a message the owner
+  writes in JMAP's system Chat. The handler in mimid-agent's `users`
+  module calls the same functions the CLI's commands do: the CLI's
+  `hub_account` and `Roster::add_user` for add, `Roster::set_disabled`,
+  `Roster::password`, `list_with`, and `remove_with` for remove. No
+  second protocol and no copy of the CLI's logic.
+- **One authorization check.** Every operator command goes through the
+  one `users_command` check of `Operator::is_operator`, which reads the
+  calling user's row. A non-operator is refused there, and the refusal
+  is audited. The front end never decides.
+- **Service-only answers.** IRC answers are NOTICEs from `*mimid` to the
+  asking nick; JMAP's answer is a notice in the system Chat. Neither is a
+  room's message. A command that makes an app password (`users add`,
+  `users password`) is refused in the system Chat, whose answer is a
+  stored notice for every client of the account (decision
+  mimid-1wgh.221); from IRC it is shown once, as the CLI shows it. No
+  answer of an operator command is a room message.
+- **Audit.** One `agent_operator_command` event per command names the
+  user, the command, its target and the outcome (`ok`, `failed`,
+  `refused`, `secret-refused`, `unavailable`). No password or live-stream
+  token is in it; a canary test holds the daemon's whole log.
+- **Not OPER, and no fresh re-authentication.** Decision mimid-oqje: the
+  login is the authority, per user, on both front ends. OPER has no
+  O-line or per-connection operator state to fit.
+- **Not from one's own session.** `users disable` and `users remove` of
+  the user whose session runs the command are refused: stopping that
+  user would stop the command itself. The CLI, or another operator's
+  session, does it.
+- **The hub's own admin commands are not exposed.** They are for the
+  decision in mimid-z7j6: mimid-server's admin handlers are not in a
+  crate the agent may depend on, and copying them would invent the
+  second protocol this bead forbids.
 
 ### 6.1 Removing a user
 

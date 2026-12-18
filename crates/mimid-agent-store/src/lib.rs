@@ -42,6 +42,8 @@
 //! commands, which IRC takes from its service nick and JMAP from a
 //! Message the owner writes in the system Chat, are parsed and, where
 //! they mean the same on both, run by [`service`] (bead mimid-7n7n.31).
+//! The operator's user-management commands are on the same path, through
+//! the daemon's handler ([`operator`]; bead mimid-9pkw).
 //!
 //! For a front end in a process of its own
 //! (docs/design/agent-frontend-protocol.md): what a front end calls is
@@ -131,6 +133,7 @@ pub mod history;
 pub mod identity_view;
 pub mod links;
 pub mod notice;
+pub mod operator;
 pub mod projection;
 pub mod push;
 pub mod push_crypto;

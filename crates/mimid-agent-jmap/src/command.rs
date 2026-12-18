@@ -22,6 +22,10 @@
 //!   answer is a stored notice that every client of the account reads,
 //!   a push may carry and IRC replays (decision mimid-1wgh.221).
 //!   `AppPassword/set` and the CLI make one and keep no copy.
+//! - The operator's `users` commands (bead mimid-9pkw) run here too,
+//!   after the one check of the owner's operator flag. `users add` and
+//!   `users password` are refused for the same reason as `password add`:
+//!   their answer would carry a new password.
 //! - The owner's request stays in the Chat as their Message, above its
 //!   answer (decision mimid-1wgh.222).
 //! - The room catalogue's commands (docs/design/room-catalogue.md §6.2;
@@ -89,6 +93,8 @@ const HELP_HERE: &[&str] = &[
     "dcc and xdcc are IRC's: they act on an IRC connection.",
     "password add is not taken here: make an app password with AppPassword/set or \
      `mimid-agent <config> app-password add`.",
+    "users add and users password make an app password, so they are not taken here \
+     either: run them from IRC's *mimid service or the CLI.",
 ];
 
 /// The answer to `password add` (decision mimid-1wgh.221).
@@ -132,6 +138,10 @@ impl Caller for SystemChat {
 
     fn credentials(&self) -> Option<Arc<Credentials>> {
         self.credentials.clone()
+    }
+
+    fn operator(&mut self) -> Option<Arc<dyn mimid_agent_store::operator::Operator>> {
+        self.store.operator()
     }
 
     fn push_subscriptions(&self) -> Option<Arc<PushSubscriptions>> {

@@ -1229,3 +1229,71 @@ fn push_parses() {
         }
     }
 }
+
+/// Bead mimid-9pkw: the operator's users commands parse as the CLI takes
+/// them, and the flag itself is not one of them.
+#[test]
+fn the_operator_users_commands_parse() {
+    use crate::operator::UsersCommand;
+
+    assert_eq!(
+        parse("users list", &IRC),
+        Command::Users(UsersCommand::List)
+    );
+    assert_eq!(
+        parse("users add bob", &IRC),
+        Command::Users(UsersCommand::Add("bob"))
+    );
+    assert_eq!(
+        parse("users disable bob", &IRC),
+        Command::Users(UsersCommand::Disable("bob"))
+    );
+    assert_eq!(
+        parse("users enable bob", &IRC),
+        Command::Users(UsersCommand::Enable("bob"))
+    );
+    assert_eq!(
+        parse("users password bob", &IRC),
+        Command::Users(UsersCommand::Password("bob"))
+    );
+    assert_eq!(
+        parse("users remove bob", &IRC),
+        Command::Users(UsersCommand::Remove {
+            name: "bob",
+            abandon: false
+        })
+    );
+    assert_eq!(
+        parse("users remove bob --abandon", &IRC),
+        Command::Users(UsersCommand::Remove {
+            name: "bob",
+            abandon: true
+        })
+    );
+    assert_eq!(
+        parse("users remove --abandon bob", &IRC),
+        Command::Users(UsersCommand::Remove {
+            name: "bob",
+            abandon: true
+        })
+    );
+    for text in [
+        "users",
+        "users list extra",
+        "users add",
+        "users add a b",
+        "users remove",
+        "users remove bob --force",
+        "users frob",
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(USERS_USAGE.to_owned()),
+            "{text}"
+        );
+    }
+    assert!(
+        matches!(parse("users operator bob", &IRC), Command::Usage(line) if line.contains("CLI only")),
+        "the flag is the CLI's"
+    );
+}

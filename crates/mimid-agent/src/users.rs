@@ -11,6 +11,7 @@
 //! | `users remove <name>` | takes the user out of every room, then deletes the hub's account and every row of the user's ([`remove`]); resumable |
 //! | `users remove <name> --abandon` | deletes them without leaving the rooms, and prints what that leaves behind |
 //! | `users password <name>` | replaces the user's app password named [`ENROLMENT_CREDENTIAL`] (or makes it) in one transaction, and prints the new one, once |
+//! | `users operator <name> [on\|off]` | sets `users.operator` (bead mimid-9pkw): that user's IRC and JMAP sessions may run the operator's `users` commands; off by default, and set here only |
 //!
 //! Every command but `list` writes the database. With no daemon it takes
 //! the state directory's lock and writes itself
@@ -19,8 +20,9 @@
 //! mimid-vc8m.7.2), at `POST /mimid/users/<command>` on the configuration's
 //! `listen` address with the agent token, and the daemon makes the change
 //! and starts or stops the user before it answers. `add` makes the hub's
-//! account itself first either way, since the daemon does not read
-//! `[provider]`. A configuration with no `listen`, or with port 0, gives
+//! account itself first either way: the daemon's own users endpoint does
+//! not read `[provider]`, but the inline operator command does (bead
+//! mimid-9pkw). A configuration with no `listen`, or with port 0, gives
 //! no address to ask at, and the command is refused with
 //! [`UsersError::DaemonRunning`]. `list` only reads, as `dump` does, and
 //! runs beside a daemon; with an address in `listen` it asks the daemon
@@ -29,6 +31,10 @@
 //! `not-running`. With nothing answering there, or no token file yet,
 //! it shows the rows as they are. `remove` (bead mimid-vc8m.7.3) has the daemon
 //! disable the user, and does the rest itself, beside it.
+//! `operator` (bead mimid-9pkw) is the exception: it writes only the
+//! user's `users.operator` flag, which the daemon reads for each inline
+//! command, so it writes the row directly under the file's write gate
+//! whether or not the daemon runs.
 //!
 //! The daemon's side is `operator_router`: the endpoint is the
 //! operator's, authorized by the agent token alone (an app password is
@@ -87,6 +93,7 @@ use std::time::Duration;
 use mimid_agent_core::write_gate::WriteGate;
 use mimid_agent_core::{Agent, AgentError, StateLock, Tenant};
 use mimid_agent_store::credentials::{AppPassword, CredentialError, Credentials};
+use mimid_agent_store::operator::{NOT_YOURSELF, UsersCommand};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -119,7 +126,8 @@ pub enum UsersError {
     /// The arguments are not a command.
     #[error(
         "usage: mimid-agent <config.toml> users add <name> | list | disable <name> | \
-         enable <name> | password <name> | remove <name> [--abandon]"
+         enable <name> | password <name> | operator <name> [on|off] | remove <name> \
+         [--abandon]"
     )]
     Usage,
     /// The configuration names its one user, so it has no users table to
@@ -315,47 +323,21 @@ pub async fn users(
     match words.as_slice() {
         ["add", name] => {
             let (user_uri, password, live) = add(config, name).await?;
-            writeln!(
-                out,
-                "Enrolled {name} ({user_uri}): its account on the hub, its MLS identity and \
-                 {} KeyPackages.",
-                config.key_packages
-            )?;
-            show_password(out, &password)?;
-            if live {
-                writeln!(out, "The running daemon runs the user now.")?;
-            } else {
-                writeln!(out, "Start or restart the daemon to run the user.")?;
+            for line in enrolled_lines(name, &user_uri, config.key_packages, &password, live) {
+                writeln!(out, "{line}")?;
             }
         }
         ["list"] => list(config, out).await?,
         ["disable", name] => {
-            if set_disabled(config, name, true).await? {
-                writeln!(
-                    out,
-                    "Disabled {name}: its logins are refused, and the running daemon has \
-                     stopped it and closed its connections. Its rows are kept."
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "Disabled {name}: its logins are refused, and the daemon does not run it \
-                     from its next start. Its rows are kept."
-                )?;
+            let live = set_disabled(config, name, true).await?;
+            for line in disabled_lines(name, live) {
+                writeln!(out, "{line}")?;
             }
         }
         ["enable", name] => {
-            if set_disabled(config, name, false).await? {
-                writeln!(
-                    out,
-                    "Enabled {name}: its logins work again, and the running daemon runs it."
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "Enabled {name}: its logins work again, and the daemon runs it from its \
-                     next start."
-                )?;
+            let live = set_disabled(config, name, false).await?;
+            for line in enabled_lines(name, live) {
+                writeln!(out, "{line}")?;
             }
         }
         ["remove", name] => remove::remove(config, name, out).await?,
@@ -364,26 +346,109 @@ pub async fn users(
         }
         ["password", name] => {
             let password = password(config, name).await?;
+            for line in new_password_lines(name, &password) {
+                writeln!(out, "{line}")?;
+            }
+        }
+        ["operator", name] => {
+            set_operator_flag(config, name, true).await?;
             writeln!(
                 out,
-                "A new app password for {name}; its {ENROLMENT_CREDENTIAL:?} one before is \
-                 revoked."
+                "{name} is an operator: the users commands work from their IRC and JMAP \\
+                 sessions."
             )?;
-            show_password(out, &password)?;
+        }
+        ["operator", name, state] if state.eq_ignore_ascii_case("on") => {
+            set_operator_flag(config, name, true).await?;
+            writeln!(
+                out,
+                "{name} is an operator: the users commands work from their IRC and JMAP \\
+                 sessions."
+            )?;
+        }
+        ["operator", name, state]
+            if state.eq_ignore_ascii_case("off") || state.eq_ignore_ascii_case("--off") =>
+        {
+            set_operator_flag(config, name, false).await?;
+            writeln!(
+                out,
+                "{name} is no longer an operator; their open sessions lose the commands at \\
+                 their next use."
+            )?;
         }
         _ => return Err(UsersError::Usage),
     }
     Ok(())
 }
 
-fn show_password(out: &mut dyn Write, password: &str) -> std::io::Result<()> {
-    writeln!(
-        out,
-        "Its app password, for IRC and JMAP logins, is shown once:"
-    )?;
-    writeln!(out)?;
-    writeln!(out, "    {password}")?;
-    writeln!(out)
+/// The lines `users disable` prints, shared with the inline operator
+/// command.
+fn disabled_lines(name: &str, live: bool) -> Vec<String> {
+    vec![if live {
+        format!(
+            "Disabled {name}: its logins are refused, and the running daemon has stopped it \
+             and closed its connections. Its rows are kept."
+        )
+    } else {
+        format!(
+            "Disabled {name}: its logins are refused, and the daemon does not run it from its \
+             next start. Its rows are kept."
+        )
+    }]
+}
+
+/// The lines `users enable` prints, shared with the inline operator
+/// command.
+fn enabled_lines(name: &str, live: bool) -> Vec<String> {
+    vec![if live {
+        format!("Enabled {name}: its logins work again, and the running daemon runs it.")
+    } else {
+        format!(
+            "Enabled {name}: its logins work again, and the daemon runs it from its next start."
+        )
+    }]
+}
+
+/// The lines `users add` prints (bead mimid-vc8m.7.1), shared with the
+/// inline operator command so both say the same (bead mimid-9pkw).
+fn enrolled_lines(
+    name: &str,
+    user_uri: &str,
+    key_packages: u32,
+    password: &str,
+    live: bool,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Enrolled {name} ({user_uri}): its account on the hub, its MLS identity and \
+         {key_packages} KeyPackages."
+    )];
+    lines.extend(password_lines(password));
+    lines.push(if live {
+        "The running daemon runs the user now.".to_owned()
+    } else {
+        "Start or restart the daemon to run the user.".to_owned()
+    });
+    lines
+}
+
+/// The lines `users password` prints, shared with the inline operator
+/// command.
+fn new_password_lines(name: &str, password: &str) -> Vec<String> {
+    let mut lines = vec![format!(
+        "A new app password for {name}; its {ENROLMENT_CREDENTIAL:?} one before is revoked."
+    )];
+    lines.extend(password_lines(password));
+    lines
+}
+
+/// The app password shown once, as the CLI prints it.
+fn password_lines(password: &str) -> Vec<String> {
+    vec![
+        "Its app password, for IRC and JMAP logins, is shown once:".to_owned(),
+        String::new(),
+        format!("    {password}"),
+        String::new(),
+    ]
 }
 
 /// Who writes: this process, holding the state directory's lock, or the
@@ -465,21 +530,12 @@ pub async fn add(config: &Config, name: &str) -> Result<(String, String, bool), 
         return Err(UsersError::Name(name.to_owned()));
     }
     let writer = writer(config)?;
+    let (user_uri, live_token) = hub_account(config, &admin, name).await?;
     let path = database(config);
-    if mimid_agent_core::users::named_at(&path, name)?.is_some() {
-        return Err(UsersError::Exists(name.to_owned()));
-    }
-    let domain = admin.domain().await?;
-    let user_uri = format!("mimi://{domain}/u/{name}");
-    if mimid_agent_core::users::name_of(&user_uri) != Some(name) {
-        return Err(UsersError::Name(name.to_owned()));
-    }
-    admin.create_user(&user_uri).await?;
     let left = |source: UsersError| UsersError::HubAccountLeft {
         user_uri: user_uri.clone(),
         source: Box::new(source),
     };
-    let live_token = admin.issue_token(&user_uri).await.map_err(left)?;
     let lock = match writer {
         Writer::Here(lock) => lock,
         Writer::Daemon(at) => {
@@ -517,6 +573,51 @@ pub async fn add(config: &Config, name: &str) -> Result<(String, String, bool), 
         .await
         .map_err(unfinished("making its app password"))?;
     Ok((user_uri, password.shown().to_owned(), false))
+}
+
+/// The hub's half of `users add`: the name checked, then the account
+/// and its live-stream token. The same whether the CLI or an inline
+/// operator command asked (bead mimid-9pkw), so one enrolment path.
+async fn hub_account(
+    config: &Config,
+    admin: &Admin,
+    name: &str,
+) -> Result<(String, String), UsersError> {
+    if !mimid_agent_core::users::is_user_name(name) || name.contains('/') {
+        return Err(UsersError::Name(name.to_owned()));
+    }
+    let path = database(config);
+    if mimid_agent_core::users::named_at(&path, name)?.is_some() {
+        return Err(UsersError::Exists(name.to_owned()));
+    }
+    let domain = admin.domain().await?;
+    let user_uri = format!("mimi://{domain}/u/{name}");
+    if mimid_agent_core::users::name_of(&user_uri) != Some(name) {
+        return Err(UsersError::Name(name.to_owned()));
+    }
+    admin.create_user(&user_uri).await?;
+    let left = |source: UsersError| UsersError::HubAccountLeft {
+        user_uri: user_uri.clone(),
+        source: Box::new(source),
+    };
+    let live_token = admin.issue_token(&user_uri).await.map_err(left)?;
+    Ok((user_uri, live_token))
+}
+
+/// `users add <name>` from an operator's session on the running daemon
+/// (bead mimid-9pkw): the CLI's [`hub_account`], then the daemon's
+/// existing `Roster::add_user`, which writes the row, makes the identity
+/// and KeyPackages, makes the app password and starts the user. Returns
+/// the user URI, the password as shown, and that the daemon runs it.
+pub(crate) async fn add_from_operator(
+    config: &Config,
+    roster: &crate::daemon::Roster,
+    name: &str,
+) -> Result<(String, String, bool), UsersError> {
+    let admin = Admin::of(config)?;
+    let (user_uri, live_token) = hub_account(config, &admin, name).await?;
+    let password = roster.add_user(name, &user_uri, &live_token).await?;
+    Ok((user_uri, password.shown().to_owned(), true))
 }
 
 /// Opens the new user's agent under `lock`, as the daemon opens it, which
@@ -640,18 +741,32 @@ pub(crate) async fn replace_password(
     Ok(password)
 }
 
+/// `users operator <name> [on|off]` (bead mimid-9pkw): the only writer of
+/// `users.operator`. It writes beside a running daemon, as `users list`
+/// reads beside one: every inline operator command reads the flag for its
+/// own user at the time it runs, so no reload is needed. The CLI is on the
+/// host, and the flag is a property of the user's row, not of a session.
+async fn set_operator_flag(config: &Config, name: &str, operator: bool) -> Result<(), UsersError> {
+    let path = database(config);
+    if mimid_agent_core::users::named_at(&path, name)?.is_none() {
+        return Err(UsersError::NoSuchUser(name.to_owned()));
+    }
+    WriteGate::of(&path)
+        .with_turn(|| mimid_agent_core::users::set_operator_at(&path, name, operator))
+        .await?;
+    tracing::info!(
+        name: "agent_operator_flag",
+        user = name,
+        operator,
+        "the operator flag was set"
+    );
+    Ok(())
+}
+
 /// `users list`: no lock, since it only reads. With an address in
 /// `listen`, the running daemon there is asked which enabled users it
 /// does not run (bead mimid-hehk.266).
 async fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
-    let usage = mimid_agent_store::dump::usage(
-        &database(config),
-        &config.state_dir.join(crate::BLOBS_DIR),
-    )?;
-    if usage.is_empty() {
-        writeln!(out, "no users yet: users add <name> enrols one")?;
-        return Ok(());
-    }
     let (not_running, unasked) = match config.listen {
         Some(at) if at.port() != 0 => match not_running(config, at).await {
             Ok(names) => (names, None),
@@ -664,6 +779,27 @@ async fn list(config: &Config, out: &mut dyn Write) -> Result<(), UsersError> {
         },
         _ => (Vec::new(), None),
     };
+    list_with(config, out, not_running, unasked).await
+}
+
+/// [`list`] with what the running daemon says of the users it does not
+/// run, for the CLI, which asks it, and for an inline operator command,
+/// which asks the daemon's roster directly (bead mimid-9pkw): the same
+/// listing, one handler.
+pub(crate) async fn list_with<W: Write + ?Sized>(
+    config: &Config,
+    out: &mut W,
+    not_running: Vec<String>,
+    unasked: Option<UsersError>,
+) -> Result<(), UsersError> {
+    let usage = mimid_agent_store::dump::usage(
+        &database(config),
+        &config.state_dir.join(crate::BLOBS_DIR),
+    )?;
+    if usage.is_empty() {
+        writeln!(out, "no users yet: users add <name> enrols one")?;
+        return Ok(());
+    }
     let width = usage
         .iter()
         .map(|u| u.name.chars().count())
@@ -884,6 +1020,158 @@ fn chain(error: &dyn std::error::Error) -> String {
 
 fn refusal(status: StatusCode, why: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": why }))).into_response()
+}
+
+/// The operator commands of one user's store, as the daemon installs
+/// them (bead mimid-9pkw): the CLI's own users handlers, over the
+/// running roster. One instance per user, so [`Operator::is_operator`]
+/// reads that user's row and every command runs as that user.
+pub(crate) struct OperatorUsers {
+    config: Config,
+    /// The daemon this store runs in. A weak reference: the roster owns
+    /// the stores, not the other way round.
+    roster: std::sync::Weak<crate::daemon::Roster>,
+    tenant: Tenant,
+    user_uri: String,
+    name: String,
+    database: PathBuf,
+}
+
+impl OperatorUsers {
+    /// The operator commands for the user `user_uri` of `roster`.
+    pub(crate) fn new(
+        config: &Config,
+        roster: std::sync::Weak<crate::daemon::Roster>,
+        tenant: Tenant,
+        user_uri: String,
+        database: PathBuf,
+    ) -> Self {
+        let name = mimid_agent_core::users::name_of(&user_uri)
+            .unwrap_or_default()
+            .to_owned();
+        Self {
+            config: config.clone(),
+            roster,
+            tenant,
+            user_uri,
+            name,
+            database,
+        }
+    }
+
+    /// The command's lines, as the CLI prints them, or the failure with
+    /// its sources. No password is logged: it is in the returned lines
+    /// only.
+    async fn execute(
+        &self,
+        command: UsersCommand<'_>,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let what = command.name().replace('.', " ");
+        let message = |text: String| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(std::io::Error::other(text))
+        };
+        let roster = self
+            .roster
+            .upgrade()
+            .ok_or_else(|| message(format!("{what}: the agent is stopping")))?;
+        match command {
+            UsersCommand::List => {
+                let not_running = roster.not_running().await.map_err(boxed_error)?;
+                let mut out = Vec::new();
+                list_with(&self.config, &mut out, not_running, None)
+                    .await
+                    .map_err(boxed_error)?;
+                Ok(text_lines(out))
+            }
+            UsersCommand::Add(name) => {
+                let (user_uri, password, live) = add_from_operator(&self.config, &roster, name)
+                    .await
+                    .map_err(boxed_error)?;
+                Ok(enrolled_lines(
+                    name,
+                    &user_uri,
+                    self.config.key_packages,
+                    &password,
+                    live,
+                ))
+            }
+            UsersCommand::Disable(name) => {
+                if name == self.name {
+                    return Err(message(NOT_YOURSELF.to_owned()));
+                }
+                roster.set_disabled(name, true).await.map_err(boxed_error)?;
+                Ok(disabled_lines(name, true))
+            }
+            UsersCommand::Enable(name) => {
+                roster
+                    .set_disabled(name, false)
+                    .await
+                    .map_err(boxed_error)?;
+                Ok(enabled_lines(name, true))
+            }
+            UsersCommand::Password(name) => {
+                let password = roster.password(name).await.map_err(boxed_error)?;
+                Ok(new_password_lines(name, password.shown()))
+            }
+            UsersCommand::Remove { name, abandon } => {
+                if name == self.name {
+                    return Err(message(NOT_YOURSELF.to_owned()));
+                }
+                let mut out = Vec::new();
+                if abandon {
+                    remove::abandon_from_operator(&self.config, name, &roster, &mut out)
+                        .await
+                        .map_err(boxed_error)?;
+                } else {
+                    remove::remove_from_operator(&self.config, name, &roster, &mut out)
+                        .await
+                        .map_err(boxed_error)?;
+                }
+                Ok(text_lines(out))
+            }
+            _ => Err(message(format!("{what} is not run here"))),
+        }
+    }
+}
+
+/// A `UsersError` as the operator trait's open-ended error.
+fn boxed_error(error: UsersError) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(error)
+}
+
+impl mimid_agent_store::operator::Operator for OperatorUsers {
+    fn is_operator(&self) -> bool {
+        match mimid_agent_core::users::is_operator_at(&self.database, &self.tenant) {
+            Ok(operator) => operator,
+            Err(error) => {
+                tracing::warn!(
+                    name: "agent_operator_flag_unreadable",
+                    user = %self.user_uri,
+                    error = &error as &dyn std::error::Error,
+                    "whether the user is an operator could not be read; refusing"
+                );
+                false
+            }
+        }
+    }
+
+    fn run<'a>(
+        &'a self,
+        command: UsersCommand<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = mimid_agent_store::operator::Answer> + Send + 'a>,
+    > {
+        Box::pin(self.execute(command))
+    }
+}
+
+/// `out` as lines, without the last empty one a trailing newline makes.
+fn text_lines(out: Vec<u8>) -> Vec<String> {
+    String::from_utf8(out)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The hub's loopback admin API (mimid-server's `local` module), as

@@ -33,7 +33,11 @@
 //! holds, though the system Chat takes both; the room commands (`expire`,
 //! `burn`, `call`, `report`, `remove`, `kick`, `link`) are the shared
 //! module's, a channel this connection does not show refused here first
-//! with IRC's words (bead mimid-1wgh.138.14).
+//! with IRC's words (bead mimid-1wgh.138.14). The operator's `users`
+//! commands (bead mimid-9pkw) are the agent's: out of process they go
+//! there as any command that names no IRC object does, and the agent
+//! checks the user's operator flag once, before it starts or stops
+//! anyone.
 //!
 //! # Limitations
 //!
@@ -581,7 +585,10 @@ impl Session {
             // Bead mimid-1wgh.138.11: the KeyPackages and the did:webvh
             // log are the agent's.
             | Command::KeyPackages(_)
-            | Command::DidWebvhRefresh => None,
+            | Command::DidWebvhRefresh
+            // Bead mimid-9pkw: the operator commands run at the agent,
+            // which alone can start and stop users.
+            | Command::Users(_) => None,
             _ => return Some(command),
         };
         let sent = match name {
@@ -979,6 +986,14 @@ impl Caller for InProcess<'_> {
 
     fn credentials(&self) -> Option<Arc<Credentials>> {
         Some(Arc::clone(&self.credentials))
+    }
+
+    fn operator(&mut self) -> Option<Arc<dyn mimid_agent_store::operator::Operator>> {
+        self.store.operator()
+    }
+
+    fn secrets_shown_once(&self) -> bool {
+        true
     }
 
     /// The handle Web Push was switched on with: in process the daemon's,

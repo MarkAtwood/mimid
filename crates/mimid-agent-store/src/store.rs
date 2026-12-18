@@ -253,6 +253,10 @@ pub struct Store {
     /// Attachment links, once the daemon has an HTTP listener to serve
     /// them ([`Store::set_attachment_links`]).
     links: OnceLock<crate::links::AttachmentLinks>,
+    /// The daemon's operator commands, when this store is a user's of an
+    /// agent of its users table (bead mimid-9pkw). `None` in an
+    /// embedder's store.
+    operator: OnceLock<Arc<dyn crate::operator::Operator>>,
     /// The user's long-lived connections, across front ends
     /// ([`Store::connections`]; bead mimid-vc8m.10).
     connections: crate::connections::Connections,
@@ -476,6 +480,7 @@ impl Store {
             silent_edits: std::sync::atomic::AtomicBool::new(true),
             stop: Mutex::new(None),
             links: OnceLock::new(),
+            operator: OnceLock::new(),
             connections: crate::connections::Connections::new(),
             downloads: Arc::new(tokio::sync::Semaphore::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
@@ -1267,6 +1272,22 @@ impl Store {
     #[must_use]
     pub fn attachment_links(&self) -> Option<&crate::links::AttachmentLinks> {
         self.links.get()
+    }
+
+    /// Gives this store the daemon's operator commands for its user
+    /// (bead mimid-9pkw), once, when the daemon builds the user. False if
+    /// one was set already.
+    pub fn set_operator(&self, operator: Arc<dyn crate::operator::Operator>) -> bool {
+        self.operator.set(operator).is_ok()
+    }
+
+    /// The daemon's operator commands for this store's user, if the
+    /// daemon installed them. Whether that user is an operator is the
+    /// handler's [`crate::operator::Operator::is_operator`] to say, not
+    /// this.
+    #[must_use]
+    pub fn operator(&self) -> Option<Arc<dyn crate::operator::Operator>> {
+        self.operator.get().cloned()
     }
 
     /// A link to attachment `blob_id` of message `message`, valid for

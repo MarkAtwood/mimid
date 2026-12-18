@@ -67,8 +67,9 @@ struct Removal<'a> {
     user_uri: String,
     /// The removal lock, which the user's agent is opened under.
     lock: Arc<StateLock>,
-    /// The state directory's, or the daemon that holds it.
-    writer: Writer,
+    /// Whether the daemon runs the other users while this removal deletes:
+    /// then a young blob may be another user's store's.
+    via_daemon: bool,
 }
 
 /// `users remove <name>`: the module documentation's steps.
@@ -80,8 +81,29 @@ struct Removal<'a> {
 /// daemon's refusal before anything is left; then
 /// [`UsersError::NotRemoved`], which names the step and the room.
 pub async fn remove(config: &Config, name: &str, out: &mut dyn Write) -> Result<(), UsersError> {
+    remove_with(config, name, out, None).await
+}
+
+/// `users remove` from an operator's session on the running daemon (bead
+/// mimid-9pkw): the same steps, with the daemon's own roster stopping the
+/// user instead of an HTTP call to the daemon.
+pub(crate) async fn remove_from_operator(
+    config: &Config,
+    name: &str,
+    roster: &crate::daemon::Roster,
+    out: &mut Vec<u8>,
+) -> Result<(), UsersError> {
+    remove_with(config, name, out, Some(roster)).await
+}
+
+async fn remove_with<W: Write + ?Sized>(
+    config: &Config,
+    name: &str,
+    out: &mut W,
+    roster: Option<&crate::daemon::Roster>,
+) -> Result<(), UsersError> {
     let admin = Admin::of(config)?;
-    let removal = Removal::begin(config, name).await?;
+    let removal = Removal::begin(config, name, roster).await?;
     let has_account = admin
         .has_account(&removal.user_uri)
         .await
@@ -139,7 +161,27 @@ pub async fn remove(config: &Config, name: &str, out: &mut dyn Write) -> Result<
 /// [`UsersError::NotRemoved`] if the rows cannot be deleted. The hub's
 /// answers are not among them.
 pub async fn abandon(config: &Config, name: &str, out: &mut dyn Write) -> Result<(), UsersError> {
-    let removal = Removal::begin(config, name).await?;
+    abandon_with(config, name, out, None).await
+}
+
+/// `users remove <name> --abandon` from an operator's session on the
+/// running daemon (bead mimid-9pkw).
+pub(crate) async fn abandon_from_operator(
+    config: &Config,
+    name: &str,
+    roster: &crate::daemon::Roster,
+    out: &mut Vec<u8>,
+) -> Result<(), UsersError> {
+    abandon_with(config, name, out, Some(roster)).await
+}
+
+async fn abandon_with<W: Write + ?Sized>(
+    config: &Config,
+    name: &str,
+    out: &mut W,
+    roster: Option<&crate::daemon::Roster>,
+) -> Result<(), UsersError> {
+    let removal = Removal::begin(config, name, roster).await?;
     let user_uri = &removal.user_uri;
     let mut left = match removal.rooms() {
         Ok(stored) => left_behind(&stored, &removal.others_in()),
@@ -184,8 +226,14 @@ pub async fn abandon(config: &Config, name: &str, out: &mut dyn Write) -> Result
 }
 
 impl<'a> Removal<'a> {
-    /// Takes the removal lock and has the user disabled (step 1).
-    async fn begin(config: &'a Config, name: &'a str) -> Result<Self, UsersError> {
+    /// Takes the removal lock and has the user disabled (step 1): through
+    /// the daemon's own roster when the command runs in the daemon (bead
+    /// mimid-9pkw), else through the CLI's state-lock-or-HTTP path.
+    async fn begin(
+        config: &'a Config,
+        name: &'a str,
+        roster: Option<&'a crate::daemon::Roster>,
+    ) -> Result<Self, UsersError> {
         let path = database(config);
         let find = || -> Result<(Tenant, String), UsersError> {
             mimid_agent_core::users::named_at(&path, name)?
@@ -196,15 +244,24 @@ impl<'a> Removal<'a> {
         // disable is answered, and none comes after.
         let lock = Arc::new(take_removal(config)?);
         let (tenant, user_uri) = find()?;
-        let writer = writer(config)?;
-        write_disabled(config, &writer, name, true).await?;
+        let via_daemon = match roster {
+            Some(roster) => {
+                roster.set_disabled(name, true).await?;
+                true
+            }
+            None => {
+                let writer = writer(config)?;
+                write_disabled(config, &writer, name, true).await?;
+                matches!(writer, Writer::Daemon(_))
+            }
+        };
         Ok(Self {
             config,
             name,
             tenant,
             user_uri,
             lock,
-            writer,
+            via_daemon,
         })
     }
 
@@ -226,7 +283,7 @@ impl<'a> Removal<'a> {
 
     /// Opens the user's agent and takes the user out of every room (step
     /// 2).
-    async fn leave_rooms(&self, out: &mut dyn Write) -> Result<(), UsersError> {
+    async fn leave_rooms<W: Write + ?Sized>(&self, out: &mut W) -> Result<(), UsersError> {
         let opening = "signing in to leave its rooms";
         let live_token =
             mimid_agent_core::users::live_token_at(&database(self.config), &self.tenant)
@@ -245,7 +302,11 @@ impl<'a> Removal<'a> {
         left
     }
 
-    async fn leave_each(&self, agent: &mut Agent, out: &mut dyn Write) -> Result<(), UsersError> {
+    async fn leave_each<W: Write + ?Sized>(
+        &self,
+        agent: &mut Agent,
+        out: &mut W,
+    ) -> Result<(), UsersError> {
         loop {
             // What has happened first, the rest of the outbox with it, so
             // each room is left as the kind of room it is now. The events
@@ -333,11 +394,12 @@ impl<'a> Removal<'a> {
         )
         .map_err(self.stopped("deleting its blobs"))?;
         let now = SystemTime::now();
-        let stored_by = match self.writer {
-            Writer::Here(_) => now,
+        let stored_by = if self.via_daemon {
             // A store of the daemon's names a blob in the save after it
             // wrote the file, so a young file may be another user's too.
-            Writer::Daemon(_) => now.checked_sub(MIN_UNREFERENCED_AGE).unwrap_or(now),
+            now.checked_sub(MIN_UNREFERENCED_AGE).unwrap_or(now)
+        } else {
+            now
         };
         WriteGate::of(&path)
             .with_turn(|| delete_user(&path, &self.tenant, &blobs, stored_by))
@@ -417,7 +479,7 @@ fn account_left(user_uri: &str, error: &UsersError) -> String {
     )
 }
 
-fn say_kept(out: &mut dyn Write, kept: usize) -> Result<(), UsersError> {
+fn say_kept<W: Write + ?Sized>(out: &mut W, kept: usize) -> Result<(), UsersError> {
     if kept > 0 {
         writeln!(
             out,

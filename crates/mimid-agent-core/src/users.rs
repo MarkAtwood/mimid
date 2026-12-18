@@ -57,9 +57,32 @@ CREATE TABLE IF NOT EXISTS users (
     live_token TEXT NOT NULL,
     scram_salt BLOB NOT NULL,
     created_ms INTEGER NOT NULL,
-    disabled INTEGER NOT NULL DEFAULT 0
+    disabled INTEGER NOT NULL DEFAULT 0,
+    -- Bead mimid-9pkw: an operator may run the operator's user-management
+    -- commands from IRC and JMAP's system Chat. INVENTED, NOT FROM SPEC;
+    -- set only by `mimid-agent <config> users operator`.
+    operator INTEGER NOT NULL DEFAULT 0
 );
 ";
+
+/// Adds the `operator` column to a `users` table made before bead
+/// mimid-9pkw. `CREATE TABLE IF NOT EXISTS` does not add a column, and the
+/// multi-user schema stays version 5: a column with a default is read by
+/// an older agent just as it reads any other column it does not name, and
+/// carries no meaning for it. Called wherever the users table is opened
+/// for writing.
+pub(crate) fn ensure_operator_column(connection: &Connection) -> rusqlite::Result<()> {
+    let present: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('users') WHERE name = 'operator')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        connection
+            .execute_batch("ALTER TABLE users ADD COLUMN operator INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
 
 /// The octets of a user's `scram_salt` (note §2.2, §4). INVENTED VALUE,
 /// NOT FROM SPEC.
@@ -561,6 +584,78 @@ pub fn set_disabled(
     Ok(tenant)
 }
 
+/// Whether `tenant`'s row of `users` is flagged an operator (bead
+/// mimid-9pkw): the one fact every inline operator command's
+/// authorization checks. Read only; false for a row without the flag.
+///
+/// # Errors
+///
+/// [`crate::AgentError::Database`].
+pub fn is_operator_at(path: &std::path::Path, tenant: &Tenant) -> Result<bool, crate::AgentError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    read_at(path, "reading the users table", |connection| {
+        let present: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('users') WHERE name = 'operator')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Ok(false);
+        }
+        connection
+            .query_row(
+                "SELECT operator FROM users WHERE id = ?1",
+                [tenant.user_id()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|flag| flag.unwrap_or(0) != 0)
+    })
+}
+
+/// [`set_operator`] in the database at `path`, in a transaction of its
+/// own, under a turn of the file's write gate as [`add_at`] takes it: the
+/// CLI's `users operator <name> [on|off]`, and nothing else, changes it.
+///
+/// # Errors
+///
+/// As [`set_disabled_at`].
+///
+/// # Panics
+///
+/// As [`set_disabled_at`].
+pub fn set_operator_at(
+    path: &std::path::Path,
+    name: &str,
+    operator: bool,
+) -> Result<Tenant, crate::AgentError> {
+    write_at(path, |connection| set_operator(connection, name, operator))
+}
+
+/// Marks the user named `name` as an operator, or no longer one
+/// (`users.operator`; bead mimid-9pkw). Setting what is already set is no
+/// change and no error. Run in the caller's transaction.
+///
+/// # Errors
+///
+/// [`SingleUserError::NoSuchUser`] if no row has the name, and
+/// [`SingleUserError::Database`].
+pub fn set_operator(
+    connection: &Connection,
+    name: &str,
+    operator: bool,
+) -> Result<Tenant, SingleUserError> {
+    let (tenant, _) =
+        named(connection, name)?.ok_or_else(|| SingleUserError::NoSuchUser(name.to_owned()))?;
+    connection.execute(
+        "UPDATE users SET operator = ?1 WHERE id = ?2",
+        params![i64::from(operator), tenant.user_id()],
+    )?;
+    Ok(tenant)
+}
+
 /// Deletes every row of `tenant`'s in the database at `path` and the
 /// user's row of `users`, in one transaction: the last step of `users
 /// remove` (docs/design/multi-user-agent.md §6.1; bead mimid-vc8m.7.3).
@@ -741,6 +836,7 @@ fn write_at<T>(
     let user = connection
         .execute_batch(SCHEMA)
         .map_err(SingleUserError::from)
+        .and_then(|()| ensure_operator_column(&connection).map_err(SingleUserError::from))
         .and_then(|()| change(&connection));
     match user {
         Ok(user) => {
@@ -1013,6 +1109,40 @@ mod tests {
         ));
     }
 
+    /// Bead mimid-9pkw: the operator flag is off by default, set and
+    /// cleared by name for the named row alone, and a name with no row is
+    /// refused.
+    #[test]
+    fn the_operator_flag_is_set_and_cleared_by_name() {
+        let connection = database();
+        let alice = add(&connection, "mimi://a.example/u/alice", "t").unwrap();
+        add(&connection, "mimi://a.example/u/bob", "t").unwrap();
+        assert!(!is_operator_at_path(&connection, &alice));
+        assert_eq!(set_operator(&connection, "alice", true).unwrap(), alice);
+        assert!(is_operator_at_path(&connection, &alice));
+        // Again is no change and no error.
+        set_operator(&connection, "alice", true).unwrap();
+        assert!(is_operator_at_path(&connection, &alice));
+        set_operator(&connection, "alice", false).unwrap();
+        assert!(!is_operator_at_path(&connection, &alice));
+        assert!(matches!(
+            set_operator(&connection, "carol", true),
+            Err(SingleUserError::NoSuchUser(name)) if name == "carol"
+        ));
+    }
+
+    /// [`is_operator_at`] over a connection, as its test reads it.
+    fn is_operator_at_path(connection: &Connection, tenant: &Tenant) -> bool {
+        connection
+            .query_row(
+                "SELECT operator FROM users WHERE id = ?1",
+                [tenant.user_id()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            != 0
+    }
+
     /// docs/design/multi-user-agent.md §6.1: an enabled user's rows are
     /// not deleted, whatever they are, and a disabled one's go from every
     /// table with a `user_id` or `owner`, known here or not, the other
@@ -1058,5 +1188,45 @@ mod tests {
         assert_eq!(counts(), [1, 1, 1]);
         assert_eq!(named_at(&path, "alice").unwrap(), None);
         assert_eq!(named_at(&path, "bob").unwrap().unwrap().0, bob);
+    }
+}
+
+#[cfg(test)]
+mod operator_migration_tests {
+    use super::*;
+
+    /// Bead mimid-9pkw: a `users` table made before the operator flag
+    /// gains it, default 0, without the schema version moving.
+    #[test]
+    fn an_older_users_table_gains_the_operator_column() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE users (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    user_uri TEXT NOT NULL UNIQUE,
+                    live_token TEXT NOT NULL,
+                    scram_salt BLOB NOT NULL,
+                    created_ms INTEGER NOT NULL,
+                    disabled INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO users (name, user_uri, live_token, scram_salt, created_ms)
+                VALUES ('alice', 'mimi://a.example/u/alice', 't', x'00', 0);",
+            )
+            .unwrap();
+        ensure_operator_column(&connection).unwrap();
+        // Twice is no change.
+        ensure_operator_column(&connection).unwrap();
+        let (tenant, _) = named(&connection, "alice").unwrap().unwrap();
+        assert_eq!(set_operator(&connection, "alice", true).unwrap(), tenant);
+        let flag: i64 = connection
+            .query_row(
+                "SELECT operator FROM users WHERE id = ?1",
+                [tenant.user_id()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(flag, 1);
     }
 }

@@ -1352,6 +1352,13 @@ impl StateDir {
                     )
                     .map_err(schema)?;
             }
+            // Bead mimid-9pkw: a users table made by an earlier build has
+            // no operator column; adding one is the one change to an
+            // existing multi-user database.
+            connection
+                .execute_batch(crate::users::SCHEMA)
+                .map_err(schema)?;
+            crate::users::ensure_operator_column(connection).map_err(schema)?;
             for (part, version, tables) in [
                 (INVITES_SCHEMA_PART, INVITES_SCHEMA_VERSION, INVITES_SCHEMA),
                 (HELD_SCHEMA_PART, HELD_SCHEMA_VERSION, HELD_SCHEMA),
