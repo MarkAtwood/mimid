@@ -1327,25 +1327,12 @@ async fn create_room(State(hub): State<Arc<Hub>>, body: Json<CreateRoom>) -> Res
                 HubError::RoomExists | HubError::GroupExists => {
                     (StatusCode::CONFLICT, "room-exists")
                 }
-                HubError::GroupInfoHasRatchetTree
-                | HubError::InvalidGroupInfo(_)
-                | HubError::UnsupportedCipherSuite { .. }
-                | HubError::WrongExternalSenders
-                | HubError::MissingFrankingAgent
-                | HubError::WrongFrankingAgent
-                | HubError::FrankAadNotRequired
-                | HubError::MissingBaseRoomPolicy
-                | HubError::InvalidBaseRoomPolicy(_)
-                | HubError::MissingParticipantList
-                | HubError::InvalidParticipantList(_)
-                | HubError::InvalidRolesList(_)
-                | HubError::InvalidPreauthList(_)
-                | HubError::InvalidPolicyComponent(_)
-                | HubError::CreatorNotListed
-                | HubError::MemberNotListed { .. }
-                | HubError::InvalidRoomMetadata(_)
-                | HubError::RoomUriNotRoomId
-                | HubError::FieldTooLong(_) => (StatusCode::UNPROCESSABLE_ENTITY, "group-refused"),
+                // One classification of HubError for both create paths (bead
+                // mimid-hehk.105): a group the hub refuses is a 422, not
+                // an internal failure.
+                error if error.is_group_refusal() => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "group-refused")
+                }
                 _ => {
                     tracing::error!(
                         name: "local_room_creation_failed",

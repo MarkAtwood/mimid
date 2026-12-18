@@ -18,6 +18,9 @@ mod group_info;
 #[path = "common/live.rs"]
 mod live;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/logging.rs"]
+mod logging;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
@@ -168,6 +171,14 @@ struct Spec<'a> {
     participants: Option<&'a [&'a [u8]]>,
     /// No roles_list and no base_room_policy: an open room.
     open: bool,
+    /// The room ID the base_room_policy names as its parent, if any.
+    parent: Option<&'a str>,
+    /// The encoded `external_receivers` component
+    /// (semiprivatemessage-08 §3), if any.
+    external_receivers: Option<&'a [u8]>,
+    /// The GroupContext's `required_wire_formats` (mls-extensions-11
+    /// §7.1.3), if any.
+    required_wire_formats: Option<&'a [u16]>,
 }
 
 /// alice's one-member group for `spec`, as (groupInfo, ratchetTree), and
@@ -189,15 +200,20 @@ fn group_member(hub: &Hub, alice: &Identity, spec: Spec<'_>) -> (Vec<u8>, Vec<u8
         identity: HUB_IDENTITY.to_vec(),
     }];
     let without_metadata = spec.metadata_room_uri == Some("");
+    let mut app_components = if without_metadata {
+        app_components_without_room_metadata()
+    } else {
+        ROOM_APP_COMPONENTS.to_vec()
+    };
+    if spec.external_receivers.is_some() {
+        // A component with state in the GroupContext must be listed
+        // (mls-extensions-11 §5).
+        let mut ids = app_components[1..].to_vec();
+        ids.extend(mimi_mls::wire::EXTERNAL_RECEIVERS_COMPONENT.to_be_bytes());
+        app_components = [vec![u8::try_from(ids.len()).unwrap()], ids].concat();
+    }
     let mut components = vec![
-        (
-            APP_COMPONENTS,
-            if without_metadata {
-                app_components_without_room_metadata()
-            } else {
-                ROOM_APP_COMPONENTS.to_vec()
-            },
-        ),
+        (APP_COMPONENTS, app_components),
         (SAFE_AAD, FRANK_AAD_ONLY.to_vec()),
         (FRANKING_AGENT, franking_agent(&key, HUB_IDENTITY)),
         // alice as a member (role 2); room_metadata updates need no
@@ -216,15 +232,42 @@ fn group_member(hub: &Hub, alice: &Identity, spec: Spec<'_>) -> (Vec<u8>, Vec<u8
             room_metadata(spec.metadata_room_uri.unwrap_or(&room_id)),
         ));
     }
+    if let Some(external_receivers) = spec.external_receivers {
+        components.push((
+            mimi_mls::wire::EXTERNAL_RECEIVERS_COMPONENT,
+            external_receivers.to_vec(),
+        ));
+    }
     // The hub requires a base_room_policy by default (bead mimid-jf20).
     if !spec.open {
         components.push((ROLES_LIST, update::roles_list()));
-        components.push((BASE_ROOM_POLICY, common::base_room_policy()));
+        components.push((
+            BASE_ROOM_POLICY,
+            spec.parent
+                .map_or_else(common::base_room_policy, common::child_room_policy),
+        ));
     }
     let group_id = spec
         .group_id
         .map_or_else(|| rand16().to_vec(), <[u8]>::to_vec);
-    let mut group = Member::create(alice, &group_id, &senders, &components).unwrap();
+    let mut group = if spec.external_receivers.is_some() {
+        Member::create_with_leaf_components(
+            alice,
+            &group_id,
+            &senders,
+            &components,
+            &[mimi_mls::wire::EXTERNAL_RECEIVERS_COMPONENT],
+        )
+    } else {
+        Member::create_requiring(
+            alice,
+            &group_id,
+            &senders,
+            &components,
+            spec.required_wire_formats.unwrap_or(&[]),
+        )
+    }
+    .unwrap();
     let bundle = group.commit(alice, &[], &[], &[], no_components).unwrap();
     group.merge_pending_commit(alice).unwrap();
     let tree = group.ratchet_tree().unwrap();
@@ -399,6 +442,7 @@ async fn a_room_without_metadata_is_created() {
 
 #[tokio::test]
 async fn groups_that_break_a_rule_are_refused() {
+    let capture = logging::JsonCapture::start();
     let f = fixture().await;
     let bound = f.alice(true).await;
     let unbound = f.alice(false).await;
@@ -479,6 +523,30 @@ async fn groups_that_break_a_rule_are_refused() {
             },
         ),
         (
+            "rule 8: a parent room not hosted here",
+            &bound,
+            Spec {
+                parent: Some("mimi://a.example/r/elsewhere"),
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 3: external_receivers is not the hub",
+            &bound,
+            Spec {
+                external_receivers: Some(&[0x00]),
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 3: semiprivate required with no external receiver",
+            &bound,
+            Spec {
+                required_wire_formats: Some(&[mimi_mls::wire::SEMIPRIVATE_WIRE_FORMAT]),
+                ..Spec::default()
+            },
+        ),
+        (
             "rule 6: an 8-octet group ID",
             &bound,
             Spec {
@@ -509,6 +577,11 @@ async fn groups_that_break_a_rule_are_refused() {
             .await,
         "junk",
     );
+    let lines = capture.lines();
+    assert!(
+        lines.iter().all(|line| line["level"] != "ERROR"),
+        "a client's refusal is not an operator error: {lines:#?}"
+    );
 }
 
 /// The phrase of the refusal each case must get.
@@ -537,6 +610,12 @@ fn expected_reason(why: &str) -> &'static str {
         "rule 5: a room ID that is not base32 of 16 octets" => "base32 of 16 octets",
         "rule 5: another provider's room ID" => "base32 of 16 octets",
         "rule 6: an 8-octet group ID" => "not 16 octets",
+        // Bead mimid-hehk.105: these used to be answered serverFail.
+        "rule 8: a parent room not hosted here" => "is not hosted here",
+        "rule 3: external_receivers is not the hub" => "external_receivers is not exactly the hub",
+        "rule 3: semiprivate required with no external receiver" => {
+            "required_wire_formats requires SemiPrivateMessage but no external receiver is listed"
+        }
         "rule 7: no base_room_policy, which the hub requires by default" => {
             "the hub refuses this group"
         }

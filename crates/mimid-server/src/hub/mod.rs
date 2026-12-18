@@ -950,6 +950,9 @@ impl Hub {
     /// group fails MLS validation, [`HubError::UnsupportedCipherSuite`],
     /// [`HubError::GroupInfoHasRatchetTree`],
     /// [`HubError::WrongExternalSenders`],
+    /// [`HubError::WrongExternalReceivers`],
+    /// [`HubError::MissingExternalReceivers`],
+    /// [`HubError::InvalidRequiredWireFormats`],
     /// [`HubError::MissingFrankingAgent`],
     /// [`HubError::WrongFrankingAgent`],
     /// [`HubError::FrankAadNotRequired`],
@@ -959,9 +962,11 @@ impl Hub {
     /// [`HubError::InvalidParticipantList`],
     /// [`HubError::InvalidRolesList`],
     /// [`HubError::InvalidPreauthList`],
+    /// [`HubError::InvalidPolicyComponent`],
     /// [`HubError::CreatorNotListed`], [`HubError::MemberNotListed`],
     /// [`HubError::InvalidRoomMetadata`] or [`HubError::RoomUriNotRoomId`]
-    /// if it breaks a hub rule, [`HubError::ParentNotHosted`] or
+    /// if it breaks a hub rule (the callers classify all of these with
+    /// [`HubError::is_group_refusal`]), [`HubError::ParentNotHosted`] or
     /// [`HubError::NotInParent`] if it is a parent-dependent room this hub
     /// cannot host under room-policy-04 §5, [`HubError::OverQuota`] if
     /// `creator` is alone in as many rooms here as [`solo_room_cap`]
@@ -1962,6 +1967,17 @@ pub enum HubError {
     /// group can read, which is what PrivateMessage already does.
     #[error("required_wire_formats requires SemiPrivateMessage but no external receiver is listed")]
     MissingExternalReceivers,
+    /// The GroupContext's `required_wire_formats` extension
+    /// (mls-extensions-11 §7.1.3) does not decode, or lists more than
+    /// [`mimi_mls::wire::MAX_WIRE_FORMATS`] formats.
+    ///
+    /// This is the one client-caused failure that reaches
+    /// [`HubError::Mls`] elsewhere: `Observer::required_wire_formats`
+    /// returns an [`ObserverError`] for it, but during `create_room` the
+    /// extension is bytes the creator chose, so it is a refusal, not an
+    /// internal failure (bead mimid-hehk.105).
+    #[error("malformed required_wire_formats extension")]
+    InvalidRequiredWireFormats(#[source] ObserverError),
     /// A SemiPrivateMessage names a group other than the room's
     /// (RFC 9420 §6).
     #[error("the message names another group")]
@@ -2124,4 +2140,88 @@ pub enum HubError {
     /// refusal.
     #[error("a stored fanout does not decode")]
     CatchUpCorrupt(#[source] mimi_protocol::tls_codec::Error),
+}
+
+impl HubError {
+    /// Whether [`Hub::create_room`] refused the group for what it is: its
+    /// GroupInfo, extensions, policy components, parent or participants.
+    ///
+    /// The callers answer the request-level refusals themselves
+    /// ([`HubError::InvalidRoomId`], [`HubError::ForeignRoom`],
+    /// [`HubError::RoomExists`], [`HubError::GroupExists`] and
+    /// [`HubError::OverQuota`]). Of the rest, `false` means a failure of
+    /// the hub itself.
+    ///
+    /// The match is exhaustive on purpose: a new [`HubError`] variant must
+    /// be classified here, so it cannot silently become a `serverFail` at
+    /// the live stream's `CreateRoom` or the local listener (bead
+    /// mimid-hehk.105).
+    #[must_use]
+    pub fn is_group_refusal(&self) -> bool {
+        match self {
+            Self::GroupInfoHasRatchetTree
+            | Self::InvalidGroupInfo(_)
+            | Self::UnsupportedCipherSuite { .. }
+            | Self::WrongExternalSenders
+            | Self::WrongExternalReceivers
+            | Self::MissingExternalReceivers
+            | Self::InvalidRequiredWireFormats(_)
+            | Self::MissingFrankingAgent
+            | Self::WrongFrankingAgent
+            | Self::FrankAadNotRequired
+            | Self::MissingBaseRoomPolicy
+            | Self::InvalidBaseRoomPolicy(_)
+            | Self::MissingParticipantList
+            | Self::InvalidParticipantList(_)
+            | Self::InvalidRolesList(_)
+            | Self::InvalidPreauthList(_)
+            | Self::InvalidPolicyComponent(_)
+            | Self::CreatorNotListed
+            | Self::MemberNotListed { .. }
+            | Self::InvalidRoomMetadata(_)
+            | Self::RoomUriNotRoomId
+            | Self::ParentNotHosted { .. }
+            | Self::NotInParent { .. }
+            | Self::FieldTooLong(_) => true,
+            Self::Busy { .. }
+            | Self::NoSuchRoom
+            | Self::NotListed
+            | Self::NotExternalSender
+            | Self::NotAbandoned
+            | Self::OverQuota { .. }
+            | Self::RoomClosed
+            | Self::NotImplemented(_)
+            | Self::AssetRefused(_)
+            | Self::AssetFetch(_)
+            | Self::AssetStatus(_)
+            | Self::AssetTooLarge
+            | Self::NoSuchAsset
+            | Self::InvalidRequest(_)
+            | Self::InvalidRoomId
+            | Self::ForeignRoom
+            | Self::RoomExists
+            | Self::GroupExists
+            | Self::GroupInfoTooLarge { .. }
+            | Self::WrongGroup
+            | Self::WrongEpoch { .. }
+            | Self::Unseal(_)
+            | Self::Rebuild { .. }
+            | Self::SnapshotMismatch { .. }
+            | Self::KeyGeneration
+            | Self::CorruptHubSecret
+            | Self::MlsStore(_)
+            | Self::Franking(_)
+            | Self::GroupInfoResponse(_)
+            | Self::GroupContext(_)
+            | Self::Encode(_)
+            | Self::Mls(_)
+            | Self::Store(_)
+            | Self::Peer(_)
+            | Self::LocalKeyMaterial(_)
+            | Self::InvalidPeerResponse(_)
+            | Self::UnverifiedAbusiveMessage { .. }
+            | Self::ReportNotAllowed
+            | Self::CatchUpCorrupt(_) => false,
+        }
+    }
 }

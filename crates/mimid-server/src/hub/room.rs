@@ -122,7 +122,9 @@ fn check_external_receivers(
 ) -> Result<(), HubError> {
     let requires_semiprivate = observer
         .required_wire_formats()
-        .map_err(HubError::Mls)?
+        // The extension is bytes the creator chose: malformed is a
+        // refusal, not the hub failing (bead mimid-hehk.105).
+        .map_err(HubError::InvalidRequiredWireFormats)?
         .is_some_and(|formats| formats.contains(mimi_mls::wire::SEMIPRIVATE_WIRE_FORMAT));
     let Some(bytes) = observer.component(mimi_mls::wire::EXTERNAL_RECEIVERS_COMPONENT) else {
         return if requires_semiprivate {

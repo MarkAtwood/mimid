@@ -117,6 +117,193 @@ async fn a_group_the_hub_refuses_is_422() {
     assert!(hub.public_state(ROOM_ID).await.is_err(), "nothing hosted");
 }
 
+/// Bead mimid-hehk.105: a parent-dependent room whose parent this hub
+/// does not host, a room whose external receivers are not the hub, and a
+/// room that requires the semiprivate format with no external receiver
+/// are all refusals of what the creator sent: `422 group-refused`, not a
+/// `500` and an ERROR event.
+#[tokio::test]
+async fn a_bad_parent_or_external_receiver_is_422() {
+    let logs = capture_logs();
+    let (_dir, hub, app) = fixture().await;
+    let cases = [
+        (
+            "a parent room not hosted here",
+            GroupSpec {
+                base_room_policy: Some(child_room_policy("mimi://a.example/r/elsewhere")),
+                ..GroupSpec::valid_for(&hub)
+            },
+        ),
+        (
+            "an external_receivers component that is not the hub",
+            GroupSpec {
+                external_receivers: Some(vec![0x00]),
+                ..GroupSpec::valid_for(&hub)
+            },
+        ),
+        (
+            "the semiprivate format required with no external receiver",
+            GroupSpec {
+                required_wire_formats: vec![mimi_mls::wire::SEMIPRIVATE_WIRE_FORMAT],
+                ..GroupSpec::valid_for(&hub)
+            },
+        ),
+    ];
+    for (why, spec) in cases {
+        let group = build_group(&spec, b"group-one");
+        let (status, body) = call(
+            &app,
+            create(ROOM_ID, &group.group_info, &group.ratchet_tree),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(problem_kind(&body), "group-refused", "{why}");
+        assert!(
+            hub.public_state(ROOM_ID).await.is_err(),
+            "{why}: not hosted"
+        );
+    }
+    let text = logs.contents();
+    let errors: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(" ERROR ") && line.contains("local room creation"))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "a client's refusal is not an operator error: {errors:#?}"
+    );
+}
+
+/// Bead mimid-hehk.105: a `required_wire_formats` extension
+/// (mls-extensions-11 §7.1.3) that does not decode is the creator's
+/// mistake, refused `422 group-refused`, not `500`. mimi-mls will not
+/// build such a group, so plain OpenMLS does: one leaf, signed, whose
+/// GroupContext carries the extension as a vector that claims one octet
+/// and has none.
+#[tokio::test]
+async fn an_undecodable_required_wire_formats_is_422() {
+    use mimi_mls::tls_codec::Serialize;
+    use openmls::prelude::{
+        BasicCredential, Capabilities, Ciphersuite, CredentialType, CredentialWithKey, Extension,
+        ExtensionType, Extensions, MlsGroup, OpenMlsProvider, UnknownExtension,
+    };
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+
+    let logs = capture_logs();
+    let suite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    let extension = mimi_mls::wire::REQUIRED_WIRE_FORMATS_EXTENSION;
+    let provider = OpenMlsRustCrypto::default();
+    let signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+    let group = MlsGroup::builder()
+        .with_group_id(openmls::group::GroupId::from_slice(&[7; 16]))
+        .ciphersuite(suite)
+        .with_capabilities(
+            Capabilities::builder()
+                .ciphersuites(vec![suite])
+                .credentials(vec![CredentialType::Basic])
+                .extensions(vec![ExtensionType::Unknown(extension)])
+                .build(),
+        )
+        .with_group_context_extensions(
+            Extensions::single(Extension::Unknown(extension, UnknownExtension(vec![0x01])))
+                .unwrap(),
+        )
+        .build(
+            &provider,
+            &signer,
+            CredentialWithKey {
+                credential: BasicCredential::new(ALICE.to_vec()).into(),
+                signature_key: signer.to_public_vec().into(),
+            },
+        )
+        .unwrap();
+    let group_info = group
+        .export_group_info(provider.crypto(), &signer, false)
+        .unwrap()
+        .tls_serialize_detached()
+        .unwrap();
+    let tree = group
+        .export_ratchet_tree()
+        .tls_serialize_detached()
+        .unwrap();
+
+    let (_dir, hub, app) = fixture().await;
+    let (status, body) = call(&app, create(ROOM_ID, &group_info, &tree)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(problem_kind(&body), "group-refused");
+    assert!(hub.public_state(ROOM_ID).await.is_err(), "not hosted");
+    let text = logs.contents();
+    let errors: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(" ERROR ") && line.contains("local room creation"))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "a client's refusal is not an operator error: {errors:#?}"
+    );
+}
+
+/// Bead mimid-hehk.105: a parent-dependent room whose participants are
+/// not a subset of the parent's is refused by room-policy-04 §5 with
+/// `422 group-refused`, not `500`.
+#[tokio::test]
+async fn a_participant_outside_the_parent_is_422() {
+    let logs = capture_logs();
+    let (_dir, hub, app) = fixture().await;
+    let parent_id = "mimi://a.example/r/parent";
+    let parent = build_group(&GroupSpec::valid_for(&hub), b"parent-group");
+    hub.create_room(parent_id, ALICE, &parent.group_info, &parent.ratchet_tree)
+        .await
+        .unwrap();
+
+    let mut spec = GroupSpec::valid_for(&hub);
+    spec.base_room_policy = Some(child_room_policy(parent_id));
+    // The leaves are alice and bob, both listed, but the participant
+    // list also names carol, whom the parent does not list.
+    spec.participant_list = Some(participant_list(&[ALICE, BOB, b"mimi://a.example/u/carol"]));
+    let child = build_group(&spec, b"child-group");
+    let (status, body) = call(
+        &app,
+        create(
+            "mimi://a.example/r/child",
+            &child.group_info,
+            &child.ratchet_tree,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(problem_kind(&body), "group-refused");
+    assert!(
+        hub.public_state("mimi://a.example/r/child").await.is_err(),
+        "nothing hosted"
+    );
+    let text = logs.contents();
+    let errors: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(" ERROR ") && line.contains("local room creation"))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "a client's refusal is not an operator error: {errors:#?}"
+    );
+}
+
 #[tokio::test]
 async fn a_malformed_policy_list_is_422() {
     // Bead mimid-hehk.51: roles_list or preauth_list that does not decode

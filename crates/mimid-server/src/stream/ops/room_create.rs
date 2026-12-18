@@ -210,29 +210,14 @@ pub(crate) async fn create_core(
         Err(HubError::RoomExists | HubError::GroupExists) => {
             return Err(invalid("the room ID or group ID is already in use"));
         }
-        Err(
-            error @ (HubError::GroupInfoHasRatchetTree
-            | HubError::InvalidGroupInfo(_)
-            | HubError::UnsupportedCipherSuite { .. }
-            | HubError::WrongExternalSenders
-            | HubError::MissingFrankingAgent
-            | HubError::WrongFrankingAgent
-            | HubError::FrankAadNotRequired
-            | HubError::MissingBaseRoomPolicy
-            | HubError::InvalidBaseRoomPolicy(_)
-            | HubError::MissingParticipantList
-            | HubError::InvalidParticipantList(_)
-            | HubError::InvalidRolesList(_)
-            | HubError::InvalidPreauthList(_)
-            | HubError::InvalidPolicyComponent(_)
-            | HubError::CreatorNotListed
-            | HubError::MemberNotListed { .. }
-            | HubError::InvalidRoomMetadata(_)
-            | HubError::RoomUriNotRoomId
-            | HubError::FieldTooLong(_)
-            | HubError::InvalidRoomId
-            | HubError::ForeignRoom),
-        ) => {
+        // binary-live-stream.md §8.4: every group the hub refuses is
+        // invalidArguments. One exhaustive classification in the hub
+        // module (bead mimid-hehk.105), so a new HubError variant cannot
+        // silently fall through to serverFail.
+        Err(error)
+            if error.is_group_refusal()
+                || matches!(&error, HubError::InvalidRoomId | HubError::ForeignRoom) =>
+        {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
                 "Room/create refused by the hub"
