@@ -90,6 +90,21 @@ pub enum ResponseKind {
     ForgetPeer,
 }
 
+/// The tables whose dumped rows are key material.
+///
+/// `mimid-server` owns the same list for its `/local/v1` route, which
+/// serves one of these tables only with `dump <table> --to`. This copy
+/// lets the shared command layer classify the output before the command
+/// runs, so a front end that must not store a secret never exports one.
+/// A test in `mimid-server` keeps the two lists equal.
+pub const KEY_MATERIAL_TABLES: [&str; 3] = ["hub_secret", "token", "provider_signing_key"];
+
+/// Whether `table` is one of [`KEY_MATERIAL_TABLES`].
+#[must_use]
+pub fn is_key_material_table(table: &str) -> bool {
+    KEY_MATERIAL_TABLES.contains(&table)
+}
+
 /// One admin request, without its origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -278,7 +293,14 @@ pub struct AdminResponse {
 }
 
 impl AdminResponse {
-    pub(crate) fn new(body: String, answer: Answer) -> Self {
+    /// Pairs a listener's exact JSON body with its decoded answer.
+    ///
+    /// [`crate::AdminClient`] does this after strict decoding. A caller
+    /// building a response for a test or another transport is
+    /// responsible for the two matching; the body may contain a bearer
+    /// token, a private key or key material.
+    #[must_use]
+    pub fn new(body: String, answer: Answer) -> Self {
         Self { body, answer }
     }
 
@@ -412,6 +434,21 @@ impl Answer {
             ResponseKind::DeleteUser => serde_json::from_slice(body).map(Self::DeleteUser),
             ResponseKind::Peers => serde_json::from_slice(body).map(Self::Peers),
             ResponseKind::ForgetPeer => serde_json::from_slice(body).map(Self::ForgetPeer),
+        }
+    }
+
+    /// Whether this answer's content is secret.
+    ///
+    /// The same classification as the command that produced it
+    /// ([`Command::output_is_secret`](crate::Command::output_is_secret)):
+    /// a bearer token, the provider's private signing key, or the rows of
+    /// a table the server marks as key material.
+    #[must_use]
+    pub fn is_secret(&self) -> bool {
+        match self {
+            Self::Token(_) | Self::PrivateProviderKey(_) => true,
+            Self::DumpTable(dump) => is_key_material_table(&dump.table),
+            _ => false,
         }
     }
 

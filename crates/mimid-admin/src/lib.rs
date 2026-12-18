@@ -13,6 +13,13 @@
 //! `Debug`, and response bodies are never included in `Debug` output:
 //! token issuance and a private provider-key export are secret.
 //!
+//! [`handle`] runs a command through any [`AdminApi`] and returns an
+//! [`Output`] that says whether the answer is secret. The CLI's
+//! [`run`] uses it, so every front end shares the same command handling
+//! and the same classification: a front end that logs or stores output
+//! can refuse [`Output::is_secret`] instead of guessing from command
+//! names.
+//!
 //! # Commands
 //!
 //! Usage is `mimid admin <config.toml> <command> [arguments]`, where the
@@ -57,11 +64,12 @@
 //!   server that adds a field or changes a type needs a matching change
 //!   here; the original JSON is retained only after successful decoding
 //!   so `mimid admin` can keep printing the server's answer unchanged.
-//! - Command handlers and their output formatting are not here yet.
-//!   [`run`] exists so the existing CLI keeps its behavior, including
-//!   writing `dump <table> --to <file>` as a new file readable only by
-//!   its owner on Unix. Other front ends can call [`AdminApi`] and use
-//!   the typed [`Answer`] directly.
+//! - [`Output`] retains the original JSON for the CLI's exact output.
+//!   Other front ends can use the typed [`Answer`] and must consult
+//!   [`Output::is_secret`] before logging, storing or forwarding it.
+//!   Secret classification knows the server's key-material tables by
+//!   name; a server that adds one must add it to [`KEY_MATERIAL_TABLES`]
+//!   in the same change.
 //!
 //! [`SocketAddr`]: std::net::SocketAddr
 
@@ -69,23 +77,28 @@
 
 mod client;
 mod command;
+mod handler;
 mod wire;
 
 pub use client::{AdminApi, AdminClient, run};
 pub use command::{ADMIN_PREFIX, Command, ViewKind};
+pub use handler::{
+    CommandOutput, CommandOutput as Output, Sensitivity, classify, execute, execute as handle,
+};
 pub use wire::{
     AddUserRequest, AddUserResponse, AdminResponse, AdmissionLimits, AdmissionPeersResponse,
     Answer, AttributeRequest, Base64Url, CloseRoomResponse, ConsentDecision, ConsentEntry,
     ConsentResponse, DangerSqlRequest, DangerSqlResponse, DeleteUserResponse,
     DropProposalsResponse, DumpTableResponse, DumpTablesResponse, FanoutSeqKept, FollowerLog,
     FollowerView, FollowersResponse, ForgetPeerRequest, ForgetPeerResponse, FrankingMode, HubLog,
-    HubSenderResponse, IssueTokenRequest, LeftUserRows, Method, Opaque, OutboxDestination,
-    OutboxLimits, OutboxResponse, PeerAdmission, PeerObservation, PeerPostureResponse, PeerRow,
-    PrivateProviderKeyResponse, ProviderKeyResponse, RemoveResponse, RemoveUserRequest,
-    RemovedUserRows, Request, RequestBody, ResponseKind, RetentionResponse, RevokeTokenResponse,
-    RoomDestination, RoomEvent, RoomMember, RoomParticipant, RoomRole, RoomRun, RoomSummary,
-    RoomView, RoomsResponse, SetAttributeRequest, SetNameRequest, SourceView, TableInfo, TokenInfo,
-    TokenResponse, TokensResponse, UserAccount, UserResponse, UsersResponse,
+    HubSenderResponse, IssueTokenRequest, KEY_MATERIAL_TABLES, LeftUserRows, Method, Opaque,
+    OutboxDestination, OutboxLimits, OutboxResponse, PeerAdmission, PeerObservation,
+    PeerPostureResponse, PeerRow, PrivateProviderKeyResponse, ProviderKeyResponse, RemoveResponse,
+    RemoveUserRequest, RemovedUserRows, Request, RequestBody, ResponseKind, RetentionResponse,
+    RevokeTokenResponse, RoomDestination, RoomEvent, RoomMember, RoomParticipant, RoomRole,
+    RoomRun, RoomSummary, RoomView, RoomsResponse, SetAttributeRequest, SetNameRequest, SourceView,
+    TableInfo, TokenInfo, TokenResponse, TokensResponse, UserAccount, UserResponse, UsersResponse,
+    is_key_material_table,
 };
 
 use std::net::SocketAddr;

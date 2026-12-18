@@ -148,6 +148,24 @@ async fn run_returns_the_listeners_exact_json_without_a_token() {
 }
 
 #[tokio::test]
+async fn run_returns_a_secret_answers_exact_json() {
+    let body = r#"{"id":"00ff","name":null,"token":"secret-token"}"#;
+    let (addr, request) = fake_listener(201, "Created", body).await;
+    let user = "mimi://a.example/u/alice";
+    let answered = mimid_admin::run(Some(addr), None, &args(&["token", user, "Pidgin at home"]))
+        .await
+        .unwrap();
+    assert_eq!(answered, body);
+    let request = request.await.unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.target,
+        "/local/v1/users/mimi%3A%2F%2Fa.example%2Fu%2Falice/tokens"
+    );
+    assert_eq!(request.body, br#"{"name":"Pidgin at home"}"#);
+}
+
+#[tokio::test]
 async fn an_error_status_is_refused_with_its_body() {
     let (addr, _request) =
         fake_listener(404, "Not Found", r#"{"type":"no-such-token","status":404}"#).await;

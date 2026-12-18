@@ -2,11 +2,11 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
 
 use crate::{
     AdminError, AdminToken, Answer,
     command::Command,
+    handler::execute,
     wire::{AdminResponse, Request},
 };
 
@@ -122,18 +122,6 @@ impl AdminApi for AdminClient {
     }
 }
 
-impl AdminResponse {
-    pub(crate) fn finish(self, command: &Command) -> Result<String, AdminError> {
-        match command {
-            Command::DumpTable { to: Some(path), .. } => {
-                write_dump(path, self.body().as_bytes())?;
-                Ok(format!("written to {}", path.display()))
-            }
-            _ => Ok(self.into_body()),
-        }
-    }
-}
-
 /// Runs `args` against the local control listener, as the CLI does.
 ///
 /// The command is parsed before a listener is required, as it was
@@ -157,40 +145,5 @@ pub async fn run(
     let command = Command::parse(args)?;
     let addr = listen.ok_or(AdminError::NoListener)?;
     let client = AdminClient::new(addr, token)?;
-    let response = client.execute(&command).await?;
-    response.finish(&command)
-}
-
-#[cfg(unix)]
-fn write_dump(path: &Path, body: &[u8]) -> Result<(), AdminError> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    // `mode` applies only to a file this call creates: `create_new`
-    // refuses an existing path or symlink, so key material cannot land
-    // in a file with a wider mode or follow a link.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|source| AdminError::File {
-            path: path.to_owned(),
-            source,
-        })?;
-    file.write_all(body).map_err(|source| AdminError::File {
-        path: path.to_owned(),
-        source,
-    })
-}
-
-#[cfg(not(unix))]
-fn write_dump(path: &Path, _body: &[u8]) -> Result<(), AdminError> {
-    Err(AdminError::File {
-        path: path.to_owned(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "a key-material dump needs Unix mode 0600",
-        ),
-    })
+    Ok(execute(&client, &command).await?.into_cli_text())
 }

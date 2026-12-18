@@ -64,6 +64,14 @@ async fn command(app: &Router, words: &[&str]) -> (StatusCode, Vec<u8>) {
     (status, body)
 }
 
+#[test]
+fn the_shared_key_material_tables_are_the_servers() {
+    assert_eq!(
+        mimid_admin::KEY_MATERIAL_TABLES,
+        mimid_server::store::dump::KEY_MATERIAL
+    );
+}
+
 #[tokio::test]
 async fn the_admin_commands_build_requests_whose_answers_decode() {
     let (_dir, hub, app) = fixture().await;

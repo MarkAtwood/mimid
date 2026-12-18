@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::wire::{
     AddUserRequest, AttributeRequest, DangerSqlRequest, ForgetPeerRequest, IssueTokenRequest,
     Method, RemoveUserRequest, Request, RequestBody, ResponseKind, SetAttributeRequest,
-    SetNameRequest,
+    SetNameRequest, is_key_material_table,
 };
 
 /// The path prefix every local control route has.
@@ -233,6 +233,24 @@ impl Command {
             Self::DeleteUser(_) => "delete-user",
             Self::Peers => "peers",
             Self::PeersForget { .. } => "peers forget",
+        }
+    }
+
+    /// Whether a successful answer is secret.
+    ///
+    /// A token and the provider's private signing key are credentials.
+    /// A table dump is secret exactly when the server marks that table
+    /// as key material ([`KEY_MATERIAL_TABLES`](crate::KEY_MATERIAL_TABLES));
+    /// A caller that must not show or store a secret asks this before it
+    /// runs the command, so the command's side effect cannot happen
+    /// first. The handler's [`crate::CommandOutput::is_secret`] is the
+    /// same flag, or secret when the answer itself is one.
+    #[must_use]
+    pub fn output_is_secret(&self) -> bool {
+        match self {
+            Self::Token { .. } | Self::ProviderKeyPrivate => true,
+            Self::DumpTable { table, .. } => is_key_material_table(table),
+            _ => false,
         }
     }
 
