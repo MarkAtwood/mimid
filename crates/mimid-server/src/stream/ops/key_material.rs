@@ -44,9 +44,16 @@ fn invalid(why: &str) -> OpError {
     OpError::invalid_arguments(why)
 }
 
-fn server_fail(error: &(dyn std::error::Error + 'static)) -> OpError {
+fn server_fail(
+    caller: &Account,
+    room_id: &str,
+    error: &(dyn std::error::Error + 'static),
+) -> OpError {
     tracing::error!(
         name: "key_material_failed",
+        account_id = caller.account_id(),
+        user = %caller.user().as_str(),
+        room_id = %room_id,
         error,
         "KeyMaterial/fetch failed"
     );
@@ -84,7 +91,7 @@ pub(crate) async fn fetch_core(
     let (_, chats) = store
         .projection_chats(caller.user().as_str())
         .await
-        .map_err(|e| server_fail(&e))?;
+        .map_err(|e| server_fail(caller, room_id, &e))?;
     if !chats
         .iter()
         .any(|chat| chat.room_id == *room_id && chat.bound)
@@ -126,9 +133,11 @@ pub(crate) async fn fetch_core(
             {
                 return Err(OpError::rate_limited(*retry_after_s));
             }
-            Err(server_fail(&RelayError::Hub(
-                crate::hub::HubError::LocalKeyMaterial(error),
-            )))
+            Err(server_fail(
+                caller,
+                room_id,
+                &crate::hub::HubError::LocalKeyMaterial(error),
+            ))
         }
         Err(FollowerError::Relay(
             error @ (RelayError::WrongIdentity { .. }
@@ -138,6 +147,6 @@ pub(crate) async fn fetch_core(
             "the request is not valid for this room: {}",
             crate::stream::error_chain(&error)
         ))),
-        Err(error) => Err(server_fail(&error)),
+        Err(error) => Err(server_fail(caller, room_id, &error)),
     }
 }

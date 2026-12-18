@@ -519,6 +519,7 @@ impl Unregistered {
                 name: "agent_login_slowed",
                 front_end = "irc",
                 peer = %self.peer,
+                failures = failure.failures,
                 "failed logins from this source are now answered slowly"
             );
         }

@@ -67,7 +67,13 @@ pub(crate) async fn report_core(
         Ok(()) => Ok(None),
         Err(error) => match refusal(&error) {
             Some(refusal) => Ok(Some(refusal)),
-            None => Err(relay_error(METHOD, error)),
+            None => Err(relay_error(
+                METHOD,
+                caller.user().as_str(),
+                caller.account_id(),
+                room_id,
+                error,
+            )),
         },
     }
 }

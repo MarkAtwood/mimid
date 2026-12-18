@@ -39,9 +39,11 @@ use crate::store::{InsertOptions, Store};
 use crate::stream::auth::Account;
 use crate::stream::{MAX_KEY_PACKAGE_LIFETIME, OpError, Refusal};
 
-fn server_fail(error: &(dyn std::error::Error + 'static)) -> OpError {
+fn server_fail(caller: &Account, error: &(dyn std::error::Error + 'static)) -> OpError {
     tracing::error!(
         name: "key_package_op_failed",
+        account_id = caller.account_id(),
+        user = %caller.user().as_str(),
         error,
         "KeyPackage operation failed"
     );
@@ -56,7 +58,7 @@ async fn stored(
     key_packages
         .list_key_packages_with_bytes(caller.user())
         .await
-        .map_err(|e| server_fail(&e))
+        .map_err(|e| server_fail(caller, &e))
 }
 
 /// The account's KeyPackage state (bead mimid-1wgh.12.40).
@@ -78,7 +80,7 @@ pub(crate) async fn key_package_state(
 async fn state_now(store: &Store, caller: &Account) -> Result<String, OpError> {
     key_package_state(store, caller)
         .await
-        .map_err(|e| server_fail(&e))
+        .map_err(|e| server_fail(caller, &e))
 }
 
 /// A refusal of type `kind`, naming `properties` if given, whose
@@ -156,7 +158,7 @@ pub(crate) async fn create_one(
             None,
             "the signature key is new and maxClients keys are already bound",
         ))),
-        Err(UploadError::Store(error)) => Err(server_fail(&error)),
+        Err(UploadError::Store(error)) => Err(server_fail(caller, &error)),
         Err(error) => {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
@@ -199,7 +201,7 @@ pub(crate) async fn destroy_one(
     key_packages
         .delete_key_package(caller.user(), reference)
         .await
-        .map_err(|e| server_fail(&e))
+        .map_err(|e| server_fail(caller, &e))
 }
 
 /// Every KeyPackage of the account: the state and each entry with its

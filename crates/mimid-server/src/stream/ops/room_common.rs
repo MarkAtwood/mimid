@@ -16,9 +16,20 @@ pub(crate) fn invalid(method: &'static str, why: &str) -> OpError {
 
 pub(super) fn server_fail(
     method: &'static str,
+    user: &str,
+    account_id: &str,
+    room_id: &str,
     error: &(dyn std::error::Error + 'static),
 ) -> OpError {
-    tracing::error!(name: "room_op_failed", method, error, "room operation failed");
+    tracing::error!(
+        name: "room_op_failed",
+        method,
+        account_id,
+        user = %user,
+        room_id = %room_id,
+        error,
+        "room operation failed"
+    );
     OpError::server_fail("internal error")
 }
 
@@ -53,7 +64,15 @@ pub(crate) async fn require_chat(
     let (_, chats) = store
         .projection_chats(caller.user().as_str())
         .await
-        .map_err(|e| server_fail(method, &e))?;
+        .map_err(|e| {
+            server_fail(
+                method,
+                caller.user().as_str(),
+                caller.account_id(),
+                room_id,
+                &e,
+            )
+        })?;
     if chats
         .iter()
         .any(|chat| chat.room_id == room_id && (chat.bound || !bound))
@@ -94,7 +113,15 @@ pub(super) async fn has_bound_chat(
     let (_, chats) = store
         .projection_chats(caller.user().as_str())
         .await
-        .map_err(|e| server_fail(method, &e))?;
+        .map_err(|e| {
+            server_fail(
+                method,
+                caller.user().as_str(),
+                caller.account_id(),
+                room_id,
+                &e,
+            )
+        })?;
     Ok(chats
         .iter()
         .any(|chat| chat.room_id == room_id && chat.bound))
@@ -122,7 +149,13 @@ pub(super) fn peer_rate_limited(error: &PeerError) -> Option<OpError> {
 /// request the relay refuses as malformed, is `invalidArguments`
 /// (decision JM-6); this server's hub's GroupInfo too large to send is
 /// `tooLarge` (decision mimid-1wgh.81).
-pub(super) fn relay_error(method: &'static str, error: FollowerError) -> OpError {
+pub(super) fn relay_error(
+    method: &'static str,
+    user: &str,
+    account_id: &str,
+    room_id: &str,
+    error: FollowerError,
+) -> OpError {
     match error {
         // Decision mimid-1wgh.361: this server's hub's room, or the room's
         // hub elsewhere, is over its delay target; the client is told
@@ -178,7 +211,7 @@ pub(super) fn relay_error(method: &'static str, error: FollowerError) -> OpError
                 crate::stream::error_chain(&error)
             ),
         ),
-        error => server_fail(method, &error),
+        error => server_fail(method, user, account_id, room_id, &error),
     }
 }
 
@@ -199,6 +232,30 @@ pub(crate) fn unavailable(error: &PeerError) -> OpError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_room_failure_names_its_account_and_room() {
+        let token = "a-live-stream-token-that-must-not-be-logged";
+        let error = std::io::Error::other("the store is unavailable");
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            server_fail(
+                "Room/send",
+                "mimi://a.example/u/alice",
+                "account-1",
+                "mimi://a.example/r/one",
+                &error,
+            );
+        });
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        let fields = &captured[0]["fields"];
+        assert_eq!(captured[0]["event"], "room_op_failed");
+        assert_eq!(fields["method"], "Room/send");
+        assert_eq!(fields["account_id"], "account-1");
+        assert_eq!(fields["user"], "mimi://a.example/u/alice");
+        assert_eq!(fields["room_id"], "mimi://a.example/r/one");
+        let rendered = serde_json::to_string(&captured).unwrap();
+        assert!(!rendered.contains(token), "{rendered}");
+    }
+
     /// Decision mimid-1wgh.81 and bead mimid-7n7n.41.16: a GroupInfo too
     /// large to send is the stream's `tooLarge`, not `invalidArguments`,
     /// so a client tells it apart from a room the hub does not host by
@@ -207,6 +264,9 @@ mod tests {
     fn a_group_info_too_large_to_send_is_too_large() {
         let error = relay_error(
             "GroupInfo/fetch",
+            "mimi://a.example/u/alice",
+            "account",
+            "mimi://a.example/r/one",
             FollowerError::Relay(RelayError::Hub(crate::hub::HubError::GroupInfoTooLarge {
                 len: crate::http::MAX_BODY_LEN + 1,
             })),
@@ -215,6 +275,9 @@ mod tests {
         assert!(error.description.is_some());
         let no_room = relay_error(
             "GroupInfo/fetch",
+            "mimi://a.example/u/alice",
+            "account",
+            "mimi://a.example/r/one",
             FollowerError::Relay(RelayError::Hub(crate::hub::HubError::NoSuchRoom)),
         );
         assert_eq!(no_room.code, mimid_live::code::INVALID_ARGUMENTS);

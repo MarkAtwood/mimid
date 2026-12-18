@@ -602,6 +602,7 @@ impl Ctx {
                 name: "agent_login_slowed",
                 front_end = %self.front_end,
                 peer = %source,
+                failures = failure.failures,
                 "failed logins from this source are now answered slowly"
             );
         }

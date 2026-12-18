@@ -829,13 +829,15 @@ pub struct Credentials {
     logins: Arc<Logins>,
     /// Whose credentials these are.
     tenant: Tenant,
+    /// The user's URI (`users.user_uri`), for the log.
+    user: String,
 }
 
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
             .field("path", &self.logins.path)
-            .field("user", &self.tenant)
+            .field("user", &self.user)
             .finish_non_exhaustive()
     }
 }
@@ -1193,10 +1195,20 @@ impl Logins {
         if lock(&self.loaded).account(tenant.user_id()).is_none() {
             return Err(CredentialError::NoUser);
         }
+        let user = lock(&self.connection)
+            .query_row(
+                "SELECT user_uri FROM users WHERE id = ?1",
+                [tenant.user_id()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(self.database_error())?
+            .ok_or(CredentialError::NoUser)?;
         purge_revoked(&self.writing().0, tenant.user_id()).map_err(self.database_error())?;
         Ok(Credentials {
             logins: Arc::clone(self),
             tenant: tenant.clone(),
+            user,
         })
     }
 
@@ -2088,6 +2100,7 @@ impl Credentials {
         self.logins.reload_after_write();
         tracing::info!(
             name: "agent_credential_added",
+            user = %self.user,
             credential = name,
             by = created_by,
             "app password made"
@@ -2221,6 +2234,7 @@ impl Credentials {
         if revoked > 0 {
             tracing::info!(
                 name: "agent_credential_revoked",
+                user = %self.user,
                 credential = name,
                 by,
                 "credential revoked"
@@ -2228,6 +2242,7 @@ impl Credentials {
         }
         tracing::info!(
             name: "agent_credential_added",
+            user = %self.user,
             credential = name,
             by,
             "app password made"
@@ -2277,6 +2292,7 @@ impl Credentials {
         self.logins.reload_after_write();
         tracing::info!(
             name: "agent_credential_revoked",
+            user = %self.user,
             credential = name,
             by,
             "credential revoked"
@@ -2298,6 +2314,41 @@ mod tests {
             .unwrap()
             .block_on(future)
     }
+    /// The text log `emit` writes through the format the binaries use when
+    /// `[log] format` is text.
+    fn text_log(emit: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                // A test's buffer: a panic mid-write leaves nothing to
+                // keep consistent.
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        let bytes = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
     /// Every connection the agent opens on its database commits without
     /// waiting for the device: `synchronous` is NORMAL, not SQLite's
     /// default FULL.
@@ -2446,6 +2497,48 @@ mod tests {
         }))
         .expect("the bearer credential checks");
         assert_eq!(login.name, "phone");
+    }
+
+    /// Bead mimid-hehk.203: credential events name the user they belong to,
+    /// and never an app password.
+    #[test]
+    fn credential_events_name_their_user_and_no_password() {
+        let two = two();
+        let mut passwords = Vec::new();
+        let log = text_log(|| {
+            let (_, alice_password) = now(two.alice.add("alice-laptop", "test")).unwrap();
+            let (_, bob_password) = now(two.bob.add("bob-laptop", "test")).unwrap();
+            now(two.alice.revoke("alice-laptop", "test")).unwrap();
+            passwords.extend([
+                alice_password.shown().to_owned(),
+                bob_password.shown().to_owned(),
+            ]);
+        });
+        let event = |message: &str, credential: &str| {
+            log.lines()
+                .find(|line| line.contains(message) && line.contains(credential))
+                .unwrap_or_else(|| panic!("{message} {credential}: {log}"))
+        };
+        let alice_added = event("app password made", "alice-laptop");
+        assert!(alice_added.contains("user="), "{alice_added}");
+        assert!(
+            alice_added.contains("mimi://a.example/u/alice"),
+            "{alice_added}"
+        );
+        let bob_added = event("app password made", "bob-laptop");
+        assert!(bob_added.contains("user="), "{bob_added}");
+        assert!(bob_added.contains("mimi://a.example/u/bob"), "{bob_added}");
+        let revoked = event("credential revoked", "alice-laptop");
+        assert!(revoked.contains("user="), "{revoked}");
+        assert!(revoked.contains("mimi://a.example/u/alice"), "{revoked}");
+        for password in passwords {
+            assert!(!log.contains(&password), "{log}");
+            let secret = password
+                .split_once('.')
+                .expect("an app password names its user")
+                .1;
+            assert!(!log.contains(secret), "{log}");
+        }
     }
 
     /// The SCRAM client of RFC 5802 §3, written here from the RFC's

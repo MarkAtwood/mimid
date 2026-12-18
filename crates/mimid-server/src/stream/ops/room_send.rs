@@ -88,9 +88,24 @@ pub(crate) async fn send_core(
     let response = follower
         .relay_submit_message(caller.user(), room_id, &request)
         .await
-        .map_err(|error| relay_error(METHOD, error))?;
-    let response = SubmitMessageResponse::tls_deserialize_exact(&response[..])
-        .map_err(|e| server_fail(METHOD, &e))?;
+        .map_err(|error| {
+            relay_error(
+                METHOD,
+                caller.user().as_str(),
+                caller.account_id(),
+                room_id,
+                error,
+            )
+        })?;
+    let response = SubmitMessageResponse::tls_deserialize_exact(&response[..]).map_err(|e| {
+        server_fail(
+            METHOD,
+            caller.user().as_str(),
+            caller.account_id(),
+            room_id,
+            &e,
+        )
+    })?;
     let message_ids = match response.result {
         SubmitResult::Accepted { .. } => store
             .projection_accepted_ids(
@@ -99,7 +114,15 @@ pub(crate) async fn send_core(
                 &Sha256::digest(message).into(),
             )
             .await
-            .map_err(|e| server_fail(METHOD, &e))?,
+            .map_err(|e| {
+                server_fail(
+                    METHOD,
+                    caller.user().as_str(),
+                    caller.account_id(),
+                    room_id,
+                    &e,
+                )
+            })?,
         _ => Vec::new(),
     };
     Ok(SendOutcome {

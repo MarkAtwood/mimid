@@ -26,8 +26,13 @@ pub(crate) async fn unbind_core(
     room_id: &str,
 ) -> Result<(), OpError> {
     require_chat(METHOD, store, caller, room_id, false).await?;
-    follower
-        .leave(caller.user(), room_id)
-        .await
-        .map_err(|e| server_fail(METHOD, &e))
+    follower.leave(caller.user(), room_id).await.map_err(|e| {
+        server_fail(
+            METHOD,
+            caller.user().as_str(),
+            caller.account_id(),
+            room_id,
+            &e,
+        )
+    })
 }

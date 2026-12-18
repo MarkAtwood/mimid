@@ -298,7 +298,10 @@
 //!   `senderMsgId` carry the ULID built from the hub's acceptance time
 //!   and octets 1 through 10 of that ID, so joining a trace to either
 //!   means decoding the ULID. A front end's own work -- an IRC command,
-//!   a JMAP method -- has no span, so a trace starts at the store.
+//!   a JMAP method -- has no span, so a trace starts at the store. One
+//!   INFO span named `user`, with `user` the user's URI, wraps each
+//!   user's sync, expiry and stream-follower loops, so an event in them
+//!   names its user at the default level (bead mimid-hehk.203).
 //! - Exported telemetry carries `service.instance.id` = `user_uri`, so
 //!   the collector learns which user this agent is. A user who does not
 //!   want that leaves `[telemetry]` out, which is the default.

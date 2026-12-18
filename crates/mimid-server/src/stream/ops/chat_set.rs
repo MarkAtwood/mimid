@@ -30,9 +30,16 @@ pub const MAX_CHAT_PRIVATE_METADATA_LEN: usize = 16_384;
 
 /// `serverFail` for an internal failure, logged here because its text
 /// does not reach the client.
-fn server_fail(error: &(dyn std::error::Error + 'static)) -> OpError {
+fn server_fail(
+    account: &Account,
+    chat_id: &str,
+    error: &(dyn std::error::Error + 'static),
+) -> OpError {
     tracing::error!(
         name: "chat_accepted_failed",
+        account_id = account.account_id(),
+        user = %account.user().as_str(),
+        chat_id = %chat_id,
         error,
         "SetChatAccepted failed: internal error"
     );
@@ -66,7 +73,7 @@ pub(crate) async fn set_accepted(
             change(stored, accepted)
         })
         .await
-        .map_err(|e| server_fail(&e))?;
+        .map_err(|e| server_fail(account, chat_id, &e))?;
     Ok(match outcome {
         MetadataUpdate::Written => {
             bus.publish(Change::ChatMetadata {
@@ -76,7 +83,9 @@ pub(crate) async fn set_accepted(
         }
         MetadataUpdate::Unchanged => Ok(()),
         MetadataUpdate::Refused(Unchangeable::Refused(refusal)) => Err(refusal),
-        MetadataUpdate::Refused(Unchangeable::Corrupt(error)) => return Err(server_fail(&error)),
+        MetadataUpdate::Refused(Unchangeable::Corrupt(error)) => {
+            return Err(server_fail(account, chat_id, &error));
+        }
         // A variant added later.
         _ => Err(Refusal::new("notFound")),
     })

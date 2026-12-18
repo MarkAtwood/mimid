@@ -1184,7 +1184,7 @@ Following AGENTS.md's "secrets never reach logs":
 | IRC out of process while the agent cannot be reached | as a failed login, reason `agent-unreachable`; no `agent_login` | front end, mechanism, peer address |
 | A source starts being slowed | WARN | peer address, failures counted |
 | A name starts being slowed (as built, bead mimid-vc8m.5) | WARN | none: the name is a username, never logged |
-| Credential added, revoked, token replaced | INFO | name, by which credential and front end |
+| Credential added, revoked, token replaced | INFO | user, name, by which credential and front end |
 | Session closed because its credential was revoked | INFO | front end, credential name, peer |
 | Certificate renewed | INFO | names, not-after |
 | Certificate renewal failed | WARN, ERROR near expiry (§5.4) | source, error |

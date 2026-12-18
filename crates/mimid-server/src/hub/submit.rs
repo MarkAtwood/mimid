@@ -394,7 +394,7 @@ fn check(
         epoch: current_epoch,
         accepted_at,
         fanout_body,
-        destinations: destinations(observer, from),
+        destinations: destinations(observer, room_id, from),
         response: respond(SubmitResult::Accepted {
             accepted_timestamp: accepted_at,
             frank,
@@ -513,8 +513,8 @@ pub(super) fn cipher_suite(observer: &Observer) -> Result<CipherSuite, HubError>
 
 /// The destination domains of an application message: the members'
 /// domains and the origin `from` (decision mimid-1wgh.6.17).
-fn destinations(observer: &Observer, from: &Domain) -> BTreeSet<String> {
-    let mut domains = member_domains(observer);
+fn destinations(observer: &Observer, room_id: &str, from: &Domain) -> BTreeSet<String> {
+    let mut domains = member_domains(observer, room_id);
     domains.insert(from.as_str().to_owned());
     domains
 }

@@ -49,9 +49,25 @@ pub(crate) async fn fetch_core(
     let response = follower
         .relay_group_info(caller.user(), room_id, request)
         .await
-        .map_err(|error| relay_error(METHOD, error))?;
+        .map_err(|error| {
+            relay_error(
+                METHOD,
+                caller.user().as_str(),
+                caller.account_id(),
+                room_id,
+                error,
+            )
+        })?;
     let status = GroupInfoResponse::tls_deserialize_exact(&response[..])
-        .map_err(|e| server_fail(METHOD, &e))?
+        .map_err(|e| {
+            server_fail(
+                METHOD,
+                caller.user().as_str(),
+                caller.account_id(),
+                room_id,
+                &e,
+            )
+        })?
         .status();
     // Clean-room finding C6: a request the hub answered, whose signature
     // it verified, is activity of the client with its key.
@@ -66,7 +82,15 @@ pub(crate) async fn fetch_core(
         key_packages
             .record_activity(caller.user(), key.as_slice())
             .await
-            .map_err(|e| server_fail(METHOD, &e))?;
+            .map_err(|e| {
+                server_fail(
+                    METHOD,
+                    caller.user().as_str(),
+                    caller.account_id(),
+                    room_id,
+                    &e,
+                )
+            })?;
     }
     Ok((status, response))
 }

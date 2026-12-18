@@ -137,6 +137,8 @@ pub(crate) fn certificate_events(room: &str, checks: &BTreeMap<u32, LeafCheck>) 
             // chose: record it as an escaped string value.
             tracing::warn!(
                 name: "x509_certificate_unverified",
+                room_id = %room,
+                user = check.user.as_deref(),
                 leaf = *leaf,
                 problem = problem.as_str(),
                 "a member's X.509 certificate does not validate; the member stays"
@@ -215,6 +217,9 @@ mod tests {
         assert!(!log.contains('\u{1b}'), "{log}");
         assert!(!log.contains('\u{202e}'), "{log}");
         assert!(log.contains(r"untrusted\n2026"), "{log}");
+        assert!(log.contains("room_id=mimi://a.example/r/x"), "{log}");
+        assert!(log.contains("user="), "{log}");
+        assert!(log.contains("mimi://b.example/u/mallory"), "{log}");
         match &events[0] {
             Event::CertificateUnverified { problem, .. } => {
                 assert_eq!(

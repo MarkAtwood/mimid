@@ -87,6 +87,7 @@ use mimid_agent_core::{Agent, AgentError, Notice};
 use mimid_telemetry::refusals::Refusal;
 use tokio::sync::{Notify, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tracing::Instrument;
 
 use crate::reachability::Reachability;
 use crate::{Store, SyncError, SyncReport};
@@ -274,26 +275,34 @@ impl Runner {
         // A sync round stops sending the self-state queue at the signal
         // (decision mimid-1wgh.260).
         store.watch_stop(stop.clone());
+        // One span per user, around all three of the user's loops (bead
+        // mimid-hehk.203): every event a loop logs, including those of the
+        // agent and the store it drives, carries the user at the default
+        // level.
+        let user = tracing::info_span!("user", user = %store.user());
         let mut tasks = vec![
             (
                 "sync loop",
-                tokio::spawn(sync_loop(
-                    Arc::clone(store),
-                    stop.clone(),
-                    options.sync_interval,
-                    options.key_packages,
-                    hooks,
-                )),
+                tokio::spawn(
+                    sync_loop(
+                        Arc::clone(store),
+                        stop.clone(),
+                        options.sync_interval,
+                        options.key_packages,
+                        hooks,
+                    )
+                    .instrument(user.clone()),
+                ),
             ),
             (
                 "expiry loop",
-                tokio::spawn(expiry_loop(Arc::clone(store), stop.clone())),
+                tokio::spawn(expiry_loop(Arc::clone(store), stop.clone()).instrument(user.clone())),
             ),
         ];
         if let Some(wake) = options.stream_wake {
             tasks.push((
                 "stream follower",
-                tokio::spawn(follow_stream(Arc::clone(store), wake, stop.clone())),
+                tokio::spawn(follow_stream(Arc::clone(store), wake, stop.clone()).instrument(user)),
             ));
         }
         Self { tasks }
@@ -424,6 +433,7 @@ pub async fn top_up_key_packages(agent: &mut Agent, target: u32) {
     if let Err(error) = agent.refresh_key_packages().await {
         tracing::warn!(
             name: "agent_key_packages_unknown",
+            user = %agent.user(),
             error = &error as &dyn std::error::Error,
             "which KeyPackages were handed out could not be read"
         );
@@ -436,11 +446,13 @@ pub async fn top_up_key_packages(agent: &mut Agent, target: u32) {
     match agent.publish_key_packages(wanted).await {
         Ok(()) => tracing::info!(
             name: "agent_key_packages_published",
+            user = %agent.user(),
             count = wanted,
             "KeyPackages published"
         ),
         Err(error) => tracing::warn!(
             name: "agent_key_packages_failed",
+            user = %agent.user(),
             error = &error as &dyn std::error::Error,
             "publishing KeyPackages failed"
         ),
@@ -510,6 +522,7 @@ impl Store {
                     if let Err(error) = self.agent.lock().await.apply_key_package_list(list).await {
                         tracing::warn!(
                             name: "agent_key_packages_unknown",
+                            user = %self.user(),
                             error = &error as &dyn std::error::Error,
                             "which KeyPackages were handed out could not be recorded"
                         );
@@ -519,6 +532,7 @@ impl Store {
                     provider.mark_changed(Notice::KeyPackage);
                     tracing::warn!(
                         name: "agent_key_packages_unknown",
+                        user = %self.user(),
                         error = &error as &dyn std::error::Error,
                         "which KeyPackages were handed out could not be read"
                     );
@@ -533,6 +547,7 @@ impl Store {
         if let Err(error) = failure {
             tracing::warn!(
                 name: "agent_key_packages_failed",
+                user = %self.user(),
                 error = &error as &dyn std::error::Error,
                 "publishing KeyPackages failed"
             );
@@ -562,6 +577,7 @@ impl Store {
             Err(error) => {
                 tracing::warn!(
                     name: "agent_key_packages_renewal_failed",
+                    user = %self.user(),
                     error = &error as &dyn std::error::Error,
                     "KeyPackages near their expiry could not be renewed"
                 );
@@ -585,6 +601,7 @@ impl Store {
             if let Err(error) = recorded {
                 tracing::warn!(
                     name: "agent_key_packages_renewal_failed",
+                    user = %self.user(),
                     error = &error as &dyn std::error::Error,
                     "KeyPackages near their expiry could not be renewed"
                 );
@@ -595,6 +612,7 @@ impl Store {
         if retired > 0 {
             tracing::info!(
                 name: "agent_key_packages_retired",
+                user = %self.user(),
                 count = retired,
                 "KeyPackages near their expiry destroyed, to be replaced"
             );
@@ -618,11 +636,13 @@ impl Store {
             Ok(0) => {}
             Ok(count) => tracing::info!(
                 name: "agent_key_packages_expired",
+                user = %self.user(),
                 count,
                 "private keys of expired KeyPackages deleted"
             ),
             Err(error) => tracing::warn!(
                 name: "agent_key_packages_expiry_failed",
+                user = %self.user(),
                 error = &error as &dyn std::error::Error,
                 "deleting the private keys of expired KeyPackages failed"
             ),
@@ -674,6 +694,7 @@ impl Store {
         if published > 0 {
             tracing::info!(
                 name: "agent_key_packages_published",
+                user = %self.user(),
                 count = published,
                 "KeyPackages published"
             );
@@ -733,9 +754,10 @@ async fn sync_loop(
         let began = crate::sync::now_ms() / 1000;
         let outcome = store.sync().await;
         match &outcome {
-            Ok(report) => log_report(report),
+            Ok(report) => log_report(store.user(), report),
             Err(error) => tracing::warn!(
                 name: "agent_sync_failed",
+                user = %store.user(),
                 error = error as &dyn std::error::Error,
                 "sync with the server failed"
             ),
@@ -834,9 +856,14 @@ async fn follow_stream(store: Arc<Store>, wake: Arc<Notify>, mut stop: watch::Re
     }
 }
 
-fn log_report(report: &SyncReport) {
+fn log_report(user: &str, report: &SyncReport) {
     for room in &report.joined {
-        tracing::info!(name: "agent_room_joined", room_id = %room, "joined a room");
+        tracing::info!(
+            name: "agent_room_joined",
+            user = %user,
+            room_id = %room,
+            "joined a room"
+        );
     }
     for problem in &report.problems {
         // One line per window, however many a sender causes (bead
@@ -846,6 +873,7 @@ fn log_report(report: &SyncReport) {
         if let Some(suppressed) = Refusal::AgentSyncProblem.count() {
             tracing::warn!(
                 name: "agent_sync_problem",
+                user = %user,
                 problem = problem.as_str(),
                 suppressed,
                 "the agent reported a problem"
@@ -892,7 +920,9 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || log_report(report));
+        tracing::subscriber::with_default(subscriber, || {
+            log_report("mimi://a.example/u/alice", report)
+        });
         let bytes = sink
             .0
             .lock()
@@ -906,6 +936,18 @@ mod tests {
             problems,
             ..SyncReport::default()
         }
+    }
+
+    /// Bead mimid-hehk.203: the rate-limited sync-problem event still says
+    /// whose sync it was.
+    #[test]
+    fn a_sync_problem_names_its_user() {
+        let token = "a-live-stream-token-that-must-not-be-logged";
+        let log = text_log(&problems(vec!["a sender's problem".to_owned()]));
+        assert!(log.contains("the agent reported a problem"), "{log}");
+        assert!(log.contains("user="), "{log}");
+        assert!(log.contains("mimi://a.example/u/alice"), "{log}");
+        assert!(!log.contains(token), "{log}");
     }
 
     /// Bead mimid-hehk.158: ten thousand problems in one report, as a

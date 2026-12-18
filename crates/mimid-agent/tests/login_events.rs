@@ -534,6 +534,53 @@ async fn a_network_jmap_login_is_at_info_once_and_a_cached_request_at_trace() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slowed_source_logs_its_failure_count() {
+    let capture = Capture::installed();
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = Config::parse(&config_toml(
+        &server,
+        ALICE,
+        dir.path(),
+        "never",
+        &format!(
+            "[jmap]\nlisten_tls = \"[::]:0\"\n\
+             [tls]\nsource = \"files\"\nnames = [\"localhost\"]\n\
+             [tls.files]\ncert = \"{}\"\nkey = \"{}\"\n",
+            fixture("server.pem").display(),
+            fixture("server.key").display()
+        ),
+    ))
+    .unwrap();
+    let alice = Running::start(&config).await;
+    let port = alice.https.unwrap().port();
+    let url = format!("https://localhost:{port}/.well-known/jmap");
+    // An IPv4-mapped IPv6 source is not loopback to Rust, so the
+    // network threshold applies (five failures); a unique source keeps
+    // this test's count independent of every other test's.
+    let client = mapped_client(port, 250);
+    let wrong = "slowed-source-250-wrong-credential";
+    for _ in 0..6 {
+        assert_eq!(get_bearer(&client, &url, wrong).await, 401);
+    }
+    let events = capture.events();
+    let event = events
+        .iter()
+        .find(|event| {
+            event["event"] == "agent_login_slowed"
+                && event["fields"]["peer"]
+                    .as_str()
+                    .is_some_and(|peer| peer.contains("127.0.0.250"))
+        })
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert_eq!(event["level"], "WARN");
+    assert_eq!(event["fields"]["failures"], 6, "{event}");
+    let rendered = serde_json::to_string(&events).unwrap();
+    assert!(!rendered.contains(wrong), "{rendered}");
+    alice.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn operator_calls_are_logged_and_an_irc_login_refused_at_attach_is_a_failure() {
     let capture = Capture::installed();
     let dir = tempfile::tempdir().unwrap();

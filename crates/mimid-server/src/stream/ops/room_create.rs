@@ -61,8 +61,19 @@ fn invalid(why: &str) -> OpError {
     OpError::invalid_arguments(why)
 }
 
-fn server_fail(error: &(dyn std::error::Error + 'static)) -> OpError {
-    tracing::error!(name: "room_create_failed", error, "Room/create failed");
+fn server_fail(
+    caller: &Account,
+    room_id: &str,
+    error: &(dyn std::error::Error + 'static),
+) -> OpError {
+    tracing::error!(
+        name: "room_create_failed",
+        account_id = caller.account_id(),
+        user = %caller.user().as_str(),
+        room_id = %room_id,
+        error,
+        "Room/create failed"
+    );
     OpError::server_fail("internal error")
 }
 
@@ -115,7 +126,8 @@ pub(crate) async fn create_core(
 
     // The group as the hub will see it; the hub repeats the MLS checks.
     let room_id = {
-        let mls_store = mimi_mls::Store::open_in_memory().map_err(|e| server_fail(&e))?;
+        let mls_store = mimi_mls::Store::open_in_memory()
+            .map_err(|e| server_fail(caller, &requested_room_id, &e))?;
         let mut observer = Observer::from_group_info(&mls_store, &group_info, Some(&ratchet_tree))
             .map_err(|e| {
                 invalid(&format!(
@@ -151,7 +163,7 @@ pub(crate) async fn create_core(
         let clients = store
             .clients_of_user(user)
             .await
-            .map_err(|e| server_fail(&e))?;
+            .map_err(|e| server_fail(caller, &requested_room_id, &e))?;
         if !clients.contains(&client) {
             return Err(invalid(
                 "the leaf's signature key is not bound to this account",
@@ -230,30 +242,36 @@ pub(crate) async fn create_core(
                 crate::stream::error_chain(&error)
             )));
         }
-        Err(error) => return Err(server_fail(&error)),
+        Err(error) => return Err(server_fail(caller, &room_id, &error)),
     }
 
     // The creator's Chat, bound from now (binary-live-stream.md §8.1).
     let since = store
         .follower_next_seq()
         .await
-        .map_err(|e| server_fail(&e))?;
+        .map_err(|e| server_fail(caller, &room_id, &e))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     store
         .add_follower_member(&room_id, hub.domain(), user, since, now)
         .await
-        .map_err(|e| server_fail(&e))?;
+        .map_err(|e| server_fail(caller, &room_id, &e))?;
     let (_, chats) = store
         .projection_chats(user)
         .await
-        .map_err(|e| server_fail(&e))?;
+        .map_err(|e| server_fail(caller, &room_id, &e))?;
     let chat_id = chats
         .into_iter()
         .find(|chat| chat.room_id == room_id)
         .map(|chat| chat.chat_id)
-        .ok_or_else(|| server_fail(&crate::store::StoreError::Corrupt("no Chat after binding")))?;
+        .ok_or_else(|| {
+            server_fail(
+                caller,
+                &room_id,
+                &crate::store::StoreError::Corrupt("no Chat after binding"),
+            )
+        })?;
     bus.publish(Change::Membership {
         room_id: room_id.clone(),
         user_uri: user.to_owned(),

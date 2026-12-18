@@ -1806,7 +1806,7 @@ impl Agent {
         for group_id in stored.into_iter().filter(|id| !named.contains(id)) {
             match Member::load(&self.identity, &group_id) {
                 Ok(member) => {
-                    forget_group(&self.identity, member);
+                    forget_group(&self.identity, member, &self.me, None);
                     deleted += 1;
                 }
                 Err(error) => tracing::warn!(
@@ -2805,6 +2805,8 @@ impl Agent {
                 }
                 tracing::warn!(
                     name: "did_webvh_scid_changed",
+                    room_id = %room,
+                    user = %user,
                     leaf = leaf.leaf,
                     "a contact's leaf presents another SCID than the pinned one"
                 );
@@ -3744,7 +3746,7 @@ impl Agent {
             // (decision mimid-1wgh.349), so its group is of no use.
             Err(e) if e.request_outcome() != RequestOutcome::Unknown => {
                 self.transaction(|agent| {
-                    forget_group(&agent.identity, member);
+                    forget_group(&agent.identity, member, &agent.me, Some(&room));
                     agent.state.creating.remove(&room);
                     Ok(())
                 })
@@ -4262,7 +4264,7 @@ impl Agent {
             && !self.members.values().any(|m| m.group_id() == group_id)
             && let Ok(stale) = Member::load(&self.identity, &group_id)
         {
-            forget_group(&self.identity, stale);
+            forget_group(&self.identity, stale, &self.me, None);
         }
         let timed = crate::latency::MLS_WELCOME.start();
         let member = Member::join_welcome(&self.identity, &welcome, tree.as_deref())
@@ -4317,7 +4319,7 @@ impl Agent {
             // (bead mimid-hehk.284); those under `room` are not, `room`
             // being one the forged Welcome only claims.
             let keys = held_keys(member.group_id());
-            forget_group(&self.identity, member);
+            forget_group(&self.identity, member, &self.me, Some(&room));
             self.state.drop_held(&keys);
             self.deliver(vec![Event::Problem {
                 room: None,
@@ -5382,7 +5384,7 @@ impl Agent {
             .transaction(|agent| {
                 // A rollback reads the groups again, the old one included.
                 if rejoin && let Some(old) = agent.members.remove(room) {
-                    forget_group(&agent.identity, old);
+                    forget_group(&agent.identity, old, &agent.me, Some(room));
                     agent.media_secrets.remove(room);
                 }
                 let joined = Member::join_external_with_leaf_components(
@@ -9457,7 +9459,7 @@ impl Agent {
                     && let Ok(member) = Member::load(&self.identity, &id)
                 {
                     epoch = Some(member.epoch().saturating_sub(1));
-                    forget_group(&self.identity, member);
+                    forget_group(&self.identity, member, &self.me, Some(&entry.room));
                 }
                 // Only a rejoin is of a room this device is in: the other
                 // joins are of a room it has not joined or has left.
@@ -9576,7 +9578,7 @@ impl Agent {
             "the external Commit of a rejoin was refused; the room is out of sync"
         );
         if let Some(member) = self.members.remove(room) {
-            forget_group(&self.identity, member);
+            forget_group(&self.identity, member, &self.me, Some(room));
         }
         self.media_secrets.remove(room);
         self.leaf_cache.remove(room);
@@ -9723,7 +9725,7 @@ impl Agent {
         // The group state is of no more use, and OpenMLS refuses a Welcome
         // back into a group it holds.
         if let Some(member) = self.members.remove(room) {
-            forget_group(&self.identity, member);
+            forget_group(&self.identity, member, &self.me, Some(room));
         }
         self.media_secrets.remove(room);
         self.leaf_cache.remove(room);
@@ -9987,6 +9989,8 @@ impl Agent {
                 (Err((error, true)), _) => {
                     tracing::info!(
                         name: "agent_tree_fetch_deferred",
+                        user = %self.me,
+                        room_id = chat_room.as_deref(),
                         error = &error as &dyn std::error::Error,
                         "the ratchet tree of a Welcome could not be fetched; trying again later"
                     );
@@ -9995,6 +9999,8 @@ impl Agent {
                 (Err((error, false)), _) => {
                     tracing::warn!(
                         name: "agent_tree_fetch_failed",
+                        user = %self.me,
+                        room_id = chat_room.as_deref(),
                         error = &error as &dyn std::error::Error,
                         "the ratchet tree of a Welcome could not be fetched; the Welcome is dropped"
                     );
@@ -10313,6 +10319,8 @@ impl Agent {
             gap.to = gap.to.max(accepted_at);
             tracing::info!(
                 name: "room_gap_found",
+                user = %self.me,
+                room_id = %room,
                 epoch = message.epoch(),
                 "a message for a later epoch than the group's: Commits were missed"
             );
@@ -10767,6 +10775,8 @@ fn removed_events(room: &str, users: Vec<String>, epoch: u64) -> Vec<Event> {
         .map(|user| {
             tracing::info!(
                 name: "member_removed_without_app_data_update",
+                room_id = %room,
+                user = %user,
                 epoch,
                 "a client lacking AppDataUpdate was removed by a did_webvh record update"
             );
@@ -10963,10 +10973,14 @@ fn participant_list(creator: &str, role_index: u32) -> Result<Vec<u8>, AgentErro
 /// Deletes `member`'s group state from the MLS store
 /// ([`Member::delete`]); a failure is logged, and leaves a later join of
 /// the same group to fail.
-fn forget_group(identity: &Identity, member: Member) {
+fn forget_group(identity: &Identity, member: Member, user: &str, room_id: Option<&str>) {
+    let group_id = hex::encode(member.group_id());
     if let Err(error) = member.delete(identity) {
         tracing::warn!(
             name: "group_state_not_deleted",
+            user = %user,
+            room_id,
+            group_id = %group_id,
             error = &error as &dyn std::error::Error,
             "the state of a group no longer used cannot be deleted"
         );
@@ -11823,6 +11837,57 @@ mod tests {
             assert!(printed.contains(field), "{field} is missing: {printed}");
         }
         assert!(printed.contains("mimi.example"), "{printed}");
+    }
+
+    /// Bead mimid-hehk.203: a group-state deletion failure names the agent's
+    /// user, the room when there is one, and the group.
+    #[test]
+    fn a_group_state_deletion_failure_names_its_context() {
+        let user = "mimi://a.example/u/alice";
+        let room = "mimi://a.example/r/one";
+        let member = Member::create(
+            &Identity::generate(b"alice", mimi_mls::Store::open_in_memory().unwrap()).unwrap(),
+            b"group",
+            &[],
+            &[],
+        )
+        .unwrap();
+        // A different identity's store has no such group, so the delete
+        // fails.
+        let other =
+            Identity::generate(b"alice", mimi_mls::Store::open_in_memory().unwrap()).unwrap();
+        let token = "a-live-stream-token-that-must-not-be-logged";
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            forget_group(&other, member, user, Some(room));
+        });
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        let line = &captured[0];
+        assert_eq!(line["event"], "group_state_not_deleted");
+        assert_eq!(line["fields"]["user"], user);
+        assert_eq!(line["fields"]["room_id"], room);
+        assert!(line["fields"]["group_id"].is_string(), "{line}");
+        let rendered = serde_json::to_string(&captured).unwrap();
+        assert!(!rendered.contains(token), "{rendered}");
+    }
+
+    /// Bead mimid-hehk.203: the event for a removed member names the room
+    /// and the user whose client lacked AppDataUpdate.
+    #[test]
+    fn a_removed_member_event_names_its_room_and_user() {
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            let events = removed_events(
+                "mimi://a.example/r/one",
+                vec!["mimi://b.example/u/bob".to_owned()],
+                7,
+            );
+            assert_eq!(events.len(), 1);
+        });
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        let line = &captured[0];
+        assert_eq!(line["event"], "member_removed_without_app_data_update");
+        assert_eq!(line["fields"]["room_id"], "mimi://a.example/r/one");
+        assert_eq!(line["fields"]["user"], "mimi://b.example/u/bob");
+        assert_eq!(line["fields"]["epoch"], 7);
     }
 
     /// Regression test for bead mimid-hehk.90: the hub's acceptance of a

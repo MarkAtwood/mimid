@@ -36,8 +36,14 @@ pub(crate) struct ClientEntry {
     pub(crate) signature_key: Vec<u8>,
 }
 
-fn server_fail(error: &(dyn std::error::Error + 'static)) -> OpError {
-    tracing::error!(name: "client_op_failed", error, "Client operation failed");
+fn server_fail(caller: &Account, error: &(dyn std::error::Error + 'static)) -> OpError {
+    tracing::error!(
+        name: "client_op_failed",
+        account_id = caller.account_id(),
+        user = %caller.user().as_str(),
+        error,
+        "Client operation failed"
+    );
     OpError::server_fail("internal error")
 }
 
@@ -69,11 +75,11 @@ pub(crate) async fn list(
 ) -> Result<(String, Vec<ClientEntry>), OpError> {
     let state = client_state(store, caller)
         .await
-        .map_err(|e| server_fail(&e))?;
+        .map_err(|e| server_fail(caller, &e))?;
     let rows = key_packages
         .clients(caller.user())
         .await
-        .map_err(|e| server_fail(&e))?;
+        .map_err(|e| server_fail(caller, &e))?;
     let entries = rows
         .into_iter()
         .map(|row| ClientEntry {
@@ -101,5 +107,5 @@ pub(crate) async fn destroy_one(
     key_packages
         .unbind_client(caller.user(), &key_packages.client_uri_of_record(id))
         .await
-        .map_err(|e| server_fail(&e))
+        .map_err(|e| server_fail(caller, &e))
 }

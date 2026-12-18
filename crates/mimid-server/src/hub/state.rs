@@ -258,7 +258,7 @@ pub(super) fn open_base_policy() -> BaseRoomPolicy {
 /// credential identities, which are their user URIs (decision
 /// mimid-1wgh.6.1). A member whose identity names no domain is logged and
 /// left out.
-pub(super) fn member_domains(observer: &Observer) -> BTreeSet<String> {
+pub(super) fn member_domains(observer: &Observer, room_id: &str) -> BTreeSet<String> {
     let mut domains = BTreeSet::new();
     for (leaf_index, identity) in observer.members() {
         match identity_domain(&identity) {
@@ -268,6 +268,8 @@ pub(super) fn member_domains(observer: &Observer) -> BTreeSet<String> {
             None => {
                 tracing::warn!(
                     name: "member_domain_missing",
+                    room_id = %room_id,
+                    user = %String::from_utf8_lossy(&identity),
                     leaf_index,
                     "member identity names no domain; not delivered"
                 )

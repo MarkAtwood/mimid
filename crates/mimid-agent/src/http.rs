@@ -1674,6 +1674,7 @@ async fn login_failed(
             name: "agent_login_slowed",
             front_end,
             peer = %peer,
+            failures = failure.failures,
             "failed logins from this source are now answered slowly"
         );
     }

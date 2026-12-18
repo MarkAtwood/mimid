@@ -1437,8 +1437,14 @@ impl Link {
         {
             tracing::info!(
                 name: "agent_provider_hello_changed",
+                user = %current.user_uri,
                 hub_sender = hello.hub_sender != current.hub_sender,
                 room_id_prefix = hello.room_id_prefix != current.room_id_prefix,
+                credential_types = hello.credential_types != current.credential_types,
+                stores_assets = hello.stores_assets != current.stores_assets,
+                asset_lifetime = hello.asset_lifetime != current.asset_lifetime,
+                fetches_assets = hello.fetches_assets != current.fetches_assets,
+                accepted_rooms = hello.accepted_rooms != current.accepted_rooms,
                 "the provider's hello differs from the one before; the new one is used"
             );
         }
@@ -2914,6 +2920,54 @@ pub(crate) mod tests {
         assert!(stream.reached());
         assert_eq!(stream.hello(), provider_hello(None));
         stream.close().await;
+    }
+
+    /// Bead mimid-hehk.203: every member of a changed ProviderHello that
+    /// can trigger the event is reported, with the user, and no token.
+    #[test]
+    fn a_changed_provider_hello_reports_every_changed_member() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let token = "provider-token-that-must-not-be-logged";
+        let stream = Stream::offline(
+            "http://127.0.0.1:1",
+            token,
+            provider_hello(None),
+            &ServerTls::new(&[]).unwrap(),
+        )
+        .unwrap();
+        let mut next = provider_hello(None);
+        next.hub_sender[1] = 9;
+        next.room_id_prefix = "mimi://a.example/other/".to_owned();
+        next.credential_types = Some(vec![2]);
+        next.stores_assets = true;
+        next.asset_lifetime = Some(60);
+        next.fetches_assets = false;
+        next.accepted_rooms = true;
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            stream.link.adopt(next).unwrap();
+        });
+        let event = captured
+            .iter()
+            .find(|line| line["event"] == "agent_provider_hello_changed")
+            .unwrap_or_else(|| panic!("{captured:?}"));
+        assert_eq!(event["fields"]["user"], "mimi://a.example/u/alice");
+        for field in [
+            "hub_sender",
+            "room_id_prefix",
+            "credential_types",
+            "stores_assets",
+            "asset_lifetime",
+            "fetches_assets",
+            "accepted_rooms",
+        ] {
+            assert_eq!(event["fields"][field], true, "{field}: {event}");
+        }
+        let rendered = serde_json::to_string(&captured).unwrap();
+        assert!(!rendered.contains(token), "{rendered}");
     }
 
     /// docs/design/purple-mimi.md §7.2 at an offline start: the saved

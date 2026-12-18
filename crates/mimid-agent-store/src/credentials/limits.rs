@@ -206,6 +206,9 @@ pub struct Failure {
     /// Whether this is the source's first failure in the window: log it
     /// at INFO, later ones at DEBUG.
     pub first: bool,
+    /// How many failures from this source are in the window, including
+    /// this one (docs/design/frontend-auth.md §7.2's "failures counted").
+    pub failures: u32,
     /// Whether the source starts being slowed with this failure: log a
     /// WARN.
     pub slowing_starts: bool,
@@ -417,6 +420,7 @@ impl Limiter {
         Failure {
             delay: delay(over).max(delay(over_by_name)),
             first: count_by_source == 1,
+            failures: count_by_source,
             slowing_starts: over == 1,
             name_slowing_starts: over_by_name == 1,
         }

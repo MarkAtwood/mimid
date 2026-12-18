@@ -482,6 +482,8 @@ async fn hello<S: AsyncRead + AsyncWrite + Unpin>(
         Err(error) => {
             tracing::error!(
                 name: "live_stream_client_count_failed",
+                account_id = account.account_id(),
+                user = %account.user().as_str(),
                 error = &error as &dyn std::error::Error,
                 "live stream: counting the account's clients failed"
             );
@@ -819,6 +821,9 @@ impl Connection {
                 Err(error) => {
                     tracing::warn!(
                         name: "live_stream_chat_lookup_failed",
+                        account_id = self.account.account_id(),
+                        user = %self.account.user().as_str(),
+                        room_id = %room_id,
                         error = &error as &dyn std::error::Error,
                         "live stream: a changed room could not be looked up; following anyway"
                     );
@@ -1033,6 +1038,8 @@ impl Connection {
         let fail = |e: &(dyn std::error::Error + 'static)| {
             tracing::error!(
                 name: "live_stream_replay_failed",
+                account_id = self.account.account_id(),
+                user = %self.account.user().as_str(),
                 error = e,
                 "live stream: the replay could not be read"
             );
@@ -1108,6 +1115,8 @@ impl Connection {
             Err(error) => {
                 tracing::error!(
                     name: "live_stream_state_failed",
+                    account_id = self.account.account_id(),
+                    user = %self.account.user().as_str(),
                     error = &error as &dyn std::error::Error,
                     "live stream: the account's states could not be read"
                 );
@@ -1138,6 +1147,8 @@ impl Connection {
             Err(error) => {
                 tracing::error!(
                     name: "live_stream_changes_failed",
+                    account_id = self.account.account_id(),
+                    user = %self.account.user().as_str(),
                     error = &error as &dyn std::error::Error,
                     "live stream: the Message changes could not be read"
                 );
@@ -1151,6 +1162,8 @@ impl Connection {
                 Err(error) => {
                     tracing::error!(
                         name: "live_stream_changes_failed",
+                        account_id = self.account.account_id(),
+                        user = %self.account.user().as_str(),
                         error = &error as &dyn std::error::Error,
                         "live stream: the new Messages could not be read"
                     );
@@ -1246,9 +1259,16 @@ fn not_found(detail: &str) -> ErrorMessage {
     }
 }
 
-fn server_fail(error: &(dyn std::error::Error + 'static)) -> ErrorMessage {
+fn server_fail(
+    error: &(dyn std::error::Error + 'static),
+    account: &Account,
+    operation: &'static str,
+) -> ErrorMessage {
     tracing::error!(
         name: "live_stream_request_failed",
+        account_id = account.account_id(),
+        user = %account.user().as_str(),
+        operation,
         error,
         "live stream request failed"
     );
@@ -1284,6 +1304,7 @@ fn consent_entry(record: &crate::store::ConsentRecord) -> ConsentEntry {
 async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult, ErrorMessage> {
     let inner = &state.0;
     let (store, follower) = (&inner.store, &*inner.follower);
+    let operation = op.kind().name();
     Ok(match op {
         Op::Send {
             room,
@@ -1309,7 +1330,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
                     frank: frank
                         .map(|f| f.tls_serialize_detached())
                         .transpose()
-                        .map_err(|e| server_fail(&e))?,
+                        .map_err(|e| server_fail(&e, account, operation))?,
                     message_ids: Some(sent.message_ids),
                 },
                 SubmitResult::NotAllowed => return Err(ErrorMessage::new(None, code::NOT_ALLOWED)),
@@ -1349,7 +1370,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
                         .iter()
                         .map(Serialize::tls_serialize_detached)
                         .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| server_fail(&e))?;
+                        .map_err(|e| server_fail(&e, account, operation))?;
                     return Err(ErrorMessage {
                         invalid_proposals: Some(refs),
                         ..refused(code::INVALID_PROPOSAL)
@@ -1428,7 +1449,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
             .map_err(op_error)?;
             // A response that does not decode is the server's failure.
             KeyMaterialResponse::tls_deserialize_exact(&response[..])
-                .map_err(|e| server_fail(&e))?;
+                .map_err(|e| server_fail(&e, account, operation))?;
             AckResult::FetchKeyMaterial { response }
         }
         Op::PublishKeyPackage {
@@ -1573,7 +1594,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
                 .projection
                 .chat_entries(account)
                 .await
-                .map_err(|e| server_fail(&e))?;
+                .map_err(|e| server_fail(&e, account, operation))?;
             AckResult::ListChats {
                 state: state_text,
                 chats: chats
@@ -1875,6 +1896,42 @@ mod tests {
                 Some(Ok(_)) => {}
             }
         }
+    }
+
+    /// Bead mimid-hehk.203: a failed request names the account and the
+    /// operation at the default level, and not the bearer token.
+    #[test]
+    fn a_request_failure_names_its_account_and_operation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (account, token) = runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let domain = Domain::try_from("a.example".to_owned()).unwrap();
+            let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain)
+                .await
+                .unwrap();
+            let account_id = store.create_account(&domain, ALICE, 1).await.unwrap();
+            let token = store.issue_token(&account_id, 2).await.unwrap();
+            let account = crate::stream::auth::Authenticator::new(store, domain)
+                .authenticate_token(&token.expose_secret())
+                .await
+                .unwrap();
+            (account, token.expose_secret().to_owned())
+        });
+        let error = std::io::Error::other("the request could not be stored");
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            server_fail(&error, &account, "Send");
+        });
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        let line = &captured[0];
+        assert_eq!(line["event"], "live_stream_request_failed");
+        assert_eq!(line["fields"]["account_id"], account.account_id());
+        assert_eq!(line["fields"]["user"], ALICE);
+        assert_eq!(line["fields"]["operation"], "Send");
+        let rendered = serde_json::to_string(&captured).unwrap();
+        assert!(!rendered.contains(&token), "{rendered}");
     }
 
     /// Bead mimid-hehk.3: a change that concerns another account, a

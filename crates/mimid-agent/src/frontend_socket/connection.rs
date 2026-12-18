@@ -649,6 +649,7 @@ async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str, name: O
             name: "agent_login_slowed",
             front_end = peer.transport(),
             peer = %source,
+            failures = failure.failures,
             "failed logins from this source are now answered slowly"
         );
     }

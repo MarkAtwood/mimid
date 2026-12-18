@@ -909,7 +909,7 @@ fn stage_commit(
             );
         }
     };
-    let domains_before = member_domains(&room.observer);
+    let domains_before = member_domains(&room.observer, room_id);
 
     // A Commit sent as a SemiPrivateMessage is read with the hub's own
     // external receiver key and then validated as any other
@@ -1156,7 +1156,7 @@ fn stage_commit(
 
     // Decision mimid-1wgh.6.17.
     let mut destinations = domains_before;
-    destinations.extend(member_domains(&room.observer));
+    destinations.extend(member_domains(&room.observer, room_id));
     destinations.insert(from.as_str().to_owned());
     // Bug mimid-7n7n.35, decision mimid-1wgh.244: after the room's last event.
     let accepted_at = room.stamp(hub.clock.now_ms());
@@ -1515,7 +1515,7 @@ fn stage_proposals(
     .tls_serialize_detached()
     .map_err(HubError::Encode)?;
     // Decision mimid-1wgh.6.17.
-    let mut destinations = member_domains(&room.observer);
+    let mut destinations = member_domains(&room.observer, room_id);
     destinations.insert(from.as_str().to_owned());
     Ok(Outcome::Accept(Box::new(Accepted {
         epoch,

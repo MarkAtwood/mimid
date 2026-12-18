@@ -81,8 +81,15 @@ pub(crate) async fn update_core(
         match key_packages
             .check_external_join(caller.user(), key)
             .await
-            .map_err(|e| server_fail(METHOD, &e))?
-        {
+            .map_err(|e| {
+                server_fail(
+                    METHOD,
+                    caller.user().as_str(),
+                    caller.account_id(),
+                    room_id,
+                    &e,
+                )
+            })? {
             Ok(()) => {}
             Err(ClientBinding::OtherUser) => {
                 return Err(invalid(
@@ -117,16 +124,39 @@ pub(crate) async fn update_core(
     let response = follower
         .relay_update(caller.user(), room_id, request)
         .await
-        .map_err(|error| relay_error(METHOD, error))?;
-    let response = UpdateRoomResponse::tls_deserialize_exact(&response[..])
-        .map_err(|e| server_fail(METHOD, &e))?;
+        .map_err(|error| {
+            relay_error(
+                METHOD,
+                caller.user().as_str(),
+                caller.account_id(),
+                room_id,
+                error,
+            )
+        })?;
+    let response = UpdateRoomResponse::tls_deserialize_exact(&response[..]).map_err(|e| {
+        server_fail(
+            METHOD,
+            caller.user().as_str(),
+            caller.account_id(),
+            room_id,
+            &e,
+        )
+    })?;
     if let (UpdateResult::Success { .. }, Some(key_packages), Some(key)) =
         (&response.result, follower.key_packages(), joining_key)
     {
         let bound = key_packages
             .bind_external(caller.user(), key)
             .await
-            .map_err(|e| server_fail(METHOD, &e))?;
+            .map_err(|e| {
+                server_fail(
+                    METHOD,
+                    caller.user().as_str(),
+                    caller.account_id(),
+                    room_id,
+                    &e,
+                )
+            })?;
         if !matches!(bound, ClientBinding::Bound | ClientBinding::AlreadyBound) {
             // A race with another binding since the check: the hub has
             // the Commit, so the client is in the room unbound.
@@ -150,7 +180,15 @@ pub(crate) async fn update_core(
         key_packages
             .record_activity(caller.user(), key)
             .await
-            .map_err(|e| server_fail(METHOD, &e))?;
+            .map_err(|e| {
+                server_fail(
+                    METHOD,
+                    caller.user().as_str(),
+                    caller.account_id(),
+                    room_id,
+                    &e,
+                )
+            })?;
     }
     let message_ids = match response.result {
         UpdateResult::Success { .. } => {
@@ -166,7 +204,15 @@ pub(crate) async fn update_core(
             store
                 .projection_accepted_ids(caller.user().as_str(), room_id, &hash)
                 .await
-                .map_err(|e| server_fail(METHOD, &e))?
+                .map_err(|e| {
+                    server_fail(
+                        METHOD,
+                        caller.user().as_str(),
+                        caller.account_id(),
+                        room_id,
+                        &e,
+                    )
+                })?
         }
         _ => Vec::new(),
     };

@@ -36,11 +36,6 @@ use crate::stream::auth::Account;
 use crate::stream::bus::{Change, ChangeBus};
 use crate::stream::{OpError, Refusal};
 
-fn server_fail(error: &(dyn std::error::Error + 'static)) -> OpError {
-    tracing::error!(name: "consent_op_failed", error, "Consent operation failed");
-    OpError::server_fail("internal error")
-}
-
 fn refusal(code: &str, properties: Option<&[&str]>) -> Refusal {
     let refusal = Refusal::new(code);
     match properties {
@@ -112,25 +107,6 @@ fn other_property(as_target: bool) -> &'static str {
     }
 }
 
-/// A delivery failure as a refusal, or an operation error for the
-/// database.
-fn send_error(error: ConsentSendError, as_target: bool) -> Result<Refusal, OpError> {
-    match error {
-        ConsentSendError::Store(error) => Err(server_fail(&error)),
-        ConsentSendError::UnknownUser | ConsentSendError::InvalidUri(_) => Ok(refusal(
-            "invalidProperties",
-            Some(&[other_property(as_target)]),
-        )),
-        error => {
-            tracing::debug!(
-                error = &error as &dyn std::error::Error,
-                "consent entry not delivered"
-            );
-            Ok(Refusal::new("consentNotSent").with_description(error.to_string()))
-        }
-    }
-}
-
 /// The account's Consent records: one create, update or destroy at a
 /// time through [`Cx::create_one`], [`Cx::update_one`] and
 /// [`Cx::destroy_one`], which answer with the record or the refusal.
@@ -141,6 +117,8 @@ pub(crate) struct Cx<'a> {
     bus: &'a ChangeBus,
     /// The account's user, in RFC 3986 normal form.
     owner: String,
+    /// The account's id.
+    account_id: String,
 }
 
 impl<'a> Cx<'a> {
@@ -156,11 +134,43 @@ impl<'a> Cx<'a> {
             follower,
             bus,
             owner: lookup_uri(caller.user().as_str(), "userUri").into_owned(),
+            account_id: caller.account_id().to_owned(),
         }
     }
 }
 
 impl Cx<'_> {
+    /// `serverFail` for an internal failure, logged with this account.
+    fn server_fail(&self, error: &(dyn std::error::Error + 'static)) -> OpError {
+        tracing::error!(
+            name: "consent_op_failed",
+            account_id = self.account_id,
+            user = %self.owner,
+            error,
+            "Consent operation failed"
+        );
+        OpError::server_fail("internal error")
+    }
+
+    /// A delivery failure as a refusal, or an operation error for the
+    /// database.
+    fn send_error(&self, error: ConsentSendError, as_target: bool) -> Result<Refusal, OpError> {
+        match error {
+            ConsentSendError::Store(error) => Err(self.server_fail(&error)),
+            ConsentSendError::UnknownUser | ConsentSendError::InvalidUri(_) => Ok(refusal(
+                "invalidProperties",
+                Some(&[other_property(as_target)]),
+            )),
+            error => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "consent entry not delivered"
+                );
+                Ok(Refusal::new("consentNotSent").with_description(error.to_string()))
+            }
+        }
+    }
+
     /// Tells the account's subscribed connections that its Consent state
     /// moved (§7).
     fn changed(&self) {
@@ -174,7 +184,7 @@ impl Cx<'_> {
             .store
             .consent_state(&self.owner)
             .await
-            .map_err(|e| server_fail(&e))?
+            .map_err(|e| self.server_fail(&e))?
             .to_string())
     }
 
@@ -182,7 +192,7 @@ impl Cx<'_> {
         self.store
             .consent_records(&self.owner)
             .await
-            .map_err(|e| server_fail(&e))
+            .map_err(|e| self.server_fail(&e))
     }
 
     /// Checks a create; returns the scope, `requested` and `decision`, or
@@ -267,14 +277,14 @@ impl Cx<'_> {
             None => ConsentOperation::Request,
         };
         if let Err(error) = self.follower.send_consent(operation, &key).await {
-            return send_error(error, as_target).map(Err);
+            return self.send_error(error, as_target).map(Err);
         }
         let now = now_ms();
         match self
             .store
             .create_consent_record(&self.owner, &key, requested, decision, now)
             .await
-            .map_err(|e| server_fail(&e))?
+            .map_err(|e| self.server_fail(&e))?
         {
             Ok(record) => {
                 self.changed();
@@ -298,7 +308,7 @@ impl Cx<'_> {
             .store
             .consent_record(&self.owner, id)
             .await
-            .map_err(|e| server_fail(&e))?
+            .map_err(|e| self.server_fail(&e))?
         else {
             return Ok(Err(refusal("notFound", None)));
         };
@@ -359,13 +369,13 @@ impl Cx<'_> {
                 .send_consent(operation, &key_of(&record))
                 .await
         {
-            return send_error(error, as_target).map(Err);
+            return self.send_error(error, as_target).map(Err);
         }
         match self
             .store
             .patch_consent_record(&self.owner, id, change, now_ms())
             .await
-            .map_err(|e| server_fail(&e))?
+            .map_err(|e| self.server_fail(&e))?
         {
             Some(_) => {
                 self.changed();
@@ -382,7 +392,7 @@ impl Cx<'_> {
             .store
             .consent_record(&self.owner, id)
             .await
-            .map_err(|e| server_fail(&e))?
+            .map_err(|e| self.server_fail(&e))?
         else {
             return Ok(Err(refusal("notFound", None)));
         };
@@ -393,13 +403,13 @@ impl Cx<'_> {
                 .send_consent(ConsentOperation::Cancel, &key_of(&record))
                 .await
         {
-            return send_error(error, false).map(Err);
+            return self.send_error(error, false).map(Err);
         }
         if self
             .store
             .destroy_consent_record(&self.owner, id, now_ms())
             .await
-            .map_err(|e| server_fail(&e))?
+            .map_err(|e| self.server_fail(&e))?
         {
             self.changed();
             Ok(Ok(()))
