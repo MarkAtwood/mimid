@@ -1,0 +1,43 @@
+[package]
+name = "mimid-loadtest"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A repeatable offline load test against a real multi-user mimid-agent
+# and a real hub (bead mimid-q13m). Not part of the mimid workspace: it
+# has its own lockfile, and AGENTS.md's path-dependency check loop builds
+# it with --all-targets --locked. The daemon and the hub run in this
+# process, as in crates/mimid-agent/tests, over loopback only.
+[workspace]
+
+[dependencies]
+mimid-agent = { path = "../../crates/mimid-agent" }
+mimid-telemetry = { path = "../../crates/mimid-telemetry" }
+# gate-metrics: the load test's writer-wait and turn-hold timings
+# (crates/mimid-agent-core/src/write_gate.rs). Never enabled by a build
+# that ships.
+mimid-agent-core = { path = "../../crates/mimid-agent-core", features = ["gate-metrics"] }
+mimid-agent-store = { path = "../../crates/mimid-agent-store" }
+mimid-server = { path = "../../crates/mimid-server" }
+anyhow = "1.0.104"
+axum = "0.8.9"
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+serde_json = "=1.0.157"
+sha2 = "=0.11.1"
+tokio = { version = "1.53.3", features = ["full"] }
+
+# Copied from the mimid workspace root so the openmls fork resolves the
+# same. Keep in step with the root Cargo.toml [patch] section when its
+# pins move.
+[patch.crates-io]
+openmls = { git = "https://github.com/MarkAtwood/openmls", rev = "75db94d024f495bc3b22668dae49b90c8862a9d5" }
+openmls_traits = { git = "https://github.com/MarkAtwood/openmls", rev = "75db94d024f495bc3b22668dae49b90c8862a9d5" }
+openmls_rust_crypto = { git = "https://github.com/MarkAtwood/openmls", rev = "75db94d024f495bc3b22668dae49b90c8862a9d5" }
+openmls_basic_credential = { git = "https://github.com/MarkAtwood/openmls", rev = "75db94d024f495bc3b22668dae49b90c8862a9d5" }
+openmls_sqlite_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "75db94d024f495bc3b22668dae49b90c8862a9d5" }
+openmls_memory_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "75db94d024f495bc3b22668dae49b90c8862a9d5" }
+openmls_serialization_helpers = { git = "https://github.com/MarkAtwood/openmls", rev = "75db94d024f495bc3b22668dae49b90c8862a9d5" }
+
+[profile.release]
+debug = false

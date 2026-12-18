@@ -331,7 +331,8 @@ thousands).
 
 One SQLite file has one writer. With WAL, tens of users' syncs, sends
 and top-ups queue on it, in the order they came, at the write gate
-(§5.1); it is the first thing to measure if N grows (bead mimid-q13m).
+(§5.1). §5.2 has the first measurements of how far that goes (bead
+mimid-q13m).
 
 The IRC front end gives each connection the `Store` view of its user;
 its nicks and channel names (in `ext["irc"]`) are per user with the
@@ -588,8 +589,153 @@ it go.
   spawned future cannot do (`Turn` is not `Send`) but `block_on`'s
   future or a `LocalSet` task could, would hold every writer behind it.
   The gate is per process. The store's round save is not split, so a
-  large round holds the turn for its whole write. Measuring it under
-  load is bead mimid-q13m.
+  large round holds the turn for its whole write. §5.2 measures it
+  under load (bead mimid-q13m).
+
+### 5.2 What the load test measured
+
+Bead mimid-q13m, run 2026-12-18 on this checkout (`411bd286`), with the
+tool in `tools/loadtest` (its README says how to repeat a run). The
+machine had 18 logical CPUs and 32 GiB of RAM; state was on the local
+NVMe filesystem. The binary was a release build. One process held the
+real `mimid_agent::Daemon` (every enabled user of its `users` table)
+and the real `mimid-server` stack over loopback, as
+`crates/mimid-agent/tests/common/mod.rs` wires it. The hub used
+`Store::open` (`synchronous = FULL`); the agent used its production
+settings. Latency is from immediately before `Store::send` to the
+recipient's store publishing the message on its change feed: no IRC or
+JMAP transport, no client render, no network hop. Numbers below are
+from the runs of these exact commands; `wall` is the whole run,
+including setup and teardown, not the measured send phase.
+
+```sh
+./tools/loadtest/run.sh one-room --users 10  --group-size 10  --messages 100 --rate 20 --senders 4
+./tools/loadtest/run.sh one-room --users 30  --group-size 30  --messages 200 --rate 30 --senders 8
+./tools/loadtest/run.sh one-room --users 100 --group-size 100 --messages 100 --rate 20 --senders 8
+./tools/loadtest/run.sh one-room --users 100 --group-size 30  --messages 100 --rate 20 --senders 8
+./tools/loadtest/run.sh one-room --users 300 --group-size 100 --messages 100 --rate 20 --senders 16
+```
+
+**One room, N local users, G in the room.** `wait` is the time to a
+write-gate turn; `hold` is the outermost turn's time, the writer's
+occupancy of the file (the transaction plus the work under the same
+turn). `B/copy` is the agent database's file-plus-WAL growth divided by
+the number of delivered recipient copies; it includes indexes, free
+pages and WAL movement, not just message bodies. Peak RSS is the
+process's high-water mark, setup included. CPU is the process's user
+and system time over the measured phase, hub included.
+
+| N | G | messages | offered R (senders) | achieved msg/s | send-to-visible p50 | p99 | gate wait mean / max | gate hold mean / max | SQLITE_BUSY | B/copy | CPU | peak RSS | wall |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 10 | 10 | 100 | 20 (4) | 18.15 | 40 ms | 78 ms | 3.2 / 23.8 ms | 0.14 / 7.8 ms | 0 | 1,479 | 113% | 107 MiB | 8.2 s |
+| 30 | 30 | 200 | 30 (8) | 9.63 | 224 ms | 401 ms | 23.8 / 117.9 ms | 0.27 / 19.5 ms | 0 | 1,436 | 150% | 265 MiB | 26.4 s |
+| 100 | 30 | 100 | 20 (8) | 10.24 | 200 ms | 320 ms | 23.1 / 79.5 ms | 0.16 / 38.1 ms | 0 | 1,432 | 156% | 330 MiB | 23.9 s |
+| 100 | 100 | 100 | 20 (8) | 2.46 | 962 ms | 1.75 s | 101.3 / 460.0 ms | 0.36 / 90.3 ms | 0 | 1,434 | 141% | 797 MiB | 123.5 s |
+| 300 | 100 | 100 | 20 (16) | 1.63 | 1.36 s | 3.04 s | 163.1 / 868.5 ms | 0.29 / 486.5 ms | 0 | 1,472 | 120% | 821 MiB | 647.8 s |
+
+The process's `/proc/self/io` `write_bytes` over the same measured
+phases, which include the hub as well as every local agent, were
+0.109 GB (N=10), 0.666 GB (N=30, G=30), 0.328 GB (N=100, G=30),
+1.389 GB (N=100, G=100) and 1.670 GB (N=300, G=100). These are bytes
+the process handed to the block layer, so they include WAL rewrites
+and the hub's `synchronous = FULL` commits; they are not the
+message-payload cost.
+
+The last row is 300 local users with 100 in the room, not a
+300-member room. A 300-member room was not run: the 100-member room at
+300 users already spent 648 s in setup, joins and the measured phase
+(61.3 s of the last figure is the send phase itself). The N=100 row
+with G=30 is the group-size comparison: at the same 100 local users,
+the smaller room achieved 10.24 msg/s against 2.46, and p50 200 ms
+against 962 ms. At a fixed room size of 100, going from 100 to 300
+local users still raised p50 (0.96 s to 1.36 s), so local users
+outside the room are not free either: the room's membership drives
+the per-copy work, while the daemon's other users add to the shared
+writer's queue.
+
+**Mixed rooms.** 30 local users in three rooms of ten (disjoint):
+`mixed-rooms --users 30 --rooms 3 --room-size 10 --messages 200
+--rate 30 --senders 4`. All 200 sends succeeded, 25.70 msg/s, 1,800
+recipient deliveries, p50 51 ms, p99 139 ms (max 179 ms); gate wait
+mean 6.0 ms, max 41.6 ms, hold max 16.6 ms, 0 SQLITE_BUSY; 1,381 B per
+delivered copy, CPU 162%, peak RSS 162 MiB, wall 14.2 s. Three rooms
+of ten cost less than one room of thirty at the same 30 users, which
+is what the per-message per-local-member cost predicts.
+
+**Commit storm.** `commit-storm --users 30 --group-size 30 --commits
+30 --storm-users 10`: three rounds of ten concurrent self-updates,
+then ten leaves and ten re-joins, 50 operations. 27 returned an error;
+the recorded errors are `WrongEpoch` from updates built at the same
+epoch, which is the expected result when the hub takes one Commit per
+epoch. Operation p50 109 ms, p99 380 ms; gate wait mean 20.8 ms, max
+124.5 ms, hold mean 0.66 ms, max 81.1 ms, 0 SQLITE_BUSY; CPU 88%, peak
+RSS 170 MiB, wall 14.4 s. The final wait found every member active in
+the room again.
+
+**Cold start.** A separate load-generator agent sends the backlog to
+the shared room while the N-user daemon is stopped; the time starts
+before `Daemon::start` and ends when every user's store has the last
+backlog message. `from serve` starts once the restarted daemon's
+observers are ready, which is after `Daemon::start` returned and its
+`serve` task had been spawned.
+
+| N | backlog per user | `Daemon::start` | all caught up | from serve | gate wait mean / max | SQLITE_BUSY | wall |
+|---|---|---|---|---|---|---|---|
+| 10 | 100 | 54 ms | 624 ms | 570 ms | 3.9 / 54.4 ms | 0 | 9.9 s |
+| 30 | 200 | 144 ms | 3.13 s | 2.99 s | 12.6 / 123.6 ms | 0 | 22.2 s |
+
+Agent file+WAL growth over the same cold starts was 6.82 MB (6,824 B
+per backlog copy) at N=10 and 16.85 MB (2,809 B per copy) at N=30.
+Those figures also include the users' first KeyPackages and OpenMLS
+state, so they are not a per-message cost like the one-room B/copy
+column.
+
+**One user's catch-up while others send.** Only user 0 is in the
+load generator's backlog room, so only user 0 has the large backlog;
+every other user sends in the shared room from the same serve start.
+`catch-up --users N --backlog B --messages 100 --rate 20`.
+
+| N | target backlog | senders | target all caught up | other-user deliveries before target finished | others' p50 / p99 during catch-up | achieved msg/s | gate wait mean / max | gate hold max | SQLITE_BUSY |
+|---|---|---|---|---|---|---|---|---|---|
+| 10 | 200 | 4 | 185 ms | 24 | 54 / 113 ms | 18.31 | 3.7 / 29.5 ms | 13.7 ms | 0 |
+| 30 | 500 | 8 | 621 ms | 113 | 238 / 329 ms | 7.68 | 24.3 / 176.1 ms | 143.3 ms | 0 |
+
+The target catches up quickly in these runs, so the "during" column
+is a small prefix of the 100 other-user sends. Over the whole phase
+the other users' p50/p99 were 46.5/115.9 ms at N=10 and 241.6/412.9 ms
+at N=30. The write gate does its job (no SQLITE_BUSY in any run); it
+does not make one file's writers parallel.
+
+**OpenMLS state per local member.** Group-scoped blobs (`LENGTH` of
+`group_data`, epoch key pairs, own leaf nodes, proposals and VC
+tables; key packages and signature keys are user-scoped and excluded)
+were about 6.9 KB per user's self room. A shared room's group state
+per local member grew with the room: median 30 KB at 10 members
+(28.8-30.8 KB), 73.5 KB at 30 (71.0-75.7 KB), 217.7 KB at 100
+(212.3-217.8 KB); at 300 local users with 100 in the room it was
+221.1 KB. The mixed rooms' 10-member groups were 30.1 KB median. These
+are logical blob bytes, not SQLite pages.
+
+**What bites first, and the follow-ups.** The gate's wait grows with
+N and room size even though SQLite never reports busy: one file, one
+writer. The one-room runs show the throughput ceiling, and the
+un-split store round save is the largest transaction left to bound
+(the catch-up runs measure it directly). The follow-ups, in the order
+the bead asked, are mimid-vc8m.14 (bound the catch-up transaction),
+.15 (stagger startup), .16 (shard users across database files). They
+are measurements to act on, not changes already made.
+
+**Run-to-run variation.** This is one machine with other work on it,
+and the numbers are from one recorded run per row, not a benchmark
+with confidence intervals. An earlier catch-up run while another
+workspace test suite was active showed multi-second waits; the later
+reruns in the table did not, and a second N=30 rerun gave a 621 ms
+target catch-up after an 877 ms one. Two N=10 rate attempts while
+other builds saturated the machine (offered 5 and 50 msg/s) achieved
+only 0.26 and 0.38 msg/s, with p50 4.9 s and 3.8 s; they are not in
+the table, and there is no clean rate sweep. Treat the rows as
+evidence of where the writer's time goes and of the shape of the
+curve, not as a latency promise.
 
 ## 6. Enrolment
 

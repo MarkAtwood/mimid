@@ -116,6 +116,92 @@ const BUSY_DELAYS_MS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100]
 /// in this process.
 static BUSY_WAITS: AtomicU64 = AtomicU64::new(0);
 
+/// Waits for turns and turns held, for the load test only (bead
+/// mimid-q13m; the `gate-metrics` feature, never enabled by a build that
+/// ships). The counters are the process's, as [`busy_waits`] is: every
+/// database file's gate adds to them. `wait` is the time from asking for
+/// a turn (`WriteGate::turn`, `enter`, `try_enter`) to holding it;
+/// `hold` is the time from holding an outermost turn to letting it go,
+/// which is the writer's occupancy of the file and so the transaction
+/// time to within the code before and after the transaction under the
+/// same turn. A reentrant turn is counted in neither: it is the outer
+/// turn's time already.
+#[cfg(feature = "gate-metrics")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateMetrics {
+    /// Outermost turns awaited, whether they waited or went straight in.
+    pub waits: u64,
+    /// Their total wait.
+    pub wait_ns: u64,
+    /// The longest one wait.
+    pub wait_max_ns: u64,
+    /// Outermost turns held.
+    pub holds: u64,
+    /// Their total hold.
+    pub hold_ns: u64,
+    /// The longest one hold.
+    pub hold_max_ns: u64,
+}
+
+#[cfg(feature = "gate-metrics")]
+static WAITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "gate-metrics")]
+static WAIT_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "gate-metrics")]
+static WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "gate-metrics")]
+static HOLDS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "gate-metrics")]
+static HOLD_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "gate-metrics")]
+static HOLD_MAX_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The waits and holds since the process started, or since the last
+/// [`reset_metrics`] (bead mimid-q13m).
+#[cfg(feature = "gate-metrics")]
+#[must_use]
+pub fn metrics() -> GateMetrics {
+    GateMetrics {
+        waits: WAITS.load(Ordering::Relaxed),
+        wait_ns: WAIT_NS.load(Ordering::Relaxed),
+        wait_max_ns: WAIT_MAX_NS.load(Ordering::Relaxed),
+        holds: HOLDS.load(Ordering::Relaxed),
+        hold_ns: HOLD_NS.load(Ordering::Relaxed),
+        hold_max_ns: HOLD_MAX_NS.load(Ordering::Relaxed),
+    }
+}
+
+/// Zeroes [`metrics`], so one phase of a load run reads its own.
+#[cfg(feature = "gate-metrics")]
+pub fn reset_metrics() {
+    for counter in [
+        &WAITS,
+        &WAIT_NS,
+        &WAIT_MAX_NS,
+        &HOLDS,
+        &HOLD_NS,
+        &HOLD_MAX_NS,
+    ] {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "gate-metrics")]
+fn record_wait(waited: Duration) {
+    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    WAITS.fetch_add(1, Ordering::Relaxed);
+    WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+    WAIT_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+}
+
+#[cfg(feature = "gate-metrics")]
+fn record_hold(held: Duration) {
+    let ns = u64::try_from(held.as_nanos()).unwrap_or(u64::MAX);
+    HOLDS.fetch_add(1, Ordering::Relaxed);
+    HOLD_NS.fetch_add(ns, Ordering::Relaxed);
+    HOLD_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+}
+
 /// The busy handler of a watched connection: SQLite's `busy_timeout` of
 /// [`BUSY_TIMEOUT`], counted ([`busy_waits`]).
 fn wait_busy(tries: i32) -> bool {
@@ -344,6 +430,12 @@ impl WriteGate {
         Waiting {
             gate: Arc::clone(self),
             ticket: None,
+            // Set before the wait: a turn taken within one this thread's
+            // task holds is the outer turn's time already.
+            #[cfg(feature = "gate-metrics")]
+            account: !self.held_here(),
+            #[cfg(feature = "gate-metrics")]
+            since: std::time::Instant::now(),
         }
     }
 
@@ -412,7 +504,16 @@ impl WriteGate {
         }
         queue.next += 1;
         queue.holder = Some((holder, 1));
-        Some(Turn::of(self))
+        #[cfg(feature = "gate-metrics")]
+        {
+            // Nothing was held by this thread, and no other writer holds
+            // the turn or waits for it, so this is an outermost turn.
+            Some(Turn::measured(self, Duration::ZERO))
+        }
+        #[cfg(not(feature = "gate-metrics"))]
+        {
+            Some(Turn::of(self))
+        }
     }
 
     /// An `IMMEDIATE` transaction on `connection` under a turn
@@ -549,6 +650,12 @@ pub struct Waiting {
     gate: Arc<WriteGate>,
     /// The ticket taken, until the turn is.
     ticket: Option<u64>,
+    /// Whether this wait is an outermost one, measured when
+    /// `gate-metrics` is on.
+    #[cfg(feature = "gate-metrics")]
+    account: bool,
+    #[cfg(feature = "gate-metrics")]
+    since: std::time::Instant,
 }
 
 impl Future for Waiting {
@@ -580,6 +687,10 @@ impl Future for Waiting {
             queue.wakers.remove(&ticket);
             queue.holder = Some((holder, 1));
             self.ticket = None;
+            #[cfg(feature = "gate-metrics")]
+            if self.account {
+                return Poll::Ready(Turn::measured(&gate, self.since.elapsed()));
+            }
             return Poll::Ready(Turn::of(&gate));
         }
         queue.wakers.insert(ticket, cx.waker().clone());
@@ -626,6 +737,12 @@ impl fmt::Debug for Waiting {
 pub struct Turn {
     gate: Arc<WriteGate>,
     _thread_bound: PhantomData<*const ()>,
+    /// Whether dropping this turn ends an outermost hold, measured when
+    /// `gate-metrics` is on.
+    #[cfg(feature = "gate-metrics")]
+    account: bool,
+    #[cfg(feature = "gate-metrics")]
+    since: std::time::Instant,
 }
 
 impl Turn {
@@ -633,6 +750,22 @@ impl Turn {
         Self {
             gate: Arc::clone(gate),
             _thread_bound: PhantomData,
+            #[cfg(feature = "gate-metrics")]
+            account: false,
+            #[cfg(feature = "gate-metrics")]
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// A turn this writer waited for from outside any turn it held.
+    #[cfg(feature = "gate-metrics")]
+    fn measured(gate: &Arc<WriteGate>, waited: Duration) -> Self {
+        record_wait(waited);
+        Self {
+            gate: Arc::clone(gate),
+            _thread_bound: PhantomData,
+            account: true,
+            since: std::time::Instant::now(),
         }
     }
 
@@ -657,6 +790,10 @@ impl Drop for Turn {
         let next = queue.advance();
         drop(queue);
         self.gate.moved.notify_all();
+        #[cfg(feature = "gate-metrics")]
+        if self.account {
+            record_hold(self.since.elapsed());
+        }
         if let Some(next) = next {
             next.wake();
         }
@@ -766,6 +903,32 @@ mod tests {
         assert_eq!(rows, ["inside", "begun"]);
         assert_eq!(gate.commits(), 2);
         assert!(!gate.held_here());
+    }
+
+    /// The load test's counters (bead mimid-q13m) count an outermost
+    /// turn waited for and held, and leave a reentrant turn inside it.
+    #[cfg(feature = "gate-metrics")]
+    #[test]
+    fn metrics_count_the_wait_and_the_outermost_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, _path) = database(dir.path());
+        let before = metrics();
+        let held = gate.enter();
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || drop(gate.enter()))
+        };
+        gate.until_waiting(1);
+        drop(held);
+        waiter.join().unwrap();
+        let after = metrics();
+        // Other tests of this binary may add to the process's counters
+        // meanwhile: this checks what this test caused, not that no
+        // other writer ran.
+        assert!(after.waits > before.waits, "{before:?} {after:?}");
+        assert!(after.holds > before.holds, "{before:?} {after:?}");
+        assert!(after.wait_ns >= before.wait_ns);
+        assert!(after.hold_ns >= before.hold_ns);
     }
 
     #[test]

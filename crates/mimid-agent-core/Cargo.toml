@@ -56,6 +56,10 @@ zeroize = "1.9.1"
 # acknowledging fail, for the crash tests of the agent and its store
 # (bead mimid-1vul.10). Never enabled by a build that ships.
 fail-points = []
+# Load tests only: the wait for a turn and the time a turn is held, for
+# the whole process, read through write_gate::metrics (bead mimid-q13m).
+# Never enabled by a build that ships.
+gate-metrics = []
 
 [dev-dependencies]
 axum.workspace = true

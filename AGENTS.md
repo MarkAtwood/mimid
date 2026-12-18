@@ -243,7 +243,7 @@ cargo hack check --workspace --feature-powerset --depth 2 --no-dev-deps
 RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc --workspace --no-deps --all-features
 cargo nextest run --workspace --all-features
 cargo test --workspace --all-features --doc
-(for d in tools/interop/{chat,seed,didwebvh-controller,haven/probe,haven/live/driver,haven/latency/alice,haven/room-policy,haven/unicode}; do
+(for d in tools/interop/{chat,seed,didwebvh-controller,haven/probe,haven/live/driver,haven/latency/alice,haven/room-policy,haven/unicode} tools/loadtest; do
   cargo check --locked --manifest-path "$d/Cargo.toml" --all-targets || exit 1
 done)
 ```
