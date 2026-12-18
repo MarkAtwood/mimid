@@ -2680,6 +2680,7 @@ dependencies = [
  "mimi-content",
  "mimi-mls",
  "mimi-room-policy",
+ "mimid-admin",
  "mimid-agent-core",
  "mimid-agent-irc",
  "mimid-agent-jmap",

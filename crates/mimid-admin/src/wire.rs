@@ -290,6 +290,10 @@ pub struct ForgetPeerRequest {
 pub struct AdminResponse {
     body: String,
     answer: Answer,
+    /// The HTTP status, when this came from a transport that has one.
+    /// A test or another transport's `AdminResponse::new` leaves it
+    /// unknown.
+    status: Option<u16>,
 }
 
 impl AdminResponse {
@@ -298,10 +302,31 @@ impl AdminResponse {
     /// [`crate::AdminClient`] does this after strict decoding. A caller
     /// building a response for a test or another transport is
     /// responsible for the two matching; the body may contain a bearer
-    /// token, a private key or key material.
+    /// token, a private key or key material. The status is unknown.
     #[must_use]
     pub fn new(body: String, answer: Answer) -> Self {
-        Self { body, answer }
+        Self {
+            body,
+            answer,
+            status: None,
+        }
+    }
+
+    /// [`new`](Self::new), with the HTTP status `status` the transport
+    /// received.
+    #[must_use]
+    pub fn with_status(body: String, answer: Answer, status: u16) -> Self {
+        Self {
+            body,
+            answer,
+            status: Some(status),
+        }
+    }
+
+    /// The HTTP status, if the transport recorded one.
+    #[must_use]
+    pub const fn status(&self) -> Option<u16> {
+        self.status
     }
 
     /// The answer exactly as the listener sent it.
@@ -326,6 +351,12 @@ impl AdminResponse {
     pub fn into_body(self) -> String {
         self.body
     }
+
+    /// Takes the decoded answer.
+    #[must_use]
+    pub fn into_answer(self) -> Answer {
+        self.answer
+    }
 }
 
 impl std::fmt::Debug for AdminResponse {
@@ -333,6 +364,7 @@ impl std::fmt::Debug for AdminResponse {
         f.debug_struct("AdminResponse")
             .field("kind", &self.answer.kind_name())
             .field("body_bytes", &self.body.len())
+            .field("status", &self.status)
             .finish_non_exhaustive()
     }
 }

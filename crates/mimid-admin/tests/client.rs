@@ -105,6 +105,7 @@ async fn the_client_sends_the_typed_request_with_a_bearer_token() {
         name: Some("Pidgin at home".to_owned()),
     };
     let response = client.execute(&command).await.unwrap();
+    assert_eq!(response.status(), Some(200));
     assert_eq!(
         response.body(),
         r#"{"id":"00ff","name":"Pidgin at home","token":"secret-token"}"#
@@ -198,6 +199,41 @@ fn the_client_refuses_a_non_loopback_listener() {
     match AdminClient::new(addr, Some(AdminToken::new("secret"))) {
         Err(AdminError::NotLoopback { addr: actual }) => assert_eq!(actual, addr),
         other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn with_timeout_bounds_the_wait_for_an_answer() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !data.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buf).await.unwrap();
+            assert_ne!(read, 0, "the client closed before its request head");
+            data.extend_from_slice(&buf[..read]);
+        }
+        // No answer: the caller's timeout is the event that ends it.
+        std::future::pending::<()>().await;
+    });
+
+    let client = AdminClient::new(addr, None)
+        .unwrap()
+        .with_timeout(Duration::from_millis(50));
+    let answered =
+        tokio::time::timeout(Duration::from_secs(5), client.execute(&Command::HubSender))
+            .await
+            .expect("the client's own timeout did not fire");
+    match answered {
+        Err(AdminError::Http { source, .. }) => {
+            assert!(source.is_timeout(), "not a timeout: {source}");
+        }
+        other => panic!("not a transport failure: {other:?}"),
     }
 }
 

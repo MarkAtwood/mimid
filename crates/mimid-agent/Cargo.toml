@@ -69,6 +69,10 @@ mimid-agent-irc = { path = "../mimid-agent-irc" }
 mimid-agent-jmap = { path = "../mimid-agent-jmap" }
 # The plaintext store the daemon builds first and its front ends share.
 mimid-agent-store = { path = "../mimid-agent-store" }
+# The hub's loopback admin commands: the agent's enrolment and the
+# inline operator commands use the same client and handlers as
+# `mimid admin` (bead mimid-49fe.3).
+mimid-admin = { path = "../mimid-admin" }
 # The front-end protocol served on `<state_dir>/frontend.sock` (bead mimid-wmdj.1.3).
 mimid-frontend = { path = "../mimid-frontend" }
 # The log format and the OpenTelemetry export, shared with mimid-server

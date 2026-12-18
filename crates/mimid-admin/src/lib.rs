@@ -60,6 +60,8 @@
 //! - The client requires a loopback [`SocketAddr`]. It does not resolve
 //!   host names, support a remote admin endpoint, or replace the local
 //!   listener's Host, Origin and token checks.
+//! - The client has no request deadline unless the caller adds one with
+//!   [`AdminClient::with_timeout`]. `mimid admin` leaves it unset.
 //! - Responses are decoded strictly into the types in this crate. A
 //!   server that adds a field or changes a type needs a matching change
 //!   here; the original JSON is retained only after successful decoding
@@ -190,6 +192,12 @@ pub enum AdminError {
     Decode {
         /// The command.
         command: &'static str,
+        /// The HTTP status, which was a successful one.
+        status: u16,
+        /// The RFC 9457 `type` member of the body, if it was JSON and
+        /// had one; the caller uses it only when the status was not the
+        /// one the operation expected.
+        problem: String,
         /// What was wrong with the JSON.
         #[source]
         source: serde_json::Error,

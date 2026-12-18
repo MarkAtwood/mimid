@@ -95,6 +95,8 @@ use mimid_agent_core::{Agent, AgentError, StateLock, Tenant, with_causes};
 use mimid_agent_store::credentials::{AppPassword, CredentialError, Credentials};
 use mimid_agent_store::operator::{NOT_YOURSELF, UsersCommand};
 
+use mimid_admin::{AdminClient, AdminError, AdminToken, Answer, Command, Opaque};
+
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
@@ -155,6 +157,12 @@ pub enum UsersError {
          remove deletes it, through the hub's loopback admin API, its local_listen"
     )]
     NoAdmin,
+    /// `[provider] admin` is not a loopback address.
+    #[error("the hub's admin API at {addr} is not a loopback address")]
+    AdminNotLoopback {
+        /// `[provider] admin`.
+        addr: SocketAddr,
+    },
     /// Another process holds [`mimid_agent_core::REMOVAL_LOCK_FILE`].
     #[error(
         "{}: a users remove, or a users enable, is under way; try again when it has ended",
@@ -259,6 +267,17 @@ pub enum UsersError {
         addr: SocketAddr,
         /// The call.
         what: &'static str,
+    },
+    /// The shared admin client failed before it had an answer.
+    #[error("the hub's admin API at {addr}: {what}: {source}")]
+    AdminClient {
+        /// `[provider] admin`.
+        addr: SocketAddr,
+        /// The call.
+        what: &'static str,
+        /// Why.
+        #[source]
+        source: AdminError,
     },
     /// The hub's account was made, and the row was not: the account is
     /// left on the hub.
@@ -1164,11 +1183,15 @@ fn text_lines(out: Vec<u8>) -> Vec<String> {
 }
 
 /// The hub's loopback admin API (mimid-server's `local` module), as
-/// `[provider]` names it.
+/// `[provider]` names it: mimid-admin's shared client and handler, with
+/// the agent's timeout.
 struct Admin {
     addr: SocketAddr,
-    token: Option<String>,
-    client: reqwest::Client,
+    /// Kept only so the token-file test can check the trimmed
+    /// credential; production keeps it in the shared client.
+    #[cfg(test)]
+    token: Option<AdminToken>,
+    client: AdminClient,
 }
 
 impl Admin {
@@ -1186,121 +1209,101 @@ impl Admin {
                 if token.is_empty() {
                     return Err(refused(None));
                 }
-                Some(token.to_owned())
+                Some(AdminToken::new(token))
             }
             None => None,
         };
-        // No proxy: the address is loopback, and the token must not
-        // leave the host.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(ADMIN_TIMEOUT)
-            .build()
-            .map_err(|source| UsersError::AdminUnreachable {
-                addr,
-                what: "starting the HTTP client",
-                source,
-            })?;
+        // AdminClient refuses a non-loopback address and uses no proxy;
+        // its default has no timeout, which is the CLI's, so the agent
+        // asks for its own.
+        let client = AdminClient::new(addr, token.clone())
+            .map_err(|error| admin_error(addr, "starting the HTTP client", None, error))?
+            .with_timeout(ADMIN_TIMEOUT);
         Ok(Self {
             addr,
+            #[cfg(test)]
             token,
             client,
         })
     }
 
-    /// `method` on `/local/v1<path>` with `body`: the answer's JSON if its
-    /// status is `expected`.
+    /// `command` through the shared handler: its typed answer. `expected`
+    /// is the status the hub's API answers that command with; the
+    /// private client treated any other status as a refusal.
     async fn call(
         &self,
         what: &'static str,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<serde_json::Value>,
+        command: Command,
         expected: u16,
-    ) -> Result<serde_json::Value, UsersError> {
-        let addr = self.addr;
-        let mut request = self
-            .client
-            .request(method, format!("http://{addr}/local/v1{path}"));
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
-        if let Some(body) = body {
-            request = request
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.to_string());
-        }
-        let unreachable = |source| UsersError::AdminUnreachable { addr, what, source };
-        let response = request.send().await.map_err(unreachable)?;
-        let status = response.status().as_u16();
-        let bytes = response.bytes().await.map_err(unreachable)?;
-        let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-        if status != expected {
+    ) -> Result<Answer, UsersError> {
+        let output = mimid_admin::handle(&self.client, &command)
+            .await
+            .map_err(|error| admin_error(self.addr, what, Some(expected), error))?;
+        let response = output.into_response();
+        if let Some(status) = response.status()
+            && status != expected
+        {
             return Err(UsersError::AdminRefused {
-                addr,
+                addr: self.addr,
                 what,
                 status,
-                problem: json
-                    .as_ref()
-                    .and_then(|j| j["type"].as_str())
-                    .unwrap_or_default()
-                    .to_owned(),
+                problem: problem_type(response.body()),
             });
         }
-        json.ok_or(UsersError::AdminMalformed { addr, what })
+        Ok(response.into_answer())
+    }
+
+    fn malformed(&self, what: &'static str) -> UsersError {
+        UsersError::AdminMalformed {
+            addr: self.addr,
+            what,
+        }
     }
 
     /// The hub's domain, from its external-sender identity
     /// `mimi://<domain>`.
     async fn domain(&self) -> Result<String, UsersError> {
         const WHAT: &str = "reading the hub's domain";
-        let answer = self
-            .call(WHAT, reqwest::Method::GET, "/hub-sender", None, 200)
-            .await?;
-        answer["identity"]
-            .as_str()
-            .and_then(|identity| identity.strip_prefix("mimi://"))
-            .filter(|domain| !domain.is_empty() && !domain.contains('/'))
-            .map(str::to_owned)
-            .ok_or(UsersError::AdminMalformed {
-                addr: self.addr,
-                what: WHAT,
-            })
+        match self.call(WHAT, Command::HubSender, 200).await? {
+            Answer::HubSender(answer) => answer
+                .identity
+                .strip_prefix("mimi://")
+                .filter(|domain| !domain.is_empty() && !domain.contains('/'))
+                .map(str::to_owned)
+                .ok_or_else(|| self.malformed(WHAT)),
+            _ => Err(self.malformed(WHAT)),
+        }
     }
 
     /// `POST /local/v1/users`.
     async fn create_user(&self, user_uri: &str) -> Result<(), UsersError> {
-        self.call(
-            "making the account",
-            reqwest::Method::POST,
-            "/users",
-            Some(serde_json::json!({ "user": user_uri })),
-            201,
-        )
-        .await
-        .map(drop)
+        const WHAT: &str = "making the account";
+        match self
+            .call(WHAT, Command::AddUser(user_uri.to_owned()), 201)
+            .await?
+        {
+            Answer::AddUser(_) => Ok(()),
+            _ => Err(self.malformed(WHAT)),
+        }
     }
 
     /// `POST /local/v1/users/{user}/tokens`: the new token.
     async fn issue_token(&self, user_uri: &str) -> Result<String, UsersError> {
         const WHAT: &str = "issuing the live-stream token";
-        let answer = self
+        match self
             .call(
                 WHAT,
-                reqwest::Method::POST,
-                &format!("/users/{}/tokens", segment(user_uri)),
-                Some(serde_json::json!({ "name": HUB_TOKEN_NAME })),
+                Command::Token {
+                    user: user_uri.to_owned(),
+                    name: Some(HUB_TOKEN_NAME.to_owned()),
+                },
                 201,
             )
-            .await?;
-        answer["token"]
-            .as_str()
-            .filter(|token| !token.is_empty())
-            .map(str::to_owned)
-            .ok_or(UsersError::AdminMalformed {
-                addr: self.addr,
-                what: WHAT,
-            })
+            .await?
+        {
+            Answer::Token(answer) if !answer.token.is_empty() => Ok(answer.token),
+            _ => Err(self.malformed(WHAT)),
+        }
     }
 
     /// Whether `result`, of a call on one user, room or account, is the
@@ -1313,121 +1316,150 @@ impl Admin {
 
     /// `GET /local/v1/users/{user}`: whether the hub has the account.
     async fn has_account(&self, user_uri: &str) -> Result<bool, UsersError> {
-        let path = format!("/users/{}", segment(user_uri));
+        const WHAT: &str = "reading the account";
         let found = self
-            .call(
-                "reading the account",
-                reqwest::Method::GET,
-                &path,
-                None,
-                200,
-            )
+            .call(WHAT, Command::User(user_uri.to_owned()), 200)
             .await;
         if Self::refused_with(&found, 404, &["no-such-user"]) {
             return Ok(false);
         }
-        found.map(|_| true)
+        match found? {
+            Answer::User(_) => Ok(true),
+            _ => Err(self.malformed(WHAT)),
+        }
     }
 
     /// `DELETE /local/v1/users/{user}`: the account gone with its tokens,
     /// in one transaction of the hub's. Whether there was one.
     async fn delete_account(&self, user_uri: &str) -> Result<bool, UsersError> {
-        let path = format!("/users/{}", segment(user_uri));
+        const WHAT: &str = "deleting the account";
         let gone = self
-            .call(
-                "deleting the account",
-                reqwest::Method::DELETE,
-                &path,
-                None,
-                200,
-            )
+            .call(WHAT, Command::DeleteUser(user_uri.to_owned()), 200)
             .await;
         if Self::refused_with(&gone, 404, &["no-such-user"]) {
             return Ok(false);
         }
-        gone.map(|_| true)
+        match gone? {
+            Answer::DeleteUser(_) => Ok(true),
+            _ => Err(self.malformed(WHAT)),
+        }
     }
 
     /// `POST /local/v1/rooms/{room}/close`: whether the hub closed it now.
     /// Not one with a member left who could commit, nor one closed already
     /// or not stored there.
     async fn close_room(&self, room: &str) -> Result<bool, UsersError> {
+        const WHAT: &str = "closing the room";
         let closed = self
-            .call(
-                "closing the room",
-                reqwest::Method::POST,
-                &format!("/rooms/{}/close", segment(room)),
-                None,
-                200,
-            )
+            .call(WHAT, Command::CloseRoom(room.to_owned()), 200)
             .await;
         if Self::refused_with(&closed, 409, &["room-not-abandoned", "room-closed"])
             || Self::refused_with(&closed, 404, &["no-such-room"])
         {
             return Ok(false);
         }
-        closed.map(|_| true)
+        match closed? {
+            Answer::CloseRoom(_) => Ok(true),
+            _ => Err(self.malformed(WHAT)),
+        }
     }
 
     /// `GET /local/v1/rooms`: the rooms the hub still holds with no member
     /// but `user_uri`'s clients, or no participant but the user.
     async fn rooms_of_only(&self, user_uri: &str) -> Result<Vec<String>, UsersError> {
         const WHAT: &str = "listing the rooms";
-        let answer = self
-            .call(WHAT, reqwest::Method::GET, "/rooms", None, 200)
-            .await?;
-        let rooms = answer["rooms"]
-            .as_array()
-            .ok_or(UsersError::AdminMalformed {
-                addr: self.addr,
-                what: WHAT,
-            })?;
-        let only = |list: &serde_json::Value, member: &str| {
-            list.as_array().is_some_and(|list| {
-                !list.is_empty()
-                    && list
-                        .iter()
-                        .all(|one| one[member].as_str() == Some(user_uri))
-            })
-        };
-        Ok(rooms
-            .iter()
-            .filter(|room| room["closedAt"].is_null())
-            .filter(|room| {
-                only(&room["members"], "identity") || only(&room["participants"], "user")
-            })
-            .filter_map(|room| room["roomId"].as_str().map(str::to_owned))
-            .collect())
+        match self.call(WHAT, Command::Rooms, 200).await? {
+            Answer::Rooms(rooms) => Ok(rooms_only(&rooms, user_uri)),
+            _ => Err(self.malformed(WHAT)),
+        }
     }
 }
 
-/// `text` as one path segment: every octet outside the RFC 3986
-/// unreserved set percent-encoded, as `mimid admin` encodes a URI.
-fn segment(text: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            // Into a String, which cannot fail.
-            let _ = write!(out, "%{byte:02X}");
+/// The open rooms of `rooms` whose members are all `user_uri`'s clients,
+/// or whose participants are all that user: the question the removal
+/// asks of the hub, over the typed answer.
+fn rooms_only(rooms: &mimid_admin::RoomsResponse, user_uri: &str) -> Vec<String> {
+    rooms
+        .rooms
+        .iter()
+        .filter(|room| room.closed_at.is_none())
+        .filter(|room| {
+            only_user(room.members.iter().map(|member| &member.identity), user_uri)
+                || room.participants.as_ref().is_some_and(|participants| {
+                    only_user(
+                        participants.iter().map(|participant| &participant.user),
+                        user_uri,
+                    )
+                })
+        })
+        .map(|room| room.room_id.clone())
+        .collect()
+}
+
+/// Whether `identities` is non-empty and every one is `user_uri`'s
+/// opaque identity as a UTF-8 string. A base64url identity is not a
+/// user URI, so it is not the user, as the old JSON inspection had it.
+fn only_user<'a>(identities: impl IntoIterator<Item = &'a Opaque>, user_uri: &str) -> bool {
+    let mut any = false;
+    for identity in identities {
+        any = true;
+        if !matches!(identity, Opaque::Text(text) if text == user_uri) {
+            return false;
         }
     }
-    out
+    any
+}
+
+/// A shared client's failure as the users command's. `expected` is the
+/// status the operation's successful answer has, when there is one: a
+/// successful status other than that is a refusal, as the private
+/// client had it, even when the body does not decode.
+fn admin_error(
+    addr: SocketAddr,
+    what: &'static str,
+    expected: Option<u16>,
+    error: AdminError,
+) -> UsersError {
+    match error {
+        AdminError::Http { source, .. } => UsersError::AdminUnreachable { addr, what, source },
+        AdminError::Refused { status, body } => UsersError::AdminRefused {
+            addr,
+            what,
+            status,
+            problem: problem_type(&body),
+        },
+        AdminError::Decode {
+            status, problem, ..
+        } if expected.is_some_and(|expected| status != expected) => UsersError::AdminRefused {
+            addr,
+            what,
+            status,
+            problem,
+        },
+        AdminError::Decode { .. } => UsersError::AdminMalformed { addr, what },
+        AdminError::NotLoopback { addr } => UsersError::AdminNotLoopback { addr },
+        // These commands carry no file and their request bodies are
+        // fixed strings, so these cannot happen through them. Keep any
+        // future failure of the shared client visible rather than
+        // misreporting it as an answer of the hub's.
+        source => UsersError::AdminClient { addr, what, source },
+    }
+}
+
+/// The `type` member of an RFC 9457 problem body, or empty when the
+/// body is not one, as the private HTTP helper read it.
+fn problem_type(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|problem| problem.get("type")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_uri_is_one_path_segment() {
-        assert_eq!(
-            segment("mimi://a.example/u/al ice"),
-            "mimi%3A%2F%2Fa.example%2Fu%2Fal%20ice"
-        );
-    }
+    use mimid_admin::{Base64Url, RoomMember, RoomParticipant, RoomSummary, RoomsResponse};
+    use std::time::Duration;
 
     /// `[provider] admin_token_file` is a bearer credential too: opened at
     /// any mode, with a warning while its group or every user can read it
@@ -1460,7 +1492,7 @@ mod tests {
             .unwrap();
             let captured = lines(|| {
                 let admin = Admin::of(&config).unwrap();
-                assert_eq!(admin.token.as_deref(), Some("secret"));
+                assert_eq!(admin.token, Some(AdminToken::new("secret")));
             });
             match event {
                 None => assert!(captured.is_empty(), "{mode:#o}: {captured:?}"),
@@ -1473,5 +1505,285 @@ mod tests {
                 }
             }
         }
+    }
+
+    const USER: &str = "mimi://a.example/u/alice";
+    const PROBLEM_PREFIX: &str = "tag:reviewcommit.com,2026:mimid:problem:";
+
+    fn problem(kind: &str) -> String {
+        format!(r#"{{"type":"{PROBLEM_PREFIX}{kind}","status":404}}"#)
+    }
+
+    /// One loopback HTTP answer, and the request it was asked with.
+    /// The request is read in full, body included, before the answer.
+    async fn fake_admin(
+        status: u16,
+        body: impl Into<String>,
+    ) -> (Admin, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let body = body.into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent, request) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let header_end = loop {
+                let read = socket.read(&mut buf).await.unwrap();
+                assert_ne!(read, 0, "the client closed before its request head");
+                data.extend_from_slice(&buf[..read]);
+                if let Some(at) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8(data[..header_end].to_vec()).unwrap();
+            let length = head
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + length {
+                let read = socket.read(&mut buf).await.unwrap();
+                assert_ne!(read, 0, "the client closed before its request body");
+                data.extend_from_slice(&buf[..read]);
+            }
+            sent.send(String::from_utf8(data).unwrap()).unwrap();
+            let response = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = AdminClient::new(addr, None)
+            .unwrap()
+            .with_timeout(Duration::from_secs(5));
+        (
+            Admin {
+                addr,
+                token: None,
+                client,
+            },
+            request,
+        )
+    }
+
+    #[tokio::test]
+    async fn enrolment_uses_the_shared_commands_and_their_typed_answers() {
+        let (admin, request) = fake_admin(
+            200,
+            r#"{"signatureKey":"key","identity":"mimi://hub.example"}"#,
+        )
+        .await;
+        assert_eq!(admin.domain().await.unwrap(), "hub.example");
+        assert!(
+            request
+                .await
+                .unwrap()
+                .starts_with("GET /local/v1/hub-sender ")
+        );
+
+        let (admin, request) =
+            fake_admin(201, format!(r#"{{"user":"{USER}","accountId":"01"}}"#)).await;
+        admin.create_user(USER).await.unwrap();
+        let request = request.await.unwrap();
+        assert!(request.starts_with("POST /local/v1/users "), "{request}");
+        assert!(
+            request.ends_with(r#"{"user":"mimi://a.example/u/alice"}"#),
+            "{request}"
+        );
+
+        // A successful status other than the operation's own is still a
+        // refusal, as the private helper had it.
+        let (admin, _request) =
+            fake_admin(200, format!(r#"{{"user":"{USER}","accountId":"01"}}"#)).await;
+        match admin.create_user(USER).await {
+            Err(UsersError::AdminRefused {
+                status,
+                what,
+                ref problem,
+                ..
+            }) => {
+                assert_eq!(status, 200);
+                assert_eq!(what, "making the account");
+                assert!(problem.is_empty(), "{problem}");
+            }
+            other => panic!("wrong answer: {other:?}"),
+        }
+
+        let (admin, request) = fake_admin(
+            201,
+            r#"{"id":"01","name":"mimid-agent","token":"live-token"}"#,
+        )
+        .await;
+        assert_eq!(admin.issue_token(USER).await.unwrap(), "live-token");
+        let request = request.await.unwrap();
+        assert!(
+            request.starts_with("POST /local/v1/users/mimi%3A%2F%2Fa.example%2Fu%2Falice/tokens "),
+            "{request}"
+        );
+        assert!(request.ends_with(r#"{"name":"mimid-agent"}"#), "{request}");
+    }
+
+    #[tokio::test]
+    async fn refused_statuses_keep_their_problem_type_and_404_meanings() {
+        // has_account: only the hub's no-such-user is absence.
+        let (admin, _request) = fake_admin(404, problem("no-such-user")).await;
+        assert!(!admin.has_account(USER).await.unwrap());
+        let (admin, _request) = fake_admin(404, problem("no-such-room")).await;
+        match admin.has_account(USER).await {
+            Err(UsersError::AdminRefused {
+                status,
+                what,
+                problem,
+                ..
+            }) => {
+                assert_eq!(status, 404);
+                assert_eq!(what, "reading the account");
+                assert_eq!(problem, format!("{PROBLEM_PREFIX}no-such-room"));
+            }
+            other => panic!("wrong answer: {other:?}"),
+        }
+
+        // delete_account: no-such-user means there was no account.
+        let (admin, _request) = fake_admin(404, problem("no-such-user")).await;
+        assert!(!admin.delete_account(USER).await.unwrap());
+
+        // close_room: the hub's three "nothing to close" refusals.
+        for (status, kind) in [
+            (409, "room-not-abandoned"),
+            (409, "room-closed"),
+            (404, "no-such-room"),
+        ] {
+            let (admin, _request) = fake_admin(status, problem(kind)).await;
+            assert!(!admin.close_room("mimi://a.example/r/one").await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_and_strictly_decoded_answers_are_the_users_error() {
+        for body in [
+            "not JSON".to_owned(),
+            r#"{"signatureKey":"key","identity":"mimi://hub.example","extra":true}"#.to_owned(),
+            r#"{"signatureKey":"key","identity":"mimi://hub.example/x"}"#.to_owned(),
+        ] {
+            let (admin, _request) = fake_admin(200, body).await;
+            assert!(matches!(
+                admin.domain().await,
+                Err(UsersError::AdminMalformed {
+                    what: "reading the hub's domain",
+                    ..
+                })
+            ));
+        }
+        // A token answer without a token is malformed, as before.
+        let (admin, _request) =
+            fake_admin(201, r#"{"id":"01","name":"mimid-agent","token":""}"#).await;
+        assert!(matches!(
+            admin.issue_token(USER).await,
+            Err(UsersError::AdminMalformed {
+                what: "issuing the live-stream token",
+                ..
+            })
+        ));
+        // A body on a status the operation does not expect is a
+        // refusal before it is a malformed answer, as before.
+        let (admin, _request) = fake_admin(200, "not JSON").await;
+        match admin.issue_token(USER).await {
+            Err(UsersError::AdminRefused {
+                status,
+                what,
+                problem,
+                ..
+            }) => {
+                assert_eq!(status, 200);
+                assert_eq!(what, "issuing the live-stream token");
+                assert!(problem.is_empty(), "{problem}");
+            }
+            other => panic!("wrong answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_non_loopback_admin_address_is_refused_by_the_shared_client() {
+        let mut config = Config::parse(
+            "server_url = \"http://127.0.0.1:8080\"\n\
+             user_uri = \"mimi://a.example/u/alice\"\n\
+             token_file = \"/tmp/token\"\n\
+             state_dir = \"/tmp/state\"\n\
+             listen = \"127.0.0.1:0\"\n\
+             [provider]\n\
+             admin = \"127.0.0.1:8081\"\n",
+        )
+        .unwrap();
+        let addr = "192.0.2.1:8081".parse().unwrap();
+        config.provider.admin = Some(addr);
+        match Admin::of(&config) {
+            Err(UsersError::AdminNotLoopback { addr: actual }) => assert_eq!(actual, addr),
+            Err(other) => panic!("not refused: {other:?}"),
+            Ok(_) => panic!("a non-loopback admin was not refused"),
+        }
+    }
+
+    fn room(
+        room_id: &str,
+        closed_at: Option<u64>,
+        members: &[&str],
+        participants: Option<&[&str]>,
+    ) -> RoomSummary {
+        RoomSummary {
+            room_id: room_id.to_owned(),
+            group_id: String::new(),
+            epoch: 0,
+            members: members
+                .iter()
+                .enumerate()
+                .map(|(leaf, identity)| RoomMember {
+                    leaf: u32::try_from(leaf).unwrap(),
+                    identity: Opaque::Text((*identity).to_owned()),
+                })
+                .collect(),
+            participants: participants.map(|participants| {
+                participants
+                    .iter()
+                    .map(|user| RoomParticipant {
+                        user: Opaque::Text((*user).to_owned()),
+                        role: 0,
+                    })
+                    .collect()
+            }),
+            roles: None,
+            closed_at,
+        }
+    }
+
+    #[test]
+    fn rooms_of_only_keeps_the_old_non_empty_all_member_or_participant_rule() {
+        let other = "mimi://a.example/u/bob";
+        let mut encoded = room("encoded", None, &[USER], None);
+        encoded.members[0].identity = Opaque::Base64Url(Base64Url {
+            base64url: "AA==".to_owned(),
+        });
+        let rooms = RoomsResponse {
+            rooms: vec![
+                room("both", None, &[USER, USER], Some(&[USER, USER])),
+                room("members", None, &[USER], None),
+                room("participants", None, &[], Some(&[USER])),
+                room("mixed-members", None, &[USER, other], Some(&[USER])),
+                room("mixed-participants", None, &[], Some(&[USER, other])),
+                room("empty", None, &[], Some(&[])),
+                room("closed", Some(1), &[USER], None),
+                room("other", None, &[other], Some(&[other])),
+                encoded,
+            ],
+        };
+        assert_eq!(
+            rooms_only(&rooms, USER),
+            ["both", "members", "participants", "mixed-members"]
+        );
     }
 }

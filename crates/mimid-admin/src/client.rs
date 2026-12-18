@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use crate::{
     AdminError, AdminToken, Answer,
@@ -27,11 +28,17 @@ pub struct AdminClient {
     addr: SocketAddr,
     token: Option<AdminToken>,
     client: reqwest::Client,
+    /// No request deadline by default: `mimid admin` keeps the CLI's
+    /// behaviour. A caller that needs one sets it for every request.
+    timeout: Option<Duration>,
 }
 
 impl AdminClient {
     /// Builds a client for the loopback listener at `addr`, presenting
     /// `token` as a bearer token when one is given.
+    ///
+    /// The client has no request timeout; [`with_timeout`](Self::with_timeout)
+    /// adds one.
     ///
     /// # Errors
     ///
@@ -51,7 +58,19 @@ impl AdminClient {
             addr,
             token,
             client,
+            timeout: None,
         })
+    }
+
+    /// Gives every request this client makes at most `timeout`, from
+    /// connecting until the answer's body has been read. Without one, the
+    /// client waits as long as the listener takes: the CLI's behaviour.
+    /// The timeout is a property of this client, not of the listener.
+    /// `None` leaves no deadline.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.timeout = timeout.into();
+        self
     }
 
     /// The listener this client calls.
@@ -66,8 +85,13 @@ impl AdminClient {
             crate::Method::Post => reqwest::Method::POST,
             crate::Method::Delete => reqwest::Method::DELETE,
         };
-        self.client
-            .request(method, format!("http://{}{}", self.addr, request.path()))
+        let builder = self
+            .client
+            .request(method, format!("http://{}{}", self.addr, request.path()));
+        match self.timeout {
+            Some(timeout) => builder.timeout(timeout),
+            None => builder,
+        }
     }
 }
 
@@ -76,6 +100,7 @@ impl std::fmt::Debug for AdminClient {
         f.debug_struct("AdminClient")
             .field("addr", &self.addr)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -110,15 +135,21 @@ impl AdminApi for AdminClient {
             });
         }
         let answer = Answer::decode(command.response_kind(), &bytes).map_err(|source| {
+            let problem = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|body| body.get("type")?.as_str().map(str::to_owned))
+                .unwrap_or_default();
             AdminError::Decode {
                 command: command.name(),
+                status: status.as_u16(),
+                problem,
                 source,
             }
         })?;
         // Strict JSON is UTF-8, so a successful decode means this is
         // the exact body; the lossy spelling needs no second failure.
         let body = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(AdminResponse::new(body, answer))
+        Ok(AdminResponse::with_status(body, answer, status.as_u16()))
     }
 }
 
