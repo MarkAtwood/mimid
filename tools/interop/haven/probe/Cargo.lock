@@ -2246,6 +2246,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimid-admin"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "mimid-live"
 version = "0.1.0"
 dependencies = [
@@ -2270,6 +2280,7 @@ dependencies = [
  "mimi-mls",
  "mimi-protocol",
  "mimi-room-policy",
+ "mimid-admin",
  "mimid-live",
  "mimid-telemetry",
  "opentelemetry",

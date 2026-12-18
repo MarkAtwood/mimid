@@ -61,6 +61,9 @@ opentelemetry = { version = "=0.33.1", default-features = false, features = ["me
 mimid-telemetry = { path = "../mimid-telemetry", features = ["export"] }
 # Retry-After HTTP-date parsing (RFC 9110 §10.2.3); already in the lockfile.
 httpdate = "1.0.3"
+# The admin command parser, typed local control API and loopback
+# client, shared with the agent's operator commands (bead mimid-49fe).
+mimid-admin = { path = "../mimid-admin" }
 # Reads the salt and URIs of reported messages (protocol-07 §5.9).
 mimi-content = { path = "../mimi-content" }
 mimi-mls = { path = "../mimi-mls" }

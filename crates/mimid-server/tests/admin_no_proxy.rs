@@ -33,8 +33,15 @@ fn admin_ignores_the_environments_proxy_for_the_local_listener() {
             head.push(line);
         }
         let mut stream = stream;
+        let body = r#"{"identity":"mimi://a.example","signatureKey":"a2V5"}"#;
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
             .unwrap();
         seen_tx.send(head).unwrap();
     });
