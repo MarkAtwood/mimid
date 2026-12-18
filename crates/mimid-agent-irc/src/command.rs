@@ -396,6 +396,29 @@ fn clientinfo() -> Vec<String> {
     tokens
 }
 
+/// [`clientinfo`], split into as many `CLIENTINFO` reply bodies as the
+/// IRC line leaves room for (`room` octets, CTCP delimiters already
+/// taken off). Each body starts with `CLIENTINFO`, so every one is a
+/// reply of its own; the whole list is too long for one IRC line now
+/// that the service verbs are as many as they are (bead
+/// mimid-1wgh.138.13). INVENTED, NOT FROM SPEC.
+fn clientinfo_lines(room: usize) -> Vec<String> {
+    const PREFIX: &str = "CLIENTINFO";
+    let mut lines = Vec::new();
+    let mut line = PREFIX.to_owned();
+    for token in clientinfo() {
+        let extra = 1 + token.len();
+        if line.len() > PREFIX.len() && line.len() + extra > room {
+            lines.push(std::mem::replace(&mut line, format!("{PREFIX} {token}")));
+        } else {
+            line.push(' ');
+            line.push_str(&token);
+        }
+    }
+    lines.push(line);
+    lines
+}
+
 /// Whether CTCP `ctcp` (without its `\x01`s) is an ACTION.
 fn is_action(ctcp: &str) -> bool {
     ctcp.split_once(' ')
@@ -2533,6 +2556,28 @@ impl Session {
             };
             self.service_by_ctcp(&upper, &text).await;
             return;
+        } else if upper == "CLIENTINFO" && params.is_empty() {
+            // The whole list outgrew one IRC line (bead
+            // mimid-1wgh.138.13), so each reply is a complete
+            // CLIENTINFO body with as many of the tokens as fit.
+            let me = self.me();
+            let source = self.service_mask();
+            let room = self
+                .room_for(&Out::new(
+                    &source,
+                    "NOTICE",
+                    vec![me.nick.clone(), String::new()],
+                ))
+                .saturating_sub(2);
+            for answer in clientinfo_lines(room) {
+                let out = Out::new(
+                    &source,
+                    "NOTICE",
+                    vec![me.nick.clone(), format!("\x01{answer}\x01")],
+                );
+                self.send(&out);
+            }
+            return;
         } else {
             self.service_ctcp(ctcp)
         };
@@ -3845,6 +3890,38 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clientinfo_is_complete_within_the_line_budget() {
+        let all = clientinfo();
+        for room in [40, 80, 120, 400] {
+            let lines = clientinfo_lines(room);
+            assert!(lines.len() > 1, "{room}: {lines:?}");
+            assert!(
+                lines.iter().all(|line| line.len() <= room),
+                "{room}: {lines:?}"
+            );
+            let seen: Vec<&str> = lines
+                .iter()
+                .map(|line| {
+                    line.strip_prefix("CLIENTINFO ")
+                        .unwrap_or_else(|| panic!("{line:?}"))
+                })
+                .flat_map(|tokens| tokens.split_whitespace())
+                .collect();
+            assert_eq!(seen, all, "{room}");
+        }
+        assert!(
+            clientinfo_lines(400)
+                .iter()
+                .any(|line| line.contains(" CALL-SIGNAL "))
+        );
+        assert!(
+            clientinfo_lines(400)
+                .iter()
+                .any(|line| line.contains(" MEDIA-SECRET "))
+        );
+    }
 
     /// The same user, under `nick`, with the window `from` to `to`.
     fn entry(nick: &str, from: Option<u64>, to: Option<u64>) -> WhoWas {

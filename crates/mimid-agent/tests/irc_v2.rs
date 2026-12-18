@@ -1784,10 +1784,11 @@ async fn redaction_and_the_tags_goguma_sends() {
 }
 
 /// `call` without a URL says a URL is required and why, rather than only
-/// showing the syntax: a user who typed it meaning "start a call" learns
-/// that IRC cannot host one (bead mimid-1wgh.114.6 item 2).
+/// showing the syntax: it sends the link kind of call, while `start-call`
+/// starts the keyed one (beads mimid-1wgh.114.6 item 2 and
+/// mimid-1wgh.138.13).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn call_without_a_url_says_irc_cannot_host_one() {
+async fn call_without_a_url_names_the_link_and_the_keyed_start() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
     let config = with_irc(config(&server, ALICE, dir.path(), "from-allowed"));
@@ -1806,8 +1807,8 @@ async fn call_without_a_url_says_irc_cannot_host_one() {
         answer.raw
     );
     assert!(
-        answer.text().contains("cannot host one itself"),
-        "it must say why: {}",
+        answer.text().contains("start-call starts one here"),
+        "it must name the keyed-call command: {}",
         answer.raw
     );
 
@@ -2468,19 +2469,26 @@ async fn the_service_answers_ctcp() {
     // answered below, which is the point of the single list.
     a.send("PRIVMSG *mimid :\x01CLIENTINFO\x01").await;
     let replies = a.sync().await;
-    let info = replies
+    let infos: Vec<&Msg> = replies
         .iter()
-        .find(|m| m.command == "NOTICE" && m.text().contains("CLIENTINFO"))
-        .unwrap_or_else(|| panic!("{replies:#?}"));
-    let tokens: Vec<String> = info
-        .text()
-        .trim_matches('\x01')
-        .split_whitespace()
-        .skip(1)
-        .map(str::to_owned)
+        .filter(|m| m.command == "NOTICE" && m.text().contains("CLIENTINFO"))
         .collect();
+    assert!(!infos.is_empty(), "{replies:#?}");
+    let mut tokens: Vec<String> = Vec::new();
+    for info in infos {
+        tokens.extend(
+            info.text()
+                .trim_matches('\x01')
+                .split_whitespace()
+                .skip(1)
+                .map(str::to_owned),
+        );
+    }
     assert!(tokens.contains(&"PING".to_owned()), "{tokens:?}");
     assert!(tokens.contains(&"VERSION".to_owned()), "{tokens:?}");
+    for added in ["START-CALL", "CALL-SIGNAL", "REKEY", "MEDIA-SECRET"] {
+        assert!(tokens.contains(&added.to_owned()), "{tokens:?}");
+    }
 
     for token in &tokens {
         a.send(&format!("PRIVMSG *mimid :\x01{token}\x01")).await;

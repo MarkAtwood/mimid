@@ -801,6 +801,13 @@ the shared ones. The important distinctions are:
   an answer is a stored notice every client reads, a push carries and
   IRC replays (decision mimid-1wgh.221). Its NOTICE warns that the
   client may log the new secret (decision A5).
+- The real-time call verbs are `start-call`, `call-signal`, `rekey`
+  and `media-secret` (bead mimid-1wgh.138.13). The first three are
+  shared with the system Chat; `media-secret` is IRC's alone for the
+  same reason as `password add`, and its NOTICE warns that the client
+  may log the line. `start-call` answers with the call's own room URI,
+  which the other three take: a call room has no channel and no Chat.
+  `call <url>` remains the separate link kind of call.
 
 The full command list, with the shape of every answer, is
 `mimid_agent_store::service::VERBS` and `irc-coverage.md` "The service
@@ -866,7 +873,7 @@ the same line.
 | 7.2 | IRC v1 had channels only. Lifted: a one-to-one room is a private query (S2, §7.29, §7.32). | client-survey.md S2; mimid-i0id |
 | 7.3 | Every nick carries its provider and a hash: `<local>-<label>-<hash>` (§4 "Names"). | mimid-1wgh.285 (2026-12-04) |
 | 7.4 | IRC v1 showed no attachments. Lifted: attachment links, DCC and XDCC exist (§7.30). | mimid-1wgh.88; mimid-i0id.9 |
-| 7.5 | Invites and consent are IRC's: a pending invite is INVITE, JOIN accepts it, and `allow` / `deny` set consent. The service nick is `*mimid`. | Mark 2026-11-20; mimid-1wgh.224 |
+| 7.5 | Invites and consent are IRC's: a pending invite is INVITE, JOIN accepts it, and `allow` / `deny` set consent. The service nick is `*mimid`. The real-time call verbs are `start-call`, `call-signal`, `rekey` and `media-secret` (bead mimid-1wgh.138.13); the first three are shared with the system Chat, and `media-secret` is IRC's alone because a stored answer may not carry a media secret (decision mimid-1wgh.221). | Mark 2026-11-20; mimid-1wgh.224; mimid-1wgh.138.13 |
 | 7.6 | IRC v1 had no history or playback. Lifted: `draft/chathistory` serves the store, but there is still no automatic replay on connect (§7.33). | client-survey.md S2; mimid-i0id |
 | 7.7 | The old format-1 reader is gone. What remains is that a JMAP object naming a ChatContact the client destroyed renders `UNKNOWN_ID`, with its id kept in `ext["jmap"]`; there is no unknown-user record form. | Mark 2026-11-20; mimid-1vul.11 |
 | 7.8 | A ReadPosition may name a Chat the store does not hold, and a Message or ChatBan of a destroyed Chat keeps its room key until the room's local data is deleted (§7.9). Kept as a separate number because older beads cite it. | Mark 2026-11-20 |
@@ -1195,9 +1202,17 @@ mimid-1wgh.113.
   parent-dependent room of it, through the operator-removal path; it
   cannot remove them, not being an MLS member, so they are in the call
   until a member of it next commits (decision mimid-1wgh.111).
-- **Not built: the front-end surface.** No JMAP or IRC front end offers a
-  call yet, so only an embedder reaches this. That is the step a stock
-  client needs (bead mimid-1wgh.108 step 4).
+- **The front-end surfaces.** JMAP VTC starts a call (`VTCCall/set` →
+  `Store::start_call`), carries its SDP (`VTCCall/signal` →
+  `Store::send_call_signal`), exports the current epoch's secret
+  (`VTCCall/exportMediaSecret` → `Store::media_secret`) and rolls a
+  consumed epoch (`Store::rekey`; beads mimid-1wgh.114.2, .129). IRC's
+  service has explicit `start-call`, `call-signal`, `rekey` and
+  `media-secret` verbs for a media stack the user runs elsewhere (bead
+  mimid-1wgh.138.13), through `/msg *mimid`, `MIMID`, `SQUERY` and CTCP;
+  the system Chat takes all but `media-secret`, whose answer would be a
+  stored notice (decision mimid-1wgh.221). None of these is a second
+  call path: each calls the `Store` methods above.
 - Tests: mimid-agent-core `tests/call_rooms.rs` (both sides of a call
   derive the same secret through a real hub; the refusals), mimid-agent-store
   `tests/calls.rs` (`start_call`'s defaults and its subset rule, the

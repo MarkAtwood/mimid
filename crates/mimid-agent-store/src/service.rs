@@ -36,6 +36,10 @@
 //! - `expire`, `burn`, `call`, `report`, `remove`, `kick`, `link` and
 //!   `edit`: shared ([`rooms`]), a room named by URI, catalogue number or the
 //!   front end's own name for it, a message by msgid or message ID.
+//! - `start-call`, `call-signal`, `rekey` and `media-secret`: shared
+//!   ([`calls`]) except `media-secret`, whose answer would carry the call's
+//!   media secret into the system Chat's stored notice (decision
+//!   mimid-1wgh.221).
 //!
 //! | Command | Does | System Chat |
 //! |---|---|---|
@@ -46,6 +50,10 @@
 //! | `expire <room> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21; [`rooms`]) | yes |
 //! | `burn <room> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) | yes |
 //! | `call <room> <url> [<description>]` | sends a call to join: `url`, which must be `https` or `wss`, as mimi-content-10 §5.10 has it (`Store::send_call`, §7.24) | yes |
+//! | `start-call <room> [<user>[,<user>...]]` | starts a real-time call in its own room under `room`, among the users named or everyone in the room (`Store::start_call_with`); its answer names the call room URI the other call commands take | yes |
+//! | `call-signal <call> <offer\|answer\|candidate> <sdp>` | sends one SDP signal in the call's own room (`Store::send_call_signal`), named by its URI | yes |
+//! | `rekey <call>` | moves the call's room to a new epoch, so every member derives a fresh media secret (`Store::rekey`) | yes |
+//! | `media-secret <call>` | shows the call room's media secret for the current epoch, standard base64 (`Store::media_secret`) | no: the answer would be stored (decision mimid-1wgh.221) |
 //! | `devices [<user>]` | lists the user's devices, the clients the server has bound to the account (`Store::devices`; docs/design/binary-live-stream.md §10.1), each with its fingerprint; or a contact's, with fingerprint, credential and trust ([`identity`]) | yes |
 //! | `forget-device <id>` | forgets another device, such as a lost one: the server unbinds it and its leaves leave every room this device shares with it (`Store::forget_device`) | yes |
 //! | `identity <user>` | what is known of a user's identity: their did:webvh DID and when it last changed, the comparison code to read with them (or their half alone, or that there is nothing per-user to verify), and each device with its fingerprint and trust ([`identity`]) | yes |
@@ -121,11 +129,16 @@
 //!   those it takes ([`help_for_system_chat`]) with prose of its own.
 //! - The commands that act on the IRC connection are IRC's alone
 //!   ([`IRC_ONLY`]): `dcc` and `xdcc`.
+//! - `media-secret` is refused in the system Chat, and not listed there,
+//!   because its answer would be stored (decision mimid-1wgh.221); it
+//!   runs over IRC and the front-end socket, whose answers go only to
+//!   the caller.
 //! - The operator's `users` commands are the daemon's, and only when the
 //!   user's row carries the operator flag (bead mimid-9pkw; decision
 //!   mimid-oqje). They answer as service messages only; `users add` and
 //!   `users password` are refused where the answer would be stored.
 
+pub mod calls;
 pub mod catalogue;
 pub mod contacts;
 pub mod housekeeping;
@@ -138,6 +151,7 @@ pub mod repair;
 pub mod rooms;
 pub mod status;
 
+pub use calls::NO_STORED_MEDIA_SECRET;
 pub use contacts::{ConsentVerb, ContactVerb};
 pub use moderation::{BAN_USAGE, ROLE_USAGE, UNBAN_USAGE};
 pub use msgid::{MAX_MSGID_MATCHES, MSGID_USAGE};
@@ -149,7 +163,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use mimid_agent_core::with_causes;
+use mimid_agent_core::{SignalKind, with_causes};
 
 use crate::Store;
 use crate::action::RoomAccess;
@@ -190,6 +204,7 @@ pub const VERBS: &[&str] = &[
     "ban",
     "burn",
     "call",
+    "call-signal",
     "catalogue",
     "consent",
     "consents",
@@ -217,16 +232,19 @@ pub const VERBS: &[&str] = &[
     "leave",
     "link",
     "lookup",
+    "media-secret",
     "msgid",
     "password",
     "passwords",
     "plug",
     "push",
+    "rekey",
     "remove",
     "report",
     "resync",
     "role",
     "rooms",
+    "start-call",
     "status",
     "sync",
     "unban",
@@ -257,6 +275,17 @@ pub const HELP: &[&str] = &[
     "                read; your own copy stays; other software keeps it",
     "  call #channel <url> [<description>]  send a call to join; the URL",
     "                must be https:// or wss://",
+    "  start-call #channel [<nick>[,<nick>...]]  start a real-time call in",
+    "                the room, among the named nicks or everyone in it; the",
+    "                answer names the call room URI the other call commands take",
+    "  call-signal <call> <offer|answer|candidate> <sdp>  send one SDP signal",
+    "                in the call's own room; <call> is the room URI start-call",
+    "                answered with, and the SDP is the rest of the line",
+    "  rekey <call>  move the call's room to a new epoch, so every member",
+    "                derives a fresh media secret; <call> is the room URI",
+    "  media-secret <call>  show the call room's media secret for the current",
+    "                epoch, standard base64; use /msg *mimid, since IRC clients may",
+    "                log the line; it is input keying material, not a media key",
     "  devices [<user>]  list your devices (the clients bound to your account)",
     "                or a contact's, each with its fingerprint",
     "  forget-device <id>  forget a lost device: it is unbound and removed from your rooms",
@@ -447,6 +476,9 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "did-webvh",
         "epoch",
         "resync",
+        "start-call",
+        "call-signal",
+        "rekey",
     ];
     let mut lines = Vec::new();
     let mut keep = false;
@@ -516,6 +548,29 @@ pub const SYSTEM_CHAT_ROOM_HELP: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "start-call",
+        &[
+            "  start-call <room> [<user>[,<user>...]]  start a real-time call in the room,",
+            "                among the named users or everyone in it; the answer names the",
+            "                call room URI the other call commands take",
+        ],
+    ),
+    (
+        "call-signal",
+        &[
+            "  call-signal <call> <offer|answer|candidate> <sdp>  send one SDP signal",
+            "                in the call's own room; <call> is the room URI start-call",
+            "                answered with, and the SDP is the rest of the line",
+        ],
+    ),
+    (
+        "rekey",
+        &[
+            "  rekey <call>  move the call's room to a new epoch, so every member",
+            "                derives a fresh media secret; <call> is the room URI",
+        ],
+    ),
+    (
         "rooms",
         &["  rooms         list your rooms and their state, the ones you have left included"],
     ),
@@ -566,20 +621,47 @@ pub const SYSTEM_CHAT_CREATE_HELP: &[&str] = &[
     "                before those, as typed",
 ];
 
-/// The answer to `call` without a URL. It says a URL is REQUIRED rather
-/// than only showing the syntax, because a user who typed `call #chat`
-/// meaning "start a call" needs to learn that this front end cannot host
-/// one: a stock IRC client has no media stack and no way to exchange
-/// SDP, so a keyed call started from here would be a room nobody on IRC
-/// could join (bead mimid-1wgh.114.6 item 2). The link kind of call,
-/// which is what this command sends, needs somewhere to point.
-pub const CALL_USAGE: &str = "usage: call #channel <url> [<description>] \u{2014} a URL is required:      IRC can send a link to a call hosted elsewhere, but cannot host one itself";
+/// The answer to `call` without a URL: a URL is REQUIRED because this
+/// command sends the link kind of call to a call hosted elsewhere
+/// (mimi-content-10 §5.10). To start a call whose media is keyed by a
+/// room of this chat's, use `start-call` (bead mimid-1wgh.138.13); the
+/// two are separate so that a bare `call` is never read as one.
+pub const CALL_USAGE: &str = "usage: call #channel <url> [<description>] \u{2014} a URL is required:      call sends a link to a call hosted elsewhere; start-call starts one here";
 
 /// [`CALL_USAGE`] where a `<room>` is not a `#channel` ([`RoomName::Text`],
 /// the system Chat): a URL is required for the same reason, said without
 /// IRC's words.
 pub const CALL_USAGE_ROOM: &str = "usage: call <room> <url> [<description>] \u{2014} a URL is \
-     required: this sends a link to a call hosted elsewhere, https:// or wss://";
+     required: this sends a link to a call hosted elsewhere, https:// or wss://; start-call \
+     starts one here";
+
+/// The usage of `start-call` on a front end that speaks `dialect`.
+#[must_use]
+pub fn start_call_usage(dialect: &Dialect) -> String {
+    match dialect.room_name {
+        RoomName::Channel => {
+            "usage: start-call #channel [<nick>[,<nick>...]]; no nick calls everyone in the \
+             room"
+                .to_owned()
+        }
+        RoomName::Text => {
+            "usage: start-call <room> [<user>[,<user>...]]; no user calls everyone in the room"
+                .to_owned()
+        }
+    }
+}
+
+/// The usage of `call-signal`, `rekey` or `media-secret` (`command`):
+/// the call is named by the room URI `start-call` answered with.
+#[must_use]
+pub fn call_command_usage(command: &str) -> String {
+    match command {
+        "call-signal" => "usage: call-signal <call room URI> <offer|answer|candidate> <sdp>",
+        "rekey" => "usage: rekey <call room URI>",
+        _ => "usage: media-secret <call room URI>",
+    }
+    .to_owned()
+}
 
 /// How a front end names a user and a room in the usage lines of the
 /// commands that take one, and how its `create` reads a room's name.
@@ -666,6 +748,31 @@ pub enum Command<'a> {
         /// The rest of the line, spaces kept, trailing space cut.
         description: &'a str,
     },
+    /// `start-call <room> [<user>[,<user>...]]` (bead
+    /// mimid-1wgh.138.13): starts a real-time call in a room of its own
+    /// under the named parent.
+    StartCall {
+        /// The parent room as typed.
+        room: &'a str,
+        /// The comma-separated users to call, or `None` for everyone in
+        /// the parent.
+        among: Option<&'a str>,
+    },
+    /// `call-signal <call> <offer|answer|candidate> <sdp>` (bead
+    /// mimid-1wgh.138.13).
+    CallSignal {
+        /// The call's room as typed: its URI.
+        room: &'a str,
+        /// Which signal.
+        kind: SignalKind,
+        /// The session description or candidate, the rest of the line.
+        sdp: &'a str,
+    },
+    /// `rekey <call>` (bead mimid-1wgh.138.13). The call's room as typed.
+    Rekey(&'a str),
+    /// `media-secret <call>` (bead mimid-1wgh.138.13). The call's room as
+    /// typed.
+    MediaSecret(&'a str),
     /// `report <room> <words>...`.
     Report {
         /// The room as typed.
@@ -921,6 +1028,31 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
             None => Command::Usage(call_usage(dialect)),
         },
         ("call", None) => Command::Usage(call_usage(dialect)),
+        // Bead mimid-1wgh.138.13: the real-time call verbs. `call` stays
+        // the link kind, so starting a keyed call is `start-call`.
+        ("start-call", Some(room)) => {
+            let among = after_words(text, 2).trim();
+            Command::StartCall {
+                room,
+                among: (!among.is_empty()).then_some(among),
+            }
+        }
+        ("start-call", None) => Command::Usage(start_call_usage(dialect)),
+        ("call-signal", Some(room)) => {
+            let kind = words
+                .next()
+                .and_then(|word| SignalKind::from_token(&word.to_ascii_lowercase()));
+            let sdp = after_words(text, 3).trim_end();
+            match kind {
+                Some(kind) if !sdp.is_empty() => Command::CallSignal { room, kind, sdp },
+                _ => Command::Usage(call_command_usage("call-signal")),
+            }
+        }
+        ("call-signal", None) => Command::Usage(call_command_usage("call-signal")),
+        ("rekey", Some(room)) if words.next().is_none() => Command::Rekey(room),
+        ("rekey", _) => Command::Usage(call_command_usage("rekey")),
+        ("media-secret", Some(room)) if words.next().is_none() => Command::MediaSecret(room),
+        ("media-secret", _) => Command::Usage(call_command_usage("media-secret")),
         ("expire", None) => Command::Usage(format!(
             "usage: expire {} [<duration> or off]",
             room_word(dialect)
@@ -1461,7 +1593,7 @@ pub trait Caller {
     /// over the front-end socket. False by default, and for JMAP's system
     /// Chat, whose answer is a stored notice for every client of the
     /// account (decision mimid-1wgh.221). A command that makes a password
-    /// is run only where this is true.
+    /// or shows a media secret is run only where this is true.
     fn secrets_shown_once(&self) -> bool {
         false
     }
@@ -1551,6 +1683,18 @@ pub trait Caller {
 /// `rooms` and `invites`, by its channel names) does so before calling
 /// this.
 pub async fn run<'a, C: Caller + Send>(
+    caller: &mut C,
+    command: Command<'a>,
+) -> Option<Command<'a>> {
+    // One heap-boxed future for every verb. The match below has one
+    // branch per service command and its state machine is large; kept
+    // inline on a caller's stack it overflows a worker thread (the CTCP
+    // `sync` path and the operator commands are both reached here).
+    Box::pin(run_inner(caller, command)).await
+}
+
+/// [`run`]'s match, as one future [`run`] boxes.
+async fn run_inner<'a, C: Caller + Send>(
     caller: &mut C,
     command: Command<'a>,
 ) -> Option<Command<'a>> {
@@ -1679,6 +1823,13 @@ pub async fn run<'a, C: Caller + Send>(
             url,
             description,
         } => rooms::call(caller, room, url, description).await,
+        // Bead mimid-1wgh.138.13.
+        Command::StartCall { room, among } => calls::start_call(caller, room, among).await,
+        Command::CallSignal { room, kind, sdp } => {
+            calls::call_signal(caller, room, kind, sdp).await;
+        }
+        Command::Rekey(room) => calls::rekey(caller, room).await,
+        Command::MediaSecret(room) => calls::media_secret(caller, room).await,
         Command::Report { room, rest } => rooms::report(caller, room, &rest).await,
         Command::Remove { room, nicks } => rooms::take_out(caller, false, room, nicks).await,
         Command::Kick { room, nicks } => rooms::take_out(caller, true, room, nicks).await,

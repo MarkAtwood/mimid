@@ -4,6 +4,7 @@
 //! and decision mimid-1wgh.220's list.
 
 use super::*;
+use mimid_agent_core::SignalKind;
 
 const IRC: Dialect = Dialect {
     user: "nick, user URI or name@domain",
@@ -1053,6 +1054,111 @@ fn the_room_commands_are_shared_and_read_rooms_by_any_name() {
         parse("expire", &IRC),
         Command::Usage("usage: expire #channel [<duration> or off]".to_owned())
     );
+}
+
+/// Bead mimid-1wgh.138.13: the real-time call verbs. `start-call` takes
+/// an optional comma-separated subset of the parent's users;
+/// `call-signal` takes the kind and the SDP as the rest of the line;
+/// `rekey` and `media-secret` take one call room. A call room is named
+/// by the URI `start-call` answered with.
+#[test]
+fn real_time_call_verbs_parse() {
+    const CHAT: Dialect = Dialect {
+        user: "user URI or name@domain",
+        short: "user",
+        room: "a room URI",
+        room_name: RoomName::Text,
+    };
+    assert_eq!(
+        parse("start-call #plans", &IRC),
+        Command::StartCall {
+            room: "#plans",
+            among: None
+        }
+    );
+    assert_eq!(
+        parse(" START-CALL  #plans  bob,alice@example.org ", &IRC),
+        Command::StartCall {
+            room: "#plans",
+            among: Some("bob,alice@example.org")
+        }
+    );
+    assert_eq!(
+        parse("start-call", &IRC),
+        Command::Usage(start_call_usage(&IRC))
+    );
+    assert_eq!(
+        parse("start-call mimi://a.example/r/chat bob@a.example", &CHAT),
+        Command::StartCall {
+            room: "mimi://a.example/r/chat",
+            among: Some("bob@a.example")
+        }
+    );
+    assert_eq!(
+        parse(
+            "call-signal mimi://a.example/r/call OFFER v=0\r\ns=-\r\n",
+            &IRC
+        ),
+        Command::CallSignal {
+            room: "mimi://a.example/r/call",
+            kind: SignalKind::Offer,
+            sdp: "v=0\r\ns=-"
+        }
+    );
+    assert_eq!(
+        parse("call-signal mimi://a.example/r/call answer v=0", &CHAT),
+        Command::CallSignal {
+            room: "mimi://a.example/r/call",
+            kind: SignalKind::Answer,
+            sdp: "v=0"
+        }
+    );
+    for text in [
+        "call-signal",
+        "call-signal mimi://a.example/r/call",
+        "call-signal mimi://a.example/r/call video v=0",
+        "call-signal mimi://a.example/r/call offer",
+        "call-signal mimi://a.example/r/call offer   ",
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(call_command_usage("call-signal")),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse("rekey mimi://a.example/r/call", &IRC),
+        Command::Rekey("mimi://a.example/r/call")
+    );
+    assert_eq!(
+        parse("media-secret mimi://a.example/r/call", &CHAT),
+        Command::MediaSecret("mimi://a.example/r/call")
+    );
+    for (text, verb) in [
+        ("rekey", "rekey"),
+        ("rekey #a #b", "rekey"),
+        ("media-secret", "media-secret"),
+        ("media-secret #a extra", "media-secret"),
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(call_command_usage(verb)),
+            "{text}"
+        );
+    }
+    for word in ["start-call", "call-signal", "rekey", "media-secret"] {
+        assert_eq!(irc_only(&format!("{word} x")), None, "{word}");
+    }
+    let chat = help_for_system_chat().join("\n");
+    for entry in [
+        "  start-call <room>",
+        "  call-signal <call>",
+        "  rekey <call>",
+    ] {
+        assert!(chat.contains(entry), "{entry}: {chat}");
+    }
+    assert!(!chat.contains("  media-secret"), "{chat}");
+    assert!(!chat.contains('#'), "{chat}");
 }
 
 /// The lines `burn` answers over the socket, written out by hand, read

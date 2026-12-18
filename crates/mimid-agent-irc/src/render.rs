@@ -1140,10 +1140,11 @@ impl Session {
         // A keyed call announced elsewhere is a server NOTICE naming who
         // started it and saying this client cannot join, not the plain
         // line (bead mimid-1wgh.114.6 item 1). A stock IRC client has no
-        // media stack and no way to exchange SDP, so rendering the
-        // sentence as an ordinary message would offer something that
-        // silently does nothing. Decision mimid-1wgh.117: a chat event,
-        // never a live badge.
+        // media stack, so rendering the sentence as an ordinary message
+        // would offer something that silently does nothing. The service's
+        // explicit call verbs (bead mimid-1wgh.138.13) are the separate
+        // path for a media stack the user runs elsewhere. Decision
+        // mimid-1wgh.117: a chat event, never a live badge.
         match &m.sender {
             Some(sender) => {
                 let mask = sender.mask();

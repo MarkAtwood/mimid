@@ -22,6 +22,10 @@
 //!   answer is a stored notice that every client of the account reads,
 //!   a push may carry and IRC replays (decision mimid-1wgh.221).
 //!   `AppPassword/set` and the CLI make one and keep no copy.
+//! - `media-secret` is refused for the same reason (bead
+//!   mimid-1wgh.138.13): it would carry the call's media secret. The
+//!   other real-time call verbs (`start-call`, `call-signal`, `rekey`)
+//!   are taken, a call named by its room URI.
 //! - The operator's `users` commands (bead mimid-9pkw) run here too,
 //!   after the one check of the owner's operator flag. `users add` and
 //!   `users password` are refused for the same reason as `password add`:
@@ -95,6 +99,9 @@ const HELP_HERE: &[&str] = &[
      `mimid-agent <config> app-password add`.",
     "users add and users password make an app password, so they are not taken here \
      either: run them from IRC's *mimid service or the CLI.",
+    "media-secret is not taken here: its answer would carry the call's media secret, and an \
+     answer is a stored notice every client of this account reads. Run it from IRC's *mimid \
+     service.",
 ];
 
 /// The answer to `password add` (decision mimid-1wgh.221).

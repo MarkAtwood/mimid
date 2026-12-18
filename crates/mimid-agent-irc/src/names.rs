@@ -881,12 +881,16 @@ impl Names {
     /// A **call's own room** gets no channel either (bead
     /// mimid-1wgh.114.6). It is a room carrying the call marker
     /// ([`Room::call`]; decision mimid-1wgh.205) that `Store::start_call`
-    /// invited this user to, and a stock IRC client cannot join the call it carries: it has no
-    /// media stack to give a media secret to and no way to exchange SDP.
-    /// Given a channel it became a trap — an unnamed channel appearing
-    /// for every call, whose signalling messages are not content and
-    /// whose "join" does nothing. The JMAP front end skips these rooms
-    /// for the same reason (`mimid_agent_jmap`'s `Render::is_call_room`).
+    /// invited this user to, and a stock IRC client has no media stack to
+    /// give a media secret to. Given a channel it became a trap — an
+    /// unnamed channel appearing for every call, whose signalling
+    /// messages are not content and whose "join" does nothing. The
+    /// service's explicit `start-call`, `call-signal`, `rekey` and
+    /// `media-secret` commands (bead mimid-1wgh.138.13) are how an IRC
+    /// user drives a call for a media stack they run elsewhere; they
+    /// name the call by its room URI, not by a channel. The JMAP front
+    /// end skips these rooms for the same reason
+    /// (`mimid_agent_jmap`'s `Render::is_call_room`).
     ///
     /// A **second one-to-one room with the same user** (bead
     /// mimid-7n7n.22; decision mimid-1wgh.199) is a
@@ -2013,7 +2017,8 @@ mod tests {
     /// Oracle: bead mimid-1wgh.114.6: a stock IRC client cannot join a
     /// keyed call, so the call's own room must not appear as a channel.
     /// Given one it was a trap: an unnamed channel for every call, whose
-    /// "join" does nothing.
+    /// "join" does nothing. The explicit service verbs of bead
+    /// mimid-1wgh.138.13 name the room by URI instead.
     #[test]
     fn a_calls_own_room_is_not_a_channel() {
         let mut names = Names::new(ME);

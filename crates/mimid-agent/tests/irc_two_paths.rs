@@ -380,8 +380,10 @@ async fn ctcp_to_the_service_reads_the_same_in_and_out_of_process() {
         &lines[0]
     };
 
-    // CLIENTINFO names every service verb, from the one list.
-    let info = one("\x01CLIENTINFO\x01");
+    // CLIENTINFO names every service verb, from the one list. It can take
+    // more than one reply now that the list outgrew one IRC line (bead
+    // mimid-1wgh.138.13); together they name all of them.
+    let info = answer("\x01CLIENTINFO\x01").join(" ");
     for verb in mimid_agent_store::service::VERBS {
         let upper = verb.to_ascii_uppercase();
         assert!(

@@ -957,6 +957,104 @@ async fn edit_works_in_the_system_chat() {
     alice.stop().await;
 }
 
+/// Bead mimid-1wgh.138.13: the real-time call verbs in the system Chat:
+/// `start-call`, `call-signal` and `rekey` run against the call's own
+/// room, named by the URI `start-call` answers with. `media-secret` is
+/// refused: the answer would be a stored notice every client reads, and
+/// the secret is in neither the records nor the database afterwards
+/// (decision mimid-1wgh.221).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_time_calls_work_in_the_system_chat_except_for_the_media_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
+    alice.store.tell_reachability(false).await;
+    let client = alice.client().await;
+    let chat = alice.store.system_chat().unwrap().key;
+
+    let help = ask(&client, &chat, "help").await;
+    for entry in [
+        "  start-call <room>",
+        "  call-signal <call>",
+        "  rekey <call>",
+    ] {
+        assert!(help.contains(entry), "{entry}: {help}");
+    }
+    assert!(!help.contains("  media-secret"), "{help}");
+    assert!(help.contains("media-secret is not taken here"), "{help}");
+
+    let deck = alice
+        .store
+        .create_room(alice.store.new_key(), "deck", &[])
+        .await
+        .unwrap();
+    let parent = deck.uri.clone();
+    let said = ask(&client, &chat, &format!("start-call {parent}")).await;
+    let call_uri = said
+        .split_whitespace()
+        .find(|word| word.starts_with("mimi://a.example/r/") && *word != parent)
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_owned();
+    assert_ne!(call_uri, parent, "{said}");
+    let call = alice
+        .store
+        .state()
+        .rooms
+        .values()
+        .find(|room| room.uri == call_uri && room.call)
+        .cloned()
+        .expect("the call room the command made");
+    assert_eq!(call.parent.as_deref(), Some(parent.as_str()));
+
+    let said = ask(
+        &client,
+        &chat,
+        &format!("call-signal {call_uri} offer v=0 o=- 1 1 IN IP4 127.0.0.1 s=-"),
+    )
+    .await;
+    assert!(said.contains("sent offer call signal"), "{said}");
+
+    let before = alice.store.agent().lock().await.epoch(&call_uri).unwrap();
+    let said = ask(&client, &chat, &format!("rekey {call_uri}")).await;
+    assert!(said.contains("rekeyed to a new epoch"), "{said}");
+    let after = alice.store.agent().lock().await.epoch(&call_uri).unwrap();
+    assert!(after > before, "{before} -> {after}");
+
+    let said = ask(&client, &chat, &format!("media-secret {call_uri}")).await;
+    assert!(said.starts_with("media-secret is not taken here"), "{said}");
+    // The refusal did not export it: the store's own export is still
+    // there, and its bytes appear in no stored system-Chat body or in
+    // the database.
+    let secret = alice.store.media_secret(&call.key).await.unwrap();
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(secret.expose_secret());
+    alice.store.save().await.unwrap();
+    let bodies: Vec<String> = client
+        .messages(&chat)
+        .await
+        .iter()
+        .filter_map(|m| m["body"].as_str().map(str::to_owned))
+        .collect();
+    let all = bodies.join("\n");
+    assert!(!all.contains(&encoded), "{all}");
+    for entry in std::fs::read_dir(alice.store.database_path().parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !bytes
+                .windows(encoded.len())
+                .any(|window| window == encoded.as_bytes()),
+            "{} holds the media secret",
+            path.display()
+        );
+    }
+
+    alice.stop().await;
+}
+
 /// Bead mimid-hehk.254: `push` lists the user's push subscriptions,
 /// every front end's, numbered oldest first, and `push drop <n>` drops
 /// one, the same over IRC's `*mimid` and in the system Chat (one parser,

@@ -252,9 +252,9 @@ notified as an empty value (decision `mimid-1wgh.171`).
 ## The service nick
 
 What IRC has no verb for reaches `/msg *mimid` (epic `mimid-1wgh.138`):
-`accept`, `allow`, `deny`, `burn`, `call`, `dcc`, `devices`, `expire`,
-`forget-device`, `help`, `identity`, `invites`, `link`, `password`,
-`passwords`, `report`, `rooms`, `sync`, `unverify`, `verify`,
+`accept`, `allow`, `deny`, `burn`, `call`, `call-signal`, `dcc`, `devices`, `expire`,
+`forget-device`, `help`, `identity`, `invites`, `link`, `media-secret`, `password`,
+`passwords`, `report`, `rekey`, `rooms`, `start-call`, `sync`, `unverify`, `verify`,
 `version`, `whoami`, `xdcc`. The same commands are reachable
 as the raw verb `MIMID`, as `SQUERY *mimid`, and as a CTCP query to
 the nick, answered in framed CTCP replies (§CTCP above).

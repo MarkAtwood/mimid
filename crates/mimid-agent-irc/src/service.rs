@@ -28,12 +28,15 @@
 //! IRC's part: the [`Caller`] that answers in NOTICEs and names a user by
 //! nick and a room by channel, and the commands only IRC serves: `help`
 //! with IRC's prose, `dcc`, `xdcc`, and `password add`, which the system
-//! Chat refuses (decision mimid-1wgh.221). `rooms` and
+//! Chat refuses (decision mimid-1wgh.221), and `media-secret`, whose
+//! answer would be stored there (bead mimid-1wgh.138.13). `rooms` and
 //! `invites` are answered here too, by the channel names this front end
 //! holds, though the system Chat takes both; the room commands (`expire`,
-//! `burn`, `call`, `report`, `remove`, `kick`, `link`) are the shared
+//! `burn`, `call`, `report`, `remove`, `kick`, `link`), and the call
+//! commands (`start-call`, `call-signal`, `rekey`), are the shared
 //! module's, a channel this connection does not show refused here first
-//! with IRC's words (bead mimid-1wgh.138.14). The operator's `users`
+//! with IRC's words (beads mimid-1wgh.138.14, mimid-1wgh.138.13). The
+//! operator's `users`
 //! commands (bead mimid-9pkw) are the agent's: out of process they go
 //! there as any command that names no IRC object does, and the agent
 //! checks the user's operator flag once, before it starts or stops
@@ -61,6 +64,10 @@
 //!   channel sent as its room URI and a nick as its user's URI; `call`
 //!   too, though the front-end protocol has no request for a call (bead
 //!   mimid-1wgh.138.21, superseding decision mimid-1wgh.301's refusal).
+//!   The real-time call commands (`start-call`, `call-signal`, `rekey`
+//!   and `media-secret`; bead mimid-1wgh.138.13) run at the agent the
+//!   same way: a call has no channel, so `start-call` takes the parent's
+//!   channel and the others the call room URI its answer named.
 //!   The answer is said as in process (bead mimid-1wgh.138.22): the room
 //!   it names first by URI is named by its channel, and a line `burn` or
 //!   `call` sent is known by the msgid the answer names
@@ -438,54 +445,108 @@ impl Session {
             }
             return None;
         }
-        // The room commands (bead mimid-1wgh.138.14) name a room, sent as
-        // its URI if it is a channel here, and a one-to-one room by its
-        // other user's nick, sent as the user's URI; `remove` and `kick`
-        // then name users, each sent as the user's URI; the rest of the
-        // line goes as typed. `edit` (bead mimid-1wgh.138.12) and `call`
-        // (bead mimid-1wgh.138.21) are among them.
-        let room_command = match &command {
+        // The room commands (beads mimid-1wgh.138.14 and
+        // mimid-1wgh.138.13) name a room, sent as its URI if it is a
+        // channel here, and a one-to-one room by its other user's nick,
+        // sent as the user's URI. `start-call` also names users, sent as
+        // URIs; `call-signal`, `rekey` and `media-secret` name a call by
+        // the room URI `start-call` answered with (a call room has no
+        // channel). The rest of the line goes as typed.
+        enum Routed<'a> {
+            /// A room, and whether a name that is no URI or number may be
+            /// a one-to-one room's other user.
+            Room(&'a str, bool),
+            Users(&'a str, &'a str),
+            Start(&'a str, Option<&'a str>),
+        }
+        let routed = match &command {
             Command::Expire { room, .. }
             | Command::Burn { room, .. }
             | Command::Call { room, .. }
             | Command::Report { room, .. }
             | Command::Link { room, .. }
-            | Command::Edit { room, .. } => Some((*room, None)),
+            | Command::Edit { room, .. } => Some(Routed::Room(room, true)),
+            // A call's own room has no channel and no other user to name
+            // it by: it is named by the URI `start-call` answered with.
+            Command::CallSignal { room, .. }
+            | Command::Rekey(room)
+            | Command::MediaSecret(room) => Some(Routed::Room(room, false)),
             Command::Remove { room, nicks } | Command::Kick { room, nicks } => {
-                Some((*room, Some(*nicks)))
+                Some(Routed::Users(room, nicks))
             }
+            Command::StartCall { room, among } => Some(Routed::Start(room, *among)),
             _ => None,
         };
-        if let Some((room, users)) = room_command {
+        if let Some(routed) = routed {
             let verb = text.split_whitespace().next().unwrap_or_default();
-            let room = if room.starts_with(['#', '&']) {
-                let Some(uri) = self.room_uri_named(room) else {
-                    self.service_says(&format!("{room}: no such channel here"));
-                    return None;
-                };
-                uri
-            } else if users.is_none()
-                && mimid_agent_store::catalogue::scan::room_uri(room).is_none()
-                && !room.bytes().all(|b| b.is_ascii_digit())
-            {
-                self.service_user(room)?
-            } else {
-                room.to_owned()
-            };
-            let sent = match users {
-                Some(users) => {
+            let (room, sent) = match routed {
+                Routed::Room(room, direct) => {
+                    let room = if room.starts_with(['#', '&']) {
+                        let Some(uri) = self.room_uri_named(room) else {
+                            self.service_says(&format!("{room}: no such channel here"));
+                            return None;
+                        };
+                        uri
+                    } else if direct
+                        && mimid_agent_store::catalogue::scan::room_uri(room).is_none()
+                        && !room.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        self.service_user(room)?
+                    } else {
+                        room.to_owned()
+                    };
+                    let rest = service::after_words(text, 2);
+                    (
+                        room.clone(),
+                        format!("{verb} {room} {rest}").trim_end().to_owned(),
+                    )
+                }
+                Routed::Users(room, users) => {
+                    let room = if room.starts_with(['#', '&']) {
+                        let Some(uri) = self.room_uri_named(room) else {
+                            self.service_says(&format!("{room}: no such channel here"));
+                            return None;
+                        };
+                        uri
+                    } else {
+                        room.to_owned()
+                    };
                     let mut uris = Vec::new();
                     for user in users.split(',').filter(|u| !u.is_empty()) {
                         uris.push(self.service_user(user)?);
                     }
                     let rest = service::after_words(text, 3);
-                    format!("{verb} {room} {} {rest}", uris.join(","))
-                        .trim_end()
-                        .to_owned()
+                    (
+                        room.clone(),
+                        format!("{verb} {room} {} {rest}", uris.join(","))
+                            .trim_end()
+                            .to_owned(),
+                    )
                 }
-                None => {
-                    let rest = service::after_words(text, 2);
-                    format!("{verb} {room} {rest}").trim_end().to_owned()
+                Routed::Start(room, among) => {
+                    let room = if room.starts_with(['#', '&']) {
+                        let Some(uri) = self.room_uri_named(room) else {
+                            self.service_says(&format!("{room}: no such channel here"));
+                            return None;
+                        };
+                        uri
+                    } else if mimid_agent_store::catalogue::scan::room_uri(room).is_none()
+                        && !room.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        self.service_user(room)?
+                    } else {
+                        room.to_owned()
+                    };
+                    let mut sent = format!("{verb} {room}");
+                    if let Some(among) = among {
+                        let mut uris = Vec::new();
+                        for user in among.split(',').map(str::trim) {
+                            uris.push(self.service_user(user)?);
+                        }
+                        sent.push(' ');
+                        sent.push_str(&uris.join(","));
+                    }
+                    (room, sent)
                 }
             };
             // `burn` and `call` each send a message, the connection's own.
@@ -931,7 +992,11 @@ impl Session {
             | Command::Remove { room, .. }
             | Command::Kick { room, .. }
             | Command::Link { room, .. }
-            | Command::Edit { room, .. } => *room,
+            | Command::Edit { room, .. }
+            | Command::StartCall { room, .. }
+            | Command::CallSignal { room, .. }
+            | Command::Rekey(room)
+            | Command::MediaSecret(room) => *room,
             _ => return None,
         };
         (room.starts_with(['#', '&']) && self.shown_room(room).is_none()).then_some(room)
