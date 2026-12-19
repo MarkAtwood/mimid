@@ -804,7 +804,16 @@ impl Follower {
     /// probed, unless the request got no answer at all (the connection
     /// refused or dropped, or the timeout passed): then the hub's
     /// remaining rooms wait for the next round, so a dead hub costs one
-    /// timeout per round rather than one per room.
+    /// timeout per round rather than one per room. A hub that keeps
+    /// answering 503 is left the same way after
+    /// `REJECTED_503_SWEEP_LIMIT` consecutive answers (bead
+    /// mimid-hehk.342): it is up, but not serving this sweep, and asking
+    /// its remaining rooms would only spend requests. One 503 does not
+    /// stop the sweep, since a single room's failure may be transient.
+    ///
+    /// Only rooms with a current local member are offered by
+    /// [`Store::probeable_rooms`](crate::store::Store::probeable_rooms),
+    /// so a room this provider has nobody in is not asked about.
     ///
     /// # Errors
     ///
@@ -828,17 +837,27 @@ impl Follower {
     }
 
     /// [`Follower::probe_all`]'s sweep of the rooms of `hub`, in order,
-    /// stopping at the first request that got no answer.
+    /// stopping at the first request that got no answer, or after
+    /// [`REJECTED_503_SWEEP_LIMIT`] consecutive 503 answers.
     async fn probe_hub(&self, hub: String, rooms: Vec<(String, u64, bool)>) -> usize {
         let total = rooms.len();
         let mut recovered = 0usize;
+        let mut unavailable = 0usize;
         for (done, (room_id, highest, gap)) in rooms.into_iter().enumerate() {
             let mut unanswered = false;
             if gap {
                 match self.fill_gap(&room_id).await {
-                    Ok(found) => recovered += found,
+                    Ok(found) => {
+                        recovered += found;
+                        unavailable = 0;
+                    }
                     Err(error) => {
                         unanswered = no_answer(&error);
+                        unavailable = if rejected_503(&error) {
+                            unavailable + 1
+                        } else {
+                            0
+                        };
                         // One line per window: a hub that is down
                         // would otherwise write one per room per probe
                         // (bead mimid-hehk.199).
@@ -855,11 +874,19 @@ impl Follower {
                     }
                 }
             }
-            if !unanswered {
+            if !unanswered && unavailable < REJECTED_503_SWEEP_LIMIT {
                 match self.probe(&room_id, highest).await {
-                    Ok(found) => recovered += found,
+                    Ok(found) => {
+                        recovered += found;
+                        unavailable = 0;
+                    }
                     Err(error) => {
                         unanswered = no_answer(&error);
+                        unavailable = if rejected_503(&error) {
+                            unavailable + 1
+                        } else {
+                            0
+                        };
                         tracing::warn!(
                             name: "catch_up_probe_failed",
                             room_id,
@@ -878,6 +905,19 @@ impl Follower {
                         skipped,
                         "the hub did not answer; its other rooms wait for the \
                          next probe"
+                    );
+                }
+                break;
+            }
+            if unavailable >= REJECTED_503_SWEEP_LIMIT {
+                let skipped = total - done - 1;
+                if skipped > 0 {
+                    tracing::warn!(
+                        name: "catch_up_probe_hub_skipped",
+                        hub,
+                        skipped,
+                        "the hub answered 503 to repeated catch-up requests; \
+                         its other rooms wait for the next probe"
                     );
                 }
                 break;
@@ -948,6 +988,28 @@ impl LocalDelivery for Arc<Follower> {
         }
         Ok(())
     }
+}
+
+/// How many consecutive `503 Service Unavailable` answers end one hub's
+/// catch-up sweep for the round.
+///
+/// INVENTED, NOT FROM SPEC (bead mimid-hehk.342): one 503 may be a
+/// single room's transient failure, but a hub that keeps answering 503
+/// is not serving this sweep, and asking its remaining rooms would only
+/// spend requests. Two is the smallest repeated signal and bounds the
+/// waste at one extra request. Any answer other than 503, including a
+/// catch-up refusal in a 200, resets the count.
+const REJECTED_503_SWEEP_LIMIT: usize = 2;
+
+/// Whether `error` is a peer's HTTP 503 answer. The hub answered, so
+/// [`no_answer`] is false; a run of these is what
+/// [`REJECTED_503_SWEEP_LIMIT`] stops a sweep for.
+fn rejected_503(error: &FollowerError) -> bool {
+    matches!(
+        error,
+        FollowerError::Peer(peer)
+            if matches!(**peer, PeerError::Rejected { status: 503, .. })
+    )
 }
 
 /// Whether `error` is a request to a room's hub that got no answer at

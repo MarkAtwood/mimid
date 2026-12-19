@@ -130,6 +130,18 @@ async fn hosting(dir: &std::path::Path, room_id: &str) -> Provider {
         .await
         .unwrap();
     provider
+        .stack()
+        .store
+        .add_follower_member(
+            room_id,
+            &provider.domain,
+            std::str::from_utf8(ALICE).unwrap(),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    provider
 }
 
 /// The follower's log of `room_id`, sorted by hub timestamp.

@@ -409,10 +409,12 @@ Follower side:
   moment; a fill that fails or stops short keeps the gap, and the probe
   of decision mimid-1wgh.37.104.11 fills a recorded gap before it asks
   past the highest (bead mimid-hehk.47); the probe sweeps each hub on
-  its own, all hubs together and one room at a time within a hub, and
-  leaves a hub's other rooms for the next round once a request to it
-  gets no answer, so a hub that is down holds up neither another hub's
-  rooms nor its own for more than one timeout (bead mimid-hehk.50);
+  its own, all hubs together and one room at a time within a hub, only
+  for rooms with a current local member, and leaves a hub's other rooms
+  for the next round once a request to it gets no answer or it has
+  answered 503 twice in a row: a dead hub costs at most one timeout per
+  round and a hub refusing catch-up two requests (beads
+  mimid-hehk.50, mimid-hehk.342);
   for a room this provider's own hub hosts, ask that hub in process
   rather than over HTTP, since its own domain is a fanout destination
   like any other and its outbox can shed or lose that fanout too

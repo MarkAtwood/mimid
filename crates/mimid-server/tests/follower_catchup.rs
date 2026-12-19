@@ -188,18 +188,45 @@ fn entry(sequence: u64, fanout: &[u8]) -> CatchUpEntry {
     }
 }
 
+/// Gives `room_id` a current local member, as a join leaves one.
+async fn with_local_member(p: &Provider, room_id: &str, hub: &str) {
+    p.store
+        .add_follower_member(room_id, &domain_of(hub), BOB_URI, 0, 1)
+        .await
+        .unwrap();
+}
+
+/// Makes the follower hold sequence 1 of `room_id` for a local member.
+async fn follow_at(p: &Provider, room_id: &str, hub: &str) {
+    with_local_member(p, room_id, hub).await;
+    p.follower
+        .accept_fanout_at(
+            room_id,
+            &domain_of(hub),
+            &application_fanout(T1, APPLICATION_1),
+            1,
+        )
+        .await
+        .unwrap();
+}
+
 /// A follower whose hub is `hub`, following rooms of a.example.
 async fn follower_of(hub: &MockHub) -> Provider {
-    Provider::start_with_peers(
+    let p = Provider::start_with_peers(
         FOLLOWER_DOMAIN,
         BTreeMap::from([(domain_of("a.example"), hub.base.clone())]),
     )
-    .await
+    .await;
+    // A follower probes the rooms its users are still in (bead
+    // mimid-hehk.342), so a normal catch-up fixture has one.
+    with_local_member(&p, ROOM, "a.example").await;
+    p
 }
 
 /// Puts the follower at sequence 1 and then jumps to 3, so sequence 2 is
 /// the recorded gap.
 async fn with_a_gap(p: &Provider) {
+    with_local_member(p, ROOM, "a.example").await;
     p.follower
         .accept_fanout_at(
             ROOM,
@@ -1015,6 +1042,7 @@ async fn follower_with_a_dead_peer(
     )
     .await;
     for room in dead_rooms {
+        with_local_member(&p, room, "a-dead.example").await;
         p.follower
             .accept_fanout_at(
                 room,
@@ -1124,15 +1152,7 @@ async fn a_peer_that_fails_is_not_asked_again_this_round() {
     )
     .await;
     let p = follower_with_a_dead_peer(&hub, dead_addr, &[DEAD_ROOM, DEAD_ROOM_2]).await;
-    p.follower
-        .accept_fanout_at(
-            ROOM,
-            &domain_of("a.example"),
-            &application_fanout(T1, APPLICATION_1),
-            1,
-        )
-        .await
-        .unwrap();
+    follow_at(&p, ROOM, "a.example").await;
 
     assert_eq!(
         p.follower.probe_all().await.unwrap(),
@@ -1144,6 +1164,152 @@ async fn a_peer_that_fails_is_not_asked_again_this_round() {
         1,
         "the dead peer's second room was asked after its first failed"
     );
+}
+
+/// A room that is followed but has no current local member is not
+/// probed: there is nobody here for whom its missed fanout would be
+/// recovered (bead mimid-hehk.342). One such room never had a member;
+/// the other lost its last one, and then an in-flight fanout moved its
+/// stored position again, so leaving did not leave it at zero.
+///
+/// Oracle: only the room with a current member is asked about.
+#[tokio::test]
+async fn a_room_without_a_current_local_member_is_not_probed() {
+    let hub = MockHub::start(true, Vec::new()).await;
+    let p = follower_of(&hub).await;
+    let never = "mimi://a.example/r/never-joined";
+    let left = "mimi://a.example/r/left";
+    p.follower
+        .accept_fanout_at(
+            ROOM,
+            &domain_of("a.example"),
+            &application_fanout(T1, APPLICATION_1),
+            1,
+        )
+        .await
+        .unwrap();
+    p.follower
+        .accept_fanout_at(
+            never,
+            &domain_of("a.example"),
+            &application_fanout(T1, APPLICATION_1),
+            7,
+        )
+        .await
+        .unwrap();
+    with_local_member(&p, left, "a.example").await;
+    p.follower
+        .accept_fanout_at(
+            left,
+            &domain_of("a.example"),
+            &application_fanout(T1, APPLICATION_1),
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(p.store.leave_follower_room(left, BOB_URI, 2).await.unwrap());
+    p.follower
+        .accept_fanout_at(
+            left,
+            &domain_of("a.example"),
+            &application_fanout(T2, APPLICATION_2),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        p.store
+            .follower_position(left)
+            .await
+            .unwrap()
+            .unwrap()
+            .highest,
+        2,
+        "the fanout after the last member left gives the room a position \
+         again"
+    );
+
+    assert_eq!(p.follower.probe_all().await.unwrap(), 0);
+    assert_eq!(
+        hub.asked(),
+        vec![1],
+        "only the room with a current local member was probed: {:?}",
+        hub.asked()
+    );
+}
+
+/// One 503 can be a room's own transient failure, so it does not end a
+/// hub's sweep (bead mimid-hehk.342). Only repeated 503s do.
+///
+/// Oracle: all three of the hub's rooms are asked.
+#[tokio::test]
+async fn one_503_does_not_stop_a_hubs_sweep() {
+    let hub = MockHub::start(true, Vec::new()).await;
+    let p = follower_of(&hub).await;
+    let others = ["mimi://a.example/r/two-503", "mimi://a.example/r/three-503"];
+    follow_at(&p, ROOM, "a.example").await;
+    for room in others {
+        follow_at(&p, room, "a.example").await;
+    }
+    hub.fail_next(1);
+
+    assert_eq!(p.follower.probe_all().await.unwrap(), 0);
+    assert_eq!(
+        hub.asked().len(),
+        3,
+        "the first 503 did not stop the other rooms: {:?}",
+        hub.asked()
+    );
+}
+
+/// A hub that answers 503 for one room after another stops being asked
+/// for the rest of the round, after two in a row; one 503 may be
+/// transient, but repeated ones say the hub is not serving this
+/// provider (bead mimid-hehk.342). Other hubs are swept at the same time
+/// and are unaffected.
+///
+/// Oracle: the unhealthy hub's four rooms cost two requests, not four,
+/// while the healthy hub's tail is recovered.
+#[tokio::test]
+async fn repeated_503s_stop_only_that_hubs_sweep() {
+    let healthy = MockHub::start(
+        true,
+        vec![CatchUpResponse::served(
+            2,
+            vec![entry(2, &application_fanout(T2, APPLICATION_2))],
+        )],
+    )
+    .await;
+    let unavailable = MockHub::start(true, Vec::new()).await;
+    let p = Provider::start_with_peers(
+        FOLLOWER_DOMAIN,
+        BTreeMap::from([
+            (domain_of("a.example"), healthy.base.clone()),
+            (domain_of("busy.example"), unavailable.base.clone()),
+        ]),
+    )
+    .await;
+    follow_at(&p, ROOM, "a.example").await;
+    for room in [
+        "mimi://busy.example/r/one",
+        "mimi://busy.example/r/two",
+        "mimi://busy.example/r/three",
+        "mimi://busy.example/r/four",
+    ] {
+        follow_at(&p, room, "busy.example").await;
+    }
+    unavailable.fail_next(usize::MAX);
+
+    let recovered = p.follower.probe_all().await.unwrap();
+
+    assert_eq!(recovered, 1, "the healthy hub's tail was recovered");
+    assert_eq!(
+        unavailable.asked().len(),
+        2,
+        "two consecutive 503s ended that hub's sweep: {:?}",
+        unavailable.asked()
+    );
+    assert_eq!(healthy.asked(), vec![1], "the healthy hub was asked");
 }
 
 /// A burst of answers that do not advance writes one line, the first,

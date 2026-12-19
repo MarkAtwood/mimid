@@ -379,10 +379,11 @@ impl Store {
             .await
     }
 
-    /// Every followed room whose fanout this provider could probe, with
-    /// the highest sequence held and whether a gap is recorded, for the
-    /// probe of decision mimid-1wgh.37.104.11, which fills that gap
-    /// first (bead mimid-hehk.47).
+    /// Every followed room with a current local member whose fanout this
+    /// provider could probe, with the highest sequence held and whether a
+    /// gap is recorded, for the probe of decision
+    /// mimid-1wgh.37.104.11, which fills that gap first (bead
+    /// mimid-hehk.47).
     ///
     /// Rooms whose highest is 0 ARE LEFT OUT, and that is the point. A
     /// hub that does not number its fanout -- every implementation but
@@ -390,6 +391,11 @@ impl Store {
     /// for the room's whole retained history. So a 0 means "nothing to
     /// ask about", exactly as it does everywhere else this column is
     /// read.
+    ///
+    /// A room with no current local member is left out too (bead
+    /// mimid-hehk.342): the provider has no destination for its fanout,
+    /// so asking would only spend requests. The row stays, and a later
+    /// join makes the room probeable again.
     ///
     /// A room that has lost a range to the hub's retention is probed
     /// like any other: the lost range is no longer its gap, and the
@@ -402,8 +408,12 @@ impl Store {
     /// [`StoreError::OutOfRange`] if a stored value is negative.
     pub async fn probeable_rooms(&self) -> Result<Vec<(String, u64, bool)>, StoreError> {
         let rows: Vec<(String, i64, bool)> = sqlx::query_as(
-            "SELECT room_id, highest_fanout_seq, gap_from IS NOT NULL FROM follower_room \
-             WHERE highest_fanout_seq > 0 ORDER BY room_id",
+            "SELECT r.room_id, r.highest_fanout_seq, r.gap_from IS NOT NULL \
+             FROM follower_room r \
+             WHERE r.highest_fanout_seq > 0 \
+               AND EXISTS (SELECT 1 FROM follower_member m \
+                           WHERE m.room_id = r.room_id AND m.left_at IS NULL) \
+             ORDER BY r.room_id",
         )
         .fetch_all(&self.reader)
         .await?;
