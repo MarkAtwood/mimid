@@ -451,14 +451,23 @@ As built (bead mimid-vc8m.6):
   the one agent. The subscriptions stay per user. Separate keys per user
   would let a push service tell the users of one agent apart, which it
   can do anyway by endpoint, and would cost a key per user.
-- **Operator tools.** `dump` and `danger out-of-sync` take `--user
-  <name>` (a `users.name`) and need it with several users; with one it
-  may be left out. `dump <table> --user <name>` writes that user's rows
-  of a table keyed by user. `dump users` is allowed to a terminal and
-  never writes `live_token` or `scram_salt` (`dump::SECRET_COLUMNS`).
-  `app-password` needs a configured user; `rotate-token` works either
-  way. Telemetry's `service.instance.id` is the state directory when no
-  user is configured.
+- **Operator tools.** `do`, `dump live`, `dump sync`, `dump` and
+  `danger out-of-sync` take `--user <name>` (a `users.name`) and need it
+  with several users; with one it may be left out. `dump <table> --user
+  <name>` writes that user's rows of a table keyed by user. `dump users`
+  is allowed to a terminal and never writes `live_token` or `scram_salt`
+  (`dump::SECRET_COLUMNS`). The three runtime commands ask the daemon's
+  operator endpoint on the loopback listener, which is the operator's
+  and not a user route: `GET /mimid/users/state?user=<name>`,
+  `POST /mimid/users/sync?user=<name>` and
+  `POST /mimid/users/do?user=<name>` sit behind the same
+  `http::operator_guard` as the `users` commands, accept the agent token
+  only (an app password is refused), and select the running user whose
+  store the command acts on (bead mimid-hehk.192). The user-facing
+  `/mimid/state`, `/mimid/sync` and `/mimid/do` routes stay for a user's
+  own credential. `app-password` needs a configured user; `rotate-token`
+  works either way. Telemetry's `service.instance.id` is the state
+  directory when no user is configured.
 
 ### 5.1 The write gate
 
@@ -1236,15 +1245,18 @@ As built (bead mimid-vc8m.7.1; mimid-agent's `users` module):
 As built (bead mimid-vc8m.7.2; the daemon's `Roster`, mimid-agent's
 `users::operator_router`):
 
-- **The endpoint.** `POST /mimid/users/{add,disable,enable,password}`
-  and `GET /mimid/users/status` (the enabled users the daemon does not
-  run, for `users list`; bead mimid-hehk.266) on the plain loopback
-  listener (`listen`) only, merged beside the
-  per-user routes and not behind `guard`, since it is no user's. Its
-  one check is `http::operator_guard`: the Host check, then the agent
-  token as a bearer, `Logins::check_hello` answering the operator's
-  login; an app password (it has a dot) is refused unchecked, even its
-  own user's; failures slowed per source. The CLI asks it when it cannot
+- **The endpoint.** `POST /mimid/users/{add,disable,enable,password}`,
+  `GET /mimid/users/status` (the enabled users the daemon does not
+  run, for `users list`; bead mimid-hehk.266), and the operator's
+  `GET /mimid/users/state`, `POST /mimid/users/sync` and
+  `POST /mimid/users/do`, each with `?user=<name>` for the running user
+  the operation is on (bead mimid-hehk.192), on the plain loopback
+  listener (`listen`) only, merged beside the per-user routes and not
+  behind `guard`, since it is no user's. Its one check is
+  `http::operator_guard`: the Host check, then the agent token as a
+  bearer, `Logins::check_hello` answering the operator's login; an app
+  password (it has a dot) is refused unchecked, even its user's; failures
+  slowed per source. The CLI asks it when it cannot
   take the lock, at the configuration's `listen` with the token from
   `agent-token`; `listen` absent or on port 0 is refused
   (`UsersError::DaemonRunning`). `add` still makes the hub's account in

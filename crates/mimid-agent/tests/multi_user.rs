@@ -711,7 +711,127 @@ async fn dump_and_danger_name_their_user_with_several() {
     let _ = bob;
 }
 
-/// An upload to `account` with `password`, sent over raw TCP with
+/// One line of JSON from `dump <words>`: the answer, or its error.
+async fn control_json(config: &Config, words: &[&str]) -> Result<Value, String> {
+    let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let mut out = Vec::new();
+    mimid_agent::dump::dump(config, &words, &mut out)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&out).map_err(|e| e.to_string())
+}
+
+/// One line of JSON from `do <words>`.
+async fn do_json(config: &Config, words: &[&str]) -> Result<Value, String> {
+    let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let mut out = Vec::new();
+    mimid_agent::dump::drive(config, &words, &mut out)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&out).map_err(|e| e.to_string())
+}
+
+/// Bead mimid-hehk.192: the operator's token names no user while several
+/// run, so the CLI's `do`, `dump live` and `dump sync` select one through
+/// the operator's endpoint. A user's own credential is not an operator's,
+/// and the ordinary user route still refuses the operator token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_commands_select_one_user_and_refuse_other_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, _bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
+        .ok()
+        .unwrap();
+    let config = table_config(&server, dir.path(), "");
+    let daemon = Multi::start(&config).await;
+    let mut cli = config.clone();
+    cli.listen = Some(daemon.addr);
+    let client = reqwest::Client::new();
+
+    // The operator's endpoint, with the operator's token, reaches the
+    // selected user's own live state.
+    for (name, user) in [("alice", ALICE), ("bob", BOB)] {
+        let answer = client
+            .get(format!("{}/mimid/users/state?user={name}", daemon.base()))
+            .bearer_auth(daemon.token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200, "{name}");
+        let state: Value = serde_json::from_str(&answer.text().await.unwrap()).unwrap();
+        assert_eq!(state["user"], user, "{state:#?}");
+    }
+
+    // Several users are not chosen by accident, and an unknown one is
+    // no user's.
+    let answer = client
+        .get(format!("{}/mimid/users/state", daemon.base()))
+        .bearer_auth(daemon.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 400);
+    let said = answer.text().await.unwrap();
+    assert!(said.contains("--user"), "{said}");
+    let answer = client
+        .get(format!("{}/mimid/users/state?user=carol", daemon.base()))
+        .bearer_auth(daemon.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 404);
+
+    // A user's app password is not an operator credential on this route,
+    // and the operator token is still no user's on a user route.
+    let answer = client
+        .get(format!("{}/mimid/users/state?user=alice", daemon.base()))
+        .bearer_auth(&alice.password)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 401);
+    let answer = client
+        .get(format!("{}/mimid/state", daemon.base()))
+        .bearer_auth(daemon.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 401);
+
+    // The CLI's three commands use that selection. Each user's rooms stay
+    // their own, so a wrong user would show here.
+    daemon
+        .alice
+        .create_room(daemon.alice.new_key(), "alice-only", &[])
+        .await
+        .unwrap();
+    daemon
+        .bob()
+        .create_room(daemon.bob().new_key(), "bob-only", &[])
+        .await
+        .unwrap();
+    let live = control_json(&cli, &["live", "--user", "bob"])
+        .await
+        .unwrap();
+    assert_eq!(live["user"], BOB, "{live:#?}");
+    let error = control_json(&cli, &["live"]).await.unwrap_err();
+    assert!(error.contains("--user"), "{error}");
+    for (name, own, other) in [
+        ("alice", "alice-only", "bob-only"),
+        ("bob", "bob-only", "alice-only"),
+    ] {
+        let rooms = do_json(&cli, &["rooms", "--user", name]).await.unwrap();
+        let rooms = rooms.to_string();
+        assert!(rooms.contains(own), "{name}: {rooms}");
+        assert!(!rooms.contains(other), "{name}: {rooms}");
+    }
+    let report = control_json(&cli, &["sync", "--user", "bob"])
+        .await
+        .unwrap();
+    assert_eq!(report["problems"], 0, "{report:#?}");
+
+    daemon.stop().await;
+}
 /// `Expect: 100-continue` and its three octets held back, and the status
 /// line it is first answered with. `100` means the daemon took an upload
 /// permit and asked for the body: the permit is held while the stream is

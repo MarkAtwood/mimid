@@ -292,7 +292,7 @@
 //! `[irc] listen` is the exception and takes any address (decision
 //! mimid-1wgh.92).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -330,6 +330,18 @@ pub const DEFAULT_IRC_PORT: u16 = 6667;
 /// The default [`IrcSetting::listen`]: [`DEFAULT_IRC_PORT`] on 127.0.0.1.
 pub const DEFAULT_IRC_LISTEN: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_IRC_PORT);
+
+/// Whether `addr` is one of the loopback addresses the HTTP endpoint's
+/// Host check answers to (`127.0.0.1` and `[::1]`). Another loopback
+/// address binds, but every ordinary client of it presents that address as
+/// its Host and is refused `421`, so the configuration refuses it (bead
+/// mimid-hehk.192).
+fn has_loopback_name(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => ip == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(ip) => ip == Ipv6Addr::LOCALHOST,
+    }
+}
 
 /// The default [`IrcSetting::server_name`]. INVENTED, NOT FROM SPEC: a
 /// name under `.invalid` (RFC 6761 §6.4) with a dot, so clients do not
@@ -374,8 +386,9 @@ pub struct Config {
     #[serde(default)]
     pub allow_world_access_to_state: bool,
     /// The loopback address the HTTP endpoint (JMAP, the did:webvh log
-    /// endpoint) listens on; required with JMAP on, and `None` for no
-    /// HTTP listener.
+    /// endpoint) listens on: `127.0.0.1:<port>` or `[::1]:<port>`, the
+    /// addresses its Host check answers to; required with JMAP on, and
+    /// `None` for no HTTP listener.
     #[serde(default)]
     pub listen: Option<SocketAddr>,
     /// Milliseconds after which the agent syncs with the server if nothing
@@ -1121,7 +1134,7 @@ impl Config {
             ));
         }
         match self.listen {
-            Some(listen) if !listen.ip().is_loopback() => {
+            Some(listen) if !has_loopback_name(listen) => {
                 return Err(ConfigError::NotLoopback(listen));
             }
             None if self.jmap.enabled => return Err(ConfigError::NoListen),
@@ -1343,8 +1356,12 @@ pub enum ConfigError {
     /// (docs/design/agent-frontends.md §7.38).
     #[error("invalid config file")]
     Parse(#[from] toml::de::Error),
-    /// `listen` is not a loopback address.
-    #[error("listen address {0} is not loopback; the agent serves plaintext only on loopback")]
+    /// `listen` is not one of the loopback addresses the endpoint's Host
+    /// check answers to (`127.0.0.1` or `[::1]`).
+    #[error(
+        "listen address {0} is not 127.0.0.1 or [::1]; the agent serves plaintext only on \
+         the loopback names its Host check accepts"
+    )]
     NotLoopback(SocketAddr),
     /// `server_url` is not an `http` or `https` URL.
     #[error("server_url {0:?} is not an http or https URL")]
@@ -2030,6 +2047,11 @@ mod tests {
             "192.168.1.10:8484",
             "10.0.0.1:8484",
             "[2001:db8::1]:8484",
+            // Loopback addresses, but not the names the endpoint's Host
+            // check answers to: such a listener would serve nobody (bead
+            // mimid-hehk.192).
+            "127.0.0.2:8484",
+            "127.1.2.3:8484",
             // An IPv4-mapped loopback is not ::1.
             "[::ffff:127.0.0.1]:8484",
         ] {

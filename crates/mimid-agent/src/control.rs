@@ -16,23 +16,50 @@
 //!
 //! It answers with `[jmap] enabled = false` as that route does: the
 //! store is there whether or not a JMAP account is.
+//!
+//! In an agent of several users the agent token is the operator's and no
+//! user's, so a CLI command cannot present it to a user route. The CLI's
+//! `do`, `dump live` and `dump sync` therefore name a user with `--user`
+//! and use the operator's routes, [`OPERATOR_STATE_PATH`],
+//! [`OPERATOR_SYNC_PATH`] and [`OPERATOR_DRIVE_PATH`], on the plain
+//! loopback listener only. They are behind `http::operator_guard`,
+//! which accepts the operator token and refuses an app password, exactly
+//! as the `users` endpoint is; the `user` query names the running user
+//! whose store the command acts on, and is needed when several run. The
+//! user routes above stay for that user's own credential (bead
+//! mimid-hehk.192).
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use serde_json::json;
 
 use mimid_agent_core::with_causes;
+use mimid_agent_store::connections::ConnectionGuard;
 
-use crate::http::Endpoint;
+use crate::http::{Endpoint, Listener};
 
 /// The path a forced sync is asked for at.
 pub const SYNC_PATH: &str = "/mimid/sync";
 
 /// The path this is served at.
 pub const STATE_PATH: &str = "/mimid/state";
+
+/// The operator's route to a selected running user's live state, on the
+/// plain loopback listener only (`?user=<name>`).
+pub const OPERATOR_STATE_PATH: &str = "/mimid/users/state";
+
+/// The operator's route to a forced sync of a selected running user, on
+/// the plain loopback listener only (`?user=<name>`).
+pub const OPERATOR_SYNC_PATH: &str = "/mimid/users/sync";
+
+/// The operator's route to `do` a command as a selected running user, on
+/// the plain loopback listener only (`?user=<name>`).
+pub const OPERATOR_DRIVE_PATH: &str = "/mimid/users/do";
 
 /// `GET /mimid/state` (see the module documentation).
 pub(crate) async fn get_state(State(endpoint): State<Arc<Endpoint>>) -> Response {
@@ -93,6 +120,120 @@ pub(crate) async fn post_sync(State(endpoint): State<Arc<Endpoint>>) -> Response
     }
 }
 
+/// Which running user an operator's control request names.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedUser {
+    user: Option<String>,
+}
+
+/// The endpoint of the running user an operator's control request
+/// selects, and a hold on that user's store until the answer is done.
+///
+/// With no name, the only running user; with several, an error naming
+/// `--user`. An unknown or stopped user is not silently replaced by the
+/// first one.
+fn selected_endpoint(
+    listener: &Listener,
+    user: Option<&str>,
+) -> Result<(Arc<Endpoint>, ConnectionGuard), Box<Response>> {
+    let endpoint = match user {
+        Some(name) => listener.named_endpoint(name).ok_or_else(|| {
+            Box::new(operator_refusal(
+                axum::http::StatusCode::NOT_FOUND,
+                format!("no running user named {name:?}"),
+            ))
+        })?,
+        None => match listener.only_endpoint() {
+            Ok(Some(endpoint)) => endpoint,
+            Ok(None) => {
+                return Err(Box::new(operator_refusal(
+                    axum::http::StatusCode::NOT_FOUND,
+                    "no user is running in this agent",
+                )));
+            }
+            Err(count) => {
+                return Err(Box::new(operator_refusal(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    format!("this agent runs {count} users: pass --user <name>"),
+                )));
+            }
+        },
+    };
+    let Some(held) = endpoint.store.connections().hold() else {
+        return Err(Box::new(operator_refusal(
+            axum::http::StatusCode::NOT_FOUND,
+            "the selected user is stopping",
+        )));
+    };
+    Ok((endpoint, held))
+}
+
+/// A refusal of an operator's control request, with its reason.
+fn operator_refusal(status: axum::http::StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({"error": message.into()}))).into_response()
+}
+
+/// The operator's routes to the running users' live state, forced sync
+/// and `do` (bead mimid-hehk.192). They are merged into the `users`
+/// endpoint's router, which puts [`crate::http::operator_guard`] in front
+/// of them: the operator's token only, on the plain loopback listener,
+/// never an app password and never the TLS listener.
+pub(crate) fn operator_router(listener: Arc<Listener>) -> Router {
+    Router::new()
+        .route(OPERATOR_STATE_PATH, get(operator_state))
+        .route(OPERATOR_SYNC_PATH, axum::routing::post(operator_sync))
+        .route(
+            OPERATOR_DRIVE_PATH,
+            axum::routing::post(operator_do)
+                .layer(DefaultBodyLimit::max(crate::drive::MAX_REQUEST)),
+        )
+        .with_state(listener)
+}
+
+/// `GET /mimid/users/state?user=<name>`.
+async fn operator_state(
+    State(listener): State<Arc<Listener>>,
+    Query(selected): Query<SelectedUser>,
+) -> Response {
+    let (endpoint, held) = match selected_endpoint(&listener, selected.user.as_deref()) {
+        Ok(selected) => selected,
+        Err(response) => return *response,
+    };
+    let response = get_state(State(endpoint)).await;
+    drop(held);
+    response
+}
+
+/// `POST /mimid/users/sync?user=<name>`.
+async fn operator_sync(
+    State(listener): State<Arc<Listener>>,
+    Query(selected): Query<SelectedUser>,
+) -> Response {
+    let (endpoint, held) = match selected_endpoint(&listener, selected.user.as_deref()) {
+        Ok(selected) => selected,
+        Err(response) => return *response,
+    };
+    let response = post_sync(State(endpoint)).await;
+    drop(held);
+    response
+}
+
+/// `POST /mimid/users/do?user=<name>`.
+async fn operator_do(
+    State(listener): State<Arc<Listener>>,
+    Query(selected): Query<SelectedUser>,
+    body: Json<crate::drive::Command>,
+) -> Response {
+    let (endpoint, held) = match selected_endpoint(&listener, selected.user.as_deref()) {
+        Ok(selected) => selected,
+        Err(response) => return *response,
+    };
+    let response = crate::drive::post_do(State(endpoint), body).await;
+    drop(held);
+    response
+}
+
 /// Why the live state could not be read.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -103,6 +244,13 @@ pub enum ControlError {
     NoAddress {
         /// What the configuration said.
         listen: String,
+    },
+    /// `--at` is not a loopback address, so the local token must not be
+    /// sent to it.
+    #[error("{at} is not a loopback address; the agent token is not sent off this host")]
+    NotLoopback {
+        /// Where the command was asked to send the token.
+        at: std::net::SocketAddr,
     },
     /// The local token could not be read.
     #[error("reading the agent token at {}", .path.display())]
@@ -183,6 +331,21 @@ pub async fn sync(
     post(at, state_dir, SYNC_PATH, None).await
 }
 
+/// Asks the operator's endpoint of the daemon at `at` to sync the user
+/// `user` names now, authorised by the operator's token in `state_dir`;
+/// with no name, the only user the daemon runs.
+///
+/// # Errors
+///
+/// [`ControlError`].
+pub async fn sync_for(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    user: Option<&str>,
+) -> Result<serde_json::Value, ControlError> {
+    with_as(at, state_dir, OPERATOR_SYNC_PATH, true, None, user).await
+}
+
 /// A POST of the JSON `body` to `path` of the daemon at `at`, with the
 /// local token in `state_dir`: its JSON answer.
 ///
@@ -236,6 +399,22 @@ pub async fn drive(
     post(at, state_dir, crate::drive::DRIVE_PATH, Some(body)).await
 }
 
+/// `body` as a `do` command for the user `user` names, through the
+/// daemon's operator endpoint and its operator's token; with no name,
+/// the only user the daemon runs.
+///
+/// # Errors
+///
+/// [`ControlError`].
+pub async fn drive_for(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    user: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, ControlError> {
+    with_as(at, state_dir, OPERATOR_DRIVE_PATH, true, Some(body), user).await
+}
+
 /// The live state of the daemon at `at`, authorised by the token in
 /// `state_dir`.
 ///
@@ -247,6 +426,21 @@ pub async fn fetch(
     state_dir: &std::path::Path,
 ) -> Result<serde_json::Value, ControlError> {
     ask(at, state_dir, STATE_PATH, false).await
+}
+
+/// The live state of the user `user` names, from the daemon's operator
+/// endpoint with the operator's token in `state_dir`; with no name, the
+/// only user the daemon runs.
+///
+/// # Errors
+///
+/// [`ControlError`].
+pub async fn fetch_for(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    user: Option<&str>,
+) -> Result<serde_json::Value, ControlError> {
+    with_as(at, state_dir, OPERATOR_STATE_PATH, false, None, user).await
 }
 
 /// `path` at `at`, as a GET, with the local token.
@@ -268,20 +462,48 @@ async fn with(
     post: bool,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, ControlError> {
+    with_as(at, state_dir, path, post, body, None).await
+}
+
+/// [`with`], with `user` naming the user for the operator's endpoint as
+/// its one `user` query parameter.
+async fn with_as(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    path: &str,
+    post: bool,
+    body: Option<&serde_json::Value>,
+    user: Option<&str>,
+) -> Result<serde_json::Value, ControlError> {
+    if !at.ip().is_loopback() {
+        return Err(ControlError::NotLoopback { at });
+    }
     let token_file = state_dir.join(crate::token::TOKEN_FILE);
     let token =
         crate::token::read_configured_token(&token_file).map_err(|source| ControlError::Token {
             path: token_file.clone(),
             source,
         })?;
-    // Loopback by name, because the Host check wants a loopback name for
-    // the port and an address literal of ::1 is written differently.
+    // Connect to the address asked for, but present a loopback name the
+    // daemon's Host check accepts (bead mimid-hehk.192): --at 127.0.0.2
+    // reaches that address, while the Host stays 127.0.0.1.
+    let destination = if at.is_ipv6() {
+        format!("[{}]:{}", at.ip(), at.port())
+    } else {
+        format!("{}:{}", at.ip(), at.port())
+    };
     let host = if at.is_ipv6() {
         format!("[::1]:{}", at.port())
     } else {
         format!("127.0.0.1:{}", at.port())
     };
-    let url = format!("http://{host}{path}");
+    let mut url = format!("http://{destination}{path}");
+    if let Some(user) = user {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url.push(separator);
+        url.push_str("user=");
+        url.push_str(&query_component(user));
+    }
     // No proxy: the address is loopback, and the token must not leave
     // the host (bead mimid-hehk.56).
     let client = reqwest::Client::builder()
@@ -304,6 +526,7 @@ async fn with(
         None => request,
     };
     let answer = request
+        .header(reqwest::header::HOST, &host)
         .bearer_auth(token.trim())
         .send()
         .await
@@ -331,6 +554,20 @@ async fn with(
         status,
         reason: Some("the answer is not JSON".to_owned()),
     })
+}
+
+/// `text` as one query parameter's value: the unreserved octets as they
+/// are and every other octet `%XX`.
+fn query_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -362,5 +599,62 @@ mod tests {
         assert_eq!(reason(&long).unwrap().chars().count(), REASON_CHARS);
         let at = json!({"error": "x".repeat(REASON_CHARS)}).to_string();
         assert_eq!(reason(&at).unwrap().chars().count(), REASON_CHARS);
+    }
+
+    #[test]
+    fn a_user_name_is_one_query_value() {
+        assert_eq!(query_component("alice"), "alice");
+        assert_eq!(query_component("a&b = é"), "a%26b%20%3D%20%C3%A9");
+    }
+
+    /// Bead mimid-hehk.192: `--at` names the loopback address to connect
+    /// to, while the Host stays a name the endpoint's Host check accepts.
+    #[tokio::test]
+    async fn a_loopback_at_address_is_used_with_a_canonical_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let alias: std::net::SocketAddr = "127.0.0.2:0".parse().unwrap();
+        let on_alias = tokio::net::TcpListener::bind(alias).await.unwrap();
+        let alias = on_alias.local_addr().unwrap();
+        let port = alias.port();
+        let canonical: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+        let on_canonical = tokio::net::TcpListener::bind(canonical).await.unwrap();
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        for (which, listener) in [("alias", on_alias), ("canonical", on_canonical)] {
+            let seen_tx = seen_tx.clone();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                let _ = seen_tx.send((which, request));
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::token::TOKEN_FILE),
+            "control-test-token",
+        )
+        .unwrap();
+        let answer = fetch(alias, dir.path()).await.unwrap();
+        assert_eq!(answer, json!({}));
+        let (which, request) = seen.recv().await.unwrap();
+        assert_eq!(which, "alias", "{request}");
+        assert!(
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("Host: 127.0.0.1:{port}"))),
+            "{request}"
+        );
+        assert!(
+            seen.try_recv().is_err(),
+            "both loopback addresses were used"
+        );
     }
 }

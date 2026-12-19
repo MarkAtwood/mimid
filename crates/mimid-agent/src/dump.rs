@@ -32,7 +32,9 @@ pub enum DumpError {
     Live(#[from] control::ControlError),
     /// The words are not a driving command.
     #[error(
-        "usage: mimid-agent <config.toml> do rooms | messages <room> [n] | \
+        "usage: mimid-agent <config.toml> do <command> [--user <name>] [--at <address>], \
+         or dump live|sync [--user <name>] [--at <address>]; do commands: rooms | \
+         messages <room> [n] | \
          create <name> [user...] | dm <user> [text...] | send <room> <text...> | \
          invite <room> <user...> | kick <room> <user...> | \
          remove <room> <user...> | ban <room> <user> | \
@@ -41,7 +43,7 @@ pub enum DumpError {
          subject <room> <text...> | edit <room> <seq> <text...> | \
          retract <room> <seq> | react <room> <seq> <reaction> | \
          unreact <room> <seq> <reaction> | changes [--since <n>] | \
-         consent request|cancel|allow|deny <user> | consents [--at <address>]"
+         consent request|cancel|allow|deny <user> | consents"
     )]
     Usage,
     /// The answer could not be written.
@@ -84,15 +86,19 @@ pub enum DumpError {
 ///
 /// [`DumpError`].
 pub async fn drive(config: &Config, args: &[String], out: &mut dyn Write) -> Result<(), DumpError> {
-    // `--at <address>` may come last, as it does for `dump live`.
-    let (words, rest) = match args.iter().position(|word| word == "--at") {
+    // `--at <address>` and `--user <name>` may come last, as they do for
+    // `dump live`.
+    let (words, rest) = match args
+        .iter()
+        .position(|word| word == "--at" || word == "--user")
+    {
         Some(index) => (&args[..index], &args[index..]),
         None => (args, &args[args.len()..]),
     };
     let Some(mut body) = crate::drive::body(words) else {
         return Err(DumpError::Usage);
     };
-    let at = live_address(config, rest)?;
+    let target = target(config, rest)?;
     if let Some(file) = take_string(&mut body, "file") {
         let path = std::path::PathBuf::from(file);
         let content = read_attachment(&path)?;
@@ -104,7 +110,8 @@ pub async fn drive(config: &Config, args: &[String], out: &mut dyn Write) -> Res
         body["content"] = STANDARD.encode(content).into();
     }
     let to = take_string(&mut body, "to").map(std::path::PathBuf::from);
-    let mut answer = control::drive(at, &config.state_dir, &body).await?;
+    let mut answer =
+        control::drive_for(target.at, &config.state_dir, target.user.as_deref(), &body).await?;
     if let Some(to) = to {
         let content = take_string(&mut answer, "content")
             .and_then(|content| STANDARD.decode(content).ok())
@@ -159,15 +166,17 @@ fn read_attachment(path: &std::path::Path) -> Result<Vec<u8>, DumpError> {
 /// [`DumpError`].
 pub async fn dump(config: &Config, args: &[String], out: &mut dyn Write) -> Result<(), DumpError> {
     if args.first().map(String::as_str) == Some("sync") {
-        let at = live_address(config, &args[1..])?;
-        let report = control::sync(at, &config.state_dir).await?;
+        let target = target(config, &args[1..])?;
+        let report =
+            control::sync_for(target.at, &config.state_dir, target.user.as_deref()).await?;
         serde_json::to_writer(&mut *out, &report).map_err(std::io::Error::other)?;
         out.write_all(b"\n")?;
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("live") {
-        let at = live_address(config, &args[1..])?;
-        let state = control::fetch(at, &config.state_dir).await?;
+        let target = target(config, &args[1..])?;
+        let state =
+            control::fetch_for(target.at, &config.state_dir, target.user.as_deref()).await?;
         serde_json::to_writer(&mut *out, &state).map_err(std::io::Error::other)?;
         out.write_all(b"\n")?;
         return Ok(());
@@ -180,29 +189,63 @@ pub async fn dump(config: &Config, args: &[String], out: &mut dyn Write) -> Resu
     )?)
 }
 
-/// Where the daemon is: `--at <address>`, or the configured `listen`.
+/// Where the daemon is and which user's stores a command acts on:
+/// `--at <address>` and `--user <name>`, in either order, or the
+/// configured `listen` and no user.
 ///
 /// A configured port of 0 is the daemon's to choose, and a
 /// configuration with no `listen` has no local endpoint at all, so in
-/// both cases `--at` is the only way. A wildcard address is reachable on
-/// loopback, which is where [`control::fetch`] asks.
-fn live_address(
-    config: &Config,
-    rest: &[String],
-) -> Result<std::net::SocketAddr, control::ControlError> {
-    if let [flag, at] = rest
-        && flag == "--at"
-        && let Ok(parsed) = at.parse()
-    {
-        return Ok(parsed);
+/// both cases `--at` is the only way. The address must be loopback: the
+/// local token is not sent off this host (bead mimid-hehk.192).
+struct Target {
+    at: std::net::SocketAddr,
+    user: Option<String>,
+}
+
+/// Parses the `--at` and `--user` options after a `do`, `dump live` or
+/// `dump sync` command.
+fn target(config: &Config, rest: &[String]) -> Result<Target, DumpError> {
+    let mut at = None;
+    let mut user = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let Some(value) = rest.get(index + 1) else {
+            return Err(DumpError::Usage);
+        };
+        match rest[index].as_str() {
+            "--at" if at.is_none() => {
+                at = value.parse().ok();
+                if at.is_none() {
+                    return Err(DumpError::Usage);
+                }
+            }
+            "--user" if user.is_none() && !value.is_empty() => {
+                user = Some(value.clone());
+            }
+            _ => return Err(DumpError::Usage),
+        }
+        index += 2;
     }
-    match config.listen {
-        Some(listen) if listen.port() != 0 => Ok(listen),
-        Some(listen) => Err(control::ControlError::NoAddress {
-            listen: listen.to_string(),
-        }),
-        None => Err(control::ControlError::NoAddress {
-            listen: "no listen address".to_owned(),
-        }),
+    let at = match at {
+        Some(at) => at,
+        None => match config.listen {
+            Some(listen) if listen.port() != 0 => listen,
+            Some(listen) => {
+                return Err(control::ControlError::NoAddress {
+                    listen: listen.to_string(),
+                }
+                .into());
+            }
+            None => {
+                return Err(control::ControlError::NoAddress {
+                    listen: "no listen address".to_owned(),
+                }
+                .into());
+            }
+        },
+    };
+    if !at.ip().is_loopback() {
+        return Err(control::ControlError::NotLoopback { at }.into());
     }
+    Ok(Target { at, user })
 }

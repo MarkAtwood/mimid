@@ -22,8 +22,10 @@
 //! syncs as ever, the HTTP listener still serves the routes that are not
 //! JMAP's -- the did:webvh log endpoint, `/mimid/state`, `/mimid/sync`,
 //! `/mimid/do`, attachment links, the CA setup page with `[tls] source =
-//! "local-ca"`, and the operator's users endpoint -- and only the JMAP
-//! paths answer `404`; once JMAP is on again, what the store recorded
+//! "local-ca"`, and the operator's users endpoint, including its
+//! `?user=<name>` selection for `do`, `sync` and live state -- and only
+//! the JMAP paths answer `404`; once JMAP is on again, what the store
+//! recorded
 //! meanwhile is shown as JMAP objects made new from the records
 //! (docs/design/agent-frontends.md §7.11; the `http` module). Without
 //! `listen` there is no HTTP listener. With `[irc]` the IRC front end

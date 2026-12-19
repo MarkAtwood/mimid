@@ -29,11 +29,14 @@
 //!   "local-ca"`: the local CA setup page and its downloads (decision
 //!   mimid-1wgh.127; the [`local_ca`] module), with no credential; on the
 //!   bootstrap listener they are all it serves;
-//! - `POST /mimid/users/{add,disable,enable,password}` and
-//!   `GET /mimid/users/status`: the operator's users endpoint, on the
-//!   plain loopback listener only, behind [`operator_guard`] rather than
-//!   [`guard`] (docs/design/multi-user-agent.md §6;
-//!   the [`users`](crate::users) module);
+//! - `POST /mimid/users/{add,disable,enable,password}`,
+//!   `GET /mimid/users/status`, `GET /mimid/users/state`,
+//!   `POST /mimid/users/sync` and `POST /mimid/users/do`, each with
+//!   `?user=<name>` to select a running user where the operation is one
+//!   user's: the operator's users endpoint, on the plain loopback listener
+//!   only, behind [`operator_guard`] rather than [`guard`]
+//!   (docs/design/multi-user-agent.md §6; the [`users`](crate::users)
+//!   module);
 //! - `GET /mimid/frontend`, with `[frontend] websocket`: the
 //!   front-end protocol over a WebSocket (INVENTED, NOT FROM SPEC; beads
 //!   mimid-wmdj.1.10, mimid-wmdj.1.15; decisions mimid-1wgh.334,
@@ -604,6 +607,29 @@ impl Listener {
     /// The first user's endpoint and routes.
     pub(crate) fn first(&self) -> Option<(Arc<Endpoint>, Router)> {
         read(&self.users).first().cloned()
+    }
+
+    /// The running user's endpoint whose user URI is
+    /// `mimi://.../u/<name>`, for the operator's `--user` (bead
+    /// mimid-hehk.192).
+    pub(crate) fn named_endpoint(&self, name: &str) -> Option<Arc<Endpoint>> {
+        read(&self.users)
+            .iter()
+            .find(|(endpoint, _)| {
+                mimid_agent_core::users::name_of(endpoint.store.user()) == Some(name)
+            })
+            .map(|(endpoint, _)| Arc::clone(endpoint))
+    }
+
+    /// The only running user's endpoint; `Ok(None)` with no user running
+    /// and `Err(count)` with several, which the operator must name.
+    pub(crate) fn only_endpoint(&self) -> Result<Option<Arc<Endpoint>>, usize> {
+        let users = read(&self.users);
+        match users.as_slice() {
+            [] => Ok(None),
+            [(endpoint, _)] => Ok(Some(Arc::clone(endpoint))),
+            many => Err(many.len()),
+        }
     }
 }
 
@@ -2961,6 +2987,8 @@ mod tests {
             "localhost",
             "evil.example:8484",
             "localhost.evil.example:8484",
+            // A loopback address, but one the configuration refuses
+            // because this check cannot name it (bead mimid-hehk.192).
             "127.0.0.2:8484",
             "[::ffff:127.0.0.1]:8484",
             "0.0.0.0:8484",

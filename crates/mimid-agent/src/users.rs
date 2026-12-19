@@ -50,6 +50,16 @@
 //! | `POST /mimid/users/enable` | `{"name"}` | `{}` |
 //! | `POST /mimid/users/password` | `{"name"}` | `{"password"}` |
 //! | `GET /mimid/users/status` | none | `{"not_running": [<name>]}`: the enabled users the daemon does not run |
+//! | `GET /mimid/users/state[?user=<name>]` | none | the selected running user's live state |
+//! | `POST /mimid/users/sync[?user=<name>]` | none | the selected running user's sync report |
+//! | `POST /mimid/users/do[?user=<name>]` | a `do` command, as JSON | its answer, as `/mimid/do` gives it |
+//!
+//! The last three are the operator's routes for the CLI's `do`,
+//! `dump live` and `dump sync` (bead mimid-hehk.192): the `user` query
+//! names the running user the command acts as, and is needed when several
+//! run; without it the only running user is selected. They use the same
+//! `http::operator_guard` as the rest of the endpoint, so an app
+//! password is refused, and they are on the plain loopback listener only.
 //!
 //! A refusal is `400` (a malformed body or name), `404` (no such user),
 //! `409` (a name taken, an enable while a user is being removed, or a
@@ -893,6 +903,7 @@ pub(crate) fn operator_router(
     roster: Arc<crate::daemon::Roster>,
 ) -> axum::Router {
     use axum::routing::{get, post};
+    let control = crate::control::operator_router(Arc::clone(&listener));
     axum::Router::new()
         .route(&format!("{USERS_PATH}/add"), post(post_add))
         .route(&format!("{USERS_PATH}/disable"), post(post_disable))
@@ -900,6 +911,7 @@ pub(crate) fn operator_router(
         .route(&format!("{USERS_PATH}/password"), post(post_password))
         .route(&format!("{USERS_PATH}/status"), get(get_status))
         .with_state(roster)
+        .merge(control)
         .layer(axum::middleware::from_fn(to_the_end))
         .layer(axum::middleware::from_fn_with_state(
             listener,
