@@ -63,6 +63,8 @@ Only `invites` can change under a running agent. Everything else in the file was
 
 Two commands take people out of a room. `do kick <room> <user...>` removes their devices and leaves them participants (protocol-07 §7.5), so they can come back by themselves and `do invite` refuses them. `do remove <room> <user...>` takes them off the participant list as well (room-policy-04 §8.1.2 `canRemoveParticipant`), so `do invite` can add them again, each as a Commit of its own.
 
+Two commands replace a person's own client. `do devices` lists the account's devices as the server holds them, each with its `id`, its `signatureKey` in hex and whether it is `thisDevice`; no secret is shown. `do forget-device <id>` destroys another device's Client record and removes its leaves from the rooms this device shares with it, answering the `id`, `removedFrom` (room URIs) and `failed` (room and reason pairs); it refuses this device's own id, so a client cannot forget itself out of its account.
+
 ## The token for local clients
 
 On first start the agent writes a token of its own to `<state_dir>/agent-token` (32 random octets as unpadded base64url, mode 0600), and reads it on later starts. This is not the server token:

@@ -14,12 +14,25 @@ use std::path::Path;
 
 use common::{ALICE, BOB, Running, Server, server};
 use mimid_agent::Config;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A daemon's configuration for `user` in `<dir>/<name>-state`.
 fn config(server: &Server, user: &'static str, dir: &Path, name: &str, extra: &str) -> Config {
+    config_with_token(server, user, dir, name, &server.tokens[user], extra)
+}
+
+/// [`config`] for a token of `user`'s that `server.tokens` does not hold:
+/// a second device of the same account (bead mimid-3e9z).
+fn config_with_token(
+    server: &Server,
+    user: &'static str,
+    dir: &Path,
+    name: &str,
+    token: &str,
+    extra: &str,
+) -> Config {
     let token_file = dir.join(format!("{name}-server-token"));
-    std::fs::write(&token_file, format!("{}\n", server.tokens[user])).unwrap();
+    std::fs::write(&token_file, format!("{token}\n")).unwrap();
     Config::parse(&format!(
         r#"
         server_url = "{}"
@@ -134,6 +147,121 @@ async fn a_refused_command_says_why() {
     assert!(said.contains("no room called nowhere"), "{said}");
 
     alice.stop().await;
+}
+
+/// Two agents of one user are two devices of one account: `do devices`
+/// lists both and marks the one asked, and `do forget-device <old>`
+/// destroys the other's Client record and removes its leaves, so the
+/// old agent is out of the room and the new one stays (bead mimid-3e9z).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_device_replaces_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let old_config = config(
+        &server,
+        ALICE,
+        dir,
+        "alice",
+        "[self_room]\nenabled = false\n",
+    );
+    let old = Running::start(&old_config).await;
+    // A second token for the same account; the user is not added again.
+    let account = server.store.account_of_user(ALICE).await.unwrap().unwrap();
+    let second = server
+        .store
+        .issue_named_token(&account, Some("laptop"), 3)
+        .await
+        .unwrap();
+    let new_config = config_with_token(
+        &server,
+        ALICE,
+        dir,
+        "alice-laptop",
+        &second.token.expose_secret(),
+        "[self_room]\nenabled = false\n",
+    );
+    let new = Running::start(&new_config).await;
+    let (old_at, new_at) = (old.addr, new.addr);
+    let active = |store: &mimid_agent_store::Store| {
+        store
+            .state()
+            .rooms
+            .values()
+            .any(|room| room.status == mimid_agent_store::record::RoomStatus::Active)
+    };
+
+    let made = did(&old_config, old_at, &["create", "replacement"]).await;
+    let room = made["uri"].as_str().unwrap().to_owned();
+    // The new device joins the user's room by itself, as Store::sync's
+    // join_known_own_rooms does.
+    common::until_store("the second device to join the room", &new.store, active).await;
+
+    let devices = did(&new_config, new_at, &["devices"]).await;
+    let listed = devices.as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{devices:#?}");
+    for device in listed {
+        assert!(
+            device["id"].as_str().is_some_and(|id| !id.is_empty()),
+            "{device:#?}"
+        );
+        let key = device["signatureKey"].as_str().unwrap();
+        assert_eq!(hex::decode(key).unwrap().len(), 32, "{device:#?}");
+    }
+    let this = listed
+        .iter()
+        .find(|device| device["thisDevice"] == true)
+        .expect("this device");
+    let old_device = listed
+        .iter()
+        .find(|device| device["thisDevice"] == false)
+        .expect("the old device");
+    assert_ne!(this["id"], old_device["id"], "{devices:#?}");
+    let old_id = old_device["id"].as_str().unwrap().to_owned();
+
+    // The device doing the forgetting cannot forget itself.
+    let own = this["id"].as_str().unwrap();
+    let said = refused(&new_config, new_at, &["forget-device", own]).await;
+    assert!(said.contains("this is this device"), "{said}");
+
+    let forgotten = did(&new_config, new_at, &["forget-device", &old_id]).await;
+    assert_eq!(forgotten["id"], old_id.as_str(), "{forgotten:#?}");
+    assert_eq!(forgotten["removedFrom"], json!([room]), "{forgotten:#?}");
+    assert_eq!(forgotten["failed"], json!([]), "{forgotten:#?}");
+
+    // The new device is still the account's device. The old agent is
+    // still running, so its KeyPackage top-up may bind its Client record
+    // again; that does not put its leaf back in the room.
+    let devices = did(&new_config, new_at, &["devices"]).await;
+    let listed = devices.as_array().unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|device| device["id"] == this["id"] && device["thisDevice"] == true),
+        "{devices:#?}"
+    );
+
+    // The old agent sees the Commit that removed its leaf.
+    common::until_store(
+        "the old device to be out of the room",
+        &old.store,
+        |store| {
+            !store.state().rooms.is_empty()
+                && store
+                    .state()
+                    .rooms
+                    .values()
+                    .all(|room| room.status != mimid_agent_store::record::RoomStatus::Active)
+        },
+    )
+    .await;
+    let rooms = did(&old_config, old_at, &["rooms"]).await;
+    assert_eq!(rooms[0]["status"], "left", "{rooms:#?}");
+    let rooms = did(&new_config, new_at, &["rooms"]).await;
+    assert_eq!(rooms[0]["status"], "active", "{rooms:#?}");
+
+    new.stop().await;
+    old.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

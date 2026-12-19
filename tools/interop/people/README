@@ -5,7 +5,11 @@ people.sh    a local provider (or two) and one agent per person, on
              loopback, under $DIR (default /var/tmp/mimid-people).
              `up` makes people, `down` stops them, `start` starts again
              what `down` stopped; BUILD=no with BIN=<dir> uses binaries
-             already built.
+             already built. `device <who> <device>` gives an existing
+             person a second agent, `<who>-<device>`, with the same user
+             URI and its own state directory, token and port: its
+             `do <who>-<device> devices` lists the account's devices and
+             `do <who>-<device> forget-device <id>` removes the old one.
 bots.py      short personas for the cast (Claude Haiku on Bedrock): one
              bot may answer a person who is not a bot.
 mi/          Mi, the mimid guide.

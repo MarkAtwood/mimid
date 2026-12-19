@@ -11,9 +11,18 @@
 #   ./people.sh do alice rooms         one command for one person
 #   ./people.sh do alice send room hi  anything `do` takes
 #   ./people.sh admin a users          anything `mimid admin` takes, per provider
+#   ./people.sh device alice laptop    a second agent of alice's, as alice-laptop
 #   ./people.sh down                   stop everything, keep the state
 #   ./people.sh start [who...]         start again what `down` stopped
 #   ./people.sh clean                  stop everything and remove it
+#
+# `device <who> <device>` gives an existing person another client: a
+# second token for the same user URI (never another account), with its
+# own state directory, token file and port under
+# $DIR/people/<who>-<device>. `do <who>-<device> ...`, `start` and `down`
+# treat it like any person; `do <who>-<device> devices` lists the
+# account's devices and `do <who>-<device> forget-device <id>` removes
+# the old one. `up` still makes one agent per person.
 #
 # A name may be prefixed with the provider it belongs to: `a:alice` or
 # `b:bob`, and a bare name means `a`. Naming anyone on `b` starts the
@@ -99,14 +108,17 @@ EOF
 # One agent per person: its own state directory, its own MLS keys, its
 # own loopback endpoint. `invites = "any"` so that joining is one
 # command on the inviter's side and nobody has to accept by hand.
+# `uri` is the person's user URI, which a second device shares with the
+# first even though its directory is named differently.
 write_agent_config() {
-  local who=$1 side=$2 port=$3 token=$4
+  local who=$1 side=$2 port=$3 token=$4 uri=${5:-}
+  [ -n "$uri" ] || uri="mimi://$(domain_of "$side")/u/$who"
   mkdir -p "$DIR/people/$who"
   printf '%s\n' "$token" > "$DIR/people/$who/server-token"
   chmod 600 "$DIR/people/$who/server-token"
   cat > "$DIR/people/$who/agent.toml" <<EOF
 server_url = "http://127.0.0.1:$(port_of "$side")"
-user_uri = "mimi://$(domain_of "$side")/u/$who"
+user_uri = "$uri"
 token_file = "$DIR/people/$who/server-token"
 state_dir = "$DIR/people/$who/state"
 listen = "127.0.0.1:$port"
@@ -115,7 +127,7 @@ key_packages = 5
 invites = "any"
 EOF
   printf '%s\n' "$port" > "$DIR/people/$who/port"
-  printf '%s\n' "mimi://$(domain_of "$side")/u/$who" > "$DIR/people/$who/uri"
+  printf '%s\n' "$uri" > "$DIR/people/$who/uri"
 }
 
 # `admin [a|b] <command>...`; a bare command goes to a.
@@ -156,6 +168,17 @@ start_provider() {
   wait_for_port "$(local_port_of "$side")"
 }
 
+# The first agent port no person or device under $DIR holds yet. The
+# caller gives it to one agent and increments from there.
+next_agent_port() {
+  local port=$AGENT_PORT_BASE held
+  for held in "$DIR"/people/*/port; do
+    [ -f "$held" ] || continue
+    [ "$(cat "$held")" -ge "$port" ] && port=$(( $(cat "$held") + 1 ))
+  done
+  printf '%s\n' "$port"
+}
+
 up() {
   [ $# -gt 0 ] || { say "usage: ./people.sh up [a:|b:]<name>..."; exit 2; }
   build
@@ -176,11 +199,8 @@ up() {
 
   # A later `up` adds people beside those already here, so start past
   # every port a person already holds, not at the base again.
-  local port=$AGENT_PORT_BASE held
-  for held in "$DIR"/people/*/port; do
-    [ -f "$held" ] || continue
-    [ "$(cat "$held")" -ge "$port" ] && port=$(( $(cat "$held") + 1 ))
-  done
+  local port
+  port=$(next_agent_port)
   for spec in "$@"; do
     local side=a who=$spec
     case $spec in
@@ -206,6 +226,43 @@ up() {
   say "  ./people.sh do <who> <command>...     drives one person"
   say "  ./people.sh uri <who>                 their user URI, to paste"
   say "  ./people.sh admin [a|b] <command>...  drives a provider"
+}
+
+# `device <who> <device>`: another agent of an existing person, under
+# <who>-<device>, with the person's own user URI. The token is a new one
+# for that account (never add-user), so the two agents are two devices
+# of one user. The directory's `uri` stays the person's, which is what
+# `drive` substitutes bare names with.
+device() {
+  [ $# -eq 2 ] || { say "usage: ./people.sh device <who> <device>"; exit 2; }
+  local who=$1 name=$2
+  local base=$who-$name
+  [ -f "$DIR/people/$who/uri" ] || { say "no person called $who; ./people.sh up $who"; exit 2; }
+  [ ! -e "$DIR/people/$base" ] || {
+    say "a person or device called $base already exists; ./people.sh start $base"
+    exit 2
+  }
+  local uri
+  uri=$(cat "$DIR/people/$who/uri")
+  local side
+  case $uri in
+    "mimi://$(domain_of a)/u/"*) side=a ;;
+    "mimi://$(domain_of b)/u/"*) side=b ;;
+    *) say "cannot tell which provider $uri belongs to"; exit 2 ;;
+  esac
+  local token
+  token=$(admin "$side" token "$uri" | sed -n 's/.*"token"[: ]*"\([^"]*\)".*/\1/p')
+  [ -n "$token" ] || { say "no token for $uri"; exit 1; }
+  local port
+  port=$(next_agent_port)
+  write_agent_config "$base" "$side" "$port" "$token" "$uri"
+  say "starting $base's agent for $uri on 127.0.0.1:$port"
+  "$BIN/mimid-agent" "$DIR/people/$base/agent.toml" > "$DIR/people/$base/log" 2>&1 &
+  echo $! > "$DIR/people/$base/pid"
+  wait_for_port "$port"
+  say "device: $base is another device of $uri"
+  say "  ./people.sh do $base devices             lists the account's devices"
+  say "  ./people.sh do $base forget-device <id>  removes the old one"
 }
 
 # Start again, from the configuration and state already under $DIR, the
@@ -286,8 +343,9 @@ case ${1:-} in
   do) shift; drive "$@" ;;
   uri) shift; uri "$@" ;;
   admin) shift; admin "$@" ;;
+  device) shift; device "$@" ;;
   start) shift; start "$@" ;;
   down) down ;;
   clean) down; rm -rf "$DIR"; say "removed $DIR" ;;
-  *) sed -n '2,17p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,22p' "$0" >&2; exit 2 ;;
 esac

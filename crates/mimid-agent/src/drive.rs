@@ -29,6 +29,8 @@
 //! | `do consents` | the consent records the provider holds for this person |
 //! | `do peers` | what each sender's domain was seen doing, with its franking mode and pin (docs/design/peer-posture.md §5.5) |
 //! | `do peers forget <domain> [<kind>]` | clears that domain's rows of `kind`, or all of them, a pin included |
+//! | `do devices` | the account's devices, and which one this is |
+//! | `do forget-device <id>` | destroys another device of this account and removes its leaves from the rooms this device shares with it |
 //!
 //! A message is named by its room and its sequence number, which is
 //! what `do messages` shows: a store key is a ULID nobody wants to
@@ -244,6 +246,14 @@ pub(crate) enum Command {
     },
     /// The consent records the provider holds for this person.
     Consents,
+    /// The account's devices as the server lists them, this one marked.
+    Devices,
+    /// Destroys another device of this account and removes its leaves.
+    #[serde(rename = "forget-device")]
+    ForgetDevice {
+        /// The Client record's id, as `devices` lists it.
+        id: String,
+    },
     /// What each sender's domain was seen doing (decision
     /// mimid-1wgh.371).
     Peers,
@@ -646,6 +656,34 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                     .collect::<Vec<Value>>()
             ))
         }
+        Command::Devices => {
+            let devices = store.devices().await.map_err(|error| with_causes(&error))?;
+            Ok(json!(
+                devices
+                    .iter()
+                    .map(|device| json!({
+                        "id": device.id,
+                        "signatureKey": hex::encode(&device.signature_key),
+                        "thisDevice": device.this_device,
+                    }))
+                    .collect::<Vec<Value>>()
+            ))
+        }
+        Command::ForgetDevice { id } => {
+            let forgotten = store
+                .forget_device(&id)
+                .await
+                .map_err(|error| with_causes(&error))?;
+            Ok(json!({
+                "id": id,
+                "removedFrom": forgotten.removed_from,
+                "failed": forgotten
+                    .failed
+                    .iter()
+                    .map(|(room, reason)| json!({"room": room, "reason": reason}))
+                    .collect::<Vec<Value>>(),
+            }))
+        }
         Command::Peers => {
             let views = store.peers().await.map_err(|error| with_causes(&error))?;
             Ok(json!(
@@ -851,6 +889,8 @@ pub fn body(words: &[String]) -> Option<Value> {
             json!({"do": "consent", "verb": verb, "user": user})
         }
         ["consents"] => json!({"do": "consents"}),
+        ["devices"] => json!({"do": "devices"}),
+        ["forget-device", id] => json!({"do": "forget-device", "id": id}),
         ["peers"] => json!({"do": "peers"}),
         ["peers", "forget", peer] => json!({"do": "forget-peer", "peer": peer}),
         ["peers", "forget", peer, kind] => {
@@ -975,5 +1015,23 @@ mod tests {
         }
         let unknown = json!({"do": "consent", "verb": "grant", "user": "u"});
         assert!(serde_json::from_value::<Command>(unknown).is_err());
+    }
+
+    /// `do devices` and `do forget-device <id>` (bead mimid-3e9z): one
+    /// Client id, and no extra word on either.
+    #[test]
+    fn devices_reach_their_commands() {
+        assert!(matches!(command("devices"), Command::Devices));
+        match command("forget-device 0011aabb") {
+            Command::ForgetDevice { id } => assert_eq!(id, "0011aabb"),
+            other => panic!("{other:?}"),
+        }
+        for line in [
+            "devices now",
+            "forget-device",
+            "forget-device 0011aabb extra",
+        ] {
+            assert_eq!(body(&words(line)), None, "{line:?}");
+        }
     }
 }
