@@ -120,8 +120,8 @@ rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_r
 # inotify for the `[did_webvh]` file watch (src/didwebvh/watch.rs; bead
 # mimid-67e0.1): a safe wrapper over the syscalls, so the crate keeps
 # `forbid(unsafe_code)`. Already in the lockfile through tempfile;
-# 1.1.5 is from 2026-09-16.
-rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
+# 1.1.6 fixes RUSTSEC-2026-0486's unsound xattr API.
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 # The Session state and the account id.
@@ -184,7 +184,7 @@ rusqlite = "=0.37.0"
 # A test forces a real listener's accept to fail by shutting its socket
 # down, with no `unsafe` (bead mimid-hehk.338). Only the tests need the
 # `net` API; the daemon's own dependency uses `fs`.
-rustix = { version = "=1.1.5", features = ["net"] }
+rustix = { version = "=1.1.6", features = ["net"] }
 tempfile = "=3.23.0"
 # test-util: the paused clock of the ACME retry test in src/tls.rs (bead
 # mimid-hehk.98).

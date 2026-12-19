@@ -84,7 +84,7 @@ mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 # rather than looking at the directory every few milliseconds
 # (tests/attachments_unlocked.rs; bead mimid-67e0). The version and
 # features mimid-agent has.
-rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
 tempfile = "=3.23.0"
 # The runner tests pause Tokio's clock so a 60 s grace is virtual
 # (tests/groundwork.rs).
