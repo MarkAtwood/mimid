@@ -94,8 +94,35 @@ async fn below_cap(store: &Arc<Store>) {
         .unwrap();
 }
 
+/// The lock [`cap_count_turn`] hands out one at a time.
+fn cap_count_lock() -> &'static tokio::sync::Mutex<()> {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &TURN
+}
+
+/// The turn that keeps the process-global count of connections refused
+/// at the cap to one test at a time. The first test reads that count,
+/// and both tests' refused connections add to it, so each holds this
+/// turn from its first line to its last: a refusal of one test must not
+/// satisfy the other's assertion.
+async fn cap_count_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    cap_count_lock().lock().await
+}
+
+/// The cap's count is read by one test at a time: a second observer
+/// cannot take the turn while the first holds it.
+#[tokio::test]
+async fn only_one_test_reads_the_caps_count_at_a_time() {
+    let _turn = cap_count_turn().await;
+    assert!(
+        cap_count_lock().try_lock().is_err(),
+        "a second test took the cap's count while the first held its turn"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_user_at_the_cap_is_refused_and_another_is_not() {
+    let _turn = cap_count_turn().await;
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
@@ -174,6 +201,7 @@ async fn one_user_at_the_cap_is_refused_and_another_is_not() {
 /// the default (bead mimid-vc8m.13).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_configured_cap_replaces_the_default() {
+    let _turn = cap_count_turn().await;
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let [alice, _bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]).await)
