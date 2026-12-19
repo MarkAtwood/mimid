@@ -1,0 +1,22 @@
+# Keep local state, credentials, VCS data and build output out of the
+# build context. The Containerfile also copies only the files it needs.
+.git
+.beads
+.private
+.github
+.agents
+.claude
+.codex
+docs
+target
+**/target
+tools
+clients
+**/*.sqlite
+**/*.sqlite-shm
+**/*.sqlite-wal
+**/*.log
+**/*.pem
+**/*.key
+**/*.token
+**/.env
