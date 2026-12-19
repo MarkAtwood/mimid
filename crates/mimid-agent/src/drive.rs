@@ -22,7 +22,7 @@
 //! | `do retract <room> <seq>` | retracts one |
 //! | `do react <room> <seq> <reaction>` | reacts to one |
 //! | `do unreact <room> <seq> <reaction>` | takes the reaction back |
-//! | `do changes [since]` | what has happened since a change number |
+//! | `do changes [--since <n>]` | what has happened since a change number |
 //! | `do consent request <user>` | asks the user for consent to fetch their KeyPackages, which inviting them needs (protocol-07 §5.7 requestConsent) |
 //! | `do consent cancel <user>` | withdraws that request |
 //! | `do consent allow <user>` / `do consent deny <user>` | answers a user who asked this person (Consent/set `grant` or `revoke`) |
@@ -837,6 +837,11 @@ pub fn body(words: &[String]) -> Option<Value> {
             "reaction": reaction,
         }),
         ["changes"] => json!({"do": "changes"}),
+        ["changes", "--since", since] => {
+            json!({"do": "changes", "since": since.parse::<u64>().ok()?})
+        }
+        // The positional form predates `--since` and stays for a driver
+        // that has already learned it.
         ["changes", since] => json!({"do": "changes", "since": since.parse::<u64>().ok()?}),
         [
             "consent",
@@ -866,6 +871,30 @@ mod tests {
     fn command(line: &str) -> Command {
         let value = body(&words(line)).unwrap_or_else(|| panic!("{line:?} is not a command"));
         serde_json::from_value(value).unwrap_or_else(|e| panic!("{line:?}: {e}"))
+    }
+
+    /// `do changes [--since <n>]` (bead mimid-1wgh.176): the flag and the
+    /// positional form both answer, and nothing else is a number.
+    #[test]
+    fn changes_takes_its_place_as_an_option() {
+        assert!(matches!(
+            command("changes"),
+            Command::Changes { since: None }
+        ));
+        for line in ["changes --since 7", "changes 7"] {
+            match command(line) {
+                Command::Changes { since: Some(7) } => {}
+                other => panic!("{line:?}: {other:?}"),
+            }
+        }
+        for line in [
+            "changes --since",
+            "changes --since x",
+            "changes --since 1 2",
+            "changes -1",
+        ] {
+            assert_eq!(body(&words(line)), None, "{line:?}");
+        }
     }
 
     #[test]

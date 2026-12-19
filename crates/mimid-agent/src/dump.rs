@@ -40,7 +40,7 @@ pub enum DumpError {
          attach <room> <file> [text...] | fetch <room> <seq> <to> | \
          subject <room> <text...> | edit <room> <seq> <text...> | \
          retract <room> <seq> | react <room> <seq> <reaction> | \
-         unreact <room> <seq> <reaction> | changes [since] | \
+         unreact <room> <seq> <reaction> | changes [--since <n>] | \
          consent request|cancel|allow|deny <user> | consents [--at <address>]"
     )]
     Usage,

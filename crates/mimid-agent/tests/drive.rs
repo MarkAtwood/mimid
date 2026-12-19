@@ -231,7 +231,7 @@ async fn two_people_join_talk_and_are_kicked() {
 
     // The change feed is how a driver listens, and it has numbered
     // everything that happened.
-    let changes = did(&alice_config, a, &["changes", "0"]).await;
+    let changes = did(&alice_config, a, &["changes", "--since", "0"]).await;
     assert!(
         changes["at"].as_u64().unwrap() > 0,
         "something happened: {changes:#?}"
