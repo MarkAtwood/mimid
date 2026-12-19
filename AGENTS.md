@@ -219,6 +219,12 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
 ## Agent workflow
 
 - **One subagent per bead.** It claims the bead, stays in scope and closes it. Parallel beads each get their own git worktree. Never let two agents edit the same file.
+- **Attribute Beads writes to their real actor.** Interactive `bd` uses
+  Mark's Git identity. OpenCode's `.opencode/plugins/beads-actor` sets
+  `BEADS_ACTOR=opencode/<session-id>` for every shell. Another harness sets
+  `BEADS_ACTOR=<harness>/<session-id>` or passes `--actor` before any `bd`
+  write. Records written while it was unset say `Mark Atwood`, including
+  agent work, so historical `created_by` does not prove authorship.
 - **Use non-interactive commands:** `cp -f`, `rm -f`, `ssh -o BatchMode=yes`.
 - **A plan lives in its bead's design field. A design lives in
   `docs/design/`.** No audit or scratch markdown files in the repo, and no
@@ -249,7 +255,15 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
 
 ## Build and test
 
-Run everything before proposing a commit:
+For each change, run the targeted checks: `cargo fmt --all --check`,
+`typos`, clippy and tests for the crates it touches, and
+`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features -p <crate>`
+for each touched crate on stable. A docs-only or bead-only change needs no
+build.
+
+Run the whole gate once on the combined batch before merging it to main,
+with no concurrent builds. If it fails, bisect or revert to the change
+responsible. A change is not on main until the batch's gate passes:
 
 ```bash
 cargo fmt --all --check
