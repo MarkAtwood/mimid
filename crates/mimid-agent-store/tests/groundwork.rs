@@ -17,10 +17,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mimi_content::MessageId;
+use mimi_content::{MessageId, Part};
 use mimid_agent_core::{Agent, AgentConfig, Event, HostOptions, ReceivedMessage};
 use mimid_agent_store::action::{SendOptions, Topic};
-use mimid_agent_store::content::{BodyType, MAX_RECEIVED_TEXT_LEN};
+use mimid_agent_store::content::{BodyType, MARKDOWN_CONTENT_TYPE, MAX_RECEIVED_TEXT_LEN};
 use mimid_agent_store::record::{NoticeKind, Octets, Reply, Sender};
 use mimid_agent_store::{InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
@@ -277,6 +277,72 @@ async fn replies_are_sent_kept_and_edited_with_their_target() {
     reference.copy_from_slice(&content_id[1..11]);
     assert_eq!(other.in_reply_to, Some(Reply::Reference(Octets(reference))));
     assert_eq!(other.in_reply_to_id, Some(Octets(content_id)));
+}
+
+/// Oracle: mimi-content-10 §5.4 and §8.3: a Markdown body goes on the
+/// wire as `text/markdown;variant=GFM-MIMI`, and the record keeps the
+/// body type; a plain body keeps the `text/plain;charset=utf-8` it has
+/// always had, and an edit carries the type of its new body.
+#[tokio::test]
+async fn a_markdown_body_is_sent_as_gfm_mimi_and_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, _room, room_key, changes) = alice_and_bob(dir.path()).await;
+    let text = "Kudos to [@Alice](mimi://a.example/u/alice)";
+    let mut options = SendOptions::new();
+    options.body_type = BodyType::Markdown;
+    let sent = bob
+        .send_message(bob.new_key(), &room_key, text, &[], &options)
+        .await
+        .unwrap();
+    assert_eq!(sent.body_type, BodyType::Markdown);
+    assert_eq!(sent.body, text);
+    let got = until_message(&mut alice, &changes, |m| m.text.as_deref() == Some(text)).await;
+    match &got.content.nested_part.part {
+        Part::Single {
+            content_type,
+            content,
+        } => {
+            assert_eq!(content_type, MARKDOWN_CONTENT_TYPE);
+            assert_eq!(content, text.as_bytes());
+        }
+        other => panic!("not a text part: {other:?}"),
+    }
+
+    let edited = "Kudos to [@Alice](mimi://a.example/u/alice), again";
+    let (record, _) = bob
+        .edit(&sent.key, edited, BodyType::Markdown)
+        .await
+        .unwrap();
+    assert_eq!(record.body_type, BodyType::Markdown);
+    let edit = until_message(&mut alice, &changes, |m| m.text.as_deref() == Some(edited)).await;
+    assert_eq!(
+        edit.content.replaces,
+        Some(mimi_content::MessageId(sent.mimi_id.unwrap().0))
+    );
+    match &edit.content.nested_part.part {
+        Part::Single { content_type, .. } => {
+            assert_eq!(content_type, MARKDOWN_CONTENT_TYPE);
+        }
+        other => panic!("not a text part: {other:?}"),
+    }
+
+    // Plain stays byte-identical to what it always was.
+    let plain = bob
+        .send_message(bob.new_key(), &room_key, "plain", &[], &SendOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(plain.body_type, BodyType::Plain);
+    let got = until_message(&mut alice, &changes, |m| m.text.as_deref() == Some("plain")).await;
+    match &got.content.nested_part.part {
+        Part::Single {
+            content_type,
+            content,
+        } => {
+            assert_eq!(content_type, "text/plain;charset=utf-8");
+            assert_eq!(content, b"plain");
+        }
+        other => panic!("not a text part: {other:?}"),
+    }
 }
 
 /// alice's `text` in `room` with mimi-content-10 `topicId` `topic`, built

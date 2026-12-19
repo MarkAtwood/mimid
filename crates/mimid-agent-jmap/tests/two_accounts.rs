@@ -602,15 +602,67 @@ async fn two_accounts_chat_through_jmap() {
     // Her own Message is not stored twice.
     assert_eq!(got.len(), 2, "{got:?}");
 
-    // What MIMI cannot carry here is refused, per property.
-    let refused = alice
-        .refused_create(
+    // A Markdown body is carried as Markdown, not flattened to plain text.
+    let markdown = alice
+        .create(
             "Message",
             json!({"chatId": chat_a, "body": "*hi*", "bodyType": "text/markdown", "sentAt": SENT_AT}),
         )
         .await;
+    let mine = alice
+        .get("Message", Some(vec![markdown["id"].as_str().unwrap()]))
+        .await;
+    assert_eq!(mine[0]["bodyType"], json!("text/markdown"), "{mine:?}");
+    let got = bob.sync_until_messages(&chat_b, 3).await;
+    let received = got
+        .iter()
+        .find(|m| m["body"] == json!("*hi*"))
+        .unwrap_or_else(|| panic!("{got:?}"));
+    assert_eq!(received["bodyType"], json!("text/markdown"), "{received:?}");
+    let record = bob
+        .chat
+        .store()
+        .state()
+        .messages
+        .values()
+        .find(|m| m.body == "*hi*")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        record.body_type,
+        mimid_agent_store::content::BodyType::Markdown
+    );
+    // Her edit keeps the type on the wire and in the record.
+    let id = markdown["id"].as_str().unwrap();
+    let answer = alice
+        .call(
+            "Message/set",
+            json!({"update": {id: {"body": "*hi* edited", "bodyType": "text/markdown"}}}),
+        )
+        .await;
+    assert!(
+        answer["updated"]
+            .as_object()
+            .is_some_and(|updated| updated.contains_key(id)),
+        "{answer}"
+    );
+    bob.sync_until(|report| async move { (report.edits > 0).then_some(report) })
+        .await;
+    let got = bob.messages(&chat_b).await;
+    let edited = got
+        .iter()
+        .find(|m| m["body"] == json!("*hi* edited"))
+        .unwrap_or_else(|| panic!("{got:?}"));
+    assert_eq!(edited["body"], json!("*hi* edited"), "{edited:?}");
+    assert_eq!(edited["bodyType"], json!("text/markdown"), "{edited:?}");
     // A body type outside the advertised supportedBodyTypes is the JMAP
     // layer's invalidProperties.
+    let refused = alice
+        .refused_create(
+            "Message",
+            json!({"chatId": chat_a, "body": "<b>hi</b>", "bodyType": "text/html", "sentAt": SENT_AT}),
+        )
+        .await;
     assert_eq!(refused["type"], json!("invalidProperties"), "{refused}");
     assert_eq!(refused["properties"], json!(["bodyType"]), "{refused}");
     // A body over the agent's MAX_TEXT_LEN is refused by the JMAP layer's

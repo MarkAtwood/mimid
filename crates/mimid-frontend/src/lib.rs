@@ -81,7 +81,10 @@
 //!   `Changed` carries the stub (decision mimid-1wgh.346 item 3).
 //! - `Send` carries no mimi-content-10 §4.3 extensions besides those the
 //!   store adds itself (`SendOptions::extensions` in mimid-agent-store):
-//!   no front end out of process needs one yet.
+//!   no front end out of process needs one yet. Its `bodyType` is
+//!   absent for plain text, so a front end that predates GFM-MIMI
+//!   mentions reads the member only when a newer front end sends
+//!   Markdown (bead mimid-1wgh.168).
 //! - The decoder reads a request of any version it speaks whatever the
 //!   connection's version is: [`Op::since`] says which version a request
 //!   came in, and the agent refuses one newer than its connection's.

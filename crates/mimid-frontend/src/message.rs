@@ -114,8 +114,8 @@ names! {
 }
 
 names! {
-    /// `bodyType` of `Edit` (mimid-agent-store `content::BodyType`,
-    /// whose serde names these are).
+    /// `bodyType` of `Edit` and of a `Send` (mimid-agent-store
+    /// `content::BodyType`, whose serde names these are).
     pub enum BodyType {
         /// `text/plain`.
         Plain = "text/plain",
@@ -421,6 +421,10 @@ pub enum Op {
         room: String,
         /// The text.
         text: String,
+        /// Its body type, absent for the plain text every front end
+        /// sent before GFM-MIMI mentions; `text/markdown` for a body of
+        /// mention links (mimi-content-10 §5.4).
+        body_type: Option<BodyType>,
         /// Attachments.
         files: Option<Vec<OutgoingFile>>,
         /// How it disappears.
@@ -896,6 +900,7 @@ impl Op {
                 key: f.key("key")?,
                 room: f.key("room")?,
                 text: f.text("text")?,
+                body_type: BodyType::opt_read(f, "bodyType")?,
                 files: f
                     .opt_list("files")?
                     .map(|items| items.into_iter().map(OutgoingFile::read).collect())
@@ -1144,6 +1149,7 @@ impl Op {
                 key,
                 room,
                 text,
+                body_type,
                 files,
                 expiry,
                 in_reply_to,
@@ -1153,6 +1159,7 @@ impl Op {
                 w.text("key", key)
                     .text("room", room)
                     .text("text", text)
+                    .opt_text("bodyType", body_type.map(BodyType::name))
                     .opt_put(
                         "files",
                         files

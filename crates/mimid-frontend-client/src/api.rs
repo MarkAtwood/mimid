@@ -16,6 +16,7 @@ use mimid_agent_store::api::{
 };
 use mimid_agent_store::blobs::{BlobId, BlobInfo};
 use mimid_agent_store::catalogue::CatalogueRecord;
+use mimid_agent_store::content::BodyType as StoreBodyType;
 use mimid_agent_store::credentials::limits::Limiter;
 use mimid_agent_store::credentials::scram::ScramError;
 use mimid_agent_store::credentials::{CredentialId, Login};
@@ -32,8 +33,8 @@ use mimid_frontend::result::{
     Link as WireLink, Outcome, ScramChallenge, ScramFinal, ServiceReply,
 };
 use mimid_frontend::{
-    BLOB_CHUNK_LEN, MessageExpiry, Op, OutgoingFile, Payload, RecordImage, RecordType, Role,
-    RoleChange, Secret, Topic,
+    BLOB_CHUNK_LEN, BodyType as WireBodyType, MessageExpiry, Op, OutgoingFile, Payload,
+    RecordImage, RecordType, Role, RoleChange, Secret, Topic,
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -307,6 +308,10 @@ impl Client {
                 key,
                 room: room.to_owned(),
                 text: text.to_owned(),
+                body_type: match options.body_type {
+                    StoreBodyType::Markdown => Some(WireBodyType::Markdown),
+                    _ => None,
+                },
                 files: files_of(files),
                 expiry: expiry_of(&options.expiry),
                 in_reply_to: options.in_reply_to.clone(),

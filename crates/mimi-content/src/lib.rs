@@ -36,6 +36,10 @@
 //!   to the caller (decision mimid-1wgh.2.19). Neither checks that
 //!   `language` holds RFC 5646 tags, that `contentType` is a valid media
 //!   type, or that `cid:` part references point at existing parts.
+//! - A mention is a link to a user URI in rich content (§5.4), not a
+//!   field: the codec keeps a body's text as octets and does not read
+//!   one. [`MARKDOWN_CONTENT_TYPE`] is the media type of the GFM-MIMI
+//!   Markdown variant (§8.3) a Markdown mention is written in.
 //! - Text fields are checked only for valid UTF-8 (§6.2). The decoder
 //!   passes NUL, bidi controls and zero-width characters through
 //!   unchanged; rendering them safely is the caller's job.
@@ -66,5 +70,12 @@ pub use extension::{
     ExtensionKey, MAX_EXTENSION_DEPTH, MAX_EXTENSION_KEY_LEN, MAX_INTEGER_KEY, RawValue,
 };
 pub use message_id::{MAX_MESSAGE_ID_URI_LEN, MessageIdError};
+
+/// `text/markdown;variant=GFM-MIMI`, the media type of the GFM-MIMI
+/// Markdown variant (mimi-content-10 §8.3) in which a §5.4 mention is a
+/// link to a user URI. The text of such a part is Markdown, not plain
+/// text.
+pub const MARKDOWN_CONTENT_TYPE: &str = "text/markdown;variant=GFM-MIMI";
+
 /// Re-exported because [`EncodeError::Cbor`] carries a minicbor error.
 pub use minicbor;

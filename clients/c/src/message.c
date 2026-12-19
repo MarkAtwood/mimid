@@ -215,10 +215,10 @@ static int texts_check(fields *f, const char *key, mfe_value *list, uint64_t max
     return MFE_OK;
 }
 
-static int enum_of(fields *f, const char *key, const char *const *names, size_t count, int *i)
+static int enum_value(fields *f, const char *key, const char *const *names,
+                       size_t count, mfe_value *v, int *i)
 {
-    mfe_value *v;
-    int rc = req(f, key, MFE_TEXT, &v);
+    int rc = typed(f, key, v, MFE_TEXT);
     if (rc != MFE_OK)
         return rc;
     *i = index_of(names, count, v);
@@ -227,6 +227,23 @@ static int enum_of(fields *f, const char *key, const char *const *names, size_t 
         return MFE_EPROTO;
     }
     return MFE_OK;
+}
+
+static int enum_of(fields *f, const char *key, const char *const *names, size_t count, int *i)
+{
+    mfe_value *v;
+    int rc = req(f, key, MFE_TEXT, &v);
+    if (rc != MFE_OK)
+        return rc;
+    return enum_value(f, key, names, count, v, i);
+}
+
+static int opt_enum_of(fields *f, const char *key, const char *const *names,
+                       size_t count)
+{
+    mfe_value *v = take(f->map, key);
+    int i;
+    return v ? enum_value(f, key, names, count, v, &i) : MFE_OK;
 }
 
 /* ---- Requests (message.rs Op::read) ----------------------------------- */
@@ -240,7 +257,7 @@ enum kind {
     K_TEXTS, K_OPT_TEXTS,
     K_TEXTS_NONEMPTY, /* Kick users */
     K_KEYS_NONEMPTY,  /* Report messages */
-    K_ENUM,
+    K_ENUM, K_OPT_ENUM,
     K_U8,             /* Report reason */
     K_INT,            /* CredentialActive credential: major type 0 or 1 */
     K_ROLES, K_FILES, K_EXPIRY, K_TOPIC
@@ -258,6 +275,7 @@ typedef struct member {
 #define M(k, key) {k, key, 0, NULL, 0}
 #define MAX(k, key, max) {k, key, max, NULL, 0}
 #define ENUM(key, names) {K_ENUM, key, 0, names, sizeof names / sizeof names[0]}
+#define OPT_ENUM(key, names) {K_OPT_ENUM, key, 0, names, sizeof names / sizeof names[0]}
 
 static const member S_NONE[] = {END};
 static const member S_SUBSCRIBE[] = {M(K_UINT, "from"), END};
@@ -288,7 +306,8 @@ static const member S_CHANGE_MEMBERS[] = {
 static const member S_SET_SUBJECT[] = {M(K_KEY, "room"), M(K_TEXT, "subject"), END};
 static const member S_ROOM[] = {M(K_KEY, "room"), END};
 static const member S_SEND[] = {
-    M(K_KEY, "key"), M(K_KEY, "room"), M(K_TEXT, "text"), M(K_FILES, "files"),
+    M(K_KEY, "key"), M(K_KEY, "room"), M(K_TEXT, "text"),
+    OPT_ENUM("bodyType", BODY_TYPES), M(K_FILES, "files"),
     M(K_EXPIRY, "expiry"), M(K_OPT_KEY, "inReplyTo"),
     M(K_OPT_BYTES, "inReplyToVersion"), M(K_TOPIC, "topic"), END};
 static const member S_EDIT[] = {
@@ -458,6 +477,8 @@ static int read_member(fields *f, const member *m)
         return texts_check(f, m->key, v, 0);
     case K_ENUM:
         return enum_of(f, m->key, m->names, m->count, &i);
+    case K_OPT_ENUM:
+        return opt_enum_of(f, m->key, m->names, m->count);
     case K_U8:
         if ((rc = req(f, m->key, MFE_UINT, &v)) != MFE_OK)
             return rc;

@@ -44,8 +44,9 @@
 //!
 //! - At most [`MAX_PUSHES_PER_ROUND`] lines per subscription for the
 //!   changes of one save; a long sync after downtime pushes its latest.
-//! - A mention is the user's nick as a whole word, ASCII case folded; the
-//!   user's display name or URI is not looked for.
+//! - A mention is an inline Markdown link whose target is the user's
+//!   URI (mimi-content-10 §5.4), or else the user's nick as a whole
+//!   word, ASCII case folded; the user's display name is not looked for.
 //! - Pushes are not retried; a line a push service refused is lost to
 //!   that device until it reads history. Each subscription has one
 //!   sender and a queue of at most [`QUEUED_ROUNDS_PER_SUBSCRIPTION`]
@@ -69,6 +70,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mimid_agent_store::Change;
+use mimid_agent_store::content::{BodyType, mention_links};
 use mimid_agent_store::push::{PushError, PushSubscriptions, Subscription};
 use mimid_agent_store::record::{Message, Reply, RoomStatus, Sender};
 
@@ -78,7 +80,7 @@ use tokio::task::JoinSet;
 
 use crate::conn::{Agent, Session, Shared, Wire, stopped};
 use crate::line::{Line, Out, unescape_tag_value};
-use crate::render::{data, no_ctcp, no_dcc, server_time};
+use crate::render::{data, no_ctcp, no_dcc, render_mentions, server_time};
 use mimid_agent_store::push_crypto::{self, ClientKeys, SecretKey};
 use mimid_telemetry::refusals::Refusal;
 
@@ -352,6 +354,14 @@ fn mentions(text: &str, nick: &str) -> bool {
     })
 }
 
+/// Whether `text` has an inline mention link (mimi-content-10 §5.4)
+/// whose target is exactly `uri`, the deterministic form of a mention
+/// ([`mentions`] is the whole-word fallback for a client that cannot
+/// make one).
+fn mentions_uri(text: &str, uri: &str) -> bool {
+    mention_links(text).iter().any(|link| link.uri == uri)
+}
+
 impl Session {
     /// `FAIL WEBPUSH <code> <context...> :<description>`.
     fn webpush_fail(&mut self, code: &str, context: &[&str], description: &str) {
@@ -528,9 +538,16 @@ fn message_line(shared: &Shared, m: &Message) -> Option<Pushed> {
         };
         (target, direct, replies_to_me)
     };
-    let first = data(m.body.lines().find(|l| !l.trim().is_empty())?);
+    let body = if m.body_type == BodyType::Markdown {
+        let mut names = shared.names();
+        render_mentions(&m.body, |uri| names.may_name(uri).then(|| names.nick(uri)))
+    } else {
+        m.body.clone()
+    };
+    let first = data(body.lines().find(|l| !l.trim().is_empty())?);
     let first = no_dcc(&first);
-    if !direct && !replies_to_me && !mentions(&m.body, &me.nick) {
+    let mentioned = m.body_type == BodyType::Markdown && mentions_uri(&m.body, &me.uri);
+    if !direct && !replies_to_me && !mentioned && !mentions(&body, &me.nick) {
         return None;
     }
     // The mark a marked message's first line has (docs/design/
@@ -975,6 +992,25 @@ mod tests {
         assert!(!mentions("alice-ab: hi", "alice-a"));
         assert!(!mentions("xalice-a", "alice-a"));
         assert!(!mentions("hello", "alice-a"));
+    }
+
+    /// Oracle: mimi-content-10 §5.4: a mention is a link to the user URI,
+    /// so the exact target is the deterministic test; the nick as a word
+    /// stays for a client that cannot send one.
+    #[test]
+    fn a_mention_is_a_link_whose_target_is_the_reader() {
+        let body = "Kudos to [@Alice](mimi://example.com/u/alice)!";
+        assert!(mentions_uri(body, "mimi://example.com/u/alice"));
+        assert!(!mentions_uri(body, "mimi://example.com/u/alice-smith"));
+        assert!(!mentions_uri(body, "mimi://example.com/u/bob"));
+        assert!(!mentions_uri(
+            "![Alice](mimi://example.com/u/alice)",
+            "mimi://example.com/u/alice"
+        ));
+        assert!(!mentions_uri(
+            "mimi://example.com/u/alice",
+            "mimi://example.com/u/alice"
+        ));
     }
 
     fn subscription(endpoint: &str) -> Subscription {

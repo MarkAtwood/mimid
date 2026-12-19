@@ -59,7 +59,8 @@
 //!   participant a room holds in its "banned" role has a ChatBan, made at
 //!   `sync` when the ban was made elsewhere.
 //! - **Message**: `Message/set` create sends `body` as one `text/plain`
-//!   part; with `replyTo`, naming a Message of the same Chat, as a reply
+//!   or `text/markdown;variant=GFM-MIMI` part, as `bodyType` asks; with
+//!   `replyTo`, naming a Message of the same Chat, as a reply
 //!   whose MIMI `inReplyTo` is that Message's current version, its latest
 //!   (mimi-content-10 §4.1; [`mimid_agent_store::Store::send_message`]). Received messages with a `text/*` single part are stored with
 //!   `bodyType` `text/markdown` for `text/markdown` and `text/plain`
@@ -300,11 +301,11 @@
 //!   role, or its one other role that may send (decision mimid-1wgh.203
 //!   item 6); other roles of a room show as `admin` or `member` by their
 //!   capabilities, and the owner's own role cannot be changed.
-//! - The account's limits are what the agent takes: `text/plain` only,
-//!   at most `MAX_TEXT_LEN` octets, no threads, and attachments only with
-//!   a blob store. A `bodyType` other than `text/plain` is
-//!   `invalidProperties` and a longer body `tooLarge`, from crate-jmap's
-//!   checks against those limits.
+//! - The account's limits are what the agent takes: `text/plain` and
+//!   `text/markdown`, at most `MAX_TEXT_LEN` octets, no threads, and
+//!   attachments only with a blob store. A `bodyType` other than those
+//!   is `invalidProperties` and a longer body `tooLarge`, from
+//!   crate-jmap's checks against those limits.
 //! - `Message/set` create with `mentions`, `broadcastMentions`,
 //!   `threadRootId` or `subject` is `forbidden`, naming the property, and
 //!   so are `replyTo` and `topicId` beside a call to join. A `replyTo` to a

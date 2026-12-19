@@ -6,6 +6,11 @@
 //!
 //! - Only `text/markdown` is told apart from plain text; every other
 //!   single part is plain.
+//! - A mention ([`mention_link`], [`mention_links`]) is an inline
+//!   Markdown link to a MIMI user URI (mimi-content-10 §5.4) in a
+//!   `text/markdown;variant=GFM-MIMI` part. The parser reads no HTML,
+//!   autolink, image, reference link, title or code span; it leaves all
+//!   other Markdown exactly as it is.
 //! - A file name is made safe by character, not by meaning: bidi and
 //!   zero-width characters stay, for the front end to render safely.
 //! - An inline session part is a call only if it is text: its first line
@@ -21,9 +26,15 @@
 //!   agent's journal until the sync acknowledges it (bead
 //!   mimid-hehk.308).
 
+use std::ops::Range;
+
 use mimi_content::{MimiContent, NestedPart, Part};
 
 use crate::record::Call;
+
+/// The media type of a Markdown body carrying MIMI mentions
+/// (mimi-content-10 §5.4, §8.3), exposed here for the front ends.
+pub use mimi_content::MARKDOWN_CONTENT_TYPE;
 
 /// The longest call URL kept, in octets; a longer one is cut (and then is
 /// no link). INVENTED, NOT FROM SPEC.
@@ -62,10 +73,13 @@ pub fn withheld_placeholder(octets: u64) -> String {
 pub const FALLBACK_FILENAME: &str = "attachment";
 
 /// The body type of a stored message, saved as its media type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[non_exhaustive]
 pub enum BodyType {
     /// `text/plain`.
+    #[default]
     #[serde(rename = "text/plain")]
     Plain,
     /// `text/markdown`.
@@ -87,6 +101,270 @@ pub fn body_type(content: &MimiContent) -> BodyType {
         }
         _ => BodyType::Plain,
     }
+}
+
+/// A mention link of a Markdown body: the text of an inline link whose
+/// target is a MIMI user URI (mimi-content-10 §5.4). [`mention_links`]
+/// finds these; [`mention_link`] builds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionLink {
+    /// The link's label, with GFM backslash escapes resolved.
+    pub label: String,
+    /// The target user URI, `mimi://<domain>/u/<user>`.
+    pub uri: String,
+    /// The byte range of the whole `[label](destination)` in the body.
+    pub range: Range<usize>,
+}
+
+/// `[label](destination)` for a mention of the user `uri`
+/// (mimi-content-10 §5.4), with the escaping GFM needs.
+///
+/// The label's `\`, `[` and `]` are backslash-escaped, and a control
+/// character in it becomes a space, so a label cannot leave the link or
+/// the line. A destination without whitespace is written bare, as the
+/// draft's example writes it, with `\`, `(`, `)`, `<` and `>`
+/// backslash-escaped. One with whitespace is written in `<...>` (GFM's
+/// pointy-bracket destination), where spaces are allowed, with `\`, `<`
+/// and `>` escaped. A control character in the destination becomes a
+/// space in either form; bidi and zero-width characters are kept, for a
+/// renderer to show safely.
+///
+/// [`mention_links`] reads the result back to the same label and URI,
+/// except for a control character, which has become a space.
+#[must_use]
+pub fn mention_link(label: &str, uri: &str) -> String {
+    let mut out = String::with_capacity(label.len() + uri.len() + 6);
+    out.push('[');
+    for c in label.chars() {
+        match c {
+            '\\' | '[' | ']' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push_str("](");
+    let pointy = uri.chars().any(|c| c.is_whitespace() || c.is_control());
+    if pointy {
+        out.push('<');
+    }
+    for c in uri.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '<' => out.push_str("\\<"),
+            '>' => out.push_str("\\>"),
+            '(' if !pointy => out.push_str("\\("),
+            ')' if !pointy => out.push_str("\\)"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    if pointy {
+        out.push('>');
+    }
+    out.push(')');
+    out
+}
+
+/// Every inline mention link in `body` (mimi-content-10 §5.4), in order:
+/// a `[label](destination)` whose destination is a MIMI user URI
+/// (`mimi://<domain>/u/<user>`). `body` is the text of a
+/// [`MARKDOWN_CONTENT_TYPE`] part.
+///
+/// This is a conservative reader, not a Markdown parser. It handles
+/// balanced brackets and parentheses, GFM backslash escapes and both a
+/// bare destination and one in `<...>`. It does not read images (`![`)
+/// as links, titles after a destination, reference links, autolinks,
+/// HTML or code spans; any of those leaves the text alone. A link to
+/// anything but a user URI is left alone too, as is a malformed link.
+///
+/// The work is bounded by `body`'s length: brackets and parentheses are
+/// matched in one pass, and a link-like construct is stepped over
+/// whole, so no nesting of brackets makes the scan quadratic.
+#[must_use]
+pub fn mention_links(body: &str) -> Vec<MentionLink> {
+    let bytes = body.as_bytes();
+    let escaped = escaped_chars(bytes);
+    let brackets = matching(bytes, &escaped, b'[', b']');
+    let parens = matching(bytes, &escaped, b'(', b')');
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if escaped[i] {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' && !escaped[i + 1] {
+            // An image is not a mention, and a link written inside its
+            // destination is part of it: step over the whole thing.
+            i = match brackets[i + 1] {
+                Some(close) => match parens.get(close + 1).copied().flatten() {
+                    Some(end) => end + 1,
+                    None => close + 1,
+                },
+                None => i + 2,
+            };
+            continue;
+        }
+        if bytes[i] == b'[' {
+            match brackets[i] {
+                Some(close) => {
+                    let (link, end) = mention_at(body, bytes, &escaped, &parens, i, close);
+                    found.extend(link);
+                    i = end;
+                }
+                None => i += 1,
+            }
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Which bytes are escaped by a GFM backslash: a backslash escapes ASCII
+/// punctuation, and only ASCII punctuation. The byte after such an
+/// escape is marked; the scanner then does not read it as syntax.
+fn escaped_chars(bytes: &[u8]) -> Vec<bool> {
+    let mut escaped = vec![false; bytes.len()];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            escaped[i + 1] = true;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    escaped
+}
+
+/// For each unescaped `open`, its matching unescaped `close` in one
+/// stack pass; an unmatched one has `None`.
+fn matching(bytes: &[u8], escaped: &[bool], open: u8, close: u8) -> Vec<Option<usize>> {
+    let mut matched = vec![None; bytes.len()];
+    let mut stack = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped[i] {
+            continue;
+        }
+        if b == open {
+            stack.push(i);
+        } else if b == close
+            && let Some(at) = stack.pop()
+        {
+            matched[at] = Some(i);
+        }
+    }
+    matched
+}
+
+/// The mention at `body[open..=close]` (the square brackets), and the
+/// byte after the construct to continue scanning at. The construct is
+/// consumed whole, whether or not it is a mention, so a malformed one
+/// cannot be read again from inside.
+fn mention_at(
+    body: &str,
+    bytes: &[u8],
+    escaped: &[bool],
+    parens: &[Option<usize>],
+    open: usize,
+    close: usize,
+) -> (Option<MentionLink>, usize) {
+    if close + 1 >= bytes.len() || bytes[close + 1] != b'(' {
+        return (None, close + 1);
+    }
+    let destination_open = close + 1;
+    let Some(destination_close) = parens[destination_open] else {
+        return (None, close + 1);
+    };
+    let end = destination_close + 1;
+    let raw_label = &body[open + 1..close];
+    if raw_label.chars().any(char::is_control) {
+        return (None, end);
+    }
+    let Some(uri) = destination(body, bytes, escaped, destination_open, destination_close) else {
+        return (None, end);
+    };
+    // A mention names a user. A room, group, link or anything else is
+    // left alone.
+    if uri.chars().any(char::is_control) || crate::service::parse_user_uri(&uri).is_none() {
+        return (None, end);
+    }
+    let label = unescape(raw_label);
+    (
+        Some(MentionLink {
+            label,
+            uri,
+            range: open..end,
+        }),
+        end,
+    )
+}
+
+/// The URI of the destination between `(` at `open` and `)` at `close`,
+/// with GFM backslash escapes resolved, or `None` for a malformed one or
+/// one with a title.
+fn destination(
+    body: &str,
+    bytes: &[u8],
+    escaped: &[bool],
+    open: usize,
+    close: usize,
+) -> Option<String> {
+    let (start, end) = (open + 1, close);
+    if start == end {
+        return None;
+    }
+    // A pointy-bracket destination: `<...>` fills the whole space
+    // between the parentheses. Spaces are allowed in it; an unescaped
+    // `<` or `>`, a control character, or anything after the closing `>`
+    // (a title) is not.
+    if bytes[start] == b'<' {
+        if end - start < 2 || bytes[end - 1] != b'>' || escaped[end - 1] {
+            return None;
+        }
+        let inner = start + 1..end - 1;
+        for (offset, c) in body[inner.clone()].char_indices() {
+            let i = inner.start + offset;
+            if c.is_control() || ((c == '<' || c == '>') && !escaped[i]) {
+                return None;
+            }
+        }
+        return Some(unescape(&body[inner]));
+    }
+    // A bare destination: no whitespace, control, `<` or `>` unless
+    // escaped (and GFM escapes only punctuation, so an escaped space is
+    // still whitespace). Parentheses are balanced by the caller's
+    // matching. A space before the `)` would be a title, so it is
+    // refused here.
+    for (offset, c) in body[start..end].char_indices() {
+        let i = start + offset;
+        if c.is_whitespace() || c.is_control() || ((c == '<' || c == '>') && !escaped[i]) {
+            return None;
+        }
+    }
+    Some(unescape(&body[start..end]))
+}
+
+/// `text` with GFM backslash escapes of ASCII punctuation resolved.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_punctuation()
+        {
+            out.push(next);
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A received attachment's file name as an Attachment may carry it
@@ -284,6 +562,39 @@ pub(crate) fn on_behalf_of(value: &[u8]) -> Option<crate::record::OnBehalfOf> {
 mod tests {
     use super::*;
     use mimi_content::{Disposition, ExternalPart};
+
+    fn single(content_type: &str) -> MimiContent {
+        MimiContent {
+            salt: [0; 16],
+            replaces: None,
+            topic_id: Vec::new(),
+            expires: None,
+            in_reply_to: None,
+            mimi_extensions: mimi_content::Extensions::default(),
+            nested_part: NestedPart {
+                disposition: Disposition::RENDER,
+                language: String::new(),
+                part: Part::Single {
+                    content_type: content_type.to_owned(),
+                    content: Vec::new(),
+                },
+            },
+        }
+    }
+
+    /// Oracle: mimi-content-10 §8.3's media type, and the draft's
+    /// `text/markdown` examples, are the Markdown body type; every other
+    /// single part stays plain.
+    #[test]
+    fn a_gfm_mimi_part_is_a_markdown_body() {
+        assert_eq!(
+            body_type(&single(MARKDOWN_CONTENT_TYPE)),
+            BodyType::Markdown
+        );
+        assert_eq!(body_type(&single("text/markdown")), BodyType::Markdown);
+        assert_eq!(body_type(&single("text/plain")), BodyType::Plain);
+        assert_eq!(body_type(&single("text/html")), BodyType::Plain);
+    }
 
     fn external(url: &str, description: &str, expires: u32) -> NestedPart {
         NestedPart {
@@ -508,6 +819,124 @@ mod tests {
             "[message too long to show: 256 KiB]"
         );
         assert_eq!(withheld_placeholder(1), "[message too long to show: 1 KiB]");
+    }
+
+    #[test]
+    fn a_mention_link_is_built_escaped_and_read_back() {
+        let label = "[@Alice] \\ Smith";
+        let uri = "mimi://example.com/u/alice(smith)\\x";
+        let link = mention_link(label, uri);
+        assert_eq!(
+            link,
+            r"[\[@Alice\] \\ Smith](mimi://example.com/u/alice\(smith\)\\x)"
+        );
+        let found = mention_links(&link);
+        assert_eq!(found.len(), 1, "{link}");
+        assert_eq!(found[0].label, label);
+        assert_eq!(found[0].uri, uri);
+        assert_eq!(found[0].range, 0..link.len());
+
+        // A destination with whitespace uses GFM's pointy brackets, in
+        // which a space is allowed, and comes back the same.
+        let uri = "mimi://example.com/u/alice smith";
+        let link = mention_link("Alice Smith", uri);
+        assert!(link.starts_with("[Alice Smith](<"), "{link}");
+        let found = mention_links(&link);
+        assert_eq!(found.len(), 1, "{link}");
+        assert_eq!(found[0].label, "Alice Smith");
+        assert_eq!(found[0].uri, uri);
+        assert_eq!(found[0].range, 0..link.len());
+    }
+
+    /// Oracle: mimi-content-10 §5.4's example label and target.
+    #[test]
+    fn the_drafts_mention_example_is_read() {
+        let body = "Kudos to [@Alice Smith](mimi://example.com/u/alice-smith) \
+                    for making the release happen!";
+        let found = mention_links(body);
+        assert_eq!(
+            found,
+            [MentionLink {
+                label: "@Alice Smith".to_owned(),
+                uri: "mimi://example.com/u/alice-smith".to_owned(),
+                range: body.find('[').unwrap()..body.find(") for").unwrap() + 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn mention_links_keep_balanced_brackets_and_parens_and_escapes() {
+        let body = "[a [b] c](mimi://example.com/u/a(b)c) and \
+                    [a \\[b\\] \\\\](<mimi://example.com/u/a b>)";
+        let found = mention_links(body);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].label, "a [b] c");
+        assert_eq!(found[0].uri, "mimi://example.com/u/a(b)c");
+        assert_eq!(
+            &body[found[0].range.clone()],
+            "[a [b] c](mimi://example.com/u/a(b)c)"
+        );
+        assert_eq!(found[1].label, "a [b] \\");
+        assert_eq!(found[1].uri, "mimi://example.com/u/a b");
+        assert_eq!(
+            &body[found[1].range.clone()],
+            "[a \\[b\\] \\\\](<mimi://example.com/u/a b>)"
+        );
+    }
+
+    #[test]
+    fn a_mention_link_is_never_an_image_a_title_or_another_target() {
+        for body in [
+            "![a](mimi://example.com/u/a)",
+            "[a](mimi://example.com/u/a \"title\")",
+            "[a](<mimi://example.com/u/a> \"title\")",
+            "[a](mimi://example.com/r/room)",
+            "[a](https://example.com/u/a)",
+            "[a] (mimi://example.com/u/a)",
+            "[a](mimi://example.com/u/a b)",
+            "[a](mimi://example.com/u/a",
+        ] {
+            assert!(mention_links(body).is_empty(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn hostile_text_does_not_panic_or_make_a_mention() {
+        let bodies = [
+            "[a\r\nb](mimi://example.com/u/a)",
+            "[a\0b](mimi://example.com/u/a)",
+            "[a](mimi://example.com/u/a\r\nb)",
+            "[a](mimi://example.com/u/a\0b)",
+            "[a](mimi://example.com/u/a\u{202e}b\u{200b})",
+            &format!("[{}](mimi://example.com/u/a)", "[".repeat(10_000)),
+            &format!(
+                "{}{}(mimi://example.com/u/a)",
+                "[".repeat(10_000),
+                "]".repeat(10_000)
+            ),
+        ];
+        for body in bodies {
+            let _ = mention_links(body);
+        }
+        // Bidi and zero-width characters are not control characters: they
+        // stay in the label and URI for the front end to render safely.
+        let body = "[@a\u{202e}b\u{200b}](mimi://example.com/u/a\u{202e}b\u{200b})";
+        let found = mention_links(body);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].label, "@a\u{202e}b\u{200b}");
+        assert_eq!(found[0].uri, "mimi://example.com/u/a\u{202e}b\u{200b}");
+    }
+
+    /// The builder's output never carries a control character into a
+    /// line, and a label or URI with one comes back with a space.
+    #[test]
+    fn building_a_mention_makes_it_safe_for_one_line() {
+        let link = mention_link("a\r\nb\0c", "mimi://example.com/u/a\r\nb\0c");
+        assert!(!link.contains(['\r', '\n', '\0']), "{link:?}");
+        let found = mention_links(&link);
+        assert_eq!(found.len(), 1, "{link}");
+        assert_eq!(found[0].label, "a  b c");
+        assert_eq!(found[0].uri, "mimi://example.com/u/a  b c");
     }
 
     mod hex {

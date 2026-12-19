@@ -1679,6 +1679,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             key,
             room,
             text,
+            body_type,
             files,
             expiry,
             in_reply_to,
@@ -1691,6 +1692,10 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 .map(|f| StoreFile::new(f.blob_id, f.media_type, f.file_name))
                 .collect();
             let mut options = SendOptions::new();
+            options.body_type = match body_type {
+                Some(BodyType::Markdown) => mimid_agent_store::content::BodyType::Markdown,
+                _ => mimid_agent_store::content::BodyType::Plain,
+            };
             if let Some(expiry) = expiry {
                 options.expiry = StoreExpiry {
                     sender_expires_at: expiry.sender_expires_at,

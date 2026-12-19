@@ -494,6 +494,8 @@ Leave = {t: "Leave", room: key, req}
 ForgetRoom = {t: "ForgetRoom", room: key, req}
 HideRoom = {t: "HideRoom", room: key, req}
 Send = {t: "Send", key: key, room: key, text: tstr,
+        ? bodyType: "text/plain" / "text/markdown",
+                                   ; absent: "text/plain"
         ? files: list<OutgoingFile>, ? expiry: MessageExpiry,
         ? inReplyTo: key, ? inReplyToVersion: bstr,
         ? topic: tstr / null,      ; absent: the reply's; null: none
@@ -623,7 +625,10 @@ requests were added on 2026-12-05 (bead mimid-7n7n.41.12) without a new
 `v`, since no reader of the version before them was released (item 5);
 the next addition to a closed set takes one. `CredentialActive` was that
 addition, and took version 2 (decision mimid-1wgh.382; bead
-mimid-hehk.255). `Send` carries no
+mimid-hehk.255). `Send` carries `bodyType` only when a front end sends
+Markdown (bead mimid-1wgh.168): absent means `text/plain`, as every
+front end sent before, so an older reader ignores the unknown member
+and a plain send is byte-identical. `Send` carries no
 mimi-content-10 §4.3 extensions of the front end's: no front end out of
 process needs one yet.
 

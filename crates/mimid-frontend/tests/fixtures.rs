@@ -132,6 +132,7 @@ fn send_with_a_file_an_expiry_and_no_topic() {
                 key: "K1".to_owned(),
                 room: "R1".to_owned(),
                 text: "hi".to_owned(),
+                body_type: None,
                 files: Some(vec![OutgoingFile {
                     blob_id: "B1".to_owned(),
                     media_type: "text/plain".to_owned(),

@@ -127,6 +127,7 @@ fn ops() -> Vec<Op> {
             key: s("K"),
             room: s("R"),
             text: s("t"),
+            body_type: None,
             files: None,
             expiry: Some(MessageExpiry {
                 sender_expires_at: Some(1),
@@ -142,6 +143,7 @@ fn ops() -> Vec<Op> {
             key: s("K"),
             room: s("R"),
             text: s(""),
+            body_type: Some(BodyType::Markdown),
             files: Some(vec![OutgoingFile {
                 blob_id: s("B"),
                 media_type: s("image/png"),

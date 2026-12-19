@@ -1066,6 +1066,7 @@ fn every_op() -> Vec<Op> {
             key: s("K1"),
             room: s("R1"),
             text: s("hi"),
+            body_type: None,
             files: Some(vec![OutgoingFile {
                 blob_id: s("B1"),
                 media_type: s("text/plain"),

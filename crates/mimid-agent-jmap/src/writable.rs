@@ -190,10 +190,10 @@ pub(crate) const CHAT: Writable = Writable {
     refused: &["description", "avatarBlobId"],
 };
 
-/// `bodyType` is implemented for `text/plain` alone and refused
-/// otherwise, by `unsupported_message_property`, which also refuses the
-/// rest of `refused` on a create; `Message/set` update admits seven
-/// properties and refuses every other
+/// `bodyType` is implemented for `text/plain` and `text/markdown` and
+/// refused otherwise, by `unsupported_message_property`, which also
+/// refuses the rest of `refused` on a create; `Message/set` update
+/// admits seven properties and refuses every other
 /// (`AgentChat::may_update_message`).
 ///
 /// `topicId` is sent as the MIMI `topicId`, exactly as the client gives

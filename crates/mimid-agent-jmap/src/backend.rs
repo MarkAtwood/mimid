@@ -708,11 +708,11 @@ impl AgentChat {
     }
 
     /// `Message/set` create ([`Store::send`]): the body goes to the Chat's
-    /// room as a `text/plain` MIMI message, with each attachment's blob
-    /// encrypted, uploaded and sent as an ExternalPart
-    /// (`Agent::send_message`), and the stored Message, the client's
-    /// attachments included, carries the `senderMsgId` its recipients
-    /// derive. crate-jmap has already checked each blob's size and digest
+    /// room as a `text/plain` or GFM-MIMI Markdown MIMI message, as its
+    /// `bodyType` asks, with each attachment's blob encrypted, uploaded
+    /// and sent as an ExternalPart (`Agent::send_message`), and the
+    /// stored Message, the client's attachments included, carries the
+    /// `senderMsgId` its recipients derive. crate-jmap has already checked each blob's size and digest
     /// (`attachment_blob`); a blob gone since is `invalidProperties`.
     async fn create_message_in_room<F>(
         &self,
@@ -790,6 +790,7 @@ impl AgentChat {
             .collect();
         let mut options = SendOptions::new();
         options.expiry = expiry;
+        options.body_type = crate::edits::store_body_type(&message.body_type);
         if let Some(target) = &message.reply_to {
             // §Message `replyTo`: it must name a Message of the same Chat.
             if !self.store.state().messages.contains_key(target.as_ref()) {
@@ -1277,13 +1278,14 @@ fn no_blob(id: Option<&str>) -> BackendSetError<MemoryError> {
 /// The first property of a Message to create that MIMI text messages do
 /// not carry here: `crate::writable::MESSAGE`'s refused list, except
 /// that `bodyType` is refused only away from `text/plain` and
-/// `threadRootId` only without the `replyTo` it is derived from.
+/// `text/markdown`, and `threadRootId` only without the `replyTo` it is
+/// derived from.
 pub(crate) fn unsupported_message_property(message: &Message) -> Option<&'static str> {
-    // bodyType is implemented for `text/plain` and refused away from
-    // it, which is a condition on the value rather than on the property
+    // bodyType is implemented for `text/plain` and `text/markdown`,
+    // which is a condition on the value rather than on the property
     // being carried, so it is not in the refused list the sweep below
     // reads.
-    if message.body_type != BodyType::Plain {
+    if !matches!(&message.body_type, BodyType::Plain | BodyType::Markdown) {
         return Some("bodyType");
     }
     // crate-jmap derives threadRootId from replyTo itself
@@ -2140,9 +2142,9 @@ impl ChatModeration for AgentChat {
 
 impl ChatSettings for AgentChat {
     /// What this backend accepts, not `MemoryBackend`'s defaults: one
-    /// `text/plain` body of at most [`MAX_TEXT_LEN`] octets (what
-    /// `Agent::send_message` takes) and no threads (see the crate
-    /// Limitations). With a blob store, up to
+    /// `text/plain` or `text/markdown` body of at most [`MAX_TEXT_LEN`]
+    /// octets (what `Agent::send_message` takes) and no threads (see the
+    /// crate Limitations). With a blob store, up to
     /// [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments of at most
     /// [`MAX_ATTACHMENT_LEN`] octets each; without one, none. The JMAP
     /// layer checks a create against these before it reaches the agent.
@@ -2156,7 +2158,7 @@ impl ChatSettings for AgentChat {
         };
         self.inner
             .limits(caller, account_id)
-            .with_supported_body_types(&["text/plain"])
+            .with_supported_body_types(&["text/plain", "text/markdown"])
             .with_max_body_bytes(MAX_TEXT_LEN as u64)
             .with_max_attachments_per_message(count)
             .with_max_attachment_bytes(bytes)

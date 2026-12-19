@@ -8,8 +8,8 @@
 use std::fs;
 
 use mimi_content::{
-    Disposition, Expiration, Extensions, ExternalPart, MessageId, MimiContent, NestedPart, Part,
-    PartSemantics,
+    Disposition, Expiration, Extensions, ExternalPart, MARKDOWN_CONTENT_TYPE as MARKDOWN,
+    MessageId, MimiContent, NestedPart, Part, PartSemantics,
 };
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/wg-10");
@@ -23,7 +23,6 @@ const ORIGINAL_ID: &str = "017ce54837404c3696e0c747b985cb172716d0ed0a3d249ca63ac
 const REPLY_ID: &str = "015354973c2b65ca937bf1e035ae53a5ab80e947afa43d46920d4202e5cc0b27";
 const REACTION_ID: &str = "0158c4288911e50a8f6be3f47746b6682f10fd91bc8c05557aa589a3157aff68";
 
-const MARKDOWN: &str = "text/markdown;variant=GFM-MIMI";
 pub const PLAIN: &str = "text/plain;charset=utf-8";
 const HTML: &str = "text/html;charset=utf-8";
 

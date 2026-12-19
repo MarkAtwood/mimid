@@ -490,9 +490,11 @@ async fn summon_and_a_peers_ctcp_across_providers() {
     // SUMMON reaches bob: 342 to alice, and a line to bob naming the
     // channel he is asked to come to (decision mimid-1wgh.167). It goes
     // in the private room with him, which it opens if there is none, as
-    // a private query does. The body leads with bob's user URI, which is
-    // what names him to his own agent -- `BOB_NICK` is alice's name for
-    // him and means nothing on his side.
+    // a private query does. The body leads with a Markdown mention of
+    // bob's user URI (mimi-content-10 §5.4), which names him to his own
+    // agent: `BOB_NICK` is alice's name for him and means nothing on his
+    // side. His front end shows the mention as that nick (bead
+    // mimid-1wgh.168).
     let answer = ask(&mut ai, &format!("SUMMON {BOB_NICK} {SERVER} #x")).await;
     let summoning: Vec<&Msg> = answer.iter().filter(|m| m.command == "342").collect();
     assert_eq!(summoning.len(), 1, "{answer:#?}");
@@ -509,7 +511,7 @@ async fn summon_and_a_peers_ctcp_across_providers() {
         .await;
     assert_eq!(
         summoned.text(),
-        format!("{BOB_B}: please come to #x"),
+        format!("@{BOB_NICK}: please come to #x"),
         "{}",
         summoned.raw
     );

@@ -113,7 +113,7 @@ impl AgentChat {
 
 /// The store's body type of a JMAP one: markdown, else plain. The JMAP
 /// object keeps any other type itself (`ext["jmap"]`).
-fn store_body_type(body_type: &BodyType) -> mimid_agent_store::content::BodyType {
+pub(crate) fn store_body_type(body_type: &BodyType) -> mimid_agent_store::content::BodyType {
     match body_type {
         BodyType::Markdown => mimid_agent_store::content::BodyType::Markdown,
         _ => mimid_agent_store::content::BodyType::Plain,

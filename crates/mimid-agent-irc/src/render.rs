@@ -59,6 +59,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mimid_agent_store::Change;
+use mimid_agent_store::content::{BodyType, mention_links};
 use mimid_agent_store::projection::Kind;
 use mimid_agent_store::record::{
     Invite, Key, Message, NoticeKind, OnBehalfOf, Reply, Room, RoomStatus, Sender,
@@ -461,6 +462,38 @@ fn shown_body(body: &str, withheld: Option<u64>) -> String {
         || body.to_owned(),
         mimid_agent_store::content::withheld_placeholder,
     )
+}
+
+/// `body` with each MIMI mention link (mimi-content-10 §5.4) shown as
+/// `@nick`, found by the byte ranges [`mention_links`] gives, and every
+/// other octet left exactly as it is. `nick_for` names the link's target
+/// URI; when it cannot (a nick past the front end's ceiling), the link
+/// stays as written. A peer's label and destination never reach the
+/// line: the replacement is a nick this front end made, which holds no
+/// CTCP delimiter, CR, LF or NUL.
+pub(crate) fn render_mentions(
+    body: &str,
+    mut nick_for: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let links = mention_links(body);
+    if links.is_empty() {
+        return body.to_owned();
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut copied = 0;
+    for link in links {
+        out.push_str(&body[copied..link.range.start]);
+        match nick_for(&link.uri) {
+            Some(nick) => {
+                out.push('@');
+                out.push_str(&nick);
+            }
+            None => out.push_str(&body[link.range.clone()]),
+        }
+        copied = link.range.end;
+    }
+    out.push_str(&body[copied..]);
+    out
 }
 
 impl Session {
@@ -1160,6 +1193,12 @@ impl Session {
                 let prefix = crate::identity::trust_prefix(m.record.sender_trust);
                 let mut bodies = Vec::new();
                 let body = shown_body(&m.record.body, m.record.withheld);
+                let body = if m.record.body_type == BodyType::Markdown {
+                    let mut names = self.shared.names();
+                    render_mentions(&body, |uri| names.may_name(uri).then(|| names.nick(uri)))
+                } else {
+                    body
+                };
                 if !body.is_empty() {
                     let body = match &m.reply_nick {
                         Some(nick) => reply_text(nick, &body),
@@ -2192,6 +2231,42 @@ mod tests {
             topic_of(&room(Some("a\r\nb\x01"), Some("lobby"))),
             format!("a  b\u{2401} | lobby | {uri}")
         );
+    }
+
+    /// A MIMI mention link is shown as the target's nick; other Markdown is
+    /// left exactly as written (mimi-content-10 §5.4; bead
+    /// mimid-1wgh.168).
+    #[test]
+    fn mention_links_are_shown_as_nicks_and_other_markdown_is_left() {
+        let body = "hi [@Alice](mimi://a.example/u/alice), **bold** and \
+                    [Bob](mimi://b.example/u/bob)!";
+        let shown = render_mentions(body, |uri| match uri {
+            "mimi://a.example/u/alice" => Some("alice-a".to_owned()),
+            "mimi://b.example/u/bob" => Some("bob-b".to_owned()),
+            _ => None,
+        });
+        assert_eq!(shown, "hi @alice-a, **bold** and @bob-b!");
+        // A target this front end cannot name keeps its link.
+        let shown = render_mentions(body, |_| None);
+        assert_eq!(shown, body);
+    }
+
+    /// A link's label and URI are not copied into the line, so a peer
+    /// cannot put a CTCP delimiter or a line break in one and have it
+    /// rendered. Such a link is not a mention at all.
+    #[test]
+    fn a_peer_cannot_inject_controls_through_a_mention_link() {
+        for body in [
+            "[a\x01b](mimi://a.example/u/alice)",
+            "[a\r\nb](mimi://a.example/u/alice)",
+            "[a](mimi://a.example/u/alice\x01b)",
+            "[a](mimi://a.example/u/alice\r\nb)",
+            "[a](mimi://a.example/u/alice\0b)",
+        ] {
+            let shown = render_mentions(body, |_| Some("alice-a".to_owned()));
+            assert_eq!(shown, body, "{body:?}");
+            assert!(!shown.contains("@alice-a"), "{body:?}");
+        }
     }
 
     /// Oracle: §4's mapping, one PRIVMSG per line of the text, and IRC's

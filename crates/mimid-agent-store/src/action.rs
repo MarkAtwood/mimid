@@ -646,6 +646,10 @@ struct Editable {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SendOptions {
+    /// The media type of the text part and of the record's body: plain
+    /// `text/plain` by default, or Markdown for a body of GFM-MIMI
+    /// mention links (mimi-content-10 §5.4; [`crate::content::BodyType`]).
+    pub body_type: BodyType,
     /// How the message disappears ([`Store::send_with`]).
     pub expiry: MessageExpiry,
     /// The message it replies to, by key: a message of the same room
@@ -667,6 +671,17 @@ pub struct SendOptions {
     /// §4.3), such as a bridge's [`crate::record::ON_BEHALF_OF_KEY`];
     /// keys 1 and 2 are refused by the encoder. The record keeps them.
     pub extensions: BTreeMap<mimi_content::ExtensionKey, mimi_content::RawValue>,
+}
+
+/// The media type of the text part `body_type` sends as: the GFM-MIMI
+/// type for Markdown, and `None` for plain, which leaves the agent's
+/// long-standing `text/plain;charset=utf-8` (and therefore every plain
+/// message's bytes) as it is.
+fn wire_content_type(body_type: BodyType) -> Option<String> {
+    match body_type {
+        BodyType::Plain => None,
+        BodyType::Markdown => Some(crate::content::MARKDOWN_CONTENT_TYPE.to_owned()),
+    }
 }
 
 /// The topic a message is sent in ([`SendOptions::topic`]): its
@@ -1866,7 +1881,11 @@ impl Store {
     /// [`Store::send_with`], the message it replies to, sent as
     /// `inReplyTo` and kept in the record ([`Message::in_reply_to`],
     /// [`Message::in_reply_to_id`]), and its topic ([`Topic`]), sent as
-    /// `topicId` and kept as [`Message::topic_id`].
+    /// `topicId` and kept as [`Message::topic_id`]. Its
+    /// [`SendOptions::body_type`] is the text part's media type, and that
+    /// of the text part when attachments make the body a MultiPart, and
+    /// is kept as [`Message::body_type`]; plain is the `text/plain` every
+    /// message had before mentions.
     ///
     /// # Errors
     ///
@@ -1924,6 +1943,7 @@ impl Store {
         // again.
         let mut agent = self.agent.lock().await;
         let mut content = crate::expiry::content_options(&expiry);
+        content.text_content_type = wire_content_type(options.body_type);
         content.in_reply_to = reply.as_ref().map(|(_, id)| *id);
         content.topic_id = topic.clone().map(String::into_bytes).unwrap_or_default();
         content.extensions.extend(
@@ -1963,7 +1983,7 @@ impl Store {
             received_at: sent.accepted_at,
             sender_msg_id: sender_msg_id(sent.accepted_at, &sent.message_id),
             body: text.to_owned(),
-            body_type: BodyType::Plain,
+            body_type: options.body_type,
             in_reply_to: reply.as_ref().map(|(r, _)| r.clone()),
             in_reply_to_id: reply.map(|(_, id)| Octets(id.0)),
             topic_id: topic,
@@ -2148,7 +2168,9 @@ impl Store {
 
     /// Edits the user's message `key` to `text` of `body_type`
     /// (decision mimid-1wgh.65): the edit goes to the room as MIMI content
-    /// with `replaces` naming the first version, then the record takes it,
+    /// with `replaces` naming the first version and the text part's media
+    /// type set from `body_type` (a GFM-MIMI Markdown mention edit is not
+    /// flattened to plain text), then the record takes it,
     /// at the hub's acceptance time, with the old body kept as a revision
     /// ([`crate::State::edit_message`]) and the edit's ID as an alias. That
     /// the user sent the message is the caller's to check.
@@ -2179,6 +2201,7 @@ impl Store {
         // extensions, which it cannot change (mimi-content-10 §9.3; docs/design/agent-frontends.md
         // §7.20).
         let mut options = crate::expiry::content_options(&expiry);
+        options.text_content_type = wire_content_type(body_type);
         options.in_reply_to = in_reply_to;
         options.topic_id = topic_id.map(String::into_bytes).unwrap_or_default();
         options.extensions.extend(extensions);

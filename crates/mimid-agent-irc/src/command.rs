@@ -76,6 +76,7 @@
 
 use mimid_agent_core::with_causes;
 use mimid_agent_store::action::{ActionError, MemberChanges, Outcome, Role, SendOptions};
+use mimid_agent_store::content::{BodyType, mention_link};
 use mimid_agent_store::convert::MessageRef;
 use mimid_agent_store::record::{Key, RoomStatus};
 
@@ -3487,9 +3488,10 @@ impl Session {
     /// that says who is wanted and where. The user URI leads it, where
     /// IRC would put a nick, because that is what names the recipient to
     /// their own agent: a nick is this connection's name for them and
-    /// means nothing on their side. A mention proper is a Markdown link
-    /// to that URI (mimi-content-10 §5.4), which needs a content type
-    /// this front end does not send yet (bead mimid-1wgh.168).
+    /// means nothing on their side. It leads as a Markdown mention link
+    /// to that URI (mimi-content-10 §5.4), so their agent can tell it is
+    /// a mention without matching their nick in text (bead
+    /// mimid-1wgh.168).
     async fn summon(&mut self, line: &Line) {
         let Some(whom) = line.param(0).filter(|whom| !whom.is_empty()) else {
             // §5.2: "<command> :No recipient given (<command>)".
@@ -3553,14 +3555,16 @@ impl Session {
                 return;
             }
         };
+        let mention = mention_link(&format!("@{nick}"), &uri);
         let body = match &named {
-            Some(channel) => format!("{uri}: please come to {channel}"),
-            None => format!("{uri}: please come to this conversation"),
+            Some(channel) => format!("{mention}: please come to {channel}"),
+            None => format!("{mention}: please come to this conversation"),
         };
         let store = self.store();
         let message_key = store.new_key();
         self.own_sends.insert(message_key.clone());
-        let options = SendOptions::new();
+        let mut options = SendOptions::new();
+        options.body_type = BodyType::Markdown;
         match store
             .send_message(message_key.clone(), &room, &body, &[], &options)
             .await

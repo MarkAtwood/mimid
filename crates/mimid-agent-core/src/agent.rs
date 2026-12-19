@@ -813,6 +813,15 @@ const REACTION_CONTENT_TYPE: &str = "text/plain;charset=utf-8";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ContentOptions {
+    /// The media type of the text part, `None` for the `text/plain` of
+    /// every message mimid sent before mimid could carry a mention. A
+    /// Markdown part is `mimi_content::MARKDOWN_CONTENT_TYPE`
+    /// (mimi-content-10 §5.4, §8.3). It is used for the text part of a
+    /// send ([`Agent::send_text`], [`Agent::send_message_with`],
+    /// [`Agent::send_uploaded_with`]) and of an edit
+    /// ([`Agent::send_edit_with`]); never for a call signal's or a
+    /// session's own parts.
+    pub text_content_type: Option<String>,
     /// The message's `topicId` (mimi-content-10 §4.1, §5.11), empty for
     /// none. An edit carries the one of the message it edits (§9.3).
     pub topic_id: Vec<u8>,
@@ -827,10 +836,24 @@ pub struct ContentOptions {
 }
 
 impl ContentOptions {
-    /// Neither `topicId`, `expires`, `inReplyTo` nor further extensions.
+    /// Neither a text content type, `topicId`, `expires`, `inReplyTo` nor
+    /// further extensions.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The one-part body of `text` of this message's text media type:
+    /// `text_content_type`, or `text/plain;charset=utf-8` without it, the
+    /// type every plain message has always had.
+    fn text_part(&self, text: &str) -> Part {
+        Part::Single {
+            content_type: self
+                .text_content_type
+                .clone()
+                .unwrap_or_else(|| TEXT_PLAIN.to_owned()),
+            content: text.as_bytes().to_vec(),
+        }
     }
 
     /// Sets `content`'s `topicId`, `expires` and `inReplyTo` and adds
@@ -6109,10 +6132,7 @@ impl Agent {
             nested_part: NestedPart {
                 disposition: Disposition::RENDER,
                 language: String::new(),
-                part: Part::Single {
-                    content_type: TEXT_PLAIN.to_owned(),
-                    content: text.as_bytes().to_vec(),
-                },
+                part: options.text_part(text),
             },
         };
         options.apply(&mut content);
@@ -6203,10 +6223,7 @@ impl Agent {
         if text.len() > MAX_TEXT_LEN {
             return Err(AgentError::Invalid("message too long".to_owned()));
         }
-        let part = Part::Single {
-            content_type: TEXT_PLAIN.to_owned(),
-            content: text.as_bytes().to_vec(),
-        };
+        let part = options.text_part(text);
         let mut content = self.replacement(room, replaces, part)?;
         options.apply(&mut content);
         self.send_content_with(room, &content, silent).await
@@ -6413,10 +6430,7 @@ impl Agent {
             parts.push(NestedPart {
                 disposition: Disposition::RENDER,
                 language: String::new(),
-                part: Part::Single {
-                    content_type: TEXT_PLAIN.to_owned(),
-                    content: text.as_bytes().to_vec(),
-                },
+                part: options.text_part(text),
             });
         }
         for attachment in attachments {
@@ -12860,6 +12874,30 @@ mod tests {
             0,
         )
         .unwrap()
+    }
+
+    /// Oracle: mimi-content-10 §4.1's `contentType` of a SinglePart: the
+    /// text part of a send or edit keeps the type the caller gave, and a
+    /// caller that gives none keeps the `text/plain;charset=utf-8` every
+    /// plain message had before mentions.
+    #[test]
+    fn a_text_part_uses_the_content_type_it_is_given() {
+        let mut options = ContentOptions::new();
+        assert_eq!(
+            options.text_part("hello"),
+            Part::Single {
+                content_type: TEXT_PLAIN.to_owned(),
+                content: b"hello".to_vec(),
+            }
+        );
+        options.text_content_type = Some(mimi_content::MARKDOWN_CONTENT_TYPE.to_owned());
+        assert_eq!(
+            options.text_part("hello"),
+            Part::Single {
+                content_type: "text/markdown;variant=GFM-MIMI".to_owned(),
+                content: b"hello".to_vec(),
+            }
+        );
     }
 
     /// A message of one `text/plain` part holding `text`, which need not

@@ -602,6 +602,7 @@ async fn load_subscribe_then_a_send_comes_back_as_changed() {
             key: message_key.clone(),
             room: room_key.clone(),
             text: "hello over the socket".to_owned(),
+            body_type: None,
             files: None,
             expiry: None,
             in_reply_to: None,
@@ -622,6 +623,29 @@ async fn load_subscribe_then_a_send_comes_back_as_changed() {
     );
     assert_eq!(record.get("room"), Some(&Value::Text(room_key.clone())));
     assert!(record.get("ext").is_none());
+
+    // The same Send with a Markdown body type keeps it, for a front end
+    // that writes GFM-MIMI mention links (mimi-content-10 §5.4).
+    let markdown_key = alice.store.new_key();
+    let sent = fe
+        .act(Op::Send {
+            key: markdown_key.clone(),
+            room: room_key.clone(),
+            text: "[@Alice](mimi://a.example/u/alice)".to_owned(),
+            body_type: Some(mimid_frontend::BodyType::Markdown),
+            files: None,
+            expiry: None,
+            in_reply_to: None,
+            in_reply_to_version: None,
+            topic: Topic::OfReply,
+        })
+        .await;
+    let record = sent.record.expect("the markdown record");
+    assert_eq!(record.key(), Some(markdown_key.as_str()));
+    assert_eq!(
+        record.get("bodyType"),
+        Some(&Value::Text("text/markdown".to_owned()))
+    );
 
     // A History page holds it too.
     let id = fe

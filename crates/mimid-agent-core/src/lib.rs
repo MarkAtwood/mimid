@@ -83,7 +83,11 @@
 //!   is read-only until it reaches it: a message is queued, but every
 //!   Commit, proposal, join, room, invite and KeyPackage is refused
 //!   ([`AgentError::NotReached`]), and a did:webvh credential taken at
-//!   such a start is offered to no room. A first start needs the provider.
+//! - [`ContentOptions::text_content_type`] types the text part of a
+//!   send or edit; it does not make the body Markdown, check it, or
+//!   apply to a call signal's or session's own parts. A caller that sets
+//!   it is responsible for the media type it names and for escaping the
+//!   text as that type requires.
 //! - A provider's retry budget, circuit breaker and slow-start window
 //!   (module `recovery`; decision mimid-1wgh.6.98.1) are in memory, one
 //!   per agent: a restart starts closed at the full window with a fresh
