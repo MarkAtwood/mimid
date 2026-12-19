@@ -201,6 +201,18 @@ const TEXT_PLAIN: &str = "text/plain;charset=utf-8";
 /// mimid-1wgh.214.
 pub const LEAVE_COMMIT_STAGGER: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a legacy room whose Room/create outbox entry is gone is kept
+/// before it is given up, when a Chat list fetched in the same pass has
+/// no bound Chat for it and nothing else happened in it
+/// (bead mimid-hehk.269).
+/// 24 hours by default: long enough for a Chat to arrive after a lost
+/// answer, short enough that a request the hub never got does not keep a
+/// group forever. A Room/create whose outbox entry still exists is
+/// retried and is never expired by this timer. INVENTED, NOT FROM SPEC;
+/// `creating_expiry_secs` sets it.
+pub const DEFAULT_CREATING_EXPIRY: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
 /// How long [`Agent::join_known_own_rooms`] waits before it tries again
 /// to make a self room that could not be made: a minute after the first
 /// failure, doubling with each failure in a row, at most an hour (with
@@ -1337,14 +1349,29 @@ pub struct Agent {
     /// [`LEAVE_COMMIT_STAGGER`], shorter in tests
     /// ([`Agent::set_leave_commit_stagger`]).
     leave_commit_stagger: std::time::Duration,
+    /// How long a legacy room stays in [`State::creating`] after its
+    /// Room/create outbox entry is gone before it is given up against a
+    /// freshly fetched Chat list with no bound Chat for it when it has no
+    /// activity ([`DEFAULT_CREATING_EXPIRY`];
+    /// [`Agent::set_creating_expiry`]). A retryable Room/create is not
+    /// subject to this timer.
+    creating_expiry: std::time::Duration,
     /// [`AgentConfig::did_webvh`].
     did_webvh: DidWebvhConfig,
     /// Rooms [`Agent::join_own_rooms`] does not try again until a restart
     /// (decision mimid-1wgh.61 item 5).
     not_joinable: std::collections::BTreeSet<String>,
-    /// The account's Chats as last given to [`Agent::set_chats`], which
-    /// [`Agent::join_known_own_rooms`] works from. In memory only.
+    /// The account's Chats as last given to [`Agent::set_chats`] or fetched
+    /// during a join pass, which [`Agent::join_known_own_rooms`] works
+    /// from. In memory only.
     chats: Option<ChatList>,
+    /// Whether [`Agent::chats`] was fetched for the current join pass,
+    /// so it may take up a hosted room being created and expire a legacy
+    /// creating room. One-shot: [`Agent::join_known_own_rooms`] consumes
+    /// it, and the store's sync clears it before it conditionally
+    /// supplies a new list. Joining, acceptance and self-room creation
+    /// also use a cached list (bead mimid-hehk.269).
+    chats_fresh: bool,
     /// The [`crate::PublishedKeyPackage::sequence`] of each KeyPackage
     /// recorded since the agent was opened ([`Agent::record_published`]),
     /// so a list asked for before it was answered does not drop it
@@ -1776,9 +1803,11 @@ impl Agent {
             deferred_commit: None,
             commit_waits: BTreeMap::new(),
             leave_commit_stagger: LEAVE_COMMIT_STAGGER,
+            creating_expiry: DEFAULT_CREATING_EXPIRY,
             did_webvh: config.did_webvh.clone(),
             not_joinable: std::collections::BTreeSet::new(),
             chats: None,
+            chats_fresh: false,
             key_package_sequences: BTreeMap::new(),
             unsent_key_packages: Vec::new(),
             resent_key_package: None,
@@ -1892,8 +1921,8 @@ impl Agent {
     /// that nothing of the agent's names (bead mimid-hehk.107): no room,
     /// past or present (`group_rooms`, and a room's URI, the group ID of
     /// a state from before `group_rooms`), no Room/create waiting for its
-    /// answer (`creating`), no external Commit in the outbox, no pending
-    /// invite or Welcome. Such a group is never read again: a failed
+    /// answer (`creating`), no external Commit or Room/create in the outbox,
+    /// no pending invite or Welcome. Such a group is never read again: a failed
     /// Room/create left one behind before this bead, at every sync. A
     /// group that cannot be loaded is left as it is, and nothing is
     /// deleted if any record naming a group cannot be read.
@@ -1919,7 +1948,8 @@ impl Agent {
             .keys()
             .chain(self.state.creating.values())
             .chain(outbox.iter().filter_map(|entry| match &entry.finish {
-                Some(outbox::Finish::Join { group_id, .. }) => Some(group_id),
+                Some(outbox::Finish::Join { group_id, .. })
+                | Some(outbox::Finish::CreateRoom { group_id }) => Some(group_id),
                 _ => None,
             }))
             .map(hex::decode)
@@ -2092,13 +2122,16 @@ impl Agent {
             .room
             .clone();
         // Leaving would take the user out of a room another device of
-        // theirs accepted, so only this device goes (INVENTED, NOT FROM
-        // SPEC; decision mimid-1wgh.358 as revised, bead
-        // mimid-1wgh.138.25).
+        // theirs accepted and still has a bound Chat for, so only this
+        // device goes (INVENTED, NOT FROM SPEC; decision mimid-1wgh.358
+        // as revised, bead mimid-1wgh.138.25).
         let accepted = chat_room.as_deref().is_some_and(|room| {
-            self.chats
-                .as_ref()
-                .is_some_and(|chats| chats.all().iter().any(|c| c.room == room && c.accepted))
+            self.chats.as_ref().is_some_and(|chats| {
+                chats
+                    .all()
+                    .iter()
+                    .any(|c| c.room == room && c.bound && c.accepted)
+            })
         });
         self.require_provider("declining an invite")?;
         // One transaction: the join and the leave it makes are durable
@@ -3711,12 +3744,20 @@ impl Agent {
     /// identity never published one, one is published first.
     ///
     /// The group, its first Commit and the merge commit together, in one
-    /// transaction that closes before Room/create, with a record that the
-    /// room's Room/create waits for its answer. A Room/create the server
-    /// refuses, or asks for later, deletes the group (decision
-    /// mimid-1wgh.349). One with no answer keeps it, since the hub may
-    /// have the room: the next [`Agent::join_own_rooms`] whose Chats list
-    /// the room takes it up (bead mimid-hehk.107).
+    /// transaction with the Room/create outbox entry and a record that
+    /// the room waits for its answer. The entry carries the exact
+    /// request bytes: a refusal deletes the group, the record and the
+    /// entry, while no answer, or one asking for it later, leaves them
+    /// for the next sync, which sends the same bytes again (bead
+    /// mimid-hehk.269). The server answers an accepted one from its
+    /// record; the room is then taken up. A room whose bound Chat appears is
+    /// taken up by [`Agent::join_own_rooms`] instead, and one that never
+    /// does, with nothing in it, is given up after the wait
+    /// [`Agent::set_creating_expiry`] sets. The outbox entry is
+    /// authoritative while it exists: a retryable Room/create is never
+    /// expired by that timer. Only a legacy creating record whose entry
+    /// is gone can expire, against a Chat list fetched in the same pass
+    /// (bead mimid-hehk.269).
     ///
     /// # Errors
     ///
@@ -3917,7 +3958,9 @@ impl Agent {
         // all of them (beads mimid-604m.2, mimid-604m.6). Every step here
         // is synchronous, so the transaction closes before Room/create.
         let timed = crate::latency::MLS_CREATE_GROUP.start();
-        let (member, group_info, tree) = self
+        let queued_at = self.wall_now_ms();
+        let group_hex = hex::encode(&group_id);
+        let entry = self
             .transaction(|agent| {
                 // self-room.md §3.4: the marker is required of every leaf in
                 // this group, and listed in this group's leaf alone.
@@ -3947,50 +3990,50 @@ impl Agent {
                     .map_err(|e| AgentError::mls("the ratchet tree", e))?;
                 // Bead mimid-hehk.107: the group is recorded with the room
                 // it is for until the answer is handled, so a lost answer
-                // or a crash leaves it named.
-                agent
-                    .state
-                    .creating
-                    .insert(room.clone(), hex::encode(&group_id));
-                Ok((member, bundle.group_info, tree))
+                // or a crash leaves it named. Bead mimid-hehk.269: its
+                // Room/create goes in the outbox in the same transaction,
+                // so the next sync can send the same bytes again, and the
+                // time of it starts the expiry.
+                let wire = outbox::create_wire(&bundle.group_info, &tree).ok_or_else(|| {
+                    AgentError::Invalid("the Room/create request is too large".to_owned())
+                })?;
+                let finish = outbox::Finish::CreateRoom {
+                    group_id: group_hex.clone(),
+                };
+                agent.state.creating.insert(room.clone(), group_hex.clone());
+                agent.state.creating_at.insert(room.clone(), queued_at);
+                let id = outbox::insert(
+                    agent.db(),
+                    &room,
+                    outbox::Kind::CreateRoom,
+                    &wire,
+                    None,
+                    &[],
+                    Some(&finish),
+                    queued_at,
+                )
+                .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
+                Ok(outbox::Pending {
+                    id,
+                    room: room.clone(),
+                    kind: outbox::Kind::CreateRoom,
+                    wire,
+                    content: None,
+                    removed: Vec::new(),
+                    finish: Some(finish),
+                    queued_at,
+                    retry_at: 0,
+                    failures: 0,
+                })
             })
             .await?;
         drop(timed);
-        let hosted = self.provider.create_room(&room, &group_info, &tree).await;
-        #[cfg(feature = "fail-points")]
-        let hosted = hosted.and_then(|()| self.fail_at(FailPoint::AfterAccepted));
-        match hosted {
-            Ok(()) => {}
-            // Bead mimid-hehk.107: the hub does not have the room
-            // (decision mimid-1wgh.349), so its group is of no use.
-            Err(e) if e.request_outcome() != RequestOutcome::Unknown => {
-                self.transaction(|agent| {
-                    forget_group(&agent.identity, member, &agent.me, Some(&room));
-                    agent.state.creating.remove(&room);
-                    Ok(())
-                })
-                .await?;
-                return Err(e);
-            }
-            // The hub may have it: the group stays, named in
-            // State::creating, and the room is taken up when the
-            // account's Chats list it (Agent::take_up_created). Room/create
-            // is not sent again: a hub that has the room refuses it
-            // (docs/design/binary-live-stream.md §8.4 condition 5).
-            Err(e) => {
-                tracing::info!(
-                    name: "room_create_unanswered",
-                    room_id = room.as_str(),
-                    error = &e as &dyn std::error::Error,
-                    "Room/create got no answer; the room is kept until the account's Chats \
-                     say whether the hub has it"
-                );
-                return Err(e);
-            }
-        }
+        // Sent through the outbox: a success takes the room up and ends
+        // the entry; a refusal removes the group, the creating record
+        // and the entry; no answer leaves the entry, and the next sync
+        // sends these same bytes again (bead mimid-hehk.269).
+        self.send_create_room(&entry, false).await?;
         tracing::Span::current().record("room", room.as_str());
-        self.take_up_room(&room, hex::encode(&group_id), member);
-        self.save_now().await?;
         Ok(room)
     }
 
@@ -4000,6 +4043,7 @@ impl Agent {
     /// The caller saves.
     fn take_up_room(&mut self, room: &str, group_id: String, member: Member) {
         self.state.creating.remove(room);
+        self.state.creating_at.remove(room);
         self.state.group_rooms.insert(group_id, room.to_owned());
         self.members.insert(room.to_owned(), member);
         self.state.rooms.insert(
@@ -4014,56 +4058,371 @@ impl Agent {
         );
     }
 
-    /// Takes up each room whose Room/create got no answer
-    /// ([`State::creating`]) that `chats`, the account's Chats, list: the
-    /// provider makes a room's Chat when it hosts it
-    /// (docs/design/binary-live-stream.md §8.4), so the hub has it, with
-    /// the group this device made (bead mimid-hehk.107). One whose group
-    /// cannot be loaded is forgotten.
-    ///
-    /// # Errors
-    ///
-    /// [`AgentError::Database`] if the state cannot be saved.
-    async fn take_up_created(
+    /// Sends outbox entry `entry`, a Room/create, with its stored bytes
+    /// (bead mimid-hehk.269). A success takes the room up and ends the
+    /// entry ([`Agent::create_accepted`]); a refusal removes the group
+    /// and the creating record with it. No answer, or one that asks for
+    /// the request later, leaves the entry for the next sync, with the
+    /// existing backoff or `retryAfter`. `again` is for an entry an
+    /// earlier attempt left: a refusal is then reported as an
+    /// [`Event::Problem`], and the fail point of the first call does not
+    /// fire.
+    async fn send_create_room(
         &mut self,
-        chats: &[crate::provider::OwnChat],
+        entry: &outbox::Pending,
+        again: bool,
     ) -> Result<(), AgentError> {
-        let hosted: Vec<(String, String)> = self
-            .state
-            .creating
-            .iter()
-            .filter(|(room, _)| chats.iter().any(|chat| chat.room == **room))
-            .map(|(room, group_id)| (room.clone(), group_id.clone()))
-            .collect();
-        if hosted.is_empty() {
-            return Ok(());
+        let Some(outbox::Finish::CreateRoom { group_id }) = &entry.finish else {
+            let why = "its outbox record is not a Room/create";
+            self.transaction(|agent| agent.create_refused(entry, again, why))
+                .await?;
+            return if again {
+                Ok(())
+            } else {
+                Err(AgentError::Invalid(format!(
+                    "outbox entry {} is not a Room/create",
+                    entry.id
+                )))
+            };
+        };
+        let Some((group_info, ratchet_tree)) = outbox::create_parts(&entry.wire) else {
+            let why = "its Room/create request does not decode";
+            self.transaction(|agent| agent.create_refused(entry, again, why))
+                .await?;
+            return if again {
+                Ok(())
+            } else {
+                Err(AgentError::Invalid(format!(
+                    "outbox entry {}'s Room/create request does not decode",
+                    entry.id
+                )))
+            };
+        };
+        let sent = self
+            .provider
+            .create_room(&entry.room, group_info, ratchet_tree)
+            .await;
+        #[cfg(feature = "fail-points")]
+        let sent = match sent {
+            Ok(()) if !again => self.fail_at(FailPoint::AfterAccepted),
+            other => other,
+        };
+        match sent {
+            Ok(()) => {
+                self.transaction(|agent| agent.create_accepted(entry, group_id))
+                    .await
+            }
+            // The provider's or the hub's refusal: the request was not
+            // applied, and making it again does not help (decision
+            // mimid-1wgh.349). The group is of no use.
+            Err(error) if error.request_outcome() == RequestOutcome::Refused => {
+                let why = format!("the provider refused it: {error}");
+                self.transaction(|agent| agent.create_refused(entry, again, &why))
+                    .await?;
+                if again { Ok(()) } else { Err(error) }
+            }
+            // Lost answer, serverFail, serverUnavailable, unauthorized or
+            // rateLimited: the hub may have it, or it may pass later.
+            // The entry stays, with the bytes; a later sync sends it
+            // again, and the server answers an accepted one from its
+            // record (bead mimid-hehk.269).
+            Err(error) => {
+                self.hold_for_retry_after(&entry.room, &error);
+                self.back_off_outbox(entry, &error).await;
+                tracing::info!(
+                    name: "room_create_unanswered",
+                    room_id = entry.room.as_str(),
+                    error = &error as &dyn std::error::Error,
+                    "Room/create got no answer or was asked for later; it is kept in the \
+                     outbox and sent again at the next sync"
+                );
+                Err(error)
+            }
         }
-        for (room, group_id) in hosted {
+    }
+
+    /// Inside a transaction: the hub accepted the Room/create of outbox
+    /// entry `entry`, whose group has `group_id`. The room is taken up
+    /// and the entry ends. If the account's Chats already took it up
+    /// ([`Agent::take_up_created`]), only the entry is left to end
+    /// (bead mimid-hehk.269).
+    fn create_accepted(
+        &mut self,
+        entry: &outbox::Pending,
+        group_id: &str,
+    ) -> Result<(), AgentError> {
+        if self.state.rooms.contains_key(&entry.room) {
+            self.state.creating.remove(&entry.room);
+            self.state.creating_at.remove(&entry.room);
+            return self.drop_outbox(entry.id);
+        }
+        let member = hex::decode(group_id)
+            .map_err(|e| with_causes(&e))
+            .and_then(|id| Member::load(&self.identity, &id).map_err(|e| with_causes(&e)));
+        match member {
+            Ok(member) => {
+                tracing::info!(
+                    name: "created_room_taken_up",
+                    room_id = entry.room.as_str(),
+                    "a room whose Room/create is hosted; taken up"
+                );
+                self.take_up_room(&entry.room, group_id.to_owned(), member);
+                self.drop_outbox(entry.id)
+            }
+            // Accepted, but the group this device made is gone. There is
+            // no room to take up or mark out of sync; the user is told,
+            // and the entry does not hold every later sync (AGENTS.md).
+            Err(error) => {
+                self.state.creating.remove(&entry.room);
+                self.state.creating_at.remove(&entry.room);
+                self.drop_outbox(entry.id)?;
+                self.deliver(vec![Event::Problem {
+                    room: Some(entry.room.clone()),
+                    description: format!(
+                        "the server accepted the new room, but this device cannot load its \
+                         group: {error}"
+                    ),
+                }]);
+                Ok(())
+            }
+        }
+    }
+
+    /// Inside a transaction: the Room/create of outbox entry `entry` was
+    /// refused, or cannot be used, for `why`. The room's group, its
+    /// creating record and its create entry are removed. `again` is for
+    /// an entry an earlier attempt left, so the user is told
+    /// (bead mimid-hehk.269).
+    fn create_refused(
+        &mut self,
+        entry: &outbox::Pending,
+        again: bool,
+        why: &str,
+    ) -> Result<(), AgentError> {
+        let group_id = match &entry.finish {
+            Some(outbox::Finish::CreateRoom { group_id }) => Some(group_id.as_str()),
+            _ => None,
+        };
+        self.clear_creating(&entry.room, group_id)?;
+        tracing::info!(
+            name: "room_create_refused",
+            room_id = entry.room.as_str(),
+            reason = why,
+            "Room/create was refused; the room's group and record are removed"
+        );
+        if again {
+            self.deliver(vec![Event::Problem {
+                room: Some(entry.room.clone()),
+                description: format!("the new room was not made: {why}"),
+            }]);
+        }
+        Ok(())
+    }
+
+    /// Removes the room's group, its [`State::creating`] and
+    /// [`State::creating_at`] records and its Room/create outbox entry.
+    /// `group_id` is the one the entry names, or the creating record's
+    /// when it names none. A group that cannot be loaded is left for the
+    /// sweep, which logs it, rather than holding up the records.
+    fn clear_creating(&mut self, room: &str, group_id: Option<&str>) -> Result<(), AgentError> {
+        let group_id = group_id
+            .map(str::to_owned)
+            .or_else(|| self.state.creating.get(room).cloned());
+        // A room already taken up from the account's Chats is in use:
+        // only its leftover create entry goes, never its group.
+        if !self.state.rooms.contains_key(room)
+            && let Some(group_id) = group_id
+        {
             let member = hex::decode(&group_id)
                 .map_err(|e| with_causes(&e))
                 .and_then(|id| Member::load(&self.identity, &id).map_err(|e| with_causes(&e)));
             match member {
-                Ok(member) => {
-                    tracing::info!(
-                        name: "created_room_taken_up",
-                        room_id = room.as_str(),
-                        "a room whose Room/create got no answer is hosted; taken up"
-                    );
-                    self.take_up_room(&room, group_id, member);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        name: "created_room_not_taken_up",
-                        room_id = room.as_str(),
-                        error = error.as_str(),
-                        "a room whose Room/create got no answer is hosted, but its group \
-                         cannot be loaded"
-                    );
-                    self.state.creating.remove(&room);
-                }
+                Ok(member) => forget_group(&self.identity, member, &self.me, Some(room)),
+                Err(error) => tracing::warn!(
+                    name: "created_room_group_not_loaded",
+                    room_id = room,
+                    error = error.as_str(),
+                    "the group of a Room/create that is being removed cannot be loaded"
+                ),
             }
         }
-        self.save_now().await
+        self.state.creating.remove(room);
+        self.state.creating_at.remove(room);
+        outbox::remove_room_kind(self.db(), room, outbox::Kind::CreateRoom)
+            .map_err(|e| self.dir.database_error("writing the outbox", e))
+    }
+
+    /// Whether a legacy room still being created, with no Room/create
+    /// outbox entry to retry, has anything that must keep it: any other
+    /// outbox entry, or a message held or journaled for it
+    /// (bead mimid-hehk.269).
+    fn creating_has_activity(&self, room: &str, group_id: &str) -> Result<bool, AgentError> {
+        let entries =
+            outbox::all(self.db()).map_err(|e| self.dir.database_error("reading the outbox", e))?;
+        if entries
+            .iter()
+            .any(|entry| entry.room == room && entry.kind != outbox::Kind::CreateRoom)
+        {
+            return Ok(true);
+        }
+        let held_room = format!("group:{group_id}");
+        if self
+            .state
+            .held
+            .iter()
+            .any(|held| held.room == room || held.room == held_room)
+        {
+            return Ok(true);
+        }
+        crate::journal::has_message(self.db(), room)
+            .map_err(|e| self.dir.database_error("reading the journal", e))
+    }
+
+    /// Takes up each room whose Room/create got no answer
+    /// ([`State::creating`]) that `chats`, the account's Chats, list
+    /// with a bound Chat: the provider makes a room's Chat when it hosts
+    /// it (docs/design/binary-live-stream.md §8.4), so the hub has it,
+    /// with the group this device made (bead mimid-hehk.107). A Chat
+    /// left unbound by a leave or removal is no evidence of a live room
+    /// (bead mimid-hehk.269). One whose group cannot be loaded is
+    /// forgotten, and its Room/create entry with it. Hosted rooms are
+    /// taken up first, from a fresh list or a cached one.
+    ///
+    /// A creating room whose Room/create outbox entry still exists is
+    /// retryable: it is never expired here. The outbox retry is
+    /// authoritative, and the server either takes it up, refuses it or
+    /// leaves it for later (bead mimid-hehk.269).
+    ///
+    /// Hosted take-up happens only when `fresh` says `chats` was fetched
+    /// for this pass. A cached list may start a missing `creating_at`,
+    /// but it must not take up a room or drop its Room/create entry.
+    /// A creating room with no Room/create outbox entry is a legacy
+    /// record (or one whose entry was lost). Only when `fresh` is true,
+    /// so `chats` can say which rooms are absent, and once it has been
+    /// creating for the wait [`Agent::set_creating_expiry`] sets, with
+    /// no messages and no other outbox entries, are its group and
+    /// records removed. A state saved before `creating_at` existed gets
+    /// its time at the first pass that sees it, even a cached one, so
+    /// the upgrade does not expire it at once (bead mimid-hehk.269).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the state or the outbox cannot be
+    /// written or read.
+    async fn take_up_created(
+        &mut self,
+        chats: &[crate::provider::OwnChat],
+        fresh: bool,
+    ) -> Result<(), AgentError> {
+        if self.state.creating.is_empty() {
+            return Ok(());
+        }
+        let now = self.wall_now_ms();
+        let expiry = u64::try_from(self.creating_expiry.as_millis()).unwrap_or(u64::MAX);
+        // The state, the groups and the outbox entries this changes are
+        // one transaction, and the outbox writes take the write gate's
+        // turn with them (bead mimid-hehk.269).
+        self.transaction(|agent| {
+            if fresh {
+                let hosted: Vec<(String, String)> = agent
+                    .state
+                    .creating
+                    .iter()
+                    .filter(|(room, _)| chats.iter().any(|chat| chat.room == **room && chat.bound))
+                    .map(|(room, group_id)| (room.clone(), group_id.clone()))
+                    .collect();
+                for (room, group_id) in hosted {
+                    let member = hex::decode(&group_id)
+                        .map_err(|e| with_causes(&e))
+                        .and_then(|id| {
+                            Member::load(&agent.identity, &id).map_err(|e| with_causes(&e))
+                        });
+                    match member {
+                        Ok(member) => {
+                            tracing::info!(
+                                name: "created_room_taken_up",
+                                room_id = room.as_str(),
+                                "a room whose Room/create got no answer is hosted; taken up"
+                            );
+                            agent.take_up_room(&room, group_id, member);
+                            // The hub has the room; sending the request again is
+                            // not needed, and the entry must not wait for it.
+                            outbox::remove_room_kind(agent.db(), &room, outbox::Kind::CreateRoom)
+                                .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                name: "created_room_not_taken_up",
+                                room_id = room.as_str(),
+                                error = error.as_str(),
+                                "a room whose Room/create got no answer is hosted, but its group \
+                                 cannot be loaded"
+                            );
+                            agent.state.creating.remove(&room);
+                            agent.state.creating_at.remove(&room);
+                            outbox::remove_room_kind(agent.db(), &room, outbox::Kind::CreateRoom)
+                                .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
+                        }
+                    }
+                }
+            }
+
+            // A state written before creating_at existed starts its clock
+            // now, not at the epoch, and is not expired in this pass. A
+            // cached list may start it too: starting a clock does not
+            // claim that the room is absent (bead mimid-hehk.269).
+            let observed: std::collections::BTreeSet<String> = agent
+                .state
+                .creating
+                .keys()
+                .filter(|room| !agent.state.creating_at.contains_key(*room))
+                .cloned()
+                .collect();
+            for room in &observed {
+                agent.state.creating_at.insert(room.clone(), now);
+            }
+            if !fresh {
+                return Ok(());
+            }
+
+            // A Room/create outbox entry is authoritative: while it is
+            // there, only its answer or the hosted Chat may end the
+            // creating record. A legacy record has no such entry and may
+            // be expired against this fresh list.
+            let entries = outbox::all(agent.db())
+                .map_err(|e| agent.dir.database_error("reading the outbox", e))?;
+            let retryable: std::collections::BTreeSet<&str> = entries
+                .iter()
+                .filter(|entry| entry.kind == outbox::Kind::CreateRoom)
+                .map(|entry| entry.room.as_str())
+                .collect();
+            let mut expired = Vec::new();
+            for (room, group_id) in &agent.state.creating {
+                if observed.contains(room) || retryable.contains(room.as_str()) {
+                    continue;
+                }
+                if let Some(at) = agent.state.creating_at.get(room)
+                    && now >= *at
+                    && now - *at >= expiry
+                {
+                    expired.push((room.clone(), group_id.clone()));
+                }
+            }
+            for (room, group_id) in expired {
+                if agent.creating_has_activity(&room, &group_id)? {
+                    continue;
+                }
+                tracing::info!(
+                    name: "creating_room_expired",
+                    room_id = room.as_str(),
+                    "a legacy creating room with no Room/create outbox entry, with no bound Chat \
+                     in a fresh Chat list and no messages or other outbox entries, is given up"
+                );
+                agent.clear_creating(&room, Some(&group_id))?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Adds `user` to `room`: their KeyPackages through KeyMaterial/fetch
@@ -4702,16 +5061,37 @@ impl Agent {
     pub async fn join_own_rooms(&mut self) -> Result<OwnRoomsJoined, AgentError> {
         let chats = self.provider.handle().chats().await?;
         self.set_chats(chats);
-        self.join_known_own_rooms().await
+        // This list was fetched in this pass, so it can drive positive
+        // actions; the one-shot marker is consumed here
+        // (bead mimid-hehk.269).
+        self.invalidate_chats();
+        self.join_chats_pass(true).await
     }
 
     /// Keeps `chats`, the account's Chats as
     /// [`ProviderHandle::chats`] gave them with or without this agent's
     /// lock, for [`Agent::join_known_own_rooms`]. Nothing is checked
     /// here: that call applies the list against the agent's state as it
-    /// is then (bead mimid-1wgh.177.1.40, invariant I3).
+    /// is then (bead mimid-1wgh.177.1.40, invariant I3). Marks the list
+    /// fresh for one join pass; [`Agent::join_known_own_rooms`] consumes
+    /// that marker.
     pub fn set_chats(&mut self, chats: ChatList) {
         self.chats = Some(chats);
+        self.chats_fresh = true;
+    }
+
+    /// Clears the one-shot freshness marker of the Chats
+    /// [`Agent::set_chats`] supplied, keeping the list itself. The next
+    /// [`Agent::join_known_own_rooms`] then treats it as a cached
+    /// snapshot for creating-room take-up and expiry: it may start a
+    /// missing creating-room clock, but it takes up no room and expires
+    /// nothing. It may still join rooms, record acceptance and make the
+    /// self room, as a cached list always could (bead mimid-hehk.269).
+    /// The store's sync calls this before it conditionally supplies a
+    /// newly fetched list, so a list left by a sync that failed before
+    /// its join pass is not treated as fresh by the next one.
+    pub fn invalidate_chats(&mut self) {
+        self.chats_fresh = false;
     }
 
     /// Keeps `users`, everyone the user has ever shared a room with as
@@ -4729,35 +5109,120 @@ impl Agent {
     }
 
     /// [`Agent::join_own_rooms`] from the Chats last given to
-    /// [`Agent::set_chats`], without asking the provider for them: rooms
-    /// this device is in, cannot join or has an external Commit waiting
-    /// for are skipped, and acceptance is worked out from the state as it
-    /// is now. Before any list was given, it does nothing.
+    /// [`Agent::set_chats`] or fetched, normally without asking the
+    /// provider for them again: rooms this device is in, cannot join or
+    /// has an external Commit waiting for are skipped, and acceptance is
+    /// worked out from the state as it is now. A list supplied for this
+    /// pass is fresh only once, when [`Agent::set_chats`] or
+    /// [`Agent::join_own_rooms`] supplied it; afterwards it is a cached
+    /// snapshot and drives no creating-room take-up or expiry. It may
+    /// still join rooms, record acceptance and make the self room.
+    /// Before any list was given, and with no legacy room due for
+    /// expiry, it does nothing.
+    ///
+    /// A creating room whose Room/create outbox entry is gone is legacy:
+    /// nothing retries it, so once its `creating_at` has reached
+    /// [`Agent::set_creating_expiry`], a pass without a fresh list
+    /// fetches one (best effort) and may expire it against that list.
+    /// The fetch's failure is logged and the pass continues from the
+    /// cached list without expiring. A missing `creating_at` does not
+    /// fetch: a cached list can safely start that clock
+    /// (bead mimid-hehk.269).
     ///
     /// # Errors
     ///
     /// As [`Agent::join_own_rooms`], less the errors of reading the
-    /// Chats.
+    /// Chats, except that a fresh list needed for a legacy expiry is
+    /// best effort and does not fail the pass.
     pub async fn join_known_own_rooms(&mut self) -> Result<OwnRoomsJoined, AgentError> {
+        // The freshness marker is one-shot: only the sync that supplied
+        // the list may use it for creating-room take-up and expiry.
+        let mut fresh = self.chats_fresh;
+        self.chats_fresh = false;
+        if !fresh && self.legacy_creating_due()? {
+            match self.provider.handle().chats().await {
+                Ok(chats) => {
+                    // Fresh for this pass only: do not leave the
+                    // one-shot marker set for the next caller.
+                    self.chats = Some(chats);
+                    fresh = true;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        name: "creating_expiry_chats_unavailable",
+                        error = &error as &dyn std::error::Error,
+                        "a legacy creating room is due for expiry, but its fresh Chat list \
+                         could not be read; this pass does not expire it"
+                    );
+                }
+            }
+        }
+        self.join_chats_pass(fresh).await
+    }
+
+    /// Runs one join pass over the Chats [`Agent::set_chats`] holds.
+    /// `fresh` says whether that list was fetched for this pass: only
+    /// [`Agent::take_up_created`] uses it, so only a fresh list may take
+    /// up a hosted creating room or expire a legacy one. A cached list
+    /// may still start a missing creating-room clock, join rooms,
+    /// record acceptance and make the self room (bead mimid-hehk.269).
+    async fn join_chats_pass(&mut self, fresh: bool) -> Result<OwnRoomsJoined, AgentError> {
         let mut outcome = OwnRoomsJoined::default();
         let Some(chats) = self.chats.as_ref().map(ChatList::own) else {
             return Ok(outcome);
         };
-        self.join_chats(chats, &mut outcome).await?;
+        self.join_chats(chats, fresh, &mut outcome).await?;
         if self.self_room_enabled {
             self.make_self_room(&mut outcome).await?;
         }
         Ok(outcome)
     }
 
+    /// Whether a creating room with no Room/create outbox entry has
+    /// reached the age at which only a Chat list fetched in this pass can
+    /// expire it (bead mimid-hehk.269). A missing `creating_at` is not
+    /// due: it starts at the first pass that sees it, even a cached one.
+    fn legacy_creating_due(&self) -> Result<bool, AgentError> {
+        let now = self.wall_now_ms();
+        let expiry = u64::try_from(self.creating_expiry.as_millis()).unwrap_or(u64::MAX);
+        let due: Vec<&String> = self
+            .state
+            .creating
+            .keys()
+            .filter(|room| {
+                self.state
+                    .creating_at
+                    .get(*room)
+                    .is_some_and(|at| now >= *at && now - *at >= expiry)
+            })
+            .collect();
+        if due.is_empty() {
+            return Ok(false);
+        }
+        let entries =
+            outbox::all(self.db()).map_err(|e| self.dir.database_error("reading the outbox", e))?;
+        let retryable: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .filter(|entry| entry.kind == outbox::Kind::CreateRoom)
+            .map(|entry| entry.room.as_str())
+            .collect();
+        Ok(due
+            .into_iter()
+            .any(|room| !retryable.contains(room.as_str())))
+    }
+
     /// The pass of [`Agent::join_known_own_rooms`] over `chats`, the
-    /// account's Chats, with what it did in `outcome`.
+    /// account's Chats, with what it did in `outcome`. `fresh` is passed
+    /// to [`Agent::take_up_created`]: a cached snapshot may still join
+    /// rooms and record acceptance, but it does not take up a hosted
+    /// creating room or expire a legacy one (bead mimid-hehk.269).
     async fn join_chats(
         &mut self,
         chats: Vec<crate::provider::OwnChat>,
+        fresh: bool,
         outcome: &mut OwnRoomsJoined,
     ) -> Result<(), AgentError> {
-        self.take_up_created(&chats).await?;
+        self.take_up_created(&chats, fresh).await?;
         self.record_acceptance(&chats).await?;
         // A room whose external Commit is waiting in the outbox for an
         // answer is finished by the next Agent::receive, never joined again.
@@ -4769,6 +5234,12 @@ impl Agent {
             .collect();
         let mut rooms = Vec::new();
         for chat in chats {
+            // An unbound Chat is history: the user left or was removed,
+            // so it is not a room this device should join
+            // (bead mimid-hehk.269).
+            if !chat.bound {
+                continue;
+            }
             if self.state.rooms.contains_key(&chat.room)
                 || self.not_joinable.contains(&chat.room)
                 || waiting.contains(&chat.room)
@@ -4838,9 +5309,10 @@ impl Agent {
 
     /// Makes the user's self room (docs/design/self-room.md §4.1) after a
     /// pass of [`Agent::join_known_own_rooms`] that left this device in
-    /// none: one in which no room failed and no external Commit waits for
-    /// its answer, so that a self room another device made, which this
-    /// device could not join this time, is not made twice. The provider
+    /// none: one in which no room failed, no external Commit waits for its
+    /// answer, and no Room/create of this agent's is still being made, so
+    /// that a self room another device made, which this device could not
+    /// join this time, is not made twice (bead mimid-hehk.269). The provider
     /// must keep the record of accepted rooms (decision mimid-1wgh.63),
     /// which is how the user's other devices find the room (§4.2); it is
     /// recorded for this room by the next pass, as for every room this
@@ -4862,8 +5334,16 @@ impl Agent {
         let waiting = outbox::all(self.db())
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .into_iter()
-            .any(|entry| entry.kind == outbox::Kind::ExternalCommit);
-        if waiting {
+            .any(|entry| {
+                matches!(
+                    entry.kind,
+                    outbox::Kind::ExternalCommit | outbox::Kind::CreateRoom
+                )
+            });
+        // A Room/create of this agent's is still waiting, or a state
+        // from before bead mimid-hehk.269 has one without an outbox
+        // entry: making another room now could make a second self room.
+        if waiting || !self.state.creating.is_empty() {
             return Ok(());
         }
         if let Some((_, not_before)) = self.self_room_retry
@@ -4898,10 +5378,11 @@ impl Agent {
     }
 
     /// Records in the account's Chats (decision mimid-1wgh.63 item 6) that
-    /// the user accepted each room this device is an active member of,
-    /// and removes the record of each room in `withdrawn` this device is
-    /// no longer in. A write the server refuses is logged and tried again
-    /// at the next call.
+    /// the user accepted each room this device is an active member of
+    /// with a bound Chat, and removes the record of each room in
+    /// `withdrawn` this device is no longer in. An unbound Chat is not
+    /// marked accepted: it is left by a leave or removal. A write the
+    /// server refuses is logged and tried again at the next call.
     ///
     /// # Errors
     ///
@@ -4918,11 +5399,12 @@ impl Agent {
         for chat in chats {
             // A room joined only to be left was not accepted (decision
             // mimid-1wgh.358).
-            let active = self
-                .state
-                .rooms
-                .get(&chat.room)
-                .is_some_and(|r| r.status == RoomStatus::Active)
+            let active = chat.bound
+                && self
+                    .state
+                    .rooms
+                    .get(&chat.room)
+                    .is_some_and(|r| r.status == RoomStatus::Active)
                 && !self.is_declining(&chat.room);
             let accepted = if active && !chat.accepted {
                 true
@@ -7408,6 +7890,20 @@ impl Agent {
         self.self_room_enabled = enabled;
     }
 
+    /// Sets how long a legacy room with no Room/create outbox entry is
+    /// kept before it is given up, when a Chat list fetched in the same
+    /// pass has no bound Chat for it and nothing else happened in it
+    /// (bead mimid-hehk.269). [`DEFAULT_CREATING_EXPIRY`] (24 hours)
+    /// until this is called. Not stored: set it right after
+    /// [`Agent::open`], as the daemon does from `creating_expiry_secs`;
+    /// a zero duration expires such a room at the first pass after its
+    /// creating time is known. A Room/create whose outbox entry still
+    /// exists is retried and is never expired by this timer. INVENTED,
+    /// NOT FROM SPEC.
+    pub fn set_creating_expiry(&mut self, expiry: std::time::Duration) {
+        self.creating_expiry = expiry;
+    }
+
     /// Sets each sender domain's franking mode (docs/design/peer-posture.md
     /// §4; decision mimid-1wgh.371): an unfranked message in a room that
     /// requires franking is shown, unverified, or discarded by the mode of
@@ -9454,9 +9950,13 @@ impl Agent {
     /// with a `retryAfter` the stream did not wait out is not sent to
     /// until that has passed ([`Agent::hold_for_retry_after`]): its
     /// entries are skipped, and it is held back as well. An entry
-    /// older than the provider's retention is given up instead
-    /// ([`Agent::expire_outbox`]). Returns the rooms held back so. A
-    /// Room/update the hub accepted that the agent cannot end is given
+    /// other than a Room/create that is older than the provider's
+    /// retention is given up instead ([`Agent::expire_outbox`]). A
+    /// Room/create is retried until it is taken up or refused, and is
+    /// never removed by the local creating timer while its outbox entry
+    /// exists (bead mimid-hehk.269).
+    /// Returns the rooms held back so. A Room/update the hub accepted
+    /// that the agent cannot end is given
     /// up and its room marked out of sync
     /// ([`Agent::accepted_unfinished`]; bead mimid-hehk.130), and the
     /// rest goes on. For a Commit of this device's, the room then
@@ -9508,8 +10008,15 @@ impl Agent {
             // answered from its record: the entry is given up, and the
             // room marked out of sync, instead of being sent into a hub
             // that may have applied it (module outbox; bead
-            // mimid-hehk.286).
-            if outbox::expired(entry.queued_at, now_ms, retention) {
+            // mimid-hehk.286). A Room/create is not aged out here: the
+            // hub's RoomExists makes a late repeat unable to create a
+            // second room, and the server answers one whose accepted
+            // row is gone from the room it stored (bead mimid-hehk.269).
+            // It is retried until it is taken up or refused; only a legacy
+            // creating record whose entry is gone can expire locally.
+            if entry.kind != outbox::Kind::CreateRoom
+                && outbox::expired(entry.queued_at, now_ms, retention)
+            {
                 self.transaction(|agent| agent.expire_outbox(&entry))
                     .await?;
                 held.insert(entry.room);
@@ -9681,13 +10188,14 @@ impl Agent {
                         Err(e) => return Err(e),
                     }
                 }
+                outbox::Kind::CreateRoom => self.send_create_room(&entry, true).await.err(),
             };
             if let Some(error) = kept {
                 tracing::warn!(
                     name: "agent_outbox_held",
                     room_id = entry.room,
                     error = &error as &dyn std::error::Error,
-                    "a message, Commit or proposals left by an earlier attempt could not be \
+                    "an outbox entry left by an earlier attempt could not be \
                      sent again; it and the room's later ones wait for the next sync"
                 );
                 held.insert(entry.room);
@@ -9696,7 +10204,7 @@ impl Agent {
             tracing::info!(
                 name: "agent_outbox_finished",
                 room_id = entry.room,
-                "a message, Commit or proposals left by an earlier attempt was sent again"
+                "an outbox entry left by an earlier attempt was sent again"
             );
         }
         Ok(held)
@@ -10318,10 +10826,11 @@ impl Agent {
         self.give_up(entry.id, &entry.room, &why)
     }
 
-    /// Inside a transaction: outbox entry `entry` is older than the
-    /// provider's retention, so sending it again could reach the hub as
-    /// a new request rather than be answered from the provider's record
-    /// (module outbox; bead mimid-hehk.286). It is given up: a message's
+    /// Inside a transaction: outbox entry `entry`, other than a
+    /// Room/create, is older than the provider's retention, so sending
+    /// it again could reach the hub as a new request rather than be
+    /// answered from the provider's record (module outbox; bead
+    /// mimid-hehk.286). It is given up: a message's
     /// caller is told [`Event::Unsent`] as for a refusal, every entry
     /// gets an [`Event::Problem`], and the room's group is marked out of
     /// sync (AGENTS.md), since whether the hub took it is not known.
@@ -10334,6 +10843,7 @@ impl Agent {
             outbox::Kind::Commit => "a Commit",
             outbox::Kind::Proposals => "proposals",
             outbox::Kind::ExternalCommit => "an external Commit",
+            outbox::Kind::CreateRoom => "a Room/create",
         };
         let reason = format!(
             "{what} this device queued is older than the provider's retention; \

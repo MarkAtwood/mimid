@@ -123,6 +123,7 @@ fn outbox_room(room: &OutboxRoom) -> String {
         (room.commits, "Commit", "Commits"),
         (room.proposals, "set of proposals", "sets of proposals"),
         (room.external_commits, "external Commit", "external Commits"),
+        (room.creates, "Room/create", "Room/creates"),
     ] {
         if count > 0 {
             kinds.push(format!("{count} {}", plural(count, one, many)));

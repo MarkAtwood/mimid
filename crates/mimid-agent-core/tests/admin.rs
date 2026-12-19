@@ -148,11 +148,12 @@ async fn an_admin_kicks_and_removes() {
         [(ALICE.to_owned(), None), (BOB.to_owned(), None)]
     );
     // A kicked user's new device does not come back by external Commit:
-    // the group holds no client of hers (decision mimid-1wgh.61 item 3).
+    // her Chat is unbound, so it is not a join candidate at all
+    // (decision mimid-1wgh.61 item 3).
     let mut carol2 = device(&server, CAROL, dir.path(), "carol2").await;
     let own = carol2.join_own_rooms().await.unwrap();
     assert!(own.joined.is_empty(), "{own:?}");
-    assert_eq!(own.skipped.len(), 1, "{own:?}");
+    assert!(own.skipped.is_empty(), "{own:?}");
 
     // A removal takes bob out of the list and the group.
     alice.remove(&room, BOB).await.unwrap();
@@ -195,8 +196,9 @@ async fn an_admin_bans_unbans_and_changes_roles() {
         bob.participant_roles(&room).unwrap(),
         list(&[(ALICE, 3), (BOB, 2), (CAROL, 1)])
     );
-    // Banned carol cannot be added again, and her new device is refused
-    // the GroupInfo by the hub.
+    // Banned carol cannot be added again. Her new device's Chat is
+    // unbound, so it is not a join candidate and makes no GroupInfo
+    // request of the hub.
     assert!(matches!(
         alice.invite(&room, CAROL).await,
         Err(AgentError::Invalid(_))
@@ -204,10 +206,7 @@ async fn an_admin_bans_unbans_and_changes_roles() {
     let mut carol2 = device(&server, CAROL, dir.path(), "carol2").await;
     let own = carol2.join_own_rooms().await.unwrap();
     assert!(own.joined.is_empty(), "{own:?}");
-    let [(_, why)] = own.skipped.as_slice() else {
-        panic!("{own:?}");
-    };
-    assert!(why.contains("NotAuthorized"), "{why}");
+    assert!(own.skipped.is_empty(), "{own:?}");
 
     // alice makes bob an admin; bob, now holding canUnban, unbans carol.
     alice.change_role(&room, BOB, 3).await.unwrap();

@@ -336,6 +336,18 @@ impl Fixture {
     }
 }
 
+/// A read-write connection to the fixture's database, for simulating a
+/// crash between the hub's writes and the writes that finish a
+/// Room/create.
+async fn writable(f: &Fixture) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        f._dir.path().join("mimid.sqlite").display()
+    ))
+    .await
+    .unwrap()
+}
+
 /// The account's Chats, with the Chat state.
 async fn chats(live: &mut Live) -> (String, Vec<ChatEntry>) {
     match live.ok(Op::ListChats).await {
@@ -376,13 +388,390 @@ async fn a_one_member_group_becomes_a_hosted_room_and_a_bound_chat() {
     assert!(chat.bound);
     assert_eq!(f.room_name(&room_id).await, "Planning");
 
-    // The same room again: in use.
-    assert_invalid(
-        f.create(&mut live, &group_info, &tree, &room_id).await,
-        "the same room again",
+    // The same request again is answered from the accepted-request
+    // record with the same Chat, not by making a second room or Chat
+    // (bead mimid-hehk.269; findings log F11).
+    let replayed = f.create(&mut live, &group_info, &tree, &room_id).await;
+    assert_eq!(
+        replayed,
+        Ok(AckResult::CreateRoom {
+            chat_id: chat_id.clone()
+        })
     );
+    let (_, list) = chats(&mut live).await;
+    assert_eq!(list.iter().filter(|c| c.room == room_id).count(), 1);
+
+    // Different bytes for the same room are not the accepted request:
+    // the hub still refuses the room as in use.
+    let (other_info, other_tree, _) = group(
+        &f.hub,
+        &alice,
+        Spec {
+            room_id: Some(&room_id),
+            ..Spec::default()
+        },
+    );
+    assert_invalid(
+        f.create(&mut live, &other_info, &other_tree, &room_id)
+            .await,
+        "the same room with another group",
+    );
+    let (_, list) = chats(&mut live).await;
+    assert_eq!(list.iter().filter(|c| c.room == room_id).count(), 1);
+    assert_eq!(f.store.rooms().await.unwrap().len(), 1, "one hosted room");
+    let accepted: i64 = sqlx::query_scalar("SELECT count(*) FROM accepted_request")
+        .fetch_one(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(accepted, 1, "one accepted Room/create");
 }
 
+/// Bead mimid-hehk.269: an accepted Room/create whose replay row is
+/// lost is answered from the room the hub already stored, with the same
+/// Chat and one new accepted row.
+#[tokio::test]
+async fn an_accepted_create_is_recovered_after_its_record_is_lost() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { chat_id }) =
+        f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    let db = writable(&f).await;
+    sqlx::query("DELETE FROM accepted_request")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    let recovered = f.create(&mut live, &group_info, &tree, &room_id).await;
+    assert_eq!(
+        recovered,
+        Ok(AckResult::CreateRoom {
+            chat_id: chat_id.clone()
+        })
+    );
+    assert_eq!(f.store.rooms().await.unwrap().len(), 1, "one room");
+    let (_, list) = chats(&mut live).await;
+    assert_eq!(list.iter().filter(|c| c.room == room_id).count(), 1);
+    assert!(list.iter().any(|c| c.chat_id == chat_id && c.bound));
+    let db = writable(&f).await;
+    let accepted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM accepted_request WHERE room_id = ?1 AND kind = 'create_room'",
+    )
+    .bind(&room_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    assert_eq!(accepted, 1, "the retry recorded the answer again");
+}
+
+/// Bead mimid-hehk.269: an accepted Room/create is not replayed as a
+/// success after its creator left. The accepted row is kept, but the
+/// Chat is unbound, so recovery refuses the ended membership.
+#[tokio::test]
+async fn an_accepted_create_is_not_replayed_after_its_creator_left() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { chat_id }) =
+        f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    assert!(f.store.chat_bound(ALICE, &room_id).await.unwrap());
+    assert!(
+        f.store
+            .leave_follower_room(&room_id, ALICE, key_packages_now())
+            .await
+            .unwrap()
+    );
+    assert!(!f.store.chat_bound(ALICE, &room_id).await.unwrap());
+
+    // The accepted row is still there: the fast path must not use it.
+    let accepted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM accepted_request WHERE room_id = ?1 AND kind = 'create_room'",
+    )
+    .bind(&room_id)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert_eq!(accepted, 1, "the accepted row is kept");
+    assert_invalid(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        "the creator left",
+    );
+
+    let current: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM follower_member \
+         WHERE room_id = ?1 AND user_uri = ?2 AND left_at IS NULL",
+    )
+    .bind(&room_id)
+    .bind(ALICE)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert_eq!(current, 0, "the leave was not undone");
+    let (_, list) = chats(&mut live).await;
+    let mine: Vec<_> = list.iter().filter(|chat| chat.room == room_id).collect();
+    assert_eq!(mine.len(), 1, "no second Chat: {mine:?}");
+    assert_eq!(mine[0].chat_id, chat_id);
+    assert!(!mine[0].bound, "the old Chat stays unbound");
+}
+
+/// Bead mimid-hehk.269: a lost Chat is replaced while the membership is
+/// current. The accepted row is refreshed to the new Chat id, so a
+/// replay does not name the Chat that is gone.
+#[tokio::test]
+async fn a_lost_chat_is_rebound_and_its_accepted_row_refreshed() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { chat_id: old_chat }) =
+        f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    let db = writable(&f).await;
+    for statement in [
+        "DELETE FROM chat_private_metadata WHERE chat_id IN \
+         (SELECT chat_id FROM follower_chat WHERE room_id = ?1)",
+        "DELETE FROM follower_chat WHERE room_id = ?1",
+    ] {
+        sqlx::query(statement)
+            .bind(&room_id)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    db.close().await;
+    assert!(
+        !f.store.chat_bound(ALICE, &room_id).await.unwrap(),
+        "the Chat is gone"
+    );
+
+    let recovered = f.create(&mut live, &group_info, &tree, &room_id).await;
+    let Ok(AckResult::CreateRoom { chat_id }) = recovered else {
+        panic!("{recovered:?}");
+    };
+    assert_ne!(chat_id, old_chat, "a new Chat was bound");
+    assert!(f.store.chat_bound(ALICE, &room_id).await.unwrap());
+    let (_, list) = chats(&mut live).await;
+    let mine: Vec<_> = list.iter().filter(|chat| chat.room == room_id).collect();
+    assert_eq!(mine.len(), 1, "one Chat: {mine:?}");
+    assert_eq!(mine[0].chat_id, chat_id);
+    assert!(mine[0].bound);
+    let response: Vec<u8> = sqlx::query_scalar(
+        "SELECT response FROM accepted_request WHERE room_id = ?1 AND kind = 'create_room'",
+    )
+    .bind(&room_id)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert_eq!(String::from_utf8(response).unwrap(), chat_id);
+}
+
+/// Bead mimid-hehk.269: an operator-closed room is not replayed from
+/// its accepted row, even though the Chat and the row remain. The
+/// RoomExists branch refuses it.
+#[tokio::test]
+async fn an_accepted_create_is_not_replayed_after_the_room_is_closed() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { .. }) = f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    assert!(
+        f.store
+            .close_room(&room_id, key_packages_now())
+            .await
+            .unwrap()
+    );
+    // Closing keeps every row, but the room is no longer open, so the
+    // Chat is unbound and the accepted row is still there.
+    assert!(!f.store.chat_bound(ALICE, &room_id).await.unwrap());
+    let (_, list) = f.store.projection_chats(ALICE).await.unwrap();
+    let chat = list
+        .iter()
+        .find(|chat| chat.room_id == room_id)
+        .expect("the Chat is kept");
+    assert!(!chat.bound, "a closed room's Chat is unbound");
+    let accepted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM accepted_request WHERE room_id = ?1 AND kind = 'create_room'",
+    )
+    .bind(&room_id)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert_eq!(accepted, 1);
+
+    assert_invalid(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        "the room is closed",
+    );
+
+    let chats: i64 = sqlx::query_scalar("SELECT count(*) FROM follower_chat WHERE room_id = ?1")
+        .bind(&room_id)
+        .fetch_one(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(chats, 1, "no second Chat");
+}
+
+/// Bead mimid-hehk.269: a tombstoned room stays refused for the same
+/// Room/create, and its rows are not recreated.
+#[tokio::test]
+async fn a_tombstoned_room_stays_refused_for_the_same_create() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { .. }) = f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    assert!(
+        f.store
+            .tombstone_room(&room_id, key_packages_now())
+            .await
+            .unwrap()
+    );
+    assert!(f.store.room_tombstone(&room_id).await.unwrap().is_some());
+
+    assert_invalid(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        "the room is tombstoned",
+    );
+
+    let chats: i64 = sqlx::query_scalar("SELECT count(*) FROM follower_chat WHERE room_id = ?1")
+        .bind(&room_id)
+        .fetch_one(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(chats, 0, "the Chat was not recreated");
+}
+
+/// Bead mimid-hehk.269: recovery does not resurrect a creator who left
+/// after the room was made. The hub still has the room and names the
+/// caller as creator, but the ended membership stays ended and the
+/// retry is refused.
+#[tokio::test]
+async fn a_create_recovery_does_not_rejoin_a_creator_who_left() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { chat_id }) =
+        f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    assert!(
+        f.store
+            .leave_follower_room(&room_id, ALICE, key_packages_now())
+            .await
+            .unwrap()
+    );
+    let db = writable(&f).await;
+    sqlx::query("DELETE FROM accepted_request WHERE room_id = ?1")
+        .bind(&room_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    assert_invalid(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        "the creator left",
+    );
+
+    let current: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM follower_member \
+         WHERE room_id = ?1 AND user_uri = ?2 AND left_at IS NULL",
+    )
+    .bind(&room_id)
+    .bind(ALICE)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    let accepted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM accepted_request WHERE room_id = ?1 AND kind = 'create_room'",
+    )
+    .bind(&room_id)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert_eq!((current, accepted), (0, 0), "no membership or record");
+    let (_, list) = chats(&mut live).await;
+    let mine: Vec<_> = list.iter().filter(|chat| chat.room == room_id).collect();
+    assert_eq!(mine.len(), 1, "no second Chat: {mine:?}");
+    assert_eq!(mine[0].chat_id, chat_id);
+    assert!(!mine[0].bound, "the old Chat stays unbound");
+}
+
+/// Bead mimid-hehk.269: a crash after the hub stored the room but
+/// before the creator's Chat and accepted row leaves the room; the
+/// retry binds a Chat and records the answer, without a second room.
+#[tokio::test]
+async fn a_create_is_recovered_after_a_crash_before_chat_binding() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { .. }) = f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    let db = writable(&f).await;
+    for statement in [
+        "DELETE FROM chat_private_metadata WHERE chat_id IN \
+         (SELECT chat_id FROM follower_chat WHERE room_id = ?1)",
+        "DELETE FROM follower_chat WHERE room_id = ?1",
+        "DELETE FROM follower_member WHERE room_id = ?1",
+        "DELETE FROM follower_room WHERE room_id = ?1",
+        "DELETE FROM accepted_request WHERE room_id = ?1",
+    ] {
+        sqlx::query(statement)
+            .bind(&room_id)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    db.close().await;
+
+    let recovered = f.create(&mut live, &group_info, &tree, &room_id).await;
+    let Ok(AckResult::CreateRoom { chat_id }) = recovered else {
+        panic!("{recovered:?}");
+    };
+    assert!(!chat_id.is_empty());
+    assert_eq!(f.store.rooms().await.unwrap().len(), 1, "one room");
+    let (_, list) = chats(&mut live).await;
+    assert_eq!(list.iter().filter(|c| c.room == room_id).count(), 1);
+    let chat = list.iter().find(|c| c.room == room_id).unwrap();
+    assert_eq!(chat.chat_id, chat_id);
+    assert!(chat.bound, "the Chat is bound");
+    let db = writable(&f).await;
+    let accepted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM accepted_request WHERE room_id = ?1 AND kind = 'create_room'",
+    )
+    .bind(&room_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    assert_eq!(accepted, 1);
+}
+
+/// binary-live-stream.md §10.2 (bead mimid-e64f.22): destroying
 /// binary-live-stream.md §10.2 (bead mimid-e64f.22): destroying
 /// the Client record of the key unbinds it, and `CreateRoom` then
 /// refuses a group whose leaf has that key. Oracle: the note's text, and

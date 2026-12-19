@@ -320,6 +320,23 @@ impl Store {
         .await?;
         row.map(RoomRow::into_snapshot).transpose()
     }
+
+    /// The creator recorded for the room `room_id`: `None` if there is no
+    /// such room, and `Some(None)` for a room created before the hub kept
+    /// its creator (migration 0035). The creator is the user URI's octets
+    /// the room's one leaf names (bead mimid-hehk.269).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails.
+    pub async fn room_creator(&self, room_id: &str) -> Result<Option<Option<Vec<u8>>>, StoreError> {
+        let row: Option<(Option<Vec<u8>>,)> =
+            sqlx::query_as("SELECT creator FROM room WHERE room_id = ?")
+                .bind(room_id)
+                .fetch_optional(&self.reader)
+                .await?;
+        Ok(row.map(|(creator,)| creator))
+    }
 }
 
 /// A closed `room` row as SQLite returns it.

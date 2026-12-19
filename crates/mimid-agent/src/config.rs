@@ -12,6 +12,8 @@
 //! invites = "from-allowed"                # optional: "any", "never"
 //! allowed_origins = ["http://localhost:5173"]  # optional CORS origins
 //! full_tree_hubs = ["mimi.hub.example"]   # optional; see below
+//! creating_expiry_secs = 86400            # optional; a legacy Room/create
+//!                                         # with no retryable request
 //! blob_quota_bytes = 268435456            # optional; unreferenced uploads kept,
 //! blob_quota_count = 256                  # optional; each user's share
 //! connections_per_user = 16               # optional; IRC connections and
@@ -106,6 +108,17 @@
 //! full ratchet tree with every Commit, for a hub that does not rebuild the
 //! tree from the Commits it sees. Others get `distributionService`, the
 //! default (`mimid_agent_core::AgentConfig::full_tree_hubs`).
+//!
+//! `creating_expiry_secs` is how long a legacy room whose Room/create
+//! outbox entry is gone is kept when a Chat list fetched in the same pass
+//! has no bound Chat for it and nothing else has happened in it (bead
+//! mimid-hehk.269). It defaults to 86400 (24 hours), and 0 is allowed:
+//! the first pass with a fresh list after its creating time is known
+//! gives it up. A room with a message or another outbox entry is kept
+//! whatever its age. A Room/create whose outbox entry still exists is
+//! retried and is never expired by this timer. The value must fit the
+//! agent's millisecond clock, at most [`MAX_CREATING_EXPIRY_SECS`].
+//! INVENTED, NOT FROM SPEC.
 //!
 //! `[franking]` sets how an unfranked message in a room that requires
 //! franking is treated, by the domain of its authenticated sender
@@ -317,6 +330,11 @@ pub const MIN_SYNC_INTERVAL_MS: u64 = 50;
 /// The default [`Config::key_packages`]. INVENTED, NOT FROM SPEC.
 pub const DEFAULT_KEY_PACKAGES: u32 = 10;
 
+/// The most [`Config::creating_expiry_secs`] accepted: the most seconds
+/// whose milliseconds fit the agent's `u64` millisecond clock. A larger
+/// value cannot be compared with an age (bead mimid-hehk.269).
+pub const MAX_CREATING_EXPIRY_SECS: u64 = u64::MAX / 1000;
+
 /// The most [`Config::key_packages`] accepted. INVENTED, NOT FROM SPEC:
 /// below mimid-server's default `maxKeyPackages` of 97.
 pub const MAX_KEY_PACKAGES: u32 = 64;
@@ -411,6 +429,16 @@ pub struct Config {
     /// every Commit (`mimid_agent_core::AgentConfig::full_tree_hubs`).
     #[serde(default)]
     pub full_tree_hubs: Vec<String>,
+    /// How long a legacy room whose Room/create outbox entry is gone is
+    /// kept when a Chat list fetched in the same pass has no bound Chat
+    /// for it and nothing else happened in it
+    /// (`mimid_agent_core::Agent::set_creating_expiry`; bead
+    /// mimid-hehk.269). 86400 (24 hours) by default; 0 expires it at the
+    /// first pass with a fresh list after its creating time is known.
+    /// A retryable Room/create is not subject to this timer. INVENTED,
+    /// NOT FROM SPEC.
+    #[serde(default = "default_creating_expiry_secs")]
+    pub creating_expiry_secs: u64,
     /// The stopgap of bead mimid-dcha: provider domains whose users'
     /// unfranked messages are taken in a room that requires franking.
     /// Read for one release as `[franking.peers."<domain>"] mode =
@@ -932,6 +960,10 @@ fn default_sync_interval_ms() -> u64 {
     DEFAULT_SYNC_INTERVAL_MS
 }
 
+fn default_creating_expiry_secs() -> u64 {
+    mimid_agent_core::DEFAULT_CREATING_EXPIRY.as_secs()
+}
+
 fn default_key_packages() -> u32 {
     DEFAULT_KEY_PACKAGES
 }
@@ -985,8 +1017,9 @@ impl Config {
     /// address, [`ConfigError::NoListen`] with JMAP on and no `listen`,
     /// [`ConfigError::ServerUrl`] if `server_url` is not an `http` or
     /// `https` URL, [`ConfigError::ServerRoots`] for a `[server_tls] roots`
-    /// file that cannot be used, [`ConfigError::OutOfRange`] for a `sync_interval_ms` or
-    /// `key_packages` outside its bounds, [`ConfigError::Origin`] for a bad
+    /// file that cannot be used, [`ConfigError::OutOfRange`] for a
+    /// `sync_interval_ms`, `key_packages`, `creating_expiry_secs` or
+    /// `connections_per_user` outside its bounds, [`ConfigError::Origin`] for a bad
     /// `allowed_origins` entry, [`ConfigError::IrcServerName`] for a bad
     /// `[irc].server_name`, [`ConfigError::NothingServed`] with JMAP
     /// off, no `[irc]` and no `[frontend]`, [`ConfigError::NoTls`] for a `listen_tls`
@@ -1030,6 +1063,7 @@ impl Config {
             invites,
             allowed_origins,
             full_tree_hubs,
+            creating_expiry_secs,
             unfranked_from,
             franking,
             did_webvh,
@@ -1075,6 +1109,10 @@ impl Config {
                 allowed_origins == &running.allowed_origins,
             ),
             ("full_tree_hubs", full_tree_hubs == &running.full_tree_hubs),
+            (
+                "creating_expiry_secs",
+                creating_expiry_secs == &running.creating_expiry_secs,
+            ),
             ("unfranked_from", unfranked_from == &running.unfranked_from),
             ("[franking]", franking == &running.franking),
             (
@@ -1156,6 +1194,13 @@ impl Config {
         if self.key_packages > MAX_KEY_PACKAGES {
             return Err(ConfigError::OutOfRange("key_packages"));
         }
+        // 0 is allowed: a pass with a fresh Chat list after the creating
+        // time is known gives a legacy room up if it has no bound Chat
+        // and no activity. A retryable Room/create is never expired
+        // (bead mimid-hehk.269).
+        if self.creating_expiry_secs > MAX_CREATING_EXPIRY_SECS {
+            return Err(ConfigError::OutOfRange("creating_expiry_secs"));
+        }
         // 0 would refuse every connection of every user.
         if self.connections_per_user == 0 {
             return Err(ConfigError::OutOfRange("connections_per_user"));
@@ -1225,6 +1270,12 @@ impl Config {
     /// [`Config::sync_interval_ms`] as a duration.
     pub fn sync_interval(&self) -> Duration {
         Duration::from_millis(self.sync_interval_ms)
+    }
+
+    /// [`Config::creating_expiry_secs`] as a duration.
+    #[must_use]
+    pub fn creating_expiry(&self) -> Duration {
+        Duration::from_secs(self.creating_expiry_secs)
     }
 
     /// The quota of unreferenced blobs.
@@ -1610,6 +1661,41 @@ mod tests {
             mimid_agent_jmap::BlobQuota::new(1000, 3)
         );
         assert!(Config::parse(&format!("{base}\nblob_quota_bytes = -1")).is_err());
+    }
+
+    /// `creating_expiry_secs` defaults to the agent's 24 hours, parses with
+    /// 0 allowed for legacy records, needs a restart, and refuses a value
+    /// whose milliseconds the agent's clock cannot hold
+    /// (bead mimid-hehk.269).
+    #[test]
+    fn creating_expiry_defaults_parses_and_is_bounded() {
+        let base = config_with_listen("127.0.0.1:0");
+        let config = Config::parse(&base).unwrap();
+        assert_eq!(
+            config.creating_expiry_secs,
+            mimid_agent_core::DEFAULT_CREATING_EXPIRY.as_secs()
+        );
+        assert_eq!(config.creating_expiry_secs, 86_400);
+        assert_eq!(
+            config.creating_expiry(),
+            mimid_agent_core::DEFAULT_CREATING_EXPIRY
+        );
+        let custom = Config::parse(&format!("{base}\ncreating_expiry_secs = 60")).unwrap();
+        assert_eq!(custom.creating_expiry(), Duration::from_secs(60));
+        assert_eq!(
+            custom.changes_against(&config).needs_restart,
+            ["creating_expiry_secs"]
+        );
+        let now = Config::parse(&format!("{base}\ncreating_expiry_secs = 0")).unwrap();
+        assert_eq!(now.creating_expiry(), Duration::ZERO);
+        assert!(matches!(
+            Config::parse(&format!(
+                "{base}\ncreating_expiry_secs = {}",
+                MAX_CREATING_EXPIRY_SECS + 1
+            )),
+            Err(ConfigError::OutOfRange("creating_expiry_secs"))
+        ));
+        assert!(Config::parse(&format!("{base}\ncreating_expiry_secs = -1")).is_err());
     }
 
     /// `connections_per_user` defaults to the store's constant, parses,

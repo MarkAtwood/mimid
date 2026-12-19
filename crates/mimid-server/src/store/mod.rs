@@ -561,7 +561,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
             ]
         );
 
@@ -1166,6 +1166,85 @@ mod tests {
                 .unwrap(),
             4
         );
+        store.close().await;
+    }
+
+    /// Migration 0039 rebuilds `accepted_request` to allow Room/create,
+    /// keeping the rows recorded before it and its retention index
+    /// (bead mimid-hehk.269). Oracle: the rows as inserted.
+    #[tokio::test]
+    async fn migration_39_keeps_accepted_requests_and_allows_create_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        create_private(&path, WorldAccess::Refuse).unwrap();
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!().run_to(38, &pool).await.unwrap();
+        let hash = [7_u8; 32];
+        let at = 1_000_000_000_000_i64;
+        sqlx::query(
+            "INSERT INTO accepted_request (user_uri, room_id, kind, hash, response, recorded_at) \
+             VALUES ('mimi://a.example/u/alice', 'mimi://a.example/r/one', 'send', ?1, x'72', ?2)",
+        )
+        .bind(&hash[..])
+        .bind(at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = Store::open(&path, &domain("a.example")).await.unwrap();
+        assert_eq!(
+            store
+                .accepted_response(
+                    "mimi://a.example/u/alice",
+                    "mimi://a.example/r/one",
+                    AcceptedKind::Send,
+                    &hash,
+                    u64::try_from(at).unwrap() + 1,
+                )
+                .await
+                .unwrap(),
+            Some(b"r".to_vec())
+        );
+        let create = [3_u8; 32];
+        store
+            .record_accepted(
+                "mimi://a.example/u/alice",
+                "mimi://a.example/r/one",
+                AcceptedKind::CreateRoom,
+                &create,
+                b"chat",
+                u64::try_from(at).unwrap() + 2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .accepted_response(
+                    "mimi://a.example/u/alice",
+                    "mimi://a.example/r/one",
+                    AcceptedKind::CreateRoom,
+                    &create,
+                    u64::try_from(at).unwrap() + 3,
+                )
+                .await
+                .unwrap(),
+            Some(b"chat".to_vec())
+        );
+        let indexes: Vec<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_schema WHERE type = 'index' \
+             AND tbl_name = 'accepted_request' AND sql IS NOT NULL ORDER BY name",
+        )
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!(indexes, [("accepted_request_by_time".to_owned(),)]);
         store.close().await;
     }
 }

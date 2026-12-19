@@ -564,10 +564,11 @@ impl Store {
     /// `hub_domain`, from the event `since_seq` on, for a join other than a
     /// Welcome match (decision mimid-1wgh.7.7). The room is followed first,
     /// as [`Store::follow`] does with `now` as its first-seen time. A
-    /// current membership is kept as it is. Returns whether a membership
-    /// was added. The user's Chat for the room is created if it has none.
-    /// A room the idle sweep closed keeps only its tombstone
-    /// (bead mimid-hehk.335), so nothing is written for it.
+    /// current membership is kept as it is; a user whose earlier membership
+    /// ended is joined again. Returns whether a membership was added. The
+    /// user's Chat for the room is created if it has none. A room the idle
+    /// sweep closed keeps only its tombstone (bead mimid-hehk.335), so
+    /// nothing is written for it.
     ///
     /// # Errors
     ///
@@ -583,6 +584,58 @@ impl Store {
         since_seq: u64,
         now: u64,
     ) -> Result<bool, StoreError> {
+        Ok(self
+            .add_member(room_id, hub_domain, user_uri, since_seq, now, false)
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// Makes `user_uri` the current member of the room `room_id` for a
+    /// Room/create recovery, unless an earlier membership of the user's
+    /// ended and no current one exists. That case returns false and writes
+    /// nothing: a retry of the Room/create that made the room must not undo
+    /// the user's leave or removal (bead mimid-hehk.269). Otherwise the
+    /// room is followed, the current membership is kept or added, and the
+    /// user's Chat is ensured, exactly as [`Store::add_follower_member`]
+    /// does, and true is returned. A room the idle sweep closed keeps only
+    /// its tombstone (bead mimid-hehk.335), so nothing is written and false
+    /// is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if `since_seq` or `now` exceeds
+    /// `i64::MAX` or `now` the ULID range, [`StoreError::Random`] if the
+    /// CSPRNG fails, and [`StoreError::Sqlx`] if a query fails. Nothing is
+    /// written on error.
+    pub async fn add_creator_member(
+        &self,
+        room_id: &str,
+        hub_domain: &Domain,
+        user_uri: &str,
+        since_seq: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .add_member(room_id, hub_domain, user_uri, since_seq, now, true)
+            .await?
+            .is_some())
+    }
+
+    /// The shared membership writer. `creator` refuses a user whose prior
+    /// membership ended and who has no current one, which is what a
+    /// Room/create recovery needs; a normal join passes false and rejoins.
+    /// `Ok(None)` means nothing was written (a tombstoned room, or that
+    /// refusal). `Ok(Some(added))` means the membership and Chat were
+    /// ensured, and says whether a membership row was added.
+    async fn add_member(
+        &self,
+        room_id: &str,
+        hub_domain: &Domain,
+        user_uri: &str,
+        since_seq: u64,
+        now: u64,
+        creator: bool,
+    ) -> Result<Option<bool>, StoreError> {
         let since_seq = to_sql_int(since_seq)?;
         let now = to_sql_int(now)?;
         let mut tx = self.pool.begin().await?;
@@ -594,7 +647,28 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
         if tombstoned.is_some() {
-            return Ok(false);
+            return Ok(None);
+        }
+        if creator {
+            // Recovery must not undo a leave or removal. A current
+            // membership wins over older ended ones: the user is back
+            // through a normal join, and recovery is idempotent.
+            let departed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (\
+                     SELECT 1 FROM follower_member \
+                     WHERE room_id = ?1 AND user_uri = ?2 AND left_at IS NOT NULL\
+                 ) AND NOT EXISTS (\
+                     SELECT 1 FROM follower_member \
+                     WHERE room_id = ?1 AND user_uri = ?2 AND left_at IS NULL\
+                 )",
+            )
+            .bind(room_id)
+            .bind(user_uri)
+            .fetch_one(&mut *tx)
+            .await?;
+            if departed {
+                return Ok(None);
+            }
         }
         sqlx::query(
             "INSERT INTO follower_room (room_id, hub_domain, first_seen) VALUES (?, ?, ?) \
@@ -619,7 +693,7 @@ impl Store {
         .rows_affected();
         ensure_chat(&mut tx, room_id, user_uri, now).await?;
         tx.commit().await?;
-        Ok(added == 1)
+        Ok(Some(added == 1))
     }
 
     /// Ends `user_uri`'s current membership of the room `room_id` at `now`
@@ -1222,6 +1296,100 @@ mod tests {
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].1, 10);
         assert!(chats[0].0.starts_with("000000000A"), "{chats:?}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_creator_member_does_not_rejoin_an_ended_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("mimid.sqlite"), &domain("b.example"))
+            .await
+            .unwrap();
+        let room = "mimi://a.example/r/clubhouse";
+        let hub = domain("a.example");
+        let bob = "mimi://b.example/u/bob";
+        assert!(
+            store
+                .add_follower_member(room, &hub, bob, 1, 10)
+                .await
+                .unwrap()
+        );
+        assert!(store.leave_follower_room(room, bob, 20).await.unwrap());
+        // Take the Chat away so a write that recreates it is visible.
+        sqlx::query("DELETE FROM follower_chat WHERE room_id = ? AND user_uri = ?")
+            .bind(room)
+            .bind(bob)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        assert!(
+            !store
+                .add_creator_member(room, &hub, bob, 2, 30)
+                .await
+                .unwrap(),
+            "recovery does not undo the leave"
+        );
+        let current: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM follower_member \
+             WHERE room_id = ? AND user_uri = ? AND left_at IS NULL",
+        )
+        .bind(room)
+        .bind(bob)
+        .fetch_one(&store.reader)
+        .await
+        .unwrap();
+        let chats: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM follower_chat WHERE room_id = ? AND user_uri = ?",
+        )
+        .bind(room)
+        .bind(bob)
+        .fetch_one(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!((current, chats), (0, 0), "nothing was written");
+
+        // A normal join still rejoins, and a recovery is then idempotent
+        // for the current membership rather than reading the old leave.
+        assert!(
+            store
+                .add_follower_member(room, &hub, bob, 2, 40)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .add_creator_member(room, &hub, bob, 2, 50)
+                .await
+                .unwrap()
+        );
+        let current: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM follower_member \
+             WHERE room_id = ? AND user_uri = ? AND left_at IS NULL",
+        )
+        .bind(room)
+        .bind(bob)
+        .fetch_one(&store.reader)
+        .await
+        .unwrap();
+        let chats: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM follower_chat WHERE room_id = ? AND user_uri = ?",
+        )
+        .bind(room)
+        .bind(bob)
+        .fetch_one(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!((current, chats), (1, 1), "one membership and one Chat");
+
+        // With no prior membership at all, recovery creates it.
+        let fresh = "mimi://a.example/r/fresh";
+        assert!(
+            store
+                .add_creator_member(fresh, &hub, bob, 0, 60)
+                .await
+                .unwrap()
+        );
         store.close().await;
     }
 

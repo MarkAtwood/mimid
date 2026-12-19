@@ -1259,6 +1259,7 @@ pub(crate) fn configure(
     // docs/design/self-room.md; decisions mimid-1wgh.237, mimid-1wgh.245.
     agent.set_self_room_enabled(config.self_room.enabled);
     agent.set_franking(config.franking.settings(), &config.unfranked_from);
+    agent.set_creating_expiry(config.creating_expiry());
     Ok(())
 }
 

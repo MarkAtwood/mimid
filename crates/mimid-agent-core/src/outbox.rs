@@ -13,12 +13,13 @@
 //! Commit or of proposals) as it will send it, with what it must record
 //! once the hub has it (the plaintext of a message, what a Commit
 //! removes, that a room is being left, the room an external Commit
-//! joins), in the transaction that encrypts it or writes OpenMLS's state.
+//! joins, the group a Room/create made), in the transaction that encrypts
+//! it or writes OpenMLS's state.
 //! Then it sends. On the provider's answer, one transaction ends the
 //! entry: a message's plaintext goes to the journal as this user's own
 //! message, a Commit is merged and its events journaled, a leave marks
-//! the room as being left, an external Commit's room is joined, or a
-//! refused one is dropped (a refused Commit cleared, the group of a
+//! the room as being left, an external Commit's room is joined, a
+//! Room/create's room is taken up, or a refused one is dropped (a refused Commit cleared, the group of a
 //! refused external Commit deleted, and this device's stored proposals
 //! of a refused proposals entry removed unless another entry still
 //! waits on them; bead mimid-hehk.167). A refusal is the hub's, or any
@@ -94,9 +95,16 @@
 //!   the provider's record is gone, a repeat may be sent to the hub
 //!   again and answered differently (a duplicate, or `wrongEpoch`), and
 //!   the agent cannot tell which. The room's group is kept (AGENTS.md);
-//!   the user resyncs it. `queued_at`, `retry_at` and `failures` are
-//!   milliseconds and a count on the agent's clock; a time that lies in
-//!   the future because the clock went back waits rather than expiring.
+//!   the user resyncs it. A Room/create is the exception: it is not aged
+//!   out here, because a late repeat cannot make a second room (the hub
+//!   answers `RoomExists`, and the server recovers the room it stored),
+//!   so it is retried until the room is taken up or the request is
+//!   refused. The local creating timer never removes it while its outbox
+//!   entry exists: that timer is only for a legacy creating record whose
+//!   entry is gone (bead mimid-hehk.269).
+//!   `queued_at`, `retry_at` and `failures` are milliseconds and a count
+//!   on the agent's clock; a time that lies in the future because the
+//!   clock went back waits rather than expiring.
 //! - A held entry's room is still paced only by the sync loop apart from
 //!   that backoff: the position read up to stays before its Messages, so
 //!   each sync opens a new connection and reads again what followed,
@@ -140,6 +148,10 @@ pub(crate) enum Kind {
     /// The external Commit by which this device joins a room
     /// (decision mimid-1wgh.61): Room/update of an UpdateRequest.
     ExternalCommit,
+    /// This device's Room/create: the group, its GroupInfo and its
+    /// ratchet tree are in `wire` ([`create_wire`]), and the room is
+    /// made when the hub answers (bead mimid-hehk.269).
+    CreateRoom,
 }
 
 impl Kind {
@@ -149,6 +161,7 @@ impl Kind {
             Self::Commit => "commit",
             Self::Proposals => "proposals",
             Self::ExternalCommit => "external_commit",
+            Self::CreateRoom => "create_room",
         }
     }
 
@@ -158,6 +171,7 @@ impl Kind {
             "commit" => Some(Self::Commit),
             "proposals" => Some(Self::Proposals),
             "external_commit" => Some(Self::ExternalCommit),
+            "create_room" => Some(Self::CreateRoom),
             _ => None,
         }
     }
@@ -200,6 +214,13 @@ pub(crate) enum Finish {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         requested: bool,
     },
+    /// The room is made; its group, which Room/create made and OpenMLS
+    /// keeps, has this ID (hex). The request is in `wire` as
+    /// [`create_wire`] encodes it (bead mimid-hehk.269).
+    CreateRoom {
+        /// The MLS group ID, hex.
+        group_id: String,
+    },
 }
 
 /// How long an entry the provider answers `serverFail`,
@@ -212,16 +233,20 @@ pub(crate) enum Finish {
 pub(crate) const RETRY: Backoff =
     Backoff::new(Duration::from_secs(60), Duration::from_secs(60 * 60));
 
-/// The longest an entry is kept for the provider's accepted-request
-/// record: 30 days, mimid-server's `ACCEPTED_RETENTION_MS`. INVENTED,
-/// NOT FROM SPEC (bead mimid-hehk.286): the live stream does not
-/// advertise it, only `messageRetention` (binary-live-stream.md §4.2), so
-/// the agent uses that when it is shorter and this as the ceiling.
+/// The longest an entry other than a Room/create is kept for the
+/// provider's accepted-request record: 30 days, mimid-server's
+/// `ACCEPTED_RETENTION_MS`. INVENTED, NOT FROM SPEC (bead mimid-hehk.286):
+/// the live stream does not advertise it, only `messageRetention`
+/// (binary-live-stream.md §4.2), so the agent uses that when it is shorter
+/// and this as the ceiling. A Room/create is retried until it is taken
+/// up or refused; while its outbox entry exists the local creating timer
+/// never removes it (bead mimid-hehk.269).
 pub(crate) const ACCEPTED_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// How long an entry is kept when the provider's `messageRetention` is
-/// `retention` seconds (`None`: it keeps every message): the shorter of
-/// the two, at most [`ACCEPTED_RETENTION`].
+/// How long an entry other than a Room/create is kept when the
+/// provider's `messageRetention` is `retention` seconds (`None`: it
+/// keeps every message): the shorter of the two, at most
+/// [`ACCEPTED_RETENTION`].
 #[must_use]
 pub(crate) fn retention(retention: Option<u64>) -> Duration {
     retention
@@ -255,8 +280,10 @@ pub(crate) struct Pending {
     /// What it sends.
     pub kind: Kind,
     /// The bytes sent: the MLSMessage of a message, the UpdateRequest of
-    /// a Commit, exactly as the first attempt sent them. Empty only for a
-    /// message queued behind an earlier entry before it was encrypted
+    /// a Commit, or the GroupInfo and ratchet tree of a Room/create
+    /// ([`create_wire`]), exactly as the first attempt sent them. Empty
+    /// only for a message queued behind an earlier entry before it was
+    /// encrypted
     /// (bead mimid-hehk.185): its plaintext is `content`, and it is
     /// encrypted, and these bytes written, when its turn comes.
     pub wire: Vec<u8>,
@@ -294,6 +321,62 @@ impl Pending {
     }
 }
 
+/// Octets of one length prefix in [`create_wire`].
+const CREATE_LEN_PREFIX: usize = 8;
+
+/// The `wire` of a Room/create outbox entry: the GroupInfo and the
+/// ratchet tree, each length-prefixed (bead mimid-hehk.269). Private to
+/// this crate; it is bounded by the live stream's request limit
+/// ([`mimid_live::MAX_REQUEST_BYTES`]) so an entry never holds more than
+/// a request could carry. `None` for octets that exceed it.
+#[must_use]
+pub(crate) fn create_wire(group_info: &[u8], ratchet_tree: &[u8]) -> Option<Vec<u8>> {
+    let total = CREATE_LEN_PREFIX
+        .checked_add(group_info.len())?
+        .checked_add(CREATE_LEN_PREFIX)?
+        .checked_add(ratchet_tree.len())?;
+    if group_info.len() > mimid_live::MAX_REQUEST_BYTES
+        || ratchet_tree.len() > mimid_live::MAX_REQUEST_BYTES
+        || total > mimid_live::MAX_REQUEST_BYTES
+    {
+        return None;
+    }
+    let mut wire = Vec::with_capacity(total);
+    for field in [group_info, ratchet_tree] {
+        wire.extend_from_slice(&u64::try_from(field.len()).ok()?.to_be_bytes());
+        wire.extend_from_slice(field);
+    }
+    Some(wire)
+}
+
+/// The GroupInfo and ratchet tree of a [`create_wire`] `wire`, or `None`
+/// unless it is exactly two length-prefixed fields, neither longer than
+/// the live request limit, with no trailing octets (bead
+/// mimid-hehk.269). Strict: a truncated field, a length past the limit
+/// or any trailing byte is refused.
+#[must_use]
+pub(crate) fn create_parts(wire: &[u8]) -> Option<(&[u8], &[u8])> {
+    if wire.len() > mimid_live::MAX_REQUEST_BYTES {
+        return None;
+    }
+    fn field(input: &[u8]) -> Option<(&[u8], &[u8])> {
+        let prefix: [u8; CREATE_LEN_PREFIX] = input.get(..CREATE_LEN_PREFIX)?.try_into().ok()?;
+        let len = usize::try_from(u64::from_be_bytes(prefix)).ok()?;
+        if len > mimid_live::MAX_REQUEST_BYTES {
+            return None;
+        }
+        let end = CREATE_LEN_PREFIX.checked_add(len)?;
+        let data = input.get(CREATE_LEN_PREFIX..end)?;
+        Some((data, input.get(end..)?))
+    }
+    let (group_info, rest) = field(wire)?;
+    let (ratchet_tree, rest) = field(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((group_info, ratchet_tree))
+}
+
 /// The table, part of the agent's schema ([`crate::SCHEMA_VERSION`] 5).
 /// `silent` is 1 for a message sent with Room/send `silent`. An entry's
 /// `id` is numbered across users and never reused; `user_id` comes first
@@ -303,7 +386,8 @@ CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT,
                      user_id INTEGER NOT NULL REFERENCES users(id),
                      room TEXT NOT NULL,
                      kind TEXT NOT NULL
-                         CHECK (kind IN ('message', 'commit', 'proposals', 'external_commit')),
+                         CHECK (kind IN ('message', 'commit', 'proposals', 'external_commit',
+                                         'create_room')),
                      wire BLOB NOT NULL,
                      content BLOB,
                      removed TEXT NOT NULL,
@@ -355,6 +439,90 @@ pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
         connection.execute(
             "UPDATE outbox SET queued_at = ?1 WHERE queued_at = 0",
             [to_sql_int(u64::try_from(now).unwrap_or(u64::MAX))],
+        )?;
+    }
+    // Bead mimid-hehk.269: an outbox made before Room/create had an
+    // entry's CHECK refuses that kind. SQLite cannot change a CHECK in
+    // place, so rebuild the table with the new one. The rows and their
+    // ids are copied, the index is made again, and the AUTOINCREMENT
+    // sequence is kept so a deleted id is not handed out again.
+    let table_sql: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'outbox'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if table_sql.is_none_or(|sql| !sql.contains("create_room")) {
+        rebuild(connection)?;
+    }
+    Ok(())
+}
+
+/// [`ensure_schema`]'s rebuild, in the caller's transaction.
+fn rebuild(connection: &Connection) -> rusqlite::Result<()> {
+    let sequence_table: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'sqlite_sequence')",
+        [],
+        |row| row.get(0),
+    )?;
+    let sequence: Option<i64> = if sequence_table {
+        connection
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'outbox'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+    } else {
+        None
+    };
+    // Every index the old table has, not only the one this schema makes:
+    // the rebuild must not drop one a database carries (bead
+    // mimid-hehk.269).
+    let indexes: Vec<String> = connection
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'outbox' \
+             AND sql IS NOT NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    connection.execute_batch(
+        "CREATE TABLE outbox_new (id INTEGER PRIMARY KEY AUTOINCREMENT,
+             user_id INTEGER NOT NULL REFERENCES users(id),
+             room TEXT NOT NULL,
+             kind TEXT NOT NULL
+                 CHECK (kind IN ('message', 'commit', 'proposals', 'external_commit',
+                                 'create_room')),
+             wire BLOB NOT NULL,
+             content BLOB,
+             removed TEXT NOT NULL,
+             finish TEXT,
+             silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)),
+             queued_at INTEGER NOT NULL DEFAULT 0,
+             retry_at INTEGER NOT NULL DEFAULT 0,
+             failures INTEGER NOT NULL DEFAULT 0);
+         INSERT INTO outbox_new
+             (id, user_id, room, kind, wire, content, removed, finish, silent,
+              queued_at, retry_at, failures)
+         SELECT id, user_id, room, kind, wire, content, removed, finish, silent,
+                queued_at, retry_at, failures
+         FROM outbox;
+         DROP TABLE outbox;
+         ALTER TABLE outbox_new RENAME TO outbox;",
+    )?;
+    for index in indexes {
+        connection.execute_batch(&index)?;
+    }
+    if let Some(sequence) = sequence {
+        connection.execute(
+            "INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('outbox', 0)",
+            [],
+        )?;
+        connection.execute(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'outbox'",
+            [sequence],
         )?;
     }
     Ok(())
@@ -483,6 +651,19 @@ pub(crate) fn remove_room(db: Db<'_>, room: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Removes every entry of `kind` for `room`, inside the caller's
+/// transaction: a Room/create's entry when the room is taken up or
+/// given up, without touching anything else the room has (bead
+/// mimid-hehk.269).
+pub(crate) fn remove_room_kind(db: Db<'_>, room: &str, kind: Kind) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
+    connection.execute(
+        "DELETE FROM outbox WHERE user_id = ?1 AND room = ?2 AND kind = ?3",
+        params![user, room, kind.as_sql()],
+    )?;
+    Ok(())
+}
+
 /// Entry `id`, if it is still there.
 pub(crate) fn get(db: Db<'_>, id: i64) -> rusqlite::Result<Option<Pending>> {
     let (connection, user) = (db.connection(), db.user());
@@ -570,8 +751,6 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 mod tests {
     use super::*;
 
-    /// Entries of every kind come back as written, oldest first, and a
-    /// removed one is gone.
     /// A join's `finish` text, written by hand: an entry written before
     /// bead mimid-7n7n.41.20 has no `requested` and reads as false, and
     /// each form encodes back to the same text.
@@ -599,6 +778,53 @@ mod tests {
         assert_eq!(to_text(&read).unwrap(), requested);
     }
 
+    /// A Room/create's `finish` text (bead mimid-hehk.269).
+    #[test]
+    fn create_room_finish_text() {
+        let text = r#"{"finish":"create_room","group_id":"00ff"}"#;
+        let read: Finish = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            read,
+            Finish::CreateRoom {
+                group_id: "00ff".to_owned(),
+            }
+        );
+        assert_eq!(to_text(&read).unwrap(), text);
+    }
+
+    /// A Room/create's wire is two bounded, length-prefixed fields and
+    /// decodes only exactly (bead mimid-hehk.269).
+    #[test]
+    fn create_wire_is_bounded_and_strict() {
+        let wire = create_wire(b"group", b"tree").unwrap();
+        assert_eq!(create_parts(&wire), Some((&b"group"[..], &b"tree"[..])));
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        assert_eq!(create_parts(&trailing), None, "trailing octets");
+        let mut truncated = wire.clone();
+        truncated.pop();
+        assert_eq!(create_parts(&truncated), None, "a truncated field");
+        let mut short = wire;
+        short.truncate(7);
+        assert_eq!(create_parts(&short), None, "a truncated length");
+        let mut huge = u64::try_from(mimid_live::MAX_REQUEST_BYTES + 1)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        huge.extend_from_slice(&[0; 8]);
+        assert_eq!(create_parts(&huge), None, "a length past the limit");
+        let too_large = vec![0; mimid_live::MAX_REQUEST_BYTES + 1];
+        assert!(create_wire(&too_large, b"").is_none());
+        let largest = vec![0; mimid_live::MAX_REQUEST_BYTES];
+        let one = vec![0; 1];
+        assert!(
+            create_wire(&largest, &one).is_none(),
+            "both fields and their prefixes must fit one request"
+        );
+    }
+
+    /// Entries of every kind come back as written, oldest first, and a
+    /// removed one is gone.
     #[test]
     fn entries_come_back_in_order_until_removed() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
@@ -779,6 +1005,152 @@ mod tests {
             .query_row("SELECT queued_at FROM outbox", [], |row| row.get(0))
             .unwrap();
         assert_eq!(queued_at, 0);
+    }
+
+    /// An outbox made before Room/create is rebuilt with the new CHECK:
+    /// its rows and ids survive, its index is made again, and the
+    /// AUTOINCREMENT sequence is not restarted, so an id it already used
+    /// is not handed out again (bead mimid-hehk.269).
+    #[test]
+    fn an_old_outbox_gains_create_room_without_losing_rows_or_ids() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(crate::users::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     user_id INTEGER NOT NULL REFERENCES users(id),
+                     room TEXT NOT NULL,
+                     kind TEXT NOT NULL
+                         CHECK (kind IN ('message', 'commit', 'proposals', 'external_commit')),
+                     wire BLOB NOT NULL,
+                     content BLOB,
+                     removed TEXT NOT NULL,
+                     finish TEXT,
+                     silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)),
+                     queued_at INTEGER NOT NULL DEFAULT 0,
+                     retry_at INTEGER NOT NULL DEFAULT 0,
+                     failures INTEGER NOT NULL DEFAULT 0);
+                 CREATE UNIQUE INDEX outbox_user_id ON outbox (user_id, id);
+                 CREATE INDEX outbox_by_room ON outbox (room);",
+            )
+            .unwrap();
+        let user = crate::users::add(&connection, "mimi://a.example/u/one", "t").unwrap();
+        for id in [7, 20] {
+            connection
+                .execute(
+                    "INSERT INTO outbox (id, user_id, room, kind, wire, removed, queued_at)
+                     VALUES (?1, ?2, 'mimi://a.example/r/one', 'message', x'00', '[]', 12)",
+                    rusqlite::params![id, user.user_id()],
+                )
+                .unwrap();
+        }
+        connection
+            .execute("DELETE FROM outbox WHERE id = 20", [])
+            .unwrap();
+        ensure_schema(&connection).unwrap();
+        assert_eq!(
+            get(user.on(&connection), 7).unwrap(),
+            Some(Pending {
+                id: 7,
+                room: "mimi://a.example/r/one".to_owned(),
+                kind: Kind::Message,
+                wire: vec![0],
+                content: None,
+                removed: Vec::new(),
+                finish: None,
+                queued_at: 12,
+                retry_at: 0,
+                failures: 0,
+            })
+        );
+        let finish = Finish::CreateRoom {
+            group_id: "00ff".to_owned(),
+        };
+        let wire = create_wire(b"group-info", b"tree").unwrap();
+        let created = insert(
+            user.on(&connection),
+            "mimi://a.example/r/two",
+            Kind::CreateRoom,
+            &wire,
+            None,
+            &[],
+            Some(&finish),
+            34,
+        )
+        .unwrap();
+        assert_eq!(created, 21, "the sequence survived the rebuild");
+        let entry = get(user.on(&connection), created).unwrap().unwrap();
+        assert_eq!(entry.kind, Kind::CreateRoom);
+        assert_eq!(entry.finish, Some(finish));
+        assert_eq!(
+            create_parts(&entry.wire),
+            Some((&b"group-info"[..], &b"tree"[..]))
+        );
+        let indexes: Vec<String> = connection
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' \
+                 AND tbl_name = 'outbox' AND sql IS NOT NULL ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            indexes,
+            ["outbox_by_room".to_owned(), "outbox_user_id".to_owned()]
+        );
+        // A second open leaves it as it is.
+        ensure_schema(&connection).unwrap();
+        assert_eq!(all(user.on(&connection)).unwrap().len(), 2);
+    }
+
+    /// An old outbox whose rows were all deleted keeps its
+    /// AUTOINCREMENT sequence too, so the next id is not reused
+    /// (bead mimid-hehk.269).
+    #[test]
+    fn an_empty_old_outbox_keeps_its_sequence() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(crate::users::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     user_id INTEGER NOT NULL REFERENCES users(id),
+                     room TEXT NOT NULL,
+                     kind TEXT NOT NULL
+                         CHECK (kind IN ('message', 'commit', 'proposals', 'external_commit')),
+                     wire BLOB NOT NULL,
+                     content BLOB,
+                     removed TEXT NOT NULL,
+                     finish TEXT,
+                     silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)),
+                     queued_at INTEGER NOT NULL DEFAULT 0,
+                     retry_at INTEGER NOT NULL DEFAULT 0,
+                     failures INTEGER NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+        let user = crate::users::add(&connection, "mimi://a.example/u/one", "t").unwrap();
+        connection
+            .execute(
+                "INSERT INTO outbox (user_id, room, kind, wire, removed) VALUES
+                 (?1, 'mimi://a.example/r/one', 'message', x'00', '[]')",
+                [user.user_id()],
+            )
+            .unwrap();
+        connection.execute("DELETE FROM outbox", []).unwrap();
+        ensure_schema(&connection).unwrap();
+        let id = insert(
+            user.on(&connection),
+            "mimi://a.example/r/one",
+            Kind::Message,
+            b"next",
+            None,
+            &[],
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(id, 2, "the id the deleted row used is not used again");
     }
 
     #[test]

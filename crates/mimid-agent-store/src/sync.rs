@@ -384,6 +384,10 @@ impl Store {
         }
         let mut agent = self.agent.lock().await;
         let fetched_before = agent.messages_fetched();
+        // A list left by a sync that failed before its join pass is
+        // not fresh now. Only a list this sync supplies below may drive
+        // positive actions in it (bead mimid-hehk.269).
+        agent.invalidate_chats();
         if let Some(chats) = chats {
             agent.set_chats(chats);
         }

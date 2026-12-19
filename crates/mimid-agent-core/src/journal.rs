@@ -512,9 +512,70 @@ pub(crate) fn remove(db: Db<'_>, receipt: &Receipt) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Whether `user`'s journal holds a message of `room` (a received or
+/// sent one, or one reported unsent): the activity that keeps a room
+/// still being created from being expired (bead mimid-hehk.269). An
+/// entry that does not parse is not a message.
+pub(crate) fn has_message(db: Db<'_>, room: &str) -> rusqlite::Result<bool> {
+    let (connection, user) = (db.connection(), db.user());
+    let mut select =
+        connection.prepare("SELECT entry FROM journal WHERE user_id = ?1 ORDER BY seq")?;
+    let entries = select.query_map([user], |row| row.get::<_, String>(0))?;
+    for entry in entries {
+        let entry = entry?;
+        let is_message = match serde_json::from_str::<Journaled>(&entry) {
+            Ok(Journaled::Message { room: held, .. } | Journaled::Unsent { room: held, .. }) => {
+                held == room
+            }
+            _ => false,
+        };
+        if is_message {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`has_message`] sees a message (sent, received or unsent) of the
+    /// room, and nothing else, in a journal (bead mimid-hehk.269).
+    #[test]
+    fn has_message_sees_only_messages_of_the_room() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(crate::users::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE journal (seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     user_id INTEGER NOT NULL REFERENCES users(id),
+                     entry TEXT NOT NULL);",
+            )
+            .unwrap();
+        let user = crate::users::add(&connection, "mimi://a.example/u/one", "t").unwrap();
+        let room = "mimi://a.example/r/one";
+        assert!(!has_message(user.on(&connection), room).unwrap());
+        append(
+            user.on(&connection),
+            &[Journaled::Problem {
+                room: Some(room.to_owned()),
+                description: "not a message".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert!(!has_message(user.on(&connection), room).unwrap());
+        append(
+            user.on(&connection),
+            &[Journaled::Unsent {
+                room: room.to_owned(),
+                message_id: hex::encode([0; 32]),
+            }],
+        )
+        .unwrap();
+        assert!(has_message(user.on(&connection), room).unwrap());
+        assert!(!has_message(user.on(&connection), "mimi://a.example/r/two").unwrap());
+    }
 
     /// A `membersChanged` entry as the `journal` table holds it, decoded to the
     /// expected event and encoded back to the same bytes: one written

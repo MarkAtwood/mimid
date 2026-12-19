@@ -70,7 +70,10 @@ pub struct ChatRow {
     pub hub_domain: String,
     /// When the Chat was made, milliseconds since the UNIX epoch.
     pub created_at: u64,
-    /// Whether the user is a member of the room now.
+    /// Whether the user is a current member of the room and, if this
+    /// provider hosts it, its local `room` row is open and it has no
+    /// tombstone. A remote room has no local `room` row, so it stays
+    /// bound while the membership is current.
     pub bound: bool,
     /// The leaving number of the user's latest leaving of the room, or 0
     /// (findings log F15).
@@ -244,6 +247,43 @@ impl Store {
         .await?)
     }
 
+    /// Whether `user_uri` has a Chat for the room `room_id` and is a
+    /// current member of it: the Chat is bound. A Chat outlives a
+    /// membership, so the `follower_chat` row alone is not enough; the
+    /// `follower_member` row must have `left_at IS NULL`. A room this
+    /// provider hosts is bound only while its `room` row is open
+    /// (`closed_at IS NULL`) and it has no tombstone. A remote room has
+    /// no local `room` row, so those checks do not unbind it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlx`] if the query fails.
+    pub async fn chat_bound(&self, user_uri: &str, room_id: &str) -> Result<bool, StoreError> {
+        let mut conn = self.reader.acquire().await?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (\
+                 SELECT 1 FROM follower_chat c \
+                 JOIN follower_member m \
+                   ON m.user_uri = c.user_uri AND m.room_id = c.room_id \
+                  AND m.left_at IS NULL \
+                 WHERE c.user_uri = ?1 AND c.room_id = ?2 \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM room closed \
+                       WHERE closed.room_id = c.room_id \
+                         AND closed.closed_at IS NOT NULL\
+                   ) \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM room_tombstone t \
+                       WHERE t.room_id = c.room_id\
+                   )\
+             )",
+        )
+        .bind(user_uri)
+        .bind(room_id)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
     /// `user_uri`'s cursor and every Chat of the user, by Chat id.
     ///
     /// # Errors
@@ -269,7 +309,11 @@ impl Store {
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT c.chat_id, c.room_id, r.hub_domain, c.created_at, \
                EXISTS (SELECT 1 FROM follower_member n \
-                 WHERE n.user_uri = ?1 AND n.room_id = c.room_id AND n.left_at IS NULL), \
+                 WHERE n.user_uri = ?1 AND n.room_id = c.room_id AND n.left_at IS NULL) \
+               AND NOT EXISTS (SELECT 1 FROM room closed \
+                 WHERE closed.room_id = c.room_id AND closed.closed_at IS NOT NULL) \
+               AND NOT EXISTS (SELECT 1 FROM room_tombstone t \
+                 WHERE t.room_id = c.room_id), \
                (SELECT MAX(n.left_mod) FROM follower_member n \
                  WHERE n.user_uri = ?1 AND n.room_id = c.room_id), \
                m.value, m.modseq \

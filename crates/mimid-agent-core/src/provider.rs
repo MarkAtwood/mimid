@@ -130,6 +130,10 @@ pub(crate) struct OwnChat {
     pub id: String,
     /// The room.
     pub room: String,
+    /// Whether this user is a current member of the room (`bound` in
+    /// `ChatEntry`): an unbound Chat is left behind after a leave or
+    /// removal and is no evidence of a live room.
+    pub bound: bool,
     /// `{"accepted": true}` in [`ACCEPTED_NAMESPACE`].
     pub accepted: bool,
 }
@@ -295,11 +299,17 @@ pub struct ChatList {
 }
 
 impl ChatList {
-    /// The Chats, one per room: of a room's Chats, one whose room is
-    /// recorded as accepted if there is one.
+    /// The Chats, one per room: of a room's Chats, a bound one (a
+    /// current membership) first, then one whose room is recorded as
+    /// accepted if there is one.
     pub(crate) fn own(&self) -> Vec<OwnChat> {
         let mut chats = self.chats.clone();
-        chats.sort_by(|a, b| a.room.cmp(&b.room).then(b.accepted.cmp(&a.accepted)));
+        chats.sort_by(|a, b| {
+            a.room
+                .cmp(&b.room)
+                .then(b.bound.cmp(&a.bound))
+                .then(b.accepted.cmp(&a.accepted))
+        });
         chats.dedup_by(|later, first| later.room == first.room);
         chats
     }
@@ -386,6 +396,7 @@ impl ProviderHandle {
                     .map(|chat| OwnChat {
                         id: chat.chat_id,
                         room: chat.room,
+                        bound: chat.bound,
                         accepted: chat.accepted,
                     })
                     .collect(),
@@ -1195,6 +1206,38 @@ mod tests {
 
     /// The room the tests' requests name.
     const ROOM: &str = "mimi://a.example/r/x";
+
+    /// ChatList::own keeps one Chat per room, preferring a bound one (a
+    /// current membership) and then an accepted one (bead mimid-hehk.269).
+    #[test]
+    fn a_rooms_chats_prefer_bound_then_accepted() {
+        let chat = |id: &str, bound: bool, accepted: bool| OwnChat {
+            id: id.to_owned(),
+            room: ROOM.to_owned(),
+            bound,
+            accepted,
+        };
+        let list = ChatList {
+            chats: vec![
+                chat("unbound-accepted", false, true),
+                chat("bound-unaccepted", true, false),
+            ],
+        };
+        let own = list.own();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].id, "bound-unaccepted");
+
+        let list = ChatList {
+            chats: vec![
+                chat("bound-unaccepted", true, false),
+                chat("bound-accepted", true, true),
+                chat("unbound-accepted", false, true),
+            ],
+        };
+        let own = list.own();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].id, "bound-accepted");
+    }
 
     /// Serves one connection of a fake provider: a `Send` is answered at
     /// once; a `FetchAsset` is answered with the start of a 1 MiB binary

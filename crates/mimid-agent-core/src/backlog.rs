@@ -88,6 +88,9 @@ pub struct OutboxRoom {
     pub proposals: usize,
     /// External Commits (joins) waiting.
     pub external_commits: usize,
+    /// Rooms being created by Room/create waiting (bead
+    /// mimid-hehk.269).
+    pub creates: usize,
     /// How often this run of the agent has sent the room's oldest entry
     /// again, the first attempt not counted.
     pub sent_again: u32,
@@ -102,7 +105,7 @@ impl OutboxRoom {
     /// Every entry of the room.
     #[must_use]
     pub fn total(&self) -> usize {
-        self.messages + self.commits + self.proposals + self.external_commits
+        self.messages + self.commits + self.proposals + self.external_commits + self.creates
     }
 }
 
@@ -195,6 +198,7 @@ pub(crate) fn build(
             commits: 0,
             proposals: 0,
             external_commits: 0,
+            creates: 0,
             // The first is the oldest.
             sent_again: published.sent_again.get(id).copied().unwrap_or(0),
             not_before: published
@@ -208,6 +212,7 @@ pub(crate) fn build(
             Kind::Commit => entry.commits += 1,
             Kind::Proposals => entry.proposals += 1,
             Kind::ExternalCommit => entry.external_commits += 1,
+            Kind::CreateRoom => entry.creates += 1,
         }
     }
     Backlog {

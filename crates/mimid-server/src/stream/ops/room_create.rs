@@ -45,10 +45,11 @@ use mimi_mls::observer::Observer;
 use mimi_protocol::ParticipantListData;
 use mimi_protocol::component_id::PARTICIPANT_LIST;
 use mimi_protocol::components;
+use sha2::{Digest as _, Sha256};
 
 use crate::follower::key_packages::client_uri;
 use crate::hub::{Hub, HubError};
-use crate::store::Store;
+use crate::store::{AcceptedKind, Store};
 use crate::stream::OpError;
 use crate::stream::auth::Account;
 use crate::stream::bus::{Change, ChangeBus};
@@ -103,6 +104,135 @@ fn is_base32_of(text: &str, octets: usize) -> bool {
     out == octets && bits == 0
 }
 
+/// The milliseconds since the UNIX epoch, 0 before it.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// SHA-256 over `room`, `group_info` and `ratchet_tree`, each with its
+/// own length. The domain label keeps it apart from the hashes of
+/// Room/send and Room/update, and the length prefixes keep (room,
+/// groupInfo, ratchetTree) from colliding with a different split of
+/// the same octets.
+fn create_request_hash(room: &str, group_info: &[u8], ratchet_tree: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"mimid-server accepted Room/create v1\0");
+    for field in [room.as_bytes(), group_info, ratchet_tree] {
+        hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hash.update(field);
+    }
+    hash.finalize().into()
+}
+
+/// Makes sure `caller` has a Chat bound to `room_id`, records the
+/// accepted Room/create `request_hash` with the Chat's id, and returns
+/// that id. Used both after a room is created and when a retry finds
+/// the room the hub already made (bead mimid-hehk.269).
+///
+/// Binds the creator's Chat to the stored room and records the accepted
+/// Room/create, then announces the membership. `recovery` uses
+/// [`Store::add_creator_member`], which refuses to restore a creator
+/// whose membership ended; the normal creation path uses
+/// [`Store::add_follower_member`].
+async fn bind_chat_and_record(
+    hub: &Hub,
+    store: &Store,
+    bus: &ChangeBus,
+    caller: &Account,
+    room_id: &str,
+    request_hash: &[u8; 32],
+    recovery: bool,
+) -> Result<String, OpError> {
+    let user = caller.user().as_str();
+    // The creator's Chat, bound from now (binary-live-stream.md §8.1).
+    let since = store
+        .follower_next_seq()
+        .await
+        .map_err(|e| server_fail(caller, room_id, &e))?;
+    let now = now_ms();
+    if recovery {
+        let current = store
+            .add_creator_member(room_id, hub.domain(), user, since, now)
+            .await
+            .map_err(|e| server_fail(caller, room_id, &e))?;
+        if !current {
+            // No membership, Chat or accepted-request row is written: a
+            // Room/create retry must not undo the creator's leave or
+            // removal (bead mimid-hehk.269).
+            return Err(invalid("the room's creator is no longer a member"));
+        }
+    } else {
+        store
+            .add_follower_member(room_id, hub.domain(), user, since, now)
+            .await
+            .map_err(|e| server_fail(caller, room_id, &e))?;
+    }
+    let (_, chats) = store
+        .projection_chats(user)
+        .await
+        .map_err(|e| server_fail(caller, room_id, &e))?;
+    let chat_id = chats
+        .into_iter()
+        .find(|chat| chat.room_id == room_id)
+        .map(|chat| chat.chat_id)
+        .ok_or_else(|| {
+            server_fail(
+                caller,
+                room_id,
+                &crate::store::StoreError::Corrupt("no Chat after binding"),
+            )
+        })?;
+    // The Chat exists: a repeat of these exact bytes is answered with
+    // its id, and the hub is not asked to make the room again (findings
+    // log F11; bead mimid-hehk.269).
+    store
+        .record_accepted(
+            user,
+            room_id,
+            AcceptedKind::CreateRoom,
+            request_hash,
+            chat_id.as_bytes(),
+            now,
+        )
+        .await
+        .map_err(|e| server_fail(caller, room_id, &e))?;
+    // Both the normal path and a recovery have ensured the membership
+    // and its Chat before this point; the accepted-row fast path returns
+    // earlier and does not announce. A concurrent recovery may announce
+    // twice, which is harmless (bead mimid-hehk.269).
+    bus.publish(Change::Membership {
+        room_id: room_id.to_owned(),
+        user_uri: user.to_owned(),
+    });
+    Ok(chat_id)
+}
+
+/// Whether `room_id` is closed at the hub or has been tombstoned, the
+/// same closed-room check the RoomExists branch applies before it
+/// recovers a room (bead mimid-hehk.269).
+async fn room_closed_or_tombstoned(
+    store: &Store,
+    caller: &Account,
+    room_id: &str,
+) -> Result<bool, OpError> {
+    if matches!(
+        store
+            .room_closed_at(room_id)
+            .await
+            .map_err(|e| server_fail(caller, room_id, &e))?,
+        Some(Some(_))
+    ) {
+        return Ok(true);
+    }
+    Ok(store
+        .room_tombstone(room_id)
+        .await
+        .map_err(|e| server_fail(caller, room_id, &e))?
+        .is_some())
+}
+
 /// `Room/create` of `requested_room_id` from `group_info` and
 /// `ratchet_tree`, with every check, the room at the
 /// hub, and the creator's Chat, whose id it returns.
@@ -119,13 +249,58 @@ pub(crate) async fn create_core(
     group_info: &[u8],
     ratchet_tree: &[u8],
 ) -> Result<String, OpError> {
-    super::room_common::check_mls_object("Room/create", "groupInfo", group_info)?;
-    super::room_common::check_mls_object("Room/create", "ratchetTree", ratchet_tree)?;
     let (group_info, ratchet_tree) = (group_info.to_vec(), ratchet_tree.to_vec());
     let user = caller.user().as_str();
+    let request_hash = create_request_hash(&requested_room_id, &group_info, &ratchet_tree);
+
+    // Findings log F11, for Room/create (bead mimid-hehk.269): an
+    // identical request from this user for this room was accepted, its
+    // Chat is still bound to a current membership, and the room is not
+    // closed or tombstoned. Answer from the record before any MLS work,
+    // so a lost answer costs no second room, Chat or group. A Chat left
+    // unbound by a leave or removal is not a successful replay, and an
+    // operator-closed or idle-tombstoned room stays refused: fall
+    // through to the hub's RoomExists handling. Replay is safe: the key
+    // is the exact bytes (length-prefixed, so no two field splits share a
+    // hash) with the user, room and kind; another request for the same
+    // room has another hash and is still refused as in use.
+    if let Some(response) = store
+        .accepted_response(
+            user,
+            &requested_room_id,
+            AcceptedKind::CreateRoom,
+            &request_hash,
+            now_ms(),
+        )
+        .await
+        .map_err(|e| server_fail(caller, &requested_room_id, &e))?
+    {
+        let bound = store
+            .chat_bound(user, &requested_room_id)
+            .await
+            .map_err(|e| server_fail(caller, &requested_room_id, &e))?;
+        if bound && !room_closed_or_tombstoned(store, caller, &requested_room_id).await? {
+            let chat_id = String::from_utf8(response)
+                .map_err(|e| server_fail(caller, &requested_room_id, &e))?;
+            tracing::debug!(
+                room_id = requested_room_id,
+                "an accepted Room/create is answered again"
+            );
+            return Ok(chat_id);
+        }
+        tracing::debug!(
+            room_id = requested_room_id,
+            bound,
+            "an accepted Room/create is not replayed: its Chat is not bound or its room is \
+             closed or tombstoned"
+        );
+    }
+
+    super::room_common::check_mls_object("Room/create", "groupInfo", &group_info)?;
+    super::room_common::check_mls_object("Room/create", "ratchetTree", &ratchet_tree)?;
 
     // The group as the hub will see it; the hub repeats the MLS checks.
-    let room_id = {
+    let (room_id, requested_group_id) = {
         let mls_store = mimi_mls::Store::open_in_memory()
             .map_err(|e| server_fail(caller, &requested_room_id, &e))?;
         let mut observer = Observer::from_group_info(&mls_store, &group_info, Some(&ratchet_tree))
@@ -151,6 +326,7 @@ pub(crate) async fn create_core(
         if observer.group_id().len() != ID_OCTETS {
             return Err(invalid("the group ID is not 16 octets"));
         }
+        let group_id = observer.group_id().to_vec();
         // Rule 2.
         let leaves = observer.member_signature_keys();
         let [(_, signature_key)] = leaves.as_slice() else {
@@ -191,7 +367,7 @@ pub(crate) async fn create_core(
                 "room_uri is not roomIdPrefix and base32 of 16 octets",
             ));
         }
-        room_id
+        (room_id, group_id)
     };
 
     match hub
@@ -207,7 +383,54 @@ pub(crate) async fn create_core(
             );
             return Err(OpError::over_quota(error.to_string()));
         }
-        Err(HubError::RoomExists | HubError::GroupExists) => {
+        // The room ID is reserved before the hub stores the room. A
+        // concurrent first create holds that reservation with no room
+        // row yet, and a crash after the store write leaves the row
+        // while the slot is still filling. The first is retryable; the
+        // second is recovered below when it is the same creator and
+        // group (bead mimid-hehk.269).
+        Err(HubError::RoomExists) => {
+            if room_closed_or_tombstoned(store, caller, &room_id).await? {
+                return Err(invalid("the room ID or group ID is already in use"));
+            }
+            let Some(snapshot) = store
+                .room(&room_id)
+                .await
+                .map_err(|e| server_fail(caller, &room_id, &e))?
+            else {
+                // The hub has reserved the room ID but has not stored the
+                // room yet: another create is in progress. Retrying is
+                // safe; it cannot make a second room.
+                return Err(OpError::server_unavailable(
+                    "the room is being created; retry",
+                ));
+            };
+            let creator = store
+                .room_creator(&room_id)
+                .await
+                .map_err(|e| server_fail(caller, &room_id, &e))?;
+            if snapshot.group_id != requested_group_id
+                || creator != Some(Some(user.as_bytes().to_vec()))
+            {
+                return Err(invalid("the room ID or group ID is already in use"));
+            }
+            // A crash after the hub stored the room but before the
+            // creator's Chat and accepted-request row, a concurrent
+            // retry, or a repeat after the accepted row aged out: the
+            // room is this caller's and this group's, so finish the
+            // binding idempotently instead of making a second room.
+            let chat_id =
+                bind_chat_and_record(hub, store, bus, caller, &room_id, &request_hash, true)
+                    .await?;
+            tracing::info!(
+                name: "room_create_recovered",
+                room_id = room_id.as_str(),
+                user,
+                "Room/create found the room the hub already stored; its Chat is bound"
+            );
+            return Ok(chat_id);
+        }
+        Err(HubError::GroupExists) => {
             return Err(invalid("the room ID or group ID is already in use"));
         }
         // binary-live-stream.md §8.4: every group the hub refuses is
@@ -230,37 +453,8 @@ pub(crate) async fn create_core(
         Err(error) => return Err(server_fail(caller, &room_id, &error)),
     }
 
-    // The creator's Chat, bound from now (binary-live-stream.md §8.1).
-    let since = store
-        .follower_next_seq()
-        .await
-        .map_err(|e| server_fail(caller, &room_id, &e))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    store
-        .add_follower_member(&room_id, hub.domain(), user, since, now)
-        .await
-        .map_err(|e| server_fail(caller, &room_id, &e))?;
-    let (_, chats) = store
-        .projection_chats(user)
-        .await
-        .map_err(|e| server_fail(caller, &room_id, &e))?;
-    let chat_id = chats
-        .into_iter()
-        .find(|chat| chat.room_id == room_id)
-        .map(|chat| chat.chat_id)
-        .ok_or_else(|| {
-            server_fail(
-                caller,
-                &room_id,
-                &crate::store::StoreError::Corrupt("no Chat after binding"),
-            )
-        })?;
-    bus.publish(Change::Membership {
-        room_id: room_id.clone(),
-        user_uri: user.to_owned(),
-    });
+    let chat_id =
+        bind_chat_and_record(hub, store, bus, caller, &room_id, &request_hash, false).await?;
     tracing::info!(
         name: "room_created",
         room_id,
@@ -283,5 +477,18 @@ mod tests {
         assert!(!is_base32_of(&"a".repeat(25), 16));
         assert!(!is_base32_of(&"A".repeat(26), 16));
         assert!(!is_base32_of(&"1".repeat(26), 16));
+    }
+
+    /// The replay hash separates its fields: one concatenation split
+    /// differently is another request, and so is one field changed.
+    #[test]
+    fn the_create_hash_is_length_prefixed_and_domain_separated() {
+        let room = "mimi://a.example/r/abcdefghijklmnopqrstuvwxyz";
+        let hash = create_request_hash(room, b"group", b"tree");
+        assert_ne!(hash, create_request_hash(room, b"grou", b"ptree"));
+        assert_ne!(hash, create_request_hash(room, b"group", b"tree2"));
+        assert_eq!(hash, create_request_hash(room, b"group", b"tree"));
+        let other_room = "mimi://a.example/r/abcdefghijklmnopqrstuvwxy";
+        assert_ne!(hash, create_request_hash(other_room, b"group", b"tree"));
     }
 }

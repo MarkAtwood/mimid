@@ -8,6 +8,10 @@
 //!
 //! - A row is kept for [`ACCEPTED_RETENTION_MS`]; the same bytes sent
 //!   later are relayed again, and the hub then decides.
+//! - A Room/send or Room/update row keeps its first response. A
+//!   Room/create row is refreshed on recovery, so a replay after a lost
+//!   Chat names the replacement Chat and starts its retention again
+//!   (bead mimid-hehk.269).
 //! - The row and the stored copy of the accepted FanoutMessage are written
 //!   in two transactions, the row first. A replay writes the copy again,
 //!   which deduplication absorbs, so a crash between them loses neither.
@@ -30,6 +34,8 @@ pub enum AcceptedKind {
     Send,
     /// Room/update: an UpdateRequest.
     Update,
+    /// Room/create: a CreateRoomRequest. Recovery refreshes the row.
+    CreateRoom,
 }
 
 impl AcceptedKind {
@@ -37,6 +43,7 @@ impl AcceptedKind {
         match self {
             Self::Send => "send",
             Self::Update => "update",
+            Self::CreateRoom => "create_room",
         }
     }
 }
@@ -45,6 +52,11 @@ impl Store {
     /// The hub's response to `user_uri`'s request of `kind` for `room_id`
     /// whose SHA-256 is `hash`, if the hub accepted it within
     /// [`ACCEPTED_RETENTION_MS`] before `now` (milliseconds).
+    ///
+    /// This is only the record lookup. A Room/create replay must also
+    /// check [`Store::chat_bound`]: a Chat outlives a membership, so an
+    /// accepted row alone does not say the room is still live
+    /// (bead mimid-hehk.269).
     ///
     /// # Errors
     ///
@@ -74,8 +86,11 @@ impl Store {
     /// Records that the hub accepted `user_uri`'s request of `kind` for
     /// `room_id` whose SHA-256 is `hash`, answering `response`, at `now`
     /// (milliseconds), and removes every row older than
-    /// [`ACCEPTED_RETENTION_MS`]. A row for the same request is kept as
-    /// it is.
+    /// [`ACCEPTED_RETENTION_MS`]. A Room/send or Room/update row for the
+    /// same request is kept as it is. A Room/create row is refreshed: its
+    /// `response` and `recorded_at` become this call's, because recovery
+    /// after a lost Chat binds a new Chat id and the replay must name it
+    /// (bead mimid-hehk.269).
     ///
     /// # Errors
     ///
@@ -106,18 +121,29 @@ impl Store {
             .bind(to_sql_int(now.saturating_sub(ACCEPTED_RETENTION_MS))?)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "INSERT INTO accepted_request (user_uri, room_id, kind, hash, response, recorded_at) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-        )
-        .bind(user_uri)
-        .bind(room_id)
-        .bind(kind.as_sql())
-        .bind(&hash[..])
-        .bind(response)
-        .bind(to_sql_int(now)?)
-        .execute(&mut *tx)
-        .await?;
+        let sql = match kind {
+            AcceptedKind::CreateRoom => {
+                "INSERT INTO accepted_request \
+                     (user_uri, room_id, kind, hash, response, recorded_at) \
+                 VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (user_uri, room_id, kind, hash) DO UPDATE SET \
+                     response = excluded.response, recorded_at = excluded.recorded_at"
+            }
+            _ => {
+                "INSERT INTO accepted_request \
+                     (user_uri, room_id, kind, hash, response, recorded_at) \
+                 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
+            }
+        };
+        sqlx::query(sql)
+            .bind(user_uri)
+            .bind(room_id)
+            .bind(kind.as_sql())
+            .bind(&hash[..])
+            .bind(response)
+            .bind(to_sql_int(now)?)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -193,6 +219,7 @@ mod tests {
             ("mimi://a.example/u/bob", ROOM, AcceptedKind::Send, hash),
             (ALICE, "mimi://a.example/r/y", AcceptedKind::Send, hash),
             (ALICE, ROOM, AcceptedKind::Update, hash),
+            (ALICE, ROOM, AcceptedKind::CreateRoom, hash),
             (ALICE, ROOM, AcceptedKind::Send, [8; 32]),
         ] {
             assert_eq!(found(user, room, kind, other, t0 + 1).await, None);
@@ -222,5 +249,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.accepted_request_count().await.unwrap(), 1);
+        // Room/create is a kind of its own (bead mimid-hehk.269).
+        let create = [3; 32];
+        store
+            .record_accepted(
+                ALICE,
+                ROOM,
+                AcceptedKind::CreateRoom,
+                &create,
+                b"chat-1",
+                t0 + 2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            found(ALICE, ROOM, AcceptedKind::CreateRoom, create, t0 + 3).await,
+            Some(b"chat-1".to_vec())
+        );
+        // A Room/create row is refreshed: recovery may bind a new Chat
+        // after the old one was lost, and its recorded_at starts the
+        // retention again (bead mimid-hehk.269).
+        store
+            .record_accepted(
+                ALICE,
+                ROOM,
+                AcceptedKind::CreateRoom,
+                &create,
+                b"chat-2",
+                t0 + 4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            found(ALICE, ROOM, AcceptedKind::CreateRoom, create, t0 + 5).await,
+            Some(b"chat-2".to_vec())
+        );
+        assert_eq!(
+            found(
+                ALICE,
+                ROOM,
+                AcceptedKind::CreateRoom,
+                create,
+                t0 + ACCEPTED_RETENTION_MS + 4
+            )
+            .await,
+            Some(b"chat-2".to_vec()),
+            "the refresh keeps it for the whole retention"
+        );
+        assert_eq!(
+            found(
+                ALICE,
+                ROOM,
+                AcceptedKind::CreateRoom,
+                create,
+                t0 + ACCEPTED_RETENTION_MS + 5
+            )
+            .await,
+            None,
+            "past the refreshed retention"
+        );
+        assert_eq!(store.accepted_request_count().await.unwrap(), 2);
     }
 }

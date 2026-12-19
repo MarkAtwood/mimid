@@ -2185,7 +2185,13 @@ async fn trace_names_this_connection_and_the_service() {
 async fn stats_reports_uptime_and_always_ends() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
-    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    // The self room is made in the background. It is not what this test
+    // measures, and its Room/create may legitimately be in flight, so
+    // leave it off and let the stats assertions see an empty outbox
+    // (bead mimid-hehk.269).
+    let mut config = with_irc(config(&server, ALICE, dir.path(), "any"));
+    config.self_room.enabled = false;
+    let alice = Running::start(&config).await;
     let mut a = register(&alice, &CAPS).await;
 
     a.send("STATS u").await;

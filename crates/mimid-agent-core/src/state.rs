@@ -641,6 +641,14 @@ pub(crate) struct State {
     /// mimid-hehk.107).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub creating: BTreeMap<String, String>,
+    /// When each room of [`State::creating`] was first recorded as
+    /// being created, milliseconds since the UNIX epoch on this
+    /// device's clock (bead mimid-hehk.269). A state saved before this
+    /// field has none for its rooms; [`crate::Agent::take_up_created`]
+    /// gives such a room the time it first sees it, so the upgrade does
+    /// not expire it at once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub creating_at: BTreeMap<String, u64>,
     /// The JMAP Message state read up to, or none before the first poll.
     #[serde(default)]
     pub message_state: Option<String>,
@@ -1570,6 +1578,7 @@ impl StateDir {
             signature_key_bound: false,
             group_rooms: BTreeMap::new(),
             creating: BTreeMap::new(),
+            creating_at: BTreeMap::new(),
             message_state: None,
             handled: Vec::new(),
             in_progress: None,

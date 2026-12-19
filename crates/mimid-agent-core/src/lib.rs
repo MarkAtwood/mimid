@@ -122,15 +122,25 @@
 //!   this device knows, left ones included. Rooms hosted before the
 //!   default roles held `canAddOwnClient` refuse new devices. Messages
 //!   from before the join are not readable on the new device.
-//! - [`Agent::host_room`] does not go through the outbox: a Room/create
-//!   whose answer is lost is not sent again, because a hub that has the
-//!   room refuses it a second time (docs/design/binary-live-stream.md
-//!   §8.4 condition 5) and the provider keeps no record of it to answer
-//!   from. Its group is kept, and the room taken up when the account's
-//!   Chats list it; one the hub never got stays recorded, with its
-//!   group, for good. A self room that cannot be made is tried again
-//!   after a wait of a minute to an hour, kept in memory only, so each
-//!   restart tries at once (bead mimid-hehk.107).
+//! - [`Agent::host_room`] sends Room/create through the outbox, with
+//!   the group and the creating record written in one transaction. A
+//!   request whose answer is lost, or that the server answers
+//!   `serverFail`, `serverUnavailable`, `rateLimited` or `unauthorized`,
+//!   is sent again with the same bytes by [`Agent::receive`], and the
+//!   server answers one it accepted from its 30-day accepted-request
+//!   record (bead mimid-hehk.269; findings log F11), or recovers the
+//!   stored room after that record aged out. The entry is authoritative:
+//!   a retryable Room/create is never removed by the local timer. A
+//!   legacy creating record whose entry is gone, which a Chat list fetched
+//!   in the same pass does not list and that has no messages or other
+//!   outbox entries, is given up after
+//!   [`Agent::set_creating_expiry`] (24 hours by default; INVENTED, NOT
+//!   FROM SPEC), so a request the hub never got does not keep its group
+//!   forever. A room whose bound Chat appears is taken up by
+//!   [`Agent::join_own_rooms`], not made again. A self room that
+//!   cannot be made is tried again after a wait of a minute to an hour,
+//!   kept in memory only, so each restart tries at once (bead
+//!   mimid-hehk.107).
 //! - [`Agent::receive`] records a Message handled by its Chat's last
 //!   handled id, so a catch-up's state writes do not grow with the
 //!   backlog (bead mimid-hehk.7). A Message whose provider names no Chat
@@ -386,11 +396,12 @@ pub use agent::DeliveryHook;
 #[doc(hidden)]
 pub use agent::FailPoint;
 pub use agent::{
-    Agent, AgentConfig, ContentOptions, Declined, Device, DidWebvhApplied, Event, ForgottenDevice,
-    HostOptions, IdentityAccepted, InviteDetails, KEY_PACKAGE_EXPIRY_MARGIN, LEAVE_COMMIT_STAGGER,
-    MAX_NOTE_LEN, MAX_REACTION_LEN, MAX_RECEIVED_TEXT_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN,
-    NotSent, OutgoingAttachment, OwnRoomsJoined, PendingInvite, ReceivedMessage, ReportOutcome,
-    ReportedMessage, RoomInfo, Sent, UploadedAttachment,
+    Agent, AgentConfig, ContentOptions, DEFAULT_CREATING_EXPIRY, Declined, Device, DidWebvhApplied,
+    Event, ForgottenDevice, HostOptions, IdentityAccepted, InviteDetails,
+    KEY_PACKAGE_EXPIRY_MARGIN, LEAVE_COMMIT_STAGGER, MAX_NOTE_LEN, MAX_REACTION_LEN,
+    MAX_RECEIVED_TEXT_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, NotSent, OutgoingAttachment,
+    OwnRoomsJoined, PendingInvite, ReceivedMessage, ReportOutcome, ReportedMessage, RoomInfo, Sent,
+    UploadedAttachment,
 };
 pub use binding::SenderBinding;
 pub use call_signal::{CallSignal, SignalKind};
