@@ -60,14 +60,18 @@ ignore = [
     },
 
     # Not applicable to the builds CI makes: the bug is only in the AVX-512
-    # backend. v4.1.3 enables it only on nightly; v5.0.0 needs an explicit
-    # curve25519_dalek_backend="avx512" cfg, target_feature=+avx512ifma,
-    # +avx512vl, or -C target-cpu=native on AVX-512 hardware. CI builds stable
-    # with RUSTFLAGS=-D warnings only, so a non-AVX-512 backend is used.
-    # Do not build with -C target-cpu=native on AVX-512 until
-    # curve25519-dalek >=5.1.0; the 4.1.3 line has no fixed release.
+    # backend. The 5.0.0 instance was updated to 5.1.0, which is patched.
+    # The remaining 4.1.3 (required by ed25519-dalek 2.2.0 and x25519-dalek
+    # 2.0.1 through OpenMLS, mls-rs and direct use in mimid-server) enables
+    # that backend only on nightly and has no fixed release: the advisory's
+    # patched range is >=5.1.0. CI builds stable with RUSTFLAGS=-D warnings
+    # only; the repo has no AVX-512/native build flags, no .cargo config and
+    # no release workflow, and the Containerfile's release build uses the
+    # pinned stable toolchain with no target-cpu or target_feature either.
+    # A non-AVX-512 backend is used. Do not build with -C target-cpu=native
+    # or target_feature=+avx512ifma,+avx512vl while 4.1.x remains.
     {
         id = "RUSTSEC-2026-0620",
-        reason = "not reachable in CI/default builds: the AVX-512 backend is unused (nightly-only for 4.1.3; needs explicit target-feature or target-cpu=native for 5.0.0); do not use target-cpu=native on AVX-512 until curve25519-dalek >=5.1.0",
+        reason = "AVX-512 backend unused: 5.0.0 updated to fixed 5.1.0; 4.1.3 has no fixed release (advisory patches >=5.1.0) and is required by ed25519-dalek 2.2.0 and x25519-dalek 2.0.1 (OpenMLS, mls-rs, mimid-server); 4.1.3 enables AVX-512 only on nightly, and CI/Containerfile release builds set no AVX-512/native flags (RUSTFLAGS=-D warnings only)",
     },
 ]
