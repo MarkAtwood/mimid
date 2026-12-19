@@ -14,6 +14,11 @@
 # in commit 8f554fe6 (2026-12-16). The advisory predates the bead's memory
 # of it. If rsa is ever reintroduced, this check must fail and the advisory
 # be evaluated then, not silenced here.
+#
+# RUSTSEC-2026-0592 (a stack overflow in Url::origin() on nested blob: URLs)
+# is deliberately NOT ignored. Cargo.lock has url 2.5.9, and the JMAP push
+# backend refuses an endpoint that is not https or loopback before delivery,
+# so Url::origin() is never reached for one (bead mimid-t1np).
 
 [graph]
 all-features = true
@@ -62,18 +67,6 @@ ignore = [
     {
         id = "RUSTSEC-2026-0486",
         reason = "not reachable: the unsound rustix xattr API is never called; mimid uses rustix only for inotify, statvfs, socket options and getrlimit (fix is 1.1.6, pins are =1.1.5)",
-    },
-
-    # Applies: a JMAP client can register a push endpoint of any scheme
-    # (mimid-agent-jmap/src/push.rs checks only its length, 2048 bytes),
-    # and push_deliver.rs calls Url::origin() on it, so a nested blob: URL
-    # reaches the recursion the advisory describes. The IRC front end
-    # rejects non-https/loopback endpoints, but the JMAP path does not.
-    # url 2.5.9 fixes it and is semver-compatible; the dependency bump is
-    # outside this CI-only change.
-    {
-        id = "RUSTSEC-2026-0592",
-        reason = "applies to JMAP push: a client-supplied endpoint reaches Url::origin() in push_deliver.rs (only its 2048-byte length is checked); fixed in url 2.5.9, bump pending",
     },
 
     # Not applicable to the builds CI makes: the bug is only in the AVX-512

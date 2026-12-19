@@ -560,6 +560,13 @@ async fn send(
     let Ok(url) = reqwest::Url::parse(&subscription.endpoint) else {
         return;
     };
+    // A row stored before the endpoint check, or written straight into
+    // the database, may name another scheme: a nested `blob:` URL used
+    // to reach RUSTSEC-2026-0592's recursion in `Url::origin()`. Check
+    // before the origin is computed (bead mimid-t1np).
+    if !crate::push::endpoint_url_allowed(&url) {
+        return;
+    }
     let host = url.host_str().unwrap_or("?").to_owned();
     let encrypted = match push_crypto::encrypt(body, &keys, PAD_TO) {
         Ok(encrypted) => encrypted,

@@ -52,6 +52,11 @@
 //!   any request, and it checks again before each POST. There is no
 //!   timer at the expiry instant, so a quiet agent keeps the row until
 //!   its next read.
+//! - An endpoint is an `https` URL, or `http` to a loopback address, the
+//!   IRC front end's rule (bead mimid-t1np). RFC 8620 §7.2 already makes
+//!   crate-jmap refuse a non-`https` URL at the handler; this module
+//!   checks again for a row stored before the check or written straight
+//!   into the store, and delivery skips one that fails it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -96,6 +101,41 @@ const MAX_SNIPPET_BYTES: u64 = 200;
 /// `maxMessagesPerPush`. INVENTED, NOT FROM SPEC. Web Push bodies are
 /// commonly capped near 4 KB, which a handful of entries fits.
 const MAX_MESSAGES_PER_PUSH: u64 = 8;
+
+/// Whether `endpoint` may be pushed to: an `https` URL, or `http` to a
+/// loopback address, the IRC front end's `soju.im/webpush` rule
+/// (`mimid_agent_irc::webpush::endpoint_allowed`; bead mimid-t1np).
+/// INVENTED, NOT FROM SPEC: RFC 8620 §7.2 requires `https`, and its SSRF
+/// warning asks for an externally resolvable URL; this is the agent's
+/// backstop for a row that reached the store another way, keeping plain
+/// HTTP on this host.
+pub(crate) fn endpoint_allowed(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint).is_ok_and(|url| endpoint_url_allowed(&url))
+}
+
+/// [`endpoint_allowed`] for a URL already parsed.
+pub(crate) fn endpoint_url_allowed(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    match url.scheme() {
+        "https" => !host.is_empty(),
+        "http" => {
+            host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
+/// The `SetError` for a `url` [`endpoint_allowed`] refuses.
+fn invalid_endpoint() -> BackendSetError<MemoryError> {
+    BackendSetError::SetError(Box::new(
+        SetError::new(SetErrorType::InvalidProperties).with_properties(["url".to_owned()]),
+    ))
+}
 
 /// What JMAP keeps in a stored subscription's `ext`: the RFC 8620
 /// properties the store has no column for, and the code mimid expects
@@ -432,6 +472,12 @@ impl PushSubscriptionBackend for PushBackend {
         _caller: &Self::CallerCtx,
         new: PushSubscription,
     ) -> Result<StoredPushSubscription, BackendSetError<Self::Error>> {
+        // RFC 8620 §7.2 requires https; this also refuses anything else
+        // a caller other than the handler might hand over (bead
+        // mimid-t1np).
+        if !endpoint_allowed(new.url.as_deref().unwrap_or_default()) {
+            return Err(invalid_endpoint());
+        }
         // The extension properties are validated here, in the same call
         // as the store, as the trait requires.
         self.chat
@@ -474,6 +520,12 @@ impl PushSubscriptionBackend for PushBackend {
         _caller: &Self::CallerCtx,
         sub: PushSubscription,
     ) -> Result<PushSubscription, BackendSetError<Self::Error>> {
+        // The url is immutable through the handler, but a row stored
+        // before the endpoint check keeps its URL on update; make sure
+        // it is one delivery may use (bead mimid-t1np).
+        if !endpoint_allowed(sub.url.as_deref().unwrap_or_default()) {
+            return Err(invalid_endpoint());
+        }
         self.chat
             .check_chat_push(&sub.extra)
             .map_err(BackendSetError::SetError)?;
@@ -553,5 +605,36 @@ mod tests {
         let result = code();
         rng_hook::set(false);
         assert!(matches!(result, Err(PushError::Random)), "{result:?}");
+    }
+
+    /// Oracle: the IRC front end's `soju.im/webpush` rule, which JMAP
+    /// takes (bead mimid-t1np): https anywhere, http only to loopback.
+    /// A nested `blob:` URL is the RUSTSEC-2026-0592 input and is no
+    /// endpoint at all.
+    #[test]
+    fn endpoints_are_https_or_loopback() {
+        for allowed in [
+            "https://pushgarden.emersion.fr/x",
+            "https://127.0.0.1:1/never",
+            "http://127.0.0.1:8080/push",
+            "http://127.1.2.3/push",
+            "http://[::1]/push",
+            "http://localhost/push",
+        ] {
+            assert!(endpoint_allowed(allowed), "{allowed}");
+        }
+        let nested_blob = format!("{}https://push.example/x", "blob:".repeat(10_000));
+        for refused in [
+            nested_blob.as_str(),
+            "blob:https://push.example/x",
+            "http://push.example/x",
+            "http://10.0.0.1/x",
+            "http://127.0.0.1.example/x",
+            "ftp://push.example/x",
+            "not a url",
+            "",
+        ] {
+            assert!(!endpoint_allowed(refused), "{refused}");
+        }
     }
 }

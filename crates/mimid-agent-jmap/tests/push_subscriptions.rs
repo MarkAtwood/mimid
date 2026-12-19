@@ -285,6 +285,45 @@ async fn a_bad_chat_push_config_is_refused_and_stores_nothing() {
     assert_eq!(after["list"], json!([]), "nothing was stored: {after}");
 }
 
+/// RFC 8620 §7.2: `url` MUST begin with `https://`. A nested `blob:` URL
+/// (RUSTSEC-2026-0592), and any other scheme, is refused and nothing is
+/// stored (bead mimid-t1np).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_https_push_endpoint_is_refused_and_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, token) = server(dir.path()).await;
+    let alice = Client::new(&base, &token, dir.path()).await;
+
+    let nested_blob = format!("{}https://push.example/x", "blob:".repeat(16));
+    for (creation_id, url) in [
+        ("blob", nested_blob.as_str()),
+        ("http", "http://push.example/x"),
+        ("ftp", "ftp://push.example/x"),
+    ] {
+        let refused = alice
+            .call(
+                "PushSubscription/set",
+                json!({"create": {creation_id: {
+                    "deviceClientId": "phone-1",
+                    "url": url,
+                }}}),
+            )
+            .await;
+        assert_eq!(
+            refused["notCreated"][creation_id]["type"],
+            json!("invalidProperties"),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["notCreated"][creation_id]["properties"],
+            json!(["url"]),
+            "{refused}"
+        );
+    }
+    let after = alice.call("PushSubscription/get", json!({})).await;
+    assert_eq!(after["list"], json!([]), "nothing was stored: {after}");
+}
+
 /// A read of the subscription table that fails is a method-level
 /// `serverFail`, not a successful `/get` with no subscriptions (RFC 8620
 /// §3.6.2).
