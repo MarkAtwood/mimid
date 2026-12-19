@@ -710,7 +710,13 @@ async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once
         !records(s, after).is_empty()
     })
     .await;
-    assert!(alice.store.state().queued_changes.is_empty());
+    // Bob's later message does not order alice's reading of the hub's
+    // answers. Wait on her store's rounds, not on his receipt, for the
+    // queued change to be gone (bead mimid-m9zy).
+    until_round("the queued changes removed", &alice.store, |s| {
+        s.state().queued_changes.is_empty()
+    })
+    .await;
     let (mine, theirs) = both_of(&alice, &bob, &keys[0]);
     let theirs = theirs.expect("bob has the edited message");
     for record in [&mine, &theirs] {
