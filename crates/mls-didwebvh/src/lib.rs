@@ -31,6 +31,16 @@
 //!
 //! # Limitations
 //!
+//! - A verified log authorizes a user's device keys, not a provider's
+//!   transport identity. Provider authentication is outside this crate:
+//!   in the `mimid` binary, `mimid-server`'s `provider_auth` does it with
+//!   RFC 9421 request signatures (keys configured per peer or published
+//!   in DNS), DANE client certificates checked against DNSSEC-secure
+//!   TLSA records, or PKIX client certificates validated to configured
+//!   anchors. A provider holding none of the user's update keys cannot
+//!   append the log or authorize a device. Verification reads no clock,
+//!   so a stale but otherwise valid log is not detected as stale; first
+//!   contact and custody of update keys are also outside this crate.
 //! - The did:webvh Read (Resolve) steps come from
 //!   [`jmap_did_types::verify_webvh_log`] (decision mimid-1wgh.4.81.7).
 //!   Where that verifier is stricter or looser than v1.0, so is this crate.

@@ -18,8 +18,10 @@
 //!   ([`PeerClient::with_signer`]; bead mimid-75nk.1), and a client
 //!   certificate is presented only to peers configured for one
 //!   ([`crate::tls::PeerTlsConfig::identity_for`]; beads mimid-75nk.5 and
-//!   mimid-75nk.14). `http` base URLs are accepted (decision
-//!   mimid-1wgh.34).
+//!   mimid-75nk.14). Provider authentication as a whole, and the status
+//!   of protocol-07 §4.1's mutually authenticated TLS, are in
+//!   [`crate::provider_auth`] and [`crate`]'s `# Limitations`. `http` base
+//!   URLs are accepted (decision mimid-1wgh.34).
 //! - The endpoint URLs in a peer's directory are used as given (decision
 //!   mimid-1wgh.6.48). A misconfigured or hostile peer can therefore direct
 //!   every POST to arbitrary hosts, including ones on this provider's

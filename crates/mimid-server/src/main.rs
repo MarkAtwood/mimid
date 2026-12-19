@@ -26,14 +26,10 @@
 //!
 //! # Limitations
 //!
-//! - Providers authenticate with RFC 9421 request signatures, keys in DNS,
-//!   or client certificates by DANE or PKIX (mimid-75nk; decision
-//!   mimid-1wgh.17 reversed), but a peer in observe mode is let through
-//!   unauthenticated. Both halves of the mutually authenticated TLS of
-//!   protocol-07 §4.1 exist (mimid-75nk.4, .5, .6) and are tested between
-//!   two mimid binaries, but not yet with another implementation: mimid
-//!   does not claim conformance to it. With BasicCredential, a provider
-//!   can still claim any identity for its own users.
+//! - Providers are authenticated by [`mimid_server::provider_auth`]
+//!   (`enforce` by default). Its mechanisms, and the peer-testing status
+//!   of protocol-07 §4.1's mutually authenticated TLS, are stated once
+//!   in [`mimid_server`]'s `# Limitations`.
 //! - Peer providers are found through the configured peer map, not DNS.
 //! - The listener speaks plain HTTP unless `[tls]` is configured, when it
 //!   serves HTTPS and asks for client certificates ([`mimid_server::tls`]).

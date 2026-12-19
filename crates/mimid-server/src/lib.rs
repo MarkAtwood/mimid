@@ -10,14 +10,28 @@
 //!
 //! # Limitations
 //!
-//! - Providers authenticate with RFC 9421 request signatures (keys
-//!   configured per peer or published in DNS), PKIX client certificates
-//!   or DANE (mimid-75nk; decision mimid-1wgh.17 reversed), but a peer in
-//!   observe mode is let through unauthenticated. Both halves of the
-//!   mutually authenticated TLS protocol-07 §4.1 requires are written
-//!   (mimid-75nk.4, .5, .6) but not yet deployed or tested with a peer
-//!   (bead mimid-6x2f): mimid does not claim conformance to it. With BasicCredential, a provider can still claim
-//!   any identity for its own users.
+//! - Provider authentication ([`provider_auth`]) runs on every `/v1/`
+//!   request in the `mimid` binary. In order, the mechanisms are RFC 9421
+//!   request signatures with Ed25519 keys configured per peer
+//!   ([`provider_auth::Mechanism::TrustList`]), the same signatures with
+//!   keys published at `<selector>._mimi.<domain>`
+//!   ([`provider_auth::Mechanism::DnsKey`]), a client certificate checked
+//!   against DNSSEC-secure TLSA records at `_mimi._client.<domain>`
+//!   ([`provider_auth::Mechanism::Dane`]), and a client certificate whose
+//!   RFC 5280 path validates to configured anchors and whose DNS-ID
+//!   matches the `From` domain ([`provider_auth::Mechanism::Pkix`];
+//!   mimid-75nk; decision mimid-1wgh.17 reversed). `enforce` is the
+//!   default; a peer in `observe` mode is let through unauthenticated,
+//!   and a router mounted without [`provider_auth::check`] has no
+//!   provider authentication.
+//! - Both halves of the mutually authenticated TLS protocol-07 §4.1
+//!   requires are implemented (mimid-75nk.4, .5, .6) and exercised
+//!   between two mimid binaries; outbound PKIX has also run against a
+//!   local instance of another implementation. Inbound PKIX from another
+//!   implementation and DANE through real DNSSEC have not run
+//!   (bead mimid-6x2f), so mimid does not claim conformance to §4.1.
+//!   With BasicCredential, a provider can still claim any identity for
+//!   its own users.
 //! - Peer providers are found through the configured peer map, not DNS.
 //! - The listener speaks plain HTTP unless `[tls]` is configured, when it
 //!   serves HTTPS and asks for client certificates ([`tls`]).

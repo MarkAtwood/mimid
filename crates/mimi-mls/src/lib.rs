@@ -27,13 +27,19 @@
 //!
 //! - BasicCredential (decision mimid-1wgh.16), the `did_webvh`
 //!   credential of draft-atwood-mls-didwebvh-credential-01 and the `x509`
-//!   credential of RFC 9420 §5.3 ([`x509`]) are supported.
-//!   With BasicCredential nothing binds the identity to the signature key,
-//!   so a malicious or impersonated provider can substitute keys
-//!   undetected. With `did_webvh` it cannot authorize a key without one of
-//!   the user's update keys; the draft's own gaps (first contact, custody,
-//!   stale logs) remain. With `x509` it cannot without the CA, but nothing
-//!   is revoked (decision mimid-1wgh.188), and another member's chain that
+//!   credential of RFC 9420 §5.3 ([`x509`]) are supported. These are MLS
+//!   credentials: this crate authenticates no provider transport. In the
+//!   `mimid` binary, `mimid-server`'s `provider_auth` does that with RFC
+//!   9421 request signatures (keys configured per peer or published in
+//!   DNS), DANE client certificates checked against DNSSEC-secure TLSA
+//!   records, or PKIX client certificates validated to configured
+//!   anchors. That does not bind a BasicCredential identity to its MLS
+//!   signature key: a malicious provider can still claim any identity
+//!   for its own users, and substitute their MLS signature keys. With
+//!   `did_webvh` it cannot authorize a key without one of the user's
+//!   update keys; the draft's own gaps (first contact, custody, stale
+//!   logs) remain. With `x509` it cannot without the CA, but nothing is
+//!   revoked (decision mimid-1wgh.188), and another member's chain that
 //!   does not validate is only reported (decision mimid-1wgh.190).
 //! - `x509` (see [`x509`]): an identity lists it only with a
 //!   [`x509::TrustStore`] ([`Identity::support_x509`]). The member's user
