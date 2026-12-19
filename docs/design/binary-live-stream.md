@@ -730,16 +730,20 @@ ended or the request timed out, may send it again on a new connection.
 - The other requests are safe to repeat, or fail visibly
   (`alreadyExists`, `notFound`) when repeated.
 
-mimid's agent times out a request, and the hello, after 30 seconds; a
-`Subscribe` after 30 seconds with no `Deliver`, since its `Ack` comes
-only after the whole replay (Section 6.2). It drops a late `Ack` or
-`Error` of a request whose frame it had written by the timeout without
-closing the connection, and still takes a late `Subscribe` `Ack`'s
-position after the replay it covers (bead mimid-hehk.138). A request
-whose frame the writer had not written by the timeout ends the
-connection instead: the write is stuck, and keeping the connection
-would fail one request after another until the write's own deadline
-(bead mimid-hehk.147).
+mimid's agent times out an ordinary request, and the hello, after 30
+seconds. An `Upload` gets 30 seconds plus one second per whole 64 KiB of
+its request frame, so one under 64 KiB keeps the 30 seconds. A
+`FetchAsset` gets the same for the largest answer frame, because its
+request names no size for the answer. At `maxMessageBytes` either
+deadline is 287 seconds (bead mimid-hehk.287). A `Subscribe` times out
+after 30 seconds with no `Deliver`, since its `Ack` comes only after the
+whole replay (Section 6.2). It drops a late `Ack` or `Error` of a
+request whose frame it had written by the timeout without closing the
+connection, and still takes a late `Subscribe` `Ack`'s position after
+the replay it covers (bead mimid-hehk.138). A request whose frame the
+writer had not written by the timeout ends the connection instead: the
+write is stuck, and keeping the connection would fail one request after
+another until the write's own deadline (bead mimid-hehk.147).
 
 ## 6. Receiving Messages
 
@@ -2184,7 +2188,8 @@ frame of up to `maxMessageBytes` is closed too: at mimid's 120 seconds,
 one below about 140 kB/s for the largest frame. mimid's agent bounds
 its writes the same way, by the idle tolerance of the pair the provider
 stated, or by the pair it offered when the provider stated none; a
-caller waits at most 30 seconds for room in the writer's queue, and its
+caller waits at most its request's deadline for room in the writer's
+queue (30 seconds, or the transfer deadline of Section 5.7), and its
 request timeout ends the connection if its frame was never written
 (bead mimid-hehk.147).
 
@@ -2760,8 +2765,8 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Outstanding requests | 16 per connection | decision mimid-1wgh.78 |
 | Connections per account (Section 4.6) | 2 per client bound to the account's user, plus 2 (`ACCOUNT_CONNECTION_SLACK`: a device not yet bound), counted at each hello; past it the oldest is closed with `rateLimited` and a `retryAfter` drawn from `[retry_after_s, 2 × retry_after_s)` of `[admission]`. An account's requests waiting for its places are capped at that number × 16 (the outstanding requests per connection) unless `[admission] account_waiting` sets a number | bead mimid-hehk.299 (Mark, 2026-12-12: option B) |
 | Hello deadline | 10 s | decision mimid-1wgh.73 |
-| Client request timeout | 30 s (mimid's agent); for `Subscribe`, 30 s with no `Deliver` (Section 6.2); a late answer to a request whose frame was written by then is dropped, the connection kept; one whose frame was not written ends the connection | beads mimid-hehk.138, mimid-hehk.147 |
-| Bound on one agent write | the idle tolerance of the provider's keepalive pair, or the 120 s of the pair the agent offered when the provider stated none; a write that does not finish in it ends the connection; a caller waits at most 30 s for room in the writer's queue (mimid's agent) | bead mimid-hehk.147 |
+| Client request timeout | 30 s for an ordinary request and the hello (mimid's agent); an `Upload` gets 30 s plus one second per whole 64 KiB of its request frame, so one under 64 KiB keeps 30 s; a `FetchAsset` gets the same for the largest answer frame, because its request names no size; at `maxMessageBytes` either is 287 s (bead mimid-hehk.287); for `Subscribe`, 30 s with no `Deliver` (Section 6.2); a late answer to a request whose frame was written by then is dropped, the connection kept; one whose frame was not written ends the connection | beads mimid-hehk.138, mimid-hehk.147, mimid-hehk.287 |
+| Bound on one agent write | the idle tolerance of the provider's keepalive pair, or the 120 s of the pair the agent offered when the provider stated none; a write that does not finish in it ends the connection; a caller waits at most its request's deadline for room in the writer's queue (30 s, or the transfer deadline) (mimid's agent) | bead mimid-hehk.147 |
 | Idle period of the agent's connection for attachments | 30 s (mimid's agent; Section 4.6) | decision mimid-1wgh.184 |
 | Reopening the agent's connection for attachments after a failed open | after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s with each failed open in a row; transfers meanwhile fail without opening (mimid's agent) | bead mimid-1wgh.177.1.40.8 |
 | Reopening the agent's connection after it was lost | a sync woken after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s (`RETRY_MIN`, `RETRY_MAX`) while no connection is open, back to 1 s after losing a connection the provider spoke on after its hello; a request in between opens one at once, except during the `rateLimited` wait in the next row (mimid's agent) | bead mimid-1wgh.177.1.13 |

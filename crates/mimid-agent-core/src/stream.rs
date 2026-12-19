@@ -7,7 +7,9 @@
 //! - One connection for everything but attachments, opened at
 //!   [`Stream::open`] and again on the next call after it failed.
 //!   Requests share it; each waits for its `Ack` or `Error` (decision
-//!   mimid-1wgh.74) for at most [`TIMEOUT`], a `Subscribe` for as long
+//!   mimid-1wgh.74) for at most [`TIMEOUT`], except an `Upload` or a
+//!   `FetchAsset`, which can have a size-aware transfer deadline
+//!   ([`request_timeout`]), and a `Subscribe`, which waits for as long
 //!   as its replay keeps arriving, until [`TIMEOUT`] passes with no
 //!   `Deliver`: the provider answers it only after the whole replay. A
 //!   late `Ack` or `Error` of a request that timed out is dropped and
@@ -100,6 +102,12 @@
 //! - A `Subscribe` whose provider keeps sending `Deliver`s is waited for
 //!   without limit; only the keepalive and the gap between `Deliver`s
 //!   bound it.
+//! - An `Upload` is given time for its frame, and a `FetchAsset` for
+//!   the largest answer frame, at [`TRANSFER_FLOOR_RATE`], on top of
+//!   [`TIMEOUT`]. A slower link still times out. A `FetchAsset` cannot
+//!   know its answer's size before it arrives, so every `FetchAsset`
+//!   gets the deadline of the largest frame, even one whose answer is
+//!   small (bead mimid-hehk.287).
 //! - A write is bounded as a whole frame, not by its progress: a
 //!   provider whose link takes longer than the idle tolerance to carry
 //!   one frame of up to [`MAX_MESSAGE_BYTES`] is treated as gone. At the
@@ -128,9 +136,44 @@ use crate::backoff::Backoff;
 use crate::provider::Fetched;
 use crate::uri::normalized_uri;
 
-/// How long one request, or the hello, may take; for a `Subscribe`, how
-/// long its replay may go without a `Deliver` (bead mimid-hehk.138).
+/// How long one ordinary request, or the hello, may take; for a
+/// `Subscribe`, how long its replay may go without a `Deliver` (bead
+/// mimid-hehk.138). An `Upload` or `FetchAsset` can have a longer,
+/// size-aware deadline ([`request_timeout`]).
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The slowest rate, in octets per second, a bulk transfer is given time
+/// for: its deadline is [`TIMEOUT`] plus its frame length at this rate.
+/// INVENTED, NOT FROM SPEC (bead mimid-hehk.287): slow enough for a large
+/// attachment on a slow link, while a stalled transfer still ends.
+const TRANSFER_FLOOR_RATE: u64 = 64 * 1024;
+
+/// The longest [`request_timeout`]: time for a frame of
+/// [`MAX_MESSAGE_BYTES`] at [`TRANSFER_FLOOR_RATE`], on top of
+/// [`TIMEOUT`]. A frame larger than the protocol's limit is not given
+/// longer, so the deadline arithmetic cannot overflow.
+const MAX_TRANSFER_TIMEOUT: Duration =
+    Duration::from_secs(TIMEOUT.as_secs() + MAX_MESSAGE_BYTES as u64 / TRANSFER_FLOOR_RATE);
+
+/// How long a request of `kind` may take when its request frame is
+/// `frame_len` octets.
+///
+/// An `Upload` uses its actual frame's length. A `FetchAsset` uses the
+/// largest answer frame, [`MAX_MESSAGE_BYTES`], because the request
+/// carries no size for the answer; its deadline is therefore
+/// [`MAX_TRANSFER_TIMEOUT`]. Every other request keeps [`TIMEOUT`], and
+/// a `Subscribe`'s replay extends that as it arrives (bead
+/// mimid-hehk.138).
+fn request_timeout(kind: OpKind, frame_len: usize) -> Duration {
+    match kind {
+        OpKind::Upload => {
+            let frame_len = u64::try_from(frame_len.min(MAX_MESSAGE_BYTES)).unwrap_or(u64::MAX);
+            TIMEOUT.saturating_add(Duration::from_secs(frame_len / TRANSFER_FLOOR_RATE))
+        }
+        OpKind::FetchAsset => MAX_TRANSFER_TIMEOUT,
+        _ => TIMEOUT,
+    }
+}
 
 /// Frames queued for the writer.
 const OUT_BUFFER: usize = 64;
@@ -631,14 +674,16 @@ impl Connection {
         let _ = reader.await;
     }
 
-    /// Sends `op` and waits for its answer, for at most [`TIMEOUT`]; a
-    /// `Subscribe` waits on while its replay arrives, until [`TIMEOUT`]
-    /// passes with no `Deliver`, the provider sending nothing else
-    /// before the replay's `Ack` (bead mimid-hehk.138). A request that
-    /// times out is remembered, so its late answer is dropped. Waiting
-    /// for room in the writer's queue is part of that timeout; a request
-    /// whose frame was not written by then ends the connection, while
-    /// one that was written keeps it (bead mimid-hehk.147).
+    /// Sends `op` and waits for its answer, for at most [`TIMEOUT`], or
+    /// for an `Upload` or `FetchAsset` for its size-aware
+    /// [`request_timeout`]; a `Subscribe` waits on while its replay
+    /// arrives, until [`TIMEOUT`] passes with no `Deliver`, the provider
+    /// sending nothing else before the replay's `Ack` (bead
+    /// mimid-hehk.138). A request that times out is remembered, so its
+    /// late answer is dropped. Waiting for room in the writer's queue is
+    /// part of that timeout; a request whose frame was not written by
+    /// then ends the connection, while one that was written keeps it
+    /// (bead mimid-hehk.147).
     async fn call(&self, what: &str, op: Op) -> Result<Answer, AgentError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let kind = op.kind();
@@ -659,7 +704,7 @@ impl Connection {
             extra: Vec::new(),
         })
         .encode();
-        let mut deadline = tokio::time::Instant::now() + TIMEOUT;
+        let mut deadline = tokio::time::Instant::now() + request_timeout(kind, frame.len());
         let written = Arc::new(AtomicBool::new(false));
         let queued = tokio::time::timeout_at(
             deadline,
@@ -3234,6 +3279,107 @@ pub(crate) mod tests {
             after: None,
             from_now: None,
         }
+    }
+
+    /// An `Upload` of the largest attachment, one frame of about 16 MiB, is
+    /// not held to the 30 s deadline of an ordinary request (bead
+    /// mimid-hehk.287). The clock is advanced, never slept through.
+    #[tokio::test(start_paused = true)]
+    async fn a_maximum_size_upload_gets_more_than_the_base_timeout() {
+        let (connection, mut sent) = bare_connection();
+        let call = spawn_call(
+            &connection,
+            Op::Upload {
+                data: vec![0; crate::provider::MAX_ASSET_LEN],
+                media_type: None,
+            },
+        );
+        let _request = sent_request(&mut sent).await;
+        tokio::time::advance(TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !call.is_finished(),
+            "a maximum-size Upload timed out at the ordinary request deadline"
+        );
+        call.abort();
+    }
+
+    /// A `FetchAsset` answer can carry the largest attachment, so its wait
+    /// is not held to the ordinary request deadline either (bead
+    /// mimid-hehk.287).
+    #[tokio::test(start_paused = true)]
+    async fn a_maximum_size_fetch_gets_more_than_the_base_timeout() {
+        let (connection, mut sent) = bare_connection();
+        let call = spawn_call(
+            &connection,
+            Op::FetchAsset {
+                room: "mimi://a.example/r/x".to_owned(),
+                url: "https://a.example/assets/large".to_owned(),
+            },
+        );
+        let _request = sent_request(&mut sent).await;
+        tokio::time::advance(TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !call.is_finished(),
+            "a FetchAsset timed out at the ordinary request deadline"
+        );
+        call.abort();
+    }
+
+    /// The size-aware deadline is for bulk transfers only: an ordinary
+    /// request still times out at [`TIMEOUT`] (bead mimid-hehk.287).
+    #[tokio::test(start_paused = true)]
+    async fn an_ordinary_request_keeps_the_base_timeout() {
+        let (connection, mut sent) = bare_connection();
+        let start = tokio::time::Instant::now();
+        let call = spawn_call(&connection, Op::ListChats);
+        let _request = sent_request(&mut sent).await;
+        tokio::time::advance(TIMEOUT - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished(), "an ordinary request timed out early");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let error = call
+            .await
+            .expect("the call task panicked")
+            .expect_err("an unanswered ordinary request was not timed out");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert_eq!(start.elapsed(), TIMEOUT);
+    }
+
+    /// [`request_timeout`] adds one second per whole
+    /// [`TRANSFER_FLOOR_RATE`] octets, leaves every ordinary request at
+    /// [`TIMEOUT`], and caps a frame at the protocol's largest so an
+    /// oversized length cannot overflow the deadline (bead
+    /// mimid-hehk.287).
+    #[test]
+    fn a_transfer_deadline_is_size_aware_and_bounded() {
+        let rate = TRANSFER_FLOOR_RATE as usize;
+        assert_eq!(request_timeout(OpKind::ListChats, usize::MAX), TIMEOUT);
+        assert_eq!(request_timeout(OpKind::Upload, 0), TIMEOUT);
+        assert_eq!(request_timeout(OpKind::Upload, rate - 1), TIMEOUT);
+        assert_eq!(
+            request_timeout(OpKind::Upload, rate),
+            TIMEOUT + Duration::from_secs(1)
+        );
+        assert_eq!(
+            request_timeout(OpKind::Upload, MAX_MESSAGE_BYTES),
+            MAX_TRANSFER_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout(OpKind::Upload, usize::MAX),
+            MAX_TRANSFER_TIMEOUT,
+            "an oversized frame gets no longer than the protocol's largest"
+        );
+        assert_eq!(
+            request_timeout(OpKind::FetchAsset, 0),
+            MAX_TRANSFER_TIMEOUT,
+            "a FetchAsset answer's size is unknown until it arrives"
+        );
+        assert_eq!(
+            MAX_TRANSFER_TIMEOUT,
+            TIMEOUT + Duration::from_secs(MAX_MESSAGE_BYTES as u64 / TRANSFER_FLOOR_RATE)
+        );
     }
 
     fn deliver_message(n: u32) -> ProviderMessage {
