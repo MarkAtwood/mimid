@@ -213,6 +213,90 @@ async fn what_was_forgotten_while_the_front_end_was_down_is_pruned_after_a_load(
     alice.stop().await;
 }
 
+/// A room forgotten while the front end was away must not keep its
+/// in-memory channel name after the reload: JOIN of the name finds no
+/// stale room key, so it hosts a new room under the name instead of
+/// answering nothing (bead mimid-hehk.188).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_forgotten_while_away_is_joined_again_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = with_socket(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let token = alice.token();
+    let names = dir.path().join("irc").join(DATABASE_FILE);
+    let records = Records::make(&alice.store).await;
+    let mut proxy = Proxy::start(
+        dir.path().join("proxy.sock"),
+        config.state_dir.join(flow::SOCKET_NAME),
+    );
+
+    let proxy_path = proxy.path.clone();
+    let (remote, ()) = tokio::join!(
+        Remote::start(&proxy_path, &token, &names),
+        proxy.next(Mode::Pass)
+    );
+    let before = kept(&names, &records).await;
+    all_named(&before);
+    let channel = before[2].clone().expect("the forgotten room's channel");
+    let (mut irc, _) = Irc::register(remote.addr, &token, "alice", &[]).await;
+    irc.until("the first run's JOIN of the room", |m| {
+        m.command == "JOIN" && m.params.first() == Some(&channel)
+    })
+    .await;
+
+    // The agent forgets the room while the front end is disconnected.
+    alice.stop().await;
+    irc.until("the agent-gone NOTICE", |m| {
+        m.command == "NOTICE" && m.text().starts_with(AGENT_GONE)
+    })
+    .await;
+    let again = Running::start(&config).await;
+    records.forget(&again.store).await;
+    proxy.next(Mode::Pass).await;
+    irc.until("the agent-back NOTICE", |m| {
+        m.command == "NOTICE" && m.text() == AGENT_BACK
+    })
+    .await;
+    only_the_forgotten_pruned(&kept(&names, &records).await, &before);
+
+    // A connection after the reload: the old room is not shown, and its
+    // name is free, so JOIN of it is answered with a new room's JOIN.
+    let (mut fresh, _) = Irc::register(remote.addr, &token, "alice", &[]).await;
+    let burst = fresh.sync().await;
+    assert!(
+        !burst
+            .iter()
+            .any(|m| m.command == "JOIN" && m.params.first() == Some(&channel)),
+        "{channel} is gone: {burst:#?}"
+    );
+    fresh.send(&format!("JOIN {channel}")).await;
+    let answered = fresh.sync().await;
+    fresh.unread(answered);
+    // The PONG came after the JOIN command was handled: a new room under
+    // the name proves the name was free, not a stale key.
+    assert!(
+        again
+            .store
+            .state()
+            .rooms
+            .values()
+            .any(|room| room.name.as_deref() == Some("Gone")),
+        "JOIN {channel} did not host a new room"
+    );
+    let join = fresh
+        .until("the JOIN of the new room", |m| {
+            m.command == "JOIN" && m.params.first() == Some(&channel)
+        })
+        .await;
+    assert_eq!(join.params, [channel]);
+
+    drop(fresh);
+    drop(irc);
+    remote.stop().await;
+    again.stop().await;
+}
+
 /// What the test's proxy does with one connection from the front end.
 enum Mode {
     /// Passes every byte both ways until either side closes.

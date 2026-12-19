@@ -542,6 +542,12 @@ pub struct Names {
     /// [`Names::take_nick`], beside the mapping itself, so the two
     /// cannot drift apart (decision mimid-1wgh.143).
     when: BTreeMap<String, u64>,
+    /// Person record key to the user URI it was named under, for the
+    /// people this run named from a record. `prune` uses it to find a
+    /// record forgotten while the front end was away; the nick itself
+    /// stays in `nicks` for the run, as it does on the live
+    /// [`Names::person_forgotten`] path.
+    person_keys: BTreeMap<Key, String>,
     /// Room key to channel name, for the rooms shown.
     channels: BTreeMap<Key, String>,
     /// Folded channel name to room key.
@@ -667,6 +673,7 @@ impl Names {
             kept: store,
             nicks: BTreeMap::new(),
             users: BTreeMap::new(),
+            person_keys: BTreeMap::new(),
             channels: BTreeMap::new(),
             rooms: BTreeMap::new(),
             invites: BTreeMap::new(),
@@ -861,6 +868,8 @@ impl Names {
     /// the only place a nick changes meaning, so this is the only place
     /// an entry is made.
     pub fn note_person(&mut self, person: &mut Person) {
+        self.person_keys
+            .insert(person.key.clone(), person.user.clone());
         let nick = self.nick(&person.user);
         if self.kept.nick(person).as_deref() == Some(nick.as_str()) {
             return;
@@ -1079,9 +1088,10 @@ impl Names {
     }
 
     /// The person whose record is `key` is forgotten: the store drops
-    /// their nick and its history. The nick stays theirs in memory for
-    /// the run, as every nick does.
+    /// their nick and its history, and the record key is forgotten here.
+    /// The nick stays theirs in memory for the run, as every nick does.
     pub fn person_forgotten(&mut self, key: &str) {
+        self.person_keys.remove(key);
         let kept = self.kept.forget_person(key);
         logged(kept, "forgotten person");
     }
@@ -1113,6 +1123,14 @@ impl Names {
     /// store drops what it kept for every other one, in one transaction
     /// ([`NameStore::prune`]; bead mimid-wmdj.1.12). What this run named
     /// is in `state` and stays.
+    ///
+    /// The in-memory entries go the same way, by the live path's own
+    /// methods: a room the load no longer holds is [`Names::room_forgotten`],
+    /// so JOIN of its channel name is not left looking for a room that
+    /// is not there, and a person record the load no longer holds is
+    /// [`Names::person_forgotten`], which drops its key here and its
+    /// rows in the store while its nick stays for the run (bead
+    /// mimid-hehk.188).
     pub fn prune(
         &mut self,
         state: &State,
@@ -1128,21 +1146,53 @@ impl Names {
             .chain(catalogue.iter().cloned())
             .chain(state.catalogue.uris().map(str::to_owned))
             .collect();
-        match self.kept.prune(&people, &rooms, &catalogue) {
-            Ok(pruned) if pruned.is_empty() => {}
-            Ok(pruned) => tracing::info!(
-                name: "agent_irc_names_pruned",
-                people = pruned.people,
-                rooms = pruned.rooms,
-                catalogue = pruned.catalogue,
-                "the IRC names of records forgotten while the front end was away were dropped"
-            ),
-            Err(error) => tracing::warn!(
-                name: "agent_irc_name_not_kept",
-                what = "pruning",
-                error = &error as &dyn std::error::Error,
-                "the IRC name store could not keep a name"
-            ),
+        let pruned = match self.kept.prune(&people, &rooms, &catalogue) {
+            Ok(pruned) if pruned.is_empty() => true,
+            Ok(pruned) => {
+                tracing::info!(
+                    name: "agent_irc_names_pruned",
+                    people = pruned.people,
+                    rooms = pruned.rooms,
+                    catalogue = pruned.catalogue,
+                    "the IRC names of records forgotten while the front end was away were dropped"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    name: "agent_irc_name_not_kept",
+                    what = "pruning",
+                    error = &error as &dyn std::error::Error,
+                    "the IRC name store could not keep a name"
+                );
+                false
+            }
+        };
+        // Nothing is half pruned: when the store's one transaction
+        // failed, memory keeps its entries too, and the next complete
+        // load tries again.
+        if !pruned {
+            return;
+        }
+        let gone_rooms: BTreeSet<Key> = self
+            .channels
+            .keys()
+            .cloned()
+            .chain(self.rooms.values().cloned())
+            .chain(self.held.values().filter_map(|hold| hold.left.clone()))
+            .filter(|key| !rooms.contains(key))
+            .collect();
+        for key in gone_rooms {
+            self.room_forgotten(&key);
+        }
+        let gone_people: Vec<Key> = self
+            .person_keys
+            .keys()
+            .filter(|key| !people.contains(*key))
+            .cloned()
+            .collect();
+        for key in gone_people {
+            self.person_forgotten(&key);
         }
     }
 
@@ -1905,6 +1955,75 @@ mod tests {
         assert_eq!(names.room_of("#LoBbY"), Some(&"R2".to_owned()));
         names.forget_room("R2");
         assert_eq!(names.room_of("#lobby"), None);
+    }
+
+    /// Bead mimid-hehk.188. A room forgotten while the front end was
+    /// away is gone from the next load and from `state`: `load` adds
+    /// what the load holds and `prune` drops the rest. The in-memory
+    /// channels must go with the name store's rows, or JOIN of the old
+    /// name finds a key no room has and says nothing.
+    #[test]
+    fn a_room_forgotten_while_away_is_forgotten_by_prune() {
+        let mut state = State::new(ME);
+        state.insert_room(room("R1", "mimi://a.example/r/gone", Some("Gone")));
+        state.insert_room(room("R2", "mimi://a.example/r/kept", Some("Kept")));
+        let mut names = Names::new(ME);
+        names.load(&mut state);
+        assert_eq!(names.channel("R1"), Some("#Gone"));
+        assert_eq!(names.room_of("#Gone"), Some(&"R1".to_owned()));
+
+        // The front end was disconnected; the agent forgot R1, and the
+        // next complete load holds only R2.
+        let mut reloaded = State::new(ME);
+        reloaded.insert_room(room("R2", "mimi://a.example/r/kept", Some("Kept")));
+        names.load(&mut reloaded);
+        let people = BTreeSet::new();
+        let rooms: BTreeSet<Key> = reloaded.rooms.keys().cloned().collect();
+        names.prune(&reloaded, &people, &rooms, &BTreeSet::new());
+
+        assert_eq!(names.channel("R1"), None);
+        assert_eq!(names.room_of("#Gone"), None);
+        assert_eq!(names.channel("R2"), Some("#Kept"));
+        assert_eq!(names.room_of("#Kept"), Some(&"R2".to_owned()));
+        // The name is free again: a new room takes it at once, as after
+        // the live `RoomForgotten` path.
+        let mut hosted = room("R3", "mimi://a.example/r/new", Some("Gone"));
+        names.note_room_as(&mut hosted, None);
+        assert_eq!(names.channel("R3"), Some("#Gone"));
+        assert_eq!(names.room_of("#Gone"), Some(&"R3".to_owned()));
+    }
+
+    /// Bead mimid-hehk.188: a person record forgotten while the front
+    /// end was away is forgotten by `prune` too, by the live path's own
+    /// method. The nick stays in memory for the run, as it does when the
+    /// change arrives live.
+    #[test]
+    fn a_person_forgotten_while_away_is_forgotten_by_prune() {
+        const CAROL: &str = "mimi://b.example/u/carol";
+        let carol: Person = serde_json::from_value(json!({
+            "key": "P1", "user": CAROL, "firstSeen": 0,
+            "ext": {"irc": {"nick": "carol-kept"}},
+        }))
+        .unwrap();
+        let mut state = State::new(ME);
+        state.insert_person(carol);
+        let mut names = Names::new(ME);
+        names.load(&mut state);
+        assert_eq!(names.nick(CAROL), "carol-kept");
+        assert!(names.person_keys.contains_key("P1"));
+
+        let mut reloaded = State::new(ME);
+        names.load(&mut reloaded);
+        names.prune(
+            &reloaded,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+
+        assert!(!names.person_keys.contains_key("P1"));
+        assert_eq!(names.nick(CAROL), "carol-kept");
+        assert_eq!(names.user_of("carol-kept"), Some(CAROL));
     }
 
     fn invite(number: u64, uri: Option<&str>, name: Option<&str>) -> Invite {
