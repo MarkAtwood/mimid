@@ -1,0 +1,22 @@
+name: Advisories
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly, so a newly published advisory is noticed without a push.
+    # Mondays at 06:23 UTC, off the hour to avoid the runner rush.
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny check advisories

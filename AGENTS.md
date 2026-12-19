@@ -239,6 +239,7 @@ Run everything before proposing a commit:
 ```bash
 cargo fmt --all --check
 typos
+cargo deny check advisories
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo hack check --workspace --feature-powerset --depth 2 --no-dev-deps
 RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc --workspace --no-deps --all-features

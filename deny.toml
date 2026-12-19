@@ -1,0 +1,90 @@
+# cargo-deny configuration for the advisory check in
+# .github/workflows/advisories.yml (bead mimid-hehk.87).
+#
+# Every exception below was checked against `cargo tree --workspace
+# --all-features` and Cargo.lock on 2026-12-19 with the live RustSec advisory
+# database. An ignore is not a claim that the advisory is wrong: each reason
+# says whether the affected code is reachable in mimid and why the exception
+# is still open.
+#
+# RUSTSEC-2023-0071 (the Marvin timing attack in rsa) is deliberately NOT
+# ignored. rsa is not in this dependency graph: `cargo tree -i rsa` and
+# `cargo tree -i pkix-path` both fail, and Cargo.lock has no rsa package.
+# pkix-path, which used rsa 0.9.10, was replaced by rustls-webpki with ring
+# in commit 8f554fe6 (2026-12-16). The advisory predates the bead's memory
+# of it. If rsa is ever reintroduced, this check must fail and the advisory
+# be evaluated then, not silenced here.
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = [
+    # Not applicable: rustls-platform-verifier 0.7.1 depends on
+    # webpki-root-certs only for `target_arch = "wasm32"`, where it supplies
+    # the root store. The package is in Cargo.lock because Cargo records
+    # every target's dependencies, but mimid builds no wasm target, so the
+    # crate is never compiled.
+    {
+        id = "RUSTSEC-2026-0383",
+        reason = "not compiled: webpki-root-certs is a wasm32-only dependency of rustls-platform-verifier; mimid builds no wasm target",
+    },
+
+    # Applies: elliptic-curve 0.13.8 (p256/k256/p384/ecdsa, reached through
+    # openmls_rust_crypto and hpke-rs-rust-crypto) does secret-scalar
+    # arithmetic with crypto-bigint 0.5.5. No compatible fix exists:
+    # elliptic-curve 0.13.8 requires crypto-bigint ^0.5 and the fixed
+    # release is 0.7.9. Revisit when the pinned OpenMLS/elliptic-curve
+    # stack moves.
+    {
+        id = "RUSTSEC-2026-0387",
+        reason = "applies to secret-key EC arithmetic in the OpenMLS/HPKE stack; no compatible fix (elliptic-curve 0.13.8 requires crypto-bigint ^0.5, the fix is in 0.7.9)",
+    },
+
+    # The bundled SQLite is compiled (rusqlite and sqlx-sqlite both enable
+    # libsqlite3-sys/bundled), but the CVE needs a less-trusted local party
+    # to supply a database and its -wal sibling with different page sizes.
+    # mimid only opens databases it creates itself (0600; the agent's state
+    # directory is 0700, and the hub refuses a world-accessible database by
+    # default), so no such pair is opened. No compatible fix: rusqlite 0.37
+    # requires libsqlite3-sys ^0.35 and sqlx 0.9 requires <0.38; the fixed
+    # bundled SQLite is in libsqlite3-sys 0.39.
+    {
+        id = "RUSTSEC-2026-0459",
+        reason = "bundled SQLite is compiled, but mimid opens only its own 0600 databases, never a less-trusted party's database+WAL pair as the CVE requires; fixed libsqlite3-sys 0.39 is outside rusqlite 0.37 (^0.35) and sqlx 0.9 (<0.38)",
+    },
+
+    # Not applicable: the unsound API is rustix::fs::{getxattr,
+    # lgetxattr, fgetxattr, listxattr, llistxattr, flistxattr}. The
+    # workspace uses rustix only for inotify, statvfs, socket options and
+    # getrlimit, and no call to an xattr function exists in the tree. The
+    # fix is 1.1.6; the workspace pins 1.1.5 exactly.
+    {
+        id = "RUSTSEC-2026-0486",
+        reason = "not reachable: the unsound rustix xattr API is never called; mimid uses rustix only for inotify, statvfs, socket options and getrlimit (fix is 1.1.6, pins are =1.1.5)",
+    },
+
+    # Applies: a JMAP client can register a push endpoint of any scheme
+    # (mimid-agent-jmap/src/push.rs checks only its length, 2048 bytes),
+    # and push_deliver.rs calls Url::origin() on it, so a nested blob: URL
+    # reaches the recursion the advisory describes. The IRC front end
+    # rejects non-https/loopback endpoints, but the JMAP path does not.
+    # url 2.5.9 fixes it and is semver-compatible; the dependency bump is
+    # outside this CI-only change.
+    {
+        id = "RUSTSEC-2026-0592",
+        reason = "applies to JMAP push: a client-supplied endpoint reaches Url::origin() in push_deliver.rs (only its 2048-byte length is checked); fixed in url 2.5.9, bump pending",
+    },
+
+    # Not applicable to the builds CI makes: the bug is only in the AVX-512
+    # backend. v4.1.3 enables it only on nightly; v5.0.0 needs an explicit
+    # curve25519_dalek_backend="avx512" cfg, target_feature=+avx512ifma,
+    # +avx512vl, or -C target-cpu=native on AVX-512 hardware. CI builds stable
+    # with RUSTFLAGS=-D warnings only, so a non-AVX-512 backend is used.
+    # Do not build with -C target-cpu=native on AVX-512 until
+    # curve25519-dalek >=5.1.0; the 4.1.3 line has no fixed release.
+    {
+        id = "RUSTSEC-2026-0620",
+        reason = "not reachable in CI/default builds: the AVX-512 backend is unused (nightly-only for 4.1.3; needs explicit target-feature or target-cpu=native for 5.0.0); do not use target-cpu=native on AVX-512 until curve25519-dalek >=5.1.0",
+    },
+]
