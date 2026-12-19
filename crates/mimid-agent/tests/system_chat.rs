@@ -1055,14 +1055,16 @@ async fn real_time_calls_work_in_the_system_chat_except_for_the_media_secret() {
     alice.stop().await;
 }
 
-/// Bead mimid-hehk.254: `push` lists the user's push subscriptions,
-/// every front end's, numbered oldest first, and `push drop <n>` drops
-/// one, the same over IRC's `*mimid` and in the system Chat (one parser,
-/// one handler: decision mimid-1wgh.220). Shown is the front end, the
+/// Beads mimid-hehk.254 and mimid-hehk.326: `push` lists the user's
+/// push subscriptions, every front end's, oldest first, each with its
+/// short stable id, and `push drop <id>` drops the one its id names, the
+/// same over IRC's `*mimid` and in the system Chat (one parser, one
+/// handler: decision mimid-1wgh.220). Shown is the front end, the
 /// credential that registered it, when, and the push service's host;
 /// never the endpoint's path, its userinfo or the keys, and a host's
-/// bidi and zero-width characters are escaped. Numbers out of range or
-/// not numbers are refused and drop nothing.
+/// bidi and zero-width characters are escaped. Malformed ids, an id
+/// that names nothing, and an ambiguous one are refused and drop
+/// nothing.
 ///
 /// The rows are registered in the daemon's own handle, as the front ends
 /// register them; their times are fixed, so the order and the dates are
@@ -1071,6 +1073,7 @@ async fn real_time_calls_work_in_the_system_chat_except_for_the_media_secret() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_lists_and_drops_subscriptions_on_irc_and_in_the_system_chat() {
     use mimid_agent_store::push::Subscription;
+    use mimid_agent_store::service::push::{self, short_id};
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
     let alice = Running::start(&with_irc(dir.path(), &server)).await;
@@ -1099,10 +1102,21 @@ async fn push_lists_and_drops_subscriptions_on_irc_and_in_the_system_chat() {
         row.created_at = at;
         pushes.register(&row).await.unwrap();
     }
-    let first = "1  irc  phone  made 1970-01-01T00:00:01Z  push service \"push.example:8443\"";
-    let second = "2  jmap  laptop  made 1970-01-01T00:00:02Z  push service \
-                  \"\\u{202e}moc.evil\\u{200b}.example\"";
-    let third = "3  test  old (revoked)  made 1970-01-01T00:00:03Z  push service \"old.example\"";
+    let (first_id, second_id, third_id) = (
+        short_id("https://push.example:8443/cap-irc"),
+        short_id("https://u:pw@\u{202e}moc.evil\u{200b}.example/cap-jmap"),
+        short_id("https://old.example/cap-old"),
+    );
+    let first = format!(
+        "{first_id}  irc  phone  made 1970-01-01T00:00:01Z  push service \"push.example:8443\""
+    );
+    let second = format!(
+        "{second_id}  jmap  laptop  made 1970-01-01T00:00:02Z  push service \
+         \"\\u{{202e}}moc.evil\\u{{200b}}.example\""
+    );
+    let third = format!(
+        "{third_id}  test  old (revoked)  made 1970-01-01T00:00:03Z  push service \"old.example\""
+    );
     let no_secret = |text: &str| {
         for secret in ["cap-", "secret-auth", "u:pw", "\u{202e}", "\u{200b}"] {
             assert!(!text.contains(secret), "{secret:?} in {text}");
@@ -1114,50 +1128,47 @@ async fn push_lists_and_drops_subscriptions_on_irc_and_in_the_system_chat() {
     let (mut irc, _) = Irc::register(alice.irc.unwrap(), token.trim(), "irc", &CAPS).await;
     irc.send("PRIVMSG *mimid :push").await;
     let listed = service_texts(&irc.sync().await);
-    assert_eq!(listed, [first, second, third]);
+    assert_eq!(listed, [first.clone(), second.clone(), third.clone()]);
     no_secret(&listed.join("\n"));
-    for bad in ["0", "4", "-1", "x", "99999999999999999999999999", "1 2"] {
+    for bad in ["0", "4", "-1", "x", "1 2", "gggggggg"] {
         irc.send(&format!("PRIVMSG *mimid :push drop {bad}")).await;
         let said = service_texts(&irc.sync().await);
-        assert_eq!(said.len(), 1, "{bad}: {said:?}");
-        assert!(
-            said[0].starts_with("there is no push subscription ")
-                || said[0] == mimid_agent_store::service::push::PUSH_USAGE,
-            "{bad}: {said:?}"
-        );
+        assert_eq!(said, [push::PUSH_USAGE], "{bad}: {said:?}");
     }
+    let missing = push::full_id("https://absent.example/cap");
+    irc.send(&format!("PRIVMSG *mimid :push drop {missing}"))
+        .await;
+    assert_eq!(
+        service_texts(&irc.sync().await),
+        [format!("there is no push subscription {missing}")]
+    );
     assert_eq!(pushes.list_all().unwrap().len(), 3, "nothing dropped");
-    irc.send("PRIVMSG *mimid :push drop 1").await;
+    irc.send(&format!("PRIVMSG *mimid :push drop {first_id}"))
+        .await;
     assert_eq!(
         service_texts(&irc.sync().await),
         [format!("dropped {first}")]
     );
-    // Renumbered: what was 2 is 1 now.
-    let renumbered = [
-        second.replacen("2  ", "1  ", 1),
-        third.replacen("3  ", "2  ", 1),
-    ];
+    // No renumbering: the two left keep the ids they had.
+    let remaining = [second.clone(), third.clone()];
     irc.send("PRIVMSG *mimid :push").await;
-    assert_eq!(service_texts(&irc.sync().await), renumbered);
+    assert_eq!(service_texts(&irc.sync().await), remaining);
 
-    // The system Chat: the same listing and a drop. Its notices are
-    // shown on IRC too, so IRC is asked nothing after this.
+    // The system Chat: the same ids and a drop. Its notices are shown on
+    // IRC too, so IRC is asked nothing after this.
     alice.store.tell_reachability(false).await;
     let client = alice.client().await;
     let chat = alice.store.system_chat().unwrap().key;
     command(&client, &chat, "push").await;
-    command(&client, &chat, "push drop 1").await;
+    command(&client, &chat, &format!("push drop {second_id}")).await;
     let bodies: Vec<String> = client
         .messages(&chat)
         .await
         .iter()
         .filter_map(|m| m["body"].as_str().map(str::to_owned))
         .collect();
-    assert!(bodies.contains(&renumbered.join("\n")), "{bodies:#?}");
-    assert!(
-        bodies.contains(&format!("dropped {}", renumbered[0])),
-        "{bodies:#?}"
-    );
+    assert!(bodies.contains(&remaining.join("\n")), "{bodies:#?}");
+    assert!(bodies.contains(&format!("dropped {second}")), "{bodies:#?}");
     no_secret(&bodies.join("\n"));
     let left: Vec<String> = pushes
         .list_all()

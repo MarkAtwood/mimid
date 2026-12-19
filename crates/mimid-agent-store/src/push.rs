@@ -48,7 +48,7 @@
 //!   a JMAP subscription) its RFC 8620 §7.2 `expires` has passed and the
 //!   delivery loop next reads it. A device that is lost goes on getting
 //!   pushes until one of those, or the user drops it with the service's
-//!   `push drop <n>` ([`crate::service::push`]).
+//!   `push drop <id>` ([`crate::service::push`]).
 //! - A revoked credential's subscriptions are dropped when a front end
 //!   next reads its subscriptions through
 //!   [`PushSubscriptions::list_active`] (at its start, on a change of the

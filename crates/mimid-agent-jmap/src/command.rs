@@ -139,7 +139,7 @@ struct SystemChat {
     store: Arc<Store>,
     credentials: Option<Arc<Credentials>>,
     /// The user's push subscriptions, every front end's, for `push` and
-    /// `push drop` (bead mimid-hehk.254).
+    /// `push drop` (beads mimid-hehk.254, mimid-hehk.326).
     push: Option<Arc<PushSubscriptions>>,
     memory: Arc<Mutex<CatalogueMemory>>,
     lines: Vec<String>,

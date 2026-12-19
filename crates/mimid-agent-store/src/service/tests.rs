@@ -1300,19 +1300,29 @@ fn verbs_is_every_command_word_parse_takes() {
     assert_eq!(parse("stats", &IRC), Command::Unknown("stats".to_owned()));
 }
 
-/// `push` and `push drop <n>` (bead mimid-hehk.254), with hostile
-/// numbers: a sign, a word, a number past `usize`, a second number, a
-/// non-ASCII digit. Out of range is the handler's (`push::drop_numbered`).
+/// `push` and `push drop <id>` (beads mimid-hehk.254,
+/// mimid-hehk.326), with hostile ids: a sign, a word, a second word, a
+/// non-ASCII digit, a zero-width character, and an id shorter than
+/// `push` prints or longer than a full one. Resolution is the handler's
+/// (`push::drop_id`).
 #[test]
 fn push_parses() {
+    let full = "a".repeat(push::FULL_ID_HEX);
+    let too_long = format!("push drop {}", "a".repeat(push::FULL_ID_HEX + 1));
     for dialect in [&IRC, &SOCKET_DIALECT] {
         assert_eq!(parse("push", dialect), Command::Push);
         assert_eq!(parse("PUSH list", dialect), Command::Push);
-        assert_eq!(parse("push drop 2", dialect), Command::PushDrop(2));
-        assert_eq!(parse("push DROP 0", dialect), Command::PushDrop(0));
         assert_eq!(
-            parse(&format!("push drop {}", usize::MAX), dialect),
-            Command::PushDrop(usize::MAX)
+            parse("push drop deadbeef", dialect),
+            Command::PushDrop("deadbeef")
+        );
+        assert_eq!(
+            parse("push DROP DEADBEEF", dialect),
+            Command::PushDrop("DEADBEEF")
+        );
+        assert_eq!(
+            parse(&format!("push drop {full}"), dialect),
+            Command::PushDrop(full.as_str())
         );
         for bad in [
             "push drop",
@@ -1320,10 +1330,14 @@ fn push_parses() {
             "push drop +1",
             "push drop x",
             "push drop 1x",
+            "push drop 1",
             "push drop 1 2",
-            "push drop 99999999999999999999999999",
+            "push drop 99999999999999999999999999 1",
             "push drop \u{0661}",
             "push drop 1\u{200b}",
+            "push drop deadbee",
+            "push drop gggggggg",
+            "push drop deadbeef deadbeef",
             "push list 1",
             "push frob",
         ] {
@@ -1333,6 +1347,10 @@ fn push_parses() {
                 "{bad:?}"
             );
         }
+        assert_eq!(
+            parse(&too_long, dialect),
+            Command::Usage(push::PUSH_USAGE.to_owned())
+        );
     }
 }
 

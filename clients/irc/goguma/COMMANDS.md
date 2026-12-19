@@ -40,7 +40,7 @@ Common MIMI service verbs only. Send one as `/quote MIMID <usage>` or
 | `lookup` | `lookup <room> [again]` | Ask a room's hub what the room is now. |
 | `msgid` | `msgid <id>` | Resolve a shown msgid or message ID to its message details. |
 | `plug` | `plug <room>` | Bring this device back into a room it unplugged. |
-| `push` | `push` | List Web Push subscriptions or drop one by number. |
+| `push` | `push` | List Web Push subscriptions or drop one by its short id. |
 | `remove` | `remove #channel <nick> [<reason>]` | Take someone off a room's participant list and remove their devices. |
 | `report` | `report #channel <msgid>... [<reason>]` | Report messages to a room's hub as abusive. |
 | `resync` | `resync <room>` | Rejoin an out-of-sync room or one behind a gap. |

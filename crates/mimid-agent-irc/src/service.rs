@@ -75,10 +75,11 @@
 //!   `echo-message`. Users in the answer stay URIs (decision
 //!   mimid-1wgh.301).
 //! - Outside the agent's process `push` and `push drop` (bead
-//!   mimid-hehk.254) are answered here, from the subscriptions this
-//!   process keeps in its own file, a credential named by its number,
-//!   since this process holds no credential table; the agent's own
-//!   subscriptions, the JMAP clients', are not listed here.
+//!   mimid-hehk.254, amended by mimid-hehk.326) are answered here, from
+//!   the subscriptions this process keeps in its own file, a credential
+//!   named by its number, since this process holds no credential table;
+//!   the agent's own subscriptions, the JMAP clients', are not listed
+//!   here.
 
 use std::sync::Arc;
 
@@ -352,8 +353,8 @@ impl Session {
                 };
                 let label = |id| service::push::credential_label(None, id);
                 let lines = match command {
-                    Command::PushDrop(n) => {
-                        vec![service::push::drop_numbered(&push.subscriptions, n, label).await]
+                    Command::PushDrop(id) => {
+                        vec![service::push::drop_id(&push.subscriptions, id, label).await]
                     }
                     _ => match push.subscriptions.list_all() {
                         Ok(all) => service::push::listing(&all, label),

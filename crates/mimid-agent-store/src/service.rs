@@ -77,8 +77,8 @@
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
 //! | `users list`, `users add <name>`, ... | the operator's user management (bead mimid-9pkw; [`operator`]): the CLI's `users` commands through the daemon's roster, after one check of the user's operator flag | yes, except `users add` and `users password`, whose new password may not be stored in a system Chat notice (decision mimid-1wgh.221) |
 //! | `admin <command> ...` | the hub's loopback admin commands (bead mimid-49fe.4): [`mimid_admin::Command`]'s parser and handler through `[provider] admin`, after the same one check of the operator flag | yes, except `token`, `provider-key --private`, a key-material `dump`, and `danger sql`, whose answers are secret and may be shown only once, to the operator |
-//! | `push` | lists the user's Web Push subscriptions, numbered, oldest first: front end, the credential that registered it, when made, and the push service's host only, never the endpoint's path or keys ([`push`]; bead mimid-hehk.254) | yes |
-//! | `push drop <n>` | drops subscription `n` of that listing, naming it (`PushSubscriptions::unregister`) | yes |
+//! | `push` | lists the user's Web Push subscriptions, oldest first, each with its short stable id: front end, the credential that registered it, when made, and the push service's host only, never the endpoint's path or keys ([`push`]; beads mimid-hehk.254, mimid-hehk.326) | yes |
+//! | `push drop <id>` | drops the subscription whose full id starts with `id`, naming it (`PushSubscriptions::unregister`); an id that names none or more than one is refused, never guessed | yes |
 //! | `remove <room> <user>[,<user>...] [<reason>]` | as IRC's `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182; [`rooms`]) | yes |
 //! | `kick <room> <user>[,<user>...] [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) | yes |
 //! | `report <room> <msgid>... [<reason>]` | reports messages to the room's hub as abusive (`Store::report`) | yes |
@@ -322,10 +322,11 @@ pub const HELP: &[&str] = &[
     "                as `mimid admin <config.toml>` takes it, through",
     "                [provider] admin; the answer is its JSON, or the file a",
     "                dump wrote; a secret answer is shown once only",
-    "  push          list your Web Push subscriptions, numbered: the front end,",
-    "                the password that registered it, when, and the push",
-    "                service's host",
-    "  push drop <n>  stop pushing to subscription n; its password still works",
+    "  push          list your Web Push subscriptions, each with its short",
+    "                stable id: the front end, the password that registered",
+    "                it, when, and the push service's host",
+    "  push drop <id>  stop pushing to the subscription whose id starts with id;",
+    "                its password still works",
     "  identity <user>  show what is known of a user's identity: their",
     "                did:webvh DID, the comparison code to read with them in",
     "                person or on a call you trust, and their devices",
@@ -867,12 +868,13 @@ pub enum Command<'a> {
     /// `admin <command> ...`: one of the hub's shared admin commands
     /// (bead mimid-49fe.4), parsed by [`mimid_admin::Command::parse`].
     Admin(mimid_admin::Command),
-    /// `push`: the user's push subscriptions, numbered ([`push`]; bead
-    /// mimid-hehk.254).
+    /// `push`: the user's push subscriptions, each with its short stable
+    /// id ([`push`]; beads mimid-hehk.254, mimid-hehk.326).
     Push,
-    /// `push drop <n>`: the number as parsed, any `usize`; one out of
-    /// range is the handler's to refuse.
-    PushDrop(usize),
+    /// `push drop <id>`: the id as parsed, 8 to 64 ASCII hex digits; one
+    /// that names no subscription or more than one is the handler's to
+    /// refuse.
+    PushDrop(&'a str),
     /// `catalogue [<text>]`: the text, if any, filters the listing
     /// (docs/design/room-catalogue.md §6.1).
     Catalogue(Option<&'a str>),
@@ -1206,19 +1208,20 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         // mean something local here.
         ("admin", Some(sub)) => parse_admin(std::iter::once(sub).chain(words)),
         ("admin", None) => Command::Usage(ADMIN_USAGE.to_owned()),
-        // Bead mimid-hehk.254. `n` is digits only: a sign, a word or a
-        // number past usize is the usage line.
+        // Bead mimid-hehk.254, amended by mimid-hehk.326: `id` is 8 to
+        // 64 ASCII hex digits, either case; a sign, a shorter or longer
+        // word, or a second word is the usage line.
         ("push", None) => Command::Push,
         ("push", Some(sub)) if sub.eq_ignore_ascii_case("list") && words.next().is_none() => {
             Command::Push
         }
         ("push", Some(sub)) if sub.eq_ignore_ascii_case("drop") => {
             match (words.next(), words.next()) {
-                (Some(n), None) if n.bytes().all(|b| b.is_ascii_digit()) => {
-                    n.parse::<usize>().map_or_else(
-                        |_| Command::Usage(push::PUSH_USAGE.to_owned()),
-                        Command::PushDrop,
-                    )
+                (Some(id), None)
+                    if (push::SHORT_ID_HEX..=push::FULL_ID_HEX).contains(&id.len())
+                        && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    Command::PushDrop(id)
                 }
                 _ => Command::Usage(push::PUSH_USAGE.to_owned()),
             }
@@ -1815,7 +1818,7 @@ async fn run_inner<'a, C: Caller + Send>(
             }
         }
         Command::Push => push::list(caller),
-        Command::PushDrop(n) => push::drop(caller, n).await,
+        Command::PushDrop(id) => push::drop(caller, id).await,
         Command::Users(command) => users_command(caller, command).await,
         Command::Admin(command) => admin_command(caller, command).await,
         // docs/design/room-catalogue.md §6.1 (the `catalogue` module).

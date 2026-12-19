@@ -168,7 +168,7 @@
     {
       "name": "push",
       "usage": "push",
-      "summary": "List Web Push subscriptions or drop one by number."
+      "summary": "List Web Push subscriptions or drop one by its short id."
     },
     {
       "name": "remove",

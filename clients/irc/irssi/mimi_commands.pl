@@ -141,7 +141,7 @@ our %COMMANDS = (
     },
     'push' => {
         usage => 'push',
-        summary => 'List Web Push subscriptions or drop one by number.',
+        summary => 'List Web Push subscriptions or drop one by its short id.',
     },
     'remove' => {
         usage => 'remove #channel <nick> [<reason>]',

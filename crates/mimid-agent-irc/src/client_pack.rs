@@ -332,7 +332,7 @@ pub const CATALOGUE: &[Verb] = &[
         "push",
         Class::Common,
         "push",
-        "List Web Push subscriptions or drop one by number.",
+        "List Web Push subscriptions or drop one by its short id.",
     ),
     verb(
         "rekey",
