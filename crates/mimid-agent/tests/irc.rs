@@ -19,6 +19,7 @@ use common::{ALICE, BOB, Running, Server, config, server};
 use mimid_agent::config::IrcSetting;
 use mimid_agent::{Config, Daemon};
 use mimid_agent_store::Store;
+use mimid_agent_store::action::Outcome;
 use mimid_agent_store::record::{Room, RoomStatus};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -4011,6 +4012,77 @@ async fn join_of_the_channel_a_kicked_user_was_in_rejoins_that_room() {
         assert_eq!(rooms[0].status, RoomStatus::Active);
     }
 
+    bob.stop().await;
+    alice.stop().await;
+}
+
+/// Bug mimid-1wgh.138.28: a PART's removing Commit can still be on its way
+/// while the user JOINs the channel again (decision mimid-1wgh.367). Until
+/// that Commit is read, the room's record is `Leaving`; JOIN must say so and
+/// not try a second join, rather than "this device is in <room> already".
+///
+/// Oracles: a server NOTICE says the leave is still going through and to
+/// try again, then 403; the room is still the one record, `Leaving`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_of_a_channel_while_its_leave_is_in_progress_says_to_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Served::start(&irc_only(&server, BOB, dir.path(), "any")).await;
+    let (mut a, _) = Irc::register(alice.irc.unwrap(), &alice.token(), "alice", &[]).await;
+    let (mut b, _) = Irc::register(bob.irc, &bob.token, "bob", &[]).await;
+
+    a.send("JOIN #lobby").await;
+    joined(&mut a, ALICE_MASK, "#lobby").await;
+    a.send(&format!("INVITE {BOB} #lobby")).await;
+    a.until_command("341").await;
+    joined(&mut b, BOB_MASK, "#lobby").await;
+    let key = bob.store.state().rooms.values().next().unwrap().key.clone();
+
+    // Bob's leave is sent and the hub accepts it, but his syncs are held,
+    // so the Commit that removes him is not read: his record stays Leaving.
+    let held = bob.store.hold_syncs().await;
+    assert_eq!(bob.store.leave(&key).await.unwrap(), Outcome::Accepted);
+    bob.store.save().await.unwrap();
+    b.until("bob's PART", |m| {
+        m.command == "PART" && m.source == BOB_MASK && m.params[0] == "#lobby"
+    })
+    .await;
+    assert_eq!(
+        bob.store.state().rooms[&key].status,
+        RoomStatus::Leaving,
+        "the leave has not finished"
+    );
+
+    b.send("JOIN #lobby").await;
+    let answer = b
+        .until("the leave-in-progress answer", |m| {
+            (m.command == "NOTICE" && m.text().contains("leave is still going through"))
+                || (m.command == "403" && m.params.get(1).map(String::as_str) == Some("#lobby"))
+        })
+        .await;
+    assert_eq!(
+        answer.command, "NOTICE",
+        "JOIN while leaving was not answered with the leave in progress: {answer:?}"
+    );
+    assert!(answer.text().contains("try again"), "{}", answer.text());
+    let refused = b
+        .until("the 403 after the NOTICE", |m| {
+            m.command == "403" && m.params.get(1).map(String::as_str) == Some("#lobby")
+        })
+        .await;
+    assert!(
+        refused.text().contains("leave is still going through"),
+        "{}",
+        refused.text()
+    );
+    {
+        let state = bob.store.state();
+        assert_eq!(state.rooms.len(), 1, "no second room: {:#?}", state.rooms);
+        assert_eq!(state.rooms[&key].status, RoomStatus::Leaving);
+    }
+
+    drop(held);
     bob.stop().await;
     alice.stop().await;
 }

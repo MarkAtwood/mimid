@@ -77,7 +77,7 @@
 use mimid_agent_core::with_causes;
 use mimid_agent_store::action::{ActionError, MemberChanges, Outcome, Role, SendOptions};
 use mimid_agent_store::convert::MessageRef;
-use mimid_agent_store::record::Key;
+use mimid_agent_store::record::{Key, RoomStatus};
 
 use crate::conn::{Session, VERSION, Wire, one_line};
 use crate::line::{Line, Out, echoed};
@@ -1263,6 +1263,36 @@ impl Session {
         }
     }
 
+    /// Whether room `uri`'s record is `Leaving`: the user asked to leave
+    /// and the hub's removing Commit has not been read (bead
+    /// mimid-1wgh.138.28).
+    fn leave_in_progress(&self, uri: &str) -> bool {
+        let state = self.shared.store.state();
+        state
+            .room_of_uri(uri)
+            .and_then(|key| state.rooms.get(key))
+            .is_some_and(|room| room.status == RoomStatus::Leaving)
+    }
+
+    /// Tells the user that JOIN of `target`, the channel of `uri`, has to
+    /// wait for the leave to finish: a NOTICE and 403, with no join
+    /// attempted (bead mimid-1wgh.138.28). The name stays held, so a later
+    /// JOIN of it takes decision mimid-1wgh.367's rejoin path.
+    fn leave_in_progress_answer(&mut self, target: &str, uri: &str) {
+        self.server_notice(&format!(
+            "mimid: {uri}: the leave is still going through; try again with JOIN {target} in a moment"
+        ));
+        self.numeric(
+            "403",
+            &[
+                target,
+                &one_line(&format!(
+                    "Cannot join {uri}: the leave is still going through; try again in a moment"
+                )),
+            ],
+        );
+    }
+
     /// Asks to go back into room `uri`, which the user left and which
     /// `target` was its channel name (decision mimid-1wgh.367), by
     /// external Commit, as the service's `join` does
@@ -1271,12 +1301,20 @@ impl Session {
     /// mimid-1wgh.364), and so does anyone if the room is open. The
     /// room's JOIN comes when it arrives, under `target`.
     ///
+    /// While the room's record is still `Leaving`, no join is attempted:
+    /// the user gets a NOTICE and 403 saying to try again once the leave
+    /// has gone through (bead mimid-1wgh.138.28). The name stays held.
+    ///
     /// If the hub or the room's policy refuses (the user was removed or
     /// banned, or left a room that is not open), the name is given up and
     /// a new room is hosted under it, as JOIN of any other name does,
     /// after a NOTICE that says so and names the old room. Any other
     /// failure is 403, and the name stays held for the old room.
     async fn join_left(&mut self, target: &str, uri: &str) {
+        if self.leave_in_progress(uri) {
+            self.leave_in_progress_answer(target, uri);
+            return;
+        }
         self.shared.names().joining_catalogue(uri, true);
         let store = self.store();
         match store.join_catalogue_room(uri).await {
@@ -1286,6 +1324,12 @@ impl Session {
                     mimid_agent_store::service::catalogue::JOIN_SEEN
                 ));
                 self.save().await;
+            }
+            // A leave that began while the join was being asked about:
+            // still no second join (bead mimid-1wgh.138.28).
+            Err(_) if self.leave_in_progress(uri) => {
+                self.shared.names().joining_catalogue(uri, false);
+                self.leave_in_progress_answer(target, uri);
             }
             Err(error) if error.refused_by_hub_or_policy() => {
                 {
