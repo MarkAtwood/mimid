@@ -98,6 +98,121 @@ fn add_and_revoke_devices_with_pre_rotation_and_a_recovery_key() {
     );
 }
 
+/// A controller that writes `did.jsonl`, exits, and reopens the file can
+/// keep adding and revoking devices: only the log bytes and the update
+/// keys are needed, not the entries replayed from their inputs.
+#[test]
+fn a_log_reopened_from_did_jsonl_can_add_and_revoke_devices() {
+    let (u1, u2, u3) = (key(1), key(2), key(3));
+    let (d1, d2) = ([0xd1; 32], [0xd2; 32]);
+    let uri = "mimi://example.com/u/alice".to_owned();
+
+    // v1: d1, committing to u2 for the next entry.
+    let log = DidLog::create_also_known_as(
+        "example.com",
+        "alice",
+        &time(1),
+        &Parameters {
+            update_keys: Some(vec![u1.multikey()]),
+            next_key_hashes: Some(vec![u2.key_hash()]),
+        },
+        &u1,
+        &[d1],
+        std::slice::from_ref(&uri),
+    )
+    .expect("create");
+    let v1_bytes = log.did_log();
+
+    // Reopen after the process that created the log has gone.
+    let mut reopened = DidLog::from_did_log(&v1_bytes).expect("reopen v1");
+    assert_eq!(reopened.did_log(), v1_bytes, "the bytes round-trip");
+    assert_eq!(reopened.verified(), log.verified());
+
+    // v2 adds d2, signed by the key v1 committed to.
+    reopened
+        .append(
+            &time(2),
+            &Parameters {
+                update_keys: Some(vec![u2.multikey()]),
+                next_key_hashes: Some(vec![u3.key_hash()]),
+            },
+            &u2,
+            &[d1, d2],
+        )
+        .expect("add d2 after a restart");
+    plain_did_webvh_accepts(&reopened);
+    assert!(reopened.verified().authorizes(&d2));
+    assert_eq!(reopened.verified().head_also_known_as(), [uri.as_str()]);
+    let v2_bytes = reopened.did_log();
+
+    // Reopen once more; v3 revokes d2.
+    let mut reopened = DidLog::from_did_log(&v2_bytes).expect("reopen v2");
+    reopened
+        .append(
+            &time(3),
+            &Parameters {
+                update_keys: Some(vec![u3.multikey()]),
+                next_key_hashes: Some(vec![u3.key_hash()]),
+            },
+            &u3,
+            &[d1],
+        )
+        .expect("revoke d2 after a restart");
+    plain_did_webvh_accepts(&reopened);
+    assert!(reopened.verified().authorizes(&d1));
+    assert!(!reopened.verified().authorizes(&d2));
+}
+
+/// Reopening is exactly as strict as verification: bytes that
+/// `verify_credential` refuses are not accepted as a `DidLog`.
+#[test]
+fn did_log_bytes_that_are_not_strict_json_lines_are_refused() {
+    let u1 = key(1);
+    let log = DidLog::create(
+        "example.com",
+        "alice",
+        &time(1),
+        &Parameters {
+            update_keys: Some(vec![u1.multikey()]),
+            next_key_hashes: None,
+        },
+        &u1,
+        &[[0xd1; 32]],
+    )
+    .expect("create");
+    let bytes = log.did_log();
+
+    let without_final_lf = &bytes[..bytes.len() - 1];
+    let crlf: Vec<u8> = bytes
+        .iter()
+        .flat_map(|b| {
+            if *b == b'\n' {
+                vec![b'\r', b'\n']
+            } else {
+                vec![*b]
+            }
+        })
+        .collect();
+    let mut extra_blank_line = bytes.clone();
+    extra_blank_line.push(b'\n');
+
+    for (name, malformed) in [
+        ("empty", &b""[..]),
+        ("not UTF-8", &b"\xff\n"[..]),
+        ("no final LF", without_final_lf),
+        ("CR LF", &crlf),
+        ("empty line", &extra_blank_line),
+    ] {
+        assert!(
+            matches!(
+                DidLog::from_did_log(malformed),
+                Err(ControllerError::Invalid(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn a_key_the_previous_entry_did_not_commit_to_cannot_sign() {
     let (u1, u2, mallory) = (key(1), key(2), key(66));

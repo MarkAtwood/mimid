@@ -4,10 +4,13 @@
 //!
 //! [`DidLog::create`] writes the first entry and [`DidLog::append`] each
 //! later one, each signed with an `eddsa-jcs-2022` proof by an update key.
-//! Pre-rotation is supported: each entry can commit, through
-//! `nextKeyHashes`, to the update keys allowed to sign the next one, for
-//! example the next online key and an offline recovery key, as §Custody of
-//! Update Keys recommends.
+//! [`DidLog::from_did_log`] reopens the `did.jsonl` bytes of a log written
+//! earlier, so a controller that has restarted can append to it. The
+//! module writes no witness proofs, so a log that needs a witness file
+//! cannot be reopened here. Pre-rotation is supported: each entry can
+//! commit, through `nextKeyHashes`, to the update keys allowed to sign the
+//! next one, for example the next online key and an offline recovery key,
+//! as §Custody of Update Keys recommends.
 //!
 //! Every entry is checked by [`crate::verify_credential`] before it is
 //! kept, so a [`DidLog`] only ever holds a log members will accept.
@@ -331,6 +334,32 @@ impl DidLog {
         entry["proof"] = Value::Array(vec![proof]);
         let line = serde_json::to_string(&entry).map_err(|_| ControllerError::Canonicalize)?;
         Self::checked(vec![line])
+    }
+
+    /// Reopens a log from its `did.jsonl` bytes, as [`DidLog::did_log`]
+    /// wrote them, so a controller that has restarted can append to it
+    /// with only those bytes and its update keys.
+    ///
+    /// The bytes are verified as a complete log with no witness file, so
+    /// they must be strict JSON Lines ending in LF, as §The did:webvh
+    /// Credential's encoding requires. A log with active witnesses needs
+    /// its witness file and cannot be reopened here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControllerError::TooLong`] if the bytes are over the
+    /// credential's size limit, and [`ControllerError::Invalid`] if they
+    /// are not a log that verifies with no witness file.
+    pub fn from_did_log(did_log: &[u8]) -> Result<Self, ControllerError> {
+        let credential = DidWebvhCredential::new(did_log.to_vec(), Vec::new())?;
+        let verified = verify_credential(&credential).map_err(ControllerError::Invalid)?;
+        // verify_credential accepted the bytes, so they are UTF-8 JSON
+        // Lines: every line non-empty, ending in LF and not in CR. This
+        // split then gives exactly the lines `did_log` joins.
+        let text = std::str::from_utf8(did_log)
+            .map_err(|_| ControllerError::Invalid(LogError::NotUtf8))?;
+        let lines = text.split_terminator('\n').map(str::to_owned).collect();
+        Ok(Self { lines, verified })
     }
 
     /// Appends an entry whose DID document lists `devices`, signed by
