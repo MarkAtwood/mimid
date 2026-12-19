@@ -56,9 +56,11 @@ mod port;
 mod update;
 
 use std::collections::{BTreeSet, VecDeque};
+use std::future::Future;
 use std::io::BufRead;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -117,10 +119,22 @@ const UNTRUSTED_SPKI_SHA256: &str =
 /// TLSA 2 0 1 data for `tls/ca.pem` (openssl).
 const CA_SHA256: &str = "bb95af8387a45662ae338174ef803406bbf75d29e7475143016ea3e3fbfba9c2";
 
-/// The bound on the one wait in this file that has nothing to wait on
-/// (`Agent::next`, bead mimid-67e0.2). Generous: fanout retries use the
-/// real backoff (1 s, then 2 s), and this test runs two binaries.
+/// The bound on `Agent::next`, the one wait in this file that has
+/// nothing to wait on (bead mimid-67e0.2). Generous: fanout retries use
+/// the real backoff (1 s, then 2 s), and this test runs two binaries.
 const WAIT: Duration = Duration::from_secs(60);
+
+/// The bound on a wait for a `mimid` child's output (bead
+/// mimid-1wgh.177.1.42). The line or the child's exit is the event; this
+/// only ends a wait on a live child that never logs the line, which no
+/// event can. Generous enough for a start on a loaded machine: the
+/// readiness deadline this replaces failed at 10 and 30 seconds under
+/// load (the bead's 2026-12-03 note), and binary_smoke's bead
+/// mimid-zr08 saw 81 seconds for one whole test.
+const START_WAIT: Duration = Duration::from_secs(300);
+/// How long a diagnostic waits for the readers to drain after the child
+/// is gone. The pipes close with the child, so this is only a backstop.
+const DRAIN: Duration = Duration::from_secs(5);
 
 /// The log message of a successful provider authentication.
 const AUTHENTICATED: &str = "provider authenticated";
@@ -213,13 +227,231 @@ async fn post_json(url: &str, body: &Value) -> (u16, Value) {
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
+/// A one-shot "it happened", awaited without losing a notification that
+/// arrives between the check and the wait.
+struct Done {
+    done: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Done {
+    fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set(&self) {
+        self.done.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before the look: `notify_waiters` keeps no permit
+            // for a `Notified` that is not enabled yet.
+            let _ = notified.as_mut().enable();
+            if self.is_done() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+type ExitOutcome = Result<ExitStatus, String>;
+
+/// The child's exit, published by the thread that reaps it.
+struct Exit {
+    outcome: Mutex<Option<ExitOutcome>>,
+    changed: tokio::sync::Notify,
+}
+
+impl Exit {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn outcome(&self) -> Option<ExitOutcome> {
+        self.outcome.lock().unwrap().clone()
+    }
+
+    async fn wait(&self) -> ExitOutcome {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Register before the look, as in `Done::wait`.
+            let _ = changed.as_mut().enable();
+            if let Some(outcome) = self.outcome() {
+                return outcome;
+            }
+            changed.await;
+        }
+    }
+}
+
+/// A `mimid` child and the thread that reaps it.
+///
+/// The reaper calls `Child::wait` as soon as the child is spawned, so an
+/// early exit is both noticed and reaped: the 8.5-hour hang of bead
+/// mimid-1wgh.177.1.42 was a wait on a child that had already exited and
+/// nobody reaped or reported. `kill_and_reap` is the only way to end a
+/// wait that has nothing else to end it, and it leaves no zombie.
+struct ChildProcess {
+    pid: u32,
+    exit: Arc<Exit>,
+    reaper: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ChildProcess {
+    /// Starts `command` with its stdout and stderr as pipes.
+    fn spawn(command: &mut Command) -> (Self, ChildStdout, ChildStderr) {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        // The guard exists before any later step can fail.
+        let child = Self::new(child);
+        let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
+            child.kill_and_reap();
+            panic!("mimid's stdout and stderr are pipes");
+        };
+        (child, stdout, stderr)
+    }
+
+    fn new(mut child: Child) -> Self {
+        let pid = child.id();
+        let exit = Arc::new(Exit::new());
+        let reaper = {
+            let exit = Arc::clone(&exit);
+            std::thread::spawn(move || {
+                let outcome = child.wait().map_err(|error| error.to_string());
+                *exit.outcome.lock().unwrap() = Some(outcome);
+                exit.changed.notify_waiters();
+            })
+        };
+        Self {
+            pid,
+            exit,
+            reaper: Mutex::new(Some(reaper)),
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn outcome(&self) -> Option<ExitOutcome> {
+        self.exit.outcome()
+    }
+
+    async fn wait_exit(&self) -> ExitOutcome {
+        self.exit.wait().await
+    }
+
+    /// Kills the child if its reaper has not collected it, and waits for
+    /// the reaper. Idempotent, so a timeout's cleanup and the `Drop` that
+    /// follows it do not race.
+    fn kill_and_reap(&self) {
+        let reaper = self.reaper.lock().unwrap().take();
+        if !matches!(self.outcome(), Some(Ok(_)))
+            && let Some(pid) = rustix::process::Pid::from_raw(self.pid as i32)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        if let Some(reaper) = reaper {
+            let _ = reaper.join();
+        }
+    }
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+/// Reads `mimid`'s JSON lines, then marks stdout ended.
+fn read_json(
+    stdout: ChildStdout,
+    logs: Arc<Mutex<Vec<Value>>>,
+    logged: Arc<tokio::sync::Notify>,
+    done: Arc<Done>,
+    error: Arc<Mutex<Option<String>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut failure = None;
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(e) => {
+                    failure = Some(format!("reading mimid's stdout: {e}"));
+                    break;
+                }
+            };
+            match serde_json::from_str(&line) {
+                Ok(value) => {
+                    logs.lock().unwrap().push(value);
+                    logged.notify_waiters();
+                }
+                Err(e) => {
+                    failure = Some(format!("not a JSON log line: {line}: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(failure) = failure {
+            *error.lock().unwrap() = Some(failure);
+        }
+        done.set();
+        logged.notify_waiters();
+    })
+}
+
+/// Reads `mimid`'s stderr, then marks it ended.
+fn read_stderr(
+    stderr: ChildStderr,
+    lines: Arc<Mutex<Vec<String>>>,
+    done: Arc<Done>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            match line {
+                Ok(line) => lines.lock().unwrap().push(line),
+                Err(_) => break,
+            }
+        }
+        done.set();
+    })
+}
+
 /// A running `mimid` and the JSON lines it has logged.
 struct Mimid {
-    child: Child,
+    child: ChildProcess,
     logs: Arc<Mutex<Vec<Value>>>,
     /// Notified as each log line is read, so a test waits for one
     /// instead of looking at the sink again every so often.
     logged: Arc<tokio::sync::Notify>,
+    /// Plain stderr lines, for a failure's diagnostics.
+    stderr: Arc<Mutex<Vec<String>>>,
+    /// Why the JSON reader stopped, if it failed.
+    reader_error: Arc<Mutex<Option<String>>>,
+    /// Set when stdout ends: no ready line can follow.
+    stdout_done: Arc<Done>,
+    /// Set when stderr ends, so a diagnostic can wait for its last line.
+    stderr_done: Arc<Done>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    domain: String,
     /// The local control listener's base URL.
     local: String,
     /// The protocol and local listeners' ports, held while the process
@@ -229,8 +461,12 @@ struct Mimid {
 
 impl Drop for Mimid {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill_and_reap();
+        for reader in self.readers.drain(..) {
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
     }
 }
 
@@ -258,44 +494,32 @@ impl Mimid {
         );
         let path = dir.join(format!("{domain}.toml"));
         std::fs::write(&path, config).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mimid"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mimid"));
+        command
             .arg(&path)
             .env("RUST_LOG", "info,mimid_server::provider_auth=debug")
-            .env("MIMID_LOG_FORMAT", "json")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let logged = Arc::new(tokio::sync::Notify::new());
-        let sink = Arc::clone(&logs);
-        let arrived = Arc::clone(&logged);
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let value = serde_json::from_str(&line)
-                    .unwrap_or_else(|_| panic!("not a JSON log line: {line}"));
-                sink.lock().unwrap().push(value);
-                arrived.notify_waiters();
-            }
-        });
-        let mimid = Self {
+            .env("MIMID_LOG_FORMAT", "json");
+        let (child, stdout, stderr) = ChildProcess::spawn(&mut command);
+        let mimid = Self::watch(
             child,
-            logs,
-            logged,
-            local: format!("http://{local}/local/v1"),
-            _ports: [listen_port, local_port],
-        };
+            stdout,
+            stderr,
+            domain.to_owned(),
+            format!("http://{local}/local/v1"),
+            [listen_port, local_port],
+        );
         // The binary logs its local listener's bind, so the first line
         // of that name says the socket is there to connect to. One
         // request then confirms it answers; a process that died says so
-        // instead, because the reader stops and `wait` returns.
+        // instead, because its reaper reports the exit.
         eprintln!("waiting for {domain}'s local listener");
         mimid.await_events("local control listener on", 1).await;
         let http = reqwest::Client::new();
-        http.get(format!("{}/users", mimid.local))
-            .send()
+        mimid
+            .bounded(
+                "the local control listener's answer",
+                http.get(format!("{}/users", mimid.local)).send(),
+            )
             .await
             .unwrap_or_else(|e| panic!("{domain}'s local listener answers: {e}"));
         // The local listener is bound first, the protocol listener after
@@ -307,6 +531,47 @@ impl Mimid {
             "{domain}: the protocol listener did not start"
         );
         mimid
+    }
+
+    /// A `Mimid` watching `child`'s piped output: the child of
+    /// [`Mimid::start`], or a harness self-check's.
+    fn watch(
+        child: ChildProcess,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+        domain: String,
+        local: String,
+        ports: [Port; 2],
+    ) -> Self {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let logged = Arc::new(tokio::sync::Notify::new());
+        let stderr_lines = Arc::new(Mutex::new(Vec::new()));
+        let reader_error = Arc::new(Mutex::new(None));
+        let stdout_done = Arc::new(Done::new());
+        let stderr_done = Arc::new(Done::new());
+        let readers = vec![
+            read_json(
+                stdout,
+                Arc::clone(&logs),
+                Arc::clone(&logged),
+                Arc::clone(&stdout_done),
+                Arc::clone(&reader_error),
+            ),
+            read_stderr(stderr, Arc::clone(&stderr_lines), Arc::clone(&stderr_done)),
+        ];
+        Self {
+            child,
+            logs,
+            logged,
+            stderr: stderr_lines,
+            reader_error,
+            stdout_done,
+            stderr_done,
+            readers,
+            domain,
+            local,
+            _ports: ports,
+        }
     }
 
     /// The fields of every logged event with `message`.
@@ -321,27 +586,172 @@ impl Mimid {
     }
 
     /// Waits until `count` events with `message` are logged; their
-    /// fields.
-    ///
-    /// Woken by the log reader, which notifies as each line arrives.
-    /// The waiter is registered before the look, so a line that lands
-    /// in between is waiting rather than missed. No deadline: an event
-    /// that never comes hangs the test and names the message, where a
-    /// guessed one returned too few events and failed at the caller's
-    /// assertion instead.
+    /// fields. See [`Mimid::await_events_within`].
     async fn await_events(&self, message: &str, count: usize) -> Vec<Value> {
-        loop {
-            let logged = self.logged.notified();
-            let events = self.events(message);
-            if events.len() >= count {
-                return events;
+        self.await_events_within(message, count, START_WAIT).await
+    }
+
+    /// [`Mimid::await_events`], bounded by `bound`.
+    ///
+    /// The log reader notifies as each line arrives, and the child's
+    /// reaper notifies when it exits. The wait is registered before the
+    /// look (a `Notified` is enabled first, since `notify_waiters` keeps
+    /// no permit), so a line or exit between the two is not missed. It
+    /// ends on the line, on the child's exit, on the end of stdout, or on
+    /// `bound`; each path names what was being waited for and kills and
+    /// reaps the child if it is still there.
+    async fn await_events_within(
+        &self,
+        message: &str,
+        count: usize,
+        bound: Duration,
+    ) -> Vec<Value> {
+        let wait = async {
+            loop {
+                let logged = self.logged.notified();
+                tokio::pin!(logged);
+                // Register before the look, as in `Done::wait`.
+                let _ = logged.as_mut().enable();
+                let exited = self.child.wait_exit();
+                let stdout_done = self.stdout_done.wait();
+                let events = self.events(message);
+                if events.len() >= count {
+                    return events;
+                }
+                let error = self.reader_error.lock().unwrap().clone();
+                if let Some(error) = error {
+                    self.reader_failure(error).await;
+                }
+                if let Some(outcome) = self.child.outcome() {
+                    self.exit_failure(&format!("{count} x {message:?}"), outcome)
+                        .await;
+                }
+                if self.stdout_done.is_done() {
+                    self.output_ended_failure(&format!("{count} x {message:?}"))
+                        .await;
+                }
+                eprintln!(
+                    "waiting for {count} {message:?} events, have {}",
+                    events.len()
+                );
+                tokio::select! {
+                    () = logged => {}
+                    _outcome = exited => {}
+                    () = stdout_done => {}
+                }
             }
-            eprintln!(
-                "waiting for {count} {message:?} events, have {}",
-                events.len()
-            );
-            logged.await;
+        };
+        match Self::within(wait, bound).await {
+            Some(events) => events,
+            None => {
+                self.timeout_failure(&format!("{count} x {message:?}"), bound)
+                    .await
+            }
         }
+    }
+
+    /// `future`, bounded: its value, or a failure naming `what` if the
+    /// child exits or [`START_WAIT`] passes first.
+    async fn bounded<T>(&self, what: &str, future: impl Future<Output = T>) -> T {
+        let wait = async {
+            tokio::select! {
+                value = future => value,
+                outcome = self.child.wait_exit() => {
+                    self.exit_failure(what, outcome).await
+                }
+            }
+        };
+        match Self::within(wait, START_WAIT).await {
+            Some(value) => value,
+            None => self.timeout_failure(what, START_WAIT).await,
+        }
+    }
+
+    /// A wait on a child, bounded. The `clock is the event:` comment is
+    /// here, on the only timer a wait on the child uses.
+    async fn within<T>(wait: impl Future<Output = T>, bound: Duration) -> Option<T> {
+        // clock is the event: a live child that never produces the line
+        // or the answer has no event that ends the wait, so only the
+        // bound can.
+        tokio::time::timeout_at((Instant::now() + bound).into(), wait)
+            .await
+            .ok()
+    }
+
+    /// Waits for the readers to take the last lines from the pipes.
+    async fn drain_readers(&self) {
+        let both = async {
+            self.stdout_done.wait().await;
+            self.stderr_done.wait().await;
+        };
+        let _ = Self::within(both, DRAIN).await;
+    }
+
+    /// The stdout and stderr collected so far.
+    fn diagnostics(&self) -> String {
+        let stdout = self
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stderr = self.stderr.lock().unwrap().join("\n");
+        format!("stdout:\n{stdout}\nstderr:\n{stderr}")
+    }
+
+    async fn exit_failure(&self, what: &str, outcome: ExitOutcome) -> ! {
+        self.child.kill_and_reap();
+        self.drain_readers().await;
+        match outcome {
+            Ok(status) => panic!(
+                "{}: mimid exited ({status}) while waiting for {what}\n{}",
+                self.domain,
+                self.diagnostics()
+            ),
+            Err(error) => panic!(
+                "{}: waiting for mimid failed: {error} while waiting for {what}\n{}",
+                self.domain,
+                self.diagnostics()
+            ),
+        }
+    }
+
+    async fn reader_failure(&self, error: String) -> ! {
+        self.child.kill_and_reap();
+        self.drain_readers().await;
+        panic!(
+            "{}: the log reader failed: {error}\n{}",
+            self.domain,
+            self.diagnostics()
+        )
+    }
+
+    async fn output_ended_failure(&self, what: &str) -> ! {
+        // stdout ends as the process exits, but the reaper may not have
+        // collected the status yet. Give it a moment so the failure says
+        // why the child exited rather than only that its output ended.
+        if let Some(outcome) = Self::within(self.child.wait_exit(), DRAIN).await {
+            self.exit_failure(what, outcome).await;
+        }
+        self.child.kill_and_reap();
+        self.drain_readers().await;
+        panic!(
+            "{}: mimid's stdout ended before {what}\n{}",
+            self.domain,
+            self.diagnostics()
+        )
+    }
+
+    async fn timeout_failure(&self, what: &str, bound: Duration) -> ! {
+        self.child.kill_and_reap();
+        self.drain_readers().await;
+        panic!(
+            "{}: no {what} within {bound:?}\n{}",
+            self.domain,
+            self.diagnostics()
+        )
     }
 
     /// The consent rows this server received from `from`.
@@ -1613,4 +2023,82 @@ async fn a_picked_port_stays_taken_until_mimid_binds_it() {
     let base = format!("http://{listen}");
     let a = Mimid::start(dir.path(), "a.example", port, &base, "").await;
     assert_eq!(a.events("mimid listening")[0]["listen"], listen);
+}
+
+/// Bead mimid-1wgh.177.1.42: a `mimid` that exits at startup is
+/// reported, not waited on for the life of the test process. The old
+/// harness waited for a ready line from a child that had already
+/// exited, so it sat there for 8.5 hours while the child stayed a
+/// zombie. The panic comes from the reaper's exit report, and the
+/// child is reaped before the task ends.
+#[tokio::test]
+async fn a_mimid_that_exits_at_startup_is_reported_not_waited_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let base = format!("http://127.0.0.1:{port}");
+    let started = Instant::now();
+    let start = tokio::spawn(async move {
+        Mimid::start(dir.path(), "a.example", port, &base, "this is not TOML").await
+    });
+    // clock is the event: this is the self-check's own bound, so a
+    // regression that waits forever fails here rather than hanging the
+    // suite. A config parse failure exits at once.
+    let joined = tokio::time::timeout(Duration::from_secs(30), start).await;
+    let join_error = match joined {
+        Ok(Err(join_error)) => join_error,
+        Ok(Ok(_)) => panic!("a mimid with an invalid config started"),
+        Err(_) => panic!("the start wait did not notice mimid's exit"),
+    };
+    assert!(join_error.is_panic(), "{join_error:?}");
+    let panic = join_error.into_panic();
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&'static str>().copied())
+        .unwrap_or("");
+    assert!(message.contains("mimid exited"), "{message}");
+    assert!(message.contains("a.example"), "{message}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{message}");
+}
+
+/// Bead mimid-1wgh.177.1.42: the bound on a wait for a child's output
+/// is a real cleanup path, not just a panic: it kills the child and
+/// reaps it. A short bound keeps the self-check quick; the child is a
+/// plain process that writes nothing and stays alive.
+#[tokio::test]
+async fn a_bounded_wait_kills_and_reaps_a_silent_child() {
+    let mut command = Command::new("sleep");
+    command.arg("60");
+    let (child, stdout, stderr) = ChildProcess::spawn(&mut command);
+    let pid = child.pid();
+    let mimid = Mimid::watch(
+        child,
+        stdout,
+        stderr,
+        "silent.example".to_owned(),
+        "http://127.0.0.1:1/local/v1".to_owned(),
+        [free_port(), free_port()],
+    );
+    let started = Instant::now();
+    let wait = tokio::spawn(async move {
+        mimid
+            .await_events_within("never logged", 1, Duration::from_millis(250))
+            .await;
+    });
+    // clock is the event: the self-check must fail rather than hang if
+    // the bound does not fire.
+    let joined = tokio::time::timeout(Duration::from_secs(10), wait).await;
+    let join_error = match joined {
+        Ok(Err(join_error)) => join_error,
+        Ok(Ok(())) => panic!("the wait for a line that never comes returned"),
+        Err(_) => panic!("the bounded wait did not fire"),
+    };
+    assert!(join_error.is_panic(), "{join_error:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+    assert_eq!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH),
+        "the silent child was not killed and reaped"
+    );
 }
