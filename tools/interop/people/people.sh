@@ -187,7 +187,8 @@ up() {
       a:*) side=a; who=${spec#a:} ;;
       b:*) side=b; who=${spec#b:} ;;
     esac
-    local uri="mimi://$(domain_of "$side")/u/$who"
+    local uri
+    uri="mimi://$(domain_of "$side")/u/$who"
     say "making $uri"
     admin "$side" add-user "$uri" > /dev/null
     # The answer carries the token once; keep it for this person alone.
@@ -254,7 +255,7 @@ drive() {
       words+=("$word")
     fi
   done
-  "$BIN/mimid-agent" "$config" do "${words[@]}" \
+  "$BIN/mimid-agent" "$config" "do" "${words[@]}" \
     --at "127.0.0.1:$(cat "$DIR/people/$who/port")"
 }
 
