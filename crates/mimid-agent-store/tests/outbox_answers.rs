@@ -7,11 +7,13 @@
 //!   is dropped, the group the external Commit made is deleted, the user
 //!   is told (an `Event::Problem`, in the sync's report), and the next
 //!   sync succeeds without sending it again;
-//! - `serverUnavailable`: the entry stays, and the next sync sends the
-//!   same bytes again;
-//! - no answer (the connection lost): the same;
+//! - `serverUnavailable`: the entry stays, and is sent again with the
+//!   same bytes once its room's backoff has passed (bead
+//!   mimid-hehk.286), which the test moves the agent's clock to;
+//! - no answer (the connection lost): the same bytes at the next sync;
 //! - `unauthorized` (the credential failed, not the request; bead
-//!   mimid-xqh1): the same;
+//!   mimid-xqh1): the entry stays and is sent again once the backoff has
+//!   passed;
 //! - `rateLimited` with a `retryAfter` longer than the stream waits out
 //!   (bead mimid-xqh1): the entry stays, and its room is not sent to
 //!   again until the agent's clock passes the `retryAfter`, which the test
@@ -314,6 +316,12 @@ async fn server_unavailable_keeps_the_entry_for_the_next_sync() {
     assert_eq!(updates(&bob, &room).len(), 2);
     assert!(!joined(&bob, &room).await, "kept, not applied");
 
+    // The retry is backed off per room (bead mimid-hehk.286); the
+    // agent's clock moves to the end of the first wait.
+    bob.agent()
+        .lock()
+        .await
+        .advance_clock(std::time::Duration::from_secs(3600));
     quiet_sync(&bob).await;
     let sent = updates(&bob, &room);
     assert_eq!(sent.len(), 3);
@@ -341,6 +349,12 @@ async fn unauthorized_keeps_the_entry_for_a_sync_with_a_working_credential() {
     assert_eq!(updates(&bob, &room).len(), 2);
     assert!(!joined(&bob, &room).await, "kept, not applied");
 
+    // The retry is backed off per room (bead mimid-hehk.286); the
+    // agent's clock moves to the end of the first wait.
+    bob.agent()
+        .lock()
+        .await
+        .advance_clock(std::time::Duration::from_secs(3600));
     quiet_sync(&bob).await;
     let sent = updates(&bob, &room);
     assert_eq!(sent.len(), 3);
@@ -479,6 +493,10 @@ async fn a_held_room_does_not_hold_up_other_rooms_or_invites() {
 
     bob.provider()
         .answer_requests(OpKind::Update, Some(&room_a), code::SERVER_UNAVAILABLE, 0);
+    bob.agent()
+        .lock()
+        .await
+        .advance_clock(std::time::Duration::from_secs(3600));
     quiet_sync(&bob).await;
     assert!(joined(&bob, &room_a).await, "A is through");
     let sent = updates(&bob, &room_a);
@@ -551,7 +569,13 @@ async fn a_held_rooms_messages_wait_for_its_entry() {
         .answer_requests(OpKind::Update, Some(&room_d), code::SERVER_FAIL, 0);
     // D's message reached bob before E's (the hub's fanout delivers one
     // row at a time, in order), so the sync that sends the Commit again
-    // reads it from the position kept before it.
+    // reads it from the position kept before it. The retry is backed off
+    // per room (bead mimid-hehk.286); the agent's clock moves to the end
+    // of the wait.
+    bob.agent()
+        .lock()
+        .await
+        .advance_clock(std::time::Duration::from_secs(3600));
     quiet_sync(&bob).await;
     assert!(
         stored(&bob, "in the new epoch"),

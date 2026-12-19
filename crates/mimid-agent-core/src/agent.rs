@@ -223,6 +223,19 @@ const RESYNC_RETRY: Backoff = Backoff::new(
     std::time::Duration::from_secs(24 * 60 * 60),
 );
 
+/// How long a Welcome whose ratchet-tree fetch may pass waits before it
+/// is asked again: one minute after the first failure, doubling with each
+/// further failure in a row, at most an hour (equal jitter, [`Backoff`]).
+/// INVENTED, NOT FROM SPEC (bead mimid-hehk.286): a hub that is down must
+/// not be asked at every receive, and one that comes back is found. The
+/// count and the next try are in the Welcome's state, so a restart does
+/// not begin them again; the bound is the KeyPackage's `not_after`, past
+/// which the Welcome is dropped.
+const TREE_FETCH_RETRY: Backoff = Backoff::new(
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(60 * 60),
+);
+
 /// What [`Agent::open`] needs.
 #[derive(Clone)]
 pub struct AgentConfig {
@@ -6643,6 +6656,7 @@ impl Agent {
                     Some(&bytes),
                     &[],
                     None,
+                    agent.wall_now_ms(),
                 )
                 .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
                 if silent {
@@ -6701,6 +6715,7 @@ impl Agent {
             // it twice (bead mimid-7n7n.19).
             Err(e) => {
                 self.hold_for_retry_after(room, &e);
+                self.back_off_outbox_id(entry, &e).await;
                 return Err(AgentError::Queued {
                     message_id,
                     cause: Box::new(e),
@@ -8578,6 +8593,26 @@ impl Agent {
         }
     }
 
+    /// The wall clock the outbox's `queued_at` and retry times are kept on,
+    /// in milliseconds since the Unix epoch: the system clock, ahead by what
+    /// [`Agent::advance_clock`] added in a test, as [`Agent::now`] is. A
+    /// system clock before the epoch is 0.
+    fn wall_now_ms(&self) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let now = u64::try_from(now).unwrap_or(u64::MAX);
+        #[cfg(feature = "fail-points")]
+        {
+            now.saturating_add(u64::try_from(self.clock_ahead.as_millis()).unwrap_or(u64::MAX))
+        }
+        #[cfg(not(feature = "fail-points"))]
+        {
+            now
+        }
+    }
+
     /// Test only: sets the stagger between the members that commit a
     /// leave in turn, [`LEAVE_COMMIT_STAGGER`] by default (decision
     /// mimid-1wgh.214), so a test need not wait 10 s (feature
@@ -8941,7 +8976,8 @@ impl Agent {
         let wire = encode(request)?;
         self.remember_request(request);
         self.state.sent = self.provider.sent_digests();
-        let id = outbox::insert(self.db(), room, kind, &wire, None, &[], finish)
+        let queued_at = self.wall_now_ms();
+        let id = outbox::insert(self.db(), room, kind, &wire, None, &[], finish, queued_at)
             .map_err(|e| self.dir.database_error("writing the outbox", e))?;
         Ok(outbox::Pending {
             id,
@@ -8951,6 +8987,9 @@ impl Agent {
             content: None,
             removed: Vec::new(),
             finish: finish.cloned(),
+            queued_at,
+            retry_at: 0,
+            failures: 0,
         })
     }
 
@@ -9043,6 +9082,7 @@ impl Agent {
             Some(bytes),
             &[],
             None,
+            self.wall_now_ms(),
         )
         .map_err(|e| self.dir.database_error("writing the outbox", e))?;
         if silent {
@@ -9158,6 +9198,7 @@ impl Agent {
             let wire = encode(&request)?;
             agent.remember_request(&request);
             agent.state.sent = agent.provider.sent_digests();
+            let queued_at = agent.wall_now_ms();
             let id = outbox::insert(
                 agent.db(),
                 room,
@@ -9166,6 +9207,7 @@ impl Agent {
                 None,
                 &removed,
                 None,
+                queued_at,
             )
             .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
             Ok(outbox::Pending {
@@ -9176,6 +9218,9 @@ impl Agent {
                 content: None,
                 removed,
                 finish: None,
+                queued_at,
+                retry_at: 0,
+                failures: 0,
             })
         })
     }
@@ -9252,6 +9297,7 @@ impl Agent {
             // change twice (bead mimid-7n7n.26; decision mimid-1wgh.349).
             Err(e) => {
                 self.hold_for_retry_after(&entry.room, &e);
+                self.back_off_outbox(entry, &e).await;
                 return Err(AgentError::UpdateQueued {
                     what: format!("{what} in {}", entry.room),
                     cause: Box::new(e),
@@ -9380,17 +9426,24 @@ impl Agent {
     /// as its answer says (module outbox). The provider answers a request
     /// its hub already accepted with the earlier answer (findings log F11).
     ///
-    /// An entry that cannot finish now (no answer, or `serverUnavailable`,
-    /// `rateLimited` or `unauthorized`: [`RequestOutcome::Unknown`] and
-    /// [`RequestOutcome::RetryLater`]) stays for the next sync, and holds
-    /// back only its own room's later entries: order matters within a
-    /// room, whose epochs they follow, and not across rooms (decision
-    /// mimid-1wgh.349). A room whose entry was answered `rateLimited`
+    /// An entry that cannot finish now (no answer, or `serverFail`,
+    /// `serverUnavailable`, `rateLimited` or `unauthorized`:
+    /// [`RequestOutcome::Unknown`] and [`RequestOutcome::RetryLater`])
+    /// stays, and holds back only its own room's later entries: order
+    /// matters within a room, whose epochs they follow, and not across
+    /// rooms (decision mimid-1wgh.349). One answered `serverFail`,
+    /// `serverUnavailable` or `unauthorized` is sent again once its
+    /// per-room backoff has passed ([`outbox::RETRY`]); one whose answer
+    /// was lost is sent again at the next sync, and one answered
+    /// `rateLimited` is held by its `retryAfter` as below. A room whose
+    /// entry was answered `rateLimited`
     /// with a `retryAfter` the stream did not wait out is not sent to
     /// until that has passed ([`Agent::hold_for_retry_after`]): its
-    /// entries are skipped, and it is held back as well. Returns the
-    /// rooms held back so. A Room/update the hub accepted that the agent
-    /// cannot end is given up and its room marked out of sync
+    /// entries are skipped, and it is held back as well. An entry
+    /// older than the provider's retention is given up instead
+    /// ([`Agent::expire_outbox`]). Returns the rooms held back so. A
+    /// Room/update the hub accepted that the agent cannot end is given
+    /// up and its room marked out of sync
     /// ([`Agent::accepted_unfinished`]; bead mimid-hehk.130), and the
     /// rest goes on. For a Commit of this device's, the room then
     /// resyncs itself after a backoff, with no Problem unless that fails
@@ -9407,6 +9460,11 @@ impl Agent {
         // A not-before that has passed, or whose room has no entry left,
         // is done with.
         let now = self.now();
+        // The outbox's times are on the wall clock, so they survive a
+        // restart; an entry past the provider's retention is given up
+        // below rather than sent again (module outbox).
+        let now_ms = self.wall_now_ms();
+        let retention = outbox::retention(self.provider.message_retention());
         let rooms: BTreeSet<&str> = pending.iter().map(|entry| entry.room.as_str()).collect();
         self.outbox_not_before
             .retain(|room, not_before| *not_before > now && rooms.contains(room.as_str()));
@@ -9432,9 +9490,33 @@ impl Agent {
                 self.transaction(|agent| agent.drop_outbox(id)).await?;
                 continue;
             }
+            // Past the provider's retention a repeat is no longer
+            // answered from its record: the entry is given up, and the
+            // room marked out of sync, instead of being sent into a hub
+            // that may have applied it (module outbox; bead
+            // mimid-hehk.286).
+            if outbox::expired(entry.queued_at, now_ms, retention) {
+                self.transaction(|agent| agent.expire_outbox(&entry))
+                    .await?;
+                held.insert(entry.room);
+                continue;
+            }
             // An earlier entry of this room is still waiting (decision
             // mimid-1wgh.349).
             if held.contains(&entry.room) {
+                continue;
+            }
+            // A retryable failure held this room's entries until the
+            // per-room backoff has passed (module outbox; bead
+            // mimid-hehk.286). The time is kept with the entry, so a
+            // restart does not start it again.
+            if entry.retry_at > now_ms {
+                tracing::debug!(
+                    room_id = entry.room,
+                    retry_at = entry.retry_at,
+                    "the room's outbox entry waits for its backoff"
+                );
+                held.insert(entry.room);
                 continue;
             }
             // The provider asked for this room's requests no sooner
@@ -9559,6 +9641,7 @@ impl Agent {
                         }
                         Err(e) => {
                             self.hold_for_retry_after(&entry.room, &e);
+                            self.back_off_outbox(&entry, &e).await;
                             Some(e)
                         }
                     }
@@ -9603,6 +9686,74 @@ impl Agent {
             );
         }
         Ok(held)
+    }
+
+    /// Whether an answer to an outbox entry is one the room backs off
+    /// for: `serverFail` (which may have had an effect), and the
+    /// `RetryLater` errors `serverUnavailable` and `unauthorized`. Other
+    /// `Unknown` errors (a lost answer) are not: the next sync is how the
+    /// agent learns what happened to such a request. A `rateLimited`
+    /// keeps its own `retryAfter` handling.
+    fn backs_off(error: &AgentError) -> bool {
+        matches!(
+            error,
+            AgentError::Method { kind, .. }
+                if matches!(
+                    kind.as_str(),
+                    mimid_live::code::SERVER_FAIL
+                        | mimid_live::code::SERVER_UNAVAILABLE
+                        | mimid_live::code::UNAUTHORIZED
+                )
+        )
+    }
+
+    /// Records the next attempt of the room of outbox entry `entry`,
+    /// answered by `error`: the room's backoff, one more failure
+    /// ([`outbox::RETRY`]). Entries that answer otherwise keep no
+    /// schedule of their own; a `rateLimited` is held by
+    /// [`Agent::hold_for_retry_after`].
+    async fn back_off_outbox(&mut self, entry: &outbox::Pending, error: &AgentError) {
+        if !Self::backs_off(error) {
+            return;
+        }
+        let failures = entry.failures.saturating_add(1);
+        let wait = outbox::RETRY.delay(failures, None);
+        let retry_at = self
+            .wall_now_ms()
+            .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        // A write of the agent's database goes under the write gate's
+        // turn: a direct statement is rolled back in a debug build.
+        let written = self
+            .transaction(|agent| {
+                outbox::schedule_retry(agent.db(), entry.id, failures, retry_at)
+                    .map_err(|e| agent.dir.database_error("writing the outbox retry", e))
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(
+                name: "agent_outbox_backoff_not_saved",
+                room_id = entry.room,
+                error = &error as &dyn std::error::Error,
+                "the outbox entry's retry time could not be written; it is tried at the next sync"
+            );
+        }
+    }
+
+    /// [`Agent::back_off_outbox`] for an entry only its number names
+    /// (a message sent straight from [`Agent::send_text`]).
+    async fn back_off_outbox_id(&mut self, entry: i64, error: &AgentError) {
+        if !Self::backs_off(error) {
+            return;
+        }
+        match outbox::get(self.db(), entry) {
+            Ok(Some(entry)) => self.back_off_outbox(&entry, error).await,
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                name: "agent_outbox_backoff_unreadable",
+                error = &error as &dyn std::error::Error,
+                "the outbox entry's retry time could not be read; it is tried at the next sync"
+            ),
+        }
     }
 
     /// Holds back `room`'s outbox entries for the `retryAfter` of `error`,
@@ -10153,6 +10304,72 @@ impl Agent {
         self.give_up(entry.id, &entry.room, &why)
     }
 
+    /// Inside a transaction: outbox entry `entry` is older than the
+    /// provider's retention, so sending it again could reach the hub as
+    /// a new request rather than be answered from the provider's record
+    /// (module outbox; bead mimid-hehk.286). It is given up: a message's
+    /// caller is told [`Event::Unsent`] as for a refusal, every entry
+    /// gets an [`Event::Problem`], and the room's group is marked out of
+    /// sync (AGENTS.md), since whether the hub took it is not known.
+    /// The mark waits for the user's resync rather than retrying by
+    /// itself: the entry is gone, and an automatic rejoin would hide
+    /// that the room's state is not known.
+    fn expire_outbox(&mut self, entry: &outbox::Pending) -> Result<(), AgentError> {
+        let what = match entry.kind {
+            outbox::Kind::Message => "a message",
+            outbox::Kind::Commit => "a Commit",
+            outbox::Kind::Proposals => "proposals",
+            outbox::Kind::ExternalCommit => "an external Commit",
+        };
+        let reason = format!(
+            "{what} this device queued is older than the provider's retention; \
+             sending it again may not be answered from the provider's record"
+        );
+        tracing::warn!(
+            name: "agent_outbox_expired",
+            room_id = entry.room,
+            kind = ?entry.kind,
+            queued_at = entry.queued_at,
+            "an outbox entry is past the provider's retention; it is given up and its room \
+             marked out of sync"
+        );
+        if entry.kind == outbox::Kind::Message
+            && let Some(content) = &entry.content
+            && let Ok(message) = received(content, &self.me, &entry.room, 0)
+        {
+            self.deliver(vec![Event::Unsent {
+                room: entry.room.clone(),
+                message_id: message.message_id,
+            }]);
+        }
+        let mut epoch = None;
+        if let Some(member) = self.members.get_mut(&entry.room) {
+            let at = member.epoch();
+            if let Some(stuck) = member.out_of_sync() {
+                epoch = Some(stuck.epoch);
+            } else {
+                member.restore_out_of_sync(OutOfSync::new(at, reason.clone()));
+                epoch = Some(at);
+            }
+        }
+        if let Some(room) = self.state.rooms.get_mut(&entry.room) {
+            if room.out_of_sync.is_none() {
+                room.out_of_sync = Some((
+                    epoch.or(room.joined_epoch).unwrap_or_default(),
+                    reason.clone(),
+                ));
+            }
+            // The user's resync is the recovery: an automatic one would
+            // make a fresh group without saying the entry was lost.
+            room.auto_resync = false;
+        }
+        self.deliver(vec![Event::Problem {
+            room: Some(entry.room.clone()),
+            description: format!("{reason}; the room is marked out of sync"),
+        }]);
+        self.drop_outbox(entry.id)
+    }
+
     /// Inside a transaction: outbox entry `entry` of `room` is given up,
     /// with an [`Event::Problem`] saying `why`.
     fn give_up(&mut self, entry: i64, room: &str, why: &str) -> Result<(), AgentError> {
@@ -10333,10 +10550,36 @@ impl Agent {
             None
         };
         let group = self.welcome_group_hex(&welcome);
+        let key_package_not_after = self.welcome_key_package_not_after(&welcome);
         self.state.await_tree(welcome, chat_room, group);
+        if let Some(awaiting) = self.state.awaiting.last_mut() {
+            awaiting.key_package_not_after = key_package_not_after;
+        }
         if let Some(evicted) = evicted {
             self.drop_held_of_welcome(evicted.as_deref());
         }
+    }
+
+    /// The last second at which the KeyPackage `welcome` (an MLSMessage)
+    /// names for this device may be added (RFC 9420 §7.2), from the
+    /// KeyPackages the identity holds. A Welcome names the KeyPackages
+    /// of all its recipients; this device's is the one whose reference is
+    /// among the Welcome's `new_member` refs. The greatest `not_after`
+    /// is used when more than one is this device's, so no valid one is
+    /// dropped early. `None` if the Welcome does not decode or no such
+    /// KeyPackage is held any more.
+    fn welcome_key_package_not_after(&self, welcome: &[u8]) -> Option<u64> {
+        let bare = welcome.strip_prefix(&WELCOME_HEADER)?;
+        let welcome = Welcome::tls_deserialize_exact(bare).ok()?;
+        let refs = welcome.new_member_refs();
+        self.identity
+            .store()
+            .key_packages()
+            .ok()?
+            .iter()
+            .filter(|held| refs.contains(&held.reference))
+            .map(|held| held.not_after)
+            .max()
     }
 
     /// With [`MAX_PENDING_INVITES`] kept, makes room for a new Welcome:
@@ -10473,9 +10716,12 @@ impl Agent {
     /// mimid-server's hub), and makes the Welcome an invite with that tree,
     /// with an [`Event::InviteArrived`]. A Welcome whose fetch may pass
     /// later (no answer, or one whose [`AgentError::request_outcome`] is
-    /// not [`RequestOutcome::Refused`]) waits for the next
-    /// [`Agent::receive`]; one that cannot be used becomes an
-    /// [`Event::Problem`] and is dropped.
+    /// not [`RequestOutcome::Refused`]) waits for a later
+    /// [`Agent::receive`], backed off per Welcome ([`TREE_FETCH_RETRY`]);
+    /// one that cannot be used becomes an [`Event::Problem`] and is
+    /// dropped. Once the KeyPackage it was encrypted to is past its
+    /// `not_after` it is dropped the same way, so it cannot hold a
+    /// pending-invite slot for good (bead mimid-hehk.286).
     async fn fetch_trees(&mut self) -> Result<(), AgentError> {
         let waiting = self.state.awaiting.clone();
         for awaiting in waiting {
@@ -10484,6 +10730,68 @@ impl Agent {
                 self.dir
                     .database_error("reading a Welcome waiting for its tree", e)
             })?;
+            let now_ms = self.wall_now_ms();
+            // A state saved before bead mimid-hehk.286 has no expiry:
+            // learn it while the KeyPackage is still held.
+            let mut key_package_not_after = awaiting.key_package_not_after;
+            if key_package_not_after.is_none()
+                && let Some(welcome) = &welcome
+            {
+                key_package_not_after = self.welcome_key_package_not_after(welcome);
+                if key_package_not_after.is_some()
+                    && let Some(kept) = self
+                        .state
+                        .awaiting
+                        .iter_mut()
+                        .find(|a| a.number == awaiting.number)
+                {
+                    kept.key_package_not_after = key_package_not_after;
+                    self.save_now().await?;
+                }
+            }
+            // RFC 9420 §7.2: the lifetime includes its not_after second.
+            if let Some(not_after) = key_package_not_after
+                && now_ms / 1000 > not_after
+            {
+                tracing::warn!(
+                    name: "agent_tree_fetch_expired",
+                    user = %self.me,
+                    room_id = chat_room.as_deref(),
+                    not_after,
+                    "the KeyPackage a Welcome waiting for its ratchet tree used is past \
+                     not_after; the Welcome is dropped"
+                );
+                let events = vec![Event::Problem {
+                    room: chat_room.clone(),
+                    description: format!(
+                        "a Welcome waiting for its ratchet tree was dropped: its KeyPackage's \
+                         not_after ({not_after}) has passed"
+                    ),
+                }];
+                self.state.awaiting.retain(|a| a.number != awaiting.number);
+                self.state.consume_welcome(awaiting.digest);
+                if !self
+                    .state
+                    .invites
+                    .iter()
+                    .any(|i| i.digest == awaiting.digest)
+                {
+                    self.drop_held_of_welcome(welcome.as_deref());
+                }
+                self.deliver(events);
+                self.save_now().await?;
+                continue;
+            }
+            // A failure backs the fetch off; the next try is kept in the
+            // state, so a restart does not begin it again.
+            if awaiting.retry_at > now_ms {
+                tracing::debug!(
+                    room_id = chat_room.as_deref(),
+                    retry_at = awaiting.retry_at,
+                    "a Welcome's ratchet tree is fetched after its backoff"
+                );
+                continue;
+            }
             let fetched = match &welcome {
                 Some(welcome) => self.fetch_tree(welcome, chat_room.as_deref()).await,
                 None => Err((
@@ -10504,13 +10812,30 @@ impl Agent {
                 }
                 (Ok(_), None) => unreachable!("no tree is fetched without a Welcome"),
                 (Err((error, true)), _) => {
+                    let failures = awaiting.failures.saturating_add(1);
+                    let wait = TREE_FETCH_RETRY.delay(failures, None);
+                    let retry_at = self
+                        .wall_now_ms()
+                        .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+                    if let Some(kept) = self
+                        .state
+                        .awaiting
+                        .iter_mut()
+                        .find(|a| a.number == awaiting.number)
+                    {
+                        kept.failures = failures;
+                        kept.retry_at = retry_at;
+                    }
                     tracing::info!(
                         name: "agent_tree_fetch_deferred",
                         user = %self.me,
                         room_id = chat_room.as_deref(),
                         error = &error as &dyn std::error::Error,
+                        failures,
+                        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                         "the ratchet tree of a Welcome could not be fetched; trying again later"
                     );
+                    self.save_now().await?;
                     continue;
                 }
                 (Err((error, false)), _) => {
@@ -10572,13 +10897,13 @@ impl Agent {
             .fetch_group_info(&room, RequestKey::Identity)
             .await
             .map_err(|failure| match failure {
-                // Only a definite refusal drops the Welcome: no answer,
-                // `serverFail`, `serverUnavailable`, `rateLimited` and
-                // `unauthorized` may pass later (decision mimid-1wgh.349;
-                // bead mimid-hehk.116).
-                // ponytail: no ceiling on tries; a Welcome whose fetch
-                // never passes is asked for again on every receive. Add a
-                // count to `awaiting_tree` if that ever costs.
+                // Only a definite refusal drops the Welcome here: no
+                // answer, `serverFail`, `serverUnavailable`,
+                // `rateLimited` and `unauthorized` may pass later
+                // (decision mimid-1wgh.349; bead mimid-hehk.116). They
+                // are backed off per Welcome, and past the KeyPackage's
+                // not_after the Welcome is dropped (bead
+                // mimid-hehk.286).
                 FetchFailure::Provider(e) => {
                     let passing = e.request_outcome() != RequestOutcome::Refused;
                     (e, passing)

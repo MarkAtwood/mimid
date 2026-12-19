@@ -28,7 +28,8 @@
 //! here at the next sync, after a crash, a lost answer, `serverFail`,
 //! `serverUnavailable`, `rateLimited` or `unauthorized` (which a sync
 //! with a working credential gets past), is sent again with the same
-//! bytes, never encrypted or built again (which would use a ratchet
+//! bytes, once any backoff for its answer has passed (below), never
+//! encrypted or built again (which would use a ratchet
 //! generation twice or skip one, or put a second leaf of this device in
 //! the group): the provider answers a request its hub already accepted
 //! with the earlier answer (docs/design/binary-live-stream.md §5.7, §8.5,
@@ -70,15 +71,36 @@
 //!   is then out of step until the Commit's stored copy arrives, which the
 //!   agent skips as its own. mimid-server keeps its record for 30 days
 //!   (`ACCEPTED_RETENTION_MS`).
-//! - A held entry is sent again at every sync, paced only by the sync
-//!   loop, by the stream's own wait on `rateLimited`, and by a
-//!   `retryAfter` it gave up on; it waits no longer for having been held
-//!   before. That `retryAfter`'s not-before is kept in memory only: after
-//!   a restart the entry goes at the first sync, and a provider still
-//!   limiting answers `rateLimited` again. While a room is held, the
-//!   position read up to stays before its Messages, so each sync opens a
-//!   new connection and reads again what followed, skipping what it
-//!   handled already.
+//! - An entry a provider answers `serverFail`, `serverUnavailable` or
+//!   `unauthorized` is sent again with an exponential backoff per room
+//!   ([`RETRY`], equal jitter), not at every sync: the first wait is one
+//!   minute, doubling to an hour. The wait and its failure count are in the
+//!   entry's `retry_at` and `failures` columns, so a restart does not
+//!   start the room's retries over; an entry that cannot be sent holds
+//!   back only its own room. A `rateLimited` with a `retryAfter` keeps its
+//!   own not-before (in memory only, as before); one without it is not
+//!   backed off, so a provider that only says "try later" is asked at
+//!   every sync. A lost answer (`RequestOutcome::Unknown` that is not
+//!   `serverFail`) is not backed off either: it may have been applied,
+//!   and the next sync is the only way to learn.
+//! - An entry older than the provider's retention is given up rather
+//!   than sent: the provider's `messageRetention`, at most the 30 days
+//!   mimid-server keeps its accepted-request record
+//!   ([`ACCEPTED_RETENTION`]; binary-live-stream.md §4.2 says the hello
+//!   may leave the retention out, which means no limit, so the 30 days is
+//!   the ceiling, not the provider's promise). A message is reported
+//!   [`crate::Event::Unsent`], and every entry an
+//!   [`crate::Event::Problem`], and its room is marked out of sync: once
+//!   the provider's record is gone, a repeat may be sent to the hub
+//!   again and answered differently (a duplicate, or `wrongEpoch`), and
+//!   the agent cannot tell which. The room's group is kept (AGENTS.md);
+//!   the user resyncs it. `queued_at`, `retry_at` and `failures` are
+//!   milliseconds and a count on the agent's clock; a time that lies in
+//!   the future because the clock went back waits rather than expiring.
+//! - A held entry's room is still paced only by the sync loop apart from
+//!   that backoff: the position read up to stays before its Messages, so
+//!   each sync opens a new connection and reads again what followed,
+//!   skipping what it handled already.
 //! - A message queued behind an earlier entry of its room is encrypted
 //!   only when its turn comes, so its bytes are not fixed until then. If
 //!   the group cannot encrypt it yet (its own proposals wait for a
@@ -97,9 +119,12 @@
 //!   Commit's entry, keep the refusal path of decision mimid-1wgh.368
 //!   and wait for the user.
 
-use rusqlite::{OptionalExtension, params};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::backoff::Backoff;
 use crate::users::tenant::Db;
 
 /// What an outbox entry sends.
@@ -177,6 +202,49 @@ pub(crate) enum Finish {
     },
 }
 
+/// How long an entry the provider answers `serverFail`,
+/// `serverUnavailable` or `unauthorized` waits before it is sent again:
+/// one minute after the first failure, doubling with each further
+/// failure to at most an hour (equal jitter, [`Backoff`]). INVENTED, NOT
+/// FROM SPEC (bead mimid-hehk.286): the stream has no schedule for these,
+/// and a provider having one bad moment must not be asked at every sync,
+/// while a dead one must still be tried, bounded by the retention.
+pub(crate) const RETRY: Backoff =
+    Backoff::new(Duration::from_secs(60), Duration::from_secs(60 * 60));
+
+/// The longest an entry is kept for the provider's accepted-request
+/// record: 30 days, mimid-server's `ACCEPTED_RETENTION_MS`. INVENTED,
+/// NOT FROM SPEC (bead mimid-hehk.286): the live stream does not
+/// advertise it, only `messageRetention` (binary-live-stream.md §4.2), so
+/// the agent uses that when it is shorter and this as the ceiling.
+pub(crate) const ACCEPTED_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long an entry is kept when the provider's `messageRetention` is
+/// `retention` seconds (`None`: it keeps every message): the shorter of
+/// the two, at most [`ACCEPTED_RETENTION`].
+#[must_use]
+pub(crate) fn retention(retention: Option<u64>) -> Duration {
+    retention
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::MAX)
+        .min(ACCEPTED_RETENTION)
+}
+
+/// Whether an entry of `queued_at` (milliseconds) may be given up at
+/// `now` (milliseconds) with the provider's `retention`: it is at least
+/// that old. A `now` before `queued_at` (the clock went back) is not an
+/// age.
+#[must_use]
+pub(crate) fn expired(queued_at: u64, now: u64, retention: Duration) -> bool {
+    if now < queued_at {
+        // The clock went back: the entry is not old, and its retry times
+        // wait for the clock to catch up.
+        return false;
+    }
+    let retention = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
+    now - queued_at >= retention
+}
+
 /// One entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pending {
@@ -200,6 +268,20 @@ pub(crate) struct Pending {
     pub removed: Vec<String>,
     /// What to record once proposals or an external Commit are accepted.
     pub finish: Option<Finish>,
+    /// When it was queued, milliseconds since the Unix epoch on the
+    /// agent's clock: when its retention ends
+    /// ([`retention`]). Persisted, so a restart does not give it a
+    /// fresh one.
+    pub queued_at: u64,
+    /// When it may be sent again after a retryable failure, milliseconds
+    /// since the Unix epoch on the agent's clock; 0 means at once. Kept
+    /// with the entry, so a restart in the middle of a backoff does not
+    /// send it early.
+    pub retry_at: u64,
+    /// How many times in a row the provider has answered this entry
+    /// `serverFail`, `serverUnavailable` or `unauthorized`: the backoff's
+    /// doubling count ([`RETRY`]).
+    pub failures: u32,
 }
 
 impl Pending {
@@ -226,12 +308,61 @@ CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT,
                      content BLOB,
                      removed TEXT NOT NULL,
                      finish TEXT,
-                     silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)));
+                     silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)),
+                     queued_at INTEGER NOT NULL DEFAULT 0,
+                     retry_at INTEGER NOT NULL DEFAULT 0,
+                     failures INTEGER NOT NULL DEFAULT 0);
 CREATE UNIQUE INDEX outbox_user_id ON outbox (user_id, id);
 ";
 
+/// Adds the retry columns to an `outbox` table made before bead
+/// mimid-hehk.286, in the caller's transaction. An existing row's
+/// `queued_at` is the time of the upgrade: when it was queued is not
+/// recorded, and giving it a whole retention from now loses less than
+/// treating it as already expired. A row written since, including one
+/// whose `queued_at` a test sets to 0, is left alone.
+pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
+    let mut added_queued_at = false;
+    for (name, alter) in [
+        (
+            "queued_at",
+            "ALTER TABLE outbox ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "retry_at",
+            "ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "failures",
+            "ALTER TABLE outbox ADD COLUMN failures INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        let present: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('outbox') WHERE name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !present {
+            connection.execute_batch(alter)?;
+            added_queued_at |= name == "queued_at";
+        }
+    }
+    if added_queued_at {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        connection.execute(
+            "UPDATE outbox SET queued_at = ?1 WHERE queued_at = 0",
+            [to_sql_int(u64::try_from(now).unwrap_or(u64::MAX))],
+        )?;
+    }
+    Ok(())
+}
+
 /// Adds an entry of `db`'s user inside the caller's transaction; returns
-/// its number.
+/// its number. One argument per column the entry has.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert(
     db: Db<'_>,
     room: &str,
@@ -240,16 +371,50 @@ pub(crate) fn insert(
     content: Option<&[u8]>,
     removed: &[String],
     finish: Option<&Finish>,
+    queued_at: u64,
 ) -> rusqlite::Result<i64> {
     let (connection, user) = (db.connection(), db.user());
     let removed = to_text(&removed)?;
     let finish = finish.map(to_text).transpose()?;
     connection.execute(
-        "INSERT INTO outbox (user_id, room, kind, wire, content, removed, finish)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![user, room, kind.as_sql(), wire, content, removed, finish],
+        "INSERT INTO outbox (user_id, room, kind, wire, content, removed, finish, queued_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            user,
+            room,
+            kind.as_sql(),
+            wire,
+            content,
+            removed,
+            finish,
+            to_sql_int(queued_at)
+        ],
     )?;
     Ok(connection.last_insert_rowid())
+}
+
+/// Records that entry `id` was answered in a way that backs off: it may
+/// be sent again at `retry_at` (milliseconds), its `failures` count.
+pub(crate) fn schedule_retry(
+    db: Db<'_>,
+    id: i64,
+    failures: u32,
+    retry_at: u64,
+) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
+    connection.execute(
+        "UPDATE outbox SET failures = ?3, retry_at = ?4 WHERE user_id = ?1 AND id = ?2",
+        params![user, id, i64::from(failures), to_sql_int(retry_at)],
+    )?;
+    Ok(())
+}
+
+fn to_sql_int(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn from_sql_int(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
 }
 
 fn to_text<T: Serialize + ?Sized>(value: &T) -> rusqlite::Result<String> {
@@ -323,7 +488,8 @@ pub(crate) fn get(db: Db<'_>, id: i64) -> rusqlite::Result<Option<Pending>> {
     let (connection, user) = (db.connection(), db.user());
     connection
         .query_row(
-            "SELECT id, room, kind, wire, content, removed, finish FROM outbox
+            "SELECT id, room, kind, wire, content, removed, finish,
+                    queued_at, retry_at, failures FROM outbox
              WHERE user_id = ?1 AND id = ?2",
             params![user, id],
             row,
@@ -336,7 +502,8 @@ pub(crate) fn get(db: Db<'_>, id: i64) -> rusqlite::Result<Option<Pending>> {
 pub(crate) fn all(db: Db<'_>) -> rusqlite::Result<Vec<Pending>> {
     let (connection, user) = (db.connection(), db.user());
     let mut select = connection.prepare(
-        "SELECT id, room, kind, wire, content, removed, finish FROM outbox
+        "SELECT id, room, kind, wire, content, removed, finish,
+                queued_at, retry_at, failures FROM outbox
          WHERE user_id = ?1 ORDER BY id",
     )?;
     let rows = select.query_map([user], row)?;
@@ -393,6 +560,9 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
             Ok(finish) => finish,
             Err(_) => return Ok(Err(bad("finish"))),
         },
+        queued_at: from_sql_int(row.get(7)?),
+        retry_at: from_sql_int(row.get(8)?),
+        failures: u32::try_from(row.get::<_, i64>(9)?).unwrap_or(u32::MAX),
     }))
 }
 
@@ -444,6 +614,7 @@ mod tests {
             None,
             &[],
             None,
+            0,
         )
         .unwrap();
         let first = insert(
@@ -454,6 +625,7 @@ mod tests {
             Some(b"content"),
             &[],
             None,
+            0,
         )
         .unwrap();
         let second = insert(
@@ -464,6 +636,7 @@ mod tests {
             None,
             &["mimi://a.example/u/bob".to_owned()],
             None,
+            0,
         )
         .unwrap();
         let leave = Finish::Leave { alone: true };
@@ -475,6 +648,7 @@ mod tests {
             None,
             &[],
             Some(&leave),
+            0,
         )
         .unwrap();
         let join = Finish::Join {
@@ -489,6 +663,7 @@ mod tests {
             None,
             &[],
             Some(&join),
+            0,
         )
         .unwrap();
         let entries = all(user.on(&connection)).unwrap();
@@ -503,6 +678,9 @@ mod tests {
                     content: Some(b"content".to_vec()),
                     removed: Vec::new(),
                     finish: None,
+                    queued_at: 0,
+                    retry_at: 0,
+                    failures: 0,
                 },
                 Pending {
                     id: second,
@@ -512,6 +690,9 @@ mod tests {
                     content: None,
                     removed: vec!["mimi://a.example/u/bob".to_owned()],
                     finish: None,
+                    queued_at: 0,
+                    retry_at: 0,
+                    failures: 0,
                 },
                 Pending {
                     id: third,
@@ -521,6 +702,9 @@ mod tests {
                     content: None,
                     removed: Vec::new(),
                     finish: Some(leave),
+                    queued_at: 0,
+                    retry_at: 0,
+                    failures: 0,
                 },
                 Pending {
                     id: fourth,
@@ -530,6 +714,9 @@ mod tests {
                     content: None,
                     removed: Vec::new(),
                     finish: Some(join),
+                    queued_at: 0,
+                    retry_at: 0,
+                    failures: 0,
                 },
             ]
         );
@@ -540,6 +727,75 @@ mod tests {
         remove(user.on(&connection), first).unwrap();
         assert_eq!(all(user.on(&connection)).unwrap(), entries[1..]);
         assert_eq!(get(user.on(&connection), first).unwrap(), None);
+    }
+
+    /// An `outbox` table made before bead mimid-hehk.286 gains the retry
+    /// columns when it is opened, and its existing entries get a whole
+    /// retention from then, since when they were queued was not kept. A
+    /// later open leaves a row's own `queued_at` alone.
+    #[test]
+    fn an_old_outbox_gains_the_retry_columns_once() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(crate::users::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     user_id INTEGER NOT NULL REFERENCES users(id),
+                     room TEXT NOT NULL,
+                     kind TEXT NOT NULL
+                         CHECK (kind IN ('message', 'commit', 'proposals', 'external_commit')),
+                     wire BLOB NOT NULL,
+                     content BLOB,
+                     removed TEXT NOT NULL,
+                     finish TEXT,
+                     silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)));
+                 CREATE UNIQUE INDEX outbox_user_id ON outbox (user_id, id);",
+            )
+            .unwrap();
+        let user = crate::users::add(&connection, "mimi://a.example/u/one", "t").unwrap();
+        connection
+            .execute(
+                "INSERT INTO outbox (user_id, room, kind, wire, removed)
+                 VALUES (?1, 'mimi://a.example/r/one', 'message', x'00', '[]')",
+                [user.user_id()],
+            )
+            .unwrap();
+        ensure_schema(&connection).unwrap();
+        let (queued_at, retry_at, failures): (i64, i64, i64) = connection
+            .query_row(
+                "SELECT queued_at, retry_at, failures FROM outbox",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(queued_at > 0, "{queued_at}");
+        assert_eq!((retry_at, failures), (0, 0));
+        // A value written since is not taken for an old row's default.
+        connection
+            .execute("UPDATE outbox SET queued_at = 0", [])
+            .unwrap();
+        ensure_schema(&connection).unwrap();
+        let queued_at: i64 = connection
+            .query_row("SELECT queued_at FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(queued_at, 0);
+    }
+
+    #[test]
+    fn the_retention_is_the_providers_at_most_the_replay_ceiling() {
+        assert_eq!(retention(None), ACCEPTED_RETENTION);
+        assert_eq!(retention(Some(1)), Duration::from_secs(1));
+        assert_eq!(retention(Some(u64::MAX)), ACCEPTED_RETENTION);
+        assert_eq!(retention(Some(0)), Duration::ZERO);
+    }
+
+    #[test]
+    fn an_entry_expires_at_the_retention_but_not_before_its_queued_at() {
+        assert!(!expired(1_000, 999, Duration::ZERO));
+        assert!(expired(1_000, 1_000, Duration::ZERO));
+        assert!(!expired(1_000, 1_099, Duration::from_millis(100)));
+        assert!(expired(1_000, 1_100, Duration::from_millis(100)));
+        assert!(!expired(1_000, 1_100, Duration::from_millis(101)));
     }
 
     /// The stored form of a removal of this user's clients, which a

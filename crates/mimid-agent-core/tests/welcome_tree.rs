@@ -36,7 +36,7 @@ use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{RatchetTreeOption, RatchetTreeRepresentation};
 use mimi_protocol::{FanoutEvent, FanoutMessage};
 use mimid_agent_core::lookup::{RoomLookup, RoomRefusal};
-use mimid_agent_core::{Agent, AgentConfig, DidWebvhConfig, Event, HostOptions};
+use mimid_agent_core::{Agent, AgentConfig, DATABASE_FILE, DidWebvhConfig, Event, HostOptions};
 use mimid_server::store::FanoutKind;
 use mimid_server::stream::StreamOptions;
 
@@ -256,6 +256,29 @@ async fn a_tree_fetch_answered_retry_later_or_server_fail_keeps_the_welcome() {
     for (bob, (code, retry_after)) in bobs.iter_mut().zip(answers) {
         let provider = bob.provider_handle();
         provider.answer_requests_after(OpKind::FetchGroupInfo, None, code, retry_after, 1);
+        // The first fetch is answered as above; the agent keeps the
+        // Welcome and backs off (bead mimid-hehk.286), so the test moves
+        // its clock to the end of the first wait rather than waiting it.
+        let mut changed = server.changed();
+        loop {
+            let events = bob.poll().await.unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Event::Problem { .. })),
+                "{code}: {events:#?}"
+            );
+            if provider.requests(OpKind::FetchGroupInfo) > 0 {
+                break;
+            }
+            common::look_again(
+                "the first tree fetch",
+                &mut changed,
+                Some(&bob.stream_wake()),
+            )
+            .await;
+        }
+        bob.advance_clock(std::time::Duration::from_secs(60));
         let number = poll_until(bob, &server, |e| match e {
             Event::InviteArrived { number } => Some(*number),
             _ => None,
@@ -286,4 +309,94 @@ async fn a_room_too_large_to_send_is_looked_up_as_too_large() {
         alice.room_details(&room).await.unwrap(),
         RoomLookup::Refused(RoomRefusal::TooLarge)
     );
+}
+
+/// Bead mimid-hehk.286: a Welcome whose tree fetch keeps failing is not
+/// asked for again at every receive, and once the KeyPackage it was
+/// encrypted to is past `not_after` it is dropped with a Problem, freeing
+/// its pending-invite slot.
+#[cfg(feature = "fail-points")]
+#[tokio::test]
+async fn a_failing_tree_fetch_backs_off_and_stops_at_key_package_expiry() {
+    use std::time::Duration;
+
+    use mimid_live::{OpKind, code};
+
+    let probe = scene(None).await;
+    let full_len = stored_welcome(&probe.server, &probe.room).await.len();
+    drop(probe);
+    let Scene {
+        _dir: dir,
+        server,
+        mut bobs,
+        ..
+    } = scene(Some(full_len - 1)).await;
+    let bob = &mut bobs[0];
+    let provider = bob.provider_handle();
+    provider.answer_requests(OpKind::FetchGroupInfo, None, code::SERVER_FAIL, u32::MAX);
+
+    // Poll until the Welcome has been read and the first tree fetch has
+    // failed. The server's own change is the wake-up.
+    let mut changed = server.changed();
+    loop {
+        let events = bob.poll().await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Problem { .. })),
+            "{events:#?}"
+        );
+        if provider.requests(OpKind::FetchGroupInfo) > 0 {
+            break;
+        }
+        common::look_again(
+            "the first tree fetch",
+            &mut changed,
+            Some(&bob.stream_wake()),
+        )
+        .await;
+    }
+    assert_eq!(provider.requests(OpKind::FetchGroupInfo), 1);
+
+    // The next receive is too soon.
+    let events = bob.poll().await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Problem { .. })),
+        "{events:#?}"
+    );
+    assert_eq!(
+        provider.requests(OpKind::FetchGroupInfo),
+        1,
+        "the tree was fetched again at once"
+    );
+
+    // At the end of the first backoff it is asked again.
+    bob.advance_clock(Duration::from_secs(60));
+    bob.poll().await.unwrap();
+    assert_eq!(provider.requests(OpKind::FetchGroupInfo), 2);
+
+    // Past the KeyPackage's not_after the Welcome is dropped with a
+    // Problem and no further request is made.
+    bob.advance_clock(Duration::from_secs(366 * 24 * 60 * 60));
+    let events = bob.poll().await.unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Problem { description, .. } if description.contains("KeyPackage")
+        )),
+        "{events:#?}"
+    );
+    assert!(bob.invites().is_empty());
+    assert_eq!(
+        provider.requests(OpKind::FetchGroupInfo),
+        2,
+        "the expired Welcome was fetched again"
+    );
+    let db = rusqlite::Connection::open(dir.path().join("bob1").join(DATABASE_FILE)).unwrap();
+    let awaiting: i64 = db
+        .query_row("SELECT COUNT(*) FROM awaiting_tree", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(awaiting, 0, "the pending-invite slot is still held");
 }

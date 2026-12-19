@@ -21,7 +21,9 @@
 //!   tree ([`Awaiting`]), one row per Welcome written once and deleted
 //!   when it becomes an invite or is dropped, read when its tree is
 //!   fetched (bead mimid-hehk.319), the `schema_version` part
-//!   `awaiting_tree`;
+//!   `awaiting_tree`; the row's number is in the `agent_state` record
+//!   with the room, the retry count and next try, and the KeyPackage's
+//!   `not_after` (bead mimid-hehk.286);
 //! - `consumed_welcome`: the digest of each Welcome already used
 //!   ([`Consumed`]), so a second copy is dropped, one row per Welcome
 //!   written once and deleted when it is the oldest past
@@ -344,6 +346,24 @@ pub(crate) struct Awaiting {
     /// The SHA-256 digest of the Welcome ([`welcome_digest`]).
     #[serde(skip)]
     pub digest: Digest,
+    /// The last second at which the KeyPackage this Welcome names may be
+    /// added (RFC 9420 §7.2 `not_after`), read from the KeyPackage when
+    /// the Welcome is kept (bead mimid-hehk.286). Past it the Welcome
+    /// cannot become an invite, so it is dropped instead of being fetched
+    /// for ever. `None` when the KeyPackage was not held (a state saved
+    /// before this was recorded): the next fetch tries to learn it.
+    #[serde(default)]
+    pub key_package_not_after: Option<u64>,
+    /// How many tree fetches in a row have failed in a way that may
+    /// pass: the doubling count of the per-Welcome backoff
+    /// ([`crate::backoff`]; bead mimid-hehk.286).
+    #[serde(default)]
+    pub failures: u32,
+    /// When the tree may be fetched again after a failure, milliseconds
+    /// since the Unix epoch on the agent's clock; 0 means at once. Kept
+    /// in the state, so a restart does not start the backoff again.
+    #[serde(default)]
+    pub retry_at: u64,
 }
 
 /// A Welcome already joined, declined, discarded or evicted, so that a
@@ -963,6 +983,9 @@ impl State {
             group,
             digest: welcome_digest(&welcome),
             welcome: Octets::Unsaved(welcome),
+            key_package_not_after: None,
+            failures: 0,
+            retry_at: 0,
         });
     }
 
@@ -1361,12 +1384,15 @@ impl StateDir {
                     .map_err(schema)?;
             }
             // Bead mimid-9pkw: a users table made by an earlier build has
-            // no operator column; adding one is the one change to an
-            // existing multi-user database.
+            // no operator column; bead mimid-hehk.286's outbox retry
+            // columns are added the same way. Both are additive changes
+            // to an existing multi-user database; its schema version
+            // stays.
             connection
                 .execute_batch(crate::users::SCHEMA)
                 .map_err(schema)?;
             crate::users::ensure_operator_column(connection).map_err(schema)?;
+            crate::outbox::ensure_schema(connection).map_err(schema)?;
             for (part, version, tables) in [
                 (INVITES_SCHEMA_PART, INVITES_SCHEMA_VERSION, INVITES_SCHEMA),
                 (HELD_SCHEMA_PART, HELD_SCHEMA_VERSION, HELD_SCHEMA),
