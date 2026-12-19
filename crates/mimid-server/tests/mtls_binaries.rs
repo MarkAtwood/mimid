@@ -1588,14 +1588,25 @@ async fn pkix_refuses_missing_wrong_domain_untrusted_and_expired_certificates() 
     }
     let reasons = refusal_reasons(&a, 4).await;
     // The path errors are webpki's, mapped to MIMI's reasons (RFC 5280 §6.1).
+    // Their source detail follows the reason, so assert the stable prefix:
+    // the last one also carries the certificate's expiry time.
     assert_eq!(
-        reasons,
+        reasons[..2],
         [
             "no credentials",
-            "certificate refused: no dNSName for the domain",
-            "certificate path refused: no path to a trusted anchor",
-            "certificate path refused: validity period check failed at chain index 0",
+            "certificate refused: no dNSName for the domain"
         ]
+    );
+    assert!(
+        reasons[2].starts_with("certificate path refused: no path to a trusted anchor"),
+        "{:?}",
+        reasons
+    );
+    assert!(
+        reasons[3]
+            .starts_with("certificate path refused: validity period check failed at chain index 0"),
+        "{:?}",
+        reasons
     );
     assert!(a.consent_from("b.example").await.is_empty());
 
@@ -1772,9 +1783,10 @@ async fn pkix_through_a_trusted_proxy() {
     assert_eq!(ask(&untrusted, &a_base, None).await.0, 403);
     let reasons = refusal_reasons(&a, 3).await;
     assert_eq!(reasons[..2], ["no credentials", "no credentials"]);
-    assert_eq!(
-        reasons[2],
-        "certificate path refused: no path to a trusted anchor"
+    assert!(
+        reasons[2].starts_with("certificate path refused: no path to a trusted anchor"),
+        "{}",
+        reasons[2]
     );
 
     // b.example's binary, through the proxy: bob's grant reaches a.
