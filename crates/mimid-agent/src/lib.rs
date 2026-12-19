@@ -271,8 +271,8 @@
 //!   the users running, and deleted, oldest first and never within an
 //!   hour of upload, when an upload needs room or by the sweep; blobs
 //!   Messages name have no quota. A user's share counts the uploads
-//!   recorded in memory, so after a restart the uploads from before it
-//!   count against the total only.
+//!   recorded in the user's `uploads` rows, loaded when the store opens,
+//!   so a restart counts them again (bead mimid-hehk.323).
 //! - Sending a file needs a mimid server that stores attachments; a
 //!   received attachment whose fetch fails is retried on later syncs and
 //!   left out only when it fails for good (see mimid-agent-jmap's

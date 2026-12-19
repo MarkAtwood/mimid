@@ -301,6 +301,7 @@ async fn every_table_is_keyed_by_its_user_or_said_to_be_global() {
         "rooms",
         "messages",
         "blob_refs",
+        "uploads",
         "credentials",
         "operator_token",
         "credential_secrets",

@@ -199,10 +199,9 @@ pub struct Store {
     /// The blobs this user uploaded, each with when it last did
     /// ([`Store::record_upload`]), which [`Store::may_read_blob`] lets
     /// this user read for [`crate::blobs::MIN_UNREFERENCED_AGE`] (bead
-    /// mimid-hehk.67).
-    // ponytail: in memory, so a restart forgets them and an upload no
-    // message names yet is the uploader's no more; the upgrade is a
-    // per-user table, which needs a schema version.
+    /// mimid-hehk.67). Kept in the user's `uploads` rows and loaded when
+    /// the database opens, so a restart counts them against the user's
+    /// share too (bead mimid-hehk.323).
     uploads: Arc<Mutex<BTreeMap<String, std::time::SystemTime>>>,
     /// Held across one upload ([`Store::put_blob_at`]), so the user's
     /// uploads are counted against their share one at a time.
@@ -300,7 +299,13 @@ pub(crate) struct StoreIo {
     /// Serializes one user's uploads through quota admission, as
     /// [`Store::put_blob_at`] does on the caller's thread.
     upload_turn: Arc<Mutex<()>>,
+    /// The user's uploads, each with when it last happened, as loaded
+    /// from the user's `uploads` rows and recorded since
+    /// ([`Store::record_upload`]).
     uploads: Arc<Mutex<BTreeMap<String, std::time::SystemTime>>>,
+    /// The database's write gate, taken before `file` when an upload is
+    /// recorded, as [`Store::write`] takes it.
+    gate: Arc<mimid_agent_core::write_gate::WriteGate>,
     state: Arc<Mutex<State>>,
     frontends: Arc<Mutex<Vec<Arc<dyn Frontend>>>>,
     file: Arc<Mutex<Option<Database>>>,
@@ -359,11 +364,59 @@ impl StoreIo {
         Ok(info)
     }
 
-    /// [`Store::record_upload`].
+    /// [`Store::record_upload`]: keeps the upload in memory, and in the
+    /// user's `uploads` row when the store has a database, so a restart
+    /// counts it against the user's share and lets the user read it
+    /// (bead mimid-hehk.323).
     fn record_upload(&self, id: &str, now: std::time::SystemTime) {
         let mut uploads = lock(self.uploads.as_ref());
         uploads.retain(|_, at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
         uploads.insert(id.to_owned(), now);
+        drop(uploads);
+        self.persist_upload(id, now);
+    }
+
+    /// Writes upload `id` at `at` to the user's `uploads` row, after the
+    /// database's write gate is taken before the file's lock, the order
+    /// [`Store::write`] uses. On a thread a runtime drives, a turn that is
+    /// not free at once is awaited on the runtime, as a credential's last
+    /// use is (`credentials::CheckState`), so this never blocks it. A
+    /// failure is logged: the upload still counts in this run.
+    fn persist_upload(&self, id: &str, at: std::time::SystemTime) {
+        let gate = Arc::clone(&self.gate);
+        let file = Arc::clone(&self.file);
+        let id = id.to_owned();
+        let write = move || {
+            let mut file = lock(file.as_ref());
+            let Some(database) = file.as_mut() else {
+                return;
+            };
+            if let Err(error) = database.record_upload(&id, at) {
+                tracing::warn!(
+                    name: "agent_upload_unrecorded",
+                    error = &error as &dyn std::error::Error,
+                    "the user's upload could not be recorded; it counts in this run only"
+                );
+            }
+        };
+        match gate.try_enter() {
+            Some(turn) => {
+                write();
+                drop(turn);
+            }
+            None => match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(async move {
+                        let _turn = gate.turn().await;
+                        write();
+                    });
+                }
+                Err(_) => {
+                    let _turn = gate.enter();
+                    write();
+                }
+            },
+        }
     }
 
     /// The store's and front ends' blob ids, under the state lock.
@@ -549,6 +602,8 @@ impl Store {
             self.restore(state);
         }
         *self.self_state() = database.load_self_state()?;
+        let uploads = database.read_uploads()?;
+        self.merge_uploads(uploads);
         *self.file.lock().unwrap_or_else(PoisonError::into_inner) = Some(database);
         Ok(())
     }
@@ -1039,7 +1094,8 @@ impl Store {
     /// names it ([`Store::referenced_blobs`]), or a front end's `ext`
     /// does ([`Frontend::named_blobs`]), or the user uploaded it less
     /// than [`crate::blobs::MIN_UNREFERENCED_AGE`] ago
-    /// ([`Store::record_upload`]). The blob store is every user's, and a
+    /// ([`Store::record_upload`], kept in the user's `uploads` rows and
+    /// loaded at open; bead mimid-hehk.323). The blob store is every user's, and a
     /// blob's id is the SHA-256 of its content, so without this one user
     /// could fetch another's file by its id, or test whether anyone here
     /// holds a file by hashing it (docs/design/multi-user-agent.md §2.3,
@@ -1066,7 +1122,10 @@ impl Store {
     /// [`Store::may_read_blob`] honours for
     /// [`crate::blobs::MIN_UNREFERENCED_AGE`] (RFC 8620 §6's hour), and
     /// forgets uploads older than that. Every upload path calls it:
-    /// [`Store::put_blob_at`].
+    /// [`Store::put_blob_at`]. When the store has a database, the record is
+    /// kept in the user's `uploads` row as well as in memory, and loaded
+    /// from there when the database opens, so it survives a restart (bead
+    /// mimid-hehk.323).
     pub fn record_upload(&self, id: &str, now: std::time::SystemTime) {
         self.io_parts().record_upload(id, now);
     }
@@ -1089,9 +1148,10 @@ impl Store {
     /// ([`BlobStore::put_upload`], with what is in use now,
     /// [`Store::blobs_in_use`]; bead mimid-hehk.291), under this user's
     /// share of the quota of unreferenced blobs, counted from the uploads
-    /// the store recorded within [`crate::blobs::MIN_UNREFERENCED_AGE`],
-    /// and the directory's total (bead mimid-hehk.292), records it
-    /// ([`Store::record_upload`]), and returns its id, size and digest.
+    /// the store recorded within [`crate::blobs::MIN_UNREFERENCED_AGE`]
+    /// (the user's `uploads` rows, loaded at open), and the directory's
+    /// total (bead mimid-hehk.292), records it ([`Store::record_upload`]),
+    /// and returns its id, size and digest.
     /// The user's uploads take their turn here, so two at once cannot
     /// both pass a share with room for one; every user's upload then
     /// takes the directory's one lock in [`BlobStore::put_upload`], so
@@ -1168,6 +1228,28 @@ impl Store {
     /// user should be this store's.
     pub fn restore(&self, state: State) {
         *self.state() = state;
+    }
+
+    /// Merges the upload records read from the database with those made
+    /// since (bead mimid-hehk.323). One entry per blob id, so a record
+    /// that is both in the database and in memory is not counted twice;
+    /// the later time wins.
+    fn merge_uploads(&self, stored: BTreeMap<String, std::time::SystemTime>) {
+        let now = std::time::SystemTime::now();
+        let mut uploads = lock(self.uploads.as_ref());
+        uploads.retain(|_, at| now < *at + crate::blobs::MIN_UNREFERENCED_AGE);
+        for (id, at) in stored {
+            if now < at + crate::blobs::MIN_UNREFERENCED_AGE {
+                uploads
+                    .entry(id)
+                    .and_modify(|recorded| {
+                        if at > *recorded {
+                            *recorded = at;
+                        }
+                    })
+                    .or_insert(at);
+            }
+        }
     }
 
     /// The agent, for what the store has no method for (publishing
@@ -1354,6 +1436,7 @@ impl Store {
             blobs: Arc::clone(&self.blobs),
             upload_turn: Arc::clone(&self.upload_turn),
             uploads: Arc::clone(&self.uploads),
+            gate: Arc::clone(&self.gate),
             state: Arc::clone(&self.state),
             frontends: Arc::clone(&self.frontends),
             file: Arc::clone(&self.file),

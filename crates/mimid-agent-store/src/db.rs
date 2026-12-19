@@ -20,7 +20,10 @@
 //! beyond the primary keys. The schema version is the `store` row of the
 //! database's `schema_version` table ([`SCHEMA_VERSION`]), which the agent's
 //! tables share (`agent` row), not SQLite's `user_version`, which is one per
-//! database.
+//! database. The `uploads` table of the user's upload records (bead
+//! mimid-hehk.323) has a version of its own, the `uploads` row: it is
+//! additive, so a database of store version 16 gains it on its next open
+//! without a conversion of the records.
 //!
 //! [`Database::save`] writes what changed since the last save or load, and
 //! nothing else, in one transaction, so a crash leaves the database as
@@ -93,7 +96,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -182,6 +185,25 @@ pub const SCHEMA_VERSION: i64 = 16;
 
 /// The store's row in `schema_version`.
 const SCHEMA_PART: &str = "store";
+
+/// The `uploads` table's row in `schema_version` (bead
+/// mimid-hehk.323). It has a version of its own, rather than a bump of
+/// [`SCHEMA_VERSION`], because the table is additive: a database of the
+/// store's version 16 gains it on its next open, with its records
+/// untouched.
+const UPLOADS_SCHEMA_PART: &str = "uploads";
+/// The version of the `uploads` table.
+const UPLOADS_SCHEMA_VERSION: i64 = 1;
+/// The per-user upload records: one row per blob a user uploaded, with
+/// the time of its latest upload. The key is the user first, like every
+/// table of the store's, and the blob second, so recording the same
+/// upload again replaces its time instead of counting it twice.
+const UPLOADS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS uploads (user_id INTEGER NOT NULL REFERENCES users(id),
+                                    blob_id TEXT NOT NULL,
+                                    uploaded_at INTEGER NOT NULL,
+                                    PRIMARY KEY (user_id, blob_id));
+";
 
 /// How long a statement waits for the agent's write lock.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -631,6 +653,40 @@ impl Database {
                 )));
             }
         }
+        // The uploads table is versioned apart from the records' schema
+        // (bead mimid-hehk.323), so a database of store version 16 gains
+        // it here without a conversion. A later version is refused before
+        // anything of it is changed.
+        let tx = gate.begin(&mut connection).map_err(database)?;
+        let uploads_version: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM schema_version WHERE part = ?1",
+                [UPLOADS_SCHEMA_PART],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database)?;
+        match uploads_version {
+            None => {
+                tx.execute_batch(UPLOADS_SCHEMA).map_err(database)?;
+                tx.execute(
+                    "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
+                    params![UPLOADS_SCHEMA_PART, UPLOADS_SCHEMA_VERSION],
+                )
+                .map_err(database)?;
+                tx.commit().map_err(database)?;
+            }
+            Some(UPLOADS_SCHEMA_VERSION) => {
+                tx.execute_batch(UPLOADS_SCHEMA).map_err(database)?;
+                tx.commit().map_err(database)?;
+            }
+            Some(other) => {
+                return Err(malformed(format!(
+                    "uploads schema version {other}; this agent reads only version \
+                     {UPLOADS_SCHEMA_VERSION}"
+                )));
+            }
+        }
         Ok(Self {
             path: path.to_owned(),
             connection,
@@ -953,6 +1009,84 @@ impl Database {
             .collect::<Result<_, _>>()
             .map_err(self.error())
     }
+
+    /// Records that the user uploaded blob `id` at `at`, for
+    /// [`crate::Store::may_read_blob`] and the user's share of the
+    /// unreferenced-blob quota (bead mimid-hehk.323). One row per blob:
+    /// an upload of the same content again replaces its time rather than
+    /// counting it twice. Rows whose hour is up at `at` are deleted
+    /// first, so the table holds the user's current hour of uploads.
+    ///
+    /// The caller holds a turn of the database's write gate, as
+    /// [`crate::Store::save`] does; the transaction joins it.
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub(crate) fn record_upload(&mut self, id: &str, at: SystemTime) -> Result<(), FileError> {
+        let path = self.path.clone();
+        let database = |source| FileError::Database {
+            path: path.clone(),
+            source,
+        };
+        let tx = self.gate.begin(&mut self.connection).map_err(database)?;
+        let cutoff = at
+            .checked_sub(crate::blobs::MIN_UNREFERENCED_AGE)
+            .unwrap_or(UNIX_EPOCH);
+        tx.execute(
+            "DELETE FROM uploads WHERE user_id = ?1 AND uploaded_at <= ?2",
+            params![self.user, unix_nanos(cutoff)],
+        )
+        .map_err(database)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO uploads (user_id, blob_id, uploaded_at) VALUES (?1, ?2, ?3)",
+            params![self.user, id, unix_nanos(at)],
+        )
+        .map_err(database)?;
+        tx.commit().map_err(database)
+    }
+
+    /// The user's upload records, by blob id, with the time of the latest
+    /// upload of each (bead mimid-hehk.323).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub(crate) fn read_uploads(&self) -> Result<BTreeMap<String, SystemTime>, FileError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT blob_id, uploaded_at FROM uploads WHERE user_id = ?1")
+            .map_err(self.error())?;
+        let rows = statement
+            .query_map([self.user], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(self.error())?;
+        let mut uploads = BTreeMap::new();
+        for row in rows {
+            let (id, at) = row.map_err(self.error())?;
+            uploads.insert(id, from_unix_nanos(at));
+        }
+        Ok(uploads)
+    }
+}
+
+/// `at` as nanoseconds since the Unix epoch, saturated to SQLite's signed
+/// 64-bit integer. Before the epoch is 0; a SystemTime nanosecond count
+/// fits until the year 2262.
+fn unix_nanos(at: SystemTime) -> i64 {
+    let nanos = at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    i64::try_from(nanos).unwrap_or(i64::MAX)
+}
+
+/// The inverse of [`unix_nanos`]. A negative value is the epoch.
+fn from_unix_nanos(at: i64) -> SystemTime {
+    let nanos = u128::try_from(at).unwrap_or(0);
+    let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let subsec = u32::try_from(nanos % 1_000_000_000).unwrap_or(0);
+    UNIX_EPOCH + Duration::new(secs, subsec)
 }
 
 /// The prefix of a blob id before the hex SHA-256 that `blob_refs` keeps
@@ -1729,5 +1863,73 @@ mod tests {
         full(&db);
         let error = db.save_self_state(&mut table).unwrap_err();
         assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
+    }
+
+    #[test]
+    fn upload_rows_are_one_per_blob_and_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let first = format!("s{:064x}", 1);
+        let second = format!("s{:064x}", 2);
+        let mut db = open_db(&dir);
+        db.record_upload(&first, t0).unwrap();
+        db.record_upload(&second, t0 + Duration::from_secs(60))
+            .unwrap();
+        db.record_upload(&first, t0 + Duration::from_secs(120))
+            .unwrap();
+        let uploads = db.read_uploads().unwrap();
+        assert_eq!(uploads.len(), 2, "one blob has two rows");
+        assert_eq!(uploads[&first], t0 + Duration::from_secs(120));
+        drop(db);
+
+        let db = open_db(&dir);
+        let uploads = db.read_uploads().unwrap();
+        assert_eq!(uploads.len(), 2, "the rows did not survive the reopen");
+        assert_eq!(uploads[&first], t0 + Duration::from_secs(120));
+    }
+
+    #[test]
+    fn an_upload_row_past_its_hour_is_deleted_by_the_next_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let old = format!("s{:064x}", 1);
+        let fresh = format!("s{:064x}", 2);
+        let mut db = open_db(&dir);
+        db.record_upload(&old, t0).unwrap();
+        db.record_upload(&fresh, t0 + crate::blobs::MIN_UNREFERENCED_AGE)
+            .unwrap();
+        let uploads = db.read_uploads().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert!(uploads.contains_key(&fresh));
+    }
+
+    /// The uploads table has a version of its own (bead mimid-hehk.323),
+    /// so a store database made before it gains it without a conversion
+    /// of its records.
+    #[test]
+    fn a_store_database_without_uploads_gains_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        let mut db = open_db(&dir);
+        db.save(&State::new(BOB)).unwrap();
+        drop(db);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("DROP TABLE uploads; DELETE FROM schema_version WHERE part = 'uploads';")
+            .unwrap();
+        drop(connection);
+
+        let mut db = open_db(&dir);
+        assert!(db.read_uploads().unwrap().is_empty());
+        assert!(db.load(BOB).unwrap().is_some(), "the records were lost");
+        let version: i64 = db
+            .connection
+            .query_row(
+                "SELECT version FROM schema_version WHERE part = 'uploads'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, UPLOADS_SCHEMA_VERSION);
     }
 }

@@ -69,7 +69,7 @@ use serde_json::{Map, Value, json};
 /// hold no private key. The room catalogue's tables are in it: room URIs,
 /// who showed them and when. `users` is, because its rows are written
 /// without the columns that are secret ([`SECRET_COLUMNS`]).
-pub const PLAIN: [&str; 18] = [
+pub const PLAIN: [&str; 19] = [
     "agent_state",
     "bans",
     "blob_refs",
@@ -87,6 +87,7 @@ pub const PLAIN: [&str; 18] = [
     "rooms",
     "schema_version",
     "sqlite_sequence",
+    "uploads",
     "users",
 ];
 
@@ -273,7 +274,8 @@ pub struct Usage {
 /// # Limitations
 ///
 /// - A blob counts as of the user's last save, and only once a record
-///   names it: an upload no message names yet is no user's here.
+///   names it: an upload no message names yet is in the user's `uploads`
+///   rows (bead mimid-hehk.323), but not in this count.
 /// - A blob named by several users counts in full for each, so the
 ///   column does not add up to the directory's size.
 ///

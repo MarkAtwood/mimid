@@ -192,6 +192,7 @@ fn every_table_is_listed_with_its_rows_and_whether_it_needs_a_file() {
         "credentials",
         "operator_token",
         "credential_secrets",
+        "uploads",
     ] {
         let _ = named(name);
     }
@@ -205,6 +206,7 @@ fn every_table_is_listed_with_its_rows_and_whether_it_needs_a_file() {
 
     // And which of them a terminal may see.
     assert_eq!(named("messages")["needs_to_file"], false);
+    assert_eq!(named("uploads")["needs_to_file"], false);
     assert_eq!(
         named("credentials")["needs_to_file"],
         true,

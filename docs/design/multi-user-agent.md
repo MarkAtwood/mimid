@@ -178,10 +178,14 @@ attachment's thumbnail, a Chat's avatar); or one they uploaded within
 the JMAP front end refuses with `invalidProperties` a create or update
 naming a blob the user may not read, and a `blobId` inside the client's
 free-form `metadata` or `privateMetadata` names nothing. Uploads are
-recorded per store, in memory: a restart forgets them, so an upload
-nothing names yet is then no one's to read until it is uploaded again.
-The attachment link carries its own MAC and needs no
-login (agent-frontends.md §7.30).
+recorded in the user's `uploads` rows (`user_id`, `blob_id`,
+`uploaded_at`), one per blob, written as the upload is recorded and
+loaded when the store opens (bead mimid-hehk.323): a restart keeps both
+the user's share and their read of an upload nothing names yet, until
+its hour is up. The table has its own `schema_version` row, `uploads`,
+so a store database of version 16 gains it on its next open without a
+conversion of the records. The attachment link carries its own MAC and
+needs no login (agent-frontends.md §7.30).
 
 ## 3. Keeping users apart
 
@@ -1220,8 +1224,9 @@ As built (bead mimid-vc8m.7.1; mimid-agent's `users` module):
   does (`mimid_agent_store::dump::usage`): per user, the rows of
   `messages`, the rows of `rooms` not `left`, and the octets of the blob
   files the user's `blob_refs` name. A blob several users name counts
-  for each, and an upload no record names yet is no user's: those are
-  counted by no table.
+  for each. An upload no record names yet is in the user's `uploads`
+  rows, but this list counts only `blob_refs`, so it is in no user's
+  figure here.
 - **A running daemon.** Every command but `list` takes the state
   directory's lock; while a daemon holds it, see bead mimid-vc8m.7.2
   below. The commands are refused for a configuration with `user_uri`.
@@ -1594,7 +1599,9 @@ user's upload for up to that hour. Now:
   256 MiB, and `MAX_UNREFERENCED_BLOBS`, 256; decision mimid-1wgh.68's
   reasoning). It counts the user's own uploads that nothing names and
   whose hour is not up, from the uploads the user's store records
-  (`Store::record_upload`). An upload that would take them past either
+  (`Store::record_upload`), kept in the user's `uploads` rows and loaded
+  when the store opens, so a restart counts them again (bead
+  mimid-hehk.323). An upload that would take them past either
   is refused, and deletes nothing.
 - **The total** is the share times the users running, computed while
   running: the stores alive in the process that hold the blob directory
@@ -1602,7 +1609,8 @@ user's upload for up to that hour. Now:
   store is dropped). An upload that would take the directory's
   unreferenced blobs past it deletes the oldest older than the hour, as
   before, or is refused. It bounds what no running user's share counts:
-  uploads from before a restart, and those of a user since stopped.
+  the uploads of a user since stopped, and those from before a restart
+  whose user is not running.
 - **One check.** `BlobStore::put_upload`, reached only through
   `Store::put_blob`, which every front end's upload takes (JMAP's upload
   too). A user's uploads take their turn there, so two at once cannot
@@ -1617,12 +1625,12 @@ user's upload for up to that hour. Now:
   `urn:ietf:params:jmap:error:overQuota`, and the front-end socket's
   `BlobPut` `forbidden`. The test is
   `crates/mimid-agent-store/tests/expiry.rs`
-  (`one_users_uploads_leave_the_others_room`).
-- **Costs:** the uploads a user's store records are in memory, so after
-  a restart those from before it are no one's: they count against the
-  total only, and with fewer users running than before they can fill it
-  until their hour is up. The directory's lock is one per process, by
-  its path as given: another process (such as `mimid-agent users
+  (`one_users_uploads_leave_the_others_room`,
+  `an_upload_counts_against_its_users_share_once_after_a_restart`).
+- **Costs:** an upload's row is written when it is recorded; if that
+  write fails it is logged and the upload counts in the running store
+  only, so a restart forgets it. The directory's lock is one per process,
+  by its path as given: another process (such as `mimid-agent users
   remove`), or a store that names the directory by another path, has a
   lock of its own, and the total is only as exact as the stores that
   share it. Referenced blobs (received attachments, those of kept

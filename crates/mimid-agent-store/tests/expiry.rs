@@ -1410,6 +1410,54 @@ async fn one_users_uploads_leave_the_others_room() {
         .expect("the total did not grow with the users running");
 }
 
+/// Bead mimid-hehk.323 (regression): a user's uploads were recorded in
+/// memory only, so after a restart those from before it counted against
+/// the directory's total but not the user's share, and the user could no
+/// longer read them. Now they are in the user's `uploads` rows. One
+/// upload, a restart and one more must leave the user's share of two
+/// with room for the second but not a third: counting the first twice
+/// refuses the second, and forgetting it admits the third.
+#[tokio::test]
+async fn an_upload_counts_against_its_users_share_once_after_a_restart() {
+    use mimid_agent_store::api::BlobAccessError;
+    use mimid_agent_store::blobs::{BlobError, BlobQuota};
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let shared = dir.path().join("blobs");
+    let share = BlobQuota::new(1 << 20, 2);
+    let open = async |user| {
+        let blobs = BlobStore::open(&shared).unwrap().with_quota(share);
+        let store =
+            Store::new(agent(&server, user, dir.path()).await, InvitePolicy::Any).with_blobs(blobs);
+        store.open_database().await.unwrap();
+        store
+    };
+    let over_quota = |put: Result<_, BlobAccessError>| {
+        matches!(put, Err(BlobAccessError::Blob(BlobError::OverQuota)))
+    };
+
+    let alice = open(ALICE).await;
+    let first = alice.put_blob(b"alice's first").unwrap();
+    assert!(alice.may_read_blob(first.id.as_ref()));
+    drop(alice);
+
+    // A restart: a new agent and store over the same state directory and
+    // blob directory, with no save in between.
+    let alice = open(ALICE).await;
+    let _bob = open(BOB).await;
+    assert!(
+        alice.may_read_blob(first.id.as_ref()),
+        "the upload from before the restart is no longer the user's"
+    );
+    alice
+        .put_blob(b"alice's second")
+        .expect("the upload from before the restart was counted twice");
+    assert!(
+        over_quota(alice.put_blob(b"alice's third")),
+        "the upload from before the restart did not count against the user's share"
+    );
+}
+
 /// Bead mimid-hehk.24 (regression): an expired ban whose lift sends
 /// nothing is removed from the records, and its `BanLifted` is in the
 /// feed before the sync's receive fails. The sync stops in its receive

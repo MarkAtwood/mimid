@@ -81,7 +81,8 @@
 //!   had not registered yet is refused at registration, not counted
 //!   before.
 //! - `list`'s blob octets count a blob once per user who names it, as of
-//!   that user's last save; an upload no record names is no user's
+//!   that user's last save; an upload no record names is in the user's
+//!   `uploads` rows but not in this count
 //!   (`mimid_agent_store::dump::usage`).
 
 use std::io::Write;

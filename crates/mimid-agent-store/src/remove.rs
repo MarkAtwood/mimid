@@ -10,9 +10,10 @@
 //!
 //! # Limitations
 //!
-//! - An upload no record names yet is no user's (docs/design/
-//!   multi-user-agent.md §2.3), so a removed user's stays until an upload
-//!   needs its room ([`crate::blobs`]).
+//! - An upload no record names yet is not in `blob_refs`, so a removed
+//!   user's unreferenced upload files stay until an upload needs their
+//!   room ([`crate::blobs`]). Their `uploads` rows go with the user's
+//!   other rows (bead mimid-hehk.323).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

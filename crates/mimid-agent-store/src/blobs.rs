@@ -23,7 +23,9 @@
 //! (`BlobStore::share`). The caller says which blobs are referenced
 //! ([`crate::Store::blobs_in_use`]: any blob id a record or a front end
 //! names) and which are the uploader's own (those it uploaded within
-//! [`MIN_UNREFERENCED_AGE`], [`crate::Store::record_upload`]). An upload
+//! [`MIN_UNREFERENCED_AGE`], kept in the user's `uploads` rows and loaded
+//! by [`crate::Store::open_database`]; [`crate::Store::record_upload`]).
+//! An upload
 //! ([`BlobStore::put_upload`]) that would take the uploader's own
 //! unreferenced uploads younger than [`MIN_UNREFERENCED_AGE`] over their
 //! share is refused
@@ -70,13 +72,14 @@
 //!   (RFC 8620 §6's hour), so within the hour the quota bounds the
 //!   uploads but not a received attachment of a message deleted at once,
 //!   which the save after it deletes.
-//! - A user's share counts the uploads their store recorded, in memory:
-//!   after a restart, uploads from before it are no one's and count
-//!   against the total only, which they can fill, with fewer users
-//!   running than before, until their hour is up. A user's own uploads
-//!   are taken one at a time ([`crate::Store::put_blob`]); all users'
-//!   uploads take the directory's one lock, so the total holds across
-//!   them (bead mimid-hehk.317).
+//! - A user's share counts the uploads their store recorded within the
+//!   hour, kept in the user's `uploads` rows and loaded when the store
+//!   opens, so a restart counts them again (bead mimid-hehk.323). A row
+//!   that could not be written is logged and leaves the upload counted
+//!   in this run only. A user's own uploads are taken one at a time
+//!   ([`crate::Store::put_blob`]); all users' uploads take the
+//!   directory's one lock, so the total holds across them (bead
+//!   mimid-hehk.317).
 //! - The users running are counted as the stores alive in this process
 //!   that hold a store of this directory, by its path as given: a store
 //!   kept alive past its user's stop counts until it is dropped.
