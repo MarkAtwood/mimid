@@ -6,14 +6,13 @@
 //! of a room, where its view of that room stops being contiguous, and
 //! how far back either log still reaches.
 //!
-//! Two views an operator might expect are not here, and the reason is
-//! not that they were skipped:
+//! One view an operator might expect is not here, and the reason is not
+//! that it was skipped:
 //!
 //! - **The directory** is served to anyone at
 //!   [`crate::directory::DIRECTORY_PATH`] with no authorization
 //!   (protocol-07 §5.1), so it is one `curl` away and an admin route
 //!   for it would be a second way to be wrong about it.
-//! - **The directory**, as above.
 //!
 //! A follower's own position *is* here, which an earlier version of
 //! this module said was impossible (bead mimid-1wgh.172.3.3). The

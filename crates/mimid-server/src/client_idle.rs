@@ -4,8 +4,8 @@
 //! clean-room finding C6).
 //!
 //! mimid-server unbinds a signature key, and destroys its Client record as
-//! a Client/set destroy does (so Client/changes lists it as destroyed and
-//! its KeyPackages go with it), once for [`DEFAULT_CLIENT_IDLE_SECS`] (90
+//! `DestroyClient` does (so `ListClients` no longer lists it and its
+//! KeyPackages go with it), once for [`DEFAULT_CLIENT_IDLE_SECS`] (90
 //! days), or the operator's `client_idle_unbind_secs`, or never with
 //! `"unlimited"`:
 //!
@@ -17,10 +17,10 @@
 //! What counts as activity is what the server can tie to one signature
 //! key (INVENTED, NOT FROM SPEC; the note says "sent nothing"):
 //!
-//! - a `KeyPackage/set` create of a KeyPackage with that key;
-//! - a `Room/update` the hub accepted whose Commit carries an UpdatePath
-//!   with that key in its leaf, from a member or an external joiner;
-//! - a `GroupInfo/fetch` whose GroupInfoRequest names that key as
+//! - a `PublishKeyPackage` of a KeyPackage with that key;
+//! - an `Update` the hub accepted whose Commit carries an UpdatePath with
+//!   that key in its leaf, from a member or an external joiner;
+//! - a `FetchGroupInfo` whose GroupInfoRequest names that key as
 //!   `requestingSignatureKey` and that the hub answered `success`.
 //!
 //! The live stream's operations record it (`crate::stream`).
@@ -35,12 +35,12 @@
 //!
 //! # Limitations
 //!
-//! - `Room/send` is not activity: its PrivateMessage hides its sender
-//!   from the server. Nor are proposals, a Commit without an UpdatePath,
-//!   or reads (`Client/get`, `KeyPackage/get`, ...), which the account's
+//! - `Send` is not activity: its PrivateMessage hides its sender from
+//!   the server. Nor are proposals, a Commit without an UpdatePath, or
+//!   reads (`ListClients`, `ListKeyPackages`, ...), which the account's
 //!   token makes, not a signature key. A client that only sends
 //!   application messages, and keeps no KeyPackage, is unbound after the
-//!   period although it is in use; its next KeyPackage/set create or
+//!   period although it is in use; its next `PublishKeyPackage` or
 //!   external Commit binds it again.
 //! - A client with an unexpired KeyPackage, a last-resort one included,
 //!   is never idle, so a dead client's last-resort KeyPackage keeps it
