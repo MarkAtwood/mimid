@@ -518,7 +518,7 @@ pub enum StoreError {
     Corrupt(&'static str),
     /// The OS CSPRNG failed while minting an id.
     #[error("no system randomness")]
-    Random,
+    Random(#[source] mimi_mls::ErrorSource),
     /// The group of writes this one was part of did not commit, so
     /// nothing of it is stored (`group`). The cause is logged once for
     /// the group, as `store_group_commit_failed`.
@@ -532,6 +532,18 @@ mod tests {
 
     fn domain(s: &str) -> Domain {
         Domain::try_from(s.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn a_random_failure_keeps_its_source() {
+        let error = StoreError::Random(Box::new(mimi_mls::label::Error::Random(Box::new(
+            std::io::Error::other("rng"),
+        ))));
+        let source = std::error::Error::source(&error).expect("the random error is kept");
+        assert!(
+            source.downcast_ref::<mimi_mls::label::Error>().is_some(),
+            "{source:?}"
+        );
     }
 
     #[tokio::test]

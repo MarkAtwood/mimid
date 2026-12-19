@@ -52,7 +52,7 @@ impl HubSigningKey {
         let hpke = store
             .hub_hpke_key_or_insert(|| {
                 let (private, public) =
-                    label::HpkePrivateKey::generate().map_err(|_| HubError::KeyGeneration)?;
+                    label::HpkePrivateKey::generate().map_err(key_generation)?;
                 Ok::<_, HubError>(crate::store::StoredHpkeKey {
                     private_key: <[u8; 32]>::try_from(private.expose_private_key())
                         .map_err(|_| HubError::CorruptHubSecret)?,
@@ -129,15 +129,20 @@ impl std::fmt::Debug for HubSigningKey {
     }
 }
 
+/// [`HubError::KeyGeneration`] with the failure that caused it.
+fn key_generation(source: impl Into<mimi_mls::ErrorSource>) -> HubError {
+    HubError::KeyGeneration(source.into())
+}
+
 /// Generates fresh hub secrets with mimi-mls's key generation and
 /// randomness helpers (decision mimid-1wgh.6.16).
 fn generate() -> Result<StoredHubSecret, HubError> {
-    let pair = label::SignatureKeyPair::generate().map_err(|_| HubError::KeyGeneration)?;
-    let key = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).map_err(|_| HubError::KeyGeneration);
+    let pair = label::SignatureKeyPair::generate().map_err(key_generation)?;
+    let key = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).map_err(key_generation);
     Ok(StoredHubSecret {
         signature_private_key: key(pair.expose_signature_key())?,
         signature_public_key: key(pair.verification_key())?,
-        hub_key: label::random_array::<32>().map_err(|_| HubError::KeyGeneration)?,
+        hub_key: label::random_array::<32>().map_err(key_generation)?,
     })
 }
 
@@ -160,6 +165,17 @@ mod tests {
             label::SignatureKeyPair::from_raw(&a.signature_private_key, &b.signature_public_key)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn key_generation_keeps_its_source() {
+        let error = key_generation(label::Error::Random(Box::new(std::io::Error::other("rng"))));
+        let source = std::error::Error::source(&error).expect("the key error is kept");
+        assert!(
+            source.downcast_ref::<label::Error>().is_some(),
+            "{source:?}"
+        );
+        assert!(source.to_string().contains("random"), "{source}");
     }
 
     #[tokio::test]

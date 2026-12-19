@@ -415,8 +415,18 @@ pub enum Refusal {
     Nonce(NonceRefusal),
     /// The client certificate's path does not validate against the
     /// anchors for the provider (RFC 5280).
+    #[error("certificate path refused: {reason}")]
+    CertificatePath {
+        /// MIMI's wording for the failure.
+        reason: String,
+        /// What webpki said.
+        #[source]
+        source: webpki::Error,
+    },
+    /// The client certificate's path validates, but MIMI's own policy
+    /// refuses a key on it (its RSA size or a CA's KeyUsage).
     #[error("certificate path refused: {0}")]
-    CertificatePath(String),
+    CertificatePathPolicy(String),
     /// The client certificate is unusable for the provider: the reason.
     #[error("certificate refused: {0}")]
     Certificate(&'static str),
@@ -466,7 +476,9 @@ impl Refusal {
             // its domain is one line away from working, and the peer
             // could not previously learn that.
             Self::Certificate(_) => Some("certificate-rejected"),
-            Self::CertificatePath(_) => Some("certificate-path-rejected"),
+            Self::CertificatePath { .. } | Self::CertificatePathPolicy(_) => {
+                Some("certificate-path-rejected")
+            }
 
             // The TARGET's configuration: that no key is configured for
             // this peer is ours to know, not theirs. Say nothing.
@@ -1309,7 +1321,8 @@ impl RequestSigner {
         // -01 §13.2: a nonce on every request, so a replayed keyMaterial
         // (or anything else that hands out what runs out) is refused by a
         // verifier that tracks them. 16 random bytes, base64url.
-        let nonce = mimi_mls::label::random_array::<16>().map_err(|_| httpsig::Error::Random)?;
+        let nonce = mimi_mls::label::random_array::<16>()
+            .map_err(|source| httpsig::Error::Random(httpsig::RandomError::new(source)))?;
         self.sign_with_nonce(
             method,
             uri,

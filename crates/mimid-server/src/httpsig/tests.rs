@@ -521,6 +521,18 @@ fn content_digest_matches_rfc_9530_and_the_body() {
     assert_eq!(check_content_digest(&unknown, b"body"), Err(Error::Digest));
 }
 
+#[test]
+fn a_random_failure_keeps_its_source_chain_and_clone_equality() {
+    let error = Error::Random(RandomError::new(mimi_mls::label::Error::Random(Box::new(
+        std::io::Error::other("rng"),
+    ))));
+    let source = std::error::Error::source(&error).expect("the random error is kept");
+    assert_eq!(source.to_string(), "cannot generate random bytes");
+    let cause = source.source().expect("the OpenMLS cause is kept");
+    assert!(cause.to_string().contains("rng"), "{cause}");
+    assert_eq!(error.clone(), error);
+}
+
 fn headers_with_digest(value: &'static str) -> HeaderMap {
     let mut map = HeaderMap::new();
     map.insert(CONTENT_DIGEST, HeaderValue::from_static(value));

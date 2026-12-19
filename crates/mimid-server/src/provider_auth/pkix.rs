@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use der::Decode;
 use der::asn1::ObjectIdentifier;
 use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::pem::{Error as PemError, PemObject};
 use sha2::{Digest, Sha256};
 use webpki::anchor_from_trusted_cert;
 use x509_cert::Certificate;
@@ -79,9 +79,19 @@ const EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37"
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PkixConfigError {
-    /// The file cannot be read or holds no PEM certificate.
+    /// The file cannot be read as PEM.
     #[error("cannot read a PEM certificate from {}", path.display())]
     Pem {
+        /// The file.
+        path: PathBuf,
+        /// Why the PEM reader failed: a missing file, its permissions, a
+        /// malformed section, or an I/O error partway through.
+        #[source]
+        source: PemError,
+    },
+    /// The file holds no PEM certificate.
+    #[error("{} holds no PEM certificate", path.display())]
+    Empty {
         /// The file.
         path: PathBuf,
     },
@@ -129,11 +139,12 @@ impl std::fmt::Debug for PkixCertificates {
 fn load(path: &Path) -> Result<Vec<Anchor>, PkixConfigError> {
     let ders: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
         .and_then(Iterator::collect)
-        .map_err(|_| PkixConfigError::Pem {
+        .map_err(|source| PkixConfigError::Pem {
             path: path.to_owned(),
+            source,
         })?;
     if ders.is_empty() {
-        return Err(PkixConfigError::Pem {
+        return Err(PkixConfigError::Empty {
             path: path.to_owned(),
         });
     }
@@ -168,7 +179,8 @@ impl PkixCertificates {
     ///
     /// # Errors
     ///
-    /// A file that cannot be read or holds no X.509 certificate.
+    /// A file that cannot be read as PEM, holds no certificate, or holds a
+    /// certificate that is not usable as a trust anchor.
     pub fn new(config: &ProviderAuthConfig) -> Result<Option<Self>, PkixConfigError> {
         let global = load_all(&config.pkix_anchors)?;
         let mut peers = BTreeMap::new();
@@ -222,16 +234,17 @@ impl PkixCertificates {
         let validated = match path::validate(&cert_ders, &anchor_ders, now) {
             Ok(validated) => validated,
             Err(error) => {
-                return Outcome::Refused(Refusal::CertificatePath(path::error_string(
-                    &error, &cert_ders,
-                )));
+                return Outcome::Refused(Refusal::CertificatePath {
+                    reason: path::error_string(&error, &cert_ders),
+                    source: error,
+                });
             }
         };
         if let Some(problem) = path::rsa_size_problem(&validated.certificates, MIN_RSA_BITS) {
-            return Outcome::Refused(Refusal::CertificatePath(problem));
+            return Outcome::Refused(Refusal::CertificatePathPolicy(problem));
         }
         if let Some(problem) = path::ca_key_usage_problem(&validated.certificates) {
-            return Outcome::Refused(Refusal::CertificatePath(problem));
+            return Outcome::Refused(Refusal::CertificatePathPolicy(problem));
         }
         let leaf = &certs[0];
         match client_auth(leaf) {

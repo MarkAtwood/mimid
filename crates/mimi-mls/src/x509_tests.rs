@@ -178,7 +178,10 @@ fn a_member_whose_chain_does_not_validate_is_accepted_and_reported() {
     let (alice_group, _bob_group) = group_with(&alice, &bob);
     let reported = alice_group.x509_members(&other_trust(), NOW);
     assert!(
-        matches!(reported[0].problem, Some(ChainProblem::Untrusted(_))),
+        matches!(
+            reported[0].problem,
+            Some(ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_))
+        ),
         "{reported:?}"
     );
     assert_eq!(reported[0].user.as_deref(), Some("mimi://a.example/u/bob"));
@@ -305,7 +308,9 @@ fn an_identity_switches_to_x509_only_with_a_bound_valid_credential() {
     bob.support_x509(other_trust());
     assert!(matches!(
         bob.set_x509_credential(credential.clone(), NOW),
-        Err(Error::X509(X509Error::Chain(ChainProblem::Untrusted(_))))
+        Err(Error::X509(X509Error::Chain(
+            ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_)
+        )))
     ));
     bob.support_x509(ec_trust());
     bob.set_x509_credential(credential, NOW).expect("valid");
@@ -362,7 +367,9 @@ fn a_key_package_to_add_is_refused_unless_its_chain_validates() {
     );
     assert!(matches!(
         bob.x509(&other_trust(), NOW),
-        Err(X509Error::Chain(ChainProblem::Untrusted(_)))
+        Err(X509Error::Chain(
+            ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_)
+        ))
     ));
     let carol = verified(&x509_client("expired", ec_trust(), BEFORE_EXPIRY));
     assert_eq!(

@@ -92,8 +92,55 @@ pub enum Error {
     Digest,
     /// No random bytes could be had for a signature's `nonce`.
     #[error("no randomness for the signature nonce")]
-    Random,
+    Random(#[source] RandomError),
 }
+
+/// The random-generator failure behind [`Error::Random`].
+///
+/// [`Error`] is `Clone` and `PartialEq`, which the underlying
+/// `mimi_mls::label::Error` is not. This holds it in an
+/// [`std::sync::Arc`] and compares the rendered source, so a signing
+/// error keeps the cause without giving up those traits.
+#[derive(Clone)]
+pub struct RandomError {
+    error: std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+impl RandomError {
+    /// Keeps `error` as the source of a failed nonce generation.
+    pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync + 'static>>) -> Self {
+        let error: Box<dyn std::error::Error + Send + Sync + 'static> = error.into();
+        Self {
+            error: error.into(),
+        }
+    }
+}
+
+impl fmt::Debug for RandomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.error, f)
+    }
+}
+
+impl fmt::Display for RandomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for RandomError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+impl PartialEq for RandomError {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_string() == other.to_string()
+    }
+}
+
+impl Eq for RandomError {}
 
 /// An Ed25519 key that signs requests. Its `Debug` output never shows the
 /// private key, and the key is zeroized when dropped.

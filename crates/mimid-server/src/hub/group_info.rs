@@ -185,8 +185,8 @@ pub(super) fn response_len(
     ratchet_tree: &[u8],
 ) -> Result<usize, HubError> {
     let tbe = payload(group_info, ratchet_tree, Vec::new())?;
-    let (_, public) =
-        mimi_mls::label::HpkePrivateKey::generate().map_err(|_| HubError::KeyGeneration)?;
+    let (_, public) = mimi_mls::label::HpkePrivateKey::generate()
+        .map_err(|source| HubError::KeyGeneration(source.into()))?;
     let public = VLBytes::new(public)
         .tls_serialize_detached()
         .and_then(HPKEPublicKey::tls_deserialize_exact)

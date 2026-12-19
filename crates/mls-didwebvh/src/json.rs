@@ -108,9 +108,34 @@ impl<'de> Visitor<'de> for Strict {
 }
 
 /// Why a JSON text is not I-JSON.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("not I-JSON: {0}")]
-pub struct IJsonError(String);
+#[derive(Debug, Clone)]
+pub struct IJsonError {
+    /// The JSON error: a syntax error, a lone surrogate, a noncharacter,
+    /// or a duplicate member name.
+    source: std::sync::Arc<serde_json::Error>,
+}
+
+impl fmt::Display for IJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not I-JSON")
+    }
+}
+
+impl std::error::Error for IJsonError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // The `Arc` makes the error cloneable; the source itself is the
+        // serde_json error, not the wrapper.
+        Some(self.source.as_ref())
+    }
+}
+
+impl PartialEq for IJsonError {
+    fn eq(&self, other: &Self) -> bool {
+        self.source.to_string() == other.source.to_string()
+    }
+}
+
+impl Eq for IJsonError {}
 
 /// Checks that `text` is exactly one I-JSON value, with nothing but JSON
 /// whitespace around it.
@@ -123,7 +148,9 @@ pub fn check_i_json(text: &[u8]) -> Result<(), IJsonError> {
     Strict
         .deserialize(&mut deserializer)
         .and_then(|()| deserializer.end())
-        .map_err(|e| IJsonError(e.to_string()))
+        .map_err(|error| IJsonError {
+            source: std::sync::Arc::new(error),
+        })
 }
 
 #[cfg(test)]
@@ -185,5 +212,16 @@ mod tests {
         assert!(check_i_json(deep.as_bytes()).is_err());
         let fine = format!("{}{}", "[".repeat(100), "]".repeat(100));
         check_i_json(fine.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_json_failure_keeps_its_source() {
+        let error = check_i_json(br#"{"a":1,"a":2}"#).unwrap_err();
+        let source = std::error::Error::source(&error).expect("the serde_json error is kept");
+        assert!(source.to_string().contains("duplicate"), "{source}");
+        assert!(
+            source.downcast_ref::<serde_json::Error>().is_some(),
+            "{source:?}"
+        );
     }
 }

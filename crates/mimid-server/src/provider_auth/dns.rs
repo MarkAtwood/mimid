@@ -67,7 +67,7 @@ pub struct TxtAnswer {
 }
 
 /// Why a TXT lookup gave no answer.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum TxtLookupError {
     /// The name does not exist, or has no TXT records.
@@ -77,9 +77,21 @@ pub enum TxtLookupError {
     #[error("DNSSEC validation failed")]
     Bogus,
     /// The lookup failed: no answer, a server failure, a timeout.
-    #[error("DNS lookup failed: {0}")]
-    Failed(String),
+    #[error("DNS lookup failed")]
+    Failed(#[source] NetError),
 }
+
+impl PartialEq for TxtLookupError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NoRecords, Self::NoRecords) | (Self::Bogus, Self::Bogus) => true,
+            (Self::Failed(a), Self::Failed(b)) => a.to_string() == b.to_string(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TxtLookupError {}
 
 /// Looks up TXT records.
 pub trait TxtResolver: Send + Sync {
@@ -133,7 +145,7 @@ impl TxtResolver for HickoryTxtResolver {
                     return Err(TxtLookupError::NoRecords);
                 }
                 Err(NetError::Dns(DnsError::DnssecBogus)) => return Err(TxtLookupError::Bogus),
-                Err(error) => return Err(TxtLookupError::Failed(error.to_string())),
+                Err(error) => return Err(TxtLookupError::Failed(error)),
             };
             let mut records = Vec::new();
             for record in lookup.answers() {
@@ -174,7 +186,7 @@ impl super::dane::TlsaResolver for HickoryTxtResolver {
                     return Err(TxtLookupError::NoRecords);
                 }
                 Err(NetError::Dns(DnsError::DnssecBogus)) => return Err(TxtLookupError::Bogus),
-                Err(error) => return Err(TxtLookupError::Failed(error.to_string())),
+                Err(error) => return Err(TxtLookupError::Failed(error)),
             };
             let mut records = Vec::new();
             for record in lookup.answers() {
@@ -377,8 +389,8 @@ impl KeySource for DnsKeys {
                 Ok(answer) => answer,
                 Err(TxtLookupError::NoRecords) => return KeyLookup::Missing(Refusal::NoKeyRecord),
                 Err(TxtLookupError::Bogus) => return KeyLookup::Missing(Refusal::DnssecBogus),
-                Err(TxtLookupError::Failed(reason)) => {
-                    tracing::debug!(name, reason, "key record lookup failed");
+                Err(TxtLookupError::Failed(error)) => {
+                    tracing::debug!(name, reason = %error, "key record lookup failed");
                     return KeyLookup::Missing(Refusal::DnsFailure);
                 }
             };
@@ -438,5 +450,17 @@ mod live {
                 .await,
             Err(TxtLookupError::NoRecords)
         );
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_lookup_keeps_the_resolver_error_as_its_source() {
+        let error = TxtLookupError::Failed(NetError::Timeout);
+        let source = std::error::Error::source(&error).expect("the resolver error is kept");
+        assert!(source.downcast_ref::<NetError>().is_some(), "{source:?}");
     }
 }

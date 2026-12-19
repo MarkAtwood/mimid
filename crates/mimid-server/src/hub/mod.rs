@@ -2086,7 +2086,7 @@ pub enum HubError {
     },
     /// Fresh hub secrets could not be generated: no system randomness.
     #[error("cannot generate the hub secrets")]
-    KeyGeneration,
+    KeyGeneration(#[source] mimi_mls::ErrorSource),
     /// The stored hub private key does not match the stored public key.
     #[error("the stored hub key pair is corrupt")]
     CorruptHubSecret,
@@ -2207,7 +2207,7 @@ impl HubError {
             | Self::Unseal(_)
             | Self::Rebuild { .. }
             | Self::SnapshotMismatch { .. }
-            | Self::KeyGeneration
+            | Self::KeyGeneration(_)
             | Self::CorruptHubSecret
             | Self::MlsStore(_)
             | Self::Franking(_)

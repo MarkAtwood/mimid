@@ -166,7 +166,7 @@ pub enum AccountStoreError {
     BadTokenName,
     /// The OS CSPRNG failed.
     #[error("no system randomness")]
-    Random,
+    Random(#[source] mimi_mls::ErrorSource),
     /// A database operation failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -202,8 +202,8 @@ impl Store {
         if user_uri_domain(user_uri).as_ref() != Some(provider) {
             return Err(AccountStoreError::NotLocalUser);
         }
-        let random =
-            mimi_mls::label::random_array::<10>().map_err(|_| AccountStoreError::Random)?;
+        let random = mimi_mls::label::random_array::<10>()
+            .map_err(|source| AccountStoreError::Random(source.into()))?;
         let account_id = ulid(now_ms, random)?;
         let inserted =
             sqlx::query("INSERT INTO account (account_id, user_uri, created_at) VALUES (?, ?, ?)")
@@ -261,10 +261,11 @@ impl Store {
             return Err(AccountStoreError::BadTokenName);
         }
         let token = BearerToken(
-            mimi_mls::label::random_array::<TOKEN_LEN>().map_err(|_| AccountStoreError::Random)?,
+            mimi_mls::label::random_array::<TOKEN_LEN>()
+                .map_err(|source| AccountStoreError::Random(source.into()))?,
         );
         let id: String = mimi_mls::label::random_array::<{ TOKEN_ID_LEN / 2 }>()
-            .map_err(|_| AccountStoreError::Random)?
+            .map_err(|source| AccountStoreError::Random(source.into()))?
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
@@ -498,7 +499,8 @@ fn token_name_ok(name: &str) -> bool {
 /// [`StoreError::Random`] if the CSPRNG fails, and
 /// [`StoreError::OutOfRange`] if `ms` is past the ULID range.
 pub(super) fn random_ulid(ms: u64) -> Result<String, StoreError> {
-    let random = mimi_mls::label::random_array::<10>().map_err(|_| StoreError::Random)?;
+    let random = mimi_mls::label::random_array::<10>()
+        .map_err(|source| StoreError::Random(source.into()))?;
     ulid(ms, random)
 }
 
@@ -521,6 +523,18 @@ mod tests {
 
     fn domain(s: &str) -> Domain {
         Domain::try_from(s.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn a_random_failure_keeps_its_source() {
+        let error = AccountStoreError::Random(Box::new(mimi_mls::label::Error::Random(Box::new(
+            std::io::Error::other("rng"),
+        ))));
+        let source = std::error::Error::source(&error).expect("the random error is kept");
+        assert!(
+            source.downcast_ref::<mimi_mls::label::Error>().is_some(),
+            "{source:?}"
+        );
     }
 
     async fn store(dir: &tempfile::TempDir) -> Store {

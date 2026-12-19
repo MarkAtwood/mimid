@@ -370,7 +370,7 @@ mod tests {
                 LeafCheck::new(
                     None,
                     [0x02; 32],
-                    Some(&ChainProblem::Untrusted("no path".to_owned())),
+                    Some(&ChainProblem::UntrustedPolicy("no path".to_owned())),
                 ),
             ),
         ]);

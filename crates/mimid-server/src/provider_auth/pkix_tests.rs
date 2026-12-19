@@ -183,6 +183,28 @@ fn path_validation_refuses_wrong_anchors_weak_keys_and_expiry() {
 }
 
 #[test]
+fn a_webpki_path_refusal_keeps_its_source_but_a_policy_refusal_has_none() {
+    let a = domain("a.example");
+    let other = pkix(&["pkix/other-ca.pem"], &[]);
+    let Outcome::Refused(refusal) = other.check(&chain(&["tls/client.pem"]), &a, NOW) else {
+        panic!("the path is refused");
+    };
+    assert!(matches!(refusal, Refusal::CertificatePath { .. }));
+    let source = std::error::Error::source(&refusal).expect("webpki's error is kept");
+    assert_eq!(
+        source.downcast_ref::<webpki::Error>(),
+        Some(&webpki::Error::UnknownIssuer)
+    );
+
+    let auth = pkix(&["tls/ca.pem"], &[]);
+    let Outcome::Refused(refusal) = auth.check(&chain(&["pkix/rsa1024.pem"]), &a, NOW) else {
+        panic!("the key is refused");
+    };
+    assert!(matches!(refusal, Refusal::CertificatePathPolicy(_)));
+    assert!(std::error::Error::source(&refusal).is_none());
+}
+
+#[test]
 fn path_checks_use_only_the_path_webpki_validated() {
     let auth = pkix(&["tls/ca.pem"], &[]);
     let a = domain("a.example");
@@ -288,20 +310,50 @@ fn without_a_certificate_the_mechanism_does_not_apply() {
 }
 
 #[test]
-fn unusable_anchor_files_are_configuration_errors() {
-    let config = |file: &str| ProviderAuthConfig {
-        pkix_anchors: vec![path(file)],
+fn pem_failures_keep_their_source_and_an_empty_file_is_its_own_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = |path: &std::path::Path| ProviderAuthConfig {
+        pkix_anchors: vec![path.to_owned()],
         ..ProviderAuthConfig::default()
     };
-    for file in ["pkix/missing.pem", "tls/ca.key"] {
-        assert!(matches!(
-            PkixCertificates::new(&config(file)),
-            Err(PkixConfigError::Pem { .. })
-        ));
+
+    let missing = dir.path().join("missing.pem");
+    let error = PkixCertificates::new(&config(&missing)).unwrap_err();
+    let source = std::error::Error::source(&error).expect("the PEM error is the source");
+    let pem = source.downcast_ref::<PemError>().expect("the PEM error");
+    match pem {
+        PemError::Io(io) => assert_eq!(io.kind(), std::io::ErrorKind::NotFound),
+        other => panic!("a missing file is an I/O error, not {other:?}"),
     }
+
+    let malformed = dir.path().join("malformed.pem");
+    std::fs::write(
+        &malformed,
+        b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let error = PkixCertificates::new(&config(&malformed)).unwrap_err();
+    let source = std::error::Error::source(&error).expect("the PEM error is the source");
     assert!(
-        PkixCertificates::new(&ProviderAuthConfig::default())
-            .unwrap()
-            .is_none()
+        matches!(
+            source.downcast_ref::<PemError>(),
+            Some(PemError::Base64Decode(_))
+        ),
+        "{source:?}"
     );
+
+    // A path that opens but cannot be read is an I/O error too, distinct
+    // from a missing file.
+    let error = PkixCertificates::new(&config(dir.path())).unwrap_err();
+    let source = std::error::Error::source(&error).expect("the PEM error is the source");
+    match source.downcast_ref::<PemError>() {
+        Some(PemError::Io(io)) => assert_ne!(io.kind(), std::io::ErrorKind::NotFound),
+        other => panic!("an unreadable file is an I/O error, not {other:?}"),
+    }
+
+    let empty = dir.path().join("empty.pem");
+    std::fs::write(&empty, b"").unwrap();
+    let error = PkixCertificates::new(&config(&empty)).unwrap_err();
+    assert!(matches!(error, PkixConfigError::Empty { .. }), "{error:?}");
+    assert!(std::error::Error::source(&error).is_none());
 }

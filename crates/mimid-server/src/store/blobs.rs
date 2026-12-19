@@ -179,8 +179,8 @@ impl BlobId {
 
     /// A fresh id from the OS CSPRNG.
     fn random() -> Result<Self, StoreError> {
-        let bytes =
-            mimi_mls::label::random_array::<BLOB_ID_LEN>().map_err(|_| StoreError::Random)?;
+        let bytes = mimi_mls::label::random_array::<BLOB_ID_LEN>()
+            .map_err(|source| StoreError::Random(source.into()))?;
         Ok(Self(URL_SAFE_NO_PAD.encode(bytes)))
     }
 

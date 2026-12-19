@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, Method, Uri};
+use hickory_resolver::net::NetError;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 
@@ -313,7 +314,7 @@ fn lookup_outcomes() {
             "DNSSEC validation of the key record failed",
         ),
         (
-            TxtLookupError::Failed("timeout".into()),
+            TxtLookupError::Failed(NetError::Message("timeout")),
             "DNS lookup failed",
         ),
     ] {

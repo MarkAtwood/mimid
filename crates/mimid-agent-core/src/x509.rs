@@ -211,7 +211,7 @@ mod tests {
         let check = LeafCheck::new(
             Some("mimi://b.example/u/mallory".to_owned()),
             [0xab; 32],
-            Some(&ChainProblem::Untrusted(forged.to_owned())),
+            Some(&ChainProblem::UntrustedPolicy(forged.to_owned())),
         );
         let checks = BTreeMap::from([(7, check)]);
         let mut events = Vec::new();
@@ -251,7 +251,7 @@ mod tests {
                     LeafCheck::new(
                         Some("mimi://b.example/u/mallory".to_owned()),
                         [0xab; 32],
-                        Some(&ChainProblem::Untrusted("no anchor".to_owned())),
+                        Some(&ChainProblem::UntrustedPolicy("no anchor".to_owned())),
                     ),
                 )
             })

@@ -174,6 +174,9 @@ fn validity_index(certificates: &[CertificateDer<'_>], at: u64, not_after: bool)
 
 /// `error` in the words MIMI's provider-authentication refusals have
 /// always used, so the mechanism's callers see the same stable reasons.
+/// The cases without a wording of MIMI's own get a generic one; the
+/// webpki error is kept as the refusal's source, so the detail is in the
+/// source chain and is not repeated in this text.
 pub(super) fn error_string(error: &webpki::Error, certificates: &[CertificateDer<'_>]) -> String {
     match *error {
         webpki::Error::UnknownIssuer => "no path to a trusted anchor".to_owned(),
@@ -185,7 +188,7 @@ pub(super) fn error_string(error: &webpki::Error, certificates: &[CertificateDer
             "validity period check failed at chain index {}",
             validity_index(certificates, not_before.as_secs(), false)
         ),
-        _ => error.to_string(),
+        _ => "the certificate path does not validate".to_owned(),
     }
 }
 

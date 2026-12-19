@@ -170,8 +170,8 @@ impl DaneCertificates {
             Ok(answer) => answer,
             Err(TxtLookupError::NoRecords) => return Outcome::NotApplicable,
             Err(TxtLookupError::Bogus) => return Outcome::Refused(Refusal::DnssecBogus),
-            Err(TxtLookupError::Failed(reason)) => {
-                tracing::debug!(name, reason, "TLSA lookup failed");
+            Err(TxtLookupError::Failed(error)) => {
+                tracing::debug!(name, reason = %error, "TLSA lookup failed");
                 return Outcome::Refused(Refusal::DnsFailure);
             }
         };
@@ -248,13 +248,17 @@ fn validate_to(
         .iter()
         .map(|der| CertificateDer::from_slice(der))
         .collect();
-    let validated = path::validate(&cert_ders, &[&anchor_der], now)
-        .map_err(|error| Refusal::CertificatePath(path::error_string(&error, &cert_ders)))?;
+    let validated = path::validate(&cert_ders, &[&anchor_der], now).map_err(|error| {
+        Refusal::CertificatePath {
+            reason: path::error_string(&error, &cert_ders),
+            source: error,
+        }
+    })?;
     if let Some(problem) = path::rsa_size_problem(&validated.certificates, MIN_RSA_BITS) {
-        return Err(Refusal::CertificatePath(problem));
+        return Err(Refusal::CertificatePathPolicy(problem));
     }
     if let Some(problem) = path::ca_key_usage_problem(&validated.certificates) {
-        return Err(Refusal::CertificatePath(problem));
+        return Err(Refusal::CertificatePathPolicy(problem));
     }
     let leaf = &cert_path[0];
     match client_auth(leaf) {

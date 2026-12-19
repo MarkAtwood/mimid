@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use axum::http::HeaderValue;
+use hickory_resolver::net::NetError;
 use mimid_telemetry::logging::testing::lines;
 
 use super::*;
@@ -513,7 +514,7 @@ mod draft_example {
             (Err(TxtLookupError::NoRecords), Refusal::NoKeyRecord),
             (Err(TxtLookupError::Bogus), Refusal::DnssecBogus),
             (
-                Err(TxtLookupError::Failed("timeout".to_owned())),
+                Err(TxtLookupError::Failed(NetError::Message("timeout"))),
                 Refusal::DnsFailure,
             ),
             (
@@ -984,7 +985,10 @@ fn a_refusal_reports_only_the_sources_own_configuration() {
             "certificate-rejected",
         ),
         (
-            Refusal::CertificatePath("unknown issuer".to_owned()),
+            Refusal::CertificatePath {
+                reason: "unknown issuer".to_owned(),
+                source: webpki::Error::UnknownIssuer,
+            },
             "certificate-path-rejected",
         ),
     ] {

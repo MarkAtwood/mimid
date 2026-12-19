@@ -179,7 +179,7 @@ fn a_path_is_found_through_the_credential_the_store_or_both() {
     assert_eq!(alone.validate(&ec_trust(true), NOW), Ok(()));
     assert!(matches!(
         alone.validate(&ec_trust(false), NOW),
-        Err(ChainProblem::Untrusted(_))
+        Err(ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_))
     ));
     // The anchor itself at the end of the chain is harmless.
     let with_root = X509Credential::new(vec![alice, int, root]).expect("decode");
@@ -208,14 +208,14 @@ fn a_chain_to_an_unconfigured_anchor_is_untrusted() {
     let untrusted = X509Credential::new(vec![fixture("untrusted.der")]).expect("decode");
     assert!(matches!(
         untrusted.validate(&ec_trust(true), NOW),
-        Err(ChainProblem::Untrusted(_))
+        Err(ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_))
     ));
     // Presenting the other root does not make it an anchor.
     let with_root = X509Credential::new(vec![fixture("untrusted.der"), fixture("other-root.der")])
         .expect("decode");
     assert!(matches!(
         with_root.validate(&ec_trust(true), NOW),
-        Err(ChainProblem::Untrusted(_))
+        Err(ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_))
     ));
     // Its own anchor validates it.
     let other = TrustStore::new(&[fixture("other-root.der")], &[]).expect("trust");
@@ -263,7 +263,7 @@ fn a_chain_is_limited_to_max_certificates() {
         TrustStore::new(&[fixture("ec-root.der")], &[fixture("deep-int1.der")]).expect("trust");
     assert!(matches!(
         at_limit.validate(&trust, NOW),
-        Err(ChainProblem::Untrusted(_))
+        Err(ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_))
     ));
 }
 
@@ -407,7 +407,7 @@ fn the_user_uri_is_the_one_mimi_user_uri_among_the_uri_sans() {
     let bidi = X509Credential::new(vec![fixture("bidi-raw.der")]).expect("decode");
     assert!(matches!(
         bidi.validate(&ec_trust(true), NOW),
-        Err(ChainProblem::Untrusted(_))
+        Err(ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_))
     ));
     // A path that validates but names no user is a problem of its own.
     for name in ["device-only", "two-users", "no-uri"] {
@@ -506,7 +506,7 @@ fn an_intermediate_key_usage_must_allow_certificate_signing_when_present() {
     assert!(
         matches!(
             no_cert_sign.validate(&trust, NOW),
-            Err(ChainProblem::Untrusted(reason))
+            Err(ChainProblem::UntrustedPolicy(reason))
                 if reason.contains("keyCertSign missing at chain index 1")
         ),
         "{:?}",
@@ -520,7 +520,7 @@ fn an_intermediate_key_usage_must_allow_certificate_signing_when_present() {
     .expect("decode");
     assert!(matches!(
         bad_eku.validate(&trust, NOW),
-        Err(ChainProblem::Untrusted(_))
+        Err(ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_))
     ));
 }
 
@@ -552,4 +552,21 @@ fn trust_stores_are_read_from_pem_text() {
         TrustStore::new(&[vec![0x30, 0x00]], &[]),
         Err(X509Error::TrustStore(_))
     ));
+}
+
+#[test]
+fn a_webpki_failure_is_the_source_of_an_untrusted_problem() {
+    let trust = TrustStore::new(&[fixture("ku-root.der")], &[]).expect("trust");
+    let credential = X509Credential::new(vec![
+        fixture("ku-leaf-bad-eku.der"),
+        fixture("ku-int-no-ku.der"),
+    ])
+    .expect("decode");
+    let error = credential.validate(&trust, NOW).unwrap_err();
+    assert!(matches!(error, ChainProblem::Untrusted { .. }), "{error:?}");
+    let source = std::error::Error::source(&error).expect("webpki's error is kept");
+    assert!(
+        source.downcast_ref::<webpki::Error>().is_some(),
+        "{source:?}"
+    );
 }

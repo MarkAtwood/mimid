@@ -80,8 +80,10 @@
 //!   itself refuses a key first (for example an RSA modulus below its
 //!   2048-bit floor), MIMI's check does not run and the reason is
 //!   webpki's.
-//! - `ChainProblem::Untrusted` carries webpki's wording for errors other
-//!   than validity and MIMI's own key checks.
+//! - `ChainProblem::Untrusted` carries webpki's error as its source for
+//!   path validation failures other than validity, and
+//!   `ChainProblem::UntrustedPolicy` the wording of MIMI's own key
+//!   checks.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -449,10 +451,20 @@ pub enum ChainProblem {
         /// Its position in the path, 0 for the end entity.
         index: usize,
     },
-    /// No path to a configured anchor was found, or every path found fails
-    /// RFC 5280 validation for a reason other than the dates.
+    /// A path reached an anchor but fails RFC 5280 validation for a reason
+    /// other than the dates.
+    #[error("no valid path to a configured anchor: {reason}")]
+    Untrusted {
+        /// MIMI's wording for the failure.
+        reason: String,
+        /// What webpki said.
+        #[source]
+        source: webpki::Error,
+    },
+    /// The path fails one of MIMI's own checks: no path, a malformed
+    /// extension, or an RSA key or KeyUsage local policy refuses.
     #[error("no valid path to a configured anchor: {0}")]
-    Untrusted(String),
+    UntrustedPolicy(String),
     /// The path validates, but no URI SAN of the end entity is a MIMI user
     /// URI, two differ, or the subjectAltName does not decode (decision mimid-1wgh.187).
     #[error("the certificate does not name exactly one user URI")]
@@ -723,7 +735,7 @@ impl X509Credential {
     /// the first one tried that reached an anchor is returned.
     pub fn validate(&self, trust: &TrustStore, now: u64) -> Result<(), ChainProblem> {
         let Some(end_entity) = self.decoded.first() else {
-            return Err(ChainProblem::Untrusted(
+            return Err(ChainProblem::UntrustedPolicy(
                 "no end-entity certificate".to_owned(),
             ));
         };
@@ -731,16 +743,19 @@ impl X509Credential {
             .anchors
             .iter()
             .map(|cert| {
-                cert.to_der()
-                    .map(CertificateDer::from)
-                    .map_err(|_| ChainProblem::Untrusted("a trust anchor does not encode".into()))
+                cert.to_der().map(CertificateDer::from).map_err(|_| {
+                    ChainProblem::UntrustedPolicy("a trust anchor does not encode".into())
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let anchors = anchor_ders
             .iter()
             .map(anchor_from_trusted_cert)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| ChainProblem::Untrusted(error.to_string()))?;
+            .map_err(|source| ChainProblem::Untrusted {
+                reason: "a trust anchor is not usable".to_owned(),
+                source,
+            })?;
         let mut pool: Vec<&X509Certificate> = self.decoded.iter().skip(1).collect();
         pool.extend(trust.intermediates.iter());
         let mut search = PathSearch {
@@ -754,11 +769,11 @@ impl X509Credential {
         let mut path = vec![end_entity.clone()];
         if !search.extend(&mut path) {
             return Err(search.first_problem.unwrap_or_else(|| {
-                ChainProblem::Untrusted("no path to a configured anchor".into())
+                ChainProblem::UntrustedPolicy("no path to a configured anchor".into())
             }));
         }
         if self.uri_sans().is_none() {
-            return Err(ChainProblem::Untrusted(
+            return Err(ChainProblem::UntrustedPolicy(
                 "the subjectAltName extension is malformed or repeated".into(),
             ));
         }
@@ -805,7 +820,7 @@ impl PathSearch<'_, '_> {
                         None => return true,
                         Some(problem) => {
                             if self.first_problem.is_none() {
-                                self.first_problem = Some(ChainProblem::Untrusted(problem));
+                                self.first_problem = Some(ChainProblem::UntrustedPolicy(problem));
                             }
                         }
                     }
@@ -927,7 +942,10 @@ fn problem(path: &[X509Certificate], error: &webpki::Error) -> ChainProblem {
         webpki::Error::CertNotValidYet { not_before, .. } => ChainProblem::NotYetValid {
             index: find(not_before.as_secs(), false),
         },
-        _ => ChainProblem::Untrusted(error.to_string()),
+        _ => ChainProblem::Untrusted {
+            reason: "the certificate path does not validate".to_owned(),
+            source: error.clone(),
+        },
     }
 }
 
@@ -1202,9 +1220,14 @@ mod tests {
         let credential = X509Credential::new(vec![small.to_der().unwrap()]).unwrap();
         assert_eq!(
             credential.validate(&trust, 1_794_787_200),
-            Err(ChainProblem::Untrusted(
+            Err(ChainProblem::UntrustedPolicy(
                 "RSA key too small at chain index 0".to_owned()
             ))
+        );
+        let error = credential.validate(&trust, 1_794_787_200).unwrap_err();
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "a local policy problem has no external cause"
         );
 
         // Exactly MIN_RSA_BITS: the RSA-2048 intermediate of the sizing
@@ -1253,7 +1276,7 @@ mod tests {
         let trust = trust_with(fake_intermediates(&int, MAX_PATH_ATTEMPTS));
         assert!(matches!(
             credential.validate(&trust, NOW),
-            Err(ChainProblem::Untrusted(_))
+            Err(ChainProblem::Untrusted { .. } | ChainProblem::UntrustedPolicy(_))
         ));
     }
 
