@@ -196,8 +196,10 @@ subtest 'service NOTICEs are routed predictably' => sub {
     Irssi::_reset();
     delete $Irssi::WINDOWS{'*mimid'};
     my $server = Irssi::active_server();
+    # Irssi's low-level "event notice" signal gives the raw parameters,
+    # "alice :rooms: #one", not the text alone.
     for my $text (@service_texts) {
-        $notice->($server, $text, '*mimid', 'mimid@mimid', 'alice');
+        $notice->($server, "alice :$text", '*mimid', 'mimid@mimid', 'alice');
     }
     is(scalar @Irssi::PRINTS, 2, 'each service NOTICE is printed once');
     is($Irssi::PRINTS[0]{window}, 'status', 'without a query window it goes to status');
@@ -212,7 +214,7 @@ subtest 'service NOTICEs are routed predictably' => sub {
 
     Irssi::_reset();
     Irssi::_add_window('*mimid');
-    $notice->($server, 'rooms: #one', '*mimid', 'mimid@mimid', 'alice');
+    $notice->($server, 'alice :rooms: #one', '*mimid', 'mimid@mimid', 'alice');
     is(scalar @Irssi::PRINTS, 1, 'the query window gets one line');
     is($Irssi::PRINTS[0]{window}, '*mimid', 'an open *mimid window is preferred');
     is($Irssi::PRINTS[0]{text}, 'rooms: #one', 'the query line needs no prefix');
@@ -222,14 +224,28 @@ subtest 'an ordinary NOTICE is left alone' => sub {
     Irssi::_reset();
     $notice->(
         Irssi::active_server(),
-        'an ordinary notice',
+        'alice :an ordinary notice',
         'alice',
         'a@example',
-        'bob',
+        'alice',
     );
     is(scalar @Irssi::PRINTS, 0, 'an ordinary NOTICE is not printed by the pack');
     is($Irssi::SIGNAL_STOPPED, 0, 'an ordinary NOTICE is not stopped');
     check_sent([], 'an ordinary NOTICE sends nothing');
+};
+
+subtest 'a CTCP service reply is left to the CTCP handler' => sub {
+    Irssi::_reset();
+    $notice->(
+        Irssi::active_server(),
+        "alice :\x01VERSION mimid 1.0\x01",
+        '*mimid',
+        'mimid@mimid',
+        'alice',
+    );
+    is(scalar @Irssi::PRINTS, 0, 'a CTCP service reply is not printed as text');
+    is($Irssi::SIGNAL_STOPPED, 0, 'a CTCP service reply is not stopped');
+    check_sent([], 'a CTCP service reply sends nothing');
 };
 
 done_testing();

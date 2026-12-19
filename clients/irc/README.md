@@ -26,8 +26,23 @@ clients/irc/
 The client-specific loaders and their README files are the WeeChat, irssi
 and Goguma packs. They install alongside the generated table they read;
 there is no build step for a user. WeeChat and irssi provide
-`/mimi <verb>`; Goguma has no extension API and uses the command card
-with `/quote MIMID` or `/msg *mimid`.
+`/mimi <verb>`; Goguma has no extension API and uses its command card
+with `/quote MIMID` or `/quote PRIVMSG *mimid :<command>`.
+
+## Real-client verification
+
+All three packs were exercised with real client programs on 2026-12-19
+against a loopback scripted IRC endpoint, alongside the offline suites:
+
+| Pack | Real client | Result |
+|---|---|---|
+| WeeChat | 4.1.1 (Ubuntu 4.1.1-1build7) | Autoload, completion, exact MIMID lines, service NOTICE routing/suppression and ordinary IRC behavior verified. |
+| irssi | 1.4.5 (Ubuntu 1.4.5-1ubuntu5) | Script load, all three exact service forms, local refusal, service NOTICE routing/suppression and ordinary NOTICE behavior verified. The run found and fixed the raw `event notice` target-prefix bug; the offline suite now models irssi's real signal arguments. |
+| Goguma | 0.9.0 source build | `irc+insecure://` configuration, SASL PLAIN, command-card `/quote MIMID` and raw `/quote PRIVMSG` verified. The run found that Goguma 0.9.0 has no `/msg` command, so the card and README now use `/quote PRIVMSG *mimid :<usage>` instead. |
+
+Environment and per-check results are in each pack's README. The
+clients were scratch downloads/builds under `/data/tmp/opencode`; no
+system packages were installed.
 
 `verbs.json` is an object with a `verbs` array. Each entry has `name`,
 `usage` and `summary`, sorted by name. The Python table is
@@ -71,8 +86,10 @@ exists. The underlying forms are:
 
 - `MIMID <command>` for a script or `/quote`;
 - `SQUERY *mimid :<command>` where the client permits the service target;
-- `PRIVMSG *mimid :<command>` (normally `/msg *mimid <command>`), whose
-  answers arrive in the service query window.
+- `PRIVMSG *mimid :<command>` (normally `/msg *mimid <command>` on a
+  client that has `/msg`; Goguma 0.9.0 does not, and uses
+  `/quote PRIVMSG *mimid :<command>`), whose answers arrive in the
+  service query window.
 
 Packs do not remap ordinary IRC commands that already mean something
 else. Secret, media, operator and transport-specific commands stay out of

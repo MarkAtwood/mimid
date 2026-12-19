@@ -131,14 +131,42 @@ The Perl test uses only core modules (`Test::More`, `FindBin`) and
 irssi installation. The Rust wrapper runs the same file with `perl`
 (and fails clearly if Perl is absent).
 
-## Limitations and verification status
+## Real-client verification and limitations
+
+The offline suite loads the real `mimi.pl` against the stub `Irssi`
+package; it needs no irssi installation. On 2026-12-19 the pack was also
+run under irssi 1.4.5 (Ubuntu 1.4.5-1ubuntu5, Perl 5.38.2) on x86-64
+Pop!_OS 24.04. The `.deb` was extracted under `/data/tmp/opencode`; only
+the scratch copy's compiled module path was redirected into that scratch
+directory, so there were no system-wide changes. A loopback scripted IRC
+endpoint logged the raw bytes and `tmux` drove the terminal UI.
+
+The real run found one difference the stub had not modelled: irssi's
+low-level `event notice` signal passes `"target :text"`, not just the
+message text. The first version printed `alice :rooms: #one`. The script
+now strips the target and optional trailing colon before routing, and
+`t/mimi.t` uses the raw form the real client passes. The run then showed:
+
+- `/script load mimi.pl` loaded the generated table beside the script.
+  `/mimi help rooms` printed `rooms - List your rooms and their state.`;
+  `/mimi password add laptop` printed the local refusal and sent nothing.
+- The service forms produced exactly these wire lines, including CRLF:
+  `MIMID rooms`, `MIMID leave #mimi`, `SQUERY *mimid :rooms` and
+  `PRIVMSG *mimid :verify alice code 123456`.
+- In the status window each `*mimid` NOTICE appeared once as
+  `*mimid: rooms: #one` (and the matching answers for the other forms).
+  With `/query *mimid` open, the answer appeared once in that query
+  without a service prefix; the normal duplicate rendering was
+  suppressed. An ordinary `bob` NOTICE stayed on irssi's normal
+  `-bob(u@scripted)-` path, and a CTCP service reply was not printed as
+  service text.
+
+The offline suite now covers the raw-notice parsing as well as the
+routing and suppression. It is still the deterministic check for future
+changes; the irssi run is a dated environment check.
 
 * This is an IRC-client-side alias for one service on one server. It
   does not implement MLS, MIMI, media, or any command itself.
 * It does not provide command completion, a status bar, or a media
   stack, and it does not validate arguments before sending: the
   service's usage answer is the authority.
-* The offline suite exercises the script against the stub API, not a
-  running irssi. A real irssi run still needs to confirm `/script load`,
-  the active-server choice, `send_raw` output on the wire, and the
-  NOTICE routing/suppression behavior of the irssi version in use.

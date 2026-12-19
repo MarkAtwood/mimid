@@ -172,15 +172,39 @@ The Rust wrapper runs the Python suite with `python3` and fails with its
 stdout and stderr if it fails; a missing `python3` is an error, not a skipped
 test.
 
-## Limitations and what still needs a real WeeChat run
+## Real-client verification and limitations
 
-- The stub proves registration, argument handling, bytes handed to
-  WeeChat's `/quote`, and the modifier's exact output. It cannot prove what
-  a WeeChat build displays. A real run still needs to confirm that the
-  installed script loads beside the generated table, `/mimi` appears in
-  `/help`, completion works, raw MIMID answers appear once as `*mimid` lines
-  in the current server's buffer, and ordinary `/kick` and NOTICE behavior
-  are unchanged on that WeeChat version.
+The offline suite does not need WeeChat. On 2026-12-19 the pack was also
+run against the real Ubuntu package `weechat`/`weechat-curses` 4.1.1-1build7
+(WeeChat 4.1.1, Python 3.12.3 plugin) on x86-64 Pop!_OS 24.04, with the
+`.deb` files extracted under `/data/tmp/opencode` rather than installed
+system-wide. `tmux` drove the client against a loopback scripted IRC
+endpoint that logged raw bytes. The checks were:
+
+- The two pack files were copied into an isolated WeeChat directory and
+  the documented `python/autoload/mimi.py -> ../mimi.py` symlink was used.
+  Startup showed `python scripts loaded: mimi`, and `/help mimi` showed
+  the command and its completion template.
+- `/mimi veri` plus Tab produced `/mimi verify`; `/mimi room` plus Tab
+  produced `/mimi rooms`; `/mimi pass` plus Tab stayed `/mimi pass`, so
+  the excluded secret verbs are not completed.
+- `/mimi rooms`, `/mimi leave #chat`, `/mimi verify bob code 12345`,
+  `/mimi unplug #chat` and `/mimi plug #chat` produced exactly these wire
+  lines, each with the CRLF shown by the endpoint's hex dump:
+  `MIMID rooms`, `MIMID leave #chat`, `MIMID verify bob code 12345`,
+  `MIMID unplug #chat`, `MIMID plug #chat`.
+- The scripted `*mimid!mimid@scripted NOTICE` answers appeared once as
+  `*mimid` lines in the server buffer. While a `*mimid` query buffer was
+  open, a raw `MIMID status` answer still went to the server buffer and
+  did not appear in the query buffer. An ordinary `bob` NOTICE kept its
+  normal `-bob-` rendering, and ordinary `/kick #chat bob reason words`
+  still sent `KICK #chat bob :reason words`.
+- `/mimi password add laptop` printed the local refusal and sent nothing.
+
+That run covers the display and routing behavior the stub cannot prove.
+It is a dated environment check, not a substitute for the deterministic
+offline suite; repeat it for a new WeeChat version or packaging.
+
 - The reply modifier matches the source nick `*mimid` on every configured
   server. A non-mimid server that deliberately used that source nick would
   get the same local server-buffer line; it gains no access and no extra

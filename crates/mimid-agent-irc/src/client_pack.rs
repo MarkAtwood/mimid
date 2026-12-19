@@ -551,7 +551,7 @@ fn markdown_cell(text: &str) -> String {
 
 fn goguma_artifact() -> String {
     let mut out = format!(
-        "# MIMI command card\n\n{GENERATED}\n\nCommon MIMI service verbs only. Send one as `/quote MIMID <usage>` or\n`/msg *mimid <usage>`; replies arrive from the `*mimid` service nick.\n\n| Command | Usage | What it does |\n|---|---|---|\n"
+        "# MIMI command card\n\n{GENERATED}\n\nCommon MIMI service verbs only. Send one as `/quote MIMID <usage>` or\n`/quote PRIVMSG *mimid :<usage>`; replies arrive from the `*mimid` service nick.\n\n| Command | Usage | What it does |\n|---|---|---|\n"
     );
     for entry in common() {
         out.push_str(&format!(

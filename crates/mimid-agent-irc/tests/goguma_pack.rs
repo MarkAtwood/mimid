@@ -92,7 +92,7 @@ fn the_readme_points_at_setup_the_url_and_the_raw_service_forms() {
         "QR code",
         "ircs://<nick>@<host>:<port>",
         "/quote MIMID <usage>",
-        "/msg *mimid <usage>",
+        "/quote PRIVMSG *mimid :<usage>",
         "SQUERY *mimid :<usage>",
         "NOTICE",
         "no extension API",
@@ -128,6 +128,7 @@ fn the_readme_states_the_exclusions_and_gives_no_secret_alias() {
             format!("/mimi {}", entry.name),
             format!("/alias {}", entry.name),
             format!("/quote MIMID {}", entry.name),
+            format!("/quote PRIVMSG *mimid :{}", entry.name),
             format!("/msg *mimid {}", entry.name),
         ] {
             assert!(

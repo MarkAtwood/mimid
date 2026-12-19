@@ -164,13 +164,29 @@ sub _mimi_command {
     return;
 }
 
+# Irssi's low-level "event notice" signal passes the raw IRC parameters
+# ("target :text"), not the parsed fields of "message irc notice".  Remove
+# the target and the optional trailing colon before displaying the text.
+sub _mimi_notice_text {
+    my ($raw) = @_;
+    return unless defined $raw;
+    if ($raw =~ /^\S+[ \t]+:?([\s\S]*)$/) {
+        return $1;
+    }
+    return;
+}
+
 # Route only the service's NOTICEs.  A *mimid query window keeps the whole
 # service exchange together; otherwise the status window gets one line with
 # the service prefix.  Stopping this signal for *mimid prevents irssi from
-# also rendering its normal duplicate.  Every other NOTICE is left alone.
+# also rendering its normal duplicate.  Every other NOTICE, including a
+# CTCP service reply, is left alone.
 sub _mimi_event_notice {
-    my ($server, $msg, $nick, $address, $target) = @_;
+    my ($server, $raw, $nick, $address) = @_;
     return unless defined $nick && lc($nick) eq $SERVICE;
+    my $text = _mimi_notice_text($raw);
+    return unless defined $text;
+    return if $text =~ /^\x01/;
     my $window = Irssi::window_find_item($SERVICE);
     my $prefix = '';
     if (!$window) {
@@ -179,7 +195,7 @@ sub _mimi_event_notice {
     }
     $window = Irssi::active_win() unless $window;
     return unless $window;
-    $window->print($prefix . (defined $msg ? $msg : ''), MSGLEVEL_NOTICES);
+    $window->print($prefix . $text, MSGLEVEL_NOTICES);
     Irssi::signal_stop();
     return;
 }
