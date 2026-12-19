@@ -165,7 +165,8 @@ fn state() -> State {
         mimi_id: mimid_agent_store::record::Octets([8; 32]),
         in_reply_to: mimid_agent_store::record::Octets([7; 32]),
         accepted_at: 1_700_000_002_000,
-        sender_trust: None,
+        sender_client: Some("00ff".to_owned()),
+        sender_trust: Some(mimid_agent_store::record::SenderTrust::Verified),
     });
     first.attachments.push(Attachment {
         blob_id: format!("s{}", "ab".repeat(32)),

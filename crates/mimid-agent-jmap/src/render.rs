@@ -466,18 +466,19 @@ impl Render<'_> {
     /// (draft-atwood-jmap-chat-00 §Reaction): each under its key
     /// ([`record::Reaction::key`], the `senderReactionId`), with `emoji`
     /// the reaction, `senderId` the accountId or the reacting user's
-    /// ChatContact, and `sentAt` the hub's acceptance time.
+    /// ChatContact, `sentAt` the hub's acceptance time, and
+    /// `senderDeviceId`/`senderTrust` the reacting device's own snapshot
+    /// when the trust capability's properties are projected
+    /// ([`crate::trust::reaction_props`]; decision mimid-islt).
     pub(crate) fn reactions(&self, message: &record::Message) -> Value {
         let mut map = Map::new();
         for r in &message.reactions {
-            map.insert(
-                r.key.clone(),
-                json!({
-                    "emoji": r.reaction,
-                    "senderId": self.id_of(&r.sender),
-                    "sentAt": utc_date(r.accepted_at),
-                }),
-            );
+            let mut reaction = Map::new();
+            reaction.insert("emoji".to_owned(), json!(r.reaction));
+            reaction.insert("senderId".to_owned(), json!(self.id_of(&r.sender)));
+            reaction.insert("sentAt".to_owned(), json!(utc_date(r.accepted_at)));
+            reaction.extend(crate::trust::reaction_props(r));
+            map.insert(r.key.clone(), Value::Object(reaction));
         }
         Value::Object(map)
     }
@@ -996,6 +997,81 @@ mod tests {
         let new = serde_json::to_value(render.new_message(&state.messages["M2"]).unwrap()).unwrap();
         assert_eq!(new["body"], "after");
         assert!(!new.as_object().unwrap().contains_key(WITHHELD), "{new}");
+    }
+
+    /// A reaction renders the reacting device's own snapshot, and the
+    /// pinned JMAP type keeps it through its `extra` map: the Message's
+    /// own `senderDeviceId`/`senderTrust` do not stand in for the
+    /// reaction's, and a reaction without a device key has neither
+    /// property (decision mimid-islt; bead mimid-o4h5).
+    #[test]
+    fn a_reaction_renders_its_own_device_and_trust() {
+        let state = records();
+        let account = Id::from("bob");
+        let render = Render {
+            state: &state,
+            account: &account,
+            user: BOB,
+        };
+        let mut record = state.messages["M2"].clone();
+        record.sender_client = Some("message-device".to_owned());
+        record.sender_trust = Some(mimid_agent_store::record::SenderTrust::Verified);
+        let reaction = |key: &str, sender_client: Option<&str>, sender_trust| {
+            mimid_agent_store::record::Reaction {
+                key: key.to_owned(),
+                sender: BOB.to_owned(),
+                reaction: "+1".to_owned(),
+                mimi_id: mimid_agent_store::record::Octets([3; 32]),
+                in_reply_to: mimid_agent_store::record::Octets([2; 32]),
+                accepted_at: 1_764_000_000_000,
+                sender_client: sender_client.map(str::to_owned),
+                sender_trust,
+            }
+        };
+        record.reactions = vec![
+            reaction(
+                "R1",
+                Some("reacting-device"),
+                Some(mimid_agent_store::record::SenderTrust::Unverified),
+            ),
+            // No key kept: no trust shown without it (§Reaction).
+            reaction(
+                "R2",
+                None,
+                Some(mimid_agent_store::record::SenderTrust::Verified),
+            ),
+        ];
+
+        let rendered = render.message(&record).unwrap();
+        assert_eq!(rendered["senderDeviceId"], json!("message-device"));
+        assert_eq!(rendered["senderTrust"], json!("verified"));
+        assert_eq!(
+            rendered["reactions"]["R1"]["senderDeviceId"],
+            json!("reacting-device")
+        );
+        assert_eq!(
+            rendered["reactions"]["R1"]["senderTrust"],
+            json!("unverified")
+        );
+        assert!(
+            !rendered["reactions"]["R2"]
+                .as_object()
+                .unwrap()
+                .contains_key("senderDeviceId")
+        );
+        assert!(
+            !rendered["reactions"]["R2"]
+                .as_object()
+                .unwrap()
+                .contains_key("senderTrust")
+        );
+
+        let made = serde_json::to_value(render.new_message(&record).unwrap()).unwrap();
+        assert_eq!(
+            made["reactions"]["R1"]["senderDeviceId"],
+            json!("reacting-device")
+        );
+        assert_eq!(made["reactions"]["R1"]["senderTrust"], json!("unverified"));
     }
 
     /// A record with no `ext["jmap"]` is made as the projection makes a

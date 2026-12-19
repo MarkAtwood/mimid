@@ -12,6 +12,9 @@
 //!   only the one the user compared.
 //! - The comparison codes, two-sided, one-sided and the user's own, are
 //!   the fingerprint module's.
+//! - A reaction keeps its own device key and trust, independent of the
+//!   Message's and of later verification, edits and retractions
+//!   (decision mimid-islt).
 //!
 //! Oracles: the precedence table of identity-trust.md §2.3 (the
 //! row-by-row test is `record`'s unit test); the digits are
@@ -817,6 +820,7 @@ async fn an_edit_reaction_or_retraction_carries_its_own_devices_trust() {
     .await;
     let m = message(&bob, "to react to").unwrap();
     assert_eq!(m.reactions[0].sender_trust, Some(SenderTrust::Unverified));
+    assert_eq!(m.reactions[0].sender_client, Some(key_of(&a2)));
     assert_eq!(
         m.sender_trust,
         Some(SenderTrust::Verified),
@@ -835,6 +839,10 @@ async fn an_edit_reaction_or_retraction_carries_its_own_devices_trust() {
     let m = bob.state().messages[&key].clone();
     assert_eq!(m.sender_trust, Some(SenderTrust::Unverified));
     assert_eq!(m.sender_client, Some(key_of(&a2)));
+    // Another message's retraction leaves the reaction's own snapshot.
+    let m = message(&bob, "to react to").unwrap();
+    assert_eq!(m.reactions[0].sender_trust, Some(SenderTrust::Unverified));
+    assert_eq!(m.reactions[0].sender_client, Some(key_of(&a2)));
 
     // The verified device editing it again does not take the mark away.
     // It reads the second device's join first, or its epoch is old.
@@ -846,4 +854,35 @@ async fn an_edit_reaction_or_retraction_carries_its_own_devices_trust() {
     let m = message(&bob, "edited by one").unwrap();
     assert_eq!(m.sender_trust, Some(SenderTrust::Unverified));
     assert_eq!(m.sender_client, Some(key_of(&a2)));
+
+    // Verifying the reacting device later rewrites no reaction: the
+    // snapshot is what was true when it arrived (decision mimid-islt).
+    until_store(&bob, &changes, |s| {
+        s.state().clients.contains_key(&key_of(&a2))
+    })
+    .await;
+    assert!(bob.verify_client(&key_of(&a2)).await.unwrap());
+    let m = message(&bob, "to react to").unwrap();
+    assert_eq!(m.reactions[0].sender_trust, Some(SenderTrust::Unverified));
+    assert_eq!(m.reactions[0].sender_client, Some(key_of(&a2)));
+
+    // An edit of the reacted-to Message moves the Message's pair, never
+    // the reaction's (decision mimid-islt).
+    a1.send_edit(
+        &room,
+        &reacted.message_id,
+        "react target edited by one",
+        false,
+    )
+    .await
+    .unwrap();
+    until_store(&bob, &changes, |s| {
+        message(s, "react target edited by one").is_some()
+    })
+    .await;
+    let m = message(&bob, "react target edited by one").unwrap();
+    assert_eq!(m.sender_trust, Some(SenderTrust::Verified));
+    assert_eq!(m.sender_client, Some(key_of(&a1)));
+    assert_eq!(m.reactions[0].sender_trust, Some(SenderTrust::Unverified));
+    assert_eq!(m.reactions[0].sender_client, Some(key_of(&a2)));
 }

@@ -63,6 +63,9 @@ write made keeps its JMAP id as its key.
   (`changed`, `certificateUnverified`, `verified`, `unverified`,
   `pinned`, `certified` or `provider`), a snapshot never rewritten
   (docs/design/identity-trust.md §2.3, §5.3; decision mimid-1wgh.208).
+  Each reaction on it keeps the reacting device's `sender_client` and
+  `sender_trust`, its own snapshot, independent of the message's edits
+  and retraction and of later verification (decision mimid-islt).
 - **Order**: a store sequence number on every message, given when stored.
   History is ordered by (`accepted_at`, sequence). `senderMsgId` gives the
   same id to sender and receivers; the sequence is local only.

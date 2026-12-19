@@ -427,6 +427,11 @@ its person by `State::remove_person`, and `forget_person` publishes a
 when stored, both `Option` with `skip_serializing_if`, as `kept_frank`
 (record.rs:582-583).
 
+**Reaction** (record.rs:429-467) gains `senderClient`, the reacting
+device's Client key, beside the `senderTrust` it already kept: the
+reacting device's own snapshot, taken when the reaction arrives, with
+the same `Option`/`skip_serializing_if` shape (decision mimid-islt).
+
 **NoticeKind** (record.rs:451-497) gains:
 
 - `NewDevice {user, client, fingerprint}`: §5.4;
@@ -520,8 +525,10 @@ the edit's own snapshot, and the message takes its `senderClient` and
 editing, and never lost by a later edit from a verified device; the
 cost is one pair per message, not one per revision, so the edit history
 does not say which device wrote each version. A reaction keeps its own
-device's snapshot in `Reaction.senderTrust`. All three are taken when
-the content arrives and never rewritten by a later verification, as
+device's `senderClient` and `senderTrust` (`Reaction`): the reacting
+device's own snapshot, independent of the Message's sender, edits and
+retraction, and never rewritten by a later verification (decision
+mimid-islt). All three pairs are taken when the content arrives, as
 above.
 
 ### 5.4 Refresh and the new-device notice
@@ -692,8 +699,18 @@ As built:
   same Message change (mimid-agent-jmap `project`'s `MESSAGE_CONTENT`;
   bead mimid-hehk.270), so a client that made the Message sees the
   edit's mark in `Message/changes`, as a fresh `Message/get` shows it.
-  The draft calls both immutable (Uncertainties 10). A JMAP Reaction
-  has no trust property to carry a reaction's.
+  The draft calls both immutable (Uncertainties 10).
+- **Reaction** (decision mimid-islt; bead mimid-o4h5): `senderDeviceId`
+  is the reacting device's Client key and `senderTrust` its own snapshot
+  mapped, taken when the reaction arrived. They are independent of the
+  Message's sender, trust, edits and retraction, and no later
+  verification rewrites them; a client may prefer the current trust of
+  the device named by `senderDeviceId` while it is listed and fall back
+  to `senderTrust` (§Reaction). The pinned crate-jmap `Reaction` has no
+  typed fields for them, so the projection writes the approved
+  properties into its flattened `extra` map, which preserves unknown
+  properties through a strict decode/encode round trip (bead
+  mimid-o4h5).
 - **`ownIdentity`** in the account capability: the user's own half, and
   their devices now, this device `isThisDevice`. The Session's state
   moves with it.
@@ -827,8 +844,8 @@ where there is an encoding, a PROVENANCE file.
     would put every message of a contact in `Message/changes`); an edit
     from another device is new content from that device, and keeping
     the first version's trust would show an unverified device's text
-    under a verified mark. Open: the JMAP front end moves both with the
-    edit (§6.2, bead mimid-hehk.270), against the word "immutable",
-    until Mark amends the draft to say an edit or retraction from
-    another device sets them to that device's (as §5.3's rule), and
-    adds a Reaction trust property, which a reaction's own mark needs.
+    under a verified mark. Settled: jmap-chat-spec 86e7d58 says an edit
+    or retraction from another device sets both to that device's unless
+    the message is already marked worse, as §5.3's rule, and 37b6cf2
+    adds the Reaction's own `senderDeviceId` and `senderTrust`
+    (decision mimid-islt). Built by bead mimid-o4h5.

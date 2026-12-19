@@ -2176,8 +2176,9 @@ impl Store {
     /// the reaction message's `senderMsgId` ([`Reaction::key`]). A
     /// reaction to a message not stored here, or to one retracted, is
     /// listed in `report.skipped`, and one past the room's reaction
-    /// limits in `report.problems`. Each keeps its device's trust
-    /// ([`Reaction::sender_trust`]), none when `sent_here`.
+    /// limits in `report.problems`. Each keeps the reacting device's key
+    /// and trust ([`Reaction::sender_client`],
+    /// [`Reaction::sender_trust`]), neither when `sent_here`.
     ///
     /// The limits are [`MAX_REACTIONS_PER_SENDER`] per sender and
     /// [`reaction_caps`] for the message: its room's members times that
@@ -2230,9 +2231,12 @@ impl Store {
             self.person_for(&mut state, &received.sender, changes);
         }
         let base = sender_msg_id(received.accepted_at, &received.message_id);
-        // The reacting device's trust, as a message's (bead mimid-hehk.126).
-        let sender_trust = if sent_here {
-            None
+        // The reacting device and its trust, as a message's (bead
+        // mimid-hehk.126; decision mimid-islt): a snapshot taken here,
+        // never rewritten by verification or by the target's edits or
+        // retractions.
+        let (sender_client, sender_trust) = if sent_here {
+            (None, None)
         } else {
             crate::action::identity::snapshot(
                 &state,
@@ -2240,7 +2244,6 @@ impl Store {
                 &received.sender_key,
                 received.sender_binding.as_ref(),
             )
-            .1
         };
         let mut added = false;
         let caps = reaction_caps(state.rooms.get(room));
@@ -2282,6 +2285,7 @@ impl Store {
                     mimi_id: Octets(received.message_id.0),
                     in_reply_to: Octets(in_reply_to.0),
                     accepted_at: received.accepted_at,
+                    sender_client: sender_client.clone(),
                     sender_trust,
                 },
             );

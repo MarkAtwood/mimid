@@ -257,7 +257,7 @@ use axum::routing::{get, post};
 use jmap_chat_types::{Chat, ChatContact, Message, ReadPosition};
 use jmap_server::{
     CallContext, Dispatcher, HandlerFuture, HandlerOutput, Id, JmapError, JmapHandler, JmapObject,
-    JmapReads, check_known_capabilities, parse_request, request_error,
+    JmapReads, JmapRequest, JmapResponse, check_known_capabilities, parse_request, request_error,
 };
 use mimid_agent_core::MAX_TEXT_LEN;
 use mimid_agent_jmap::{
@@ -2207,11 +2207,23 @@ async fn post_api(
         .method_calls
         .iter()
         .any(|call| call.name == "Chat/set" || call.name == "Message/set");
+    let trust = request
+        .using
+        .iter()
+        .any(|capability| capability == TRUST_CAPABILITY);
     let account = jmap.chat.account_id().clone();
     let credential = login.map(|axum::Extension(login)| login.id);
-    let response = dispatcher(&jmap.chat, &endpoint.credentials, &account, credential)
+    let mut response = dispatcher(&jmap.chat, &endpoint.credentials, &account, credential)
         .dispatch(request, account, jmap.current().1.as_str().into())
         .await;
+    // The pinned crate-jmap strips the trust capability's Message
+    // properties; a Reaction's are mimid's extension properties and
+    // need the same request-level gate (decision mimid-islt).
+    if !trust {
+        for call in &mut response.method_responses {
+            mimid_agent_jmap::trust::strip_reaction_trust(&mut call.arguments);
+        }
+    }
     // No receiver only means no stream is open.
     let _ = endpoint.changes.send(());
     if sends {
@@ -2396,6 +2408,31 @@ async fn websocket(
     use futures_util::{SinkExt, StreamExt};
     use jmap_websocket::server::{CloseCode, Connection, DispatcherHandler, Inbound, Outbound};
 
+    /// [`DispatcherHandler`] with the request-level trust-capability
+    /// gate the pinned crate-jmap does not apply to Reaction properties
+    /// (decision mimid-islt).
+    struct TrustGated<H> {
+        inner: H,
+    }
+
+    impl<H: jmap_websocket::server::RequestHandler> jmap_websocket::server::RequestHandler
+        for TrustGated<H>
+    {
+        async fn handle(&self, request: JmapRequest) -> Result<JmapResponse, JmapError> {
+            let trust = request
+                .using
+                .iter()
+                .any(|capability| capability == TRUST_CAPABILITY);
+            let mut response = self.inner.handle(request).await?;
+            if !trust {
+                for call in &mut response.method_responses {
+                    mimid_agent_jmap::trust::strip_reaction_trust(&mut call.arguments);
+                }
+            }
+            Ok(response)
+        }
+    }
+
     let (sink, source) = socket.split();
     // axum's frames in, the crate's frames out. A binary frame is not
     // JMAP (RFC 8887 §4.1 is text), and an oversized one is told apart
@@ -2426,16 +2463,18 @@ async fn websocket(
     // A dispatcher of this connection's own, its push methods the
     // opening credential's ([`dispatcher`]).
     let account = chat.account_id().clone();
-    let handler = Arc::new(DispatcherHandler::new(
-        Arc::new(dispatcher(
-            &chat,
-            &credentials,
-            &account,
-            revoked.credential,
-        )),
-        account,
-        move || state.as_str().into(),
-    ));
+    let handler = Arc::new(TrustGated {
+        inner: DispatcherHandler::new(
+            Arc::new(dispatcher(
+                &chat,
+                &credentials,
+                &account,
+                revoked.credential,
+            )),
+            account,
+            move || state.as_str().into(),
+        ),
+    });
     let mut connection = Connection::new(handler);
     // The VTC stream only with the VTC surface on, when the Session names
     // urn:ietf:params:jmap:vtc:websocket: jmap-websocket registers an

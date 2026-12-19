@@ -2,8 +2,9 @@
 //! mimid-7n7n.10.9; docs/design/identity-trust.md §6.2): a ChatContact's
 //! `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified` and
 //! `devices` (§ChatContact, §ChatContactDevice), a Message's
-//! `senderDeviceId` and `senderTrust` (§Message), and the account's
-//! `ownIdentity` (§OwnIdentity), each rendered from the store's records
+//! `senderDeviceId` and `senderTrust` (§Message) and a Reaction's
+//! (§Reaction; decision mimid-islt), and the account's `ownIdentity`
+//! (§OwnIdentity), each rendered from the store's records
 //! ([`mimid_agent_store::identity_view`]) with nothing computed here but
 //! the mapping onto the draft's five Trust values and the contact's
 //! summary.
@@ -30,11 +31,19 @@
 //!   made with, without `senderDeviceId` or `senderTrust`, until a
 //!   change of its content rewrites them with the rest
 //!   (the projection, `project`).
-//! - The draft calls `senderDeviceId` and `senderTrust` immutable, and
-//!   an edit or retraction from another device moves both, as the
-//!   record's pair moves (bead mimid-hehk.270;
+//! - The draft calls a Message's `senderDeviceId` and `senderTrust`
+//!   immutable, and an edit or retraction from another device moves
+//!   both, as the record's pair moves (bead mimid-hehk.270;
 //!   docs/design/identity-trust.md §6.2, Uncertainties 10). A Reaction
-//!   carries no trust: the draft has no property for it.
+//!   carries the reacting device's own snapshot, independent of the
+//!   Message's trust, edits and retraction and of a later verification
+//!   (decision mimid-islt). The pinned crate-jmap's Reaction has no
+//!   typed fields for them, so the projection adds the approved
+//!   properties to its flattened `extra` map, which round-trips them
+//!   unchanged (bead mimid-o4h5). Since the pinned server does not know
+//!   they are trust properties, the agent strips them from a response
+//!   whose request does not name the trust capability (mimid-agent
+//!   `http`, decision mimid-islt).
 //! - `ownIdentity` is computed when the Session is: with no sync yet in
 //!   the process, it has no code and no devices.
 //! - A ChatContact's rendering walks every Client record for its
@@ -214,9 +223,167 @@ pub fn sender_props(message: &record::Message) -> Map<String, Value> {
     props
 }
 
+/// Removes `senderDeviceId` and `senderTrust` from every Reaction of
+/// every Message in a JMAP response `value`.
+///
+/// The pinned crate-jmap filters the trust capability's Message
+/// properties itself, but it does not know the Reaction properties
+/// mimid projects through `Reaction::extra`. A request whose `using`
+/// does not name [`jmap_chat_types::JMAP_CHAT_TRUST_URI`] must not see
+/// them (§End-to-End Identity and Trust), so the agent runs this over
+/// the method responses it is about to return. It walks the whole
+/// response, since a Message can appear in `Message/get`, `Message/set`,
+/// a `Foo/get` with a `Message` list or a vendor extension.
+pub fn strip_reaction_trust(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Object(reactions)) = map.get_mut("reactions") {
+                for reaction in reactions.values_mut() {
+                    if let Value::Object(reaction) = reaction {
+                        let _ = reaction.remove("senderDeviceId");
+                        let _ = reaction.remove("senderTrust");
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                strip_reaction_trust(child);
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                strip_reaction_trust(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A Reaction's `senderDeviceId` and `senderTrust` (§Reaction;
+/// decision mimid-islt), from the snapshot its record took when the
+/// reaction arrived: the reacting device's own, independent of the
+/// Message's sender, edits and retraction and of any later verification.
+/// Neither property is written without `senderDeviceId`, so a reaction
+/// stored before this projection lacks both (the pinned crate-jmap's
+/// `extra` map would otherwise show an explicit `null`).
+#[must_use]
+pub fn reaction_props(reaction: &record::Reaction) -> Map<String, Value> {
+    let mut props = Map::new();
+    let Some(device) = reaction.sender_client.as_ref() else {
+        return props;
+    };
+    props.insert("senderDeviceId".to_owned(), json!(device));
+    if let Some(trust) = reaction.sender_trust {
+        props.insert("senderTrust".to_owned(), json!(trust_of(trust)));
+    }
+    props
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A response without the trust capability loses the Reaction
+    /// properties the pinned crate-jmap does not know to strip, wherever
+    /// a Message appears, and nothing else.
+    #[test]
+    fn a_response_without_the_trust_capability_loses_reaction_trust() {
+        let mut response = json!({
+            "methodResponses": [
+                ["Message/get", {"list": [{
+                    "id": "M1",
+                    "senderDeviceId": "top-level-is-the-servers",
+                    "senderTrust": "verified",
+                    "reactions": {
+                        "R1": {"emoji": "+1", "senderId": "P1",
+                               "sentAt": "2026-12-17T00:00:00Z",
+                               "senderDeviceId": "D1", "senderTrust": "changed"},
+                        "R2": {"emoji": "🎉", "senderId": "bob",
+                               "sentAt": "2026-12-17T00:00:00Z"}
+                    }
+                }]}, "c0"],
+                ["Message/set", {"updated": {"M1": {
+                    "reactions": {"R1": {"senderDeviceId": "D1",
+                                          "senderTrust": "verified"}}
+                }}}, "c1"]
+            ]
+        });
+        strip_reaction_trust(&mut response);
+        let message = &response["methodResponses"][0][1]["list"][0];
+        assert_eq!(message["senderDeviceId"], json!("top-level-is-the-servers"));
+        assert_eq!(message["senderTrust"], json!("verified"));
+        let reactions = message["reactions"].as_object().unwrap();
+        assert_eq!(reactions["R1"]["emoji"], json!("+1"));
+        assert!(
+            !reactions["R1"]
+                .as_object()
+                .unwrap()
+                .contains_key("senderDeviceId")
+        );
+        assert!(
+            !reactions["R1"]
+                .as_object()
+                .unwrap()
+                .contains_key("senderTrust")
+        );
+        assert_eq!(reactions["R2"]["emoji"], json!("🎉"));
+        let updated = &response["methodResponses"][1][1]["updated"]["M1"]["reactions"]["R1"];
+        assert!(!updated.as_object().unwrap().contains_key("senderDeviceId"));
+        assert!(!updated.as_object().unwrap().contains_key("senderTrust"));
+    }
+
+    /// A reaction's properties come from its own record's snapshot, not
+    /// the Message's, and `senderTrust` is absent without
+    /// `senderDeviceId` (§Reaction: "Absent when `senderDeviceId` is").
+    #[test]
+    fn a_reactions_device_and_trust_come_from_its_own_snapshot() {
+        let reaction = |sender_client: Option<&str>, sender_trust| record::Reaction {
+            key: "R1".to_owned(),
+            sender: "mimi://a.example/u/alice".to_owned(),
+            reaction: "+1".to_owned(),
+            mimi_id: record::Octets([1; 32]),
+            in_reply_to: record::Octets([2; 32]),
+            accepted_at: 1,
+            sender_client: sender_client.map(str::to_owned),
+            sender_trust,
+        };
+        let both = reaction_props(&reaction(Some("device-a"), Some(SenderTrust::Changed)));
+        assert_eq!(both["senderDeviceId"], json!("device-a"));
+        assert_eq!(both["senderTrust"], json!("changed"));
+        let no_trust = reaction_props(&reaction(Some("device-a"), None));
+        assert_eq!(no_trust["senderDeviceId"], json!("device-a"));
+        assert!(!no_trust.contains_key("senderTrust"), "{no_trust:?}");
+        // A record kept before the device key was (or a relay's): no
+        // trust shown without the device it belongs to.
+        let legacy = reaction_props(&reaction(None, Some(SenderTrust::Verified)));
+        assert!(legacy.is_empty(), "{legacy:?}");
+    }
+
+    /// The pinned crate-jmap's `Reaction` has no `senderDeviceId` or
+    /// `senderTrust` field. Its flattened `extra` map carries them, and
+    /// unknown properties, through a strict decode/encode round trip
+    /// unchanged (bead mimid-o4h5): the extension mechanism this
+    /// projection uses. Hostile names and values are data, not
+    /// interpreted.
+    #[test]
+    fn the_pinned_reaction_round_trips_the_trust_properties_and_unknown_fields() {
+        let wire = json!({
+            "emoji": "👍",
+            "senderId": "P1",
+            "sentAt": "2026-12-17T00:00:00.000Z",
+            "senderDeviceId": "D1",
+            "senderTrust": "verified",
+            "vendor\u{202e}\u{200b}": {"nested": [1, {"x": null}]},
+            "senderTrustExtra": "unverified",
+        });
+        let typed: jmap_chat_types::Reaction = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(typed.extra["senderDeviceId"], json!("D1"));
+        assert_eq!(typed.extra["senderTrust"], json!("verified"));
+        assert_eq!(
+            serde_json::to_value(&typed).unwrap(),
+            wire,
+            "decode then encode is byte-identical as JSON"
+        );
+    }
 
     /// The mapping table of the module, one case per mimid value, each
     /// expected value written out as the draft's wire string

@@ -19,6 +19,10 @@
 //! - The same, with alice's first device verified: an edit and a
 //!   retraction by her second, unverified device move the Message's
 //!   `senderDeviceId` and `senderTrust`, and `Message/changes` lists it.
+//! - A Reaction by that second device carries its own
+//!   `senderDeviceId` and `senderTrust`, independent of the Message's,
+//!   of verification, of an edit and of a retraction (decision
+//!   mimid-islt).
 //!
 //! Oracles: each code and fingerprint is computed here from the users'
 //! own SCIDs and keys with `mimid_agent_core::fingerprint` (checked
@@ -29,7 +33,8 @@
 //! and the property names are written out from
 //! draft-atwood-jmap-chat-00 §Trust, §ChatContact, §ChatContactDevice,
 //! §Verifying a Contact and §OwnIdentity (jmap-chat-spec 026bcc0), and
-//! the mapping from the table in the bead's draft text.
+//! §Reaction (37b6cf2, decision mimid-islt), and the mapping from the
+//! table in the bead's draft text.
 
 #![forbid(unsafe_code)]
 
@@ -233,12 +238,19 @@ async fn message_until(daemon: &Running, client: &Client, body: &str) -> Value {
     .await
 }
 
-/// The Message whose body is `body`, as `client` reads it now.
-async fn message(client: &Client, body: &str) -> Value {
+/// The Message whose body is `body`, as `client` reads it now, if there
+/// is one.
+async fn find_message(client: &Client, body: &str) -> Option<Value> {
     all_messages(client)
         .await
         .into_iter()
         .find(|m| m["body"] == body)
+}
+
+/// The Message whose body is `body`, as `client` reads it now.
+async fn message(client: &Client, body: &str) -> Value {
+    find_message(client, body)
+        .await
         .unwrap_or_else(|| panic!("no Message {body}"))
 }
 
@@ -863,6 +875,169 @@ async fn an_unverified_devices_edit_or_retraction_moves_the_messages_trust() {
             .contains(&json!(retract_id)),
         "{changes}"
     );
+
+    drop((a1, a2));
+    bob.stop().await;
+}
+
+/// A Reaction projects the reacting device's own `senderDeviceId` and
+/// `senderTrust` (decision mimid-islt), independent of the Message's:
+/// alice's second, unverified device reacts to a Message her verified
+/// first device sent, so the two snapshots differ; verifying the second
+/// device, editing the Message and retracting another Message change
+/// neither reaction property; the owner's own reaction has neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reaction_projects_its_own_device_and_trust_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let bob = Running::start(&config(&server, BOB, dir, "bob", "")).await;
+    let b = bob.client().await.using(&[TRUST]);
+
+    let mut a1 = device(&server, ALICE, dir, "alice-1").await;
+    let room = room_with(&mut a1, "reactions", BOB, &server, &bob).await;
+    let (a1_device, a1_fingerprint) = device_of(a1.signature_public_key(), ALICE);
+    let of_alice = contact_until("alice's device", &bob, &b, ALICE, |c| {
+        c["devices"].get(&a1_device).is_some()
+    })
+    .await;
+    let alice_id = of_alice["id"].as_str().unwrap().to_owned();
+    let verified = format!("devices/{a1_device}/verified");
+    let echo = format!("devices/{a1_device}/verifiedFingerprint");
+    let answer = update(
+        &b,
+        &alice_id,
+        json!({&verified: true, &echo: a1_fingerprint}),
+    )
+    .await;
+    assert_eq!(
+        answer["updated"][&alice_id]["trust"], "verified",
+        "{answer}"
+    );
+
+    let reacted = a1.send_text(&room, "react to me").await.unwrap();
+    let other = a1.send_text(&room, "retract me").await.unwrap();
+    message_until(&bob, &b, "react to me").await;
+    let retract_id = message_until(&bob, &b, "retract me").await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    a1.join_own_rooms().await.unwrap();
+    let mut a2 = device(&server, ALICE, dir, "alice-2").await;
+    join_own_room(&mut a2, &room, &server).await;
+    let (a2_device, a2_fingerprint) = device_of(a2.signature_public_key(), ALICE);
+    contact_until("alice's second device", &bob, &b, ALICE, |c| {
+        c["devices"].get(&a2_device).is_some()
+    })
+    .await;
+
+    a2.send_reaction(&room, &reacted.message_id, "+1")
+        .await
+        .unwrap();
+    let m = common::until_probe("alice's reaction", &bob.store, || async {
+        let m = find_message(&b, "react to me").await?;
+        let has = m["reactions"]
+            .as_object()
+            .is_some_and(|r| r.values().any(|v| v["senderId"] == json!(alice_id)));
+        has.then_some(m)
+    })
+    .await;
+    assert_eq!(m["senderDeviceId"], json!(a1_device), "{m}");
+    assert_eq!(m["senderTrust"], "verified", "{m}");
+    let reaction_of = |m: &Value, sender: &str| -> Value {
+        m["reactions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|r| r["senderId"] == json!(sender))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let reaction = reaction_of(&m, &alice_id);
+    assert_eq!(reaction["senderDeviceId"], json!(a2_device), "{m}");
+    assert_eq!(reaction["senderTrust"], "unverified", "{m}");
+
+    // A request that does not name the trust capability gets neither
+    // property, on the Message or on its Reactions, though the agent
+    // has both snapshots.
+    let plain = bob.client().await;
+    let hidden = message(&plain, "react to me").await;
+    assert!(hidden.get("senderDeviceId").is_none(), "{hidden}");
+    let reaction = reaction_of(&hidden, &alice_id);
+    assert!(reaction.get("senderDeviceId").is_none(), "{hidden}");
+    assert!(reaction.get("senderTrust").is_none(), "{hidden}");
+
+    // The owner's own reaction is a different peer's, and carries
+    // neither property: the agent has no end-to-end view of its own
+    // reacting device here.
+    let id = m["id"].as_str().unwrap().to_owned();
+    let answer = b
+        .call(
+            "Message/set",
+            json!({"update": {&id: {"reactions/bob-1": {"emoji": "🎉"}}}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&id).is_some(), "{answer}");
+    let m = common::until_probe("the owner's reaction", &bob.store, || async {
+        let m = find_message(&b, "react to me").await?;
+        reaction_of(&m, &b.account).is_object().then_some(m)
+    })
+    .await;
+    let own = reaction_of(&m, &b.account);
+    assert!(own.get("senderDeviceId").is_none(), "{m}");
+    assert!(own.get("senderTrust").is_none(), "{m}");
+    let reaction = reaction_of(&m, &alice_id);
+    assert_eq!(reaction["senderDeviceId"], json!(a2_device), "{m}");
+    assert_eq!(reaction["senderTrust"], "unverified", "{m}");
+
+    // Verifying the reacting device changes the contact's trust now,
+    // never the snapshot taken when the reaction arrived.
+    let verified = format!("devices/{a2_device}/verified");
+    let echo = format!("devices/{a2_device}/verifiedFingerprint");
+    let answer = update(
+        &b,
+        &alice_id,
+        json!({&verified: true, &echo: a2_fingerprint}),
+    )
+    .await;
+    assert_eq!(
+        answer["updated"][&alice_id]["trust"], "verified",
+        "{answer}"
+    );
+    let m = message(&b, "react to me").await;
+    let reaction = reaction_of(&m, &alice_id);
+    assert_eq!(reaction["senderTrust"], "unverified", "{m}");
+    assert_eq!(reaction["senderDeviceId"], json!(a2_device), "{m}");
+
+    // An edit of the Message by the first device moves only the
+    // Message's pair.
+    a1.poll().await.unwrap();
+    a1.send_edit(&room, &reacted.message_id, "react to me, edited", false)
+        .await
+        .unwrap();
+    let m = message_until(&bob, &b, "react to me, edited").await;
+    assert_eq!(m["senderDeviceId"], json!(a1_device), "{m}");
+    assert_eq!(m["senderTrust"], "verified", "{m}");
+    let reaction = reaction_of(&m, &alice_id);
+    assert_eq!(reaction["senderDeviceId"], json!(a2_device), "{m}");
+    assert_eq!(reaction["senderTrust"], "unverified", "{m}");
+
+    // A retraction of another Message leaves it alone too.
+    a2.send_retraction(&room, &other.message_id, false)
+        .await
+        .unwrap();
+    common::until_probe("the retraction", &bob.store, || async {
+        b.get("Message", Some(vec![retract_id.as_str()]))
+            .await
+            .into_iter()
+            .find(|m| m["deletedForAll"] == true)
+    })
+    .await;
+    let m = message(&b, "react to me, edited").await;
+    let reaction = reaction_of(&m, &alice_id);
+    assert_eq!(reaction["senderDeviceId"], json!(a2_device), "{m}");
+    assert_eq!(reaction["senderTrust"], "unverified", "{m}");
 
     drop((a1, a2));
     bob.stop().await;

@@ -9,6 +9,13 @@
 //! - `customEmojiId` is refused: there are no custom emoji over MIMI.
 //! - Changing a reaction's `emoji` takes the old one back and sends the
 //!   new one, under the same `senderReactionId`.
+//!
+//! A projected Reaction carries the reacting device's own
+//! `senderDeviceId` and `senderTrust` (decision mimid-islt; bead
+//! mimid-o4h5), never the Message's. The pinned crate-jmap has no typed
+//! fields for them, so they travel in its flattened `extra` map; the
+//! agent removes them from a response whose request does not name the
+//! trust capability (mimid-agent `http`).
 
 use jmap_chat_types::Message;
 use jmap_server::{BackendSetError, Id, SetErrorType};

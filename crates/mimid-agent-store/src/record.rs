@@ -447,11 +447,21 @@ pub struct Reaction {
     /// The hub's acceptance time of the reaction's message, in
     /// milliseconds.
     pub accepted_at: u64,
+    /// The device that sent the reaction, a [`Client`] key
+    /// ([`mimid_agent_core::fingerprint::client_id`] of the reacting
+    /// leaf's key), as [`Message::sender_client`] is for a message; `None`
+    /// for one this device sent, and for one journaled before the key
+    /// was kept (docs/design/identity-trust.md §5.3; decision
+    /// mimid-islt). JMAP projects it as `Reaction.senderDeviceId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_client: Option<Key>,
     /// What the store knew of the device that sent the reaction when it
     /// arrived, as [`Message::sender_trust`] is for a message
     /// (docs/design/identity-trust.md §5.3; bead mimid-hehk.126): a
-    /// snapshot, never rewritten. `None` for one this device sent, and
-    /// for one whose sender's binding was not kept.
+    /// snapshot, never rewritten by a later verification or by the
+    /// Message's edits or retractions (decision mimid-islt). JMAP
+    /// projects it as `Reaction.senderTrust`. `None` for one this device
+    /// sent, and for one whose sender's binding was not kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_trust: Option<SenderTrust>,
 }

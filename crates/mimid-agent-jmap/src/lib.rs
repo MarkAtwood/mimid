@@ -143,9 +143,12 @@
 //!   its fingerprint, trust and `verified`; each received Message
 //!   carries the sending device and its trust as they were at arrival,
 //!   or at an edit or retraction from another device
-//!   (`senderDeviceId`, `senderTrust`); the account capability carries
-//!   the owner's own half and devices (`ownIdentity`, this device marked
-//!   `isThisDevice`). `ChatContact/set` sets `verified`, or a device's
+//!   (`senderDeviceId`, `senderTrust`); each Reaction carries its
+//!   reacting device's own pair, independent of the Message's and of
+//!   later verification (decision mimid-islt); the account capability
+//!   carries the owner's own half and devices (`ownIdentity`, this
+//!   device marked `isThisDevice`). `ChatContact/set` sets `verified`,
+//!   or a device's
 //!   `verified`, with the code or fingerprint the owner was shown,
 //!   compared octet for octet under the agent's lock
 //!   (`Store::apply_verification`); verifying a contact whose identity
