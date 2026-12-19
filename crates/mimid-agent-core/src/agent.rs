@@ -41,6 +41,7 @@ use mimi_room_policy::{
 };
 use mimid_telemetry::refusals::Refusal;
 
+use crate::backoff::Backoff;
 use crate::binding::{LeafCache, RoomLeaves, SenderBinding, leaf_binding};
 use crate::call_signal::CallSignal;
 use crate::didwebvh::{DidWebvhConfig, Pin, RoomClient, check_pin, required_capabilities};
@@ -209,6 +210,17 @@ pub const LEAVE_COMMIT_STAGGER: std::time::Duration = std::time::Duration::from_
 const SELF_ROOM_RETRY: crate::backoff::Backoff = crate::backoff::Backoff::new(
     std::time::Duration::from_secs(60),
     std::time::Duration::from_secs(60 * 60),
+);
+
+/// How long [`Agent::resync`] of a room marked out of sync by an accepted
+/// Commit waits between tries: a minute after the first failure, doubling
+/// with each further failure in a row, at most a day (equal jitter,
+/// [`Backoff`]). INVENTED, NOT FROM SPEC (bead mimid-hehk.272; Mark
+/// 2026-12-12). The first automatic try is one of these waits after the
+/// mark; the user is told only when a try fails.
+const RESYNC_RETRY: Backoff = Backoff::new(
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(24 * 60 * 60),
 );
 
 /// What [`Agent::open`] needs.
@@ -1397,6 +1409,9 @@ pub struct Agent {
     // the wait over; one Room/create per restart is the ceiling. Keep
     // it in State if restarts ever come often enough to matter.
     self_room_retry: Option<(u32, tokio::time::Instant)>,
+    /// Per room whose accepted Commit could not be merged, its automatic
+    /// [`Agent::resync`] ([`RESYNC_RETRY`]). In memory only.
+    resync_retries: BTreeMap<String, ResyncRetry>,
     /// What [`crate::backlog::BacklogReader`] reads of the agent's
     /// memory: the not-before times above and how often each outbox
     /// entry was sent again. Locked only to update or copy it.
@@ -1405,6 +1420,24 @@ pub struct Agent {
     /// ([`Agent::advance_clock`]).
     #[cfg(feature = "fail-points")]
     clock_ahead: std::time::Duration,
+}
+
+/// A room's automatic [`Agent::resync`] after its accepted Commit could
+/// not be merged (bead mimid-hehk.272). The failure count and the next
+/// try are in memory; the room's `auto_resync` mark is in the state, so
+/// a restart starts the wait again from one minute.
+#[derive(Debug, Clone)]
+struct ResyncRetry {
+    /// Failures in a row, including the accepted Commit's.
+    failures: u32,
+    /// The next try, on [`Agent::now`]'s clock.
+    not_before: tokio::time::Instant,
+    /// The out-of-sync mark this retry is for: another mark, or a manual
+    /// resync's outcome, ends it.
+    mark: (u64, String),
+    /// Whether an [`Event::Problem`] has been delivered for this run of
+    /// failures, so a persistent failure is reported once.
+    told: bool,
 }
 
 /// A pending invite's Welcome as [`Agent::invite_details`] staged it.
@@ -1738,11 +1771,13 @@ impl Agent {
             self_room_enabled: false,
             outbox_not_before: BTreeMap::new(),
             self_room_retry: None,
+            resync_retries: BTreeMap::new(),
             published: Arc::default(),
             #[cfg(feature = "fail-points")]
             clock_ahead: std::time::Duration::ZERO,
         };
         agent.load_members();
+        agent.resume_resyncs();
         agent.learn_welcome_groups();
         agent.transaction(Self::sweep_unnamed_groups).await?;
         agent.save_hello().await?;
@@ -2098,7 +2133,7 @@ impl Agent {
             Err(_) if self.waiting_departure(&room)?.is_some() => true,
             Err(error) => {
                 self.transaction(|agent| {
-                    agent.finish_leaving(&room);
+                    agent.finish_leaving(&room)?;
                     agent.save()
                 })
                 .await?;
@@ -2158,7 +2193,7 @@ impl Agent {
                 });
             let index = match index {
                 Ok(index) => Some(index),
-                Err(error) => return Ok(self.decline_kept(room, error)),
+                Err(error) => return self.decline_kept(room, error),
             };
             (outbox::Finish::Leave { alone }, index, true)
         };
@@ -2172,18 +2207,18 @@ impl Agent {
                     let error = AgentError::Invalid(format!(
                         "no client of another user is in {room} to commit the removal of yours"
                     ));
-                    return Ok(self.decline_kept(room, error));
+                    return self.decline_kept(room, error);
                 }
-                Err(error) => return Ok(self.decline_kept(room, error)),
+                Err(error) => return self.decline_kept(room, error),
             }
         }
         let request = match self.leave_request(&room, index, siblings) {
             Ok(request) => request,
-            Err(error) => return Ok(self.decline_kept(room, error)),
+            Err(error) => return self.decline_kept(room, error),
         };
         match self.queue_update(&room, outbox::Kind::Proposals, &request, Some(&finish)) {
             Ok(_) => Ok(DeclinedAfterJoin::Send { room, unplug }),
-            Err(error) => Ok(self.decline_kept(room, error)),
+            Err(error) => self.decline_kept(room, error),
         }
     }
 
@@ -2191,12 +2226,16 @@ impl Agent {
     /// joined group locally and answers [`Declined::Kept`] with `error`,
     /// as a leave or removal the provider or hub refused does (decision
     /// mimid-1wgh.358).
-    fn decline_kept(&mut self, room: String, error: AgentError) -> DeclinedAfterJoin {
-        self.finish_leaving(&room);
-        DeclinedAfterJoin::Done(Declined::Kept {
+    fn decline_kept(
+        &mut self,
+        room: String,
+        error: AgentError,
+    ) -> Result<DeclinedAfterJoin, AgentError> {
+        self.finish_leaving(&room)?;
+        Ok(DeclinedAfterJoin::Done(Declined::Kept {
             room: Some(room),
             why: NotSent::Refused(with_causes(&error)),
-        })
+        }))
     }
 
     /// Inside a transaction: pending invite `number` is no longer
@@ -3932,6 +3971,7 @@ impl Agent {
             Room {
                 status: RoomStatus::Active,
                 out_of_sync: None,
+                auto_resync: false,
                 joined_epoch: None,
                 left_self_room: false,
             },
@@ -4490,6 +4530,7 @@ impl Agent {
             Room {
                 status: RoomStatus::Active,
                 out_of_sync: None,
+                auto_resync: false,
                 joined_epoch: Some(epoch),
                 left_self_room: false,
             },
@@ -4509,7 +4550,7 @@ impl Agent {
             events = self.check_contacts(&room);
         }
         self.save()?;
-        self.replay(&room, replay, &mut events);
+        self.replay(&room, replay, &mut events)?;
         self.deliver(events);
         self.save()?;
         Ok(Ok(room))
@@ -4544,7 +4585,7 @@ impl Agent {
         room: &str,
         held: Vec<(Held, Option<HeldOctets>)>,
         events: &mut Vec<Event>,
-    ) {
+    ) -> Result<(), AgentError> {
         for (held, octets) in held {
             let Some(octets) = octets else {
                 events.push(Event::Problem {
@@ -4570,7 +4611,7 @@ impl Agent {
             };
             match MLSMessage::tls_deserialize_exact(&octets.message[..]) {
                 Ok(message) => {
-                    self.incoming_mls(&message, held.accepted_at, frank.as_ref(), events)
+                    self.incoming_mls(&message, held.accepted_at, frank.as_ref(), events)?;
                 }
                 Err(_) => events.push(Event::Problem {
                     room: Some(room.to_owned()),
@@ -4578,6 +4619,7 @@ impl Agent {
                 }),
             }
         }
+        Ok(())
     }
 
     /// Joins, by external Commit, every room of this user that this
@@ -5229,6 +5271,159 @@ impl Agent {
         joined
     }
 
+    /// Starts the automatic resyncs the state says were in progress when
+    /// the agent was opened (bead mimid-hehk.272). The failure count starts
+    /// again: the backoff is in memory.
+    fn resume_resyncs(&mut self) {
+        let marked: Vec<(String, u64, String)> = self
+            .state
+            .rooms
+            .iter()
+            .filter(|(_, room)| {
+                room.status == RoomStatus::Active && room.auto_resync && room.out_of_sync.is_some()
+            })
+            .filter_map(|(uri, room)| {
+                room.out_of_sync
+                    .clone()
+                    .map(|(epoch, reason)| (uri.clone(), epoch, reason))
+            })
+            .collect();
+        for (room, epoch, reason) in marked {
+            self.schedule_resync(&room, epoch, reason);
+        }
+    }
+
+    /// Starts the automatic [`Agent::resync`] of `room`, whose accepted
+    /// Commit could not be merged, after the first wait of
+    /// [`RESYNC_RETRY`]. Nothing is reported: the room gets its chance to
+    /// come back first (bead mimid-hehk.272; Mark 2026-12-12).
+    fn schedule_resync(&mut self, room: &str, epoch: u64, reason: String) {
+        let failures = 1;
+        let wait = RESYNC_RETRY.delay(failures, None);
+        self.resync_retries.insert(
+            room.to_owned(),
+            ResyncRetry {
+                failures,
+                not_before: self.now() + wait,
+                mark: (epoch, reason),
+                told: false,
+            },
+        );
+    }
+
+    /// Tries the automatic [`Agent::resync`] of every room whose wait has
+    /// run out. A success removes its retry and says nothing: the room was
+    /// marked because its Commit could not be applied, not because the
+    /// user needs to act. A failure backs off again ([`RESYNC_RETRY`]) and
+    /// delivers one [`Event::Problem`] for the run of failures, not one
+    /// per try (bead mimid-hehk.272). A resync whose external Commit is
+    /// queued is left to the outbox, which sends its bytes again.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the outbox cannot be read. The
+    /// resync's own failures are reported and retried, not returned.
+    async fn resync_out_of_sync(&mut self) -> Result<(), AgentError> {
+        let now = self.now();
+        let due: Vec<String> = self
+            .resync_retries
+            .iter()
+            .filter(|(_, retry)| retry.not_before <= now)
+            .map(|(room, _)| room.clone())
+            .collect();
+        for room in due {
+            let Some(retry) = self.resync_retries.get(&room).cloned() else {
+                continue;
+            };
+            let marked = self
+                .state
+                .rooms
+                .get(&room)
+                .filter(|r| r.status == RoomStatus::Active)
+                .and_then(|r| r.out_of_sync.clone());
+            if marked.as_ref() != Some(&retry.mark) {
+                self.resync_retries.remove(&room);
+                if let Some(held) = self.state.rooms.get_mut(&room) {
+                    held.auto_resync = false;
+                }
+                continue;
+            }
+            // An entry of the room's own goes first: `resync` refuses
+            // while one waits, and the outbox is already sending it.
+            let waiting = outbox::all(self.db())
+                .map_err(|e| self.dir.database_error("reading the outbox", e))?
+                .iter()
+                .any(|entry| entry.room == room);
+            if waiting {
+                continue;
+            }
+            match self.resync(&room).await {
+                Ok(()) => {
+                    self.resync_retries.remove(&room);
+                    tracing::info!(
+                        name: "room_resynced_automatically",
+                        room_id = room,
+                        "a room whose accepted Commit could not be merged resynced itself"
+                    );
+                }
+                Err(AgentError::UpdateQueued { .. }) => {
+                    // The resync's external Commit is in the outbox, which
+                    // sends the same bytes again until it is answered.
+                    self.resync_retries.remove(&room);
+                    if let Some(held) = self.state.rooms.get_mut(&room) {
+                        held.auto_resync = false;
+                    }
+                }
+                Err(error) => {
+                    let still = self
+                        .state
+                        .rooms
+                        .get(&room)
+                        .filter(|r| r.status == RoomStatus::Active)
+                        .and_then(|r| r.out_of_sync.clone());
+                    if still.as_ref() != Some(&retry.mark) {
+                        // The failed attempt ended the room, or left it
+                        // with a different mark, and reported it itself.
+                        self.resync_retries.remove(&room);
+                        if let Some(held) = self.state.rooms.get_mut(&room) {
+                            held.auto_resync = false;
+                        }
+                        continue;
+                    }
+                    let failures = retry.failures.saturating_add(1);
+                    let wait = RESYNC_RETRY.delay(failures, None);
+                    let tell = !retry.told;
+                    let not_before = self.now() + wait;
+                    if let Some(scheduled) = self.resync_retries.get_mut(&room) {
+                        scheduled.failures = failures;
+                        scheduled.not_before = not_before;
+                        scheduled.told = true;
+                    }
+                    if tell {
+                        self.deliver(vec![Event::Problem {
+                            room: Some(room.clone()),
+                            description: format!(
+                                "the room is out of sync after a Commit this device sent was \
+                                 accepted, and its automatic resync failed ({}); it will try again \
+                                 with backoff",
+                                with_causes(&error)
+                            ),
+                        }]);
+                    }
+                    tracing::warn!(
+                        name: "room_automatic_resync_failed",
+                        room_id = room,
+                        error = &error as &dyn std::error::Error,
+                        failures,
+                        wait_s = wait.as_secs(),
+                        "the room's automatic resync failed; trying again after the wait"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Rejoins `room` by external Commit now, on the user's request
     /// (bead mimid-1wgh.138.11; INVENTED, NOT FROM SPEC as a request): a
     /// room whose group this device holds out of sync (decision
@@ -5682,7 +5877,7 @@ impl Agent {
         );
         self.in_transaction(|agent| {
             let gap = agent.state.gaps.remove(room);
-            agent.finish_leaving(room);
+            agent.finish_leaving(room)?;
             // binary-live-stream.md Section 8.1, as for a Commit that
             // removed the account's last client.
             if removed == Some(false) && !agent.state.unbind.iter().any(|r| r == room) {
@@ -5744,6 +5939,7 @@ impl Agent {
             Room {
                 status: RoomStatus::Active,
                 out_of_sync: None,
+                auto_resync: false,
                 joined_epoch: Some(epoch),
                 left_self_room: false,
             },
@@ -5770,7 +5966,7 @@ impl Agent {
                 .flatten()
                 .unwrap_or_default(),
         });
-        self.replay(room, replay, &mut events);
+        self.replay(room, replay, &mut events)?;
         // A rejoin after missed Commits (Agent::recover_gaps).
         if let Some(gap) = self.state.gaps.remove(room) {
             events.push(Event::MessagesLost {
@@ -7121,7 +7317,7 @@ impl Agent {
             return Ok(false);
         }
         self.transaction(|agent| {
-            agent.finish_leaving(room);
+            agent.finish_leaving(room)?;
             if let Some(r) = agent.state.rooms.get_mut(room) {
                 r.left_self_room = true;
             }
@@ -7782,7 +7978,7 @@ impl Agent {
             .instrument(tracing::debug_span!("finish_outbox"))
             .await;
         drop(timed);
-        let held = finished?;
+        let mut held = finished?;
         let recheck = self.recheck_certificates();
         if !recheck.is_empty() {
             self.deliver(recheck);
@@ -7858,6 +8054,18 @@ impl Agent {
                 Fetching::Paused(room, handled) => {
                     let mut events = Vec::new();
                     self.maybe_commit_waiting(&room, &mut events).await;
+                    // The room's Commit may have been left in the outbox
+                    // by a lost answer. The held set was made before the
+                    // batch, so add it now: later Messages of this fetch
+                    // may need the epoch that Commit makes (bead
+                    // mimid-hehk.272).
+                    let queued = outbox::all(self.db())
+                        .map_err(|e| self.dir.database_error("reading the outbox", e))?
+                        .iter()
+                        .any(|entry| entry.room == room);
+                    if queued {
+                        held.insert(room);
+                    }
                     self.deliver(events);
                     self.save_now().await?;
                     resume = Some(handled);
@@ -7881,6 +8089,10 @@ impl Agent {
         self.send_unbinds().await?;
         self.fetch_trees().await?;
         self.recover_gaps().await?;
+        // A room whose accepted Commit could not be merged tries to
+        // resync itself once its backoff has run out (bead
+        // mimid-hehk.272).
+        self.resync_out_of_sync().await?;
         // With Messages left for a held room, the position stays before
         // them; those handled meanwhile are skipped when they come again
         // (`State::handled`, `State::last_handled`). A bounded batch also
@@ -8146,7 +8358,7 @@ impl Agent {
             match FanoutMessage::decode_all(body) {
                 Ok(fanouts) if !fanouts.is_empty() => {
                     for (i, fanout) in fanouts.into_iter().enumerate().skip(from) {
-                        if let Some(room) = self.incoming(fanout, chat_room.clone(), &mut events) {
+                        if let Some(room) = self.incoming(fanout, chat_room.clone(), &mut events)? {
                             self.deliver(events);
                             self.state.in_progress = Some((id.to_owned(), i + 1));
                             return Ok(Some((room, i + 1)));
@@ -8320,6 +8532,16 @@ impl Agent {
     #[doc(hidden)]
     pub fn outbox_not_before(&self, room: &str) -> Option<tokio::time::Instant> {
         self.outbox_not_before.get(room).copied()
+    }
+
+    /// Test only: when `room`'s automatic resync is next tried
+    /// ([`RESYNC_RETRY`]), on the clock of [`Agent::now`]; `None` if no
+    /// automatic resync is scheduled (feature `fail-points`).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn automatic_resync_not_before(&self, room: &str) -> Option<tokio::time::Instant> {
+        self.resync_retries.get(room).map(|retry| retry.not_before)
     }
 
     /// Test only: when [`Agent::join_known_own_rooms`] may next try to
@@ -9170,7 +9392,9 @@ impl Agent {
     /// rooms held back so. A Room/update the hub accepted that the agent
     /// cannot end is given up and its room marked out of sync
     /// ([`Agent::accepted_unfinished`]; bead mimid-hehk.130), and the
-    /// rest goes on.
+    /// rest goes on. For a Commit of this device's, the room then
+    /// resyncs itself after a backoff, with no Problem unless that fails
+    /// (bead mimid-hehk.272).
     ///
     /// # Errors
     ///
@@ -9193,6 +9417,21 @@ impl Agent {
             published.sent_again.retain(|id, _| ids.contains(id));
         }
         for entry in pending {
+            // A room this device has left keeps nothing to send: its
+            // group and its outbox entries went with it
+            // (`Agent::finish_leaving`). An entry left by an earlier
+            // version, or written after it, is dropped without being
+            // sent (bead mimid-hehk.272).
+            if self
+                .state
+                .rooms
+                .get(&entry.room)
+                .is_some_and(|room| room.status == RoomStatus::Left)
+            {
+                let id = entry.id;
+                self.transaction(|agent| agent.drop_outbox(id)).await?;
+                continue;
+            }
             // An earlier entry of this room is still waiting (decision
             // mimid-1wgh.349).
             if held.contains(&entry.room) {
@@ -9611,7 +9850,7 @@ impl Agent {
                             .map_err(|e| AgentError::mls("forgetting the later epochs", e))?;
                     }
                     if alone {
-                        self.finish_leaving(room);
+                        self.finish_leaving(room)?;
                         // binary-live-stream.md Section 8.1: no member is
                         // left to commit the Remove, so no Commit will
                         // ever show that the account left. Its group is
@@ -9715,7 +9954,7 @@ impl Agent {
                     | outbox::Finish::RemoveThisClient,
                 ),
             ) if self.is_declining(&entry.room) => {
-                self.finish_leaving(&entry.room);
+                self.finish_leaving(&entry.room)?;
             }
             (outbox::Kind::Proposals, _) => {
                 self.discard_refused_proposals(entry);
@@ -9823,6 +10062,9 @@ impl Agent {
                 .or(held.out_of_sync.as_ref().map(|(epoch, _)| *epoch))
                 .unwrap_or_default();
             held.out_of_sync = Some((epoch, format!("its rejoin was refused: {reason}")));
+            // The refusal is reported here; an automatic retry would be
+            // another one, and the room has no group to retry with.
+            held.auto_resync = false;
         }
         // A lost race is tried again from the next GroupInfo by the next
         // sync's Agent::recover_gaps, which reports the gap then.
@@ -9853,12 +10095,18 @@ impl Agent {
     /// out of sync), the room's group is gone (left meanwhile), or the
     /// group an external Commit made does not load. Kept, that entry
     /// would fail every later sync at its first step, every room's
-    /// (bead mimid-hehk.130). It is given up with an [`Event::Problem`],
-    /// and the room's group, kept as it is, is marked out of sync if it
-    /// is not already (AGENTS.md: mark the group out of sync and wait),
-    /// so the room waits for [`Agent::resync`]. A rejoin's external
-    /// Commit ends as a refused one ([`Agent::update_refused`]): its room
-    /// has no group to mark, and is marked out of sync with none.
+    /// (bead mimid-hehk.130). The entry is given up and the room's group,
+    /// kept as it is, is marked out of sync if it is not already
+    /// (AGENTS.md: mark the group out of sync and wait).
+    ///
+    /// A Commit of this device's is the case the room can recover from by
+    /// itself: it is dropped without an [`Event::Problem`] and the room is
+    /// scheduled for an automatic [`Agent::resync`] ([`RESYNC_RETRY`]);
+    /// only a resync that keeps failing is reported (bead
+    /// mimid-hehk.272; Mark 2026-12-12). Any other entry is given up with
+    /// a Problem. A rejoin's external Commit ends as a refused one
+    /// ([`Agent::update_refused`]): its room has no group to mark, and is
+    /// marked out of sync with none.
     fn accepted_unfinished(
         &mut self,
         entry: &outbox::Pending,
@@ -9872,13 +10120,34 @@ impl Agent {
             if self.update_refused(entry, false, &why)? {
                 return Ok(());
             }
-        } else if let Some(member) = self.members.get_mut(&entry.room)
-            && member.out_of_sync().is_none()
-        {
+        } else if let Some(member) = self.members.get_mut(&entry.room) {
             let epoch = member.epoch();
-            member.restore_out_of_sync(OutOfSync::new(epoch, why.clone()));
+            if member.out_of_sync().is_none() {
+                member.restore_out_of_sync(OutOfSync::new(epoch, why.clone()));
+            }
+            let mut marked = member
+                .out_of_sync()
+                .map(|out| (out.epoch, out.reason.clone()));
             if let Some(room) = self.state.rooms.get_mut(&entry.room) {
-                room.out_of_sync = Some((epoch, why.clone()));
+                if room.out_of_sync.is_none() {
+                    room.out_of_sync = Some((epoch, why.clone()));
+                }
+                if entry.kind == outbox::Kind::Commit {
+                    room.auto_resync = true;
+                }
+                marked = room.out_of_sync.clone();
+            }
+            if entry.kind == outbox::Kind::Commit
+                && let Some((epoch, reason)) = marked
+            {
+                self.schedule_resync(&entry.room, epoch, reason);
+                tracing::warn!(
+                    name: "agent_accepted_commit_unfinished",
+                    room_id = entry.room,
+                    reason = why,
+                    "an accepted Commit could not be merged; the room resyncs itself"
+                );
+                return self.drop_outbox(entry.id);
             }
         }
         self.give_up(entry.id, &entry.room, &why)
@@ -9960,7 +10229,14 @@ impl Agent {
         Ok(())
     }
 
-    fn finish_leaving(&mut self, room: &str) {
+    fn finish_leaving(&mut self, room: &str) -> Result<(), AgentError> {
+        // Nothing queued for a room this device leaves can be sent: its
+        // group is going away with it. In particular, a Commit left queued
+        // by receive's paused path must not be answered after the removal
+        // Commit that ends the room (bead mimid-hehk.272).
+        outbox::remove_room(self.db(), room)
+            .map_err(|e| self.dir.database_error("dropping a left room's outbox", e))?;
+        self.outbox_not_before.remove(room);
         // The group state is of no more use, and OpenMLS refuses a Welcome
         // back into a group it holds.
         if let Some(member) = self.members.remove(room) {
@@ -9972,12 +10248,14 @@ impl Agent {
             r.status = RoomStatus::Left;
             // No group is left to be out of sync.
             r.out_of_sync = None;
+            r.auto_resync = false;
         }
         // A declined room's record of the user's acceptance, if any, is
         // another device's, which is still in it (bead mimid-1wgh.138.25).
         if !self.is_declining(room) {
             self.withdraw(room);
         }
+        Ok(())
     }
 
     /// Handles one FanoutMessage, stored in a Chat bound to `chat_room`
@@ -9990,23 +10268,23 @@ impl Agent {
         fanout: FanoutMessage,
         chat_room: Option<String>,
         events: &mut Vec<Event>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, AgentError> {
         match fanout.event {
             FanoutEvent::Application { message, frank } => {
-                self.incoming_mls(&message, fanout.timestamp, frank.as_ref(), events);
+                self.incoming_mls(&message, fanout.timestamp, frank.as_ref(), events)?;
             }
             FanoutEvent::Commit { message, .. } => {
-                self.incoming_mls(&message, fanout.timestamp, None, events);
+                self.incoming_mls(&message, fanout.timestamp, None, events)?;
             }
             FanoutEvent::Proposal {
                 message,
                 more_proposals,
             } => {
-                self.incoming_mls(&message, fanout.timestamp, None, events);
+                self.incoming_mls(&message, fanout.timestamp, None, events)?;
                 for proposal in &more_proposals {
-                    self.incoming_mls(proposal, fanout.timestamp, None, events);
+                    self.incoming_mls(proposal, fanout.timestamp, None, events)?;
                 }
-                return self.deferred_commit.take();
+                return Ok(self.deferred_commit.take());
             }
             FanoutEvent::Welcome {
                 message,
@@ -10032,7 +10310,7 @@ impl Agent {
                 }),
             },
         }
-        None
+        Ok(None)
     }
 
     /// Keeps `welcome`, which came without its ratchet tree, and the
@@ -10483,7 +10761,7 @@ impl Agent {
         accepted_at: u64,
         frank: Option<&Frank>,
         events: &mut Vec<Event>,
-    ) {
+    ) -> Result<(), AgentError> {
         // The room of the group; for a group not known yet whose ID is not a
         // room URI (a Room/create room still to be joined), `group:<hex>`,
         // so the message is held and replayed at the join.
@@ -10492,7 +10770,7 @@ impl Agent {
                 room: None,
                 description: "an MLS message that is not for a group".to_owned(),
             });
-            return;
+            return Ok(());
         };
         let bytes = match encode(message) {
             Ok(b) => b,
@@ -10501,7 +10779,7 @@ impl Agent {
                     room: Some(room),
                     description: with_causes(&e),
                 });
-                return;
+                return Ok(());
             }
         };
         match self.state.rooms.get(&room).map(|r| r.status) {
@@ -10513,13 +10791,13 @@ impl Agent {
                             room: Some(room),
                             description: with_causes(&e),
                         });
-                        return;
+                        return Ok(());
                     }
                 };
                 self.state.hold(Held::new(room, accepted_at, bytes, frank));
-                return;
+                return Ok(());
             }
-            Some(RoomStatus::Left) => return,
+            Some(RoomStatus::Left) => return Ok(()),
             Some(_) => {}
         }
         // Decision mimid-1wgh.61 item 6: from before this device joined,
@@ -10534,10 +10812,10 @@ impl Agent {
                 joined,
                 "skipping a message from before this device joined the room"
             );
-            return;
+            return Ok(());
         }
         let Some(member) = self.members.get_mut(&room) else {
-            return;
+            return Ok(());
         };
         // Decision mimid-1wgh.83: a message of a later epoch than the
         // group's means Commits were missed, deleted at the provider; the
@@ -10558,7 +10836,7 @@ impl Agent {
                 });
             gap.to = gap.to.max(accepted_at);
             log_room_gap(&self.me, &room, message.epoch());
-            return;
+            return Ok(());
         }
         self.state.last_seen.insert(room.clone(), accepted_at);
         // The leaves before a Commit, to name the clients it removes, and
@@ -10613,7 +10891,7 @@ impl Agent {
                 let posture = self.peers.unfranked(&domain);
                 let allow_unfranked = posture.accepted;
                 let Some(member) = self.members.get(&room) else {
-                    return;
+                    return Ok(());
                 };
                 let franked_room = frank::requires_frank(member);
                 let checked =
@@ -10707,7 +10985,7 @@ impl Agent {
                     self.state.unbind.push(room.clone());
                 }
                 if summary.self_removed {
-                    self.finish_leaving(&room);
+                    self.finish_leaving(&room)?;
                     events.push(Event::Left { room });
                 } else {
                     let participants = self
@@ -10763,6 +11041,7 @@ impl Agent {
                 description: format!("cannot process a message: {}", with_causes(&e)),
             }),
         }
+        Ok(())
     }
 
     fn leaf_user(&self, room: &str, sender: Sender) -> Option<String> {

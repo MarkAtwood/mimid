@@ -239,6 +239,14 @@ pub(crate) struct Room {
     /// A saved `OutOfSync` mark (decision mimid-1wgh.4.61): epoch, reason.
     #[serde(default)]
     pub out_of_sync: Option<(u64, String)>,
+    /// Whether the mark was left by this device's own accepted Commit,
+    /// which it could not apply, and the agent retries the resync by
+    /// itself after a backoff (bead mimid-hehk.272). Kept so a restart
+    /// does not turn the automatic repair into one the user must ask
+    /// for. Cleared when the room is rejoined or left, or when the
+    /// resync's external Commit is in the outbox, which sends it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resync: bool,
     /// For a room this device joined by external Commit or by Welcome,
     /// the epoch it joined in: earlier messages cannot be decrypted by it
     /// and are skipped (decisions mimid-1wgh.61, mimid-1wgh.181). `None`
@@ -2311,10 +2319,14 @@ pub fn mark_out_of_sync(
     let held = state.rooms.entry(room.to_owned()).or_insert(Room {
         status: RoomStatus::Active,
         out_of_sync: None,
+        auto_resync: false,
         joined_epoch: None,
         left_self_room: false,
     });
     held.out_of_sync = Some((epoch, reason.to_owned()));
+    // An operator's mark is not the accepted-Commit case the agent
+    // retries by itself (bead mimid-hehk.272).
+    held.auto_resync = false;
     let mut row: serde_json::Value = serde_json::from_str(record)?;
     row["rooms"][room] = serde_json::to_value(&*held)?;
     serde_json::to_string(&row)
@@ -2934,6 +2946,7 @@ mod tests {
                 Room {
                     status: RoomStatus::Active,
                     out_of_sync,
+                    auto_resync: false,
                     joined_epoch: None,
                     left_self_room: false,
                 },

@@ -26,8 +26,9 @@
 //!   and `Store::change_members` stops at its first queued change; an
 //!   invite is refused before it fetches the invitee's KeyPackage;
 //! - a Commit the hub accepted that the group cannot merge (it is out of
-//!   sync) is given up with a problem, and holds back no other room (bead
-//!   mimid-hehk.130);
+//!   sync) is given up without a problem, holds back no other room, and
+//!   is resynced automatically once its backoff has run out (beads
+//!   mimid-hehk.130, mimid-hehk.272);
 //! - a room whose first invite's answer was lost is made, once (bead
 //!   mimid-hehk.65): it is recorded, a second `Store::open_direct` finds
 //!   the one-to-one room, and `Store::create_room` invites no one after
@@ -646,9 +647,11 @@ async fn a_commit_waits_for_one_whose_answer_was_lost() {
 /// the group would), so the group refuses to merge the Commit when the
 /// sync sends it again and the hub answers with success. That failure
 /// used to fail the whole sync, at its first step, at every sync: room G
-/// received nothing either. Now the entry is given up with a problem the
-/// sync reports, F stays out of sync with its group kept (AGENTS.md: mark
-/// it and wait), and G receives, in that sync and the next.
+/// received nothing either. Now the entry is given up without a Problem,
+/// F stays out of sync with its group kept (AGENTS.md: mark it and wait),
+/// and G receives, in that sync and the next. F resyncs itself once its
+/// backoff has run out, with no Problem then either (bead
+/// mimid-hehk.272).
 ///
 /// Oracles: decision mimid-1wgh.349 (an entry that cannot finish holds
 /// back only its own room), and alice's messages as she sent them.
@@ -691,11 +694,8 @@ async fn an_accepted_commit_that_cannot_merge_holds_back_only_its_room() {
     alice.send_text(&room_g, "in G").await.unwrap();
     let report = bob.sync().await.unwrap();
     assert!(
-        report
-            .problems
-            .iter()
-            .any(|p| p.contains("given up") && p.contains("cannot apply")),
-        "{:?}",
+        report.problems.is_empty(),
+        "the accepted Commit waits for its automatic resync: {:?}",
         report.problems
     );
     assert!(stored(&bob, "in G"), "G receives");
@@ -721,6 +721,18 @@ async fn an_accepted_commit_that_cannot_merge_holds_back_only_its_room() {
         }
         watch.again("alice's second message in G").await;
     }
+
+    // One minute on, F's automatic resync rejoins it, silently.
+    bob.agent()
+        .lock()
+        .await
+        .advance_clock(std::time::Duration::from_secs(61));
+    let report = quiet_sync(&bob).await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let backlog = bob.backlog().unwrap();
+    assert!(backlog.outbox.is_empty(), "{backlog:?}");
+    assert!(backlog.out_of_sync.is_empty(), "{backlog:?}");
+    assert!(bob.agent().lock().await.epoch(&room_f).unwrap() > before);
 }
 
 /// Regression test for bead mimid-hehk.90: `Store::change_members` with

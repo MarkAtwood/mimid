@@ -411,7 +411,15 @@ The provider's answer is handled in one transaction:
   end (the group refuses to merge the Commit as out of sync, the room
   was left, an external Commit's group does not load) marks the room's
   group out of sync if it is not already and lets the rest of the sync
-  go on (bead mimid-hehk.130).
+  go on (bead mimid-hehk.130). A Commit of this device's is then retried
+  by an automatic resync, one minute after the mark and with a backoff
+  that doubles to a day (bead mimid-hehk.272; Mark 2026-12-12). The
+  user is told only if a resync try fails, once for the run of failures,
+  not when the mark is made. The mark that the room is one of these is
+  in the agent's state, so a restart starts the one-minute wait again;
+  marks made by an earlier version, and marks for an external Commit's
+  entry, keep the refusal path of decision mimid-1wgh.368 and wait for
+  the user.
 - **Restart or a lost answer:** `Agent::receive` sends every entry again,
   oldest first, with the same bytes; it never encrypts again. A
   provider answers a request its hub already accepted from its record

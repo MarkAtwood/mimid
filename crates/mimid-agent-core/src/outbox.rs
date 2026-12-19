@@ -50,7 +50,9 @@
 //! that may have been, and is sent again only with the same bytes. One
 //! the hub accepted that the agent then cannot end (the group refuses
 //! to merge it, or is gone) is given up, its room's group marked out of
-//! sync, and the sync goes on (bead mimid-hehk.130). A room whose
+//! sync, and the sync goes on (bead mimid-hehk.130). A Commit of this
+//! device's is then resynced by the agent itself after a backoff, with no
+//! Problem unless that resync keeps failing (bead mimid-hehk.272). A room whose
 //! entry was answered `rateLimited` with a `retryAfter` the stream did not
 //! wait out itself is held so until that has passed: its entries are not
 //! sent before (docs/design/binary-live-stream.md §5.6; bead mimid-xqh1).
@@ -84,8 +86,16 @@
 //!   a later sync can (bead mimid-hehk.185).
 //! - An accepted entry given up because the agent cannot end it leaves its
 //!   room out of sync until [`crate::Agent::resync`] rejoins it, though
-//!   the hub applied the change; nothing retries on its own (bead
-//!   mimid-hehk.130).
+//!   the hub applied the change. For a Commit of this device's the agent
+//!   tries that resync itself, one minute after the mark and then with a
+//!   backoff that doubles to a day; the user is told
+//!   ([`crate::Event::Problem`]) only when a try fails, once for the run
+//!   of failures, not at the mark (bead mimid-hehk.272). The failure
+//!   count and the next try are in memory; the mark that the room is one
+//!   of these is in the state, so a restart starts the one-minute wait
+//!   again. Marks made by an earlier version, and marks for an external
+//!   Commit's entry, keep the refusal path of decision mimid-1wgh.368
+//!   and wait for the user.
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -291,6 +301,19 @@ pub(crate) fn remove(db: Db<'_>, id: i64) -> rusqlite::Result<()> {
     connection.execute(
         "DELETE FROM outbox WHERE user_id = ?1 AND id = ?2",
         params![user, id],
+    )?;
+    Ok(())
+}
+
+/// Removes every entry of `room`, inside the caller's transaction.
+///
+/// A room this device has left has no group to send them in, and no answer
+/// of its outbox is meaningful any more (bead mimid-hehk.272).
+pub(crate) fn remove_room(db: Db<'_>, room: &str) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
+    connection.execute(
+        "DELETE FROM outbox WHERE user_id = ?1 AND room = ?2",
+        params![user, room],
     )?;
     Ok(())
 }
