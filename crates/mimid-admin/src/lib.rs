@@ -11,7 +11,8 @@
 //! The client is loopback only and disables proxies, so a configured
 //! bearer token cannot leave the host. [`AdminToken`] has a redacted
 //! `Debug`, and response bodies are never included in `Debug` output:
-//! token issuance and a private provider-key export are secret.
+//! token issuance, a private provider-key export and a `danger sql`
+//! answer are secret.
 //!
 //! [`handle`] runs a command through any [`AdminApi`] and returns an
 //! [`Output`] that says whether the answer is secret. The CLI's
@@ -51,9 +52,10 @@
 //! the one private seed the operator named.
 //!
 //! A statement given to `danger sql` is never logged: it may contain a
-//! verifier or a key. Its answer reports the rows changed, the rooms the
-//! hub then holds, and the tables it named that cost another provider or
-//! user.
+//! verifier or a key. Its answer is secret too: it can expose arbitrary
+//! database rows, including tokens, keys and verifiers. It reports the
+//! rows changed, the rooms the hub then holds, and the tables it named
+//! that cost another provider or user.
 //!
 //! # Limitations
 //!
@@ -71,7 +73,8 @@
 //!   [`Output::is_secret`] before logging, storing or forwarding it.
 //!   Secret classification knows the server's key-material tables by
 //!   name; a server that adds one must add it to [`KEY_MATERIAL_TABLES`]
-//!   in the same change.
+//!   in the same change. Every `danger sql` answer is secret, because
+//!   the statement can expose arbitrary database rows.
 //!
 //! [`SocketAddr`]: std::net::SocketAddr
 

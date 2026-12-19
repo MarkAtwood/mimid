@@ -2829,6 +2829,7 @@ dependencies = [
  "mimi-content",
  "mimi-protocol",
  "mimi-room-policy",
+ "mimid-admin",
  "mimid-agent-core",
  "mimid-live",
  "mimid-server",

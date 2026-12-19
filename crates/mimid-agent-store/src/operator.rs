@@ -23,11 +23,14 @@
 //!   A store not built by the daemon (an embedder's) has none: there the
 //!   service says the commands are unavailable.
 //! - A command that makes an app password (`users add`, `users password`)
-//!   is run only where its answer reaches just the operator and is kept
+//!   or whose shared admin answer is secret (`admin token`,
+//!   `admin provider-key --private`, a key-material `admin dump`, or
+//!   `admin danger sql`, which can expose arbitrary database rows) is run
+//!   only where its answer reaches just the operator and is kept
 //!   nowhere: IRC's service notices and the front-end protocol's answer.
 //!   JMAP's system Chat stores its answer as a notice for every client of
-//!   the account, so there the service refuses it (decision
-//!   mimid-1wgh.221).
+//!   the account, so there the service refuses it before it runs
+//!   (decision mimid-1wgh.221).
 
 use std::error::Error;
 use std::future::Future;
@@ -37,6 +40,11 @@ use std::pin::Pin;
 /// the failure with its sources (the library's open-ended error at this
 /// extension point; AGENTS.md).
 pub type Answer = Result<Vec<String>, Box<dyn Error + Send + Sync>>;
+
+/// What one shared hub-admin command answers: the shared handler's
+/// output, whose secret flag is the fail-closed
+/// [`mimid_admin::CommandOutput::is_secret`], or the failure.
+pub type AdminAnswer = Result<mimid_admin::CommandOutput, Box<dyn Error + Send + Sync>>;
 
 /// One `users` command, as [`crate::service::parse`] read it (bead
 /// mimid-9pkw): the CLI's `users` commands that mean the same from a
@@ -119,6 +127,24 @@ pub trait Operator: Send + Sync {
         &'a self,
         command: UsersCommand<'a>,
     ) -> Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
+
+    /// Runs one shared hub-admin command through `mimid_admin::handle`,
+    /// answering with the handler's output.
+    ///
+    /// The caller has checked [`Operator::is_operator`] and, for a
+    /// command whose [`mimid_admin::Command::output_is_secret`] is set,
+    /// that its answer may be shown once. This method must not be called
+    /// before that check: the command's side effect (a token issued, a
+    /// dump file written) has then happened. The returned output's
+    /// [`mimid_admin::CommandOutput::is_secret`] is the fail-closed
+    /// result the caller checks before showing or storing it.
+    fn run_admin<'a>(
+        &'a self,
+        command: &'a mimid_admin::Command,
+    ) -> Pin<Box<dyn Future<Output = AdminAnswer> + Send + 'a>> {
+        let _ = command;
+        Box::pin(async { Err(Box::new(std::io::Error::other(NO_ADMIN)) as _) })
+    }
 }
 
 /// The answer to an operator command where no [`Operator`] is installed
@@ -130,12 +156,19 @@ pub const NO_OPERATOR: &str =
 pub const NOT_OPERATOR: &str = "only an operator may run this command; the operator flag is set from the CLI with \
      `mimid-agent <config> users operator <name>`";
 
-/// The answer to `users add` and `users password` where the answer would
-/// be stored (JMAP's system Chat): the secret may be shown once only.
-pub const NO_STORED_SECRET: &str = "this command makes a new app password, which may be shown only once and only to the \
-     operator: run it from IRC (`/msg *mimid users add <name>`, or `users password <name>`), \
-     or with `mimid-agent <config> users ...`; an answer in the system Chat is a stored \
-     notice read by every client of this account, so it is not used for a secret";
+/// The answer to a command whose output is secret where the answer would
+/// be stored (JMAP's system Chat): an app password, an issued token, a
+/// private provider key or a key-material dump may be shown once only.
+pub const NO_STORED_SECRET: &str = "this command's answer is secret (a new app password, an issued token, a private \
+     provider key or a key-material dump), which may be shown only once and only to the operator: \
+     run it from IRC (`/msg *mimid users add <name>`, `users password <name>`, or the `admin` \
+     command), or with the CLI on the host; an answer in the system Chat is a stored notice read \
+     by every client of this account, so it is not used for a secret";
+
+/// The answer to a shared hub-admin command where the daemon has no
+/// `[provider] admin` to run it.
+pub const NO_ADMIN: &str = "the hub's admin commands are not available in this agent: \
+     [provider] admin names no loopback admin API";
 
 /// The answer to `users disable` and `users remove` of the user whose own
 /// session the command came from: stopping that user would stop the

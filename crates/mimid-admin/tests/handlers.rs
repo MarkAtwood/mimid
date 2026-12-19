@@ -166,6 +166,9 @@ fn commands_classify_their_output_before_running() {
             table: "provider_signing_key".to_owned(),
             to: Some("/tmp/key".into()),
         },
+        // The statement can read arbitrary rows: tokens, keys,
+        // verifiers.
+        Command::DangerSql("select 1".to_owned()),
     ];
     let public = [
         Command::Users,
@@ -176,7 +179,6 @@ fn commands_classify_their_output_before_running() {
             to: None,
         },
         Command::DumpTables,
-        Command::DangerSql("select 1".to_owned()),
     ];
     for command in secret {
         assert!(command.output_is_secret(), "{}", command.name());
@@ -234,10 +236,6 @@ fn ordinary_answers_are_public() {
             r#"{"rows":[{"user":"mimi://a.example/u/alice"}],"table":"account"}"#,
         ),
         (
-            ResponseKind::DangerSql,
-            r#"{"rooms":1,"rows":2,"warnings":["room: another provider holds it"]}"#,
-        ),
-        (
             ResponseKind::RoomView,
             r#"{"destinations":[],"events":[],"fanoutSeqKept":{"first":null,"last":null},"nextFanoutSeq":3,"room":"mimi://a.example/r/one"}"#,
         ),
@@ -270,6 +268,17 @@ fn ordinary_answers_are_public() {
         assert_eq!(classify(&answer), Sensitivity::Public, "{kind:?}");
         assert!(!answer.is_secret(), "{kind:?}");
     }
+}
+
+#[test]
+fn danger_sql_answers_are_secret() {
+    let answer = Answer::decode(
+        ResponseKind::DangerSql,
+        br#"{"rooms":1,"rows":2,"warnings":["room: another provider holds it"]}"#,
+    )
+    .unwrap();
+    assert_eq!(classify(&answer), Sensitivity::Secret);
+    assert!(answer.is_secret());
 }
 
 #[tokio::test]
@@ -316,6 +325,7 @@ async fn debug_output_never_carries_a_commands_secret_statement() {
     )
     .await
     .unwrap();
+    assert!(output.is_secret(), "a danger sql answer can expose rows");
     let shown = format!("{output:?}");
     assert!(!shown.contains(statement), "{shown}");
     assert!(!shown.contains("a-secret-verifier"), "{shown}");

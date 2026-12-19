@@ -182,7 +182,31 @@ impl Session {
         }
         let me = self.me();
         let source = self.service_mask();
-        self.send(&Out::new(&source, "NOTICE", vec![me.nick, one_line(text)]));
+        let text = one_line(text);
+        // A service answer is not a room's line: the 512-octet limit
+        // still applies, and a hub admin answer's JSON can be far past
+        // it. Split on a UTF-8 boundary, as many NOTICEs as it takes,
+        // instead of writing a line no client may accept.
+        let room = self.room_for(&Out::new(
+            &source,
+            "NOTICE",
+            vec![me.nick.clone(), String::new()],
+        ));
+        let pieces = crate::line::split_text(&text, room);
+        if pieces.is_empty() {
+            self.send(&Out::new(
+                &source,
+                "NOTICE",
+                vec![me.nick.clone(), String::new()],
+            ));
+        }
+        for piece in pieces {
+            self.send(&Out::new(
+                &source,
+                "NOTICE",
+                vec![me.nick.clone(), piece.to_owned()],
+            ));
+        }
     }
 
     /// A CTCP query of service verb `verb` (upper case), `text` being
@@ -651,8 +675,11 @@ impl Session {
             | Command::KeyPackages(_)
             | Command::DidWebvhRefresh
             // Bead mimid-9pkw: the operator commands run at the agent,
-            // which alone can start and stop users.
-            | Command::Users(_) => None,
+            // which alone can start and stop users. Bead mimid-49fe.4:
+            // the hub's shared admin commands do too, through the
+            // agent's [provider] admin.
+            | Command::Users(_)
+            | Command::Admin(_) => None,
             _ => return Some(command),
         };
         let sent = match name {

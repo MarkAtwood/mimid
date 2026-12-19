@@ -76,6 +76,7 @@
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) | refused (decision mimid-1wgh.221) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
 //! | `users list`, `users add <name>`, ... | the operator's user management (bead mimid-9pkw; [`operator`]): the CLI's `users` commands through the daemon's roster, after one check of the user's operator flag | yes, except `users add` and `users password`, whose new password may not be stored in a system Chat notice (decision mimid-1wgh.221) |
+//! | `admin <command> ...` | the hub's loopback admin commands (bead mimid-49fe.4): [`mimid_admin::Command`]'s parser and handler through `[provider] admin`, after the same one check of the operator flag | yes, except `token`, `provider-key --private`, a key-material `dump`, and `danger sql`, whose answers are secret and may be shown only once, to the operator |
 //! | `push` | lists the user's Web Push subscriptions, numbered, oldest first: front end, the credential that registered it, when made, and the push service's host only, never the endpoint's path or keys ([`push`]; bead mimid-hehk.254) | yes |
 //! | `push drop <n>` | drops subscription `n` of that listing, naming it (`PushSubscriptions::unregister`) | yes |
 //! | `remove <room> <user>[,<user>...] [<reason>]` | as IRC's `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182; [`rooms`]) | yes |
@@ -137,6 +138,14 @@
 //!   user's row carries the operator flag (bead mimid-9pkw; decision
 //!   mimid-oqje). They answer as service messages only; `users add` and
 //!   `users password` are refused where the answer would be stored.
+//! - The operator's `admin` commands are the hub's, through
+//!   `[provider] admin`, and are refused without the operator flag and
+//!   without that configuration (bead mimid-49fe.4). Their answer is the
+//!   CLI's JSON, or `written to <path>` for a dump to a file. A command
+//!   whose answer is secret is refused where the answer would be stored,
+//!   before it runs; elsewhere it is shown once. `danger sql` is one:
+//!   its answer can expose arbitrary database rows, including tokens,
+//!   keys and verifiers, and its statement is not written to a log.
 
 pub mod calls;
 pub mod catalogue;
@@ -192,6 +201,13 @@ pub const IRC_ONLY: &[&str] = &["dcc", "xdcc"];
 pub const USERS_USAGE: &str = "usage: users list | users add <name> | users disable <name> | users \
      enable <name> | users password <name> | users remove <name> [--abandon]";
 
+/// The usage line of the operator's shared hub-admin command (bead
+/// mimid-49fe.4). The commands are `mimid_admin::Command`'s, in the
+/// CLI's syntax after the word `admin`.
+pub const ADMIN_USAGE: &str = "usage: admin <hub admin command> [argument ...], as `mimid admin \
+     <config.toml>` takes it; token, provider-key --private and a key-material dump are refused where \
+     an answer is stored";
+
 /// Every command word [`parse`] takes, lowercase and in alphabetical
 /// order: the one list of the service's verbs. IRC's CTCP surface reads
 /// it, so a CTCP query of any of them reaches [`parse`] and `CLIENTINFO`
@@ -200,6 +216,7 @@ pub const USERS_USAGE: &str = "usage: users list | users add <name> | users disa
 pub const VERBS: &[&str] = &[
     "accept",
     "access",
+    "admin",
     "allow",
     "ban",
     "burn",
@@ -301,6 +318,10 @@ pub const HELP: &[&str] = &[
     "                shown once, to you only, and never in the system Chat",
     "  users remove <name> [--abandon]  operator: take the user out of its rooms,",
     "                then delete its account and rows; --abandon skips the rooms",
+    "  admin <command> [argument ...]  operator: run the hub's admin command,",
+    "                as `mimid admin <config.toml>` takes it, through",
+    "                [provider] admin; the answer is its JSON, or the file a",
+    "                dump wrote; a secret answer is shown once only",
     "  push          list your Web Push subscriptions, numbered: the front end,",
     "                the password that registered it, when, and the push",
     "                service's host",
@@ -444,6 +465,7 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "passwords",
         "password revoke",
         "users",
+        "admin",
         "push",
         "identity",
         "verify",
@@ -842,6 +864,9 @@ pub enum Command<'a> {
     /// `users ...`: the operator's user-management commands (bead
     /// mimid-9pkw; [`operator`]).
     Users(UsersCommand<'a>),
+    /// `admin <command> ...`: one of the hub's shared admin commands
+    /// (bead mimid-49fe.4), parsed by [`mimid_admin::Command::parse`].
+    Admin(mimid_admin::Command),
     /// `push`: the user's push subscriptions, numbered ([`push`]; bead
     /// mimid-hehk.254).
     Push,
@@ -1175,6 +1200,12 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
                 _ => Command::Usage(USERS_USAGE.to_owned()),
             }
         }
+        // Bead mimid-49fe.4: the hub's shared admin commands, in the
+        // CLI's syntax after `admin`. They are not top-level service
+        // words: `rooms`, `users`, `remove`, `ban` and `consent` already
+        // mean something local here.
+        ("admin", Some(sub)) => parse_admin(std::iter::once(sub).chain(words)),
+        ("admin", None) => Command::Usage(ADMIN_USAGE.to_owned()),
         // Bead mimid-hehk.254. `n` is digits only: a sign, a word or a
         // number past usize is the usage line.
         ("push", None) => Command::Push,
@@ -1318,6 +1349,16 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         },
         ("role", None) => Command::Usage(ROLE_USAGE.to_owned()),
         _ => Command::Unknown(command),
+    }
+}
+
+/// `admin` and the words after it as [`mimid_admin::Command`], or the
+/// service's usage line. The shared parser owns the command's syntax.
+fn parse_admin<'a>(words: impl Iterator<Item = &'a str>) -> Command<'a> {
+    let args: Vec<String> = words.map(str::to_owned).collect();
+    match mimid_admin::Command::parse(&args) {
+        Ok(command) => Command::Admin(command),
+        Err(_) => Command::Usage(ADMIN_USAGE.to_owned()),
     }
 }
 
@@ -1776,6 +1817,7 @@ async fn run_inner<'a, C: Caller + Send>(
         Command::Push => push::list(caller),
         Command::PushDrop(n) => push::drop(caller, n).await,
         Command::Users(command) => users_command(caller, command).await,
+        Command::Admin(command) => admin_command(caller, command).await,
         // docs/design/room-catalogue.md §6.1 (the `catalogue` module).
         Command::Catalogue(filter) => catalogue::list(caller, filter),
         Command::Lookup { room, again } => catalogue::lookup(caller, room, again).await,
@@ -1849,42 +1891,16 @@ async fn run_inner<'a, C: Caller + Send>(
 /// given.
 const NO_CREDENTIALS: &str = "this front end was given no credential table";
 
-/// `users ...` (bead mimid-9pkw): the one place an operator command is
-/// authorized and audited. The front end says whether its answer can
-/// carry a password shown once; the daemon's [`operator::Operator`] says
-/// whether this user is an operator and runs the command.
+/// `users ...` (bead mimid-9pkw): the operator's user management. The
+/// authorization is [`authorized_operator`]'s, as for `admin`.
 async fn users_command<C: Caller + Send>(caller: &mut C, command: UsersCommand<'_>) {
-    let store = caller.store();
-    let user = store.user().to_owned();
     let name = command.name();
     let target = one_line_data(command.target().unwrap_or(""));
-    let audit = |outcome: &str| {
-        tracing::info!(
-            name: "agent_operator_command",
-            user = %user,
-            command = name,
-            target = %target,
-            outcome,
-            "operator command"
-        );
-    };
-    let Some(operator) = caller.operator() else {
-        audit("unavailable");
-        caller.say(operator::NO_OPERATOR);
+    let user = caller.store().user().to_owned();
+    let audit = operator_audit(&user, name, &target);
+    let Some(operator) = authorized_operator(caller, name, &target, &audit) else {
         return;
     };
-    if !operator.is_operator() {
-        audit("refused");
-        tracing::warn!(
-            name: "agent_operator_refused",
-            user = %user,
-            command = name,
-            target = %target,
-            "a user who is not an operator ran an operator command"
-        );
-        caller.say(operator::NOT_OPERATOR);
-        return;
-    }
     // Decision mimid-1wgh.221: an answer stored for every client of the
     // account is no place for a secret.
     if command.makes_password() && !caller.secrets_shown_once() {
@@ -1904,6 +1920,116 @@ async fn users_command<C: Caller + Send>(caller: &mut C, command: UsersCommand<'
             "failed"
         }
     };
+    audit(outcome);
+}
+
+/// One audit event per operator command, naming who and what, never a
+/// secret. `command` is `users.list`, `admin.token` or the like; `target`
+/// is a user or room name, never a statement, a token or an answer.
+fn operator_audit(user: &str, command: &str, target: &str) -> impl Fn(&str) {
+    let user = user.to_owned();
+    let command = command.to_owned();
+    let target = target.to_owned();
+    move |outcome: &str| {
+        tracing::info!(
+            name: "agent_operator_command",
+            user = %user,
+            command = ?command,
+            target = %target,
+            outcome,
+            "operator command"
+        );
+    }
+}
+
+/// The one authorization boundary for every operator command (`users`
+/// and `admin`): the caller's store must carry an operator for its user.
+/// A refusal is audited and answered here, so no front end and no
+/// command handler decides for itself (AGENTS.md).
+fn authorized_operator<C: Caller + Send>(
+    caller: &mut C,
+    command: &str,
+    target: &str,
+    audit: &dyn Fn(&str),
+) -> Option<std::sync::Arc<dyn operator::Operator>> {
+    let user = caller.store().user().to_owned();
+    let Some(operator) = caller.operator() else {
+        audit("unavailable");
+        caller.say(operator::NO_OPERATOR);
+        return None;
+    };
+    if !operator.is_operator() {
+        audit("refused");
+        tracing::warn!(
+            name: "agent_operator_refused",
+            user = %user,
+            command = command,
+            target = target,
+            "a user who is not an operator ran an operator command"
+        );
+        caller.say(operator::NOT_OPERATOR);
+        return None;
+    }
+    Some(operator)
+}
+
+/// The answer to a secret shown where only the caller sees it: not a
+/// stored notice, but an IRC client may log the line.
+const SECRET_SHOWN_ONCE: &str = "this answer is secret and is sent only to the connection that \\
+     asked, once; the client may log it, so keep it nowhere else";
+
+/// `admin <command> ...` (bead mimid-49fe.4): the hub's shared admin
+/// handler, through `[provider] admin`, after the same
+/// [`authorized_operator`] check as `users`.
+///
+/// A command whose [`mimid_admin::Command::output_is_secret`] is set is
+/// refused before it runs where the answer would be stored (JMAP's
+/// system Chat). The handler's [`mimid_admin::CommandOutput::is_secret`]
+/// is then the fail-closed check: if a transport ever marks an answer
+/// secret that the command did not predict, it is not shown there.
+async fn admin_command<C: Caller + Send>(caller: &mut C, command: mimid_admin::Command) {
+    let name = command.name();
+    let qualified = format!("admin.{name}");
+    let user = caller.store().user().to_owned();
+    let audit = operator_audit(&user, &qualified, "");
+    let Some(operator) = authorized_operator(caller, &qualified, "", &audit) else {
+        return;
+    };
+    // Decision mimid-1wgh.221: an answer stored for every client of the
+    // account is no place for a secret. This check is before execution:
+    // the command's side effect (a token issued, a dump written) must
+    // not happen. The handler's flag is checked again afterwards.
+    if command.output_is_secret() && !caller.secrets_shown_once() {
+        audit("secret-refused");
+        caller.say(operator::NO_STORED_SECRET);
+        return;
+    }
+    let outcome = match operator.run_admin(&command).await {
+        Ok(output) => {
+            let secret = output.is_secret();
+            if secret && !caller.secrets_shown_once() {
+                // Fail closed: the shared handler's answer is the last
+                // word, even if the command's own classification missed
+                // it. Do not store or show the answer here.
+                "secret-refused"
+            } else {
+                for line in output.into_cli_text().lines() {
+                    caller.say(line);
+                }
+                if secret {
+                    caller.say(SECRET_SHOWN_ONCE);
+                }
+                "ok"
+            }
+        }
+        Err(error) => {
+            caller.say(&error_chain(error.as_ref()));
+            "failed"
+        }
+    };
+    if outcome == "secret-refused" {
+        caller.say(operator::NO_STORED_SECRET);
+    }
     audit(outcome);
 }
 

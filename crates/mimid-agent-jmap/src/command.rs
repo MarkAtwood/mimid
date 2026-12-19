@@ -30,6 +30,12 @@
 //!   after the one check of the owner's operator flag. `users add` and
 //!   `users password` are refused for the same reason as `password add`:
 //!   their answer would carry a new password.
+//! - The operator's shared hub-admin commands (bead mimid-49fe.4) run
+//!   here as `admin <command>` through `[provider] admin`. `token`,
+//!   `provider-key --private`, a key-material `dump` and `danger sql`
+//!   are refused before they run: their answer is secret, and this Chat
+//!   stores it. `danger sql` can expose arbitrary database rows, tokens,
+//!   keys and verifiers among them.
 //! - The owner's request stays in the Chat as their Message, above its
 //!   answer (decision mimid-1wgh.222).
 //! - The room catalogue's commands (docs/design/room-catalogue.md §6.2;
@@ -99,6 +105,9 @@ const HELP_HERE: &[&str] = &[
      `mimid-agent <config> app-password add`.",
     "users add and users password make an app password, so they are not taken here \
      either: run them from IRC's *mimid service or the CLI.",
+    "admin runs the hub's admin commands except the secret ones: token, provider-key \
+     --private, a key-material dump and danger sql are refused here before they run. Run those from \
+     IRC's *mimid service or the CLI.",
     "media-secret is not taken here: its answer would carry the call's media secret, and an \
      answer is a stored notice every client of this account reads. Run it from IRC's *mimid \
      service.",

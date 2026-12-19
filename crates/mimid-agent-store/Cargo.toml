@@ -9,6 +9,10 @@ description = "The plaintext layer of mimid-agent, shared by its front ends: blo
 # No crate-jmap and no IRC code (docs/design/agent-frontends.md §2): the
 # front ends depend on this crate, never the other way.
 [dependencies]
+# The hub's admin commands, parsed and run by `service`'s operator
+# `admin` command on both front ends (bead mimid-49fe.4). It depends on
+# no mimid crate, so the store stays below the front ends.
+mimid-admin = { path = "../mimid-admin" }
 # SCRAM messages carry base64 (credentials::scram); the version mimid uses.
 # RFC 8291 Web Push encryption and RFC 8292 VAPID (push_crypto), beside
 # the subscriptions and VAPID key the push module already keeps. The

@@ -1140,6 +1140,26 @@ impl OperatorUsers {
             _ => Err(message(format!("{what} is not run here"))),
         }
     }
+
+    /// One shared hub-admin command (bead mimid-49fe.4), through the
+    /// shared `mimid_admin::handle` and this agent's `[provider] admin`
+    /// client. The service checked the operator and the command's
+    /// secret flag first; the handler's output is returned with its
+    /// fail-closed secret flag for the service to check again.
+    async fn execute_admin(&self, command: &Command) -> mimid_agent_store::operator::AdminAnswer {
+        let admin = match Admin::of(&self.config) {
+            Ok(admin) => admin,
+            Err(UsersError::NoAdmin) => {
+                return Err(Box::new(std::io::Error::other(
+                    mimid_agent_store::operator::NO_ADMIN,
+                )));
+            }
+            Err(error) => return Err(boxed_error(error)),
+        };
+        mimid_admin::handle(&admin.client, command)
+            .await
+            .map_err(|error| boxed_error(admin_error(admin.addr, command.name(), None, error)))
+    }
 }
 
 /// A `UsersError` as the operator trait's open-ended error.
@@ -1170,6 +1190,15 @@ impl mimid_agent_store::operator::Operator for OperatorUsers {
         Box<dyn std::future::Future<Output = mimid_agent_store::operator::Answer> + Send + 'a>,
     > {
         Box::pin(self.execute(command))
+    }
+
+    fn run_admin<'a>(
+        &'a self,
+        command: &'a mimid_admin::Command,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = mimid_agent_store::operator::AdminAnswer> + Send + 'a>,
+    > {
+        Box::pin(self.execute_admin(command))
     }
 }
 

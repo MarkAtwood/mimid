@@ -1316,9 +1316,10 @@ As built (bead mimid-9pkw; the inline operator commands):
   `Roster::password`, `list_with`, and `remove_with` for remove. No
   second protocol and no copy of the CLI's logic.
 - **One authorization check.** Every operator command goes through the
-  one `users_command` check of `Operator::is_operator`, which reads the
-  calling user's row. A non-operator is refused there, and the refusal
-  is audited. The front end never decides.
+  one `authorized_operator` check of `Operator::is_operator` in
+  mimid-agent-store's `service`, which reads the calling user's row. A
+  non-operator is refused there, and the refusal is audited. The front
+  end never decides.
 - **Service-only answers.** IRC answers are NOTICEs from `*mimid` to the
   asking nick; JMAP's answer is a notice in the system Chat. Neither is a
   room's message. A command that makes an app password (`users add`,
@@ -1337,10 +1338,49 @@ As built (bead mimid-9pkw; the inline operator commands):
   the user whose session runs the command are refused: stopping that
   user would stop the command itself. The CLI, or another operator's
   session, does it.
-- **The hub's own admin commands are not exposed.** They are for the
-  decision in mimid-z7j6: mimid-server's admin handlers are not in a
-  crate the agent may depend on, and copying them would invent the
-  second protocol this bead forbids.
+- **The hub's own admin commands are exposed through the same boundary**
+  (bead mimid-49fe.4, below), after the shared `mimid-admin` crate gave
+  the agent the hub's one implementation.
+
+As built (bead mimid-49fe.4; the shared hub admin commands):
+
+- **The commands.** `admin <command> [argument ...]` on IRC's `*mimid`,
+  `MIMID` (QUOTE) and `SQUERY`, and in JMAP's system Chat. The word after
+  `admin` is parsed by `mimid_admin::Command::parse`, exactly as
+  `mimid admin <config.toml>` parses it: `admin rooms`,
+  `admin token mimi://a.example/u/bob`, `admin provider-key --private`,
+  `admin dump token --to <file>`, and every other shared command. The
+  prefix is needed because `rooms`, `users`, `remove`, `ban` and
+  `consent` already name something local in the service. There is no
+  second parser or second request path.
+- **One authorization check.** `admin` goes through the same
+  `authorized_operator` as `users`, before `[provider] admin` is read.
+  A non-operator is refused on both front ends; the refusal is audited
+  as `agent_operator_command` with `command="admin.<name>"`.
+- **Execution.** The service calls the daemon's `Operator::run_admin`,
+  which runs `mimid_admin::handle` over the loopback `AdminClient` from
+  `[provider] admin`, with the agent's timeout. The answer is the CLI's
+  JSON, or `written to <path>` for a dump to a file. A long answer is
+  split into as many IRC NOTICEs as the 512-octet line needs.
+- **Secrets.** `mimid_admin::Command::output_is_secret` is checked before
+  the handler: `token`, `provider-key --private`, a `dump` of a
+  key-material table and `danger sql` are refused in the system Chat
+  before any request, so no token is issued, no private key read, no
+  dump written and no statement executed. `danger sql` is secret
+  because its answer can expose arbitrary database rows, including
+  tokens, keys and verifiers. On IRC, and over the front-end socket,
+  these are shown once to the operator's connection. The handler's
+  `mimid_admin::CommandOutput::is_secret` is then checked again and
+  fails closed: an answer the handler marks secret is not shown or
+  stored where a secret may not go, even if the command's own flag
+  missed it. No shared handler logs an answer, and the audit event
+  carries only the command name and outcome, never a `danger sql`
+  statement.
+- **Tests**: `crates/mimid-agent/tests/admin_front_ends.rs` (the
+  boundary, pre-execution refusal, one-time IRC answers and stored
+  notices), `crates/mimid-agent/tests/admin_front_ends_no_secrets_in_logs.rs`
+  (the log canary), and the parser test in
+  `crates/mimid-agent-store/src/service/tests.rs`.
 
 ### 6.1 Removing a user
 

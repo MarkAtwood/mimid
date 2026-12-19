@@ -240,7 +240,9 @@ impl Command {
     ///
     /// A token and the provider's private signing key are credentials.
     /// A table dump is secret exactly when the server marks that table
-    /// as key material ([`KEY_MATERIAL_TABLES`](crate::KEY_MATERIAL_TABLES));
+    /// as key material ([`KEY_MATERIAL_TABLES`](crate::KEY_MATERIAL_TABLES)).
+    /// A `danger sql` answer is secret: the statement can read or return
+    /// arbitrary database rows, including tokens, keys and verifiers.
     /// A caller that must not show or store a secret asks this before it
     /// runs the command, so the command's side effect cannot happen
     /// first. The handler's [`crate::CommandOutput::is_secret`] is the
@@ -248,7 +250,7 @@ impl Command {
     #[must_use]
     pub fn output_is_secret(&self) -> bool {
         match self {
-            Self::Token { .. } | Self::ProviderKeyPrivate => true,
+            Self::Token { .. } | Self::ProviderKeyPrivate | Self::DangerSql(_) => true,
             Self::DumpTable { table, .. } => is_key_material_table(table),
             _ => false,
         }

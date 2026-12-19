@@ -1403,3 +1403,118 @@ fn the_operator_users_commands_parse() {
         "the flag is the CLI's"
     );
 }
+
+/// Bead mimid-49fe.4: the shared hub-admin commands are the CLI's
+/// parser after `admin`, and the secret ones are those
+/// `mimid_admin::Command::output_is_secret` names.
+#[test]
+fn the_shared_admin_commands_parse_after_admin() {
+    use mimid_admin::{Command as Admin, ViewKind};
+
+    assert_eq!(parse("admin rooms", &IRC), Command::Admin(Admin::Rooms));
+    assert_eq!(
+        parse("ADMIN token mimi://a.example/u/bob phone", &IRC),
+        Command::Admin(Admin::Token {
+            user: "mimi://a.example/u/bob".to_owned(),
+            name: Some("phone".to_owned()),
+        })
+    );
+    assert_eq!(
+        parse("admin provider-key --private", &IRC),
+        Command::Admin(Admin::ProviderKeyPrivate)
+    );
+    assert_eq!(
+        parse("admin dump token --to /tmp/key-material.json", &IRC),
+        Command::Admin(Admin::DumpTable {
+            table: "token".to_owned(),
+            to: Some("/tmp/key-material.json".into()),
+        })
+    );
+    assert_eq!(
+        parse(
+            "admin danger sql DELETE FROM outbox WHERE domain = 'x'",
+            &IRC
+        ),
+        Command::Admin(Admin::DangerSql(
+            "DELETE FROM outbox WHERE domain = 'x'".to_owned()
+        ))
+    );
+    assert_eq!(
+        parse("admin views peers", &IRC),
+        Command::Admin(Admin::Views(ViewKind::Peers))
+    );
+    // The full CLI surface is reachable, so no shared command is
+    // silently left out of a front end.
+    for command in [
+        "admin hub-sender",
+        "admin rooms",
+        "admin room mimi://a.example/r/x",
+        "admin remove mimi://a.example/r/x mimi://a.example/u/bob",
+        "admin ban mimi://a.example/r/x mimi://a.example/u/bob",
+        "admin close-room mimi://a.example/r/x",
+        "admin drop-proposals mimi://a.example/r/x",
+        "admin users",
+        "admin add-user mimi://a.example/u/carol",
+        "admin token mimi://a.example/u/bob",
+        "admin tokens mimi://a.example/u/bob",
+        "admin revoke-token 0123",
+        "admin consent",
+        "admin provider-key",
+        "admin provider-key --private",
+        "admin dump tables",
+        "admin dump account",
+        "admin dump token --to /tmp/x",
+        "admin danger sql DELETE FROM outbox WHERE 0",
+        "admin views room mimi://a.example/r/x",
+        "admin views retention",
+        "admin views followers",
+        "admin views outbox",
+        "admin views peers",
+        "admin user mimi://a.example/u/bob",
+        "admin set-name mimi://a.example/u/bob Robert",
+        "admin set-attr mimi://a.example/u/bob key value",
+        "admin delete-user mimi://a.example/u/carol",
+        "admin peers",
+        "admin peers forget b.example",
+        "admin peers forget b.example v1",
+    ] {
+        assert!(
+            matches!(parse(command, &IRC), Command::Admin(_)),
+            "{command}"
+        );
+    }
+    for bad in ["admin", "admin frob", "admin token", "admin dump"] {
+        assert_eq!(
+            parse(bad, &IRC),
+            Command::Usage(ADMIN_USAGE.to_owned()),
+            "{bad}"
+        );
+    }
+
+    for secret in [
+        "admin token mimi://a.example/u/bob",
+        "admin provider-key --private",
+        "admin dump hub_secret",
+        "admin dump token --to /tmp/x",
+        "admin dump provider_signing_key",
+        "admin danger sql DELETE FROM outbox WHERE 0",
+    ] {
+        let Command::Admin(command) = parse(secret, &IRC) else {
+            panic!("{secret} did not parse as admin");
+        };
+        assert!(command.output_is_secret(), "{secret}");
+    }
+    for public in [
+        "admin hub-sender",
+        "admin rooms",
+        "admin users",
+        "admin provider-key",
+        "admin dump account",
+        "admin tokens mimi://a.example/u/bob",
+    ] {
+        let Command::Admin(command) = parse(public, &IRC) else {
+            panic!("{public} did not parse as admin");
+        };
+        assert!(!command.output_is_secret(), "{public}");
+    }
+}

@@ -106,6 +106,12 @@ pub const CATALOGUE: &[Verb] = &[
         "Show or change whether a room can be found and joined.",
     ),
     verb(
+        "admin",
+        Class::Operator,
+        "admin <command> [argument ...]",
+        "Run one of the hub's admin commands through the agent's provider admin API.",
+    ),
+    verb(
         "allow",
         Class::Common,
         "allow <user>",
@@ -643,10 +649,11 @@ mod tests {
             names(Class::Media),
             BTreeSet::from(["call", "call-signal", "rekey", "start-call"])
         );
-        assert_eq!(names(Class::Operator), BTreeSet::from(["users"]));
+        assert_eq!(names(Class::Operator), BTreeSet::from(["admin", "users"]));
         assert_eq!(names(Class::Excluded), BTreeSet::from(["dcc", "xdcc"]));
 
         let special: BTreeSet<&str> = [
+            "admin",
             "media-secret",
             "password",
             "passwords",
