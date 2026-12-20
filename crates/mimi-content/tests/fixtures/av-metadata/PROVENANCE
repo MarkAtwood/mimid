@@ -1,0 +1,19 @@
+# PROVENANCE: AV metadata example (draft-mahy-mimi-av-metadata-02 §4)
+#
+# Source: /home/mark/PROJECT/IETF/specs/draft-mahy-mimi-av-metadata-02.txt
+#         section 4 ("Example"), with the body parts the example names
+#         (video at part index 2, preview at 4, audio at 7) built from
+#         draft-ietf-mimi-content-10 §4.4. The CDDL's text key is not
+#         used: integer key 6 is, per §6.1 and wg bead mimid-1wgh.44.47.
+# Hand-encoded by generate.py, which writes the CBOR and the commented
+# hex side by side; it uses only the standard library and no mimid code.
+# The draft has no .cbor file for this example, so this is not a copy.
+#
+# Files are test data only. The draft is an IETF Contribution subject to
+# BCP 78, BCP 79 and the IETF Trust Legal Provisions; code components
+# extracted from it are under the Revised BSD License.
+#
+# Format: <SHA-256>  <file>  <source>
+786bbe2a14f8795d42c8eda2c8cb1d59f50cc985b4cceb15996e04545bf30bd0  draft-example.cbor  draft-mahy-mimi-av-metadata-02.txt#section-4
+e1d13d4742e4a677b68f627d0cd2a05e022bcffba577cda487853888b4b07322  draft-example.hex  draft-mahy-mimi-av-metadata-02.txt#section-4
+49571e9ae3cff36608c2bcb65bd8536b05b52c10b44d5874657405fb0ce74c14  generate.py  mimid-1wgh.14.1

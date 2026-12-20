@@ -162,6 +162,20 @@ pub struct PendingAttachment {
     pub attempts: u32,
     /// When the next attempt is due, in seconds since the UNIX epoch.
     pub next_try: u64,
+    /// AV metadata hint for the fetched attachment
+    /// (draft-mahy-mimi-av-metadata-02 §3), kept so a retry applies the
+    /// same hints the first fetch would have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u64>,
+    /// AV metadata hint: the image or video height in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u64>,
+    /// AV metadata hint: the audio or video duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u64>,
+    /// AV metadata hint: the accessibility text for the media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
 }
 
 impl std::fmt::Debug for PendingAttachment {
@@ -187,6 +201,10 @@ impl PendingAttachment {
             part: StoredPart::from(part),
             attempts: 1,
             next_try: now_secs().saturating_add(delay_after(1, None)),
+            width: None,
+            height: None,
+            duration: None,
+            alt: None,
         }
     }
 }
@@ -387,5 +405,58 @@ mod tests {
         };
         let pending = PendingAttachment::new("m".into(), "r".into(), 1, &part);
         assert!(!format!("{pending:?}").contains("abab"));
+    }
+}
+
+#[cfg(test)]
+mod av_hint_tests {
+    use super::*;
+
+    fn part() -> ExternalPart {
+        ExternalPart {
+            content_type: "image/png".to_owned(),
+            url: String::new(),
+            expires: 0,
+            size: 0,
+            enc_alg: 1,
+            key: vec![0; 16],
+            nonce: vec![],
+            aad: vec![],
+            hash_alg: 0,
+            content_hash: vec![],
+            description: String::new(),
+            filename: String::new(),
+        }
+    }
+
+    /// Hints persist with a retry entry, and an entry written before AV
+    /// hints existed loads with none (decision mimid-1wgh.44.46).
+    #[test]
+    fn hints_round_trip_and_default_for_old_entries() {
+        let mut pending = PendingAttachment::new("m".into(), "r".into(), 1, &part());
+        pending.width = Some(1920);
+        pending.height = Some(1080);
+        pending.duration = Some(37_000);
+        pending.alt = Some("two puppies".to_owned());
+        let json = serde_json::to_value(&pending).unwrap();
+        assert_eq!(json["width"], 1920);
+        assert_eq!(json["height"], 1080);
+        assert_eq!(json["duration"], 37_000);
+        assert_eq!(json["alt"], "two puppies");
+        let decoded: PendingAttachment = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(decoded, pending);
+
+        let object = json.as_object().unwrap();
+        let old: serde_json::Value = object
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "width" | "height" | "duration" | "alt"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let decoded: PendingAttachment = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            (decoded.width, decoded.height, decoded.duration, decoded.alt),
+            (None, None, None, None)
+        );
     }
 }

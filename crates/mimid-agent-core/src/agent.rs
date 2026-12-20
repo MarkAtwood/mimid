@@ -633,6 +633,40 @@ impl ReceivedMessage {
             .collect()
     }
 
+    /// The message's attachments as [`ReceivedMessage::attachments`] sees
+    /// them, each with its depth-first part index (content-10 §4.4): a
+    /// lone root part is 0, and the children of a root `processAll`
+    /// MultiPart are numbered from 1, counting every part of a nested
+    /// child's subtree. An AV metadata entry (draft-mahy-mimi-av-metadata
+    /// -02 §3) names the part it describes with this index.
+    pub fn attachments_with_indices(&self) -> Vec<(u16, &ExternalPart)> {
+        let mut parts = Vec::new();
+        match &self.content.nested_part.part {
+            Part::Multi {
+                part_semantics: PartSemantics::ProcessAll,
+                parts: children,
+            } => {
+                // The root is part 0; its first child is 1. A child that
+                // is itself a MultiPart occupies its whole subtree, so
+                // the next sibling starts past it.
+                let mut index = 1u32;
+                for child in children {
+                    parts.push((index as u16, child));
+                    index = index.saturating_add(subtree_len(child));
+                }
+            }
+            _ => parts.push((0, &self.content.nested_part)),
+        }
+        parts
+            .into_iter()
+            .filter(|(_, part)| part.disposition != Disposition::SESSION)
+            .filter_map(|(index, part)| match &part.part {
+                Part::External(external) => Some((index, external)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The message's parts of disposition `session` (mimi-content-10
     /// §4.4, §5.10: a multimedia session description, or a URI to join
     /// one), external or inline, at the top level or in a top-level
@@ -733,6 +767,18 @@ impl ReportedMessage {
             Self::Unfranked(message) => &message.message_content,
         }
     }
+}
+
+/// How many part indices the subtree rooted at `part` occupies,
+/// including `part` (content-10 §4.4).
+fn subtree_len(part: &NestedPart) -> u32 {
+    let mut len = 1u32;
+    if let Part::Multi { parts, .. } = &part.part {
+        for child in parts {
+            len = len.saturating_add(subtree_len(child));
+        }
+    }
+    len
 }
 
 /// The part itself, or the parts of a top-level `processAll` MultiPart.
@@ -13668,6 +13714,108 @@ mod tests {
         ]);
         assert_eq!(only.text, None);
         assert_eq!(only.attachments().len(), 1);
+    }
+
+    /// Oracle: content-10 §4.4's depth-first part index, which AV metadata
+    /// uses to name a part (draft-mahy-mimi-av-metadata-02 §3). A root
+    /// processAll's leaf children are 1, 2, ...; a nested child's whole
+    /// subtree counts before the next sibling.
+    #[test]
+    fn attachments_carry_their_depth_first_part_indices() {
+        let external = |name: &str| NestedPart {
+            disposition: Disposition::ATTACHMENT,
+            language: String::new(),
+            part: Part::External(crate::asset::seal(name.as_bytes()).unwrap().part(
+                format!("https://a.example/assets/{name}"),
+                "image/png".into(),
+                name.into(),
+                String::new(),
+                0,
+            )),
+        };
+        let text = |body: &str| NestedPart {
+            disposition: Disposition::RENDER,
+            language: String::new(),
+            part: Part::Single {
+                content_type: TEXT_PLAIN.to_owned(),
+                content: body.as_bytes().to_vec(),
+            },
+        };
+        let message_of = |nested_part| {
+            let content = MimiContent {
+                salt: [1; 16],
+                replaces: None,
+                topic_id: vec![],
+                expires: None,
+                in_reply_to: None,
+                mimi_extensions: Extensions::default(),
+                nested_part,
+            };
+            received(
+                &content.encode().unwrap(),
+                "mimi://a.example/u/a",
+                "mimi://a.example/r/x",
+                0,
+            )
+            .unwrap()
+        };
+        let flat = message_of(NestedPart {
+            disposition: Disposition::RENDER,
+            language: String::new(),
+            part: Part::Multi {
+                part_semantics: PartSemantics::ProcessAll,
+                parts: vec![text("look"), external("a.png"), external("b.png")],
+            },
+        });
+        let indexed = flat.attachments_with_indices();
+        assert_eq!(
+            indexed
+                .iter()
+                .map(|(index, part)| (*index, part.filename.as_str()))
+                .collect::<Vec<_>>(),
+            [(2, "a.png"), (3, "b.png")]
+        );
+        assert_eq!(
+            flat.attachments()
+                .iter()
+                .map(|part| part.filename.as_str())
+                .collect::<Vec<_>>(),
+            ["a.png", "b.png"]
+        );
+
+        // The nested MultiPart is 1, its children are 2 and 3, so the
+        // external sibling after it is 4, not 2. Only the top-level
+        // external part is an attachment.
+        let nested = message_of(NestedPart {
+            disposition: Disposition::RENDER,
+            language: String::new(),
+            part: Part::Multi {
+                part_semantics: PartSemantics::ProcessAll,
+                parts: vec![
+                    NestedPart {
+                        disposition: Disposition::RENDER,
+                        language: String::new(),
+                        part: Part::Multi {
+                            part_semantics: PartSemantics::ProcessAll,
+                            parts: vec![text("nested"), external("nested.png")],
+                        },
+                    },
+                    external("top.png"),
+                ],
+            },
+        });
+        let indexed = nested.attachments_with_indices();
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed[0].0, 4);
+        assert_eq!(indexed[0].1.filename, "top.png");
+        assert_eq!(nested.attachments().len(), 1);
+
+        // One external part on its own is the root, part 0.
+        let lone = message_of(external("only.png"));
+        let indexed = lone.attachments_with_indices();
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed[0].0, 0);
+        assert_eq!(indexed[0].1.filename, "only.png");
     }
 
     #[test]

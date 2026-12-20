@@ -2029,6 +2029,7 @@ impl Store {
         // §5.10; docs/design/agent-frontends.md §7.24); attachment_parts()
         // leaves them out. The parts attachments_wanted read before this
         // phase.
+        let hints = attachments::av_hints(&received.content);
         let parts = attachments::attachment_parts(&received);
         let calls = calls_of(&received, report);
         // A text past the receive limit is never cut, and not copied into
@@ -2058,7 +2059,7 @@ impl Store {
             }
         };
         let (attachments, retry) = self
-            .fetch_attachments(&received.room, &parts, prefetched, report)
+            .fetch_attachments(&received.room, &parts, &hints, prefetched, report)
             .await;
         let kept_frank = keep_reportable(&received, report);
         let content = &received.content;
@@ -2464,16 +2465,17 @@ fn keep_for_retry(
     state: &mut State,
     message: &str,
     room: &str,
-    failed: Vec<(u32, ExternalPart, Option<u64>)>,
+    failed: Vec<(u32, ExternalPart, attachments::AttachmentHints, Option<u64>)>,
     report: &mut SyncReport,
 ) {
-    for (number, part, retry_after) in failed {
+    for (number, part, hints, retry_after) in failed {
         let mut entry = crate::retry::PendingAttachment::new(
             message.to_owned(),
             room.to_owned(),
             number,
             &part,
         );
+        hints.apply_to_pending(&mut entry);
         entry.next_try = crate::retry::now_secs()
             .saturating_add(crate::retry::delay_after(entry.attempts, retry_after));
         if !admit_pending(state, entry) {
@@ -2586,7 +2588,18 @@ mod tests {
     /// Adds one failed attachment of `message` in `room`, returning
     /// whether it was kept.
     fn fails(state: &mut State, room: &str, message: &str, report: &mut SyncReport) -> bool {
-        keep_for_retry(state, message, room, vec![(1, retry_part(), None)], report);
+        keep_for_retry(
+            state,
+            message,
+            room,
+            vec![(
+                1,
+                retry_part(),
+                attachments::AttachmentHints::default(),
+                None,
+            )],
+            report,
+        );
         state
             .pending_attachments
             .iter()

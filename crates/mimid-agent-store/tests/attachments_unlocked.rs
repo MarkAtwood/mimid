@@ -25,6 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::Outcome;
+use mimi_content::{
+    AV_METADATA_KEY, AvMediaType, AvMetadata, AvMetadataEntry, Disposition, ExtensionKey,
+    Extensions, MimiContent, NestedPart, Part, PartSemantics,
+};
 use mimid_agent_core::{Agent, AgentConfig, HeldRequest, HostOptions, OutgoingAttachment};
 use mimid_agent_store::action::{Outcome as ActionOutcome, OutgoingFile};
 use mimid_agent_store::blobs::BlobStore;
@@ -194,10 +198,10 @@ async fn sync_until_stored(server: &Server, bob: &Store, text: &str) -> Key {
         .await
 }
 
-/// Puts `content`, sealed, at the server, and an entry for it into bob's
-/// pending list, due now, against `message` of room `uri`: what a first
-/// fetch that failed in a way that may pass would have left.
-async fn pending_for(bob: &Store, uri: &str, message: &Key, content: &[u8]) {
+/// A pending entry for `content`, sealed and uploaded, against
+/// `message` of room `uri`, due now: what a first fetch that failed in a
+/// way that may pass would have left.
+async fn pending_entry(bob: &Store, uri: &str, message: &Key, content: &[u8]) -> PendingAttachment {
     let sealed = mimid_agent_core::asset::seal(content).unwrap();
     let url = bob.provider().upload(sealed.stored.clone()).await.unwrap();
     let part = sealed.part(
@@ -209,7 +213,80 @@ async fn pending_for(bob: &Store, uri: &str, message: &Key, content: &[u8]) {
     );
     let mut entry = PendingAttachment::new(message.clone(), uri.to_owned(), 1, &part);
     entry.next_try = 0;
+    entry
+}
+
+/// Puts `content`, sealed, at the server, and an entry for it into bob's
+/// pending list, due now, against `message` of room `uri`: what a first
+/// fetch that failed in a way that may pass would have left.
+async fn pending_for(bob: &Store, uri: &str, message: &Key, content: &[u8]) {
+    let entry = pending_entry(bob, uri, message, content).await;
     bob.state().pending_attachments.push(entry);
+}
+
+/// Sends a MIMI message with the text `text` and one external part, with
+/// AV metadata `metadata`, as `alice` to `uri`.
+async fn send_av_message(
+    alice: &mut Agent,
+    uri: &str,
+    text: &str,
+    part: mimi_content::ExternalPart,
+    metadata: AvMetadata,
+) {
+    let mut other = BTreeMap::new();
+    other.insert(
+        ExtensionKey::Uint(AV_METADATA_KEY),
+        metadata.encode().unwrap(),
+    );
+    let content = MimiContent {
+        salt: [7; 16],
+        replaces: None,
+        topic_id: Vec::new(),
+        expires: None,
+        in_reply_to: None,
+        mimi_extensions: Extensions {
+            sender_uri: Some(ALICE.to_owned()),
+            room_uri: Some(uri.to_owned()),
+            other,
+        },
+        nested_part: NestedPart {
+            disposition: Disposition::RENDER,
+            language: String::new(),
+            part: Part::Multi {
+                part_semantics: PartSemantics::ProcessAll,
+                parts: vec![
+                    NestedPart {
+                        disposition: Disposition::RENDER,
+                        language: String::new(),
+                        part: Part::Single {
+                            content_type: "text/plain".to_owned(),
+                            content: text.as_bytes().to_vec(),
+                        },
+                    },
+                    NestedPart {
+                        disposition: Disposition::ATTACHMENT,
+                        language: String::new(),
+                        part: Part::External(part),
+                    },
+                ],
+            },
+        },
+    };
+    alice.send_content(uri, &content).await.unwrap();
+}
+
+fn av_entry(part_index: u16) -> AvMetadataEntry {
+    AvMetadataEntry {
+        part_index,
+        media_type: AvMediaType::Video,
+        width: Some(1920),
+        height: Some(1080),
+        duration: Some(37_000),
+        preview_index: None,
+        accessibility_text: Some("two puppies".to_owned()),
+        rotation: None,
+        other: BTreeMap::new(),
+    }
 }
 
 /// Moves `alice`'s room `uri` on by one epoch, once she has caught up
@@ -955,4 +1032,131 @@ async fn an_undone_queued_retraction_does_not_fetch_an_attachment_again() {
     assert_eq!(message.attachments.len(), 1, "{message:#?}");
     assert_eq!(bob.pending_attachments(), 0);
     assert!(bob.state().queued_changes.is_empty());
+}
+
+/// AV metadata hints are read from a received MIMI message by part index
+/// and stored on its fetched attachment; invalid AV metadata is ignored
+/// without failing the message (decision mimid-1wgh.44.46).
+#[tokio::test]
+async fn received_attachments_carry_their_av_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, _room) = alice_with_bob(&server, dir.path(), &bob).await;
+
+    let sealed = mimid_agent_core::asset::seal(b"a video").unwrap();
+    let url = alice
+        .provider_handle()
+        .upload(sealed.stored.clone())
+        .await
+        .unwrap();
+    let part = sealed.part(
+        url,
+        "video/mp4".to_owned(),
+        "puppies.mp4".to_owned(),
+        String::new(),
+        0,
+    );
+    send_av_message(
+        &mut alice,
+        &uri,
+        "a video",
+        part,
+        AvMetadata {
+            entries: vec![av_entry(2)],
+        },
+    )
+    .await;
+    let message = sync_until_stored(&server, &bob, "a video").await;
+    let hints = {
+        let state = bob.state();
+        let attachment = &state.messages[&message].attachments[0];
+        (
+            attachment.width,
+            attachment.height,
+            attachment.duration,
+            attachment.alt.clone(),
+        )
+    };
+    assert_eq!(
+        hints,
+        (
+            Some(1920),
+            Some(1080),
+            Some(37_000),
+            Some("two puppies".to_owned())
+        )
+    );
+
+    // The entry names a part that does not exist: the message and its
+    // attachment are stored, and only the hints are lost.
+    let sealed = mimid_agent_core::asset::seal(b"bad av").unwrap();
+    let url = alice
+        .provider_handle()
+        .upload(sealed.stored.clone())
+        .await
+        .unwrap();
+    let part = sealed.part(
+        url,
+        "video/mp4".to_owned(),
+        "bad.mp4".to_owned(),
+        String::new(),
+        0,
+    );
+    send_av_message(
+        &mut alice,
+        &uri,
+        "bad av",
+        part,
+        AvMetadata {
+            entries: vec![av_entry(99)],
+        },
+    )
+    .await;
+    let message = sync_until_stored(&server, &bob, "bad av").await;
+    let hints = {
+        let state = bob.state();
+        let attachment = &state.messages[&message].attachments[0];
+        (
+            attachment.width,
+            attachment.height,
+            attachment.duration,
+            attachment.alt.clone(),
+        )
+    };
+    assert_eq!(hints, (None, None, None, None));
+}
+
+/// A retry entry keeps the hints of the attachment whose fetch failed,
+/// and the attachment it later adds to the message carries them.
+#[tokio::test]
+async fn a_retried_attachment_keeps_its_av_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, _room) = alice_with_bob(&server, dir.path(), &bob).await;
+
+    alice.send_text(&uri, "for a retry").await.unwrap();
+    let message = sync_until_stored(&server, &bob, "for a retry").await;
+    let mut entry = pending_entry(&bob, &uri, &message, b"a file").await;
+    entry.width = Some(640);
+    entry.height = Some(480);
+    entry.duration = Some(9450);
+    entry.alt = Some("laughter".to_owned());
+    bob.state().pending_attachments.push(entry);
+
+    let report = bob.sync().await.unwrap();
+    assert_eq!(report.attachments_retried, 1, "{:?}", report.problems);
+    assert_eq!(bob.pending_attachments(), 0);
+    let state = bob.state();
+    let attachment = &state.messages[&message].attachments[0];
+    assert_eq!(
+        (
+            attachment.width,
+            attachment.height,
+            attachment.duration,
+            attachment.alt.as_deref()
+        ),
+        (Some(640), Some(480), Some(9450), Some("laughter"))
+    );
 }

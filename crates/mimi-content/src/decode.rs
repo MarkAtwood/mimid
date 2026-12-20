@@ -34,10 +34,10 @@ use crate::extension::{
 /// CBOR major types (RFC 8949 §3.1).
 pub(crate) const MAJOR_UNSIGNED: u8 = 0;
 pub(crate) const MAJOR_NEGATIVE: u8 = 1;
-const MAJOR_BYTES: u8 = 2;
+pub(crate) const MAJOR_BYTES: u8 = 2;
 pub(crate) const MAJOR_TEXT: u8 = 3;
-const MAJOR_ARRAY: u8 = 4;
-const MAJOR_MAP: u8 = 5;
+pub(crate) const MAJOR_ARRAY: u8 = 4;
+pub(crate) const MAJOR_MAP: u8 = 5;
 const MAJOR_TAG: u8 = 6;
 const MAJOR_SIMPLE: u8 = 7;
 
@@ -233,9 +233,13 @@ impl MimiContent {
 }
 
 /// A cursor over the input that reads CBOR items strictly.
-struct Reader<'a> {
-    input: &'a [u8],
-    pos: usize,
+///
+/// Crate-visible so the typed extension codecs (such as [`crate::av`])
+/// decode through the same checks as the generic decoder rather than a
+/// second, more permissive CBOR path.
+pub(crate) struct Reader<'a> {
+    pub(crate) input: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -275,7 +279,7 @@ impl<'a> Reader<'a> {
     /// Reads the head of an item of major type `major` and returns its
     /// argument. Rejects reserved and indefinite additional information,
     /// and arguments not in shortest form (RFC 8949 §3, §4.2.1).
-    fn head(&mut self, major: u8, field: &'static str) -> DecodeResult<u64> {
+    pub(crate) fn head(&mut self, major: u8, field: &'static str) -> DecodeResult<u64> {
         let offset = self.pos;
         let initial = self.peek()?;
         if initial >> 5 != major {
@@ -299,13 +303,13 @@ impl<'a> Reader<'a> {
         Ok(arg)
     }
 
-    fn uint(&mut self, field: &'static str) -> DecodeResult<u64> {
+    pub(crate) fn uint(&mut self, field: &'static str) -> DecodeResult<u64> {
         self.head(MAJOR_UNSIGNED, field)
     }
 
     /// Reads an unsigned integer that must fit `T`, which carries the
     /// field's CDDL `.size` or value range.
-    fn sized_uint<T: TryFrom<u64>>(&mut self, field: &'static str) -> DecodeResult<T> {
+    pub(crate) fn sized_uint<T: TryFrom<u64>>(&mut self, field: &'static str) -> DecodeResult<T> {
         let offset = self.pos;
         let value = self.uint(field)?;
         T::try_from(value).map_err(|_| DecodeError::IntegerOutOfRange { field, offset })
@@ -329,15 +333,19 @@ impl<'a> Reader<'a> {
         self.take_array()
     }
 
-    fn text(&mut self, field: &'static str) -> DecodeResult<&'a str> {
+    pub(crate) fn text(&mut self, field: &'static str) -> DecodeResult<&'a str> {
         let offset = self.pos;
         let len = self.head(MAJOR_TEXT, field)?;
         let raw = self.take(len)?;
         core::str::from_utf8(raw).map_err(|_| DecodeError::InvalidUtf8 { field, offset })
     }
 
-    fn array(&mut self, field: &'static str) -> DecodeResult<u64> {
+    pub(crate) fn array(&mut self, field: &'static str) -> DecodeResult<u64> {
         self.head(MAJOR_ARRAY, field)
+    }
+
+    pub(crate) fn map(&mut self, field: &'static str) -> DecodeResult<u64> {
+        self.head(MAJOR_MAP, field)
     }
 
     fn array_of_len(&mut self, expected: u64, field: &'static str) -> DecodeResult<()> {
@@ -579,7 +587,7 @@ pub(crate) fn validate_raw_value(bytes: &[u8]) -> DecodeResult<()> {
 /// `depth` is the level a map, array or tag at this position occupies
 /// (decision mimid-1wgh.2.14); one past [`MAX_EXTENSION_DEPTH`] fails
 /// before its contents are read, which bounds the recursion.
-fn validate_item(r: &mut Reader<'_>, depth: usize) -> DecodeResult<()> {
+pub(crate) fn validate_item(r: &mut Reader<'_>, depth: usize) -> DecodeResult<()> {
     const FIELD: &str = "extension value";
     let offset = r.pos;
     let major = r.peek()? >> 5;
@@ -634,28 +642,48 @@ fn validate_item(r: &mut Reader<'_>, depth: usize) -> DecodeResult<()> {
     Ok(())
 }
 
+/// One key of a map nested in an extension, decoded strictly (§6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NestedKey<'a> {
+    /// A non-negative integer key (major type 0).
+    Uint(u64),
+    /// A negative integer key (major type 1), as the CBOR argument `n`
+    /// (the key's value is `-1 - n`).
+    Nint(u64),
+    /// A text key (major type 3).
+    Text(&'a str),
+    /// A byte-string key (major type 2).
+    Bytes(&'a [u8]),
+}
+
 /// Reads a key of a map nested in an extension: an integer of magnitude
 /// at most [`MAX_INTEGER_KEY`], a text string, or a byte string (§6.2).
-fn read_nested_key(r: &mut Reader<'_>) -> DecodeResult<()> {
+pub(crate) fn read_nested_key<'a>(r: &mut Reader<'a>) -> DecodeResult<NestedKey<'a>> {
     const FIELD: &str = "map key";
     let offset = r.pos;
-    let in_range = match r.peek()? >> 5 {
-        MAJOR_UNSIGNED => r.uint(FIELD)? <= MAX_INTEGER_KEY,
-        // -1 - n >= -MAX_INTEGER_KEY
-        MAJOR_NEGATIVE => r.head(MAJOR_NEGATIVE, FIELD)? < MAX_INTEGER_KEY,
-        MAJOR_TEXT => r.text(FIELD).map(|_| true)?,
-        MAJOR_BYTES => r.bytes(FIELD).map(|_| true)?,
-        _ => {
-            return Err(DecodeError::UnexpectedType {
-                field: FIELD,
-                offset,
-            });
+    match r.peek()? >> 5 {
+        MAJOR_UNSIGNED => {
+            let value = r.uint(FIELD)?;
+            if value > MAX_INTEGER_KEY {
+                return Err(DecodeError::MapKeyOutOfRange { offset });
+            }
+            Ok(NestedKey::Uint(value))
         }
-    };
-    if !in_range {
-        return Err(DecodeError::MapKeyOutOfRange { offset });
+        // -1 - n >= -MAX_INTEGER_KEY
+        MAJOR_NEGATIVE => {
+            let n = r.head(MAJOR_NEGATIVE, FIELD)?;
+            if n >= MAX_INTEGER_KEY {
+                return Err(DecodeError::MapKeyOutOfRange { offset });
+            }
+            Ok(NestedKey::Nint(n))
+        }
+        MAJOR_TEXT => r.text(FIELD).map(NestedKey::Text),
+        MAJOR_BYTES => r.bytes(FIELD).map(NestedKey::Bytes),
+        _ => Err(DecodeError::UnexpectedType {
+            field: FIELD,
+            offset,
+        }),
     }
-    Ok(())
 }
 
 /// Reads one `NestedPart` at nesting level `depth` (root = 1, decision

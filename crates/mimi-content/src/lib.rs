@@ -11,9 +11,12 @@
 //! # Limitations
 //!
 //! - Only the registered extensions `senderUri` (1) and `roomUri` (2) are
-//!   interpreted. Every other extension is kept as an [`ExtensionKey`] and
-//!   the exact bytes of its value ([`RawValue`]), checked only against the
-//!   generic rules of §6.
+//!   interpreted by [`MimiContent::decode`]. Every other extension is kept
+//!   as an [`ExtensionKey`] and the exact bytes of its value ([`RawValue`]),
+//!   checked only against the generic rules of §6. The AV metadata
+//!   extension (6, draft-mahy-mimi-av-metadata-02) is decoded and checked
+//!   on demand by [`MimiContent::av_metadata`]; invalid AV metadata does
+//!   not make the message invalid.
 //! - Extension values have no size limit of their own (decision
 //!   mimid-1wgh.2.15); they are bounded only by the input and by
 //!   [`MAX_EXTENSION_DEPTH`].
@@ -52,12 +55,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod av;
 mod content;
 mod decode;
 mod encode;
 mod extension;
 mod message_id;
 
+pub use av::{
+    AV_METADATA_KEY, AvMediaType, AvMetadata, AvMetadataEntry, AvMetadataError, AvMetadataKey,
+    MAX_AV_ENTRIES, Rotation,
+};
 pub use content::{
     Disposition, Expiration, Extensions, ExternalPart, MessageId, MimiContent, NestedPart, Part,
     PartSemantics,

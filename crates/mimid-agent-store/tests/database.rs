@@ -174,6 +174,10 @@ fn state() -> State {
         media_type: "text/plain".to_owned(),
         size: 3,
         sha256: "ab".repeat(32),
+        width: None,
+        height: None,
+        duration: None,
+        alt: None,
     });
     first.edit_history.push(Revision {
         body: "before".to_owned(),

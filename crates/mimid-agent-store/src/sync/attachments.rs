@@ -31,7 +31,7 @@
 
 use std::collections::BTreeMap;
 
-use mimi_content::ExternalPart;
+use mimi_content::{AvMetadataEntry, ExternalPart, MimiContent};
 use mimid_agent_core::{CallSignal, Event, ReceivedMessage, with_causes};
 
 use super::{SyncReport, now_ms};
@@ -50,6 +50,70 @@ pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 8;
 /// The media type of a received attachment whose own is not one.
 pub const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
 
+/// The AV metadata hints of one attachment (draft-mahy-mimi-av-metadata
+/// -02 §3), as the sender claimed them. They are presentation hints
+/// only: never used to fetch or allocate. `alt` is the entry's
+/// accessibility text (decision mimid-1wgh.387).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentHints {
+    pub(crate) width: Option<u64>,
+    pub(crate) height: Option<u64>,
+    pub(crate) duration: Option<u64>,
+    pub(crate) alt: Option<String>,
+}
+
+impl AttachmentHints {
+    fn of_entry(entry: &AvMetadataEntry) -> Self {
+        Self {
+            width: entry.width,
+            height: entry.height,
+            duration: entry.duration,
+            alt: entry.accessibility_text.clone(),
+        }
+    }
+
+    fn of_pending(entry: &PendingAttachment) -> Self {
+        Self {
+            width: entry.width,
+            height: entry.height,
+            duration: entry.duration,
+            alt: entry.alt.clone(),
+        }
+    }
+
+    /// Puts the hints on a fetched attachment.
+    fn apply(&self, attachment: &mut Attachment) {
+        attachment.width = self.width;
+        attachment.height = self.height;
+        attachment.duration = self.duration;
+        attachment.alt = self.alt.clone();
+    }
+
+    /// Puts the hints on a retry entry.
+    pub(crate) fn apply_to_pending(&self, entry: &mut PendingAttachment) {
+        entry.width = self.width;
+        entry.height = self.height;
+        entry.duration = self.duration;
+        entry.alt = self.alt.clone();
+    }
+}
+
+/// The AV metadata hints of `content`, by the part index each entry
+/// names. Invalid AV metadata is ignored: it never fails the message
+/// (decision mimid-1wgh.44.46). The first entry for a part wins.
+pub(crate) fn av_hints(content: &MimiContent) -> BTreeMap<u16, AttachmentHints> {
+    let mut hints = BTreeMap::new();
+    let Ok(Some(metadata)) = content.av_metadata() else {
+        return hints;
+    };
+    for entry in &metadata.entries {
+        hints
+            .entry(entry.part_index)
+            .or_insert_with(|| AttachmentHints::of_entry(entry));
+    }
+    hints
+}
+
 /// What one fetch gave: the attachment, stored in the blob store, or why
 /// not, whether that may pass ([`crate::retry`]), and the server's
 /// `retryAfter` in seconds, if it gave one.
@@ -65,20 +129,21 @@ pub(crate) type Prefetched = BTreeMap<(usize, u32), Fetched>;
 pub(crate) type Wanted = (usize, u32, String, ExternalPart);
 
 /// The parts of `received` to fetch when it is stored as a new message:
-/// its attachments (session parts are calls, never fetched), and none
-/// for an edit, a retraction, a reaction or a call signal, which are
-/// never stored as one. The store fetches these when it stores the
-/// message (`Store::store_message`), and [`Store::attachments_wanted`]
-/// reads them before the round's records are written, so the two agree
-/// on which parts a message has to fetch.
-pub(crate) fn attachment_parts(received: &ReceivedMessage) -> Vec<&ExternalPart> {
+/// its attachments with their depth-first part indices (session parts
+/// are calls, never fetched), and none for an edit, a retraction, a
+/// reaction or a call signal, which are never stored as one. The store
+/// fetches these when it stores the message (`Store::store_message`),
+/// and [`Store::attachments_wanted`] reads them before the round's
+/// records are written, so the two agree on which parts a message has
+/// to fetch. The indices name the AV metadata entries that apply.
+pub(crate) fn attachment_parts(received: &ReceivedMessage) -> Vec<(u16, &ExternalPart)> {
     if received.content.replaces.is_some()
         || received.reactions().is_some()
         || CallSignal::of_content(&received.content).is_some()
     {
         return Vec::new();
     }
-    received.attachments()
+    received.attachments_with_indices()
 }
 
 impl Store {
@@ -95,10 +160,14 @@ impl Store {
     pub(crate) async fn fetch_attachments(
         &self,
         room: &str,
-        parts: &[&ExternalPart],
+        parts: &[(u16, &ExternalPart)],
+        hints: &BTreeMap<u16, AttachmentHints>,
         (index, prefetched): (usize, &mut Prefetched),
         report: &mut SyncReport,
-    ) -> (Vec<Attachment>, Vec<(u32, ExternalPart, Option<u64>)>) {
+    ) -> (
+        Vec<Attachment>,
+        Vec<(u32, ExternalPart, AttachmentHints, Option<u64>)>,
+    ) {
         if parts.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -119,18 +188,24 @@ impl Store {
         let mut retry = Vec::new();
         // Problems name an attachment by its position, not its file name:
         // the daemon logs them, and a file name is message content.
-        for (number, part) in (1..).zip(parts.iter().take(MAX_ATTACHMENTS_PER_MESSAGE)) {
+        for (number, (part_index, part)) in
+            (1..).zip(parts.iter().copied().take(MAX_ATTACHMENTS_PER_MESSAGE))
+        {
+            let part_hints = hints.get(&part_index).cloned().unwrap_or_default();
             let fetched = match prefetched.remove(&(index, number)) {
                 Some(fetched) => fetched,
                 None => self.fetch_one(room, part).await,
             };
             match fetched {
-                Ok(attachment) => attachments.push(attachment),
+                Ok(mut attachment) => {
+                    part_hints.apply(&mut attachment);
+                    attachments.push(attachment);
+                }
                 Err((e, true, after)) => {
                     report.problems.push(format!(
                         "{room}: attachment {number} not fetched yet, will retry: {e}"
                     ));
-                    retry.push((number, (*part).clone(), after));
+                    retry.push((number, part.clone(), part_hints, after));
                 }
                 Err((e, false, _)) => report
                     .problems
@@ -190,7 +265,9 @@ impl Store {
             if !kept {
                 continue;
             }
-            for (number, part) in (1..).zip(parts.into_iter().take(MAX_ATTACHMENTS_PER_MESSAGE)) {
+            for (number, (_, part)) in
+                (1..).zip(parts.into_iter().take(MAX_ATTACHMENTS_PER_MESSAGE))
+            {
                 wanted.push((index, number, received.room.clone(), part.clone()));
             }
         }
@@ -240,6 +317,12 @@ impl Store {
             media_type,
             size: info.size,
             sha256: hex(&info.sha256),
+            // The hints are applied by the caller, which knows the
+            // part's index; a fetch on its own has none.
+            width: None,
+            height: None,
+            duration: None,
+            alt: None,
         })
     }
 
@@ -293,10 +376,11 @@ impl Store {
             // The entry leaves the list unless it is kept for another try.
             let mut keep = None;
             match outcome {
-                Ok(attachment) => {
+                Ok(mut attachment) => {
                     // None: the message went without taking its entry,
                     // and the file goes after the save.
                     if let Some(message) = state.messages.get_mut(&entry.message) {
+                        AttachmentHints::of_pending(&entry).apply(&mut attachment);
                         message.attachments.push(attachment);
                         changes.push(Change::MessageChanged(entry.message.clone()));
                         report.attachments_retried += 1;
@@ -330,5 +414,184 @@ impl Store {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mimi_content::{
+        AV_METADATA_KEY, AvMediaType, AvMetadata, AvMetadataEntry, Disposition, ExtensionKey,
+        Extensions, NestedPart, Part, PartSemantics,
+    };
+
+    fn external() -> ExternalPart {
+        ExternalPart {
+            content_type: "video/mp4".to_owned(),
+            url: "https://a.example/asset".to_owned(),
+            expires: 0,
+            size: 12,
+            enc_alg: 0,
+            key: Vec::new(),
+            nonce: Vec::new(),
+            aad: Vec::new(),
+            hash_alg: 0,
+            content_hash: Vec::new(),
+            description: String::new(),
+            filename: "puppies.mp4".to_owned(),
+        }
+    }
+
+    /// A processAll root (0) with a text part (1) and a video (2).
+    fn content_with(av: Option<AvMetadata>) -> MimiContent {
+        let mut other = BTreeMap::new();
+        if let Some(av) = av {
+            other.insert(ExtensionKey::Uint(AV_METADATA_KEY), av.encode().unwrap());
+        }
+        MimiContent {
+            salt: [0; 16],
+            replaces: None,
+            topic_id: Vec::new(),
+            expires: None,
+            in_reply_to: None,
+            mimi_extensions: Extensions {
+                sender_uri: None,
+                room_uri: None,
+                other,
+            },
+            nested_part: NestedPart {
+                disposition: Disposition::RENDER,
+                language: String::new(),
+                part: Part::Multi {
+                    part_semantics: PartSemantics::ProcessAll,
+                    parts: vec![
+                        NestedPart {
+                            disposition: Disposition::RENDER,
+                            language: String::new(),
+                            part: Part::Single {
+                                content_type: "text/plain".to_owned(),
+                                content: b"a video".to_vec(),
+                            },
+                        },
+                        NestedPart {
+                            disposition: Disposition::ATTACHMENT,
+                            language: String::new(),
+                            part: Part::External(external()),
+                        },
+                    ],
+                },
+            },
+        }
+    }
+
+    fn entry(part_index: u16) -> AvMetadataEntry {
+        AvMetadataEntry {
+            part_index,
+            media_type: AvMediaType::Video,
+            width: Some(1920),
+            height: Some(1080),
+            duration: Some(37_000),
+            preview_index: None,
+            accessibility_text: Some("two puppies".to_owned()),
+            rotation: None,
+            other: BTreeMap::new(),
+        }
+    }
+
+    /// Hints are read by the part index and applied to the fetched
+    /// attachment, and invalid AV metadata is ignored whole.
+    #[test]
+    fn av_hints_follow_the_part_index_and_invalid_metadata_is_ignored() {
+        let content = content_with(Some(AvMetadata {
+            entries: vec![entry(2)],
+        }));
+        let hints = av_hints(&content);
+        assert_eq!(hints.len(), 1);
+        let hint = hints.get(&2).expect("the video's hints");
+        assert_eq!(
+            (hint.width, hint.height, hint.duration, hint.alt.as_deref()),
+            (Some(1920), Some(1080), Some(37_000), Some("two puppies"))
+        );
+
+        let mut attachment = Attachment {
+            blob_id: "b".to_owned(),
+            file_name: "puppies.mp4".to_owned(),
+            media_type: "video/mp4".to_owned(),
+            size: 12,
+            sha256: "00".to_owned(),
+            width: None,
+            height: None,
+            duration: None,
+            alt: None,
+        };
+        hint.apply(&mut attachment);
+        assert_eq!(
+            (
+                attachment.width,
+                attachment.height,
+                attachment.duration,
+                attachment.alt.as_deref()
+            ),
+            (Some(1920), Some(1080), Some(37_000), Some("two puppies"))
+        );
+
+        // The entry names a part that does not exist: the whole value is
+        // invalid, the message is not, and it gets no hints.
+        let invalid = content_with(Some(AvMetadata {
+            entries: vec![entry(9)],
+        }));
+        assert!(invalid.av_metadata().is_err());
+        assert!(av_hints(&invalid).is_empty());
+        let decoded = MimiContent::decode(&invalid.encode().expect("the message itself is valid"))
+            .expect("the message itself decodes");
+        assert!(
+            decoded.av_metadata().is_err(),
+            "invalid AV metadata survives as opaque extension bytes"
+        );
+        assert!(av_hints(&decoded).is_empty());
+    }
+
+    /// A retry entry keeps the hints and puts them on the attachment it
+    /// eventually fetches.
+    #[test]
+    fn retry_entries_keep_the_hints() {
+        let hints = AttachmentHints {
+            width: Some(640),
+            height: Some(480),
+            duration: Some(9450),
+            alt: Some("laughter".to_owned()),
+        };
+        let mut pending = PendingAttachment::new("m".into(), "r".into(), 1, &external());
+        hints.apply_to_pending(&mut pending);
+        assert_eq!(
+            (
+                pending.width,
+                pending.height,
+                pending.duration,
+                pending.alt.as_deref()
+            ),
+            (Some(640), Some(480), Some(9450), Some("laughter"))
+        );
+        let mut attachment = Attachment {
+            blob_id: "b".to_owned(),
+            file_name: "laugh.mp3".to_owned(),
+            media_type: "audio/mpeg".to_owned(),
+            size: 12,
+            sha256: "00".to_owned(),
+            width: None,
+            height: None,
+            duration: None,
+            alt: None,
+        };
+        AttachmentHints::of_pending(&pending).apply(&mut attachment);
+        assert_eq!(
+            (
+                attachment.width,
+                attachment.height,
+                attachment.duration,
+                attachment.alt.as_deref()
+            ),
+            (Some(640), Some(480), Some(9450), Some("laughter"))
+        );
     }
 }

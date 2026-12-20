@@ -30,7 +30,7 @@
 //! |---|---|---|
 //! | Person, and the Client records of their devices | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt`, `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified`, `devices` ([`crate::trust`]) |
 //! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `members` (a group Chat), `messageExpirySeconds`; the Chat's id is the room record's key |
-//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions` (each with its reacting device's `senderDeviceId` and `senderTrust`, decision mimid-islt), `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`, `senderDeviceId`, `senderTrust` (the record's snapshot, which an edit or retraction from another device moves: docs/design/identity-trust.md §5.3, bead mimid-hehk.270), `mimid.invalid:withheld` (the octet count of a received text the store did not keep; `body` is then the placeholder `[message too long to show: N KiB]`, decision mimid-1wgh.385) |
+//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions` (each with its reacting device's `senderDeviceId` and `senderTrust`, decision mimid-islt), `body`, `bodyType`, `attachments` (each with its AV hints, when a MIMI AV metadata entry named it: `mimid.invalid:avWidth`, `mimid.invalid:avHeight`, `mimid.invalid:avDuration` in milliseconds and `mimid.invalid:avAlt`, absent when the entry has no such hint; decision mimid-1wgh.387), `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`, `senderDeviceId`, `senderTrust` (the record's snapshot, which an edit or retraction from another device moves: docs/design/identity-trust.md §5.3, bead mimid-hehk.270), `mimid.invalid:withheld` (the octet count of a received text the store did not keep; `body` is then the placeholder `[message too long to show: N KiB]`, decision mimid-1wgh.385) |
 //! | System Chat (bead mimid-7n7n.28) | Chat, kind `direct`, and the ChatContact it names, the server (`identity` the provider URI, `reachable` false) | all, made only; both destroyed with the record |
 //! | Pending invite (decision mimid-1wgh.333) | Chat, kind `group`, under `record::invite_key`, the owner its one member with `membership` `invited` | all, made only; destroyed when the invite is gone, unless accepting it made the room whose Chat it becomes |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
@@ -195,6 +195,18 @@ fn patch_of(existing: &Value, desired: &Value, keys: &[&str]) -> Map<String, Val
 /// NOT FROM SPEC.
 pub(crate) const WITHHELD: &str = "mimid.invalid:withheld";
 
+/// The JMAP Attachment vendor properties for the AV metadata hints
+/// (draft-mahy-mimi-av-metadata-02 §3; decision mimid-1wgh.387). They
+/// are local presentation metadata: never sent over MIMI, never used to
+/// allocate or fetch, and the sender's claims.
+pub(crate) const AV_WIDTH: &str = "mimid.invalid:avWidth";
+/// AV hint: image or video height in pixels.
+pub(crate) const AV_HEIGHT: &str = "mimid.invalid:avHeight";
+/// AV hint: audio or video duration in milliseconds.
+pub(crate) const AV_DURATION: &str = "mimid.invalid:avDuration";
+/// AV hint: accessibility text.
+pub(crate) const AV_ALT: &str = "mimid.invalid:avAlt";
+
 /// The Message properties the store owns after the message is made:
 /// the content, and the sending device and its trust, which an edit or
 /// a retraction from another device moves (bead mimid-hehk.270;
@@ -290,15 +302,30 @@ const CONTACT_PROJECTED: [&str; 9] = [
 /// The ReadPosition properties the store owns after it is made.
 const POSITION: [&str; 2] = ["lastReadMessageId", "lastReadAt"];
 
-/// The JSON of a record's attachment as a JMAP Attachment.
+/// The JSON of a record's attachment as a JMAP Attachment, with the AV
+/// metadata hints that are present (decision mimid-1wgh.387). Absent
+/// hints are omitted, never written as null or 0; the unprefixed names
+/// are not JMAP's.
 fn attachment_json(a: &record::Attachment) -> Value {
-    json!({
-        "blobId": a.blob_id,
-        "filename": a.file_name,
-        "contentType": a.media_type,
-        "size": a.size,
-        "sha256": a.sha256,
-    })
+    let mut fields = Map::new();
+    fields.insert("blobId".to_owned(), json!(a.blob_id));
+    fields.insert("filename".to_owned(), json!(a.file_name));
+    fields.insert("contentType".to_owned(), json!(a.media_type));
+    fields.insert("size".to_owned(), json!(a.size));
+    fields.insert("sha256".to_owned(), json!(a.sha256));
+    if let Some(width) = a.width {
+        fields.insert(AV_WIDTH.to_owned(), json!(width));
+    }
+    if let Some(height) = a.height {
+        fields.insert(AV_HEIGHT.to_owned(), json!(height));
+    }
+    if let Some(duration) = a.duration {
+        fields.insert(AV_DURATION.to_owned(), json!(duration));
+    }
+    if let Some(alt) = &a.alt {
+        fields.insert(AV_ALT.to_owned(), json!(alt));
+    }
+    Value::Object(fields)
 }
 
 /// The MessageAction and Endpoint `type` of a video or voice call
@@ -1125,8 +1152,9 @@ mod tests {
 
     use jmap_chat_types::ChatBan;
     use jmap_server::Id;
+    use serde_json::json;
 
-    use super::{WITHHELD, message_content};
+    use super::{AV_ALT, AV_DURATION, AV_HEIGHT, AV_WIDTH, WITHHELD, message_content};
     const ALICE: &str = "mimi://a.example/u/alice";
     /// [`ALICE`] as the system Chat's commands take her.
     const ADDRESS: &str = "alice@a.example";
@@ -1374,6 +1402,93 @@ mod tests {
         message.notice = None;
         message.sender = Sender::User(ALICE.into());
         assert_eq!(body(&message), "hello\n\nthere");
+    }
+
+    /// Decision mimid-1wgh.387: an attachment with AV metadata hints
+    /// carries exactly the four vendor properties that have a value,
+    /// and an ordinary attachment carries none. No unprefixed
+    /// width/height/duration/alt is invented.
+    #[test]
+    fn av_hints_are_projected_as_vendor_properties_only_when_present() {
+        let mut message = notice_record("a video".into(), NoticeKind::ProviderReachable);
+        message.notice = None;
+        message.sender = Sender::User(ALICE.into());
+        message
+            .attachments
+            .push(mimid_agent_store::record::Attachment {
+                blob_id: "b1".into(),
+                file_name: "puppies.mp4".into(),
+                media_type: "video/mp4".into(),
+                size: 12345,
+                sha256: "ab".repeat(32),
+                width: Some(1920),
+                height: Some(1080),
+                duration: Some(37000),
+                alt: Some("two puppies".into()),
+            });
+        let content = message_content(&message);
+        assert_eq!(
+            content["attachments"],
+            json!([{
+                "blobId": "b1",
+                "filename": "puppies.mp4",
+                "contentType": "video/mp4",
+                "size": 12345,
+                "sha256": "ab".repeat(32),
+                AV_WIDTH: 1920,
+                AV_HEIGHT: 1080,
+                AV_DURATION: 37000,
+                AV_ALT: "two puppies",
+            }])
+        );
+
+        let mut ordinary = notice_record("a file".into(), NoticeKind::ProviderReachable);
+        ordinary.notice = None;
+        ordinary.sender = Sender::User(ALICE.into());
+        ordinary
+            .attachments
+            .push(mimid_agent_store::record::Attachment {
+                blob_id: "b2".into(),
+                file_name: "a.txt".into(),
+                media_type: "text/plain".into(),
+                size: 3,
+                sha256: "cd".repeat(32),
+                width: None,
+                height: None,
+                duration: None,
+                alt: None,
+            });
+        let content = message_content(&ordinary);
+        let attachment = &content["attachments"][0];
+        assert_eq!(
+            attachment,
+            &json!({
+                "blobId": "b2",
+                "filename": "a.txt",
+                "contentType": "text/plain",
+                "size": 3,
+                "sha256": "cd".repeat(32),
+            })
+        );
+        for property in ["width", "height", "duration", "alt"] {
+            assert!(
+                !attachment
+                    .as_object()
+                    .expect("an Attachment object")
+                    .contains_key(property),
+                "unprefixed {property}: {attachment:?}"
+            );
+        }
+
+        // One present hint is one property: absent hints stay absent.
+        let mut partial = ordinary.clone();
+        partial.attachments[0].duration = Some(9450);
+        let content = message_content(&partial);
+        let attachment = content["attachments"][0].as_object().unwrap();
+        assert_eq!(attachment.get(AV_DURATION), Some(&json!(9450)));
+        assert!(!attachment.contains_key(AV_WIDTH));
+        assert!(!attachment.contains_key(AV_HEIGHT));
+        assert!(!attachment.contains_key(AV_ALT));
     }
 
     /// A received text past the store's limit is shown as the

@@ -3165,6 +3165,13 @@ fn read_files_io(
             media_type: file.media_type.clone(),
             size: content.len() as u64,
             sha256: hex(&Sha256::digest(&content)),
+            // Sent attachments carry no AV metadata: the sender's hints
+            // are not read from a client and not sent (decision
+            // mimid-1wgh.44.46).
+            width: None,
+            height: None,
+            duration: None,
+            alt: None,
         });
         outgoing.push(OutgoingAttachment {
             content,

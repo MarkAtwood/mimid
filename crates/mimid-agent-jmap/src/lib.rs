@@ -101,8 +101,14 @@
 //!   received message's ExternalParts are fetched through the user's
 //!   server and decrypted (`Agent::fetch_attachment`), stored, and listed
 //!   in `attachments` with the part's file name and media type and the
-//!   plaintext's `size` and `sha256`; a message with attachments and no
-//!   text is stored with an empty `body`. The account allows
+//!   plaintext's `size` and `sha256`; an AV metadata entry
+//!   (draft-mahy-mimi-av-metadata-02) for the part adds
+//!   `mimid.invalid:avWidth`, `mimid.invalid:avHeight`,
+//!   `mimid.invalid:avDuration` (milliseconds) and `mimid.invalid:avAlt`
+//!   when it has them, omitted otherwise (decision mimid-1wgh.387). They
+//!   are the sender's rendering claims, never sent over MIMI or used to
+//!   allocate or fetch. A message with attachments and no text is stored
+//!   with an empty `body`. The account allows
 //!   [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments of at most
 //!   [`MAX_ATTACHMENT_LEN`] octets each, and none without a store. `senderMsgId` is the ULID of the hub's acceptance time and
 //!   the message ID (§Message Identifiers), so sender and receivers agree;

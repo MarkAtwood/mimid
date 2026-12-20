@@ -362,6 +362,23 @@ pub struct Attachment {
     pub size: u64,
     /// The content's SHA-256, as hex.
     pub sha256: String,
+    /// AV metadata hint: the image or video width in pixels, as the
+    /// sender claimed it (draft-mahy-mimi-av-metadata-02 §3). `None`
+    /// when the message carried no such hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u64>,
+    /// AV metadata hint: the image or video height in pixels, as the
+    /// sender claimed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u64>,
+    /// AV metadata hint: the audio or video duration in milliseconds,
+    /// as the sender claimed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u64>,
+    /// AV metadata hint: the accessibility text for the media, as the
+    /// sender claimed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
 }
 
 /// A call to join that a message carries: a part of disposition

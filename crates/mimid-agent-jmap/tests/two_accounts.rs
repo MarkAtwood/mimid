@@ -31,6 +31,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use jmap_server::{Dispatcher, Id, JmapRequest, State};
+use mimi_content::{
+    AV_METADATA_KEY, AvMediaType, AvMetadata, AvMetadataEntry, Disposition, ExtensionKey,
+    Extensions, MimiContent, NestedPart, Part, PartSemantics,
+};
 use mimid_agent_core::{Agent, AgentConfig, RoomStatus};
 use mimid_agent_jmap::{AgentChat, Options, SyncReport};
 use mimid_live::{Ack, AckResult, ClientMessage, ErrorMessage, Op, ProviderMessage};
@@ -1595,4 +1599,136 @@ async fn a_call_room_is_not_a_chat() {
         before,
         "signalling is not content"
     );
+}
+
+/// End to end (decision mimid-1wgh.387): a MIMI message whose AV
+/// metadata entry names its attachment arrives as a JMAP Attachment
+/// with the vendor properties, and with no unprefixed hints.
+#[tokio::test]
+async fn av_metadata_hints_reach_jmap_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = Assets::default();
+    let server = server_with(dir.path(), &[ALICE, BOB], Some(assets)).await;
+    let alice = Client::open(&server, ALICE, "alice", dir.path(), false, true).await;
+    let bob = Client::open(&server, BOB, "bob", dir.path(), false, true).await;
+    bob.chat.agent().lock().await.allow(ALICE).await.unwrap();
+    let bob_contact = alice.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat_a = alice
+        .create(
+            "Chat",
+            json!({"kind": "group", "name": "av", "memberIds": [bob_contact]}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bob.sync_until(|r| async move { (!r.joined.is_empty()).then_some(r) })
+        .await;
+    let chat_b = bob.get("Chat", None).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let room = alice
+        .chat
+        .room_of_chat(&Id::from(chat_a.as_str()))
+        .expect("alice's room");
+
+    let sealed = mimid_agent_core::asset::seal(b"a video").unwrap();
+    let url = alice
+        .chat
+        .agent()
+        .lock()
+        .await
+        .provider_handle()
+        .upload(sealed.stored.clone())
+        .await
+        .unwrap();
+    let part = sealed.part(
+        url,
+        "video/mp4".to_owned(),
+        "puppies.mp4".to_owned(),
+        String::new(),
+        0,
+    );
+    let mut other = BTreeMap::new();
+    other.insert(
+        ExtensionKey::Uint(AV_METADATA_KEY),
+        AvMetadata {
+            entries: vec![AvMetadataEntry {
+                part_index: 2,
+                media_type: AvMediaType::Video,
+                width: Some(1920),
+                height: Some(1080),
+                duration: Some(37_000),
+                preview_index: None,
+                accessibility_text: Some("two puppies".to_owned()),
+                rotation: None,
+                other: BTreeMap::new(),
+            }],
+        }
+        .encode()
+        .unwrap(),
+    );
+    let content = MimiContent {
+        salt: [9; 16],
+        replaces: None,
+        topic_id: Vec::new(),
+        expires: None,
+        in_reply_to: None,
+        mimi_extensions: Extensions {
+            sender_uri: Some(ALICE.to_owned()),
+            room_uri: Some(room.clone()),
+            other,
+        },
+        nested_part: NestedPart {
+            disposition: Disposition::RENDER,
+            language: String::new(),
+            part: Part::Multi {
+                part_semantics: PartSemantics::ProcessAll,
+                parts: vec![
+                    NestedPart {
+                        disposition: Disposition::RENDER,
+                        language: String::new(),
+                        part: Part::Single {
+                            content_type: "text/plain".to_owned(),
+                            content: b"a video".to_vec(),
+                        },
+                    },
+                    NestedPart {
+                        disposition: Disposition::ATTACHMENT,
+                        language: String::new(),
+                        part: Part::External(part),
+                    },
+                ],
+            },
+        },
+    };
+    alice
+        .chat
+        .agent()
+        .lock()
+        .await
+        .send_content(&room, &content)
+        .await
+        .unwrap();
+
+    let got = bob.sync_until_messages(&chat_b, 1).await;
+    let attachment = &got[0]["attachments"][0];
+    assert_eq!(attachment["filename"], json!("puppies.mp4"));
+    assert_eq!(attachment["mimid.invalid:avWidth"], json!(1920));
+    assert_eq!(attachment["mimid.invalid:avHeight"], json!(1080));
+    assert_eq!(attachment["mimid.invalid:avDuration"], json!(37_000));
+    assert_eq!(attachment["mimid.invalid:avAlt"], json!("two puppies"));
+    for property in ["width", "height", "duration", "alt"] {
+        assert!(
+            !attachment
+                .as_object()
+                .expect("an Attachment object")
+                .contains_key(property),
+            "unprefixed {property}: {attachment:?}"
+        );
+    }
 }
