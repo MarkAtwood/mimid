@@ -181,14 +181,17 @@
 //! - The endpoint serves `Message/reportAbuse` (mimid-agent-jmap's
 //!   `report` module), a method no JMAP Chat draft defines (INVENTED, NOT
 //!   FROM SPEC), under the JMAP Chat capability.
-//! - Consent decisions are made in the system Chat with `allow <user>`
-//!   and `deny <user>`, from IRC with `/msg *mimid allow <nick>`, and
-//!   over the front-end socket, each turned into the live stream's
-//!   Consent operations to the server. JMAP has no Consent methods:
-//!   jmap-chat-spec ff79fbd cut them from draft-atwood-jmap-chat-mimi-00
-//!   (bead mimid-7n7n.39). Which invites are joined is set by
-//!   the `invites` setting: `from-allowed` (the default) joins only
-//!   invites from users allowed.
+//! - Consent decisions are made in the system Chat with `allow <user>
+//!   [room URI]` and `deny <user> [room URI]`, from IRC with
+//!   `/msg *mimid allow <nick> [room URI]`, and over the front-end
+//!   socket, each turned into the live stream's Consent operations to
+//!   the server. A room URI answers at that scope; no room answers each
+//!   outstanding request at its own scope, or any room when there is
+//!   none. JMAP has no Consent methods: jmap-chat-spec ff79fbd cut them
+//!   from draft-atwood-jmap-chat-mimi-00 (bead mimid-7n7n.39). Which
+//!   invites are joined is set by the `invites` setting: `from-allowed`
+//!   (the default) joins only invites from users with an any-room grant
+//!   or a grant for the invite's room.
 //! - IRC's `REHASH` and SIGHUP read the configuration file again, and of its
 //!   settings only `invites` reaches a running daemon (the `reload`
 //!   module, docs/design/agent-frontends.md §7.38). Every other setting

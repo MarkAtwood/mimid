@@ -16,8 +16,8 @@ our %COMMANDS = (
         summary => 'Show or change whether a room can be found and joined.',
     },
     'allow' => {
-        usage => 'allow <user>',
-        summary => 'Let this user\'s invites in, joined at the next sync.',
+        usage => 'allow <user> [room URI]',
+        summary => 'Let this user\'s invites in, for the named room or each outstanding request\'s scope, joined at the next sync.',
     },
     'ban' => {
         usage => 'ban <room> <user> [<expiry>] [<reason>]',
@@ -60,8 +60,8 @@ our %COMMANDS = (
         summary => 'Delete a room\'s messages and record from this agent only.',
     },
     'deny' => {
-        usage => 'deny <user>',
-        summary => 'Refuse a user\'s invites at your provider.',
+        usage => 'deny <user> [room URI]',
+        summary => 'Refuse this user\'s invites at your provider, for the named room or each outstanding request\'s scope.',
     },
     'devices' => {
         usage => 'devices [<user>]',

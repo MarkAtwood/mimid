@@ -647,8 +647,8 @@ impl Session {
             return None;
         }
         let name = match &command {
-            Command::Allow(name)
-            | Command::Deny(name)
+            Command::Allow { user: name, .. }
+            | Command::Deny { user: name, .. }
             | Command::Identity(name)
             | Command::Verify(name, _)
             | Command::Unverify(name, _)

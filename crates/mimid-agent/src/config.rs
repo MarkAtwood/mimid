@@ -937,7 +937,8 @@ impl X509Setting {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum Invites {
-    /// Those from a user this user has allowed: the default.
+    /// Those from a user this user has allowed for this room, or for
+    /// any room: the default.
     #[default]
     FromAllowed,
     /// Every invite.

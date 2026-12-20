@@ -639,9 +639,13 @@ async fn key_packages_near_their_end_are_replaced_before_it() {
 }
 
 /// bob, a store that joins invites only from people he allowed
-/// (`InvitePolicy::FromAllowed`), in a room of his own, with alice's
-/// invite to another room left pending. The key of his own room.
-async fn bob_with_a_pending_invite(server: &Server, dir: &Path) -> (Arc<Store>, String) {
+/// (`InvitePolicy::FromAllowed`), in a room of his own, and alice, with
+/// alice's invite to another room left pending at bob. The key of bob's
+/// own room and the invite's room URI.
+async fn bob_and_alice_with_a_pending_invite(
+    server: &Server,
+    dir: &Path,
+) -> (Arc<Store>, Agent, String, String) {
     let bob = Arc::new(
         store_over(
             device(server, BOB, dir, "bob").await,
@@ -667,6 +671,17 @@ async fn bob_with_a_pending_invite(server: &Server, dir: &Path) -> (Arc<Store>, 
             }
         })
         .await;
+    let invite_room = bob.state().invites[0]
+        .room
+        .clone()
+        .expect("the invite's room");
+    (bob, alice, own, invite_room)
+}
+
+/// [`bob_and_alice_with_a_pending_invite`] without the alice and room
+/// the tests that only answer or weigh the invite do not need.
+async fn bob_with_a_pending_invite(server: &Server, dir: &Path) -> (Arc<Store>, String) {
+    let (bob, _alice, own, _room) = bob_and_alice_with_a_pending_invite(server, dir).await;
     (bob, own)
 }
 
@@ -708,6 +723,127 @@ async fn a_send_completes_while_a_consent_list_is_held() {
     held.release();
     syncing.await.unwrap().unwrap();
     assert_eq!(sent(&bob, OpKind::ListConsent), listed + 1);
+}
+
+/// The decisions FromAllowed weighs an invite against, by scope
+/// (decision mimid-1wgh.369).
+#[derive(Debug, Clone, Copy)]
+enum Decision {
+    AnyGrant,
+    ThisGrant,
+    OtherGrant,
+    AnyGrantThenThisRevoke,
+    AnyGrantThenOtherRevoke,
+    AnyRevokeThenThisGrant,
+}
+
+async fn invite_is_joined_with(decision: Decision) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (bob, _own) = bob_with_a_pending_invite(&server, dir.path()).await;
+    let invite = bob.state().invites[0].clone();
+    let room = invite.room.clone().expect("the invite's room");
+    match decision {
+        Decision::AnyGrant => bob.allow(ALICE).await.unwrap(),
+        Decision::ThisGrant => bob.allow_in_room(ALICE, &room).await.unwrap(),
+        Decision::OtherGrant => {
+            bob.allow_in_room(ALICE, &format!("{room}-other"))
+                .await
+                .unwrap();
+        }
+        Decision::AnyGrantThenThisRevoke => {
+            bob.allow(ALICE).await.unwrap();
+            bob.deny_in_room(ALICE, &room).await.unwrap();
+        }
+        Decision::AnyGrantThenOtherRevoke => {
+            bob.allow(ALICE).await.unwrap();
+            bob.deny_in_room(ALICE, &format!("{room}-other"))
+                .await
+                .unwrap();
+        }
+        Decision::AnyRevokeThenThisGrant => {
+            bob.deny(ALICE).await.unwrap();
+            bob.allow_in_room(ALICE, &room).await.unwrap();
+        }
+    }
+    sync(&bob).await;
+    bob.state().invites.is_empty()
+}
+
+#[tokio::test]
+async fn from_allowed_matches_the_invites_effective_decision() {
+    assert!(invite_is_joined_with(Decision::AnyGrant).await);
+    assert!(invite_is_joined_with(Decision::ThisGrant).await);
+    assert!(!invite_is_joined_with(Decision::OtherGrant).await);
+    assert!(!invite_is_joined_with(Decision::AnyGrantThenThisRevoke).await);
+    assert!(invite_is_joined_with(Decision::AnyGrantThenOtherRevoke).await);
+    assert!(invite_is_joined_with(Decision::AnyRevokeThenThisGrant).await);
+}
+
+/// Answering a room request with the one-argument `deny` writes that
+/// room's revoke, which beats an older any-room grant: the invite stays
+/// pending even though the any-room grant remains (decision
+/// mimid-1wgh.369).
+#[tokio::test]
+async fn deny_answers_a_room_request_over_an_older_any_room_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (bob, mut alice, _own, room) =
+        bob_and_alice_with_a_pending_invite(&server, dir.path()).await;
+    bob.allow(ALICE).await.unwrap();
+    alice.request_consent_in_room(BOB, &room).await.unwrap();
+    bob.provider().barrier().await.unwrap();
+    bob.provider().mark_changed(Notice::Consent);
+
+    let records = bob.consents_now().await.unwrap();
+    assert!(
+        records.iter().any(|record| {
+            record.requester == ALICE
+                && record.target == BOB
+                && record.room.is_none()
+                && record.decision.as_deref() == Some("grant")
+        }),
+        "{records:#?}"
+    );
+    assert!(
+        records.iter().any(|record| {
+            record.requester == ALICE
+                && record.target == BOB
+                && record.room.as_deref() == Some(room.as_str())
+                && record.requested
+        }),
+        "{records:#?}"
+    );
+
+    bob.deny(ALICE).await.unwrap();
+    let records = bob.consents_now().await.unwrap();
+    assert!(
+        records.iter().any(|record| {
+            record.requester == ALICE
+                && record.target == BOB
+                && record.room.is_none()
+                && record.decision.as_deref() == Some("grant")
+        }),
+        "the any-room grant stays: {records:#?}"
+    );
+    assert!(
+        records.iter().any(|record| {
+            record.requester == ALICE
+                && record.target == BOB
+                && record.room.as_deref() == Some(room.as_str())
+                && !record.requested
+                && record.decision.as_deref() == Some("revoke")
+        }),
+        "the room request was answered at its scope: {records:#?}"
+    );
+
+    sync(&bob).await;
+    assert_eq!(bob.state().invites.len(), 1);
+    assert_eq!(
+        bob.state().invites[0].room.as_deref(),
+        Some(room.as_str()),
+        "the room revoke beats the any-room grant"
+    );
 }
 
 /// Bead mimid-1wgh.177.1.40.7: `Store::consents` and `Store::devices`

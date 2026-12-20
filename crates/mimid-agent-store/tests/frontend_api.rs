@@ -33,6 +33,8 @@ use mimid_server::peer::PeerClient;
 use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
+const BOB: &str = "mimi://a.example/u/bob";
+const ROOM: &str = "mimi://a.example/r/service-scope";
 
 /// A running server: its base URL and a token per user.
 struct Server {
@@ -412,6 +414,67 @@ async fn the_socket_service_takes_uris_and_refuses_nicks() {
     // password add is taken, and needs the credential table.
     let lines = run("password add phone").await;
     assert_eq!(lines, ["this front end was given no credential table"]);
+}
+
+/// `allow` and `deny` take an optional room URI over the socket, and the
+/// records the service writes keep that scope (decision mimid-1wgh.369).
+#[tokio::test]
+async fn the_socket_service_scopes_allow_and_deny_to_a_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let store = Arc::new(open(&server, dir.path(), "alice").await);
+    let run = |text: &'static str| {
+        mimid_agent_store::service::run_for_socket(Arc::clone(&store), None, "test", "test 1", text)
+    };
+    let scope = |records: &[mimid_agent_core::ConsentRecord], room: Option<&str>| {
+        records
+            .iter()
+            .find(|record| {
+                record.requester == BOB && record.target == ALICE && record.room.as_deref() == room
+            })
+            .map(|record| record.decision.clone())
+    };
+
+    let lines = run("allow bob@a.example mimi://a.example/r/service-scope").await;
+    assert!(
+        lines[0].contains("for mimi://a.example/r/service-scope"),
+        "{lines:?}"
+    );
+    let records = store.consents_now().await.unwrap();
+    assert_eq!(
+        scope(&records, Some(ROOM)).expect("room grant").as_deref(),
+        Some("grant")
+    );
+    assert!(scope(&records, None).is_none());
+
+    let lines = run("deny bob@a.example mimi://a.example/r/service-scope").await;
+    assert!(
+        lines[0].contains("for mimi://a.example/r/service-scope"),
+        "{lines:?}"
+    );
+    let records = store.consents_now().await.unwrap();
+    assert_eq!(
+        scope(&records, Some(ROOM))
+            .expect("room refusal")
+            .as_deref(),
+        Some("revoke")
+    );
+
+    // No outstanding request now: the one-argument form keeps the
+    // any-room behaviour, and leaves the room-scoped refusal alone.
+    let lines = run("allow bob@a.example").await;
+    assert!(!lines[0].contains("for mimi://"), "{lines:?}");
+    let records = store.consents_now().await.unwrap();
+    assert_eq!(
+        scope(&records, None).expect("any-room grant").as_deref(),
+        Some("grant")
+    );
+    assert_eq!(
+        scope(&records, Some(ROOM))
+            .expect("room refusal")
+            .as_deref(),
+        Some("revoke")
+    );
 }
 
 /// Bead mimid-1wgh.138.3: `msgid` turns either id of a message back

@@ -2891,9 +2891,11 @@ impl Store {
         Some(position)
     }
 
-    /// Allows `user`: their invites are joined from the next
-    /// [`Store::sync`] under [`crate::InvitePolicy::FromAllowed`]
-    /// (`Agent::allow`, a Consent/set `grant`).
+    /// Allows `user` at every scope where they have an outstanding
+    /// request, or for any room when there is none (`Agent::allow`, a
+    /// Consent/set `grant`; decision mimid-1wgh.369). Their invites are
+    /// joined from the next [`Store::sync`] under
+    /// [`crate::InvitePolicy::FromAllowed`] for the scopes allowed.
     ///
     /// # Errors
     ///
@@ -2905,13 +2907,42 @@ impl Store {
         Ok(())
     }
 
-    /// Refuses `user` (`Agent::deny`, a Consent/set `revoke`).
+    /// Allows `user` for `room` only (`Agent::allow_in_room`, a
+    /// Consent/set `grant`; decision mimid-1wgh.369). The any-room form
+    /// is [`Store::allow`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::allow`].
+    pub async fn allow_in_room(&self, user: &str, room: &str) -> Result<(), ActionError> {
+        self.agent.lock().await.allow_in_room(user, room).await?;
+        // A pending invite from them for this room is joined at the sync.
+        self.want_sync();
+        Ok(())
+    }
+
+    /// Refuses `user` at every scope where they have an outstanding
+    /// request, or for any room when there is none (`Agent::deny`, a
+    /// Consent/set `revoke`; decision mimid-1wgh.369).
     ///
     /// # Errors
     ///
     /// As [`Store::allow`].
     pub async fn deny(&self, user: &str) -> Result<(), ActionError> {
         self.agent.lock().await.deny(user).await?;
+        self.want_sync();
+        Ok(())
+    }
+
+    /// Refuses `user` for `room` only (`Agent::deny_in_room`, a
+    /// Consent/set `revoke`; decision mimid-1wgh.369). The any-room form
+    /// is [`Store::deny`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::allow`].
+    pub async fn deny_in_room(&self, user: &str, room: &str) -> Result<(), ActionError> {
+        self.agent.lock().await.deny_in_room(user, room).await?;
         self.want_sync();
         Ok(())
     }

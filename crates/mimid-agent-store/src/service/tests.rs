@@ -30,11 +30,25 @@ fn commands_parse_as_the_irc_service_read_them() {
     assert_eq!(parse("HELP me", &IRC), Command::Help);
     assert_eq!(
         parse("Allow bob@a.example", &IRC),
-        Command::Allow("bob@a.example")
+        Command::Allow {
+            user: "bob@a.example",
+            room: None
+        }
+    );
+    assert_eq!(
+        parse("allow bob@a.example mimi://a.example/r/one", &IRC),
+        Command::Allow {
+            user: "bob@a.example",
+            room: Some("mimi://a.example/r/one")
+        }
+    );
+    assert_eq!(
+        parse("deny bob mimi://a.example/r/one extra", &IRC),
+        Command::Usage("usage: deny <nick, user URI or name@domain> [<room URI>]".to_owned())
     );
     assert_eq!(
         parse("deny", &IRC),
-        Command::Usage("usage: deny <nick, user URI or name@domain>".to_owned())
+        Command::Usage("usage: deny <nick, user URI or name@domain> [<room URI>]".to_owned())
     );
     assert_eq!(
         parse("verify bob code 12345", &IRC),
@@ -106,7 +120,7 @@ fn commands_parse_as_the_irc_service_read_them() {
 fn hostile_text_never_breaks_the_parser() {
     let at = format!("allow {}", "x".repeat(MAX_COMMAND_BYTES - 6));
     assert_eq!(at.len(), MAX_COMMAND_BYTES);
-    assert!(matches!(parse(&at, &IRC), Command::Allow(_)));
+    assert!(matches!(parse(&at, &IRC), Command::Allow { .. }));
     let past = format!("{at}x");
     assert_eq!(parse(&past, &IRC), Command::TooLong);
     assert_eq!(
@@ -885,7 +899,20 @@ fn consent_and_contact_parse() {
         );
     }
     // The words around them keep their meanings.
-    assert_eq!(parse("deny bob", &IRC), Command::Deny("bob"));
+    assert_eq!(
+        parse("deny bob", &IRC),
+        Command::Deny {
+            user: "bob",
+            room: None
+        }
+    );
+    assert_eq!(
+        parse("deny bob mimi://a.example/r/one", &IRC),
+        Command::Deny {
+            user: "bob",
+            room: Some("mimi://a.example/r/one")
+        }
+    );
     assert_eq!(parse("forget-device 7", &IRC), Command::ForgetDevice("7"));
     for word in ["consents", "consent", "contacts", "contact"] {
         assert_eq!(irc_only(&format!("{word} x")), None);

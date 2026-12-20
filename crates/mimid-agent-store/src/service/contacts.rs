@@ -32,7 +32,10 @@
 //! # Limitations
 //!
 //! - `consent request` and `consent cancel` ask for consent for any
-//!   room; a request for one room has no command.
+//!   room; a request for one room has no command. `allow` and `deny`
+//!   take an optional room URI, so an answer can name the room the
+//!   request was for; with no room they answer each outstanding
+//!   request at its own scope.
 //! - A contact's name is one line of text without control characters; a
 //!   name the user gave on another device through the self room may
 //!   differ, the last one written winning.
@@ -198,7 +201,7 @@ pub(super) async fn consents<C: Caller + Send>(caller: &mut C) {
                 (Some(other), _) => format!("your decision is {other:?}"),
                 (None, true) => format!(
                     "asks for your consent to invite you; answer with allow {handle} or deny \
-                     {handle}"
+                     {handle}, adding the room URI to answer for one room"
                 ),
                 (None, false) => "asked and withdrew; you decided nothing".to_owned(),
             };

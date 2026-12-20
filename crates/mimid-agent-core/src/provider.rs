@@ -947,10 +947,38 @@ impl Provider {
         target: &str,
         decision: Option<&str>,
     ) -> Result<(), AgentError> {
+        self.create_consent_at(requester, target, None, decision)
+            .await
+    }
+
+    /// Creates the Consent record from `requester` to `target` for
+    /// `room` only (decision mimid-1wgh.369), with `decision` when the
+    /// user is the target. The server stores the scope in RFC 3986
+    /// normal form; a later create of the same scope is `alreadyExists`.
+    pub async fn create_consent_in_room(
+        &self,
+        requester: &str,
+        target: &str,
+        room: &str,
+        decision: Option<&str>,
+    ) -> Result<(), AgentError> {
+        self.create_consent_at(requester, target, Some(room), decision)
+            .await
+    }
+
+    /// [`Provider::create_consent`] and
+    /// [`Provider::create_consent_in_room`] over one scope.
+    async fn create_consent_at(
+        &self,
+        requester: &str,
+        target: &str,
+        room: Option<&str>,
+        decision: Option<&str>,
+    ) -> Result<(), AgentError> {
         let op = Op::CreateConsent {
             requester_uri: requester.to_owned(),
             target_uri: target.to_owned(),
-            room: None,
+            room: room.map(str::to_owned),
             requested: None,
             decision: decision.map(str::to_owned),
         };
@@ -1503,6 +1531,56 @@ mod tests {
             zero >= Duration::from_millis(500) && zero <= Duration::from_secs(1),
             "{zero:?}"
         );
+    }
+
+    /// The room-scoped create carries that scope and no request flag,
+    /// and a record that already holds it is the server's
+    /// `alreadyExists` (decision mimid-1wgh.369).
+    #[tokio::test]
+    async fn a_room_consent_create_sends_its_scope_and_reports_a_duplicate() {
+        let (base, mut accepted) = fake_provider().await;
+        let provider = Provider::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
+        let mut socket = accepted.recv().await.unwrap();
+        let create = provider.create_consent_in_room(
+            "mimi://a.example/u/alice",
+            "mimi://a.example/u/bob",
+            ROOM,
+            Some("grant"),
+        );
+        tokio::pin!(create);
+        let request = tokio::select! {
+            result = &mut create => panic!("the create finished before its answer: {result:?}"),
+            request = next_request(&mut socket) => request,
+        };
+        let Op::CreateConsent {
+            requester_uri,
+            target_uri,
+            room,
+            requested,
+            decision,
+        } = &request.op
+        else {
+            panic!("not a CreateConsent: {:?}", request.op);
+        };
+        assert_eq!(requester_uri, "mimi://a.example/u/alice");
+        assert_eq!(target_uri, "mimi://a.example/u/bob");
+        assert_eq!(room.as_deref(), Some(ROOM));
+        assert_eq!(*requested, None);
+        assert_eq!(decision.as_deref(), Some("grant"));
+
+        let mut error = mimid_live::ErrorMessage::new(Some(request.id), "alreadyExists");
+        error.existing_id = Some("the existing record".to_owned());
+        send(&mut socket, mimid_live::ProviderMessage::Error(error)).await;
+        match create.await {
+            Err(AgentError::Method { method, kind, .. }) => {
+                assert_eq!(method, "Consent/set");
+                assert_eq!(kind, "alreadyExists");
+            }
+            other => panic!("not alreadyExists: {other:?}"),
+        }
+        provider.close().await;
     }
 
     /// RFC 9420 §12.1.8.1 ExternalSender, encoded by hand: a 32-octet

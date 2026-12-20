@@ -44,8 +44,8 @@
 //! | Command | Does | System Chat |
 //! |---|---|---|
 //! | `help` | lists these commands | yes, the ones it takes |
-//! | `allow <nick, user URI or user@domain>` | consents to the user: their invites are joined from the next sync (`Store::allow`) | yes |
-//! | `deny <nick, user URI or user@domain>` | refuses the user: they may no longer fetch the user's KeyPackages to invite them, and their invites are not joined (`Store::deny`) | yes |
+//! | `allow <nick, user URI or user@domain> [<room URI>]` | consents to the user, for that room only when one is named and otherwise at every scope where they have an outstanding request, or for any room when there is none: their invites are joined from the next sync (`Store::allow`, `Store::allow_in_room`) | yes |
+//! | `deny <nick, user URI or user@domain> [<room URI>]` | refuses the user, for that room only when one is named and otherwise at every scope where they have an outstanding request, or for any room when there is none: they may no longer fetch the user's KeyPackages to invite them, and their invites are not joined (`Store::deny`, `Store::deny_in_room`) | yes |
 //! | `invites` | lists the pending invites; on IRC each accepted by JOIN of the channel name it is shown under (§7.13) or of `&invite-<number>` ([`rooms`]) | yes, by number, inviter and room |
 //! | `expire <room> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21; [`rooms`]) | yes |
 //! | `burn <room> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) | yes |
@@ -283,8 +283,8 @@ pub const VERBS: &[&str] = &[
 /// first word is its name, and deeper is that command's continuation.
 pub const HELP: &[&str] = &[
     "mimid service commands:",
-    "  allow <user>  let this user's invites in (joined at the next sync)",
-    "  deny <user>   refuse this user: they can no longer invite you",
+    "  allow <user> [room URI]  let this user's invites in at that room, or at each outstanding request's scope (any room when there is none)",
+    "  deny <user> [room URI]   refuse this user's invites at that room, or at each outstanding request's scope (any room when there is none)",
     "  invites       list pending invites; JOIN of the invite's channel accepts it",
     "  expire #channel [<duration>|off]  show or set how long messages are kept",
     "                here: 90s, 30m, 12h, 7d or 2w; off keeps them",
@@ -725,10 +725,24 @@ pub enum RoomName {
 pub enum Command<'a> {
     /// `help`, or no command at all.
     Help,
-    /// `allow <user>`.
-    Allow(&'a str),
-    /// `deny <user>`.
-    Deny(&'a str),
+    /// `allow <user> [<room URI>]`: that room only, or without one, every
+    /// outstanding request at its own scope, or any room when there is
+    /// none.
+    Allow {
+        /// The user as typed.
+        user: &'a str,
+        /// The room as typed, for a room-scoped grant.
+        room: Option<&'a str>,
+    },
+    /// `deny <user> [<room URI>]`: that room only, or without one, every
+    /// outstanding request at its own scope, or any room when there is
+    /// none.
+    Deny {
+        /// The user as typed.
+        user: &'a str,
+        /// The room as typed, for a room-scoped refusal.
+        room: Option<&'a str>,
+    },
     /// `identity <user>`.
     Identity(&'a str),
     /// `verify <user> ...`, with the words after the user.
@@ -1013,9 +1027,25 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
     let argument = words.next();
     match (command.as_str(), argument) {
         ("help", _) | ("", _) => Command::Help,
-        ("allow", Some(name)) => Command::Allow(name),
-        ("deny", Some(name)) => Command::Deny(name),
-        ("allow" | "deny", None) => Command::Usage(format!("usage: {command} <{user}>")),
+        ("allow", Some(name)) => {
+            let room = words.next();
+            if words.next().is_some() {
+                Command::Usage(format!("usage: allow <{user}> [<room URI>]"))
+            } else {
+                Command::Allow { user: name, room }
+            }
+        }
+        ("deny", Some(name)) => {
+            let room = words.next();
+            if words.next().is_some() {
+                Command::Usage(format!("usage: deny <{user}> [<room URI>]"))
+            } else {
+                Command::Deny { user: name, room }
+            }
+        }
+        ("allow" | "deny", None) => {
+            Command::Usage(format!("usage: {command} <{user}> [<room URI>]"))
+        }
         ("identity", Some(name)) => Command::Identity(name),
         ("identity", None) => Command::Usage(format!("usage: identity <{user}>")),
         ("verify", Some(name)) => Command::Verify(name, words.collect()),
@@ -1743,8 +1773,8 @@ async fn run_inner<'a, C: Caller + Send>(
     command: Command<'a>,
 ) -> Option<Command<'a>> {
     match command {
-        Command::Allow(name) => allow_or_deny(caller, "allow", name).await,
-        Command::Deny(name) => allow_or_deny(caller, "deny", name).await,
+        Command::Allow { user, room } => allow_or_deny(caller, "allow", user, room).await,
+        Command::Deny { user, room } => allow_or_deny(caller, "deny", user, room).await,
         // §7.15's forms, the Person record's DID, and what can be
         // verified of them (the `identity` module).
         Command::Identity(name) => identity::identity_command(caller, name).await,
@@ -2049,26 +2079,33 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
-/// `allow <name>` or `deny <name>` (`command`).
-async fn allow_or_deny<C: Caller + Send>(caller: &mut C, command: &str, name: &str) {
+/// `allow <name> [room URI]` or `deny <name> [room URI]` (`command`).
+async fn allow_or_deny<C: Caller + Send>(
+    caller: &mut C,
+    command: &str,
+    name: &str,
+    room: Option<&str>,
+) {
     let Some(user) = caller.user(name) else {
         return;
     };
     let store = caller.store();
-    let result = if command == "allow" {
-        store.allow(&user).await
-    } else {
-        store.deny(&user).await
+    let result = match (command, room) {
+        ("allow", Some(room)) => store.allow_in_room(&user, room).await,
+        ("allow", None) => store.allow(&user).await,
+        ("deny", Some(room)) => store.deny_in_room(&user, room).await,
+        _ => store.deny(&user).await,
     };
+    let scope = room.map_or_else(String::new, |room| format!(" for {room}"));
     match result {
         Ok(()) if command == "allow" => caller.say(&format!(
-            "allowed {user}: their invites are joined from now on"
+            "allowed {user}{scope}: their invites are joined from now on"
         )),
         Ok(()) => caller.say(&format!(
-            "denied {user}: they may not fetch your keys to invite you, and their invites are not joined"
+            "denied {user}{scope}: they may not fetch your keys to invite you, and their invites are not joined"
         )),
         Err(error) => caller.say(&format!(
-            "{command} {user} failed: {}",
+            "{command} {user}{scope} failed: {}",
             with_causes(&error)
         )),
     }

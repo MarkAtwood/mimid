@@ -801,7 +801,7 @@ async fn the_system_chat_takes_commands_and_never_sends_them() {
     let version = bob.command("VERSION").await;
     assert!(version.starts_with("mimid-agent-jmap-"), "{version}");
     let usage = bob.command("allow").await;
-    assert_eq!(usage, "usage: allow <user URI or name@domain>");
+    assert_eq!(usage, "usage: allow <user URI or name@domain> [<room URI>]");
     let unknown = bob.command("frob").await;
     assert_eq!(unknown, "unknown command \"frob\"; try help");
 

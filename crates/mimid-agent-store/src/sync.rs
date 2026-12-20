@@ -170,15 +170,51 @@ pub use replace::{MAX_ALIASES, MAX_EDIT_HISTORY};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InvitePolicy {
-    /// Join when the Welcome's sender ([`Agent::inviter`]) is a user this
-    /// user has allowed (`Agent::allow`, a granted consent record). The
-    /// default.
+    /// Join when the Welcome's sender ([`Agent::inviter`]) has an
+    /// effective target-side decision that covers the invite's room
+    /// (decision mimid-1wgh.369): the exact room's grant or revoke comes
+    /// first, then the any-room one. A grant allows, a revoke refuses,
+    /// and no decision does not match. A decision for another room does
+    /// not match, and an invite without a room URI is matched only by an
+    /// any-room decision. The default.
     #[default]
     FromAllowed,
     /// Join every invite.
     Any,
     /// Join none; invites stay pending in the agent.
     Never,
+}
+
+/// A target-side decision, as FromAllowed weighs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsentVerdict {
+    Grant,
+    Revoke,
+}
+
+/// One target-side decision: the requester, the room (`None` for any
+/// room), and the decision, with both URIs in RFC 3986 normal form.
+type ScopedConsent = (String, Option<String>, ConsentVerdict);
+
+/// Whether `inviter`'s invite to `room` is allowed by the target-side
+/// decisions in `decisions` (decision mimid-1wgh.369), in the server's
+/// order: the exact room's record first, then the any-room record, with
+/// a grant allowing and a revoke refusing. An invite with no room URI
+/// has only the any-room record to match. The inviter and room are
+/// normalized here too, so a caller can pass what a Welcome named.
+fn from_allowed(decisions: &[ScopedConsent], inviter: &str, room: Option<&str>) -> bool {
+    let inviter = normalized_uri(inviter);
+    let room = room.map(normalized_uri);
+    let exact = room.as_deref().and_then(|room| {
+        decisions
+            .iter()
+            .find(|(user, scope, _)| user == inviter.as_ref() && scope.as_deref() == Some(room))
+    });
+    let any = decisions
+        .iter()
+        .find(|(user, scope, _)| user == inviter.as_ref() && scope.is_none());
+    let effective = if room.is_some() { exact.or(any) } else { any };
+    matches!(effective, Some((_, _, ConsentVerdict::Grant)))
 }
 
 /// What one [`Store::sync`] did.
@@ -678,7 +714,7 @@ impl Store {
         // that read it twice would weigh one invite under the old policy
         // and the next under the new.
         let policy = self.invite_policy();
-        let allowed: Vec<String> = match policy {
+        let decisions: Vec<ScopedConsent> = match policy {
             // The records listed before the sync took the agent; listed
             // here, under it, only if no list has answered yet.
             InvitePolicy::FromAllowed => match self.cached_consents() {
@@ -686,8 +722,22 @@ impl Store {
                 None => self.list_consents().await?,
             }
             .into_iter()
-            .filter(|r| r.target == self.user && r.decision.as_deref() == Some("grant"))
-            .map(|r| r.requester)
+            .filter(|record| normalized_uri(&record.target) == normalized_uri(&self.user))
+            .filter_map(|record| {
+                let verdict = match record.decision.as_deref() {
+                    Some("grant") => ConsentVerdict::Grant,
+                    Some("revoke") => ConsentVerdict::Revoke,
+                    _ => return None,
+                };
+                Some((
+                    normalized_uri(&record.requester).into_owned(),
+                    record
+                        .room
+                        .as_deref()
+                        .map(|room| normalized_uri(room).into_owned()),
+                    verdict,
+                ))
+            })
             .collect(),
             _ => Vec::new(),
         };
@@ -760,7 +810,9 @@ impl Store {
                     InvitePolicy::Any => true,
                     InvitePolicy::Never => false,
                     InvitePolicy::FromAllowed => match &details {
-                        Ok(details) => allowed.contains(&details.inviter),
+                        Ok(details) => {
+                            from_allowed(&decisions, &details.inviter, details.room.as_deref())
+                        }
                         Err(e) => {
                             report.problems.push(format!(
                                 "invite {}: {}",
@@ -2585,6 +2637,102 @@ mod tests {
             store.sync()
         }
         let _ = sync_of;
+    }
+
+    fn consent(user: &str, room: Option<&str>, verdict: ConsentVerdict) -> ScopedConsent {
+        (user.to_owned(), room.map(str::to_owned), verdict)
+    }
+
+    /// FromAllowed uses the server's order: the exact room's decision
+    /// before the any-room one, a grant allowing and a revoke refusing.
+    /// An invite without a room URI has only the any-room decision, and
+    /// a decision for another room does not match (decision
+    /// mimid-1wgh.369).
+    #[test]
+    fn from_allowed_uses_the_exact_room_decision_before_any_room() {
+        let one = "mimi://a.example/r/one";
+        let two = "mimi://a.example/r/two";
+        let decisions = [
+            // An exact revoke beats an any-room grant; the any-room grant
+            // still covers other rooms and an invite with no room.
+            consent("mimi://a.example/u/alice", None, ConsentVerdict::Grant),
+            consent(
+                "mimi://a.example/u/alice",
+                Some(one),
+                ConsentVerdict::Revoke,
+            ),
+            // An exact grant beats an any-room revoke, but only there.
+            consent("mimi://b.example/u/bob", None, ConsentVerdict::Revoke),
+            consent("mimi://b.example/u/bob", Some(one), ConsentVerdict::Grant),
+            // A grant only for another room is not an any-room grant.
+            consent("mimi://c.example/u/carol", Some(one), ConsentVerdict::Grant),
+        ];
+        assert!(!from_allowed(
+            &decisions,
+            "mimi://a.example/u/alice",
+            Some(one)
+        ));
+        assert!(from_allowed(
+            &decisions,
+            "mimi://a.example/u/alice",
+            Some(two)
+        ));
+        assert!(from_allowed(&decisions, "mimi://a.example/u/alice", None));
+        assert!(from_allowed(
+            &decisions,
+            "mimi://b.example/u/bob",
+            Some(one)
+        ));
+        assert!(!from_allowed(
+            &decisions,
+            "mimi://b.example/u/bob",
+            Some(two)
+        ));
+        assert!(!from_allowed(&decisions, "mimi://b.example/u/bob", None));
+        assert!(from_allowed(
+            &decisions,
+            "mimi://c.example/u/carol",
+            Some(one)
+        ));
+        assert!(!from_allowed(
+            &decisions,
+            "mimi://c.example/u/carol",
+            Some(two)
+        ));
+        assert!(!from_allowed(&decisions, "mimi://c.example/u/carol", None));
+        assert!(!from_allowed(
+            &decisions,
+            "mimi://d.example/u/dave",
+            Some(one)
+        ));
+    }
+
+    /// URIs compare in RFC 3986 normal form (decision mimid-1wgh.369).
+    #[test]
+    fn from_allowed_normalizes_user_and_room_uris() {
+        let decisions = [
+            consent("mimi://a.example/u/alice", None, ConsentVerdict::Grant),
+            consent(
+                "mimi://b.example/u/bob",
+                Some("mimi://a.example/r/one"),
+                ConsentVerdict::Grant,
+            ),
+        ];
+        assert!(from_allowed(
+            &decisions,
+            "MIMI://A.EXAMPLE/u/alice",
+            Some("mimi://a.example/r/two")
+        ));
+        assert!(from_allowed(
+            &decisions,
+            "mimi://b.example/u/%62%6F%62",
+            Some("MIMI://A.EXAMPLE/r/%6Fne")
+        ));
+        assert!(!from_allowed(
+            &decisions,
+            "mimi://b.example/u/bob",
+            Some("mimi://a.example/r/two")
+        ));
     }
 
     fn room(key: &str, uri: &str, participants: &[&str]) -> Room {

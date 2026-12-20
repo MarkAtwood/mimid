@@ -25,7 +25,7 @@
 //! | `do changes [--since <n>]` | what has happened since a change number |
 //! | `do consent request <user>` | asks the user for consent to fetch their KeyPackages, which inviting them needs (protocol-07 §5.7 requestConsent) |
 //! | `do consent cancel <user>` | withdraws that request |
-//! | `do consent allow <user>` / `do consent deny <user>` | answers a user who asked this person (Consent/set `grant` or `revoke`) |
+//! | `do consent allow <user>` / `do consent deny <user>` | answers each of the user's outstanding requests at its own scope, or any room when there is none (Consent/set `grant` or `revoke`) |
 //! | `do consents` | the consent records the provider holds for this person |
 //! | `do peers` | what each sender's domain was seen doing, with its franking mode and pin (docs/design/peer-posture.md §5.5) |
 //! | `do peers forget <domain> [<kind>]` | clears that domain's rows of `kind`, or all of them, a pin included |

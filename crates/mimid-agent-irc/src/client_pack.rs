@@ -114,8 +114,8 @@ pub const CATALOGUE: &[Verb] = &[
     verb(
         "allow",
         Class::Common,
-        "allow <user>",
-        "Let this user's invites in, joined at the next sync.",
+        "allow <user> [room URI]",
+        "Let this user's invites in, for the named room or each outstanding request's scope, joined at the next sync.",
     ),
     verb(
         "ban",
@@ -198,8 +198,8 @@ pub const CATALOGUE: &[Verb] = &[
     verb(
         "deny",
         Class::Common,
-        "deny <user>",
-        "Refuse a user's invites at your provider.",
+        "deny <user> [room URI]",
+        "Refuse this user's invites at your provider, for the named room or each outstanding request's scope.",
     ),
     verb(
         "devices",

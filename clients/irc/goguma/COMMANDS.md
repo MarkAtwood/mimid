@@ -9,7 +9,7 @@ Common MIMI service verbs only. Send one as `/quote MIMID <usage>` or
 |---|---|---|
 | `accept` | `accept <user> <scid>` | Accept a new did:webvh identity a contact presents; accepting is not verifying. |
 | `access` | `access <room> [discoverable\|private] [open\|invite] [public]` | Show or change whether a room can be found and joined. |
-| `allow` | `allow <user>` | Let this user's invites in, joined at the next sync. |
+| `allow` | `allow <user> [room URI]` | Let this user's invites in, for the named room or each outstanding request's scope, joined at the next sync. |
 | `ban` | `ban <room> <user> [<expiry>] [<reason>]` | Ban a user with the room's banned role, an optional expiry and a local reason. |
 | `burn` | `burn #channel <text>` | Send text each mimid recipient deletes after reading once. |
 | `catalogue` | `catalogue [<text>]` | List rooms you have met, newest first and numbered. |
@@ -20,7 +20,7 @@ Common MIMI service verbs only. Send one as `/quote MIMID <usage>` or
 | `create` | `create #name [discoverable] [open] [public]` | Host a new room that may be discoverable, open, or both. |
 | `decline` | `decline <invite>` | Turn down a pending invite by leaving as leave or unplug does. |
 | `delete-local` | `delete-local <room>` | Delete a room's messages and record from this agent only. |
-| `deny` | `deny <user>` | Refuse a user's invites at your provider. |
+| `deny` | `deny <user> [room URI]` | Refuse this user's invites at your provider, for the named room or each outstanding request's scope. |
 | `devices` | `devices [<user>]` | List your devices or a contact's, each with its fingerprint. |
 | `did-webvh` | `did-webvh refresh` | Read the configured did:webvh log now and take a newer log. |
 | `edit` | `edit #channel <msgid> <text>` | Replace one of your messages with new text. |

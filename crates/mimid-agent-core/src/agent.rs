@@ -8345,6 +8345,10 @@ impl Agent {
     /// Lets `requester` fetch this user's KeyPackages for any room
     /// (Consent/set `grant`; the server tells the requester's provider).
     ///
+    /// If `requester` has outstanding requests, each is answered at its
+    /// own scope instead (decision mimid-1wgh.369), so accepting a
+    /// room request does not create an any-room grant.
+    ///
     /// # Errors
     ///
     /// The errors of reaching the server, and its refusal.
@@ -8352,13 +8356,35 @@ impl Agent {
         self.decide(requester, "grant").await
     }
 
-    /// Refuses `requester` (Consent/set `revoke`).
+    /// Lets `requester` fetch this user's KeyPackages for `room` only
+    /// (decision mimid-1wgh.369). The record keeps that scope; an
+    /// existing record of the same scope is updated.
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn allow_in_room(&mut self, requester: &str, room: &str) -> Result<(), AgentError> {
+        self.decide_in_room(requester, room, "grant").await
+    }
+
+    /// Refuses `requester` (Consent/set `revoke`), at each scope they
+    /// have an outstanding request, or for any room when there is none.
     ///
     /// # Errors
     ///
     /// The errors of reaching the server, and its refusal.
     pub async fn deny(&mut self, requester: &str) -> Result<(), AgentError> {
         self.decide(requester, "revoke").await
+    }
+
+    /// Refuses `requester` for `room` only (Consent/set `revoke`;
+    /// decision mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn deny_in_room(&mut self, requester: &str, room: &str) -> Result<(), AgentError> {
+        self.decide_in_room(requester, room, "revoke").await
     }
 
     /// Asks `target` for consent to fetch their KeyPackages for any room
@@ -8368,9 +8394,38 @@ impl Agent {
     ///
     /// The errors of reaching the server, and its refusal.
     pub async fn request_consent(&mut self, target: &str) -> Result<(), AgentError> {
-        match Self::consent_id(&self.provider, &self.me, target).await? {
+        self.request_consent_at(target, None).await
+    }
+
+    /// Asks `target` for consent to fetch their KeyPackages for `room`
+    /// only (decision mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn request_consent_in_room(
+        &mut self,
+        target: &str,
+        room: &str,
+    ) -> Result<(), AgentError> {
+        self.request_consent_at(target, Some(room)).await
+    }
+
+    async fn request_consent_at(
+        &mut self,
+        target: &str,
+        room: Option<&str>,
+    ) -> Result<(), AgentError> {
+        match Self::consent_id(&self.provider, &self.me, target, room).await? {
             Some(id) => self.provider.update_consent(&id, Some(true), None).await,
-            None => self.provider.create_consent(&self.me, target, None).await,
+            None => match room {
+                Some(room) => {
+                    self.provider
+                        .create_consent_in_room(&self.me, target, room, None)
+                        .await
+                }
+                None => self.provider.create_consent(&self.me, target, None).await,
+            },
         }
     }
 
@@ -8381,7 +8436,7 @@ impl Agent {
     /// [`AgentError::Invalid`] if there is none, the errors of reaching the
     /// server, and its refusal.
     pub async fn cancel_consent(&mut self, target: &str) -> Result<(), AgentError> {
-        let id = Self::consent_id(&self.provider, &self.me, target)
+        let id = Self::consent_id(&self.provider, &self.me, target, None)
             .await?
             .ok_or_else(|| AgentError::Invalid(format!("no consent request to {target}")))?;
         self.provider.update_consent(&id, Some(false), None).await
@@ -9600,25 +9655,88 @@ impl Agent {
         self.save()
     }
 
-    /// The id of the any-room Consent record from `requester` to `target`.
-    /// It takes the provider client, not `&self`, so the futures of its callers
-    /// stay `Send` (see [`Agent::consents`]).
+    /// The id of the Consent record from `requester` to `target` at
+    /// exactly `room` (`None` for any room), comparing URIs in RFC 3986
+    /// normal form. It takes the provider client, not `&self`, so the
+    /// futures of its callers stay `Send` (see [`Agent::consents`]).
     async fn consent_id(
         provider: &Provider,
         requester: &str,
         target: &str,
+        room: Option<&str>,
     ) -> Result<Option<String>, AgentError> {
+        let requester = normalized_uri(requester);
+        let target = normalized_uri(target);
+        let room = room.map(normalized_uri);
         Ok(provider
             .handle()
             .consents()
             .await?
             .into_iter()
-            .find(|r| r.requester == requester && r.target == target && r.room.is_none())
+            .find(|record| {
+                let same_room = match (record.room.as_deref(), room.as_deref()) {
+                    (None, None) => true,
+                    (Some(record_room), Some(room)) => normalized_uri(record_room) == room,
+                    _ => false,
+                };
+                normalized_uri(&record.requester) == requester.as_ref()
+                    && normalized_uri(&record.target) == target.as_ref()
+                    && same_room
+            })
             .map(|r| r.id))
     }
 
+    /// Answers `requester` at every scope where they have an outstanding
+    /// request; with none, keeps the old any-room behaviour (decision
+    /// mimid-1wgh.369).
     async fn decide(&mut self, requester: &str, decision: &str) -> Result<(), AgentError> {
-        match Self::consent_id(&self.provider, requester, &self.me).await? {
+        let me = normalized_uri(&self.me).into_owned();
+        let requester = normalized_uri(requester).into_owned();
+        let outstanding: Vec<_> = self
+            .provider
+            .handle()
+            .consents()
+            .await?
+            .into_iter()
+            .filter(|record| {
+                record.requested
+                    && normalized_uri(&record.target) == me
+                    && normalized_uri(&record.requester) == requester
+            })
+            .collect();
+        if outstanding.is_empty() {
+            return match Self::consent_id(&self.provider, &requester, &me, None).await? {
+                Some(id) => {
+                    self.provider
+                        .update_consent(&id, None, Some(decision))
+                        .await
+                }
+                None => {
+                    self.provider
+                        .create_consent(&requester, &me, Some(decision))
+                        .await
+                }
+            };
+        }
+        for record in outstanding {
+            self.provider
+                .update_consent(&record.id, None, Some(decision))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Answers `requester` at exactly `room`, creating its record when
+    /// there is none (decision mimid-1wgh.369).
+    async fn decide_in_room(
+        &mut self,
+        requester: &str,
+        room: &str,
+        decision: &str,
+    ) -> Result<(), AgentError> {
+        let me = normalized_uri(&self.me).into_owned();
+        let requester = normalized_uri(requester).into_owned();
+        match Self::consent_id(&self.provider, &requester, &me, Some(room)).await? {
             Some(id) => {
                 self.provider
                     .update_consent(&id, None, Some(decision))
@@ -9626,7 +9744,7 @@ impl Agent {
             }
             None => {
                 self.provider
-                    .create_consent(requester, &self.me, Some(decision))
+                    .create_consent_in_room(&requester, &me, room, Some(decision))
                     .await
             }
         }
@@ -13744,8 +13862,11 @@ mod tests {
             send(&agent.fetch_attachment("r", &part));
             send(&agent.leave("r"));
             send(&agent.allow("u"));
+            send(&agent.allow_in_room("u", "r"));
             send(&agent.deny("u"));
+            send(&agent.deny_in_room("u", "r"));
             send(&agent.request_consent("u"));
+            send(&agent.request_consent_in_room("u", "r"));
             send(&agent.cancel_consent("u"));
         }
         let _ = all;
