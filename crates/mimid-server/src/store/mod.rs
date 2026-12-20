@@ -61,8 +61,8 @@ use crate::config::Domain;
 
 pub use accepted::{ACCEPTED_RETENTION_MS, AcceptedKind};
 pub use accounts::{
-    AccountStoreError, BearerToken, IssuedToken, LAST_USED_GRANULARITY_MS, MAX_TOKEN_NAME_CHARS,
-    MalformedToken, TOKEN_LEN, TokenInfo, TokenOwner, TokenRevocation,
+    AccountStoreError, BearerToken, ConsentMode, IssuedToken, LAST_USED_GRANULARITY_MS,
+    MAX_TOKEN_NAME_CHARS, MalformedToken, TOKEN_LEN, TokenInfo, TokenOwner, TokenRevocation,
 };
 pub use blobs::{
     AssetFile, BLOBS_DIR, Blob, BlobError, BlobId, BlobQuota, DEFAULT_BLOB_LIFETIME_SECS,
@@ -561,7 +561,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40
             ]
         );
 
@@ -1245,6 +1245,76 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(indexes, [("accepted_request_by_time".to_owned(),)]);
+        store.close().await;
+    }
+    /// Migration 0040 adds the per-account consent policy, keeping
+    /// accounts, their profiles and their tokens from 0039; existing
+    /// rows become `explicit` (decision mimid-1wgh.369; bead
+    /// mimid-ln78.1). Oracle: the rows as inserted, and the constraint.
+    #[tokio::test]
+    async fn migration_40_adds_explicit_consent_mode_preserving_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        create_private(&path, WorldAccess::Refuse).unwrap();
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!().run_to(39, &pool).await.unwrap();
+        let user = "mimi://a.example/u/alice";
+        let account_id = "01ARYZ6S41TSV4RRFFQ69G5FAV";
+        let token = BearerToken::parse("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA").unwrap();
+        sqlx::query(
+            "INSERT INTO account (account_id, user_uri, created_at, display_name, attributes) \
+             VALUES (?1, ?2, 1000, 'Alice', '{\"color\":\"blue\"}')",
+        )
+        .bind(account_id)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO token (token_hash, account_id, created_at, token_id, name) \
+             VALUES (?1, ?2, 3000, '0123456789abcdef0123456789abcdef', 'phone')",
+        )
+        .bind(token.hash().as_slice())
+        .bind(account_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = Store::open(&path, &domain("a.example")).await.unwrap();
+        assert_eq!(
+            store.consent_mode(user).await.unwrap(),
+            Some(ConsentMode::Explicit)
+        );
+        assert_eq!(
+            store.profile(user).await.unwrap(),
+            Some((Some("Alice".to_owned()), "{\"color\":\"blue\"}".to_owned()))
+        );
+        assert_eq!(
+            store.accounts_with_consent_modes().await.unwrap(),
+            [(
+                account_id.to_owned(),
+                user.to_owned(),
+                1000,
+                ConsentMode::Explicit
+            )]
+        );
+        let owner = store.account_for_token(&token).await.unwrap().unwrap();
+        assert_eq!(
+            (owner.account_id.as_str(), owner.user_uri.as_str()),
+            (account_id, user)
+        );
+        let refused = sqlx::query("UPDATE account SET consent_mode = 'allow' WHERE user_uri = ?")
+            .bind(user)
+            .execute(&store.pool)
+            .await;
+        assert!(refused.is_err(), "the CHECK rejects an unknown mode");
         store.close().await;
     }
 }

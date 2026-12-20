@@ -75,12 +75,23 @@
 //!   `404` (`no-such-room`) if the room is not hosted here, a closed one
 //!   included.
 //! - `GET /local/v1/users`: every account, as `{"users": [{"user",
-//!   "accountId", "createdAt"}, ...]}` ordered by user URI, `createdAt` in
-//!   milliseconds (bead mimid-1wgh.47.3).
+//!   "accountId", "createdAt", "consentMode"}, ...]}` ordered by user
+//!   URI, `createdAt` in milliseconds (bead mimid-1wgh.47.3). The
+//!   consent policy is `"explicit"` or `"implicit"` (decision
+//!   mimid-1wgh.369).
 //! - `POST /local/v1/users`: `{"user": "mimi://<domain>/u/<id>"}` creates
 //!   that local user's account; `201` with `{"user", "accountId"}`,
 //!   `400` for a URI that is not a user of this provider, `409` if the user
-//!   has an account.
+//!   has an account. A new account's consent mode is `explicit`.
+//! - `GET /local/v1/users/{user}/consent-policy`: the user's consent
+//!   policy, as `{"user", "consentMode"}`; `404` (`no-such-user`) if the
+//!   user has no account (decision mimid-1wgh.369).
+//! - `POST /local/v1/users/{user}/consent-policy`: `{"consentMode":
+//!   "explicit"|"implicit"}` changes it and answers the same shape;
+//!   `400` (`invalid-consent-mode`) for any other mode, `404` if the
+//!   user has no account. A successful change is logged as
+//!   `local_consent_policy_changed` with user and mode; there is no
+//!   audit table (bead mimid-ln78.1).
 //! - `POST /local/v1/users/{user}/tokens`: issues a new bearer token
 //!   for the user (URI percent-encoded as one path segment), with an
 //!   optional body `{"name"}` (or `null`) naming it (1 to
@@ -152,8 +163,9 @@
 //!   null for any room (bead mimid-1wgh.47.4). Read-only: consent is
 //!   written by the protocol endpoints.
 //!
-//! Account creation, token issuance and revocation log at INFO with the
-//! user or account and the token's id. The caller is not identified beyond reaching the loopback
+//! Account creation, token issuance and revocation, and consent policy
+//! changes log at INFO with the user or account and the token's id or
+//! mode. The caller is not identified beyond reaching the loopback
 //! listener (and, if set, holding `local_token`), so no peer address is
 //! logged: it would always be a loopback address.
 //!
@@ -187,7 +199,7 @@ use sha2::{Digest, Sha256};
 
 use crate::http::{problem, problem_with};
 use crate::hub::{Hub, HubError, RoomSummary};
-use crate::store::{AccountStoreError, ConsentDecision, Store, TokenRevocation};
+use crate::store::{AccountStoreError, ConsentDecision, ConsentMode, Store, TokenRevocation};
 
 /// The fewest characters a `local_token` may have. INVENTED, NOT FROM
 /// SPEC: 32 characters of a random token are enough that guessing is not a
@@ -288,6 +300,10 @@ pub fn router_with_signer(
         .route(
             "/local/v1/users/{user}/tokens",
             post(issue_token).get(list_tokens),
+        )
+        .route(
+            "/local/v1/users/{user}/consent-policy",
+            get(consent_policy).post(set_consent_policy),
         )
         .route("/local/v1/tokens/{id}/revoke", post(revoke_token))
         .route("/local/v1/consent", get(list_consent))
@@ -927,19 +943,68 @@ fn store_failure(what: &'static str, error: &(dyn std::error::Error + 'static)) 
 }
 
 async fn list_users(State(store): State<Store>) -> Response {
-    match store.accounts().await {
+    match store.accounts_with_consent_modes().await {
         Ok(accounts) => Json(serde_json::json!({
             "users": accounts
                 .iter()
-                .map(|(account_id, user, created_at)| serde_json::json!({
+                .map(|(account_id, user, created_at, mode)| serde_json::json!({
                     "user": user,
                     "accountId": account_id,
                     "createdAt": created_at,
+                    "consentMode": mode.as_str(),
                 }))
                 .collect::<Vec<_>>()
         }))
         .into_response(),
         Err(error) => store_failure("list accounts", &error),
+    }
+}
+
+/// The body of `POST /local/v1/users/{user}/consent-policy`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetConsentPolicy {
+    /// `"explicit"` or `"implicit"`; anything else is a bad request
+    /// rather than a mode the store might guess at.
+    consent_mode: String,
+}
+
+/// The `{"user", "consentMode"}` answer of the consent-policy routes.
+fn consent_policy_json(user: &str, mode: ConsentMode) -> serde_json::Value {
+    serde_json::json!({ "user": user, "consentMode": mode.as_str() })
+}
+
+/// `GET /local/v1/users/{user}/consent-policy`.
+async fn consent_policy(State(store): State<Store>, Path(user): Path<String>) -> Response {
+    match store.consent_mode(&user).await {
+        Ok(Some(mode)) => Json(consent_policy_json(&user, mode)).into_response(),
+        Ok(None) => problem(StatusCode::NOT_FOUND, "no-such-user"),
+        Err(error) => store_failure("read a user's consent policy", &error),
+    }
+}
+
+/// `POST /local/v1/users/{user}/consent-policy`.
+async fn set_consent_policy(
+    State(store): State<Store>,
+    Path(user): Path<String>,
+    body: Json<SetConsentPolicy>,
+) -> Response {
+    let Json(SetConsentPolicy { consent_mode }) = body;
+    let Some(mode) = ConsentMode::parse(&consent_mode) else {
+        return problem(StatusCode::BAD_REQUEST, "invalid-consent-mode");
+    };
+    match store.set_consent_mode(&user, mode).await {
+        Ok(true) => {
+            tracing::info!(
+                name: "local_consent_policy_changed",
+                user,
+                mode = mode.as_str(),
+                "a user's consent policy changed through the local control listener"
+            );
+            Json(consent_policy_json(&user, mode)).into_response()
+        }
+        Ok(false) => problem(StatusCode::NOT_FOUND, "no-such-user"),
+        Err(error) => store_failure("set a user's consent policy", &error),
     }
 }
 

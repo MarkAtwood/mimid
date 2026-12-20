@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use crate::wire::{
-    AddUserRequest, AttributeRequest, DangerSqlRequest, ForgetPeerRequest, IssueTokenRequest,
-    Method, RemoveUserRequest, Request, RequestBody, ResponseKind, SetAttributeRequest,
-    SetNameRequest, is_key_material_table,
+    AddUserRequest, AttributeRequest, ConsentMode, ConsentPolicyRequest, DangerSqlRequest,
+    ForgetPeerRequest, IssueTokenRequest, Method, RemoveUserRequest, Request, RequestBody,
+    ResponseKind, SetAttributeRequest, SetNameRequest, is_key_material_table,
 };
 
 /// The path prefix every local control route has.
@@ -51,6 +51,13 @@ pub enum Command {
     RevokeToken(String),
     /// `consent`.
     Consent,
+    /// `consent-policy <user> [explicit|implicit]`.
+    ConsentPolicy {
+        /// The user.
+        user: String,
+        /// The mode to set, or none to show the current one.
+        mode: Option<ConsentMode>,
+    },
     /// `provider-key`.
     ProviderKey,
     /// `provider-key --private`.
@@ -146,6 +153,14 @@ impl Command {
             [c, user] if c == "tokens" => Ok(Self::Tokens(user.clone())),
             [c, id] if c == "revoke-token" => Ok(Self::RevokeToken(id.clone())),
             [c] if c == "consent" => Ok(Self::Consent),
+            [c, user] if c == "consent-policy" => Ok(Self::ConsentPolicy {
+                user: user.clone(),
+                mode: None,
+            }),
+            [c, user, mode] if c == "consent-policy" => Ok(Self::ConsentPolicy {
+                user: user.clone(),
+                mode: Some(ConsentMode::parse(mode).ok_or(crate::AdminError::Usage)?),
+            }),
             [c] if c == "provider-key" => Ok(Self::ProviderKey),
             [c, f] if c == "provider-key" && f == "--private" => Ok(Self::ProviderKeyPrivate),
             [c, t] if c == "dump" && t == "tables" => Ok(Self::DumpTables),
@@ -217,6 +232,7 @@ impl Command {
             Self::Tokens(_) => "tokens",
             Self::RevokeToken(_) => "revoke-token",
             Self::Consent => "consent",
+            Self::ConsentPolicy { .. } => "consent-policy",
             Self::ProviderKey => "provider-key",
             Self::ProviderKeyPrivate => "provider-key --private",
             Self::DumpTables => "dump tables",
@@ -272,6 +288,7 @@ impl Command {
             Self::Tokens(_) => ResponseKind::Tokens,
             Self::RevokeToken(_) => ResponseKind::RevokeToken,
             Self::Consent => ResponseKind::Consent,
+            Self::ConsentPolicy { .. } => ResponseKind::ConsentPolicy,
             Self::ProviderKey => ResponseKind::ProviderKey,
             Self::ProviderKeyPrivate => ResponseKind::PrivateProviderKey,
             Self::DumpTables => ResponseKind::DumpTables,
@@ -346,6 +363,21 @@ impl Command {
                 None,
             ),
             Self::Consent => (Method::Get, prefixed("/consent".to_owned()), None),
+            Self::ConsentPolicy { user, mode: None } => (
+                Method::Get,
+                prefixed(format!("/users/{}/consent-policy", segment(user))),
+                None,
+            ),
+            Self::ConsentPolicy {
+                user,
+                mode: Some(mode),
+            } => (
+                Method::Post,
+                prefixed(format!("/users/{}/consent-policy", segment(user))),
+                Some(RequestBody::ConsentPolicy(ConsentPolicyRequest {
+                    consent_mode: *mode,
+                })),
+            ),
             Self::ProviderKey => (Method::Get, prefixed("/provider-key".to_owned()), None),
             Self::ProviderKeyPrivate => (
                 Method::Get,

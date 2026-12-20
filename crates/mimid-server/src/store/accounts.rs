@@ -44,6 +44,49 @@ pub const LAST_USED_GRANULARITY_MS: u64 = 60_000;
 /// The length of a token id: 16 random bytes in lowercase hex.
 const TOKEN_ID_LEN: usize = 32;
 
+/// A local account's keyMaterial consent policy (decision
+/// mimid-1wgh.369; bead mimid-ln78.1). INVENTED, NOT FROM SPEC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConsentMode {
+    /// KeyPackages are handed out only after the target's consent.
+    /// The default for new accounts and for the rows migration 0040
+    /// gave an explicit policy.
+    #[default]
+    Explicit,
+    /// Today's pre-0040 behaviour: allowed unless a matching revoke
+    /// exists.
+    Implicit,
+}
+
+impl ConsentMode {
+    /// The value stored in `account.consent_mode` and used on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Implicit => "implicit",
+        }
+    }
+
+    /// Parses a stored or operator-supplied mode; anything else is
+    /// `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "explicit" => Some(Self::Explicit),
+            "implicit" => Some(Self::Implicit),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ConsentMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A bearer token: 32 bytes from the OS CSPRNG, presented as unpadded
 /// base64url (RFC 4648 §5).
 ///
@@ -411,6 +454,72 @@ impl Store {
             .collect()
     }
 
+    /// Every account, as (account id, user URI, created at in ms,
+    /// consent mode), ordered by user URI: what the operator's
+    /// user-list route answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails,
+    /// [`StoreError::OutOfRange`] for a stored time below zero, and
+    /// [`StoreError::Corrupt`] for a stored mode the schema's CHECK
+    /// should have prevented.
+    pub async fn accounts_with_consent_modes(
+        &self,
+    ) -> Result<Vec<(String, String, u64, ConsentMode)>, StoreError> {
+        let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
+            "SELECT account_id, user_uri, created_at, consent_mode FROM account ORDER BY user_uri",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        rows.into_iter()
+            .map(|(id, user, created, mode)| {
+                Ok((
+                    id,
+                    user,
+                    super::from_sql_int(created)?,
+                    stored_consent_mode(&mode)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// The consent policy of `user_uri`, or `None` where there is no
+    /// account.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails and
+    /// [`StoreError::Corrupt`] for a stored mode the schema's CHECK
+    /// should have prevented; it never falls back to implicit.
+    pub async fn consent_mode(&self, user_uri: &str) -> Result<Option<ConsentMode>, StoreError> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT consent_mode FROM account WHERE user_uri = ?")
+                .bind(user_uri)
+                .fetch_optional(&self.reader)
+                .await?;
+        row.map(|(mode,)| stored_consent_mode(&mode)).transpose()
+    }
+
+    /// Sets `user_uri`'s consent policy. Returns false where there is no
+    /// such account.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails.
+    pub async fn set_consent_mode(
+        &self,
+        user_uri: &str,
+        mode: ConsentMode,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query("UPDATE account SET consent_mode = ?1 WHERE user_uri = ?2")
+            .bind(mode.as_str())
+            .bind(user_uri)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// The account id of `user_uri`, if it has one.
     ///
     /// # Errors
@@ -479,6 +588,13 @@ impl Store {
         })
         .transpose()
     }
+}
+
+/// A stored `account.consent_mode` value. The column's CHECK admits
+/// only the two spellings; anything else is corruption (decision
+/// mimid-1wgh.369).
+fn stored_consent_mode(text: &str) -> Result<ConsentMode, StoreError> {
+    ConsentMode::parse(text).ok_or(StoreError::Corrupt("unknown account consent mode"))
 }
 
 /// A `token` row as listed: id, name, created, last used, revoked.
@@ -578,6 +694,101 @@ mod tests {
                 0x1b, 0xd7, 0x10, 0xdd,
             ]
         );
+    }
+
+    #[test]
+    fn consent_mode_parses_only_the_two_stored_modes() {
+        assert_eq!(ConsentMode::parse("explicit"), Some(ConsentMode::Explicit));
+        assert_eq!(ConsentMode::parse("implicit"), Some(ConsentMode::Implicit));
+        for other in ["", "Explicit", "implicit ", "allow", "deny"] {
+            assert_eq!(ConsentMode::parse(other), None, "{other:?}");
+        }
+        assert_eq!(ConsentMode::Explicit.as_str(), "explicit");
+        assert_eq!(ConsentMode::Implicit.as_str(), "implicit");
+        assert_eq!(ConsentMode::default(), ConsentMode::Explicit);
+    }
+
+    #[tokio::test]
+    async fn consent_mode_is_read_set_and_absent_with_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir).await;
+        let provider = domain("a.example");
+        store.create_account(&provider, ALICE, 1).await.unwrap();
+        assert_eq!(
+            store.consent_mode(ALICE).await.unwrap(),
+            Some(ConsentMode::Explicit)
+        );
+        assert_eq!(
+            store.accounts_with_consent_modes().await.unwrap(),
+            [(
+                store.account_of_user(ALICE).await.unwrap().unwrap(),
+                ALICE.to_owned(),
+                1,
+                ConsentMode::Explicit
+            )]
+        );
+        assert!(
+            store
+                .set_consent_mode(ALICE, ConsentMode::Implicit)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.consent_mode(ALICE).await.unwrap(),
+            Some(ConsentMode::Implicit)
+        );
+        assert_eq!(
+            store.accounts_with_consent_modes().await.unwrap()[0].3,
+            ConsentMode::Implicit
+        );
+        assert!(
+            !store
+                .set_consent_mode("mimi://a.example/u/nobody", ConsentMode::Implicit)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .consent_mode("mimi://a.example/u/nobody")
+                .await
+                .unwrap(),
+            None
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_stored_consent_mode_the_schema_forbids_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir).await;
+        store
+            .create_account(&domain("a.example"), ALICE, 1)
+            .await
+            .unwrap();
+        // The CHECK refuses this in ordinary SQL. Bypass it to make the
+        // damaged row the store must not read as implicit.
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE account SET consent_mode = 'allow' WHERE user_uri = ?")
+            .bind(ALICE)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.consent_mode(ALICE).await,
+            Err(StoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            store.accounts_with_consent_modes().await,
+            Err(StoreError::Corrupt(_))
+        ));
+        store.close().await;
     }
 
     #[tokio::test]

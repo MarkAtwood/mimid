@@ -34,6 +34,7 @@
 //!   `drop-proposals <roomId>` for the room's pending proposals;
 //! - `users`, `add-user <userUri>`, `token <userUri> [name]`,
 //!   `tokens <userUri>`, `revoke-token <id>`, and `consent`;
+//! - `consent-policy <userUri> [explicit|implicit]`;
 //! - `provider-key [--private]`;
 //! - `dump tables` and `dump <table> [--to <file>]`;
 //! - `danger sql <statement>`;
@@ -93,17 +94,17 @@ pub use handler::{
 pub use wire::{
     AddUserRequest, AddUserResponse, AdminResponse, AdmissionLimits, AdmissionPeersResponse,
     Answer, AttributeRequest, Base64Url, CloseRoomResponse, ConsentDecision, ConsentEntry,
-    ConsentResponse, DangerSqlRequest, DangerSqlResponse, DeleteUserResponse,
-    DropProposalsResponse, DumpTableResponse, DumpTablesResponse, FanoutSeqKept, FollowerLog,
-    FollowerView, FollowersResponse, ForgetPeerRequest, ForgetPeerResponse, FrankingMode, HubLog,
-    HubSenderResponse, IssueTokenRequest, KEY_MATERIAL_TABLES, LeftUserRows, Method, Opaque,
-    OutboxDestination, OutboxLimits, OutboxResponse, PeerAdmission, PeerObservation,
-    PeerPostureResponse, PeerRow, PrivateProviderKeyResponse, ProviderKeyResponse, RemoveResponse,
-    RemoveUserRequest, RemovedUserRows, Request, RequestBody, ResponseKind, RetentionResponse,
-    RevokeTokenResponse, RoomDestination, RoomEvent, RoomMember, RoomParticipant, RoomRole,
-    RoomRun, RoomSummary, RoomView, RoomsResponse, SetAttributeRequest, SetNameRequest, SourceView,
-    TableInfo, TokenInfo, TokenResponse, TokensResponse, UserAccount, UserResponse, UsersResponse,
-    is_key_material_table,
+    ConsentMode, ConsentPolicyRequest, ConsentPolicyResponse, ConsentResponse, DangerSqlRequest,
+    DangerSqlResponse, DeleteUserResponse, DropProposalsResponse, DumpTableResponse,
+    DumpTablesResponse, FanoutSeqKept, FollowerLog, FollowerView, FollowersResponse,
+    ForgetPeerRequest, ForgetPeerResponse, FrankingMode, HubLog, HubSenderResponse,
+    IssueTokenRequest, KEY_MATERIAL_TABLES, LeftUserRows, Method, Opaque, OutboxDestination,
+    OutboxLimits, OutboxResponse, PeerAdmission, PeerObservation, PeerPostureResponse, PeerRow,
+    PrivateProviderKeyResponse, ProviderKeyResponse, RemoveResponse, RemoveUserRequest,
+    RemovedUserRows, Request, RequestBody, ResponseKind, RetentionResponse, RevokeTokenResponse,
+    RoomDestination, RoomEvent, RoomMember, RoomParticipant, RoomRole, RoomRun, RoomSummary,
+    RoomView, RoomsResponse, SetAttributeRequest, SetNameRequest, SourceView, TableInfo, TokenInfo,
+    TokenResponse, TokensResponse, UserAccount, UserResponse, UsersResponse, is_key_material_table,
 };
 
 use std::net::SocketAddr;
@@ -142,7 +143,7 @@ impl std::fmt::Debug for AdminToken {
 pub enum AdminError {
     /// The command line is not a known command with its argument.
     #[error(
-        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | close-room <roomId> | drop-proposals <roomId> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | peers | peers forget <domain> [<kind>] | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
+        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | close-room <roomId> | drop-proposals <roomId> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | consent-policy <userUri> [explicit|implicit] | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | peers | peers forget <domain> [<kind>] | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
     )]
     Usage,
     /// The answer could not be written to the file asked for, or the

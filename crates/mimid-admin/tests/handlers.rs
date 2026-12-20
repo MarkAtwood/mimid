@@ -179,6 +179,14 @@ fn commands_classify_their_output_before_running() {
             to: None,
         },
         Command::DumpTables,
+        Command::ConsentPolicy {
+            user: "mimi://a.example/u/alice".to_owned(),
+            mode: None,
+        },
+        Command::ConsentPolicy {
+            user: "mimi://a.example/u/alice".to_owned(),
+            mode: Some(mimid_admin::ConsentMode::Implicit),
+        },
     ];
     for command in secret {
         assert!(command.output_is_secret(), "{}", command.name());
@@ -262,6 +270,10 @@ fn ordinary_answers_are_public() {
         ),
         (ResponseKind::Peers, r#"{"peers":[]}"#),
         (ResponseKind::ForgetPeer, r#"{"removed":3}"#),
+        (
+            ResponseKind::ConsentPolicy,
+            r#"{"consentMode":"implicit","user":"mimi://a.example/u/alice"}"#,
+        ),
     ];
     for (kind, body) in cases {
         let answer = Answer::decode(kind, body.as_bytes()).unwrap();

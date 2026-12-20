@@ -99,6 +99,8 @@ async fn the_admin_commands_build_requests_whose_answers_decode() {
         &["set-name", alice, "Alice"][..],
         &["set-attr", alice, "color", "blue"][..],
         &["tokens", alice][..],
+        &["consent-policy", alice][..],
+        &["consent-policy", alice, "implicit"][..],
     ] {
         let (status, body) = command(&app, words).await;
         assert_eq!(status, StatusCode::OK, "{words:?}: {body:?}");

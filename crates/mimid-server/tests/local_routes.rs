@@ -637,6 +637,170 @@ async fn accounts_and_tokens_are_issued_for_local_users() {
     );
 }
 
+/// A local account's consent policy defaults to explicit, is readable
+/// and settable through the operator route, appears in the user list,
+/// and a successful change is logged (decision mimid-1wgh.369; bead
+/// mimid-ln78.1).
+#[tokio::test]
+async fn a_local_users_consent_policy_is_read_and_set() {
+    let logs = capture_logs();
+    let (_dir, _hub, app) = fixture().await;
+    let alice = std::str::from_utf8(ALICE).unwrap();
+    let encoded = alice.replace(':', "%3A").replace('/', "%2F");
+    let policy = format!("/local/v1/users/{encoded}/consent-policy");
+    let json = |method: &str, path: &str, body: Option<serde_json::Value>| {
+        let mut request = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        request
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap()
+    };
+    let (status, _) = call(
+        &app,
+        json(
+            "POST",
+            "/local/v1/users",
+            Some(serde_json::json!({"user": alice})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // A new account is explicit.
+    let (status, body) = call(&app, json("GET", &policy, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"user": alice, "consentMode": "explicit"})
+    );
+    // Set, and read back through both the policy route and the list.
+    let (status, body) = call(
+        &app,
+        json(
+            "POST",
+            &policy,
+            Some(serde_json::json!({"consentMode": "implicit"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"user": alice, "consentMode": "implicit"})
+    );
+    let (_, body) = call(&app, json("GET", &policy, None)).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["consentMode"],
+        "implicit"
+    );
+    let (_, body) = call(&app, json("GET", "/local/v1/users", None)).await;
+    let users: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(users["users"][0]["consentMode"], "implicit");
+
+    // An unknown mode is a bad request and changes nothing.
+    let (status, body) = call(
+        &app,
+        json(
+            "POST",
+            &policy,
+            Some(serde_json::json!({"consentMode": "allow"})),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, problem_kind(&body)),
+        (StatusCode::BAD_REQUEST, "invalid-consent-mode".to_owned())
+    );
+    let (_, body) = call(&app, json("GET", &policy, None)).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["consentMode"],
+        "implicit"
+    );
+
+    // Missing accounts are 404 on both methods.
+    let missing = "/local/v1/users/mimi%3A%2F%2Fa.example%2Fu%2Fnobody/consent-policy";
+    assert_eq!(
+        call(&app, json("GET", missing, None)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            json(
+                "POST",
+                missing,
+                Some(serde_json::json!({"consentMode": "explicit"}))
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // The successful change is one event with user and mode.
+    let text = logs.contents();
+    assert!(
+        text.contains("a user's consent policy changed through the local control listener"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mode=implicit") || text.contains("mode=\"implicit\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("user=mimi://a.example/u/alice")
+            || text.contains("user=\"mimi://a.example/u/alice\""),
+        "{text}"
+    );
+}
+
+/// An account's bearer token (the credential an agent uses) is not the
+/// local operator credential: it cannot name another user on the
+/// operator route (bead mimid-ln78.1).
+#[tokio::test]
+async fn an_agent_credential_cannot_read_or_set_another_users_consent_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
+    let local_secret = "x".repeat(mimid_server::local::MIN_LOCAL_TOKEN_LEN);
+    let app = router(
+        Arc::new(hub),
+        store.clone(),
+        Some(mimid_server::local::LocalToken::try_from(local_secret.clone()).unwrap()),
+    );
+    let provider = common::domain();
+    let alice = std::str::from_utf8(ALICE).unwrap();
+    let bob = "mimi://a.example/u/bob";
+    let bob_id = store.create_account(&provider, bob, 1).await.unwrap();
+    let agent_token = store.issue_token(&bob_id, 2).await.unwrap();
+    let encoded = alice.replace(':', "%3A").replace('/', "%2F");
+    let policy = format!("/local/v1/users/{encoded}/consent-policy");
+    let call_with = |method: &str, token: &str, body: Option<serde_json::Value>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(&policy)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        request
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap()
+    };
+    let token = agent_token.expose_secret();
+    for (method, body) in [
+        ("GET", None),
+        ("POST", Some(serde_json::json!({"consentMode": "implicit"}))),
+    ] {
+        let (status, _) = call(&app, call_with(method, &token, body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
+    }
+    // The local operator credential does reach the route.
+    let (status, _) = call(&app, call_with("GET", &local_secret, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the route itself runs");
+}
+
 /// Bead mimid-v9co: a token is issued with a name, listed with its id,
 /// name and times (never the token), and revoked by id; a repeated
 /// revocation says so, an unknown id is 404, and a bad name or body is

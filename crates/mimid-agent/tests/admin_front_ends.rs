@@ -187,6 +187,9 @@ async fn a_non_operator_is_refused_on_both_front_ends() {
         "MIMID admin rooms",
         "PRIVMSG *mimid :admin users",
         "SQUERY *mimid :admin hub-sender",
+        // The operator command names a user; a non-operator may not
+        // select another account through it.
+        "PRIVMSG *mimid :admin consent-policy mimi://a.example/u/alice implicit",
     ] {
         bob_irc.send(line).await;
         let answer = service_lines(&bob_irc.sync().await);

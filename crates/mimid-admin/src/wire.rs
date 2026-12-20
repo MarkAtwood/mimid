@@ -60,6 +60,9 @@ pub enum ResponseKind {
     RevokeToken,
     /// `GET /consent`.
     Consent,
+    /// `GET /users/{user}/consent-policy` and
+    /// `POST /users/{user}/consent-policy`.
+    ConsentPolicy,
     /// `GET /provider-key`.
     ProviderKey,
     /// `GET /provider-key/private`.
@@ -170,6 +173,8 @@ pub enum RequestBody {
     RemoveUser(RemoveUserRequest),
     /// `add-user`.
     AddUser(AddUserRequest),
+    /// `consent-policy <user> explicit|implicit`.
+    ConsentPolicy(ConsentPolicyRequest),
     /// `token`, when it has a name.
     IssueToken(IssueTokenRequest),
     /// `set-name`.
@@ -202,6 +207,7 @@ impl Serialize for RequestBody {
         match self {
             Self::RemoveUser(body) => body.serialize(serializer),
             Self::AddUser(body) => body.serialize(serializer),
+            Self::ConsentPolicy(body) => body.serialize(serializer),
             Self::IssueToken(body) => body.serialize(serializer),
             Self::SetName(body) => body.serialize(serializer),
             Self::SetAttribute(body) => body.serialize(serializer),
@@ -397,6 +403,8 @@ pub enum Answer {
     RevokeToken(RevokeTokenResponse),
     /// `consent`.
     Consent(ConsentResponse),
+    /// `consent-policy`.
+    ConsentPolicy(ConsentPolicyResponse),
     /// `provider-key`.
     ProviderKey(ProviderKeyResponse),
     /// `provider-key --private`.
@@ -451,6 +459,7 @@ impl Answer {
             ResponseKind::Tokens => serde_json::from_slice(body).map(Self::Tokens),
             ResponseKind::RevokeToken => serde_json::from_slice(body).map(Self::RevokeToken),
             ResponseKind::Consent => serde_json::from_slice(body).map(Self::Consent),
+            ResponseKind::ConsentPolicy => serde_json::from_slice(body).map(Self::ConsentPolicy),
             ResponseKind::ProviderKey => serde_json::from_slice(body).map(Self::ProviderKey),
             ResponseKind::PrivateProviderKey => {
                 serde_json::from_slice(body).map(Self::PrivateProviderKey)
@@ -502,6 +511,7 @@ impl Answer {
             Self::Tokens(_) => "Tokens",
             Self::RevokeToken(_) => "RevokeToken",
             Self::Consent(_) => "Consent",
+            Self::ConsentPolicy(_) => "ConsentPolicy",
             Self::ProviderKey(_) => "ProviderKey",
             Self::PrivateProviderKey(_) => "PrivateProviderKey",
             Self::DumpTables(_) => "DumpTables",
@@ -643,6 +653,57 @@ pub struct DropProposalsResponse {
     pub dropped: u64,
 }
 
+/// A local account's keyMaterial consent policy (decision
+/// mimid-1wgh.369). INVENTED, NOT FROM SPEC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "lowercase")]
+pub enum ConsentMode {
+    /// KeyPackages are handed out only after the target's consent.
+    Explicit,
+    /// Allowed unless a matching revoke exists.
+    Implicit,
+}
+
+impl ConsentMode {
+    /// The mode's wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Implicit => "implicit",
+        }
+    }
+
+    /// Parses `explicit` or `implicit`; anything else is `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "explicit" => Some(Self::Explicit),
+            "implicit" => Some(Self::Implicit),
+            _ => None,
+        }
+    }
+}
+
+/// The body of `POST /local/v1/users/{user}/consent-policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConsentPolicyRequest {
+    /// The policy to set.
+    pub consent_mode: ConsentMode,
+}
+
+/// The answer of `GET` and `POST /local/v1/users/{user}/consent-policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConsentPolicyResponse {
+    /// The user's URI.
+    pub user: String,
+    /// The account's consent policy.
+    pub consent_mode: ConsentMode,
+}
+
 /// One account from `GET /local/v1/users`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -653,6 +714,9 @@ pub struct UserAccount {
     pub account_id: String,
     /// When it was created, in milliseconds.
     pub created_at: u64,
+    /// The account's keyMaterial consent policy (decision
+    /// mimid-1wgh.369).
+    pub consent_mode: ConsentMode,
 }
 
 /// `GET /local/v1/users`.

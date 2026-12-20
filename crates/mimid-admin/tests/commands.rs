@@ -134,6 +134,36 @@ fn every_command_parses_and_builds_its_request() {
             None,
         ),
         (
+            vec!["consent-policy", user],
+            Command::ConsentPolicy {
+                user: user.to_owned(),
+                mode: None,
+            },
+            Method::Get,
+            format!("/local/v1/users/{encoded_user}/consent-policy"),
+            None,
+        ),
+        (
+            vec!["consent-policy", user, "explicit"],
+            Command::ConsentPolicy {
+                user: user.to_owned(),
+                mode: Some(mimid_admin::ConsentMode::Explicit),
+            },
+            Method::Post,
+            format!("/local/v1/users/{encoded_user}/consent-policy"),
+            Some(r#"{"consentMode":"explicit"}"#.to_owned()),
+        ),
+        (
+            vec!["consent-policy", user, "implicit"],
+            Command::ConsentPolicy {
+                user: user.to_owned(),
+                mode: Some(mimid_admin::ConsentMode::Implicit),
+            },
+            Method::Post,
+            format!("/local/v1/users/{encoded_user}/consent-policy"),
+            Some(r#"{"consentMode":"implicit"}"#.to_owned()),
+        ),
+        (
             vec!["provider-key"],
             Command::ProviderKey,
             Method::Get,
@@ -331,6 +361,9 @@ fn bad_command_lines_are_usage_errors() {
         &["revoke-token"][..],
         &["revoke-token", "a", "b"][..],
         &["consent", "extra"][..],
+        &["consent-policy"][..],
+        &["consent-policy", "u", "maybe"][..],
+        &["consent-policy", "u", "implicit", "extra"][..],
         &["provider-key", "private"][..],
         &["provider-key", "--public"][..],
         &["provider-key", "--private", "extra"][..],

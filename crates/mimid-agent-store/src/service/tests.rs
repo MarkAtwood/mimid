@@ -1461,6 +1461,13 @@ fn the_shared_admin_commands_parse_after_admin() {
         parse("admin views peers", &IRC),
         Command::Admin(Admin::Views(ViewKind::Peers))
     );
+    assert_eq!(
+        parse("admin consent-policy mimi://a.example/u/bob implicit", &IRC),
+        Command::Admin(Admin::ConsentPolicy {
+            user: "mimi://a.example/u/bob".to_owned(),
+            mode: Some(mimid_admin::ConsentMode::Implicit),
+        })
+    );
     // The full CLI surface is reachable, so no shared command is
     // silently left out of a front end.
     for command in [
@@ -1477,6 +1484,8 @@ fn the_shared_admin_commands_parse_after_admin() {
         "admin tokens mimi://a.example/u/bob",
         "admin revoke-token 0123",
         "admin consent",
+        "admin consent-policy mimi://a.example/u/bob",
+        "admin consent-policy mimi://a.example/u/bob implicit",
         "admin provider-key",
         "admin provider-key --private",
         "admin dump tables",
@@ -1529,6 +1538,7 @@ fn the_shared_admin_commands_parse_after_admin() {
         "admin provider-key",
         "admin dump account",
         "admin tokens mimi://a.example/u/bob",
+        "admin consent-policy mimi://a.example/u/bob",
     ] {
         let Command::Admin(command) = parse(public, &IRC) else {
             panic!("{public} did not parse as admin");

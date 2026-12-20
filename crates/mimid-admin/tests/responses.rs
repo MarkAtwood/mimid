@@ -33,7 +33,7 @@ fn answers() -> Vec<(&'static str, ResponseKind, &'static str)> {
         (
             "Users",
             ResponseKind::Users,
-            r#"{"users":[{"accountId":"01ARYZ6S41041061050R6G8X7","createdAt":1,"user":"mimi://a.example/u/alice"}]}"#,
+            r#"{"users":[{"accountId":"01ARYZ6S41041061050R6G8X7","consentMode":"explicit","createdAt":1,"user":"mimi://a.example/u/alice"}]}"#,
         ),
         (
             "AddUser",
@@ -126,6 +126,11 @@ fn answers() -> Vec<(&'static str, ResponseKind, &'static str)> {
             r#"{"peers":[{"franking":"learn","observations":[{"class":"wrong","count":1,"firstSeen":1,"kind":"unfranked","lastSeen":1}],"peer":"b.example","pinned":false}]}"#,
         ),
         ("ForgetPeer", ResponseKind::ForgetPeer, r#"{"removed":3}"#),
+        (
+            "ConsentPolicy",
+            ResponseKind::ConsentPolicy,
+            r#"{"consentMode":"implicit","user":"mimi://a.example/u/alice"}"#,
+        ),
     ]
 }
 
@@ -177,6 +182,18 @@ fn response_decoding_rejects_wrong_types_and_duplicate_fields() {
     assert!(Answer::decode(
         ResponseKind::Consent,
         br#"{"consent":[{"decision":"maybe","from":"b.example","receivedAt":10,"requester":"r","room":null,"target":"t"}]}"#
+    )
+    .is_err());
+    assert!(
+        Answer::decode(
+            ResponseKind::ConsentPolicy,
+            br#"{"consentMode":"allow","user":"mimi://a.example/u/alice"}"#
+        )
+        .is_err()
+    );
+    assert!(Answer::decode(
+        ResponseKind::ConsentPolicy,
+        br#"{"consentMode":"implicit","consentMode":"explicit","user":"mimi://a.example/u/alice"}"#
     )
     .is_err());
 }
