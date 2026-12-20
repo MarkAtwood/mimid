@@ -897,6 +897,26 @@ impl SenderTrust {
     }
 }
 
+/// What one other member has acknowledged of a message the user sent
+/// (draft-atwood-jmap-chat-mimi-00 §Message Status): the member is the
+/// key in [`Message::delivery_receipts`], the [`Person`] key that is
+/// their ChatContact id. Times are milliseconds since the UNIX epoch,
+/// when the report arrived here (the report carries none).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeliveryReceipt {
+    /// When a client of the member received the message, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<u64>,
+    /// When the member read it, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
+    /// Why it was read, as the member's client reported; JMAP's
+    /// `readDisposition`, `"displayed"` for a MIMI read report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_disposition: Option<String>,
+}
+
 /// A message in a room: received, sent by the user, or a notice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1019,17 +1039,31 @@ pub struct Message {
     /// When it is to be deleted, as its sender asked ([`crate::expiry`]).
     #[serde(default, skip_serializing_if = "MessageExpiry::is_none")]
     pub expiry: MessageExpiry,
-    /// When the user first read it, in milliseconds: kept only for a
-    /// received message whose [`MessageExpiry`] counts from the read
-    /// ([`crate::Store::mark_read`]). On this device, or with
+    /// When the user first read it, in milliseconds: kept for every
+    /// received message ([`crate::Store::mark_read`]), not only one whose
+    /// [`MessageExpiry`] counts from the read. On this device, or with
     /// `[self_room] share_reads` on another of the user's, at the time it
-    /// was read there ([`crate::expiry`]).
+    /// was read there ([`crate::expiry`]), or when another of the user's
+    /// clients' MIMI read report arrived here (decision
+    /// mimid-1wgh.11.11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at: Option<u64>,
+    /// Why the user read it (draft-atwood-jmap-chat-00 §Message
+    /// `readDisposition`): `"displayed"` unless a JMAP client supplied
+    /// another value beside `readAt`, or an own client's MIMI read
+    /// report set it. Absent until `read_at` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_disposition: Option<String>,
     /// Whether the hub has it, for a message this device sent
     /// ([`Delivery`]); [`Delivery::Delivered`] for every other.
     #[serde(default, skip_serializing_if = "Delivery::is_delivered")]
     pub delivery: Delivery,
+    /// What other members have acknowledged of a message the user sent
+    /// (draft-atwood-jmap-chat-mimi-00 §Message Status), keyed by the
+    /// reporter's [`Person`] key, which is their ChatContact id. Empty
+    /// for a received message and until someone reports.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delivery_receipts: BTreeMap<Key, DeliveryReceipt>,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,
@@ -1358,6 +1392,24 @@ pub struct SystemChat {
     /// Front-end extensions of its contact.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub contact_ext: Ext,
+}
+
+/// A read receipt waiting for [`crate::Store::sync`] to send it
+/// (decision mimid-1wgh.11.11.4): the room's URI, the message's MIMI
+/// ID, the status value to report and a random salt for the report
+/// message. Persisted as the `pendingReceipts` meta row, so a receipt
+/// read before a restart is still sent after it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingReceipt {
+    /// The room URI.
+    pub room: String,
+    /// The MIMI message ID of the message the status is about.
+    pub message: Octets<32>,
+    /// The status to report: 2 (read) in this milestone.
+    pub status: u8,
+    /// The random salt the report message is to carry.
+    pub salt: Octets<16>,
 }
 
 /// How far the user has read in a room.

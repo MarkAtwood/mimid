@@ -674,7 +674,9 @@ pub(crate) fn agent_notice(
         withheld: None,
         expiry: Default::default(),
         read_at: None,
+        read_disposition: None,
         delivery: Delivery::Delivered,
+        delivery_receipts: BTreeMap::new(),
         ext: BTreeMap::new(),
     }
 }

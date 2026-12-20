@@ -593,6 +593,14 @@ impl Store {
             }
         }
         report.fetched = agent.messages_fetched().saturating_sub(fetched_before);
+        // Read receipts queued by this round's reads, and by front ends
+        // since the last sync, go now: one silent status message per
+        // room (decision mimid-1wgh.11.11.4). The removal is saved
+        // after the send, so an accepted report's queue does not come
+        // back at the next sync.
+        if self.send_pending_receipts(&mut agent, &mut report).await {
+            self.save().await.map_err(SyncError::Save)?;
+        }
         // Retries fetch without the agent's lock (plan C1); the sync lock
         // stays held, so no other sync's round runs meanwhile.
         drop(agent);
@@ -1460,7 +1468,9 @@ impl Store {
             withheld: None,
             expiry: Default::default(),
             read_at: None,
+            read_disposition: None,
             delivery: Delivery::Delivered,
+            delivery_receipts: BTreeMap::new(),
             ext: BTreeMap::new(),
         });
         changes.push(Change::MessageAdded(key));
@@ -1885,6 +1895,13 @@ impl Store {
             );
             return;
         }
+        // A MIMI status report is not content to show: it is applied to
+        // the messages it names, and no Message record is made for it
+        // (draft-mahy-mimi-message-status-02 §3; decision
+        // mimid-1wgh.11.11.4).
+        if self.take_status_report(&received, sent_here, report, changes) {
+            return;
+        }
         // Bead mimid-2vcw, option B: a new message (not an edit, a
         // retraction or a reaction) in a one-to-one room hidden here,
         // newer than every message it held, brings the room back at once,
@@ -2013,11 +2030,11 @@ impl Store {
         // (docs/design/self-room.md §2.4; decision mimid-1wgh.225). A
         // burn-on-read message is not stored, so no front end shows it; a
         // delivery of it again is under the same mark.
-        let read_on_arrival = (!sent_here
-            && received.sender != self.user
-            && expiry.counts_from_read())
-        .then(|| self.read_mark_covers(&received.room, received.accepted_at, &received.message_id))
-        .flatten();
+        let read_on_arrival = (!sent_here && received.sender != self.user)
+            .then(|| {
+                self.read_mark_covers(&received.room, received.accepted_at, &received.message_id)
+            })
+            .flatten();
         if read_on_arrival.is_some() && expiry.burn_on_read {
             report.skipped.push(format!(
                 "{}: a burn-on-read message read on another device",
@@ -2149,7 +2166,9 @@ impl Store {
             withheld,
             expiry,
             read_at: read_on_arrival,
+            read_disposition: read_on_arrival.map(|_| "displayed".to_owned()),
             delivery: Delivery::Delivered,
+            delivery_receipts: BTreeMap::new(),
             ext: BTreeMap::new(),
         });
         changes.push(Change::MessageAdded(key.clone()));

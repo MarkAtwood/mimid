@@ -795,7 +795,11 @@ impl Session {
         let mut failed = None;
         for key in std::mem::take(&mut self.delivered) {
             match self.shared.store.mark_read(&key, at).await {
-                Ok(marked) => changed |= marked,
+                // A read sets the Message's read state even when it has
+                // no read rule (decision mimid-1wgh.11.11.4), so save it
+                // for every read, not only one `mark_read` reports as an
+                // expiry change.
+                Ok(_) => changed = true,
                 Err(error) => failed = Some(error),
             }
         }

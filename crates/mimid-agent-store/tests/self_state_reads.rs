@@ -2,12 +2,15 @@
 //! §7.2, §10; bead mimid-7n7n.23.9), with two of alice's devices and bob
 //! on one in-process mimid server, each a store synced by hand:
 //!
-//! - by default (`[self_room] share_reads` off) a read sends nothing
-//!   and a device applies no read, so a burn-on-read message read on one
-//!   device stays on the other (decision mimid-1wgh.226);
-//! - a read op another device sends is ignored by a device with it off;
+//! - by default (`[self_room] share_reads` off) no self-state read op is
+//!   sent or applied (decision mimid-1wgh.226), though a MIMI read
+//!   report still crosses devices and burns a burn-on-read message
+//!   (decision mimid-1wgh.11.11.4);
+//! - a self-state read op another device sends is ignored by a device
+//!   with it off;
 //! - with it on in both, a burn-on-read message read on A is deleted on B
-//!   (decision mimid-1wgh.225);
+//!   (decision mimid-1wgh.225), and a plain message under the shared
+//!   mark is read on B;
 //! - reads wait until `READ_SYNC_DELAY` after the last one and go as one
 //!   message (decision mimid-1wgh.235), but no longer than
 //!   `READ_SYNC_MAX_DELAY` after the first, a time a restart keeps
@@ -359,11 +362,12 @@ fn read_key(uri: &str) -> Key {
 }
 
 /// §10, decision mimid-1wgh.226: with `share_reads` off on both devices
-/// (the default), a read on A queues and sends nothing, B applies no
-/// read, and bob's burn-on-read message read on A stays on B. Blocks and
-/// names still go.
+/// (the default), a read on A queues no self-state read op, and B
+/// applies none. The MIMI read report is a separate cross-device signal
+/// (decision mimid-1wgh.11.11.4): B still receives it, so a burn-on-read
+/// message read on A burns on B. Blocks and names still go.
 #[tokio::test]
-async fn by_default_nothing_read_is_sent_or_applied() {
+async fn by_default_no_self_state_read_is_sent_or_applied() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let bob = bob(&server, dir.path()).await;
@@ -388,17 +392,21 @@ async fn by_default_nothing_read_is_sent_or_applied() {
         before + 1,
         "the contact alone went"
     );
-    let on_b = key_of(&b, "view once").expect("still on B");
-    assert_eq!(b.state().messages[&on_b].read_at, None, "unread on B");
+    assert_eq!(
+        key_of(&b, "view once"),
+        None,
+        "the MIMI read report burned it on B"
+    );
     assert!(b.self_state().get(&read_key(&talk)).is_none());
     assert!(a.self_state().get(&read_key(&talk)).is_none());
 }
 
 /// Decision mimid-1wgh.226: a device with `share_reads` off ignores the
-/// read op another device sends: neither merged nor applied, and a later
-/// arrival under it is not read either.
+/// self-state read op another device sends: neither merged nor applied.
+/// The MIMI read report is separate (decision mimid-1wgh.11.11.4), so
+/// the burn-on-read message it names still burns on this device.
 #[tokio::test]
-async fn a_device_with_reads_off_ignores_a_read_op() {
+async fn a_device_with_reads_off_ignores_a_self_state_read_op() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let bob = bob(&server, dir.path()).await;
@@ -415,8 +423,11 @@ async fn a_device_with_reads_off_ignores_a_read_op() {
     .await;
     a_then_b_takes_carol(&server, &a, &b).await;
     assert!(b.self_state().get(&read_key(&talk)).is_none(), "not merged");
-    let on_b = key_of(&b, "view once").expect("not burned on B");
-    assert_eq!(b.state().messages[&on_b].read_at, None, "not applied");
+    assert_eq!(
+        key_of(&b, "view once"),
+        None,
+        "the MIMI read report burned it on B"
+    );
 }
 
 /// §10, decision mimid-1wgh.225: with reads shared on both devices, a
@@ -766,4 +777,68 @@ async fn one_room_and_ten_rooms_read_are_the_same_size_on_the_wire() {
     assert!(sizes[0] > mimid_agent_core::self_room::SELF_STATE_PAD_BUCKET);
     // A note room's message is not padded: its text is a few octets.
     assert!(note[0] < sizes[0] - 1_000, "{note:?} against {sizes:?}");
+}
+
+/// A plain message is read state too (decision mimid-1wgh.11.11.4): a
+/// message that arrives under a shared read mark gets `read_at` and a
+/// `read_disposition`, and no MIMI read report is queued for it, since
+/// the device that read it already sent one.
+#[tokio::test]
+async fn a_plain_message_under_a_shared_read_mark_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = bob(&server, dir.path()).await;
+    let (a, self_room_uri) = first_device(&server, dir.path(), true, Duration::ZERO).await;
+    let talk = talk(&server, &a, &bob).await;
+    let b = second_device(&server, dir.path(), &self_room_uri, &talk, true).await;
+
+    // A read mark covering every later message of the room, as one
+    // merged from another device (decision mimid-1wgh.225).
+    let _ = b.apply_self_state(
+        Version {
+            accepted_at: 1,
+            message_id: mimi_content::MessageId([1; 32]),
+        },
+        &[Op::Read(Read {
+            room: talk.clone(),
+            accepted_at: u64::MAX,
+            message_id: mimi_content::MessageId([0xff; 32]),
+            read_at: 123,
+        })],
+    );
+
+    let room = bob.state().room_of_uri(&talk).cloned().unwrap();
+    // B's join moved the room on: bob reads it before he can send there
+    // (protocol-07 §5.4, epochTooOld).
+    bob.sync().await.unwrap();
+    let mut watch = server.changes.watch(&bob);
+    watch
+        .until("bob to send", async || {
+            bob.sync().await.unwrap();
+            match bob
+                .send_with(bob.new_key(), &room, "plain", &[], MessageExpiry::default())
+                .await
+            {
+                Ok(_) => common::Outcome::Ready(()),
+                Err(mimid_agent_store::ActionError::Agent(
+                    mimid_agent_core::AgentError::Refused { reason, .. },
+                )) if reason == "epochTooOld" => common::Outcome::Waiting,
+                Err(error) => common::Outcome::Refuted(error.to_string()),
+            }
+        })
+        .await;
+    bob.save().await.unwrap();
+    settle(
+        &server,
+        "B stores the plain message read",
+        &[&b],
+        async || key_of(&b, "plain").is_some_and(|key| b.state().messages[&key].read_at.is_some()),
+    )
+    .await;
+    let key = key_of(&b, "plain").unwrap();
+    let state = b.state();
+    let message = &state.messages[&key];
+    assert_eq!(message.read_at, Some(123));
+    assert_eq!(message.read_disposition.as_deref(), Some("displayed"));
+    assert!(state.pending_receipts.is_empty(), "no duplicate receipt");
 }

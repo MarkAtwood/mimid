@@ -1,0 +1,28 @@
+# PROVENANCE: message status report fixtures
+#
+# draft-02-example.cbor
+#   Source:    draft-mahy-mimi-message-status-02.txt, Section 5, "Message
+#              Status Format Example", Figure 2's CBOR pretty-printed
+#              hexadecimal (the four example message IDs come from
+#              draft-ietf-mimi-content-10 §5, unchanged in -09).
+#   Spec file: /home/mark/PROJECT/IETF/specs/draft-mahy-mimi-message-status-02.txt
+#   Spec SHA-256: addc765e07a9d91681821181d272d9c66a4cce4a547b7b6691aed27371fd9280
+#   Generator: generate.py in this directory, which writes the bytes
+#              above by hand with byte-by-byte comments; run
+#              `python3 generate.py` here.
+#   Generated: 2026-12-20
+#   License:   the draft's IETF Trust Legal Provisions; the bytes are a
+#              protocol example, not an implementation's output.
+#
+# receipt.cbor (the Phoenix receipt used by tests/status.rs)
+#   Source:    tests/fixtures/phoenix/receipt.cbor, a complete
+#              mimiContent message made by Phoenix R&D's independent
+#              mimi-content implementation. Its own PROVENANCE is
+#              tests/fixtures/phoenix/PROVENANCE (source repository,
+#              revisions, generator, SHA-256). The status report is the
+#              content of its SinglePart, media type
+#              application/mimi-message-status.
+#
+# SHA-256
+c1e8b84f999d48b8ab54cb68ee0023ee677125d431dd571d7412f102bee5a9ea  draft-02-example.cbor
+180ca13540089302a4175144a9389065918d132e218a26693a68ea8d8487aa3b  generate.py  mimid-1wgh.11.11

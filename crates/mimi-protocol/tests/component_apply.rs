@@ -16,7 +16,9 @@ use mimi_protocol::components::{
     ComponentError, ParticipantChange, ParticipantListCommit, apply_commit_op, apply_updates,
 };
 use mimi_protocol::{ParticipantListData, ParticipantListUpdate, UserRolePair, UserindexRolePair};
-use mimi_room_policy::component_id::{BASE_ROOM_POLICY, PREAUTH_LIST, ROLES_LIST};
+use mimi_room_policy::component_id::{
+    BASE_ROOM_POLICY, PREAUTH_LIST, ROLES_LIST, STATUS_NOTIFICATION_POLICY,
+};
 
 fn list(entries: &[(&str, u32)]) -> ParticipantListData {
     ParticipantListData {
@@ -577,6 +579,32 @@ fn policy_components_are_replaced_by_last_update() {
         apply_updates(BASE_ROOM_POLICY, Some(BASE), &[BASE]),
         Ok(BASE.to_vec())
     );
+    // room-policy-04 §6.1: StatusNotificationPolicy is two Optionality
+    // bytes (decision mimid-1wgh.11.11.5).
+    const STATUS_OPTIONAL_FORBIDDEN: &[u8] = &[
+        0x00, // delivery_notifications: optional(0)
+        0x02, // read_receipts: forbidden(2)
+    ];
+    const STATUS_REQUIRED_OPTIONAL: &[u8] = &[
+        0x01, // delivery_notifications: required(1)
+        0x00, // read_receipts: optional(0)
+    ];
+    assert_eq!(
+        apply_updates(
+            STATUS_NOTIFICATION_POLICY,
+            Some(STATUS_OPTIONAL_FORBIDDEN),
+            &[STATUS_REQUIRED_OPTIONAL, STATUS_OPTIONAL_FORBIDDEN]
+        ),
+        Ok(STATUS_OPTIONAL_FORBIDDEN.to_vec())
+    );
+    assert_eq!(
+        apply_updates(
+            STATUS_NOTIFICATION_POLICY,
+            None,
+            &[STATUS_REQUIRED_OPTIONAL]
+        ),
+        Ok(STATUS_REQUIRED_OPTIONAL.to_vec())
+    );
 }
 
 #[test]
@@ -622,6 +650,16 @@ fn apply_updates_needs_policy_component_and_updates() {
     assert_eq!(
         apply_updates(ROLES_LIST, None, &[]),
         Err(ComponentError::NoUpdates)
+    );
+    // 0x0029 is join_link_policy's suggested value, still unhandled
+    // (decision mimid-1wgh.11.11.5 narrows 6.53 for 0x0028 only).
+    assert_eq!(
+        apply_updates(0x0029, None, &[&[0x00, 0x00]]),
+        Err(ComponentError::NotPolicyComponent(0x0029))
+    );
+    assert_eq!(
+        apply_commit_op(0x0029, None, ComponentOp::Update(&[&[0x00, 0x00]])),
+        Err(ComponentError::UnknownComponent(0x0029))
     );
 }
 

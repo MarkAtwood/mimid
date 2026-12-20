@@ -258,7 +258,7 @@ impl<'a> Reader<'a> {
 
     /// Takes the next `len` octets, failing before copying anything if the
     /// input is shorter.
-    fn take(&mut self, len: u64) -> DecodeResult<&'a [u8]> {
+    pub(crate) fn take(&mut self, len: u64) -> DecodeResult<&'a [u8]> {
         let end = usize::try_from(len)
             .ok()
             .and_then(|len| self.pos.checked_add(len))
@@ -321,7 +321,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads a byte string of exactly `N` octets (`bstr .size N`).
-    fn fixed_bytes<const N: usize>(&mut self, field: &'static str) -> DecodeResult<[u8; N]> {
+    pub(crate) fn fixed_bytes<const N: usize>(
+        &mut self,
+        field: &'static str,
+    ) -> DecodeResult<[u8; N]> {
         let len = self.head(MAJOR_BYTES, field)?;
         if len != N as u64 {
             return Err(DecodeError::WrongLength {
@@ -348,7 +351,7 @@ impl<'a> Reader<'a> {
         self.head(MAJOR_MAP, field)
     }
 
-    fn array_of_len(&mut self, expected: u64, field: &'static str) -> DecodeResult<()> {
+    pub(crate) fn array_of_len(&mut self, expected: u64, field: &'static str) -> DecodeResult<()> {
         let found = self.array(field)?;
         if found != expected {
             return Err(DecodeError::WrongLength {

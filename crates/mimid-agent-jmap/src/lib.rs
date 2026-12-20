@@ -358,9 +358,18 @@
 //!   for its limits.
 //! - Received messages with neither text nor attachments, and edits and
 //!   retractions of messages not stored here, are not stored;
-//!   [`SyncReport::skipped`] lists them. Message
-//!   status reports (§Message Status) are neither sent nor read, and typing
-//!   is not sent.
+//!   [`SyncReport::skipped`] lists them. Typing is not sent. MIMI message
+//!   status reports (draft-mahy-mimi-message-status-02; §Message Status)
+//!   are read: another member's reports fill a sent Message's
+//!   `deliveryReceipts`, and another of the owner's clients sets the
+//!   owner's `readAt`. A read of a received Message (`Message/set`
+//!   `readAt` or a `ReadPosition` at or past it) sends a read report,
+//!   unless the Chat's `receiptSharing` is false or the room's
+//!   `status_notification_policy` forbids read receipts; the account-level
+//!   `PresenceStatus.receiptSharing` preference is not implemented, so
+//!   absent the Chat override it is the JMAP default true (decision
+//!   mimid-1wgh.11.11.4). A malformed status report is a sync problem
+//!   and is not stored as a Message.
 //! - A client-settable property this front end does not implement is
 //!   refused with `invalidProperties` rather than stored and given back
 //!   (the crate's `writable` module; bead mimid-1wgh.156): a Chat's `description` and

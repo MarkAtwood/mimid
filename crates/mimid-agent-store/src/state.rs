@@ -12,8 +12,8 @@ use crate::content::BodyType;
 use crate::convert::MessageRef;
 use crate::queued::QueuedChange;
 use crate::record::{
-    Ban, Client, Deletion, Ext, Invite, Key, Message, Octets, Person, Reaction, ReadPosition,
-    Revision, Room, RoomStatus, Sender, SystemChat, Tombstone,
+    Ban, Client, Deletion, Ext, Invite, Key, Message, Octets, PendingReceipt, Person, Reaction,
+    ReadPosition, Revision, Room, RoomStatus, Sender, SystemChat, Tombstone,
 };
 use crate::retry::PendingAttachment;
 use crate::sync::MAX_EDIT_HISTORY;
@@ -58,6 +58,11 @@ pub struct State {
     pub read_positions: BTreeMap<Key, ReadPosition>,
     /// Received attachments waiting for another fetch ([`crate::retry`]).
     pub pending_attachments: Vec<PendingAttachment>,
+    /// Read receipts waiting for [`crate::Store::sync`] to send them, oldest
+    /// first ([`crate::receipts`]; decision mimid-1wgh.11.11.4). Kept in
+    /// the `pendingReceipts` meta row, bounded by
+    /// [`crate::receipts::MAX_PENDING_RECEIPTS`].
+    pub pending_receipts: Vec<PendingReceipt>,
     /// The next message sequence number.
     pub next_seq: u64,
     /// What was deleted here: the versions of messages deleted since the
@@ -931,7 +936,9 @@ mod tests {
             withheld: None,
             expiry: Default::default(),
             read_at: None,
+            read_disposition: None,
             delivery: Default::default(),
+            delivery_receipts: BTreeMap::new(),
             ext: Ext::new(),
         }
     }

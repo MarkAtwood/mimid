@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use mimi_content::{
-    Disposition, Expiration, ExtensionKey, Extensions, ExternalPart, MessageId, MimiContent,
-    NestedPart, Part, PartSemantics, RawValue,
+    Disposition, Expiration, ExtensionKey, Extensions, ExternalPart, MessageId, MessageStatusError,
+    MessageStatusReport, MimiContent, NestedPart, Part, PartSemantics, RawValue,
+    is_message_status_content_type,
 };
 use mimi_mls::label::LabelSigner;
 use mimi_mls::member::{
@@ -34,10 +35,10 @@ use mimi_protocol::{
     UnverifiedAbusiveMessages, UpdateRequest, UpdateResult, UserRolePair, UserindexRolePair,
     Utf8String, franking_tag,
 };
-use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
+use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST, STATUS_NOTIFICATION_POLICY};
 use mimi_room_policy::{
     BANNED_ROLE_INDEX, BaseRoomPolicy, Bool, Capability, NO_ROLE_INDEX, Role, RoleData,
-    SingleSourceRoleChangeTargets, Uri,
+    SingleSourceRoleChangeTargets, StatusNotificationPolicy, Uri,
 };
 use mimid_telemetry::refusals::Refusal;
 
@@ -391,6 +392,12 @@ pub struct HostOptions {
     /// Not with `open`, `direct`, `self_room` or `call` (decision
     /// mimid-1wgh.320).
     pub open_join: bool,
+    /// The room's `status_notification_policy` component
+    /// (room-policy-04 §6.1), when it has one: whether members send
+    /// delivery notifications and read receipts. `None` leaves the
+    /// component out; a receiver then treats both as optional
+    /// (decision mimid-1wgh.11.11.4).
+    pub status_notifications: Option<StatusNotificationPolicy>,
 }
 
 impl HostOptions {
@@ -408,6 +415,7 @@ impl HostOptions {
             self_room: false,
             discoverable: false,
             open_join: false,
+            status_notifications: None,
         }
     }
 
@@ -631,6 +639,28 @@ impl ReceivedMessage {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The message status report this message carries
+    /// (draft-mahy-mimi-message-status-02 §3), if its body is one
+    /// SinglePart whose media type essence is
+    /// [`mimi_content::MESSAGE_STATUS_CONTENT_TYPE`].
+    ///
+    /// `Some(Err(_))` means the part is a status report whose content is
+    /// malformed: it is a problem, not a message to store. `None` means
+    /// it is an ordinary message.
+    pub fn status_report(&self) -> Option<Result<MessageStatusReport, MessageStatusError>> {
+        let Part::Single {
+            content_type,
+            content,
+        } = &self.content.nested_part.part
+        else {
+            return None;
+        };
+        if !is_message_status_content_type(content_type) {
+            return None;
+        }
+        Some(MessageStatusReport::decode(content))
     }
 
     /// The message's attachments as [`ReceivedMessage::attachments`] sees
@@ -3978,6 +4008,21 @@ impl Agent {
             components.push((CALL_ROOM, Vec::new()));
             if let Some((_, list)) = components.iter_mut().find(|(id, _)| *id == APP_COMPONENTS) {
                 *list = add_component_id(list, CALL_ROOM)?;
+            }
+        }
+        // An open room has no base_room_policy to list the component in
+        // (room-policy-04 §5), so it carries no status_notification_policy.
+        if let Some(policy) = &options.status_notifications
+            && !options.open
+        {
+            let data = encode(policy)?;
+            let at = components
+                .iter()
+                .position(|(id, _)| *id > STATUS_NOTIFICATION_POLICY)
+                .unwrap_or(components.len());
+            components.insert(at, (STATUS_NOTIFICATION_POLICY, data));
+            if let Some((_, list)) = components.iter_mut().find(|(id, _)| *id == APP_COMPONENTS) {
+                *list = add_component_id(list, STATUS_NOTIFICATION_POLICY)?;
             }
         }
         if options.metadata {
@@ -7715,6 +7760,19 @@ impl Agent {
             .and_then(|data| RoleData::tls_deserialize_exact(data).ok())
             .map(|roles| crate::lookup::open_join_targets(&roles))
             .unwrap_or_default())
+    }
+
+    /// The room's `status_notification_policy` (room-policy-04 §6.1),
+    /// or `None` when the room has no such component or it does not
+    /// decode. A receiver treats `None` as optional for both delivery
+    /// notifications and read receipts (decision mimid-1wgh.11.11.4).
+    /// A room the agent does not know also reads as no policy.
+    #[must_use]
+    pub fn status_notification_policy(&self, room: &str) -> Option<StatusNotificationPolicy> {
+        self.member(room)
+            .ok()?
+            .component(STATUS_NOTIFICATION_POLICY)
+            .and_then(|data| StatusNotificationPolicy::tls_deserialize_exact(data).ok())
     }
 
     /// The first of an active room's `room_descriptions` (protocol-07
@@ -12797,6 +12855,17 @@ fn base_policy(options: &HostOptions) -> Result<BaseRoomPolicy, AgentError> {
             Uri::new(parent)
                 .map_err(|_| AgentError::Invalid(format!("{parent} is not a room URI")))?,
         ];
+    }
+    // room-policy-04 §5: a status_notification_policy component is
+    // listed among the room's other policy components, sorted and
+    // unique (decision mimid-1wgh.11.11.5).
+    if options.status_notifications.is_some()
+        && !base
+            .policy_component_ids
+            .contains(&STATUS_NOTIFICATION_POLICY)
+    {
+        base.policy_component_ids.push(STATUS_NOTIFICATION_POLICY);
+        base.policy_component_ids.sort_unstable();
     }
     Ok(base)
 }

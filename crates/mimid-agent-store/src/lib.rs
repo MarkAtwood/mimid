@@ -139,6 +139,7 @@ pub mod push;
 pub mod push_crypto;
 pub mod queued;
 pub mod reachability;
+pub mod receipts;
 pub mod record;
 pub mod remove;
 pub mod report;

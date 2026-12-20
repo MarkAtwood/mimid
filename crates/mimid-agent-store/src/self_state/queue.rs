@@ -601,7 +601,9 @@ mod tests {
             withheld: None,
             expiry: Default::default(),
             read_at: None,
+            read_disposition: None,
             delivery: Default::default(),
+            delivery_receipts: BTreeMap::new(),
             ext: BTreeMap::new(),
         }
     }

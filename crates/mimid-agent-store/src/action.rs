@@ -2001,7 +2001,9 @@ impl Store {
             withheld: None,
             expiry,
             read_at: None,
+            read_disposition: None,
             delivery: sent.delivery,
+            delivery_receipts: BTreeMap::new(),
             ext: BTreeMap::new(),
         };
         state.insert_message(message.clone());
@@ -2100,7 +2102,9 @@ impl Store {
             withheld: None,
             expiry,
             read_at: None,
+            read_disposition: None,
             delivery: sent.delivery,
+            delivery_receipts: BTreeMap::new(),
             ext: BTreeMap::new(),
         };
         state.insert_message(message.clone());
@@ -2841,7 +2845,8 @@ impl Store {
         position.at = at;
         let position = position.clone();
         // Every message up to the one read is read, for the read rules
-        // (docs/design/agent-frontends.md §7.22).
+        // (docs/design/agent-frontends.md §7.22) and for MIMI read
+        // receipts (decision mimid-1wgh.11.11.4).
         let read: Vec<Key> = position
             .message
             .as_ref()
@@ -2852,7 +2857,8 @@ impl Store {
                     .messages
                     .values()
                     .filter(|m| m.room == position.room && (m.accepted_at, m.seq) <= upto)
-                    .filter(|m| m.expiry.counts_from_read() && m.read_at.is_none())
+                    .filter(|m| m.read_at.is_none())
+                    .filter(|m| matches!(&m.sender, Sender::User(u) if *u != self.user))
                     .map(|m| m.key.clone())
                     .collect()
             })

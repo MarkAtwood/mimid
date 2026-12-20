@@ -22,7 +22,9 @@ use mimi_protocol::{
     IdentifierUri, ParticipantListData, ParticipantListUpdate, RichDescription, RoomMetaData,
     UserRolePair, UserindexRolePair, Utf8String,
 };
-use mimi_room_policy::component_id::{BASE_ROOM_POLICY, PREAUTH_LIST, ROLES_LIST};
+use mimi_room_policy::component_id::{
+    BASE_ROOM_POLICY, PREAUTH_LIST, ROLES_LIST, STATUS_NOTIFICATION_POLICY,
+};
 use mimi_room_policy::{
     BaseRoomPolicy, Capability as C, Denied as R, MembershipAction as A, PolicyError, PreAuthData,
     PreAuthRoleEntry, RoleData,
@@ -752,6 +754,54 @@ fn policy_update_returns_new_data() {
     );
     let new_data = outcome.map(|outcome| outcome.new_data);
     assert_eq!(new_data, Ok(BTreeMap::from([(ROLES_LIST, roles)])));
+}
+
+#[test]
+fn status_notification_policy_updates_are_decoded_without_a_capability() {
+    // room-policy-04 §6.1 defines no capability for this component
+    // (decision mimid-1wgh.11.11.5), so an ordinary member may update
+    // it, but the two Optionality bytes must decode.
+    const OPTIONAL_OPTIONAL: &[u8] = &[
+        0x00, // delivery_notifications: optional(0)
+        0x00, // read_receipts: optional(0)
+    ];
+    let state = standard(a1());
+    let kind = app_data(STATUS_NOTIFICATION_POLICY, OPTIONAL_OPTIONAL.to_vec());
+    assert_eq!(
+        authorize_proposal(&state, &kind, &member(L_BOB)),
+        Ok(()),
+        "no §8.6 capability is required"
+    );
+    assert_eq!(
+        authorize_pending(&state, &[], &[by_ref(L_BOB, kind.clone())]),
+        Ok(())
+    );
+
+    let malformed = app_data(STATUS_NOTIFICATION_POLICY, vec![0x00]);
+    let decode_error = Err(Denied::Component(ComponentError::Decode {
+        component_id: STATUS_NOTIFICATION_POLICY,
+        source: mimi_protocol::tls_codec::Error::EndOfStream,
+    }));
+    assert_eq!(
+        authorize_proposal(&state, &malformed, &member(L_BOB)),
+        decode_error
+    );
+    assert_eq!(
+        authorize_pending(&state, &[], &[by_ref(L_BOB, malformed.clone())]),
+        decode_error,
+        "a malformed status update is refused before it is stored pending"
+    );
+    assert_eq!(
+        authorize_commit(&state, &commit(L_BOB, vec![inline(malformed)])).map(drop),
+        decode_error
+    );
+
+    let outcome = authorize_commit(&state, &commit(L_BOB, vec![inline(kind)])).unwrap();
+    assert_eq!(
+        outcome.new_data.get(&STATUS_NOTIFICATION_POLICY),
+        Some(&OPTIONAL_OPTIONAL.to_vec()),
+        "a valid update is applied"
+    );
 }
 
 #[test]

@@ -1,9 +1,10 @@
 //! The mls-extensions-11 §4.7 application logic for the MLS application
 //! components mimid rooms carry: `participant_list` (protocol-07 §7.5),
 //! `room_metadata` (§7.6), `franking_agent` (§5.4.1) and the
-//! room-policy-04 `roles_list` (§3), `preauth_list` (§4) and
-//! `base_room_policy` (§5), and mimid's own `mimid_self_room` marker
-//! (docs/design/self-room.md §3.4; INVENTED, NOT FROM SPEC).
+//! room-policy-04 `roles_list` (§3), `preauth_list` (§4),
+//! `base_room_policy` (§5) and `status_notification_policy` (§6.1;
+//! decision mimid-1wgh.11.11.5), and mimid's own `mimid_self_room`
+//! marker (docs/design/self-room.md §3.4; INVENTED, NOT FROM SPEC).
 //!
 //! mls-extensions-11 §4.7 hands the application, per component ID, the
 //! `update` fields of a commit's AppDataUpdate proposals in commit order;
@@ -21,8 +22,9 @@
 //!   out-of-range or repeated index, an addition of an already listed
 //!   user, or a resulting duplicate user rejects the whole update. Across
 //!   the commit, no user may be operated on more than once;
-//! - a `RoleUpdate`, `PreAuthUpdate` or `BaseRoomUpdate` replaces the data
-//!   entirely (room-policy-04 §3, §4, §5; decision mimid-1wgh.3.20), so the
+//! - a `RoleUpdate`, `PreAuthUpdate`, `BaseRoomUpdate` or
+//!   `StatusNotificationPolicyUpdate` replaces the data entirely
+//!   (room-policy-04 §3, §4, §5, §6.1; decision mimid-1wgh.3.20), so the
 //!   new data is the last update's bytes once every update has decoded.
 //!
 //! Every update is decoded strictly: trailing bytes, non-minimal lengths
@@ -48,18 +50,21 @@
 //!   `room_metadata` change, the `room_uri` rules and the refusal of any
 //!   `franking_agent` change are the hub's room policy (decisions
 //!   mimid-1wgh.64, mimid-1wgh.351, mimid-1wgh.6.42).
-//! - AppDataUpdates for components other than these six and the
+//! - AppDataUpdates for components other than these seven and the
 //!   [`MLS_BUILT_IN`] ones are invalid, including the room-policy-04 §6
-//!   and §7 components (decision mimid-1wgh.6.53). `mimid_self_room` is
-//!   not among the six: [`is_known_component`] does not accept it, so a
-//!   hub refuses a standalone AppDataUpdate naming it as it refuses any
-//!   unknown component's.
+//!   and §7 components other than `status_notification_policy` (decision
+//!   mimid-1wgh.6.53, narrowed by mimid-1wgh.11.11.5).
+//!   `mimid_self_room` is not among the seven: [`is_known_component`]
+//!   does not accept it, so a hub refuses a standalone AppDataUpdate
+//!   naming it as it refuses any unknown component's.
 
 use std::collections::{HashMap, HashSet};
 
 use mimi_mls::member::ComponentOp;
-use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ComponentID, PREAUTH_LIST, ROLES_LIST};
-use mimi_room_policy::{BaseRoomPolicy, PreAuthData, RoleData};
+use mimi_room_policy::component_id::{
+    BASE_ROOM_POLICY, ComponentID, PREAUTH_LIST, ROLES_LIST, STATUS_NOTIFICATION_POLICY,
+};
+use mimi_room_policy::{BaseRoomPolicy, PreAuthData, RoleData, StatusNotificationPolicyUpdate};
 use tls_codec::{Deserialize, Serialize};
 
 use crate::component_id::{FRANKING_AGENT, MIMID_SELF_ROOM, PARTICIPANT_LIST, ROOM_METADATA};
@@ -373,13 +378,18 @@ pub fn encode_participant_list(list: &ParticipantListData) -> Result<Vec<u8>, Co
 }
 
 /// Whether `component_id` is a policy component: `participant_list` or
-/// the room-policy-04 `roles_list`, `preauth_list` or `base_room_policy`,
-/// the components room policy is evaluated over and [`apply_updates`]
+/// the room-policy-04 `roles_list`, `preauth_list`, `base_room_policy` or
+/// `status_notification_policy` (decision mimid-1wgh.11.11.5), the
+/// components room policy is evaluated over and [`apply_updates`]
 /// handles.
 pub fn is_policy_component(component_id: ComponentID) -> bool {
     matches!(
         component_id,
-        PARTICIPANT_LIST | ROLES_LIST | PREAUTH_LIST | BASE_ROOM_POLICY
+        PARTICIPANT_LIST
+            | ROLES_LIST
+            | PREAUTH_LIST
+            | BASE_ROOM_POLICY
+            | STATUS_NOTIFICATION_POLICY
     )
 }
 
@@ -436,6 +446,9 @@ pub fn apply_updates(
         ROLES_LIST => replace::<RoleData>(component_id, updates),
         PREAUTH_LIST => replace::<PreAuthData>(component_id, updates),
         BASE_ROOM_POLICY => replace::<BaseRoomPolicy>(component_id, updates),
+        STATUS_NOTIFICATION_POLICY => {
+            replace::<StatusNotificationPolicyUpdate>(component_id, updates)
+        }
         other => Err(ComponentError::NotPolicyComponent(other)),
     }
 }
@@ -446,7 +459,7 @@ pub fn apply_updates(
 /// [`mimi_mls::member::Member::process`] and `commit` (decision
 /// mimid-1wgh.6.53):
 ///
-/// - the four policy components go through [`apply_updates`];
+/// - the five policy components go through [`apply_updates`];
 /// - `room_metadata` (protocol-07 §7.6) and `franking_agent` (§5.4.1)
 ///   updates are decoded strictly, and the last one replaces the data. A
 ///   Commit may update `room_metadata` only once (protocol-07 §7.6;

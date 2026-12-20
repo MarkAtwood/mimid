@@ -748,7 +748,10 @@ async fn read_rules_delete_the_receivers_copy_only() {
     );
     pair.bob.save().await.unwrap();
     assert_eq!(pair.bob.state().messages[&after_b].read_at, Some(read));
-    assert_eq!(pair.bob.state().messages[&plain_b].read_at, None);
+    // A read position reads every received message up to it, not only
+    // those with a read rule (decision mimid-1wgh.11.11.4); the read
+    // rule alone sets an expiry.
+    assert_eq!(pair.bob.state().messages[&plain_b].read_at, Some(read));
     assert_eq!(pair.bob.next_expiry(), Some(read + 2_000));
     assert!(pair.bob.expire_due(read + 1_999).is_empty());
     assert_eq!(pair.bob.expire_due(read + 2_000), [after_b]);

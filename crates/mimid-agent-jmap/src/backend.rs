@@ -1049,9 +1049,15 @@ impl AgentChat {
                 }
                 // The owner's readAt is the read of the read rules
                 // (docs/design/agent-frontends.md §7.22); only the first
-                // counts.
+                // counts. The client's readDisposition travels with it.
                 if let Some(at) = message.read_at.as_ref().and_then(date) {
-                    self.store.mark_read(id.as_ref(), at);
+                    let disposition = message
+                        .read_disposition
+                        .as_ref()
+                        .and_then(read_disposition_text)
+                        .unwrap_or_else(|| "displayed".to_owned());
+                    self.store
+                        .mark_read_with_disposition(id.as_ref(), at, &disposition);
                 }
             }
             _ => {}
@@ -1091,8 +1097,15 @@ impl AgentChat {
         }
         // The owner's readAt is the read of the read rules
         // (docs/design/agent-frontends.md §7.22); only the first counts.
+        // A readDisposition is stored as the client gave it, unknown
+        // values included (draft-atwood-jmap-chat-00 §ReadDisposition).
         if let Some(at) = at("readAt") {
-            self.store.mark_read(id.as_ref(), at);
+            let disposition = patch
+                .get("readDisposition")
+                .and_then(Value::as_str)
+                .unwrap_or("displayed");
+            self.store
+                .mark_read_with_disposition(id.as_ref(), at, disposition);
         }
     }
 
@@ -1416,6 +1429,15 @@ fn refused_property<O: SetObject>(
 
 pub(crate) fn forbidden(description: &str) -> BackendSetError<MemoryError> {
     BackendSetError::SetError(Box::new(set_error(SetErrorType::Forbidden, description)))
+}
+
+/// The wire value of a JMAP [`ReadDisposition`](jmap_chat_types::ReadDisposition)
+/// as a stored string, unknown values included.
+fn read_disposition_text(disposition: &jmap_chat_types::ReadDisposition) -> Option<String> {
+    match serde_json::to_value(disposition) {
+        Ok(Value::String(text)) => Some(text),
+        _ => None,
+    }
 }
 
 pub(crate) fn serde_failure(e: serde_json::Error) -> BackendSetError<MemoryError> {
@@ -2281,15 +2303,24 @@ impl ChatMessageLifecycle for AgentChat {
     ) -> Result<(), BackendSetError<MemoryError>> {
         self.check_account(account_id)
             .map_err(SetFailure::into_backend)?;
-        let read_at = serde_json::to_value(&patch)
-            .ok()
+        let patch_value = serde_json::to_value(&patch).ok();
+        let read_at = patch_value
+            .as_ref()
             .and_then(|p| p.get("readAt").and_then(Value::as_str).map(str::to_owned))
             .and_then(|at| parse_utc_date(&at))
             .unwrap_or_else(mimid_agent_store::sync::now_ms);
+        let read_disposition = patch_value
+            .as_ref()
+            .and_then(|p| p.get("readDisposition").and_then(Value::as_str))
+            .unwrap_or("displayed")
+            .to_owned();
         self.inner
             .read_and_burn_message(caller, account_id, message_id, patch)
             .await?;
-        if !self.store.mark_read(message_id.as_ref(), read_at) {
+        if !self
+            .store
+            .mark_read_with_disposition(message_id.as_ref(), read_at, &read_disposition)
+        {
             // The record had no read rule the object showed: delete it as
             // the object was.
             self.store.expire(message_id.as_ref());

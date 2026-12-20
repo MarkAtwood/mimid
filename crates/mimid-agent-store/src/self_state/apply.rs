@@ -326,7 +326,11 @@ impl Store {
         let unread: Vec<Key> = state
             .messages
             .values()
-            .filter(|m| covered(m) && m.expiry.counts_from_read() && m.read_at.is_none())
+            .filter(|m| {
+                covered(m)
+                    && m.read_at.is_none()
+                    && matches!(&m.sender, crate::record::Sender::User(u) if *u != self.user)
+            })
             .map(|m| m.key.clone())
             .collect();
         let newest = state
@@ -357,7 +361,7 @@ impl Store {
         drop(guard);
         self.record(moved.into_iter().map(Change::ReadPositionMoved));
         for key in unread {
-            self.mark_read(&key, mark.read_at);
+            self.mark_read_without_receipt(&key, mark.read_at, "displayed");
         }
     }
 

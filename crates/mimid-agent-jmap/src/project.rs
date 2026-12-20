@@ -30,7 +30,7 @@
 //! |---|---|---|
 //! | Person, and the Client records of their devices | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt`, `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified`, `devices` ([`crate::trust`]) |
 //! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `members` (a group Chat), `messageExpirySeconds`; the Chat's id is the room record's key |
-//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions` (each with its reacting device's `senderDeviceId` and `senderTrust`, decision mimid-islt), `body`, `bodyType`, `attachments` (each with its AV hints, when a MIMI AV metadata entry named it: `mimid.invalid:avWidth`, `mimid.invalid:avHeight`, `mimid.invalid:avDuration` in milliseconds and `mimid.invalid:avAlt`, absent when the entry has no such hint; decision mimid-1wgh.387), `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`, `senderDeviceId`, `senderTrust` (the record's snapshot, which an edit or retraction from another device moves: docs/design/identity-trust.md §5.3, bead mimid-hehk.270), `mimid.invalid:withheld` (the octet count of a received text the store did not keep; `body` is then the placeholder `[message too long to show: N KiB]`, decision mimid-1wgh.385) |
+//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions` (each with its reacting device's `senderDeviceId` and `senderTrust`, decision mimid-islt), `body`, `bodyType`, `attachments` (each with its AV hints, when a MIMI AV metadata entry named it: `mimid.invalid:avWidth`, `mimid.invalid:avHeight`, `mimid.invalid:avDuration` in milliseconds and `mimid.invalid:avAlt`, absent when the entry has no such hint; decision mimid-1wgh.387), `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`, `senderDeviceId`, `senderTrust` (the record's snapshot, which an edit or retraction from another device moves: docs/design/identity-trust.md §5.3, bead mimid-hehk.270), `readAt` and `readDisposition` (the owner's read state, decision mimid-1wgh.11.11.4), `deliveryReceipts` (on a message the owner sent, keyed by the reporter's ChatContact id; draft-atwood-jmap-chat-mimi-00 §Message Status), `mimid.invalid:withheld` (the octet count of a received text the store did not keep; `body` is then the placeholder `[message too long to show: N KiB]`, decision mimid-1wgh.385) |
 //! | System Chat (bead mimid-7n7n.28) | Chat, kind `direct`, and the ChatContact it names, the server (`identity` the provider URI, `reachable` false) | all, made only; both destroyed with the record |
 //! | Pending invite (decision mimid-1wgh.333) | Chat, kind `group`, under `record::invite_key`, the owner its one member with `membership` `invited` | all, made only; destroyed when the invite is gone, unless accepting it made the room whose Chat it becomes |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
@@ -208,12 +208,14 @@ pub(crate) const AV_DURATION: &str = "mimid.invalid:avDuration";
 pub(crate) const AV_ALT: &str = "mimid.invalid:avAlt";
 
 /// The Message properties the store owns after the message is made:
-/// the content, and the sending device and its trust, which an edit or
+/// the content, the sending device and its trust, which an edit or
 /// a retraction from another device moves (bead mimid-hehk.270;
-/// docs/design/identity-trust.md §5.3, §6.2). `reactions` carries each
-/// reaction's own device and trust, which those changes do not move
-/// (decision mimid-islt).
-const MESSAGE_CONTENT: [&str; 12] = [
+/// docs/design/identity-trust.md §5.3, §6.2), the owner's read state
+/// (`readAt`, `readDisposition`) and a sent message's per-member
+/// `deliveryReceipts` (decision mimid-1wgh.11.11.4). `reactions`
+/// carries each reaction's own device and trust, which those changes do
+/// not move (decision mimid-islt).
+const MESSAGE_CONTENT: [&str; 15] = [
     "reactions",
     "body",
     "bodyType",
@@ -225,6 +227,9 @@ const MESSAGE_CONTENT: [&str; 12] = [
     "deletedForAll",
     "senderDeviceId",
     "senderTrust",
+    "readAt",
+    "readDisposition",
+    "deliveryReceipts",
     WITHHELD,
 ];
 
@@ -486,6 +491,46 @@ pub(crate) fn message_content(message: &record::Message) -> Map<String, Value> {
         ),
     );
     fields.insert("editedAt".to_owned(), date(message.edited_at));
+    // The owner's own read state, for a received message
+    // (draft-atwood-jmap-chat-00 §Message). Null clears it, and an
+    // empty value is absent on the wire.
+    fields.insert("readAt".to_owned(), date(message.read_at));
+    fields.insert(
+        "readDisposition".to_owned(),
+        message
+            .read_disposition
+            .as_deref()
+            .map_or(Value::Null, |disposition| json!(disposition)),
+    );
+    // draft-atwood-jmap-chat-mimi-00 §Message Status: only a message
+    // the owner sent has deliveryReceipts, and the store writes them
+    // only on such messages. The key is the reporter's Person key,
+    // which is their ChatContact id.
+    let receipts: Map<String, Value> = message
+        .delivery_receipts
+        .iter()
+        .map(|(contact, receipt)| {
+            let mut entry = Map::new();
+            entry.insert("deliveredAt".to_owned(), date(receipt.delivered_at));
+            entry.insert("readAt".to_owned(), date(receipt.read_at));
+            entry.insert(
+                "readDisposition".to_owned(),
+                receipt
+                    .read_disposition
+                    .as_deref()
+                    .map_or(Value::Null, |disposition| json!(disposition)),
+            );
+            (contact.clone(), Value::Object(entry))
+        })
+        .collect();
+    fields.insert(
+        "deliveryReceipts".to_owned(),
+        if receipts.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(receipts)
+        },
+    );
     let history: Vec<Value> = message
         .edit_history
         .iter()
@@ -1237,7 +1282,9 @@ mod tests {
             withheld: None,
             expiry: Default::default(),
             read_at: None,
+            read_disposition: None,
             delivery: Default::default(),
+            delivery_receipts: Default::default(),
             ext: Default::default(),
         }
     }
@@ -1519,5 +1566,51 @@ mod tests {
             !content.contains_key(WITHHELD),
             "an ordinary message has no withheld property: {content:?}"
         );
+    }
+    /// draft-atwood-jmap-chat-mimi-00 §Message Status and
+    /// draft-atwood-jmap-chat-00 §Message `readAt`, `readDisposition`,
+    /// `deliveryReceipts`: the store's read state and receipts are
+    /// projected, and cleared when the record clears them.
+    #[test]
+    fn read_state_and_delivery_receipts_are_projected() {
+        use mimid_agent_store::record::DeliveryReceipt;
+        let at = |ms| mimid_agent_store::convert::utc_date(ms);
+        let mut message = notice_record("hello".into(), NoticeKind::ProviderReachable);
+        message.notice = None;
+        message.sender = Sender::User(ALICE.into());
+        message.read_at = Some(1_764_000_000_123);
+        message.read_disposition = Some("voice-listened".into());
+        message.delivery_receipts.insert(
+            "C1".into(),
+            DeliveryReceipt {
+                delivered_at: Some(1_764_000_000_100),
+                read_at: Some(1_764_000_000_123),
+                read_disposition: Some("displayed".into()),
+            },
+        );
+        let content = message_content(&message);
+        assert_eq!(content["readAt"], json!(at(1_764_000_000_123)));
+        assert_eq!(content["readDisposition"], json!("voice-listened"));
+        assert_eq!(
+            content["deliveryReceipts"],
+            json!({"C1": {
+                "deliveredAt": at(1_764_000_000_100),
+                "readAt": at(1_764_000_000_123),
+                "readDisposition": "displayed",
+            }})
+        );
+        // No deviceDeliveredAt is invented for MIMI, which has no
+        // device-delivery signal (decision mimid-1wgh.11.11.4).
+        let entry = content["deliveryReceipts"]["C1"].as_object().unwrap();
+        assert_eq!(entry.len(), 3, "{entry:?}");
+        assert!(!entry.contains_key("deviceDeliveredAt"));
+
+        message.read_at = None;
+        message.read_disposition = None;
+        message.delivery_receipts.clear();
+        let content = message_content(&message);
+        assert_eq!(content["readAt"], json!(null));
+        assert_eq!(content["readDisposition"], json!(null));
+        assert_eq!(content["deliveryReceipts"], json!(null));
     }
 }

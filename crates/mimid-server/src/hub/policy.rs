@@ -105,10 +105,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADATA};
 use mimi_protocol::{ParticipantListData, ParticipantListUpdate, RoomMetaData};
-use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ComponentID, PREAUTH_LIST, ROLES_LIST};
+use mimi_room_policy::component_id::{
+    BASE_ROOM_POLICY, ComponentID, PREAUTH_LIST, ROLES_LIST, STATUS_NOTIFICATION_POLICY,
+};
 use mimi_room_policy::{
     BANNED_ROLE_INDEX, BaseRoomPolicy, Capability, Denied as RoomDenied, MembershipAction,
-    NO_ROLE_INDEX, Occupancy, PolicyError, PreAuthData, RoleData,
+    NO_ROLE_INDEX, Occupancy, PolicyError, PreAuthData, RoleData, StatusNotificationPolicyUpdate,
 };
 
 use mimi_protocol::components::{
@@ -676,6 +678,9 @@ fn decode_policy(component_id: ComponentID, bytes: &[u8]) -> Result<(), Denied> 
     match component_id {
         ROLES_LIST => decode::<RoleData>(component_id, bytes).map(drop),
         PREAUTH_LIST => decode::<PreAuthData>(component_id, bytes).map(drop),
+        STATUS_NOTIFICATION_POLICY => {
+            decode::<StatusNotificationPolicyUpdate>(component_id, bytes).map(drop)
+        }
         _ => decode::<BaseRoomPolicy>(component_id, bytes).map(drop),
     }
     .map_err(Denied::from)
@@ -846,13 +851,18 @@ pub fn authorize_proposal(
         ProposalKind::AppDataUpdate {
             component_id,
             op: AppDataOp::Update(bytes),
-        } => match policy_capability(*component_id) {
-            Some(capability) => {
+        } => {
+            // A status notification policy update has no §8.6
+            // capability, but it is still a policy component and must
+            // decode as one (decision mimid-1wgh.11.11.5).
+            if let Some(capability) = policy_capability(*component_id) {
                 state.capability(role, capability)?;
-                decode_policy(*component_id, bytes)
             }
-            None => Ok(()),
-        },
+            if is_policy_component(*component_id) {
+                decode_policy(*component_id, bytes)?;
+            }
+            Ok(())
+        }
         // Refused above, or need no capability.
         ProposalKind::AppDataUpdate { .. }
         | ProposalKind::Update { .. }
@@ -967,7 +977,7 @@ pub fn authorize_pending(
         ProposalKind::AppDataUpdate {
             component_id,
             op: AppDataOp::Update(_),
-        } => *component_id == PARTICIPANT_LIST || policy_capability(*component_id).is_some(),
+        } => is_policy_component(*component_id),
         _ => false,
     };
     if new.iter().any(judged) {
@@ -1020,7 +1030,8 @@ fn authorize_pending_changes(
             ProposalKind::AppDataUpdate {
                 component_id,
                 op: AppDataOp::Update(bytes),
-            } if policy_capability(*component_id).is_some() => {
+            } if is_policy_component(*component_id) => {
+                decode_policy(*component_id, bytes)?;
                 replaced.insert(*component_id, bytes);
             }
             ProposalKind::Add { user } if index >= pending.len() && *user != proposer => {
@@ -1076,7 +1087,8 @@ fn pending_occupancy<'a>(
             ProposalKind::AppDataUpdate {
                 component_id,
                 op: AppDataOp::Update(bytes),
-            } if policy_capability(*component_id).is_some() => {
+            } if is_policy_component(*component_id) => {
+                decode_policy(*component_id, bytes)?;
                 replaced.insert(*component_id, bytes);
             }
             ProposalKind::Add { user } => added_clients.push(user),
@@ -1449,10 +1461,12 @@ pub fn authorize_commit(state: &RoomState, commit: &Commit) -> Result<PolicyOutc
                 component_id,
                 op: AppDataOp::Update(bytes),
             } => {
-                if let Some(capability) = policy_capability(*component_id) {
-                    if !by_reference {
-                        state.capability(proposer_role, capability)?;
-                    }
+                if let Some(capability) = policy_capability(*component_id)
+                    && !by_reference
+                {
+                    state.capability(proposer_role, capability)?;
+                }
+                if is_policy_component(*component_id) {
                     decode_policy(*component_id, bytes)?;
                     replaced.insert(*component_id, bytes.clone());
                 }

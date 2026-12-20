@@ -52,6 +52,12 @@
 //!   message's text, inline content and attachment URLs are printed, so
 //!   `Debug` of a [`MimiContent`] is not fit for a log that must not hold
 //!   message plaintext.
+//! - [`status`] decodes the `application/mimi-message-status` media type
+//!   of draft-mahy-mimi-message-status-02 §3-§5, separately from
+//!   `mimiContent`: it is a body part's content, not a message format of
+//!   its own. Unknown status values 7 through 255 are kept; applying
+//!   them, or ordering reports, is the caller's concern (decision
+//!   mimid-1wgh.11.11.4).
 
 #![forbid(unsafe_code)]
 
@@ -61,6 +67,7 @@ mod decode;
 mod encode;
 mod extension;
 mod message_id;
+pub mod status;
 
 pub use av::{
     AV_METADATA_KEY, AvMediaType, AvMetadata, AvMetadataEntry, AvMetadataError, AvMetadataKey,
@@ -78,6 +85,10 @@ pub use extension::{
     ExtensionKey, MAX_EXTENSION_DEPTH, MAX_EXTENSION_KEY_LEN, MAX_INTEGER_KEY, RawValue,
 };
 pub use message_id::{MAX_MESSAGE_ID_URI_LEN, MessageIdError};
+pub use status::{
+    MESSAGE_STATUS_CONTENT_TYPE, MessageStatus, MessageStatusError, MessageStatusReport,
+    PerMessageStatus, UnknownStatus, is_message_status_content_type,
+};
 
 /// `text/markdown;variant=GFM-MIMI`, the media type of the GFM-MIMI
 /// Markdown variant (mimi-content-10 §8.3) in which a §5.4 mention is a

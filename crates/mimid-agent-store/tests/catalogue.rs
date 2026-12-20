@@ -131,7 +131,9 @@ fn message(key: &str, room: &str, body: &str) -> Message {
         withheld: None,
         expiry: Default::default(),
         read_at: None,
+        read_disposition: None,
         delivery: Default::default(),
+        delivery_receipts: Default::default(),
         ext: BTreeMap::new(),
     }
 }

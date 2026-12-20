@@ -433,32 +433,69 @@ impl Store {
     }
 
     /// Records that the user read message `key` at `at` (milliseconds),
-    /// if it is a received message with a read rule not read before: a
-    /// burn-on-read message is deleted at once, as [`Store::expire_due`]
-    /// deletes, and one deleted some seconds after the read gets its
-    /// deadline. What a front end counts as a read is its own
+    /// if it is a received message not read before: its
+    /// [`Message::read_at`] is set, with `read_disposition` as
+    /// [`Message::read_disposition`] (draft-atwood-jmap-chat-00
+    /// §Message), and a MIMI read report is queued unless the Chat's
+    /// `receiptSharing` is false. For a message with a read rule this
+    /// also starts its expiry, as before: a burn-on-read message is
+    /// deleted at once, as [`Store::expire_due`] deletes, and one
+    /// deleted some seconds after the read gets its deadline.
+    ///
+    /// What a front end counts as a read is its own
     /// (docs/design/agent-frontends.md §7.22); a read shared from another
-    /// of the user's devices comes here too, at that device's read time
-    /// (module documentation). The caller saves. Returns whether anything
-    /// changed.
+    /// of the user's devices comes here too, at that device's read time.
+    /// The caller saves. Returns whether the read rule changed anything
+    /// (the expiry meaning the return has always had), not whether the
+    /// message's read state changed.
+    pub fn mark_read_with_disposition(&self, key: &str, at: u64, disposition: &str) -> bool {
+        self.mark_read_inner(key, at, disposition, true)
+    }
+
+    /// [`Store::mark_read_with_disposition`] with the JMAP default
+    /// `"displayed"`.
     pub fn mark_read(&self, key: &str, at: u64) -> bool {
-        let mut state = self.state();
-        let Some(message) = state.messages.get_mut(key) else {
-            return false;
+        self.mark_read_inner(key, at, "displayed", true)
+    }
+
+    /// [`Store::mark_read_with_disposition`] for a read another of the
+    /// user's clients reports (decision mimid-1wgh.11.11.4): the same
+    /// read state and read-rule processing, but no MIMI receipt, since
+    /// the client that read the message already sent one.
+    pub(crate) fn mark_read_without_receipt(&self, key: &str, at: u64, disposition: &str) -> bool {
+        self.mark_read_inner(key, at, disposition, false)
+    }
+
+    /// The shared implementation of a read: sets the read state once,
+    /// processes the read rule, records the change for JMAP, and, when
+    /// `send_receipt` is true, queues the MIMI read report.
+    fn mark_read_inner(&self, key: &str, at: u64, disposition: &str, send_receipt: bool) -> bool {
+        let (changed_expiry, burn, receipt) = {
+            let mut state = self.state();
+            let Some(message) = state.messages.get_mut(key) else {
+                return false;
+            };
+            let received = matches!(&message.sender, Sender::User(u) if *u != self.user);
+            if !received || message.read_at.is_some() {
+                return false;
+            }
+            let changed_expiry = message.expiry.counts_from_read();
+            let burn = message.expiry.burn_on_read;
+            message.read_at = Some(at);
+            message.read_disposition = Some(disposition.to_owned());
+            let receipt = send_receipt && self.enqueue_read_receipt(&mut state, key);
+            (changed_expiry, burn, receipt)
         };
-        let received = matches!(&message.sender, Sender::User(u) if *u != self.user);
-        if !received || !message.expiry.counts_from_read() || message.read_at.is_some() {
-            return false;
-        }
-        message.read_at = Some(at);
-        let burn = message.expiry.burn_on_read;
-        drop(state);
         if burn {
             self.expire(key);
         } else {
             self.want_expiry();
+            self.record([Change::MessageChanged(key.to_owned())]);
         }
-        true
+        if receipt {
+            self.want_sync();
+        }
+        changed_expiry
     }
 
     /// Sets the local expiry policy of room `key`
@@ -756,7 +793,9 @@ mod tests {
             withheld: None,
             expiry: MessageExpiry::default(),
             read_at: None,
+            read_disposition: None,
             delivery: Default::default(),
+            delivery_receipts: Default::default(),
             ext: Ext::new(),
         }
     }

@@ -304,6 +304,9 @@ const SELF_ROOM_WATCH: &str = "selfRoomWatch";
 /// [`State::pending_reads`], written only when it holds anything (bead
 /// mimid-7n7n.23.9). A database without it holds no reads.
 const PENDING_READS: &str = "pendingReads";
+/// [`State::pending_receipts`], written only when there are any
+/// (decision mimid-1wgh.11.11.4). A database without it holds none.
+const PENDING_RECEIPTS: &str = "pendingReceipts";
 /// [`State::self_room_migration`], written only when it holds anything
 /// (bead mimid-7n7n.23.11). A database without it has not migrated.
 const SELF_ROOM_MIGRATION: &str = "selfRoomMigration";
@@ -420,6 +423,14 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             PENDING_READS.to_owned(),
             vec![],
             json(&state.pending_reads)?,
+        );
+    }
+    if !state.pending_receipts.is_empty() {
+        put(
+            "meta",
+            PENDING_RECEIPTS.to_owned(),
+            vec![],
+            json(&state.pending_receipts)?,
         );
     }
     if state.self_room_migration != crate::self_state::migrate::Migration::default() {
@@ -804,6 +815,14 @@ impl Database {
         }
         if let Some(row) = meta.get(PENDING_READS) {
             state.pending_reads = from_json("meta", PENDING_READS, &row.record)?;
+        }
+        if let Some(row) = meta.get(PENDING_RECEIPTS) {
+            // The bound is enforced while the row is read, so a row
+            // written by another build, or by hand, cannot make the
+            // store allocate without bound.
+            let pending: crate::receipts::BoundedPendingReceipts =
+                from_json("meta", PENDING_RECEIPTS, &row.record)?;
+            state.pending_receipts = pending.0;
         }
         if let Some(row) = meta.get(SELF_ROOM_MIGRATION) {
             state.self_room_migration = from_json("meta", SELF_ROOM_MIGRATION, &row.record)?;
