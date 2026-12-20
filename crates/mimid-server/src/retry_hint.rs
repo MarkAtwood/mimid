@@ -72,7 +72,9 @@ pub const MAX_HELD_ANSWER_LEN: usize = 16 * 1024;
 /// A tls_codec error if `answer` does not decode or the result cannot be
 /// encoded.
 pub fn hinted(answer: &[u8], profile: WireProfile) -> Result<Vec<u8>, mimi_mls::tls_codec::Error> {
-    if profile == WireProfile::Draft07 {
+    // HavenDiv12 has no #190 extension dictionaries, so it carries no
+    // retry hint either (decision mimid-1wgh.389).
+    if !profile.has_extension_fields() {
         return Ok(answer.to_vec());
     }
     let (response, _) = KeyMaterialResponse::decode(WireProfile::Draft07, answer)?;

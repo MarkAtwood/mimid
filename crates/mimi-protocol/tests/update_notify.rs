@@ -21,8 +21,8 @@ use mimi_mls::wire::{
 use mimi_protocol::tls_codec::{self, Deserialize, Serialize, Size};
 use mimi_protocol::{
     FanoutEvent, FanoutMessage, Frank, GroupInfoOption, HandshakeBundle, IdentifierUri,
-    NotifyRequest, UpdateRequest, UpdateResponseCode, UpdateResult, UpdateRoomResponse, Utf8String,
-    WireProfile,
+    NotifyRequest, ReceivedExtensions, UpdateRequest, UpdateResponseCode, UpdateResult,
+    UpdateRoomResponse, Utf8String, WireProfile,
 };
 
 macro_rules! mlswg {
@@ -195,17 +195,66 @@ fn commit_partial_wire() -> Vec<u8> {
     ])
 }
 
-fn proposal_wire() -> Vec<u8> {
+/// PR #203's full arm under Extensions190: the protocol-07 fields, with
+/// `GroupInfo` wrapped in `opaque payload<V>` (420 bytes) and an empty
+/// `update_extensions` after the bundle.
+fn commit_full_pr203_wire() -> Vec<u8> {
+    assert_eq!(body(GROUP_INFO_MESSAGE).len(), 420);
     cat(&[
-        PROPOSAL,      // proposalOrCommit: PublicMessage proposal
-        &[0x41, 0xad], // moreProposals<V>: 429 bytes (0x4000 | 0x01ad)
-        PROPOSAL,      // one more PublicMessage proposal
+        COMMIT,                   // proposalOrCommit: PublicMessage commit
+        &[0x01],                  // optional<Welcome>: present
+        body(WELCOME_MESSAGE),    // Welcome
+        &[0x01],                  // GroupInfoRepresentation: full
+        &[0x41, 0xa4],            // opaque payload<V>: 420 bytes (0x4000 | 420)
+        body(GROUP_INFO_MESSAGE), // GroupInfo
+        &tree_full(),             // RatchetTreeOption: full
+        &[0x00],                  // update_extensions: empty
     ])
 }
 
-#[test]
-fn update_request_commit_with_full_group_info() {
-    let expected = UpdateRequest {
+/// PR #203's partial arm under Extensions190: `PartialGroupInfo` wrapped
+/// in `opaque payload<V>` (6 bytes), then the extension dictionary.
+fn commit_partial_pr203_wire() -> Vec<u8> {
+    cat(&[
+        COMMIT,                    // proposalOrCommit: PublicMessage commit
+        &[0x00],                   // optional<Welcome>: absent
+        &[0x02],                   // GroupInfoRepresentation: partial
+        &[0x06],                   // opaque payload<V>: 6 bytes
+        PARTIAL_GROUP_INFO,        // PartialGroupInfo
+        TREE_DISTRIBUTION_SERVICE, // RatchetTreeOption: distributionService
+        &[0x00],                   // update_extensions: empty
+    ])
+}
+
+/// Haven DIV-12's partial arm: the same length-prefixed
+/// `PartialGroupInfo`, but no #190 extension field (decision
+/// mimid-1wgh.389).
+fn commit_partial_haven_div12_wire() -> Vec<u8> {
+    cat(&[
+        COMMIT,                    // proposalOrCommit: PublicMessage commit
+        &[0x00],                   // optional<Welcome>: absent
+        &[0x02],                   // GroupInfoRepresentation: partial
+        &[0x06],                   // opaque payload<V>: 6 bytes
+        PARTIAL_GROUP_INFO,        // PartialGroupInfo
+        TREE_DISTRIBUTION_SERVICE, // RatchetTreeOption: distributionService
+    ])
+}
+
+/// An Extensions190 request with an unknown GroupInfoRepresentation 3
+/// and a two-byte payload, followed by a RatchetTreeOption.
+fn commit_unknown_pr203_wire() -> Vec<u8> {
+    cat(&[
+        COMMIT,                    // proposalOrCommit: PublicMessage commit
+        &[0x00],                   // optional<Welcome>: absent
+        &[0x03],                   // GroupInfoRepresentation: unknown(3)
+        &[0x02, 0xaa, 0xbb],       // opaque payload<V>: 2 bytes
+        TREE_DISTRIBUTION_SERVICE, // RatchetTreeOption: distributionService
+        &[0x00],                   // update_extensions: empty
+    ])
+}
+
+fn full_update_request() -> UpdateRequest {
+    UpdateRequest {
         bundle: HandshakeBundle::Commit {
             proposal_or_commit: mls(COMMIT),
             welcome: Some(Welcome::tls_deserialize_exact(body(WELCOME_MESSAGE)).expect("Welcome")),
@@ -215,13 +264,11 @@ fn update_request_commit_with_full_group_info() {
             },
             ratchet_tree_option: RatchetTreeOption::full(RATCHET_TREE).expect("tree"),
         },
-    };
-    check_fixture(&commit_full_wire(), &expected);
+    }
 }
 
-#[test]
-fn update_request_commit_with_partial_group_info() {
-    let expected = UpdateRequest {
+fn partial_update_request() -> UpdateRequest {
+    UpdateRequest {
         bundle: HandshakeBundle::Commit {
             proposal_or_commit: mls(COMMIT),
             welcome: None,
@@ -235,8 +282,25 @@ fn update_request_commit_with_partial_group_info() {
             },
             ratchet_tree_option: RatchetTreeOption::distribution_service(),
         },
-    };
-    check_fixture(&commit_partial_wire(), &expected);
+    }
+}
+
+fn proposal_wire() -> Vec<u8> {
+    cat(&[
+        PROPOSAL,      // proposalOrCommit: PublicMessage proposal
+        &[0x41, 0xad], // moreProposals<V>: 429 bytes (0x4000 | 0x01ad)
+        PROPOSAL,      // one more PublicMessage proposal
+    ])
+}
+
+#[test]
+fn update_request_commit_with_full_group_info() {
+    check_fixture(&commit_full_wire(), &full_update_request());
+}
+
+#[test]
+fn update_request_commit_with_partial_group_info() {
+    check_fixture(&commit_partial_wire(), &partial_update_request());
 }
 
 #[test]
@@ -264,6 +328,152 @@ fn update_request_truncation_and_trailing() {
     check_truncation_and_trailing::<UpdateRequest>(&commit_full_wire());
     check_truncation_and_trailing::<UpdateRequest>(&commit_partial_wire());
     check_truncation_and_trailing::<UpdateRequest>(&proposal_wire());
+}
+
+/// `UpdateRequest::decode(profile, ...)` for every strict prefix, and one
+/// trailing byte after the complete encoding.
+fn check_profile_truncation_and_trailing(profile: WireProfile, wire: &[u8]) {
+    for len in 0..wire.len() {
+        assert!(
+            UpdateRequest::decode(profile, &wire[..len]).is_err(),
+            "{profile:?} prefix of {len} bytes decoded"
+        );
+    }
+    let mut long = wire.to_vec();
+    long.push(0x00);
+    assert!(matches!(
+        UpdateRequest::decode(profile, &long),
+        Err(tls_codec::Error::TrailingData)
+    ));
+}
+
+#[test]
+fn pr203_full_and_partial_group_info_are_profile_encodings() {
+    let none = ReceivedExtensions::default();
+    for (wire, expected) in [
+        (commit_full_pr203_wire(), full_update_request()),
+        (commit_partial_pr203_wire(), partial_update_request()),
+    ] {
+        let (decoded, extensions) = UpdateRequest::decode(WireProfile::Extensions190, &wire)
+            .expect("PR #203 encoding decodes");
+        assert_eq!(decoded, expected);
+        assert_eq!(extensions, none);
+        let encoded = decoded
+            .encode(WireProfile::Extensions190, extensions.dictionary())
+            .expect("re-encodes");
+        assert_eq!(encoded, wire);
+        assert_eq!(encoded.len(), wire.len(), "size is the encoded length");
+        // protocol-07 has no length prefixes: it cannot read either arm.
+        assert!(UpdateRequest::decode(WireProfile::Draft07, &wire).is_err());
+        // Nor can the opt-in profiles read protocol-07's bare payloads:
+        // the encodings are not auto-detected (decision mimid-1wgh.389).
+        assert!(UpdateRequest::decode(WireProfile::Extensions190, &commit_full_wire()).is_err());
+        assert!(UpdateRequest::decode(WireProfile::Extensions190, &commit_partial_wire()).is_err());
+        check_profile_truncation_and_trailing(WireProfile::Extensions190, &wire);
+    }
+}
+
+#[test]
+fn haven_div12_keeps_full_bare_and_prefixes_partial() {
+    let none = ReceivedExtensions::default();
+    // Full is protocol-07's bare GroupInfo, and there is no #190
+    // extension field.
+    let full = commit_full_wire();
+    let (decoded, extensions) = UpdateRequest::decode(WireProfile::HavenDiv12, &full).unwrap();
+    assert_eq!(decoded, full_update_request());
+    assert_eq!(extensions, none);
+    assert_eq!(
+        decoded
+            .encode(WireProfile::HavenDiv12, extensions.dictionary())
+            .unwrap(),
+        full
+    );
+
+    // Partial alone is length-prefixed (Haven DIV-12).
+    let partial = commit_partial_haven_div12_wire();
+    let (decoded, extensions) = UpdateRequest::decode(WireProfile::HavenDiv12, &partial).unwrap();
+    assert_eq!(decoded, partial_update_request());
+    assert_eq!(extensions, none);
+    assert_eq!(
+        decoded
+            .encode(WireProfile::HavenDiv12, extensions.dictionary())
+            .unwrap(),
+        partial
+    );
+    // protocol-07 sees the length prefix as the first PartialGroupInfo
+    // byte and refuses it; HavenDiv12 in turn refuses protocol-07's bare
+    // partial (decision mimid-1wgh.389: no auto-detection).
+    assert!(UpdateRequest::decode(WireProfile::Draft07, &partial).is_err());
+    assert!(UpdateRequest::decode(WireProfile::HavenDiv12, &commit_partial_wire()).is_err());
+}
+
+#[test]
+fn unknown_group_info_representation_is_skipped_under_extensions190() {
+    let wire = commit_unknown_pr203_wire();
+    let (request, extensions) = UpdateRequest::decode(WireProfile::Extensions190, &wire).unwrap();
+    assert_eq!(extensions, ReceivedExtensions::default());
+    let HandshakeBundle::Commit {
+        group_info_option,
+        ratchet_tree_option,
+        ..
+    } = &request.bundle
+    else {
+        panic!("a commit");
+    };
+    assert_eq!(
+        group_info_option,
+        &GroupInfoOption::Unknown {
+            representation: 3,
+            payload: vec![0xaa, 0xbb],
+        }
+    );
+    // The length prefix let the following field survive.
+    assert_eq!(
+        ratchet_tree_option,
+        &RatchetTreeOption::distribution_service()
+    );
+    assert_eq!(
+        request
+            .encode(WireProfile::Extensions190, extensions.dictionary())
+            .unwrap(),
+        wire
+    );
+    // The legacy tls_codec surface stays protocol-07, where an unknown
+    // representation has no encoding.
+    assert!(request.tls_serialize_detached().is_err());
+    assert!(UpdateRequest::decode(WireProfile::Draft07, &wire).is_err());
+    check_profile_truncation_and_trailing(WireProfile::Extensions190, &wire);
+}
+
+#[test]
+fn reserved_and_unknown_representations_are_refused_where_not_skippable() {
+    let mut reserved = commit_partial_pr203_wire();
+    reserved[COMMIT.len() + 1] = 0x00;
+    assert!(matches!(
+        UpdateRequest::decode(WireProfile::Extensions190, &reserved),
+        Err(tls_codec::Error::UnknownValue(0))
+    ));
+    let mut unknown = commit_partial_haven_div12_wire();
+    unknown[COMMIT.len() + 1] = 0x03;
+    assert!(matches!(
+        UpdateRequest::decode(WireProfile::HavenDiv12, &unknown),
+        Err(tls_codec::Error::UnknownValue(3))
+    ));
+}
+
+#[test]
+fn a_group_info_payload_length_must_match_its_payload() {
+    // PartialGroupInfo is 6 octets; a shorter length truncates it, a
+    // longer one absorbs the following RatchetTreeOption.
+    for length in [0x05, 0x07] {
+        let mut wire = commit_partial_pr203_wire();
+        wire[COMMIT.len() + 2] = length;
+        assert!(UpdateRequest::decode(WireProfile::Extensions190, &wire).is_err());
+    }
+    // A two-byte varint for the same length is not the minimum encoding.
+    let mut non_minimal = commit_partial_pr203_wire();
+    non_minimal.splice(COMMIT.len() + 2..=COMMIT.len() + 2, [0x40, 0x06]);
+    assert!(UpdateRequest::decode(WireProfile::Extensions190, &non_minimal).is_err());
 }
 
 /// protocol-07 L1518-1519 allows a SemiPrivateMessage as

@@ -558,7 +558,7 @@ async fn key_material(
     // keeping its required components (decision mimid-1wgh.355).
     let profile = hub.wire_profile(&from);
     let mut required = Vec::new();
-    let body = if profile == WireProfile::Draft07 {
+    let body = if !profile.has_extension_fields() {
         body
     } else {
         let plain =
@@ -578,7 +578,7 @@ async fn key_material(
     };
     let local_target = identity_domain(target_user.as_bytes()).as_ref() == Some(follower.domain());
     let translate = |answer: Vec<u8>| -> Result<Vec<u8>, HubError> {
-        if profile == WireProfile::Draft07 {
+        if !profile.has_extension_fields() {
             return Ok(answer);
         }
         // An answer about this provider's own user says when to ask again

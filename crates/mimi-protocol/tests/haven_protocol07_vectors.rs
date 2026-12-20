@@ -22,7 +22,7 @@ use mimi_mls::wire::{KeyPackage, KeyPackageError};
 use mimi_protocol::tls_codec::{Deserialize, Serialize};
 use mimi_protocol::{
     ClientKeyMaterial, HandshakeBundle, KeyMaterialDivergence, KeyMaterialResponse,
-    KeyMaterialUserCode, UpdateRequest, UpdateRoomResponse,
+    KeyMaterialUserCode, UpdateRequest, UpdateRoomResponse, WireProfile,
 };
 
 const VECTORS: &str = include_str!("fixtures/haven-vectors/protocol07-vectors.json");
@@ -43,9 +43,10 @@ enum Outcome {
     /// KeyPackage when it verifies it.
     SuiteCheckedOnVerify,
     /// Haven's length-prefixed Partial GroupInfoOption (Haven DIV-12),
-    /// marked "mimi-core only" in the vector; mimid reads a bare
-    /// PartialGroupInfo and refuses it.
-    HavenOnlyPartial,
+    /// marked "mimi-core only" in the vector. protocol-07 reads a bare
+    /// PartialGroupInfo and refuses it; the opt-in HavenDiv12 profile
+    /// reads and writes it (decision mimid-1wgh.389).
+    HavenDiv12Partial,
 }
 
 fn expected(id: &str) -> Outcome {
@@ -84,7 +85,7 @@ fn expected(id: &str) -> Outcome {
         | "up-x1-bare-commit" => BothRefuse,
         "km-09-single-exhausted" => ExhaustedDivergence,
         "km-x1-foreign-suite-second-client" => SuiteCheckedOnVerify,
-        "hb-03-partial-group-info" => HavenOnlyPartial,
+        "hb-03-partial-group-info" => HavenDiv12Partial,
         other => panic!("vector {other} has no expected outcome; review it"),
     }
 }
@@ -216,9 +217,20 @@ fn every_vector_has_its_expected_outcome() {
                     Err(KeyPackageError::UnsupportedCipherSuite(_))
                 ));
             }
-            Outcome::HavenOnlyPartial => {
+            Outcome::HavenDiv12Partial => {
                 assert_eq!(v.haven, "ok", "{}: Haven's own reading changed", v.id);
+                // protocol-07 still refuses Haven's length prefix.
                 assert!(!decodes(&v.kind, &v.bytes), "{}: mimid decodes it", v.id);
+                // The opt-in profile reads it and writes the same bytes.
+                assert_eq!(v.kind, "HandshakeBundle", "{}", v.id);
+                let bundle = HandshakeBundle::decode(WireProfile::HavenDiv12, &v.bytes)
+                    .unwrap_or_else(|error| panic!("{}: {error:?}", v.id));
+                assert_eq!(
+                    bundle.encode(WireProfile::HavenDiv12).unwrap(),
+                    v.bytes,
+                    "{}: re-encoding differs",
+                    v.id
+                );
             }
         }
     }

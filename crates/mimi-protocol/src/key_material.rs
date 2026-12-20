@@ -183,8 +183,9 @@ impl KeyMaterialRequest {
     ///
     /// # Errors
     ///
-    /// A tls_codec error if `extensions` is not empty under
-    /// [`WireProfile::Draft07`] or over the caps (decision
+    /// A tls_codec error if `extensions` is not empty under a profile
+    /// with no extension field ([`WireProfile::Draft07`],
+    /// [`WireProfile::HavenDiv12`]) or over the caps (decision
     /// mimid-1wgh.353).
     pub fn encode(
         &self,
@@ -197,7 +198,7 @@ impl KeyMaterialRequest {
     }
 
     /// Decodes all of `bytes` under `profile`: the request and its
-    /// extensions (empty under [`WireProfile::Draft07`]).
+    /// extensions (empty under a profile with no extension field).
     ///
     /// An extensions dictionary over the caps or malformed inside is
     /// dropped, not refused (decision mimid-1wgh.353).
@@ -529,7 +530,9 @@ impl KeyMaterialResponse {
     /// A tls_codec error if `clients` does not fit `user_status`, if
     /// `client_extensions` is neither empty nor one per client, if a
     /// field cannot be encoded, or if any extensions are not empty under
-    /// [`WireProfile::Draft07`] or over the caps (decision mimid-1wgh.353).
+    /// a profile with no extension field ([`WireProfile::Draft07`],
+    /// [`WireProfile::HavenDiv12`]) or over the caps (decision
+    /// mimid-1wgh.353).
     pub fn encode(
         &self,
         profile: WireProfile,
@@ -585,8 +588,8 @@ impl KeyMaterialResponse {
     }
 
     /// Decodes all of `bytes` under `profile`, strictly: the response and
-    /// each client's extensions, in order (all empty under
-    /// [`WireProfile::Draft07`]).
+    /// each client's extensions, in order (all empty under a profile
+    /// with no extension field).
     ///
     /// An extensions dictionary over the caps or malformed inside is
     /// dropped, not refused (decision mimid-1wgh.353).

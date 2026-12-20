@@ -1,5 +1,6 @@
-//! Which encoding of the messages the #190 extension points change
-//! (bead mimid-1wgh.55.5; decision mimid-1wgh.353).
+//! Which encoding of the messages the #190 extension points and PR
+//! #203's `GroupInfoOption` payload change (beads mimid-1wgh.55.5,
+//! mimid-1wgh.55.8; decisions mimid-1wgh.353, mimid-1wgh.389).
 //!
 //! INVENTED, NOT FROM SPEC. Draft PR ietf-wg-mimi/mimi-protocol#220 (for
 //! mimi-protocol issue 190, not adopted) adds an `AppDataDictionary`
@@ -19,6 +20,17 @@
 //! the caller's configuration, protocol-07 unless the peer opted in: the
 //! two encodings cannot be told apart from the bytes (decision
 //! mimid-1wgh.353).
+//!
+//! PR #203 changes protocol-07 §5.3's `GroupInfoOption` to
+//! `representation` followed by `opaque payload<V>` for both `full` and
+//! `partial`, so a receiver can skip a representation it does not
+//! implement. [`WireProfile::Extensions190`] carries that form. Haven's
+//! mimi-core implements only the option-3 variant, length-prefixing
+//! `partial` and leaving `full` bare (its DIV-12), which
+//! [`WireProfile::HavenDiv12`] selects; that profile has none of the #190
+//! extension dictionaries (decision mimid-1wgh.389). Neither encoding is
+//! auto-detected: a length prefix can also be a valid first field of the
+//! bare structure.
 //!
 //! A receiver ignores any component it does not recognize (PR #220), and
 //! the decoder keeps every entry it reads, so unknown entries round-trip
@@ -353,17 +365,33 @@ impl RetryHint {
     }
 }
 
-/// The encoding a peer speaks for the messages #190 extends.
+/// The encoding a peer speaks for the messages #190 extends and for
+/// §5.3's `GroupInfoOption`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum WireProfile {
-    /// draft-ietf-mimi-protocol-07 as published: no extension fields.
+    /// draft-ietf-mimi-protocol-07 as published: no extension fields,
+    /// and a bare `GroupInfo`/`PartialGroupInfo` in `GroupInfoOption`.
     #[default]
     Draft07,
-    /// protocol-07 with the #190 extension points of PR #220. INVENTED,
-    /// NOT FROM SPEC: the draft change is not adopted (decision
-    /// mimid-1wgh.353).
+    /// protocol-07 with the #190 extension points of PR #220 and PR
+    /// #203's `opaque payload<V>` for both `GroupInfoOption` arms.
+    /// INVENTED, NOT FROM SPEC: neither draft change is adopted
+    /// (decisions mimid-1wgh.353, mimid-1wgh.389).
     Extensions190,
+    /// protocol-07 with Haven DIV-12's length-prefixed `partial`
+    /// `GroupInfoOption` and its `full` left bare, with no #190
+    /// extension dictionaries (decision mimid-1wgh.389).
+    HavenDiv12,
+}
+
+impl WireProfile {
+    /// Whether this profile carries the #190 extension dictionaries.
+    /// Haven's DIV-12 profile does not (decision mimid-1wgh.389).
+    #[must_use]
+    pub fn has_extension_fields(self) -> bool {
+        matches!(self, Self::Extensions190)
+    }
 }
 
 /// Why a received extensions dictionary was dropped.
@@ -389,7 +417,8 @@ pub enum DroppedExtensions {
 /// An extensions field as received: the dictionary, every entry kept as
 /// sent, or the empty dictionary and why the one sent was dropped.
 ///
-/// Under [`WireProfile::Draft07`] it is always empty, with nothing
+/// Under a profile with no extension field ([`WireProfile::Draft07`],
+/// [`WireProfile::HavenDiv12`]) it is always empty, with nothing
 /// dropped.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReceivedExtensions {
@@ -434,19 +463,19 @@ impl From<AppDataDictionary> for ReceivedExtensions {
 
 impl WireProfile {
     /// Writes `extensions` where the profile has the field; under
-    /// [`WireProfile::Draft07`] writes nothing and refuses non-empty
-    /// extensions, which that encoding cannot carry. Refuses a dictionary
-    /// over [`MAX_EXTENSIONS_LEN`] or [`MAX_EXTENSION_ENTRIES`], which a
-    /// receiver would drop.
+    /// [`WireProfile::Draft07`] and [`WireProfile::HavenDiv12`] writes
+    /// nothing and refuses non-empty extensions, which those encodings
+    /// cannot carry. Refuses a dictionary over [`MAX_EXTENSIONS_LEN`] or
+    /// [`MAX_EXTENSION_ENTRIES`], which a receiver would drop.
     pub(crate) fn write_extensions<W: std::io::Write>(
         self,
         extensions: &AppDataDictionary,
         writer: &mut W,
     ) -> Result<usize, tls_codec::Error> {
         match self {
-            Self::Draft07 if extensions.is_empty() => Ok(0),
-            Self::Draft07 => Err(tls_codec::Error::EncodingError(
-                "protocol-07 has no field for extensions".to_owned(),
+            Self::Draft07 | Self::HavenDiv12 if extensions.is_empty() => Ok(0),
+            Self::Draft07 | Self::HavenDiv12 => Err(tls_codec::Error::EncodingError(
+                "this wire profile has no field for extensions".to_owned(),
             )),
             Self::Extensions190 => {
                 let entries = extensions.entries().count();
@@ -467,7 +496,7 @@ impl WireProfile {
     }
 
     /// Reads the extensions where the profile has the field; empty under
-    /// [`WireProfile::Draft07`].
+    /// a profile with no extension field.
     ///
     /// The dictionary's own length is read here, without allocating more
     /// than [`MAX_EXTENSIONS_LEN`]: a malformed one (a non-minimal
@@ -480,7 +509,7 @@ impl WireProfile {
         bytes: &mut R,
     ) -> Result<ReceivedExtensions, tls_codec::Error> {
         match self {
-            Self::Draft07 => Ok(ReceivedExtensions::default()),
+            Self::Draft07 | Self::HavenDiv12 => Ok(ReceivedExtensions::default()),
             Self::Extensions190 => read_dictionary(bytes),
         }
     }

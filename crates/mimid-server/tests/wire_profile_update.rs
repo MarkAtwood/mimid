@@ -23,8 +23,11 @@ use axum::extract::State;
 use axum::routing::{get, post};
 use common::*;
 use mimi_mls::tls_codec::{Deserialize, Serialize};
-use mimi_mls::wire::AppDataDictionary;
-use mimi_protocol::{UpdateRequest, UpdateResult, UpdateRoomResponse, Utf8String, WireProfile};
+use mimi_mls::wire::{AppDataDictionary, PartialGroupInfo, RatchetTreePresence};
+use mimi_protocol::{
+    GroupInfoOption, HandshakeBundle, UpdateRequest, UpdateResult, UpdateRoomResponse, Utf8String,
+    WireProfile,
+};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::hub::{Hub, HubError};
 use mimid_server::peer::PeerClient;
@@ -131,6 +134,35 @@ async fn the_hub_speaks_a_peers_profile_on_update() {
 }
 
 #[tokio::test]
+async fn the_hub_refuses_an_unknown_group_info_representation_as_unusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = BTreeMap::from([(a_example(), WireProfile::Extensions190)]);
+    let (store, hub) = hub(&dir.path().join("mimid.sqlite"), profiles).await;
+    let room = vectors()["setup"]["room"].as_str().unwrap().to_owned();
+    let mut request = UpdateRequest::tls_deserialize_exact(&jt_mls_02()[..]).unwrap();
+    let HandshakeBundle::Commit {
+        group_info_option, ..
+    } = &mut request.bundle
+    else {
+        panic!("jt-mls-02 is a Commit");
+    };
+    *group_info_option = GroupInfoOption::Unknown {
+        representation: 3,
+        payload: vec![0xaa, 0xbb],
+    };
+    let body = request
+        .encode(WireProfile::Extensions190, &AppDataDictionary::default())
+        .unwrap();
+
+    // The decoder skips the payload and reaches the following fields;
+    // the hub, which needs the GroupInfo, refuses the request itself.
+    // InvalidRequest is a 400, not an internal Encode failure (500).
+    let error = hub.update(&room, &a_example(), &body).await.unwrap_err();
+    assert!(matches!(error, HubError::InvalidRequest(_)), "{error:?}");
+    close_hub(store, hub).await;
+}
+
+#[tokio::test]
 async fn the_hub_drops_an_oversized_dictionary_and_keeps_the_update() {
     let dir = tempfile::tempdir().unwrap();
     let profiles = BTreeMap::from([(a_example(), WireProfile::Extensions190)]);
@@ -148,12 +180,16 @@ async fn the_hub_drops_an_oversized_dictionary_and_keeps_the_update() {
     // 99 bytes: a two-byte varint (RFC 9420 §2.1.2, prefix 0b01).
     let length = u16::try_from(content.len()).unwrap();
     assert!((64..0x4000).contains(&length));
-    let body = [
-        jt_mls_02(),
-        (length | 0x4000).to_be_bytes().to_vec(),
-        content,
-    ]
-    .concat();
+    // PR #203 wraps the bundle's GroupInfo under Extensions190. Encode
+    // that, then replace the empty dictionary the encoder adds with the
+    // oversized one.
+    let request = UpdateRequest::tls_deserialize_exact(&jt_mls_02()[..]).unwrap();
+    let mut body = request
+        .encode(WireProfile::Extensions190, &AppDataDictionary::default())
+        .unwrap();
+    assert_eq!(body.pop(), Some(0x00), "the empty dictionary");
+    body.extend((length | 0x4000).to_be_bytes());
+    body.extend(content);
 
     // Dropped, not refused (decision mimid-1wgh.353): the update is the
     // hub's to judge as if it had no extensions.
@@ -209,9 +245,33 @@ async fn the_peer_client_speaks_a_peers_profile_on_update() {
     };
     let plain = jt_mls_02();
     let request = UpdateRequest::tls_deserialize_exact(&plain[..]).unwrap();
-    for (profile, sent, answer) in [
+    // HavenDiv12 differs from protocol-07 only for a partial GroupInfo,
+    // so give the peer one rather than jt-mls-02's full one.
+    let mut partial = request.clone();
+    let HandshakeBundle::Commit {
+        group_info_option, ..
+    } = &mut partial.bundle
+    else {
+        panic!("jt-mls-02 is a Commit");
+    };
+    *group_info_option = GroupInfoOption::Partial {
+        partial_group_info: PartialGroupInfo::new(
+            RatchetTreePresence::NoRatchetTree,
+            &[0x00], // group_info_extensions<V>: empty
+            &[0x51, 0x52, 0x53],
+        )
+        .unwrap(),
+    };
+    let partial_plain = partial.tls_serialize_detached().unwrap();
+    let partial_haven = partial
+        .encode(WireProfile::HavenDiv12, &AppDataDictionary::default())
+        .unwrap();
+    assert_ne!(partial_plain, partial_haven);
+    let no_extensions = AppDataDictionary::default();
+    for (profile, sent, input, answer) in [
         (
             WireProfile::Draft07,
+            plain.clone(),
             plain.clone(),
             response.tls_serialize_detached().unwrap(),
         ),
@@ -220,7 +280,16 @@ async fn the_peer_client_speaks_a_peers_profile_on_update() {
             request
                 .encode(WireProfile::Extensions190, &AppDataDictionary::default())
                 .unwrap(),
+            plain.clone(),
             response.encode(WireProfile::Extensions190, &ext()).unwrap(),
+        ),
+        (
+            WireProfile::HavenDiv12,
+            partial_haven,
+            partial_plain,
+            response
+                .encode(WireProfile::HavenDiv12, &no_extensions)
+                .unwrap(),
         ),
     ] {
         let (base, seen) = start(answer).await;
@@ -231,7 +300,7 @@ async fn the_peer_client_speaks_a_peers_profile_on_update() {
         .unwrap()
         .with_wire_profiles(BTreeMap::from([(b.clone(), profile)]));
         let got = client
-            .update(&b, "mimi://b.example/r/one", plain.clone())
+            .update(&b, "mimi://b.example/r/one", input)
             .await
             .unwrap();
         // The peer gets its encoding; the caller gets protocol-07 back.

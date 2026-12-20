@@ -200,6 +200,8 @@ async fn the_peer_client_speaks_a_peers_profile_on_key_material() {
             [plain.clone(), vec![0x00]].concat(),
             extensions190,
         ),
+        // HavenDiv12 has no extension field: protocol-07's bytes.
+        (WireProfile::HavenDiv12, plain.clone(), draft07.clone()),
     ] {
         let (base, seen) = start(answer).await;
         let client = PeerClient::new(
@@ -250,6 +252,9 @@ async fn the_peer_client_names_required_components_to_a_190_peer_only() {
             WireProfile::Extensions190,
             [plain.clone(), entry.to_vec()].concat(),
         ),
+        // HavenDiv12 cannot carry the required-components entry, so the
+        // signed request goes unchanged.
+        (WireProfile::HavenDiv12, plain.clone()),
     ] {
         // noConsent has no clients, so both profiles encode it alike.
         let (base, seen) = start(answer.clone()).await;

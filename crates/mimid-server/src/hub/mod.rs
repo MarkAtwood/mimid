@@ -413,7 +413,8 @@ pub struct Hub {
     requirements: HubRequirements,
     limits: FieldLimits,
     /// Peers that speak an encoding other than protocol-07 for the
-    /// messages #190 extends (bead mimid-1wgh.55.5).
+    /// messages #190 extends or for `GroupInfoOption` (beads
+    /// mimid-1wgh.55.5, mimid-1wgh.55.8).
     wire_profiles: BTreeMap<Domain, mimi_protocol::WireProfile>,
     /// The longest Welcome fanout body and groupInfo response the hub
     /// makes: [`crate::http::MAX_BODY_LEN`], which bounds what a peer reads
@@ -1284,8 +1285,13 @@ impl Hub {
     /// response are in that profile's encoding; extensions the peer sends
     /// are logged and otherwise ignored (decision mimid-1wgh.353), and a
     /// refusal carries its reason as a
-    /// [`mimi_protocol::RefusalReason`] (decision mimid-1wgh.354). To a
-    /// protocol-07 peer the response is protocol-07's, unchanged.
+    /// [`mimi_protocol::RefusalReason`] (decision mimid-1wgh.354) when
+    /// the profile has extension dictionaries. To a protocol-07 peer the
+    /// response is protocol-07's, unchanged. An
+    /// [`mimi_protocol::GroupInfoOption::Unknown`] that the profile could
+    /// skip is unusable by the hub, which needs the GroupInfo: it is
+    /// [`HubError::InvalidRequest`], not an internal encoding failure
+    /// (decision mimid-1wgh.389).
     pub async fn update(
         &self,
         room_id: &str,
@@ -1293,7 +1299,9 @@ impl Hub {
         request: &[u8],
     ) -> Result<Vec<u8>, HubError> {
         use mimi_mls::tls_codec::{Deserialize, Serialize};
-        use mimi_protocol::{UpdateRequest, UpdateRoomResponse, WireProfile};
+        use mimi_protocol::{
+            GroupInfoOption, HandshakeBundle, UpdateRequest, UpdateRoomResponse, WireProfile,
+        };
 
         let profile = self.wire_profile(from);
         if profile == WireProfile::Draft07 {
@@ -1301,6 +1309,19 @@ impl Hub {
         }
         let (decoded, extensions) =
             UpdateRequest::decode(profile, request).map_err(HubError::InvalidRequest)?;
+        // Extensions190 can skip a GroupInfoOption representation it does
+        // not know, but the hub needs the GroupInfo to stage the Commit.
+        // Reject it as an unusable request, not as an internal encoding
+        // failure (decision mimid-1wgh.389).
+        if let HandshakeBundle::Commit {
+            group_info_option: GroupInfoOption::Unknown { representation, .. },
+            ..
+        } = &decoded.bundle
+        {
+            return Err(HubError::InvalidRequest(
+                mimi_mls::tls_codec::Error::UnknownValue(u64::from(*representation)),
+            ));
+        }
         if !extensions.is_empty() {
             let components: Vec<u16> = extensions
                 .dictionary()
@@ -1318,26 +1339,32 @@ impl Hub {
         let plain = decoded.tls_serialize_detached().map_err(HubError::Encode)?;
         let (answer, reason) = update::update(self, room_id, from, &plain).await?;
         let extensions = match reason {
-            Some(reason) => mimi_protocol::RefusalReason::new(&reason.uri())
-                .map_err(|error| {
-                    HubError::Encode(mimi_mls::tls_codec::Error::EncodingError(error.to_string()))
-                })?
-                .to_dictionary()
-                .map_err(HubError::Encode)?,
-            None => mimi_mls::wire::AppDataDictionary::default(),
+            Some(reason) if profile.has_extension_fields() => {
+                mimi_protocol::RefusalReason::new(&reason.uri())
+                    .map_err(|error| {
+                        HubError::Encode(mimi_mls::tls_codec::Error::EncodingError(
+                            error.to_string(),
+                        ))
+                    })?
+                    .to_dictionary()
+                    .map_err(HubError::Encode)?
+            }
+            _ => mimi_mls::wire::AppDataDictionary::default(),
         };
         UpdateRoomResponse::tls_deserialize_exact(&answer[..])
             .and_then(|response| response.encode(profile, &extensions))
             .map_err(HubError::Encode)
     }
 
-    /// The encoding `domain` speaks for the messages #190 extends.
+    /// The encoding `domain` speaks for the messages #190 extends and
+    /// for `GroupInfoOption` (PR #203, Haven DIV-12).
     pub fn wire_profile(&self, domain: &Domain) -> mimi_protocol::WireProfile {
         self.wire_profiles.get(domain).copied().unwrap_or_default()
     }
 
     /// Speaks `profiles`' encodings to those peers for the messages #190
-    /// extends (bead mimid-1wgh.55.5); protocol-07 to every other.
+    /// extends and for `GroupInfoOption` (beads mimid-1wgh.55.5,
+    /// mimid-1wgh.55.8); protocol-07 to every other.
     #[must_use]
     pub fn with_wire_profiles(
         mut self,

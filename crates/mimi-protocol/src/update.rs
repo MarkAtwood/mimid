@@ -6,7 +6,9 @@ use mimi_mls::wire::{
     AppDataDictionary, ContentType, GroupInfo, MLSMessage, PartialGroupInfo, ProposalRef,
     RatchetTreeOption, Welcome, WireFormat,
 };
-use tls_codec::{Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize};
+use tls_codec::{
+    Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice, VLBytes,
+};
 
 use crate::Utf8String;
 use crate::wire_profile::{ReceivedExtensions, WireProfile, exact};
@@ -68,8 +70,18 @@ fn require(valid: Result<(), tls_codec::Error>) -> Result<(), tls_codec::Error> 
 /// `GroupInfoOption` (protocol-07 §5.3), one arm per
 /// `GroupInfoRepresentation` value.
 ///
-/// Decoding rejects `reserved(0)` and the undefined values 3 to 255 with
-/// [`tls_codec::Error::UnknownValue`] (decision mimid-1wgh.5.52).
+/// protocol-07 follows the representation with a bare `GroupInfo` or
+/// `PartialGroupInfo`. PR #203 wraps either in `opaque payload<V>` so a
+/// receiver can skip a representation it does not implement; Haven
+/// DIV-12 length-prefixes only the partial payload (decisions
+/// mimid-1wgh.55.8, mimid-1wgh.389). [`WireProfile`] selects the
+/// encoding; the `tls_codec` traits stay protocol-07.
+///
+/// Under [`WireProfile::Extensions190`] an undefined representation
+/// (3 to 255) is read as [`GroupInfoOption::Unknown`] with its opaque
+/// payload, so the fields after it still parse. `reserved(0)` is refused
+/// everywhere; protocol-07 and Haven DIV-12 refuse undefined
+/// representations too (decision mimid-1wgh.5.52).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GroupInfoOption {
     /// `full(1)`: the entire GroupInfo.
@@ -83,11 +95,156 @@ pub enum GroupInfoOption {
         /// `PartialGroupInfo partialGroupInfo`.
         partial_group_info: PartialGroupInfo,
     },
+    /// A representation whose opaque payload is kept without being
+    /// decoded, as PR #203 frames it. [`WireProfile::Extensions190`]
+    /// reads an undefined representation (3 to 255) this way so the
+    /// fields after it still parse. [`WireProfile::HavenDiv12`] reads a
+    /// `partial(2)` payload this way when it is not a
+    /// `PartialGroupInfo`, because Haven treats that payload as opaque;
+    /// the hub then refuses it as unusable (decision mimid-1wgh.389).
+    /// The legacy protocol-07 codec refuses this arm.
+    Unknown {
+        /// The `GroupInfoRepresentation` value.
+        representation: u8,
+        /// The bytes of the `opaque payload<V>`, without its length.
+        payload: Vec<u8>,
+    },
 }
 
 impl GroupInfoOption {
     const FULL: u8 = 1;
     const PARTIAL: u8 = 2;
+
+    /// Encodes this option under `profile`, including the
+    /// `GroupInfoRepresentation` byte.
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error if a payload cannot be encoded, or for
+    /// [`GroupInfoOption::Unknown`] under a profile that cannot carry it
+    /// (decision mimid-1wgh.389).
+    pub fn encode(&self, profile: WireProfile) -> Result<Vec<u8>, tls_codec::Error> {
+        let mut out = Vec::new();
+        self.write_for(profile, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes exactly one option under `profile`, refusing trailing
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error for a malformed payload, `reserved(0)`, an
+    /// unknown representation under a profile that cannot skip it, or
+    /// trailing bytes.
+    pub fn decode(profile: WireProfile, bytes: &[u8]) -> Result<Self, tls_codec::Error> {
+        exact(bytes, |reader| Self::read_for(profile, reader))
+    }
+
+    /// Writes this option under `profile`.
+    fn write_for<W: Write>(
+        &self,
+        profile: WireProfile,
+        writer: &mut W,
+    ) -> Result<usize, tls_codec::Error> {
+        match self {
+            Self::Full { group_info } => match profile {
+                WireProfile::Draft07 | WireProfile::HavenDiv12 => {
+                    Ok(Self::FULL.tls_serialize(writer)? + group_info.tls_serialize(writer)?)
+                }
+                WireProfile::Extensions190 => {
+                    let payload = group_info.tls_serialize_detached()?;
+                    Ok(Self::FULL.tls_serialize(writer)?
+                        + VLByteSlice(&payload).tls_serialize(writer)?)
+                }
+            },
+            Self::Partial { partial_group_info } => match profile {
+                WireProfile::Draft07 => Ok(Self::PARTIAL.tls_serialize(writer)?
+                    + partial_group_info.tls_serialize(writer)?),
+                WireProfile::Extensions190 | WireProfile::HavenDiv12 => {
+                    let payload = partial_group_info.tls_serialize_detached()?;
+                    Ok(Self::PARTIAL.tls_serialize(writer)?
+                        + VLByteSlice(&payload).tls_serialize(writer)?)
+                }
+            },
+            Self::Unknown {
+                representation,
+                payload,
+            } => match profile {
+                // Only undefined representations have no protocol-07
+                // arm; reserved 0 and the known arms cannot be sent as
+                // Unknown (decision mimid-1wgh.389).
+                WireProfile::Extensions190 if *representation >= 3 => Ok(representation
+                    .tls_serialize(writer)?
+                    + VLByteSlice(payload).tls_serialize(writer)?),
+                // HavenDiv12 frames a partial payload opaquely, so an
+                // undecoded partial can go back exactly as it arrived.
+                WireProfile::HavenDiv12 if *representation == Self::PARTIAL => {
+                    Ok(representation.tls_serialize(writer)?
+                        + VLByteSlice(payload).tls_serialize(writer)?)
+                }
+                _ => Err(tls_codec::Error::EncodingError(format!(
+                    "GroupInfoOption::Unknown representation {representation} \
+                     cannot be encoded under {profile:?}"
+                ))),
+            },
+        }
+    }
+
+    /// Reads this option under `profile`. `reader` may have following
+    /// fields, so an unknown payload is consumed by its length.
+    fn read_for<R: Read>(profile: WireProfile, reader: &mut R) -> Result<Self, tls_codec::Error> {
+        let representation = u8::tls_deserialize(reader)?;
+        match representation {
+            Self::FULL => match profile {
+                WireProfile::Draft07 | WireProfile::HavenDiv12 => Ok(Self::Full {
+                    group_info: GroupInfo::tls_deserialize(reader)?,
+                }),
+                WireProfile::Extensions190 => Ok(Self::Full {
+                    group_info: read_payload(reader)?,
+                }),
+            },
+            Self::PARTIAL => match profile {
+                WireProfile::Draft07 => Ok(Self::Partial {
+                    partial_group_info: PartialGroupInfo::tls_deserialize(reader)?,
+                }),
+                WireProfile::Extensions190 => Ok(Self::Partial {
+                    partial_group_info: read_payload(reader)?,
+                }),
+                WireProfile::HavenDiv12 => {
+                    // Haven frames only the partial payload, and its
+                    // decoder may not parse it. Keep it opaque when it is
+                    // not a PartialGroupInfo so the following fields
+                    // still parse and the bytes round-trip.
+                    let payload = VLBytes::tls_deserialize(reader)?;
+                    match PartialGroupInfo::tls_deserialize_exact(payload.as_slice()) {
+                        Ok(partial_group_info) => Ok(Self::Partial { partial_group_info }),
+                        Err(_) => Ok(Self::Unknown {
+                            representation: Self::PARTIAL,
+                            payload: payload.into(),
+                        }),
+                    }
+                }
+            },
+            // protocol-07 §5.3 reserves 0 (decision mimid-1wgh.5.52).
+            0 => Err(tls_codec::Error::UnknownValue(0)),
+            other => match profile {
+                WireProfile::Extensions190 => Ok(Self::Unknown {
+                    representation: other,
+                    payload: VLBytes::tls_deserialize(reader)?.into(),
+                }),
+                WireProfile::Draft07 | WireProfile::HavenDiv12 => {
+                    Err(tls_codec::Error::UnknownValue(other.into()))
+                }
+            },
+        }
+    }
+}
+
+/// Reads an `opaque payload<V>` and decodes exactly one `T` from it.
+fn read_payload<T: Deserialize, R: Read>(reader: &mut R) -> Result<T, tls_codec::Error> {
+    let payload = VLBytes::tls_deserialize(reader)?;
+    T::tls_deserialize_exact(payload.as_slice())
 }
 
 impl Size for GroupInfoOption {
@@ -95,35 +252,22 @@ impl Size for GroupInfoOption {
         1 + match self {
             Self::Full { group_info } => group_info.tls_serialized_len(),
             Self::Partial { partial_group_info } => partial_group_info.tls_serialized_len(),
+            // The skippable form's size, which is the only way Unknown
+            // can be encoded; the legacy `Serialize` refuses it.
+            Self::Unknown { payload, .. } => VLByteSlice(payload).tls_serialized_len(),
         }
     }
 }
 
 impl Serialize for GroupInfoOption {
     fn tls_serialize<W: Write>(&self, writer: &mut W) -> Result<usize, tls_codec::Error> {
-        Ok(match self {
-            Self::Full { group_info } => {
-                Self::FULL.tls_serialize(writer)? + group_info.tls_serialize(writer)?
-            }
-            Self::Partial { partial_group_info } => {
-                Self::PARTIAL.tls_serialize(writer)? + partial_group_info.tls_serialize(writer)?
-            }
-        })
+        self.write_for(WireProfile::Draft07, writer)
     }
 }
 
 impl Deserialize for GroupInfoOption {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        match u8::tls_deserialize(bytes)? {
-            Self::FULL => Ok(Self::Full {
-                group_info: GroupInfo::tls_deserialize(bytes)?,
-            }),
-            Self::PARTIAL => Ok(Self::Partial {
-                partial_group_info: PartialGroupInfo::tls_deserialize(bytes)?,
-            }),
-            // protocol-07 §5.3; decision mimid-1wgh.5.52
-            other => Err(tls_codec::Error::UnknownValue(other.into())),
-        }
+        Self::read_for(WireProfile::Draft07, bytes)
     }
 }
 
@@ -187,6 +331,79 @@ impl HandshakeBundle {
     }
 }
 
+impl HandshakeBundle {
+    /// Encodes this bundle under `profile`.
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error if an arm is inconsistent or a payload cannot
+    /// be encoded under `profile`.
+    pub fn encode(&self, profile: WireProfile) -> Result<Vec<u8>, tls_codec::Error> {
+        let mut out = Vec::new();
+        self.write_for(profile, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes exactly one bundle under `profile`, refusing trailing
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error for anything malformed, an arm inconsistent
+    /// with its content type, or trailing bytes.
+    pub fn decode(profile: WireProfile, bytes: &[u8]) -> Result<Self, tls_codec::Error> {
+        exact(bytes, |reader| Self::read_for(profile, reader))
+    }
+
+    /// Writes this bundle under `profile`.
+    fn write_for<W: Write>(
+        &self,
+        profile: WireProfile,
+        writer: &mut W,
+    ) -> Result<usize, tls_codec::Error> {
+        require(self.check())?;
+        Ok(match self {
+            Self::Commit {
+                proposal_or_commit,
+                welcome,
+                group_info_option,
+                ratchet_tree_option,
+            } => {
+                proposal_or_commit.tls_serialize(writer)?
+                    + welcome.tls_serialize(writer)?
+                    + group_info_option.write_for(profile, writer)?
+                    + ratchet_tree_option.tls_serialize(writer)?
+            }
+            Self::Proposal {
+                proposal_or_commit,
+                more_proposals,
+            } => {
+                proposal_or_commit.tls_serialize(writer)? + more_proposals.tls_serialize(writer)?
+            }
+        })
+    }
+
+    /// Reads this bundle under `profile`.
+    fn read_for<R: Read>(profile: WireProfile, reader: &mut R) -> Result<Self, tls_codec::Error> {
+        let proposal_or_commit = MLSMessage::tls_deserialize(reader)?;
+        let bundle = match handshake_content_type(&proposal_or_commit)? {
+            ContentType::Commit => Self::Commit {
+                proposal_or_commit,
+                welcome: Option::<Welcome>::tls_deserialize(reader)?,
+                group_info_option: GroupInfoOption::read_for(profile, reader)?,
+                ratchet_tree_option: RatchetTreeOption::tls_deserialize(reader)?,
+            },
+            // handshake_content_type returns only Commit or Proposal.
+            _ => Self::Proposal {
+                proposal_or_commit,
+                more_proposals: Vec::<MLSMessage>::tls_deserialize(reader)?,
+            },
+        };
+        bundle.check()?;
+        Ok(bundle)
+    }
+}
+
 impl Size for HandshakeBundle {
     fn tls_serialized_len(&self) -> usize {
         match self {
@@ -211,47 +428,13 @@ impl Size for HandshakeBundle {
 
 impl Serialize for HandshakeBundle {
     fn tls_serialize<W: Write>(&self, writer: &mut W) -> Result<usize, tls_codec::Error> {
-        require(self.check())?;
-        Ok(match self {
-            Self::Commit {
-                proposal_or_commit,
-                welcome,
-                group_info_option,
-                ratchet_tree_option,
-            } => {
-                proposal_or_commit.tls_serialize(writer)?
-                    + welcome.tls_serialize(writer)?
-                    + group_info_option.tls_serialize(writer)?
-                    + ratchet_tree_option.tls_serialize(writer)?
-            }
-            Self::Proposal {
-                proposal_or_commit,
-                more_proposals,
-            } => {
-                proposal_or_commit.tls_serialize(writer)? + more_proposals.tls_serialize(writer)?
-            }
-        })
+        self.write_for(WireProfile::Draft07, writer)
     }
 }
 
 impl Deserialize for HandshakeBundle {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let proposal_or_commit = MLSMessage::tls_deserialize(bytes)?;
-        let bundle = match handshake_content_type(&proposal_or_commit)? {
-            ContentType::Commit => Self::Commit {
-                proposal_or_commit,
-                welcome: Option::<Welcome>::tls_deserialize(bytes)?,
-                group_info_option: GroupInfoOption::tls_deserialize(bytes)?,
-                ratchet_tree_option: RatchetTreeOption::tls_deserialize(bytes)?,
-            },
-            // handshake_content_type returns only Commit or Proposal.
-            _ => Self::Proposal {
-                proposal_or_commit,
-                more_proposals: Vec::<MLSMessage>::tls_deserialize(bytes)?,
-            },
-        };
-        bundle.check()?;
-        Ok(bundle)
+        Self::read_for(WireProfile::Draft07, bytes)
     }
 }
 
@@ -273,20 +456,22 @@ impl UpdateRequest {
     /// # Errors
     ///
     /// A tls_codec error if the bundle cannot be encoded, or if
-    /// `extensions` is not empty under [`WireProfile::Draft07`] or over the caps
-    /// (decision mimid-1wgh.353).
+    /// `extensions` is not empty under a profile with no extension field
+    /// ([`WireProfile::Draft07`], [`WireProfile::HavenDiv12`]) or over
+    /// the caps (decision mimid-1wgh.353).
     pub fn encode(
         &self,
         profile: WireProfile,
         extensions: &AppDataDictionary,
     ) -> Result<Vec<u8>, tls_codec::Error> {
-        let mut out = self.tls_serialize_detached()?;
+        let mut out = Vec::new();
+        self.bundle.write_for(profile, &mut out)?;
         profile.write_extensions(extensions, &mut out)?;
         Ok(out)
     }
 
     /// Decodes all of `bytes` under `profile`: the request and its
-    /// extensions (empty under [`WireProfile::Draft07`]).
+    /// extensions (empty under a profile with no extension field).
     ///
     /// An extensions dictionary over the caps or malformed inside is
     /// dropped, not refused (decision mimid-1wgh.353).
@@ -299,8 +484,8 @@ impl UpdateRequest {
         bytes: &[u8],
     ) -> Result<(Self, ReceivedExtensions), tls_codec::Error> {
         exact(bytes, |reader| {
-            let request = Self::tls_deserialize(reader)?;
-            Ok((request, profile.read_extensions(reader)?))
+            let bundle = HandshakeBundle::read_for(profile, reader)?;
+            Ok((Self { bundle }, profile.read_extensions(reader)?))
         })
     }
 }
@@ -402,8 +587,9 @@ impl UpdateRoomResponse {
     /// # Errors
     ///
     /// A tls_codec error if a field cannot be encoded, or if `extensions`
-    /// is not empty under [`WireProfile::Draft07`] or over the caps
-    /// (decision mimid-1wgh.353).
+    /// is not empty under a profile with no extension field
+    /// ([`WireProfile::Draft07`], [`WireProfile::HavenDiv12`]) or over
+    /// the caps (decision mimid-1wgh.353).
     pub fn encode(
         &self,
         profile: WireProfile,
@@ -415,7 +601,7 @@ impl UpdateRoomResponse {
     }
 
     /// Decodes all of `bytes` under `profile`: the response and its
-    /// extensions (empty under [`WireProfile::Draft07`]).
+    /// extensions (empty under a profile with no extension field).
     ///
     /// An extensions dictionary over the caps or malformed inside is
     /// dropped, not refused (decision mimid-1wgh.353).

@@ -1103,6 +1103,10 @@ fn stage_commit(
             partial_group_info.ratchet_tree_presence(),
             RatchetTreePresence::Present | RatchetTreePresence::Added
         ),
+        // Only a profile that can skip it produces this arm, and
+        // `Hub::update` refuses it before transcoding to protocol-07
+        // (decision mimid-1wgh.389). There is no tree to inspect here.
+        GroupInfoOption::Unknown { .. } => false,
     };
     if embeds_tree {
         return refused(
@@ -1132,6 +1136,16 @@ fn stage_commit(
             .map(|()| [&GROUP_INFO_MESSAGE_HEADER[..], group_info.as_bytes()].concat()),
         GroupInfoOption::Partial { partial_group_info } => {
             room.observer.group_info(partial_group_info)
+        }
+        // As above: `Hub::update` rejects this before it can reach the
+        // staging code, but the hub needs GroupInfo and must not treat an
+        // unknown representation as one.
+        GroupInfoOption::Unknown { .. } => {
+            return refused(
+                room,
+                "the GroupInfo representation is not supported",
+                Reason::GroupInfoInvalid,
+            );
         }
     };
     let group_info = match group_info {

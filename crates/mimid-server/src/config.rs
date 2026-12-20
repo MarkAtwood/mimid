@@ -124,10 +124,12 @@
 //! header = "x-client-cert"   # base64 DER of the leaf certificate
 //!
 //! # Optional: peers that opted in to the mimi-protocol #190 extension
-//! # points (draft PR #220) for keyMaterial and update; every other peer
-//! # gets protocol-07 bytes (decision mimid-1wgh.353).
+//! # points (draft PR #220) for keyMaterial and update, or to Haven's
+//! # DIV-12 length-prefixed partial GroupInfoOption; every other peer
+//! # gets protocol-07 bytes (decisions mimid-1wgh.353, mimid-1wgh.389).
 //! [wire_profiles]
 //! "b.example" = "extensions190"   # default: "draft07"
+//! "haven.example" = "haven-div12"
 //!
 //! # Optional: OpenTelemetry export over OTLP/HTTP (mimid_telemetry).
 //! [telemetry]
@@ -284,10 +286,11 @@ pub struct Config {
     #[serde(default)]
     pub peer_tls: crate::tls::PeerTlsConfig,
     /// Peers that speak an encoding other than protocol-07 for the
-    /// messages mimi-protocol #190 extends (bead mimid-1wgh.55.5). Each
-    /// must be in `peers`. Off for any peer not named: opting in is per
-    /// peer, because the two encodings cannot be told apart from the bytes
-    /// (decision mimid-1wgh.353).
+    /// messages mimi-protocol #190 extends or for `GroupInfoOption`
+    /// (beads mimid-1wgh.55.5, mimid-1wgh.55.8). Each must be in
+    /// `peers`. Off for any peer not named: opting in is per peer,
+    /// because the encodings cannot be told apart from the bytes
+    /// (decisions mimid-1wgh.353, mimid-1wgh.389).
     #[serde(default)]
     pub wire_profiles: BTreeMap<Domain, WireProfileSetting>,
     /// OpenTelemetry export (bead mimid-ndov); off when absent.
@@ -954,14 +957,20 @@ impl Config {
 }
 
 /// `[wire_profiles]` values: the encoding a peer speaks for the
-/// messages mimi-protocol #190 extends.
+/// messages mimi-protocol #190 extends and for §5.3's
+/// `GroupInfoOption`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WireProfileSetting {
     /// protocol-07 as published.
     Draft07,
-    /// protocol-07 with the #190 extension points (draft PR #220).
+    /// protocol-07 with the #190 extension points (draft PR #220) and
+    /// PR #203's `opaque payload<V>` GroupInfoOption arms.
     Extensions190,
+    /// Haven's DIV-12: protocol-07 with only a length-prefixed partial
+    /// GroupInfoOption, and no #190 extension dictionaries.
+    #[serde(rename = "haven-div12")]
+    HavenDiv12,
 }
 
 impl From<WireProfileSetting> for mimi_protocol::WireProfile {
@@ -969,6 +978,7 @@ impl From<WireProfileSetting> for mimi_protocol::WireProfile {
         match setting {
             WireProfileSetting::Draft07 => Self::Draft07,
             WireProfileSetting::Extensions190 => Self::Extensions190,
+            WireProfileSetting::HavenDiv12 => Self::HavenDiv12,
         }
     }
 }
@@ -1277,6 +1287,18 @@ mod tests {
         assert_eq!(
             mimi_protocol::WireProfile::from(WireProfileSetting::Draft07),
             mimi_protocol::WireProfile::Draft07
+        );
+        let haven = Config::parse(&format!(
+            "{VALID}\n[wire_profiles]\n\"b.example\" = \"haven-div12\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            haven.wire_profiles[&domain("b.example")],
+            WireProfileSetting::HavenDiv12
+        );
+        assert_eq!(
+            mimi_protocol::WireProfile::from(WireProfileSetting::HavenDiv12),
+            mimi_protocol::WireProfile::HavenDiv12
         );
         let unknown = format!("{VALID}\n[wire_profiles]\n\"z.example\" = \"draft07\"\n");
         assert!(matches!(

@@ -331,7 +331,8 @@ pub struct PeerClient {
     /// unsigned.
     signer: Option<Arc<crate::provider_auth::RequestSigner>>,
     /// Peers that speak an encoding other than protocol-07 for the
-    /// messages #190 extends (bead mimid-1wgh.55.5).
+    /// messages #190 extends or for `GroupInfoOption` (beads
+    /// mimid-1wgh.55.5, mimid-1wgh.55.8).
     profiles: BTreeMap<Domain, WireProfile>,
     /// keyMaterial answers held until a #190 peer's retry hint runs out
     /// (decision mimid-1wgh.356).
@@ -552,7 +553,8 @@ impl PeerClient {
     }
 
     /// Speaks `profiles`' encodings to those peers for the messages #190
-    /// extends (bead mimid-1wgh.55.5); protocol-07 to every other.
+    /// extends and for `GroupInfoOption` (beads mimid-1wgh.55.5,
+    /// mimid-1wgh.55.8); protocol-07 to every other.
     #[must_use]
     pub fn with_wire_profiles(mut self, profiles: BTreeMap<Domain, WireProfile>) -> Self {
         self.profiles = profiles;
@@ -897,7 +899,10 @@ impl PeerClient {
         required_components: &[u16],
     ) -> Result<Vec<u8>, PeerError> {
         let profile = self.profile(domain);
-        if profile == WireProfile::Draft07 {
+        // HavenDiv12 has no #190 extension dictionaries, so its
+        // keyMaterial encoding is protocol-07's (decision
+        // mimid-1wgh.389).
+        if !profile.has_extension_fields() {
             return self
                 .post_read(domain, Endpoint::KeyMaterial, target_user, body)
                 .await;
