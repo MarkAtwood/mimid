@@ -21,7 +21,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{
     ALICE, APP_COMPONENTS, BOB, FRANK_AAD_ONLY, FixedClock, HUB_IDENTITY, ROOM_APP_COMPONENTS,
-    ROOM_ID, SAFE_AAD, franking_agent, no_components,
+    ROOM_ID, SAFE_AAD, franking_agent, no_components, set_consent_decision,
 };
 use key_packages::*;
 use mimi_mls::KeyPackageKind;
@@ -44,7 +44,7 @@ use mimid_server::follower::relay::LocalUser;
 use mimid_server::follower::{Follower, FollowerError};
 use mimid_server::http::router;
 use mimid_server::hub::Hub;
-use mimid_server::store::{KeyPackageInsert, NewKeyPackage, Store};
+use mimid_server::store::{ConsentDecision, KeyPackageInsert, NewKeyPackage, Store};
 use tower::ServiceExt;
 
 /// The target user, at this provider (b.example).
@@ -78,6 +78,13 @@ fn hub_domain() -> Domain {
 /// protocol mls10 (1), userStatus noConsent (5), userUri, empty clients.
 fn no_consent(user: &str) -> Vec<u8> {
     [&[0x01, 0x05][..], &opaque(user.as_bytes()), &[0x00]].concat()
+}
+
+/// The hand-encoded `noConsentForThisRoom` response for `user`
+/// (protocol-07 §5.2): protocol mls10 (1), userStatus 6, userUri, empty
+/// clients.
+fn no_consent_for_this_room(user: &str) -> Vec<u8> {
+    [&[0x01, 0x06][..], &opaque(user.as_bytes()), &[0x00]].concat()
 }
 
 fn ask() -> Ask<'static> {
@@ -125,6 +132,29 @@ impl Provider {
     }
 
     async fn open_configured(reuse: Option<bool>, limits: InboundKeyMaterialLimits) -> Self {
+        let provider = Self::open_unconsented(reuse, limits).await;
+        // These tests are about KeyPackages, not consent (decision
+        // mimid-1wgh.369). Give their targets explicit accounts and an
+        // explicit any-room grant, rather than relying on the old
+        // implicit allow.
+        for target in [TARGET, OTHER_TARGET] {
+            set_consent_decision(
+                &provider.store,
+                &domain("b.example"),
+                target,
+                REQUESTER,
+                None,
+                ConsentDecision::Grant,
+                now_ms(),
+            )
+            .await;
+        }
+        provider
+    }
+
+    /// A provider whose targets have no account and no consent records,
+    /// for the consent tests.
+    async fn open_unconsented(reuse: Option<bool>, limits: InboundKeyMaterialLimits) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
         let store = Store::open_without_fsync(&path, &domain("b.example"))
@@ -398,6 +428,212 @@ async fn unknown_and_foreign_users_get_no_consent() {
         .await
         .unwrap();
     assert_eq!(response, no_consent(cathy));
+}
+
+/// Explicit is the default: a client without an account and an account
+/// without a decision are both refused, and the room/any-room/other-room
+/// precedence is the one decision mimid-1wgh.369 fixes.
+#[tokio::test]
+async fn explicit_key_material_consent_applies_its_scope_order() {
+    let p = Provider::open_unconsented(None, InboundKeyMaterialLimits::UNLIMITED).await;
+    let phone = client(TARGET, 30 * DAY, &[]);
+    let kp = || key_package(&phone, false);
+
+    // A client with no account is not an implicit account.
+    p.upload(TARGET, &kp()).await;
+    assert_eq!(p.serve(&request(&ask())).await, no_consent(TARGET));
+    assert!(p.claims().await.is_empty());
+    assert_eq!(p.listed().await.len(), 1);
+
+    // An account defaults to explicit, so no decision is noConsent.
+    p.store
+        .create_account(&domain("b.example"), TARGET, now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        p.store.consent_mode(TARGET).await.unwrap(),
+        Some(mimid_server::store::ConsentMode::Explicit)
+    );
+    p.upload(TARGET, &kp()).await;
+    assert_eq!(p.serve(&request(&ask())).await, no_consent(TARGET));
+    assert!(p.claims().await.is_empty());
+    assert_eq!(p.listed().await.len(), 2);
+
+    // A grant only for another room is the protocol's
+    // noConsentForThisRoom distinction.
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        Some(OTHER_ROOM),
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
+    p.upload(TARGET, &kp()).await;
+    assert_eq!(
+        p.serve(&request(&ask())).await,
+        no_consent_for_this_room(TARGET)
+    );
+    assert!(p.claims().await.is_empty());
+
+    // An any-room revoke comes before the other-room grant; a room grant
+    // then overrides the any-room revoke.
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        None,
+        ConsentDecision::Revoke,
+        now_ms(),
+    )
+    .await;
+    p.upload(TARGET, &kp()).await;
+    assert_eq!(p.serve(&request(&ask())).await, no_consent(TARGET));
+    assert!(p.claims().await.is_empty());
+
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        Some(ROOM),
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
+    let granted = kp();
+    p.upload(TARGET, &granted).await;
+    let response = decode(&p.serve(&request(&ask())).await);
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response).len(), 1);
+    assert_eq!(p.claims().await.len(), 1);
+
+    // A room revoke beats an any-room grant and answers with the
+    // room-scoped code; nothing more is claimed.
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        None,
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        Some(ROOM),
+        ConsentDecision::Revoke,
+        now_ms(),
+    )
+    .await;
+    p.upload(TARGET, &kp()).await;
+    assert_eq!(
+        p.serve(&request(&ask())).await,
+        no_consent_for_this_room(TARGET)
+    );
+    assert_eq!(p.claims().await.len(), 1);
+}
+
+/// Implicit is opt-in: no decision allows, a matching revoke refuses,
+/// and a room grant or revoke takes precedence over the any-room row.
+#[tokio::test]
+async fn implicit_key_material_consent_allows_until_a_matching_revoke() {
+    let p = Provider::open_unconsented(None, InboundKeyMaterialLimits::UNLIMITED).await;
+    let account = p
+        .store
+        .create_account(&domain("b.example"), TARGET, now_ms())
+        .await
+        .unwrap();
+    assert!(!account.is_empty());
+    assert!(
+        p.store
+            .set_consent_mode(TARGET, mimid_server::store::ConsentMode::Implicit)
+            .await
+            .unwrap()
+    );
+
+    let phone = client(TARGET, 30 * DAY, &[]);
+    let first = key_package(&phone, false);
+    p.upload(TARGET, &first).await;
+    let response = decode(&p.serve(&request(&ask())).await);
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response), [first]);
+
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        None,
+        ConsentDecision::Revoke,
+        now_ms(),
+    )
+    .await;
+    p.upload(TARGET, &key_package(&phone, false)).await;
+    assert_eq!(p.serve(&request(&ask())).await, no_consent(TARGET));
+
+    // The room row wins over the any-room row in either mode.
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        Some(ROOM),
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
+    let granted = key_package(&phone, false);
+    p.upload(TARGET, &granted).await;
+    let response = decode(&p.serve(&request(&ask())).await);
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response).len(), 1);
+
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        Some(ROOM),
+        ConsentDecision::Revoke,
+        now_ms(),
+    )
+    .await;
+    p.upload(TARGET, &key_package(&phone, false)).await;
+    assert_eq!(
+        p.serve(&request(&ask())).await,
+        no_consent_for_this_room(TARGET)
+    );
+    assert_eq!(p.claims().await.len(), 2);
+}
+
+/// A revoke only for another room says nothing about this room, so the
+/// catch-all is noConsent, not noConsentForThisRoom.
+#[tokio::test]
+async fn an_other_room_revoke_is_no_consent() {
+    let p = Provider::open_unconsented(None, InboundKeyMaterialLimits::UNLIMITED).await;
+    p.upload(TARGET, &key_package(&client(TARGET, 30 * DAY, &[]), false))
+        .await;
+    set_consent_decision(
+        &p.store,
+        &domain("b.example"),
+        TARGET,
+        REQUESTER,
+        Some(OTHER_ROOM),
+        ConsentDecision::Revoke,
+        now_ms(),
+    )
+    .await;
+    assert_eq!(p.serve(&request(&ask())).await, no_consent(TARGET));
+    assert!(p.claims().await.is_empty());
+    assert_eq!(p.listed().await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1285,6 +1521,16 @@ async fn hub_asks_its_own_provider_for_the_components_the_room_requires() {
     let lacking = key_package_listing(&client(ZOE, 30 * DAY, &[]), &ROOM_REQUIRES[..8]);
     own.upload_key_package(&zoe, &lacking).await.unwrap();
     let adder = std::str::from_utf8(ADDER).unwrap();
+    set_consent_decision(
+        &store,
+        &common::domain(),
+        ZOE,
+        adder,
+        None,
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
     let body = || {
         request(&Ask {
             requesting_user: adder,
@@ -1368,6 +1614,16 @@ async fn hub_asks_for_no_components_past_the_cap() {
     let plain = key_package(&client(ZOE, 30 * DAY, &[]), false);
     own.upload_key_package(&zoe, &plain).await.unwrap();
     let adder = std::str::from_utf8(ADDER).unwrap();
+    set_consent_decision(
+        &store,
+        &common::domain(),
+        ZOE,
+        adder,
+        None,
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
     let body = || {
         request(&Ask {
             requesting_user: adder,
@@ -1419,6 +1675,16 @@ async fn hub_serves_its_own_users_in_process_after_its_policy_check() {
     let kp = key_package_listing(&client(ZOE, 30 * DAY, &[]), &ROOM_REQUIRES);
     own.upload_key_package(&zoe, &kp).await.unwrap();
     let adder = std::str::from_utf8(ADDER).unwrap();
+    set_consent_decision(
+        &store,
+        &common::domain(),
+        ZOE,
+        adder,
+        None,
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
     let asking = |requester: &'static str| Ask {
         requesting_user: requester,
         credential_identity: requester,
@@ -1474,6 +1740,16 @@ async fn remote_requester_gets_our_users_key_package_for_a_room_we_host_over_htt
     .await
     .unwrap();
     let adder = std::str::from_utf8(ADDER).unwrap();
+    set_consent_decision(
+        &store,
+        &common::domain(),
+        ZOE,
+        adder,
+        None,
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
     let body = request(&Ask {
         requesting_user: adder,
         credential_identity: adder,

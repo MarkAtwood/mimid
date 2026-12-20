@@ -46,6 +46,7 @@ use mimid_agent_core::{
     UserId, WorldAccess, rooms_at,
 };
 use mimid_agent_store::Store;
+use mimid_server::store::ConsentMode;
 use multi::{Multi, database, rows_of, rows_of_id, serve_admin, session_status, state_dir};
 use tokio::sync::Notify;
 
@@ -119,6 +120,17 @@ async fn start(
     let mut passwords = Vec::new();
     for name in names {
         let out = done(&config, &["add", name]).await;
+        // This fixture is about user removal, not the provider's consent
+        // policy (decision mimid-1wgh.369): keep pre-0040 implicit
+        // behaviour for the account the admin API just made.
+        let user = format!("mimi://a.example/u/{name}");
+        assert!(
+            server
+                .store
+                .set_consent_mode(&user, ConsentMode::Implicit)
+                .await
+                .unwrap()
+        );
         passwords.push(
             out.lines()
                 .find_map(|line| line.strip_prefix("    "))

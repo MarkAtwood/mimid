@@ -274,8 +274,9 @@ async fn a_request_and_a_decision_reach_the_other_local_user() {
     assert!(bob_records[0].requested);
     let bob_id = bob_records[0].consent_id.clone();
 
-    // No decision yet: the server's own policy allows the fetch.
-    assert_eq!(f.fetch_bob().await, KeyMaterialUserCode::Success);
+    // No decision yet: bob's account is explicit by default, so the
+    // fetch is refused until he grants (decision mimid-1wgh.369).
+    assert_eq!(f.fetch_bob().await, KeyMaterialUserCode::NoConsent);
 
     // bob refuses: alice's record shows it, and the fetch is refused.
     f.update(&f.bob, &bob_id, None, Some("revoke")).await;

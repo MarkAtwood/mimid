@@ -19,13 +19,13 @@ mod live;
 
 use std::sync::Arc;
 
-use common::{FixedClock, domain, open_hub};
+use common::{FixedClock, domain, open_hub, set_consent_decision};
 use live::{Listener, Live, Op};
 use mimid_live::{AckResult, ClientEntry, ErrorMessage, KeyPackageEntry, code};
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
-use mimid_server::store::{BearerToken, Store};
+use mimid_server::store::{BearerToken, ConsentDecision, Store};
 use mimid_server::stream::{self, StreamOptions};
 
 use key_packages::{Ask, DAY, NO_REQUIREMENTS, client, key_package, now_ms, reference, request};
@@ -285,6 +285,16 @@ async fn key_package_changes_are_pushed() {
         room_id: "mimi://c.example/r/den",
         required_capabilities: NO_REQUIREMENTS,
     };
+    set_consent_decision(
+        &f.store,
+        &domain(),
+        ALICE,
+        "mimi://c.example/u/carol",
+        Some("mimi://c.example/r/den"),
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
     f.key_packages
         .serve_key_material(
             &mimid_server::config::Domain::try_from("c.example".to_owned()).unwrap(),
@@ -572,6 +582,16 @@ async fn every_key_package_and_client_change_section_7_names_is_pushed() {
         room_id: "mimi://c.example/r/den",
         required_capabilities: NO_REQUIREMENTS,
     };
+    set_consent_decision(
+        &f.store,
+        &domain(),
+        ALICE,
+        "mimi://c.example/u/carol",
+        Some("mimi://c.example/r/den"),
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
     f.key_packages
         .serve_key_material(
             &mimid_server::config::Domain::try_from("c.example".to_owned()).unwrap(),

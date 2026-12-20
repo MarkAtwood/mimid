@@ -25,12 +25,17 @@
 //! the user's Consent record; no other peer's request is touched (bead
 //! mimid-hehk.301; decision mimid-1wgh.7.35).
 //!
-//! The key material check ([`refusal`]) follows the JMAP draft: the target
-//! user's own `grant` or `revoke` for the requester decides, one for the
-//! request's room before one for any room. With no decision the request is
-//! allowed, as in v1 (decision mimid-1wgh.7.9); decisions received from
-//! other providers are never enforced here (decision mimid-1wgh.7.35),
-//! since they are about this provider's users fetching elsewhere.
+//! The key material check ([`refusal`]) uses the target user's own
+//! consent policy (decision mimid-1wgh.369). An account is `explicit`
+//! unless its operator chose `implicit`: explicit mode needs a `grant`
+//! for the request's room, one for any room, or (step 3) hosted-room
+//! contact; a grant only for another room is `noConsentForThisRoom`, and
+//! no account is a refusal. Implicit mode keeps the behaviour every
+//! account had before migration 0040: only a matching `revoke` refuses,
+//! one for the request's room before one for any room. Decisions
+//! received from other providers are never enforced here (decision
+//! mimid-1wgh.7.35), since they are about this provider's users
+//! fetching elsewhere.
 //!
 //! # Limitations
 //!
@@ -69,7 +74,9 @@ use super::{Follower, FollowerError};
 use crate::config::Domain;
 use crate::hub::{identity_domain, lookup_uri, user_uri_domain};
 use crate::peer::PeerError;
-use crate::store::{ConsentDecision, ConsentKey, ConsentPatch, ReceivedConsent, Store, StoreError};
+use crate::store::{
+    ConsentDecision, ConsentKey, ConsentPatch, ConsentRefusal, ReceivedConsent, Store, StoreError,
+};
 
 /// Open requests a peer may hold per local user beyond its users who
 /// share a hosted room with that user (bead mimid-hehk.301). INVENTED, NOT
@@ -92,30 +99,46 @@ pub struct ConsentSwept {
     pub destroyed: u64,
 }
 
-/// Why the target user refuses `request`, if they do: the target's own
-/// `revoke` for the requester, for the request's room
-/// (`noConsentForThisRoom`) or for any room (`noConsent`), when no `grant`
-/// for the room comes first. `None` allows the request.
+/// Why the target user refuses `request`, if they do, under the target
+/// account's consent policy (decision mimid-1wgh.369). `contact_allowed`
+/// is step 3's hosted-room contact oracle; it is false until then. A
+/// missing account or a corrupt stored policy fails closed as
+/// `noConsent`.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError`] if the store fails.
+/// Returns [`StoreError`] if the store fails. A corrupt policy or
+/// decision is answered `noConsent`, not an internal error.
 pub async fn refusal(
     store: &Store,
     request: &KeyMaterialRequestTbs,
+    contact_allowed: bool,
 ) -> Result<Option<KeyMaterialUserCode>, StoreError> {
     let target = lookup_uri(request.target_user.as_str(), "targetUser");
     let requester = lookup_uri(request.requesting_user.as_str(), "requestingUser");
     let room = lookup_uri(request.room_id.as_str(), "roomId");
-    Ok(
-        match store.consent_decision(&target, &requester, &room).await? {
-            Some((ConsentDecision::Revoke, true)) => {
-                Some(KeyMaterialUserCode::NoConsentForThisRoom)
-            }
-            Some((ConsentDecision::Revoke, false)) => Some(KeyMaterialUserCode::NoConsent),
-            _ => None,
-        },
-    )
+    let snapshot = match store.consent_snapshot(&target, &requester, &room).await {
+        Ok(snapshot) => snapshot,
+        Err(StoreError::Corrupt(what)) => {
+            tracing::warn!(
+                name: "key_material_consent_unusable",
+                target_user = target.as_ref(),
+                reason = what,
+                "stored consent policy is corrupt; keyMaterial refused"
+            );
+            return Ok(Some(KeyMaterialUserCode::NoConsent));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(snapshot.evaluate(contact_allowed).map(user_code))
+}
+
+/// The protocol-07 §5.2 user status of a consent refusal.
+pub(crate) fn user_code(refusal: ConsentRefusal) -> KeyMaterialUserCode {
+    match refusal {
+        ConsentRefusal::NoConsent => KeyMaterialUserCode::NoConsent,
+        ConsentRefusal::NoConsentForThisRoom => KeyMaterialUserCode::NoConsentForThisRoom,
+    }
 }
 
 /// Why a consent entry from `Consent/set` was not delivered (bead

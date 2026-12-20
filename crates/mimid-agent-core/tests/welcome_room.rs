@@ -150,6 +150,7 @@ async fn forged_invite_with(
                 client_id: &stored.client_id,
                 last_resort: false,
             }]],
+            false,
         )
         .await
         .unwrap();

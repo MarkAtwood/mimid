@@ -18,7 +18,9 @@ What it stores, per user mimi://<domain>/u/<name>
   - one client Identity (BasicCredential = the user URI, Ed25519 key),
     minted once and reloaded on later runs; its client URI is
     mimi://<domain>/d/<base32 SHA-256 of the key> (decision mimid-1wgh.7.8)
-  - the user's JMAP account, if missing (no bearer token is issued)
+  - the user's JMAP account, if missing (no bearer token is issued), with
+    its consent policy set to implicit, so the KeyPackages are fetchable
+    under decision mimid-1wgh.369's explicit-by-default policy
   - N one-time KeyPackages (default 20) and one last-resort KeyPackage,
     each through KeyPackages::upload_key_package, the validated upload path
   - in --state-dir (default <database>.seed-state), mode 0700/0600:

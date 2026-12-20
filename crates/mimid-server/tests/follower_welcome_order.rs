@@ -52,7 +52,7 @@ use mimid_server::follower::relay::{LocalUser, Relay};
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
-use mimid_server::store::Store;
+use mimid_server::store::{ConsentDecision, Store};
 use update::{ROLE_MEMBER, members_list};
 
 /// A user of a.example, the hub's own provider, whom alice invites.
@@ -218,6 +218,16 @@ async fn a_message_stored_before_the_welcome_reaches_the_invitee() {
         )
         .await
         .unwrap();
+    common::set_consent_decision(
+        &a.store,
+        &common::domain(),
+        text(DAVE),
+        text(ALICE),
+        Some(ROOM_ID),
+        ConsentDecision::Grant,
+        0,
+    )
+    .await;
     let response = a
         .follower
         .relay_key_material(

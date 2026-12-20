@@ -98,6 +98,7 @@ use mimi_room_policy::{Capability, Role, RoleData, SingleSourceRoleChangeTargets
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::follower::MAX_EVENTS_PER_PAGE;
 use mimid_server::hub::Hub;
+use mimid_server::store::ConsentDecision;
 use mls_rs::client_builder::MlsConfig;
 use mls_rs::extension::ExtensionType;
 use mls_rs::group::{CommitEffect, ExportedTree, ReceivedMessage};
@@ -609,6 +610,21 @@ async fn three_providers_end_to_end() {
             .upload_key_package(&provider.user(user), key_package)
             .await
             .unwrap();
+    }
+    // Key material is explicit by default (decision mimid-1wgh.369):
+    // every cross-provider fetch in the scenario has the target's
+    // room-scoped grant.
+    for (provider, target, requester) in [(&b, BOB, ALICE), (&c, CATHY, BOB), (&b, DAVE, CATHY)] {
+        common::set_consent_decision(
+            &provider.stack().store,
+            &provider.domain,
+            text(target),
+            text(requester),
+            Some(ROOM_ID),
+            ConsentDecision::Grant,
+            key_packages::now_ms(),
+        )
+        .await;
     }
 
     // Epoch 1: alice creates the room at a. The creator's membership is

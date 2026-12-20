@@ -3,9 +3,11 @@
 //! them succeeds (bead mimid-1wgh.46.10).
 //!
 //! mimid's JMAP surface cannot upload KeyPackages yet, so without this tool
-//! no local user has a client and keyMaterial answers `noConsent` (decision
-//! mimid-1wgh.7.9). Consent is implicit allow (`consent::allows`), so once a
-//! user has KeyPackages any well-formed request is served.
+//! no local user has a client. Key material is also explicit-consent by
+//! default (decision mimid-1wgh.369), so a client alone is not enough:
+//! seeding sets each account's policy to `implicit` through
+//! [`Store::set_consent_mode`], making its KeyPackages fetchable by any
+//! well-formed request.
 //!
 //! Usage:
 //!
@@ -81,7 +83,7 @@ use mimid_server::config::{Config, Domain};
 use mimid_server::follower::key_packages::{KeyPackageEntry, KeyPackages, client_uri};
 use mimid_server::follower::relay::LocalUser;
 use mimid_server::hub::{Clock, SystemClock};
-use mimid_server::store::{AccountStoreError, Store};
+use mimid_server::store::{AccountStoreError, ConsentMode, Store};
 use serde::Serialize;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
@@ -294,6 +296,16 @@ async fn seed_user(
         Err(AccountStoreError::AccountExists) => "already present",
         Err(error) => return Err(error).context("creating the account"),
     };
+    // The provider's default is explicit consent (decision
+    // mimid-1wgh.369), which would make this seeded user's KeyPackages
+    // unfetchable. Seeding is the operator's explicit choice of the
+    // interoperable policy for this account.
+    ensure!(
+        store
+            .set_consent_mode(&user_uri, ConsentMode::Implicit)
+            .await?,
+        "{user_uri} account disappeared while seeding"
+    );
 
     let ours = |entries: Vec<KeyPackageEntry>| -> Vec<KeyPackageEntry> {
         entries
@@ -372,7 +384,7 @@ async fn seed_user(
             "reloaded identity"
         }
     );
-    println!("  account {account}");
+    println!("  account {account}, consent implicit");
     println!(
         "  stored now   {stored_one_time} one-time, last-resort {last_resort_action}; \
          unclaimed: {one_time} one-time + 1 last-resort"

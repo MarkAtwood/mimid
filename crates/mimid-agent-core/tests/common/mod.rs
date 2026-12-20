@@ -21,7 +21,7 @@ use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
-use mimid_server::store::Store;
+use mimid_server::store::{ConsentMode, Store};
 use mimid_server::stream::{self, StreamOptions};
 use tokio::sync::broadcast;
 
@@ -197,6 +197,14 @@ pub async fn server_limited(
     let mut tokens = BTreeMap::new();
     for user in users {
         let account = store.create_account(&domain, user, 1).await.unwrap();
+        // These tests are about agents, not the provider's consent
+        // policy (decision mimid-1wgh.369). Keep the pre-0040 implicit
+        // behaviour so an invite needs no consent exchange; the consent
+        // tests use their own explicit fixtures.
+        store
+            .set_consent_mode(user, ConsentMode::Implicit)
+            .await
+            .unwrap();
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }

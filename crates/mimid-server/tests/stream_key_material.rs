@@ -27,7 +27,7 @@ mod update;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use common::{ROOM_ID, domain};
+use common::{ROOM_ID, domain, set_consent_decision};
 use live::{Listener, Live, Op};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_protocol::{ClientKeyMaterial, KeyMaterialResponse, KeyMaterialUserCode, Protocol};
@@ -39,7 +39,7 @@ use mimid_server::follower::key_packages::KeyPackages;
 use mimid_server::follower::relay::{LocalUser, Relay};
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
-use mimid_server::store::{BearerToken, Store};
+use mimid_server::store::{BearerToken, ConsentDecision, Store};
 use mimid_server::stream::{self, StreamOptions};
 
 use key_packages::{
@@ -103,6 +103,18 @@ async fn fixture_with_peers(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
     );
     let account = store.create_account(&domain(), ALICE, 1).await.unwrap();
     let token = store.issue_token(&account, 2).await.unwrap();
+    // Key material is explicit by default (decision mimid-1wgh.369):
+    // zed consents to alice, the requester these tests use.
+    set_consent_decision(
+        &store,
+        &domain(),
+        ZED,
+        ALICE,
+        None,
+        ConsentDecision::Grant,
+        3,
+    )
+    .await;
 
     let zed_key_package = key_package_listing(&client(ZED, DAY, &[]), &ROOM_REQUIRES);
     key_packages

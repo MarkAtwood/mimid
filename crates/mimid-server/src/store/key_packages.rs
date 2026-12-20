@@ -6,6 +6,7 @@
 //! its removal therefore happen under one lock, so concurrent claims never
 //! hand out one single-use KeyPackage twice (protocol-07 §5.2).
 
+use super::consent::ConsentRefusal;
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 
 /// A `key_package` row: ref, client_id, bytes, last_resort, not_after.
@@ -119,6 +120,27 @@ pub struct KeyPackageClaim<'a> {
     /// false, as protocol-07 §5.2 requires ("MUST NOT be provided in any
     /// other response"), it is claimed at most once (bead mimid-gunw).
     pub reuse_last_resort: bool,
+}
+
+/// Why [`Store::claim_key_packages`] did not claim.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ClaimError {
+    /// The store failed. Nothing was claimed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The target's consent policy refused the request when the claim
+    /// transaction re-read it (decision mimid-1wgh.369). Nothing was
+    /// claimed; the caller answers the matching protocol-07 §5.2 status
+    /// rather than treating it as an internal failure.
+    #[error("key material consent refused")]
+    Consent(ConsentRefusal),
+}
+
+impl From<sqlx::Error> for ClaimError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Store(error.into())
+    }
 }
 
 impl Store {
@@ -346,20 +368,56 @@ impl Store {
     /// Returns, for each client, the index of the claimed candidate, or
     /// `None` if none could be claimed.
     ///
+    /// Before claiming anything, the same `BEGIN IMMEDIATE` transaction
+    /// re-reads the target account's consent policy and decisions, so a
+    /// mode change or revoke after the caller's first check still
+    /// refuses (decision mimid-1wgh.369). `contact_allowed` is step 3's
+    /// hosted-room contact oracle; it is false until then.
+    ///
     /// # Errors
     ///
-    /// Returns [`StoreError::OutOfRange`] if `claim.claimed_at` exceeds
-    /// `i64::MAX`, and [`StoreError::Sqlx`] if a query fails; nothing is
-    /// claimed then.
+    /// Returns [`ClaimError::Consent`] if the target's policy refuses the
+    /// request, and [`ClaimError::Store`] for [`StoreError::OutOfRange`]
+    /// if `claim.claimed_at` exceeds `i64::MAX` or a query fails; nothing
+    /// is claimed then.
     pub async fn claim_key_packages(
         &self,
         claim: &KeyPackageClaim<'_>,
         clients: &[Vec<ClaimCandidate<'_>>],
-    ) -> Result<Vec<Option<usize>>, StoreError> {
+        contact_allowed: bool,
+    ) -> Result<Vec<Option<usize>>, ClaimError> {
         let claimed_at = to_sql_int(claim.claimed_at)?;
         // RFC 9420 §7.2: a lifetime includes its not_after second.
         let now = to_sql_int(claim.claimed_at / 1_000)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // The linearization point for explicit policy and grants. The
+        // first check in `KeyPackages::serve_key_material` is only an
+        // early refusal; this one holds the write lock, so no mode change
+        // or revoke can slip between it and the claim.
+        match super::consent::consent_snapshot_on(
+            &mut tx,
+            claim.user_uri,
+            claim.requester,
+            claim.room_id,
+        )
+        .await
+        {
+            Ok(snapshot) => {
+                if let Some(refusal) = snapshot.evaluate(contact_allowed) {
+                    return Err(ClaimError::Consent(refusal));
+                }
+            }
+            Err(StoreError::Corrupt(what)) => {
+                tracing::warn!(
+                    name: "key_material_consent_unusable",
+                    target_user = claim.user_uri,
+                    reason = what,
+                    "stored consent policy is corrupt; claim refused"
+                );
+                return Err(ClaimError::Consent(ConsentRefusal::NoConsent));
+            }
+            Err(error) => return Err(error.into()),
+        }
         let mut chosen = Vec::with_capacity(clients.len());
         for candidates in clients {
             let mut pick = None;
@@ -534,14 +592,71 @@ async fn expire_key_packages(
 mod tests {
     use super::*;
     use crate::config::Domain;
+    use crate::store::ConsentMode;
 
-    async fn open() -> (tempfile::TempDir, Store) {
+    async fn open_store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let domain = Domain::try_from("b.example".to_owned()).unwrap();
         let store = Store::open(&dir.path().join("mimid.sqlite"), &domain)
             .await
             .unwrap();
         (dir, store)
+    }
+
+    /// A store whose claimed user has `mode`. The KeyPackage mechanics
+    /// tests use implicit, their pre-0040 behaviour (decision
+    /// mimid-1wgh.369).
+    async fn open_with_mode(mode: ConsentMode) -> (tempfile::TempDir, Store) {
+        let (dir, store) = open_store().await;
+        let domain = Domain::try_from("b.example".to_owned()).unwrap();
+        store
+            .create_account(&domain, "mimi://b.example/u/bob", 0)
+            .await
+            .unwrap();
+        store
+            .set_consent_mode("mimi://b.example/u/bob", mode)
+            .await
+            .unwrap();
+        (dir, store)
+    }
+
+    async fn open() -> (tempfile::TempDir, Store) {
+        open_with_mode(ConsentMode::Implicit).await
+    }
+
+    async fn decide(
+        store: &Store,
+        room_id: Option<&str>,
+        decision: crate::store::ConsentDecision,
+        now_ms: u64,
+    ) {
+        let key = crate::store::ConsentKey {
+            requester_uri: "mimi://a.example/u/alice",
+            target_uri: "mimi://b.example/u/bob",
+            room_id,
+        };
+        store
+            .upsert_consent_record(
+                "mimi://b.example/u/bob",
+                &key,
+                crate::store::ConsentPatch {
+                    decision: Some(Some(decision)),
+                    ..crate::store::ConsentPatch::default()
+                },
+                false,
+                now_ms,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    fn candidate() -> Vec<Vec<ClaimCandidate<'static>>> {
+        vec![vec![ClaimCandidate {
+            reference: b"r1",
+            client_id: "c1",
+            last_resort: false,
+        }]]
     }
 
     fn new<'a>(client_id: &'a str, reference: &'a [u8], last_resort: bool) -> NewKeyPackage<'a> {
@@ -640,7 +755,10 @@ mod tests {
             last_resort: false,
         }]];
         assert_eq!(
-            store.claim_key_packages(&CLAIM, &candidates).await.unwrap(),
+            store
+                .claim_key_packages(&CLAIM, &candidates, false)
+                .await
+                .unwrap(),
             [Some(0)]
         );
         assert_eq!(
@@ -677,7 +795,10 @@ mod tests {
         ]];
         for expected in [Some(0), Some(1), Some(1)] {
             assert_eq!(
-                store.claim_key_packages(&CLAIM, &candidates).await.unwrap(),
+                store
+                    .claim_key_packages(&CLAIM, &candidates, false)
+                    .await
+                    .unwrap(),
                 [expected]
             );
         }
@@ -727,7 +848,10 @@ mod tests {
         };
         for expected in [Some(0), Some(1), None, None] {
             assert_eq!(
-                store.claim_key_packages(&once, &candidates).await.unwrap(),
+                store
+                    .claim_key_packages(&once, &candidates, false)
+                    .await
+                    .unwrap(),
                 [expected]
             );
         }
@@ -771,7 +895,10 @@ mod tests {
             ..CLAIM
         };
         assert_eq!(
-            store.claim_key_packages(&late, &candidates).await.unwrap(),
+            store
+                .claim_key_packages(&late, &candidates, false)
+                .await
+                .unwrap(),
             [None]
         );
         assert!(claims(&store).await.is_empty());
@@ -780,7 +907,10 @@ mod tests {
             ..CLAIM
         };
         assert_eq!(
-            store.claim_key_packages(&edge, &candidates).await.unwrap(),
+            store
+                .claim_key_packages(&edge, &candidates, false)
+                .await
+                .unwrap(),
             [Some(0)]
         );
     }
@@ -968,7 +1098,7 @@ mod tests {
             assert!(destroyed > published);
             assert_eq!(
                 store
-                    .claim_key_packages(&CLAIM, &last_resort)
+                    .claim_key_packages(&CLAIM, &last_resort, false)
                     .await
                     .unwrap(),
                 [Some(0)]
@@ -986,5 +1116,144 @@ mod tests {
             change_rows(&store, eve).await,
             [i64::try_from(eve_state).unwrap()]
         );
+    }
+    /// The claim transaction is the linearization point: a mode changed
+    /// after the caller's snapshot allowed the request still refuses and
+    /// claims nothing (decision mimid-1wgh.369).
+    #[tokio::test]
+    async fn a_mode_change_after_the_first_check_leaves_no_claim() {
+        let (_dir, store) = open_with_mode(ConsentMode::Implicit).await;
+        let allowed = store
+            .consent_snapshot(
+                "mimi://b.example/u/bob",
+                "mimi://a.example/u/alice",
+                "mimi://a.example/r/one",
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.evaluate(false), None);
+        assert!(
+            store
+                .set_consent_mode("mimi://b.example/u/bob", ConsentMode::Explicit)
+                .await
+                .unwrap()
+        );
+        store
+            .insert_key_package(&new("c1", b"r1", false))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.claim_key_packages(&CLAIM, &candidate(), false).await,
+            Err(ClaimError::Consent(ConsentRefusal::NoConsent))
+        ));
+        assert_eq!(
+            store
+                .key_packages_of_user("mimi://b.example/u/bob")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(claims(&store).await.is_empty());
+    }
+
+    /// A revoke that lands after the first check is seen by the claim's
+    /// own transaction, with the room-scoped wire code.
+    #[tokio::test]
+    async fn a_revoke_after_the_first_check_leaves_no_claim() {
+        let (_dir, store) = open_with_mode(ConsentMode::Explicit).await;
+        decide(
+            &store,
+            Some("mimi://a.example/r/one"),
+            crate::store::ConsentDecision::Grant,
+            1,
+        )
+        .await;
+        let allowed = store
+            .consent_snapshot(
+                "mimi://b.example/u/bob",
+                "mimi://a.example/u/alice",
+                "mimi://a.example/r/one",
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.evaluate(false), None);
+        decide(
+            &store,
+            Some("mimi://a.example/r/one"),
+            crate::store::ConsentDecision::Revoke,
+            2,
+        )
+        .await;
+        store
+            .insert_key_package(&new("c1", b"r1", false))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.claim_key_packages(&CLAIM, &candidate(), false).await,
+            Err(ClaimError::Consent(ConsentRefusal::NoConsentForThisRoom))
+        ));
+        assert_eq!(
+            store
+                .key_packages_of_user("mimi://b.example/u/bob")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(claims(&store).await.is_empty());
+    }
+
+    /// A client without an account is never implicit, even if it has a
+    /// KeyPackage to claim.
+    #[tokio::test]
+    async fn a_client_without_an_account_is_refused_at_claim_time() {
+        let (_dir, store) = open_store().await;
+        store
+            .insert_key_package(&new("c1", b"r1", false))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.claim_key_packages(&CLAIM, &candidate(), false).await,
+            Err(ClaimError::Consent(ConsentRefusal::NoConsent))
+        ));
+        assert_eq!(
+            store
+                .key_packages_of_user("mimi://b.example/u/bob")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(claims(&store).await.is_empty());
+    }
+
+    /// A corrupt stored mode fails closed at the claim, not as an
+    /// internal store error.
+    #[tokio::test]
+    async fn a_corrupt_mode_is_a_consent_refusal_at_claim_time() {
+        let (_dir, store) = open_with_mode(ConsentMode::Explicit).await;
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE account SET consent_mode = 'allow' WHERE user_uri = ?")
+            .bind("mimi://b.example/u/bob")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store
+            .insert_key_package(&new("c1", b"r1", false))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.claim_key_packages(&CLAIM, &candidate(), false).await,
+            Err(ClaimError::Consent(ConsentRefusal::NoConsent))
+        ));
+        assert!(claims(&store).await.is_empty());
     }
 }

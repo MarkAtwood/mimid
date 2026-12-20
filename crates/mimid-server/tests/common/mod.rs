@@ -17,7 +17,7 @@ use mimi_room_policy::BaseRoomPolicy;
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, PREAUTH_LIST, ROLES_LIST};
 use mimid_server::config::Domain;
 use mimid_server::hub::{Clock, Hub};
-use mimid_server::store::Store;
+use mimid_server::store::{ConsentDecision, ConsentKey, ConsentPatch, Store};
 
 pub const DOMAIN: &str = "a.example";
 pub const ROOM_ID: &str = "mimi://a.example/r/one";
@@ -81,6 +81,47 @@ impl Clock for FixedClock {
 
 pub fn domain() -> Domain {
     Domain::try_from(DOMAIN.to_owned()).unwrap()
+}
+
+/// Gives the local `target` an account if it has none and records the
+/// target-side consent `decision` for `requester` in `room` (any room
+/// when `None`), leaving any other scope alone (decision
+/// mimid-1wgh.369). For tests whose subject is not consent but which
+/// still need an explicit account to be allowed.
+pub async fn set_consent_decision(
+    store: &Store,
+    provider: &Domain,
+    target: &str,
+    requester: &str,
+    room: Option<&str>,
+    decision: ConsentDecision,
+    now_ms: u64,
+) {
+    if store.account_of_user(target).await.unwrap().is_none() {
+        store
+            .create_account(provider, target, now_ms)
+            .await
+            .unwrap();
+    }
+    let key = ConsentKey {
+        requester_uri: requester,
+        target_uri: target,
+        room_id: room,
+    };
+    store
+        .upsert_consent_record(
+            target,
+            &key,
+            ConsentPatch {
+                decision: Some(Some(decision)),
+                ..ConsentPatch::default()
+            },
+            false,
+            now_ms,
+        )
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// Opens the store at `path` and starts a hub on it.

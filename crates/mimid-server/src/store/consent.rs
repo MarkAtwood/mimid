@@ -13,7 +13,10 @@
 //! and is wrong for these columns. The `entry` column is still the
 //! ConsentEntry byte for byte as received.
 
-use super::{Store, StoreError, from_sql_int, to_sql_int};
+use sqlx::SqliteConnection;
+
+use super::accounts::stored_consent_mode;
+use super::{ConsentMode, Store, StoreError, from_sql_int, to_sql_int};
 
 /// A `ConsentScope` (protocol-07 §5.7), the key of both tables.
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +51,73 @@ impl ConsentDecision {
         match self {
             Self::Grant => "grant",
             Self::Revoke => "revoke",
+        }
+    }
+}
+
+/// A target account's consent policy and the decisions that bear on one
+/// keyMaterial request, read in one transaction (decision
+/// mimid-1wgh.369; bead mimid-ln78.2). INVENTED, NOT FROM SPEC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentSnapshot {
+    /// Whether the target has an account at this provider. A client
+    /// without one is not an account and never gets implicit consent.
+    pub account_exists: bool,
+    /// The account's policy, or `None` when there is no account.
+    pub mode: Option<ConsentMode>,
+    /// The decision that applies to the request's room: a decision for
+    /// that room before one for any room. The flag is whether it was for
+    /// that room.
+    pub decision: Option<(ConsentDecision, bool)>,
+    /// Whether a grant exists for some other room. Only an explicit
+    /// account with no decision for this room uses it.
+    pub other_room_grant: bool,
+}
+
+/// Why a keyMaterial request is refused for consent (protocol-07 §5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConsentRefusal {
+    /// `noConsent`: the catch-all.
+    NoConsent,
+    /// `noConsentForThisRoom`: the target may allow another room, but not
+    /// this one.
+    NoConsentForThisRoom,
+}
+
+impl ConsentSnapshot {
+    /// Evaluates the request this snapshot was taken for, in the order
+    /// decision mimid-1wgh.369 fixes. `contact_allowed` is step 3's
+    /// hosted-room contact oracle; false until it exists.
+    ///
+    /// Explicit mode: no account, then the room's decision, then the
+    /// any-room decision, then contact, then a grant only for another
+    /// room, then refusal. Implicit mode keeps the behaviour every
+    /// account had before migration 0040: only a matching revoke
+    /// refuses. A missing account is never implicit.
+    #[must_use]
+    pub fn evaluate(&self, contact_allowed: bool) -> Option<ConsentRefusal> {
+        if !self.account_exists {
+            return Some(ConsentRefusal::NoConsent);
+        }
+        match self.mode {
+            Some(ConsentMode::Implicit) => match self.decision {
+                Some((ConsentDecision::Revoke, true)) => Some(ConsentRefusal::NoConsentForThisRoom),
+                Some((ConsentDecision::Revoke, false)) => Some(ConsentRefusal::NoConsent),
+                _ => None,
+            },
+            Some(ConsentMode::Explicit) => match self.decision {
+                Some((ConsentDecision::Revoke, true)) => Some(ConsentRefusal::NoConsentForThisRoom),
+                Some((ConsentDecision::Grant, true)) => None,
+                Some((ConsentDecision::Revoke, false)) => Some(ConsentRefusal::NoConsent),
+                Some((ConsentDecision::Grant, false)) => None,
+                None if contact_allowed => None,
+                None if self.other_room_grant => Some(ConsentRefusal::NoConsentForThisRoom),
+                None => Some(ConsentRefusal::NoConsent),
+            },
+            // An account without a policy is corruption, never an
+            // implicit allow.
+            None => Some(ConsentRefusal::NoConsent),
         }
     }
 }
@@ -256,6 +326,31 @@ impl Store {
         Ok(())
     }
 
+    /// A target account's policy and the decisions for one keyMaterial
+    /// request, read in one transaction (decision mimid-1wgh.369).
+    ///
+    /// `target_uri`, `requester_uri` and `room_id` are the RFC 3986
+    /// normal forms the keyMaterial path uses. The other-room test is a
+    /// bounded `EXISTS`: one row is enough, and no row count or list of
+    /// rooms is read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if a query fails and
+    /// [`StoreError::Corrupt`] for a stored mode or decision the schema's
+    /// checks should have prevented.
+    pub async fn consent_snapshot(
+        &self,
+        target_uri: &str,
+        requester_uri: &str,
+        room_id: &str,
+    ) -> Result<ConsentSnapshot, StoreError> {
+        let mut tx = self.reader.begin().await?;
+        let snapshot = consent_snapshot_on(&mut tx, target_uri, requester_uri, room_id).await?;
+        tx.commit().await?;
+        Ok(snapshot)
+    }
+
     /// The latest decision for `key`, if any.
     ///
     /// # Errors
@@ -293,6 +388,64 @@ impl Store {
         })
         .transpose()
     }
+}
+
+/// Reads the policy and decisions of one keyMaterial request on `conn`,
+/// which is either the reader's transaction or the claim transaction.
+pub(super) async fn consent_snapshot_on(
+    conn: &mut SqliteConnection,
+    target_uri: &str,
+    requester_uri: &str,
+    room_id: &str,
+) -> Result<ConsentSnapshot, StoreError> {
+    let account: Option<(String,)> =
+        sqlx::query_as("SELECT consent_mode FROM account WHERE user_uri = ?")
+            .bind(target_uri)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let (account_exists, mode) = match account {
+        Some((mode,)) => (true, Some(stored_consent_mode(&mode)?)),
+        None => (false, None),
+    };
+    // The room's row wins over the any-room row (the existing
+    // `consent_decision` rule); one row is all this needs.
+    let decision: Option<(String, String)> = sqlx::query_as(
+        "SELECT room_id, decision FROM consent_record \
+         WHERE owner_uri = ?1 AND target_uri = ?1 AND requester_uri = ?2 \
+           AND room_id IN (?3, '') AND decision IS NOT NULL \
+         ORDER BY room_id = '' LIMIT 1",
+    )
+    .bind(target_uri)
+    .bind(requester_uri)
+    .bind(room_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let decision = decision
+        .map(|(room, decision)| {
+            let decision = match decision.as_str() {
+                "grant" => ConsentDecision::Grant,
+                "revoke" => ConsentDecision::Revoke,
+                _ => return Err(StoreError::Corrupt("consent_record decision")),
+            };
+            Ok((decision, !room.is_empty()))
+        })
+        .transpose()?;
+    let other_room_grant: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM consent_record \
+         WHERE owner_uri = ?1 AND target_uri = ?1 AND requester_uri = ?2 \
+           AND decision = 'grant' AND room_id NOT IN ('', ?3))",
+    )
+    .bind(target_uri)
+    .bind(requester_uri)
+    .bind(room_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(ConsentSnapshot {
+        account_exists,
+        mode,
+        decision,
+        other_room_grant,
+    })
 }
 
 /// One stored consent row, for an operator listing (bead mimid-1wgh.47.4).
@@ -357,5 +510,185 @@ impl Store {
                 },
             )
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Domain;
+    use crate::store::ConsentPatch;
+
+    const TARGET: &str = "mimi://a.example/u/alice";
+    const REQUESTER: &str = "mimi://b.example/u/bob";
+    const ROOM: &str = "mimi://a.example/r/one";
+    const OTHER_ROOM: &str = "mimi://a.example/r/two";
+
+    async fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("mimid.sqlite"),
+            &Domain::try_from("a.example".to_owned()).unwrap(),
+        )
+        .await
+        .unwrap();
+        (dir, store)
+    }
+
+    async fn account(store: &Store, mode: ConsentMode) {
+        store
+            .create_account(
+                &Domain::try_from("a.example".to_owned()).unwrap(),
+                TARGET,
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(store.set_consent_mode(TARGET, mode).await.unwrap());
+    }
+
+    async fn decide(store: &Store, room_id: Option<&str>, decision: ConsentDecision, now_ms: u64) {
+        let key = ConsentKey {
+            requester_uri: REQUESTER,
+            target_uri: TARGET,
+            room_id,
+        };
+        store
+            .upsert_consent_record(
+                TARGET,
+                &key,
+                ConsentPatch {
+                    decision: Some(Some(decision)),
+                    ..ConsentPatch::default()
+                },
+                false,
+                now_ms,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn snapshot(store: &Store) -> ConsentSnapshot {
+        store
+            .consent_snapshot(TARGET, REQUESTER, ROOM)
+            .await
+            .unwrap()
+    }
+
+    /// The explicit evaluation order of decision mimid-1wgh.369: room
+    /// decision first, then any-room, then contact, then a grant only for
+    /// another room, then refusal.
+    #[tokio::test]
+    async fn an_explicit_snapshot_applies_room_any_room_contact_then_other_rooms() {
+        let (_dir, store) = store().await;
+        account(&store, ConsentMode::Explicit).await;
+        let empty = snapshot(&store).await;
+        assert_eq!(
+            empty,
+            ConsentSnapshot {
+                account_exists: true,
+                mode: Some(ConsentMode::Explicit),
+                decision: None,
+                other_room_grant: false,
+            }
+        );
+        assert_eq!(empty.evaluate(false), Some(ConsentRefusal::NoConsent));
+        // The contact hook is where step 3 plugs in.
+        assert_eq!(empty.evaluate(true), None);
+
+        decide(&store, Some(OTHER_ROOM), ConsentDecision::Grant, 2).await;
+        let other = snapshot(&store).await;
+        assert!(other.other_room_grant);
+        assert_eq!(
+            other.evaluate(false),
+            Some(ConsentRefusal::NoConsentForThisRoom)
+        );
+        // An any-room decision comes before the other-room grant.
+        decide(&store, None, ConsentDecision::Revoke, 3).await;
+        assert_eq!(
+            snapshot(&store).await.evaluate(false),
+            Some(ConsentRefusal::NoConsent)
+        );
+        // A room grant overrides the any-room revoke.
+        decide(&store, Some(ROOM), ConsentDecision::Grant, 4).await;
+        let allowed = snapshot(&store).await;
+        assert_eq!(allowed.decision, Some((ConsentDecision::Grant, true)));
+        assert_eq!(allowed.evaluate(false), None);
+        // A room revoke overrides an any-room grant, with the
+        // room-scoped code, and the other room's grant does not rescue it.
+        decide(&store, None, ConsentDecision::Grant, 5).await;
+        decide(&store, Some(ROOM), ConsentDecision::Revoke, 6).await;
+        let refused = snapshot(&store).await;
+        assert_eq!(refused.decision, Some((ConsentDecision::Revoke, true)));
+        assert!(refused.other_room_grant);
+        assert_eq!(
+            refused.evaluate(false),
+            Some(ConsentRefusal::NoConsentForThisRoom)
+        );
+        store.close().await;
+    }
+
+    /// Implicit mode keeps the pre-0040 behaviour, with a missing account
+    /// never treated as implicit.
+    #[tokio::test]
+    async fn an_implicit_snapshot_refuses_only_a_matching_revoke() {
+        let (_dir, store) = store().await;
+        account(&store, ConsentMode::Implicit).await;
+        assert_eq!(snapshot(&store).await.evaluate(false), None);
+        decide(&store, None, ConsentDecision::Revoke, 2).await;
+        assert_eq!(
+            snapshot(&store).await.evaluate(false),
+            Some(ConsentRefusal::NoConsent)
+        );
+        // The room row wins over the any-room revoke and, in implicit
+        // mode, a grant permits rather than changing that model.
+        decide(&store, Some(ROOM), ConsentDecision::Grant, 3).await;
+        assert_eq!(snapshot(&store).await.evaluate(false), None);
+        decide(&store, Some(ROOM), ConsentDecision::Revoke, 4).await;
+        assert_eq!(
+            snapshot(&store).await.evaluate(false),
+            Some(ConsentRefusal::NoConsentForThisRoom)
+        );
+        store.close().await;
+    }
+
+    /// No account is never implicit and overrides even a stored grant.
+    #[tokio::test]
+    async fn a_missing_account_is_not_consent() {
+        let (_dir, store) = store().await;
+        decide(&store, Some(OTHER_ROOM), ConsentDecision::Grant, 2).await;
+        let missing = snapshot(&store).await;
+        assert!(!missing.account_exists);
+        assert_eq!(missing.mode, None);
+        assert!(missing.other_room_grant);
+        assert_eq!(missing.evaluate(true), Some(ConsentRefusal::NoConsent));
+        store.close().await;
+    }
+
+    /// A stored mode outside the schema's CHECK is corruption, not an
+    /// implicit allow.
+    #[tokio::test]
+    async fn an_unknown_stored_mode_fails_closed() {
+        let (_dir, store) = store().await;
+        account(&store, ConsentMode::Explicit).await;
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE account SET consent_mode = 'allow' WHERE user_uri = ?")
+            .bind(TARGET)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.consent_snapshot(TARGET, REQUESTER, ROOM).await,
+            Err(StoreError::Corrupt("unknown account consent mode"))
+        ));
+        store.close().await;
     }
 }

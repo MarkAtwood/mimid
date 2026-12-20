@@ -257,6 +257,13 @@ async fn server_with(dir: &Path, users: &[&'static str], assets: Option<Assets>)
     let mut tokens = BTreeMap::new();
     for user in users {
         let account = store.create_account(&domain, user, 1).await.unwrap();
+        // This test is not about the provider's consent policy
+        // (decision mimid-1wgh.369): keep pre-0040 implicit behaviour
+        // so its invitations need no consent exchange.
+        store
+            .set_consent_mode(user, mimid_server::store::ConsentMode::Implicit)
+            .await
+            .unwrap();
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }

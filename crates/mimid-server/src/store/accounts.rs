@@ -593,7 +593,7 @@ impl Store {
 /// A stored `account.consent_mode` value. The column's CHECK admits
 /// only the two spellings; anything else is corruption (decision
 /// mimid-1wgh.369).
-fn stored_consent_mode(text: &str) -> Result<ConsentMode, StoreError> {
+pub(super) fn stored_consent_mode(text: &str) -> Result<ConsentMode, StoreError> {
     ConsentMode::parse(text).ok_or(StoreError::Corrupt("unknown account consent mode"))
 }
 

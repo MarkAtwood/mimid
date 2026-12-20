@@ -70,13 +70,16 @@ pub use blobs::{
     MIN_BLOB_LIFETIME_SECS, MalformedBlobId,
 };
 pub use clients::{ClientBinding, ClientChanges, ClientRow};
-pub use consent::{ConsentDecision, ConsentKey, ConsentRow, EvictedRequest, ReceivedConsent};
+pub use consent::{
+    ConsentDecision, ConsentKey, ConsentRefusal, ConsentRow, ConsentSnapshot, EvictedRequest,
+    ReceivedConsent,
+};
 pub use consent_record::{ConsentChanges, ConsentPatch, ConsentRecord};
 pub use follower_log::{
     AppendedFanout, FanoutKind, FollowerEvent, FollowerPosition, NewFanout, RoomAccess,
 };
 pub use key_packages::{
-    ClaimCandidate, InsertOptions, KeyPackageClaim, KeyPackageInsert, NewKeyPackage,
+    ClaimCandidate, ClaimError, InsertOptions, KeyPackageClaim, KeyPackageInsert, NewKeyPackage,
     StoredKeyPackage,
 };
 pub use keys::{StoredHpkeKey, StoredHubSecret};

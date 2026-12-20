@@ -93,7 +93,7 @@ use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
-use mimid_server::store::BlobQuota;
+use mimid_server::store::{BlobQuota, ConsentMode};
 use mimid_server::stream::{self, StreamOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -238,6 +238,13 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     let mut accounts = BTreeMap::new();
     for user in users {
         let account = store.create_account(&domain, user, 1).await.unwrap();
+        // This measurement is not about the provider's consent policy
+        // (decision mimid-1wgh.369): keep pre-0040 implicit behaviour so
+        // its invitations need no consent exchange.
+        store
+            .set_consent_mode(user, ConsentMode::Implicit)
+            .await
+            .unwrap();
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
         accounts.insert(*user, account);

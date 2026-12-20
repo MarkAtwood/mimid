@@ -25,8 +25,13 @@
 //!    authority (decision mimid-1wgh.7.10): KeyPackages are fetched through
 //!    the room's hub (§5.2), which is the room URI's authority (decision
 //!    mimid-1wgh.7.5).
-//! 5. The target user must not have refused the requester consent
-//!    ([`consent::refusal`]; bead mimid-1wgh.12.43).
+//! 5. The target account's consent policy must allow the requester
+//!    ([`consent::refusal`]; decision mimid-1wgh.369): an `explicit`
+//!    account needs a room or any-room grant (or step 3's hosted-room
+//!    contact), while an `implicit` one refuses only a matching revoke.
+//!    A missing account is refused. The claim re-reads the policy in
+//!    its transaction, so a change between this check and the claim
+//!    still refuses.
 //! 6. The target user must have a client; an unknown user gets
 //!    `noConsent` (decision mimid-1wgh.7.9).
 //! 7. A request whose `From` domain is another provider's is charged to
@@ -88,7 +93,10 @@
 //!   hub, where `From` is the requester's own provider, only that provider
 //!   can claim its users (decision mimid-1wgh.6.9, as revised
 //!   2026-12-06).
-//! - Consent is implicit ([`consent`]).
+//! - Consent is `explicit` unless the account's operator chose
+//!   `implicit` (decision mimid-1wgh.369). The hosted-room contact
+//!   oracle is step 3's, so until it is wired every contact check is
+//!   false.
 //! - Inbound keyMaterial rate limits (step 7) are token buckets held in
 //!   memory: a restart fills them, and no record survives it. They charge
 //!   only requests from other providers; a request whose `From` domain is
@@ -137,8 +145,8 @@ use crate::hub::{
     Clock, LocalKeyMaterial, LocalKeyMaterialFuture, identity_domain, lookup_uri, user_uri_domain,
 };
 use crate::store::{
-    ClaimCandidate, ClientBinding, ClientRow, InsertOptions, KeyPackageClaim, KeyPackageInsert,
-    NewKeyPackage, Store, StoreError, StoredKeyPackage,
+    ClaimCandidate, ClaimError, ClientBinding, ClientRow, InsertOptions, KeyPackageClaim,
+    KeyPackageInsert, NewKeyPackage, Store, StoreError, StoredKeyPackage,
 };
 
 /// The token-bucket shape of the inbound keyMaterial limits, shared with
@@ -1093,8 +1101,10 @@ impl KeyPackages {
         if identity_domain(tbs.room_id.as_str().as_bytes()).as_ref() != Some(from) {
             return refuse(target_user, "From domain is not the roomId authority");
         }
-        // docs/design/binary-live-stream.md §11.7 (bead mimid-1wgh.12.43).
-        if let Some(code) = consent::refusal(&self.store, tbs).await? {
+        // docs/design/binary-live-stream.md §11.7 (bead mimid-1wgh.12.43),
+        // with the account's explicit/implicit policy (decision
+        // mimid-1wgh.369). Contact is step 3's oracle; false for now.
+        if let Some(code) = consent::refusal(&self.store, tbs, false).await? {
             return refuse_with(target_user, code, "the target user refused consent");
         }
         let clients = self.store.clients_of_user(&user).await?;
@@ -1195,14 +1205,36 @@ impl KeyPackages {
                     .collect()
             })
             .collect();
+        // Consent records are keyed by RFC 3986 normal form (decision
+        // mimid-1wgh.52), as the pre-check above used; the claim's
+        // transaction must read the same rows.
+        let requester = lookup_uri(tbs.requesting_user.as_str(), "requestingUser");
+        let room = lookup_uri(tbs.room_id.as_str(), "roomId");
         let claim = KeyPackageClaim {
             user_uri: &user,
-            requester: tbs.requesting_user.as_str(),
-            room_id: tbs.room_id.as_str(),
+            requester: &requester,
+            room_id: &room,
             claimed_at: now_ms,
             reuse_last_resort: self.reuse_last_resort,
         };
-        let chosen = self.store.claim_key_packages(&claim, &candidates).await?;
+        let chosen = match self
+            .store
+            .claim_key_packages(&claim, &candidates, false)
+            .await
+        {
+            Ok(chosen) => chosen,
+            // The policy moved between the first check and the claim:
+            // answer the matching §5.2 code, not a 500 (decision
+            // mimid-1wgh.369).
+            Err(ClaimError::Consent(refusal)) => {
+                return refuse_with(
+                    target_user,
+                    consent::user_code(refusal),
+                    "the target user's consent changed before the claim",
+                );
+            }
+            Err(ClaimError::Store(error)) => return Err(error.into()),
+        };
 
         let mut served = 0;
         let mut response_clients = Vec::with_capacity(plans.len());

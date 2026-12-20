@@ -50,6 +50,7 @@ use common::{ALICE, BOB, Client, fixture, server};
 use futures_util::{SinkExt, StreamExt};
 use mimid_agent::Config;
 use mimid_agent::users::{UsersError, users};
+use mimid_server::store::ConsentMode;
 use multi::{Multi, irc_answer, rows_of, serve_admin, session_status, websocket};
 use serde_json::{Value, json};
 
@@ -106,6 +107,17 @@ async fn start_with_invites(
     let mut passwords = Vec::new();
     for name in names {
         passwords.push(shown(&run(&config, &["add", name]).await.unwrap()));
+        // These tests are about live user management, not the provider's
+        // consent policy (decision mimid-1wgh.369): keep pre-0040
+        // implicit behaviour for the account the admin API just made.
+        let user = format!("mimi://a.example/u/{name}");
+        assert!(
+            server
+                .store
+                .set_consent_mode(&user, ConsentMode::Implicit)
+                .await
+                .unwrap()
+        );
     }
     let daemon = Multi::start(&config).await;
     let mut live = config.clone();
@@ -209,6 +221,16 @@ async fn a_user_added_to_a_running_daemon_logs_in_and_hears_at_once() {
     );
     let password = shown(&out);
     assert!(password.starts_with("bob."), "{out}");
+    // This test is about live user management, not consent (decision
+    // mimid-1wgh.369): the account the admin API just made keeps the
+    // pre-0040 implicit behaviour.
+    assert!(
+        server
+            .store
+            .set_consent_mode(BOB, ConsentMode::Implicit)
+            .await
+            .unwrap()
+    );
     // The hub's account and token were the CLI's; the row and the first
     // KeyPackages the daemon's.
     assert!(server.store.account_of_user(BOB).await.unwrap().is_some());

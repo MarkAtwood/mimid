@@ -85,7 +85,7 @@ use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
-use mimid_server::store::Store;
+use mimid_server::store::{ConsentMode, Store};
 use mimid_server::stream::{self, StreamOptions};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
@@ -703,6 +703,14 @@ async fn provider(
             "{user} is on {domain}"
         );
         let account = store.create_account(&domain, user, 1).await.unwrap();
+        // This fixture is for the agent's own behaviour, not the
+        // provider's consent policy (decision mimid-1wgh.369): keep
+        // pre-0040 implicit behaviour so an invite needs no consent
+        // exchange. Tests of consent set their own records.
+        store
+            .set_consent_mode(user, ConsentMode::Implicit)
+            .await
+            .unwrap();
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
