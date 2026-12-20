@@ -86,9 +86,18 @@ pub enum ConsentRefusal {
 }
 
 impl ConsentSnapshot {
+    /// Whether hosted-room contact can still change this snapshot's
+    /// answer: the account is explicit and has no room or any-room
+    /// decision. Any decision is evaluated before contact, and implicit
+    /// mode does not consult it (decision mimid-1wgh.369).
+    #[must_use]
+    pub fn needs_contact(&self) -> bool {
+        self.account_exists && self.mode == Some(ConsentMode::Explicit) && self.decision.is_none()
+    }
+
     /// Evaluates the request this snapshot was taken for, in the order
-    /// decision mimid-1wgh.369 fixes. `contact_allowed` is step 3's
-    /// hosted-room contact oracle; false until it exists.
+    /// decision mimid-1wgh.369 fixes. `contact_allowed` is the caller's
+    /// hosted-room contact check; false without one.
     ///
     /// Explicit mode: no account, then the room's decision, then the
     /// any-room decision, then contact, then a grant only for another

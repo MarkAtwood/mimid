@@ -371,8 +371,9 @@ impl Store {
     /// Before claiming anything, the same `BEGIN IMMEDIATE` transaction
     /// re-reads the target account's consent policy and decisions, so a
     /// mode change or revoke after the caller's first check still
-    /// refuses (decision mimid-1wgh.369). `contact_allowed` is step 3's
-    /// hosted-room contact oracle; it is false until then.
+    /// refuses (decision mimid-1wgh.369). `contact_allowed` is the
+    /// caller's hosted-room contact check for this request; the claim
+    /// keeps it, since contact is linearized at that check.
     ///
     /// # Errors
     ///

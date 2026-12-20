@@ -406,6 +406,74 @@ impl Store {
         Ok(found)
     }
 
+    /// Creates the target-side decision for the exact scope
+    /// `(requester_uri, target_uri, room_id)` (decision mimid-1wgh.369).
+    /// The record's owner is `target_uri`; an existing record of the same
+    /// scope is not changed and its id is returned, as
+    /// [`Store::create_consent_record`] does. No other scope is touched.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::create_consent_record`].
+    pub async fn create_consent_decision(
+        &self,
+        requester_uri: &str,
+        target_uri: &str,
+        room_id: Option<&str>,
+        decision: ConsentDecision,
+        now_ms: u64,
+    ) -> Result<Result<ConsentRecord, String>, StoreError> {
+        let key = ConsentKey {
+            requester_uri,
+            target_uri,
+            room_id,
+        };
+        self.create_consent_record(target_uri, &key, false, Some(decision), now_ms)
+            .await
+    }
+
+    /// Updates the target-side decision for the exact scope
+    /// `(requester_uri, target_uri, room_id)` (decision mimid-1wgh.369),
+    /// clears any outstanding request at that scope, and leaves every
+    /// other scope, including the any-room one, untouched. Returns the
+    /// updated record, or `None` if that exact scope has no record; it
+    /// never creates one.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::patch_consent_record`].
+    pub async fn update_consent_decision(
+        &self,
+        requester_uri: &str,
+        target_uri: &str,
+        room_id: Option<&str>,
+        decision: ConsentDecision,
+        now_ms: u64,
+    ) -> Result<Option<ConsentRecord>, StoreError> {
+        let key = ConsentKey {
+            requester_uri,
+            target_uri,
+            room_id,
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = by_scope(&mut tx, target_uri, &key).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let updated = apply(
+            &mut tx,
+            current,
+            ConsentPatch {
+                requested: Some(false),
+                decision: Some(Some(decision)),
+            },
+            now_ms,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(updated))
+    }
+
     /// Applies `patch` to `owner_uri`'s record `id`; `None` if there is no
     /// such record.
     ///
@@ -700,6 +768,113 @@ mod tests {
         );
         // Another account's state does not move.
         assert_eq!(store.consent_state(ERIN).await.unwrap(), 0);
+    }
+
+    /// The exact-scope helpers create and update only the scope they
+    /// name: a room grant never becomes an any-room one, and a repeated
+    /// create names the existing record rather than duplicating it
+    /// (decision mimid-1wgh.369).
+    #[tokio::test]
+    async fn exact_scope_decision_helpers_do_not_duplicate_or_leak() {
+        let (_dir, store) = store().await;
+        let any = store
+            .create_consent_decision(ERIN, ALICE, None, ConsentDecision::Grant, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(any.owner_uri, ALICE);
+        assert_eq!(any.requester_uri, ERIN);
+        assert_eq!(any.target_uri, ALICE);
+        assert_eq!(any.room_id, None);
+        assert_eq!(any.decision, Some(ConsentDecision::Grant));
+        let duplicate = store
+            .create_consent_decision(ERIN, ALICE, None, ConsentDecision::Revoke, 2)
+            .await
+            .unwrap();
+        assert_eq!(duplicate.unwrap_err(), any.id);
+        assert_eq!(store.consent_records(ALICE).await.unwrap().len(), 1);
+
+        let room = store
+            .create_consent_decision(ERIN, ALICE, Some(ROOM), ConsentDecision::Grant, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(room.room_id.as_deref(), Some(ROOM));
+        assert_eq!(room.decision, Some(ConsentDecision::Grant));
+        let any_updated = store
+            .update_consent_decision(ERIN, ALICE, None, ConsentDecision::Revoke, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(any_updated.decision, Some(ConsentDecision::Revoke));
+        assert_eq!(
+            store
+                .consent_record(ALICE, &room.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .decision,
+            Some(ConsentDecision::Grant),
+            "the room grant is not the any-room record"
+        );
+
+        let room_updated = store
+            .update_consent_decision(ERIN, ALICE, Some(ROOM), ConsentDecision::Revoke, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(room_updated.decision, Some(ConsentDecision::Revoke));
+        assert_eq!(
+            store
+                .consent_record(ALICE, &any.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .decision,
+            Some(ConsentDecision::Revoke)
+        );
+        let other = "mimi://a.example/r/other";
+        assert!(
+            store
+                .update_consent_decision(ERIN, ALICE, Some(other), ConsentDecision::Grant, 6)
+                .await
+                .unwrap()
+                .is_none(),
+            "an update does not create a missing scope"
+        );
+        assert_eq!(
+            store.consent_records(ALICE).await.unwrap().len(),
+            2,
+            "no other room gained a record"
+        );
+        store.close().await;
+    }
+
+    /// A target-side decision at an exact scope clears that scope's
+    /// outstanding request, as a received grant or revoke does.
+    #[tokio::test]
+    async fn an_exact_scope_update_clears_the_outstanding_request() {
+        let (_dir, store) = store().await;
+        let key = ConsentKey {
+            requester_uri: ERIN,
+            target_uri: ALICE,
+            room_id: Some(ROOM),
+        };
+        let pending = store
+            .create_consent_record(ALICE, &key, true, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pending.requested);
+        let updated = store
+            .update_consent_decision(ERIN, ALICE, Some(ROOM), ConsentDecision::Grant, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.id, pending.id);
+        assert!(!updated.requested);
+        assert_eq!(updated.decision, Some(ConsentDecision::Grant));
+        store.close().await;
     }
 
     #[tokio::test]

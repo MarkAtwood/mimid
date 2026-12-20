@@ -27,8 +27,9 @@
 //!    mimid-1wgh.7.5).
 //! 5. The target account's consent policy must allow the requester
 //!    ([`consent::refusal`]; decision mimid-1wgh.369): an `explicit`
-//!    account needs a room or any-room grant (or step 3's hosted-room
-//!    contact), while an `implicit` one refuses only a matching revoke.
+//!    account needs a room or any-room grant, or hosted-room contact
+//!    (decision mimid-1wgh.369), while an `implicit` one refuses only a
+//!    matching revoke.
 //!    A missing account is refused. The claim re-reads the policy in
 //!    its transaction, so a change between this check and the claim
 //!    still refuses.
@@ -94,9 +95,20 @@
 //!   can claim its users (decision mimid-1wgh.6.9, as revised
 //!   2026-12-06).
 //! - Consent is `explicit` unless the account's operator chose
-//!   `implicit` (decision mimid-1wgh.369). The hosted-room contact
-//!   oracle is step 3's, so until it is wired every contact check is
-//!   false.
+//!   `implicit` (decision mimid-1wgh.369). Contact v1 is dynamic and
+//!   room-scoped: the target's provider must host the request's room and
+//!   its current participant list must name both users. It is checked
+//!   once per request through the optional [`KeyPackages`] oracle, a
+//!   weak reference to the hub; follower-only setups have none, so their
+//!   explicit accounts need a stored grant. When an oracle is wired it
+//!   is consulted once, immediately before the claim, whatever the
+//!   early snapshot said: the claim re-reads the mode and decisions, so
+//!   a mode change or a destroyed grant in between still gets its
+//!   contact check. No consent record is written, the contact ends when
+//!   the participant list changes, and a leave after the check does not
+//!   retract an already-authorized request. Rooms the target's provider
+//!   does not host never grant contact, because this provider cannot see
+//!   their participant lists.
 //! - Inbound keyMaterial rate limits (step 7) are token buckets held in
 //!   memory: a restart fills them, and no record survives it. They charge
 //!   only requests from other providers; a request whose `From` domain is
@@ -126,14 +138,14 @@
 use mimi_mls::didwebvh as mimi_didwebvh;
 use mimi_mls::mls_didwebvh::CodePoints;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{KeyPackage, KeyPackageError};
 use mimi_protocol::{
-    ClientKeyMaterial, IdentifierUri, KeyMaterialRequest, KeyMaterialResponse, KeyMaterialUserCode,
-    Protocol,
+    ClientKeyMaterial, IdentifierUri, KeyMaterialRequest, KeyMaterialRequestTbs,
+    KeyMaterialResponse, KeyMaterialUserCode, Protocol,
 };
 use sha2::{Digest, Sha256};
 
@@ -142,7 +154,8 @@ use super::relay::LocalUser;
 use crate::config::Domain;
 use crate::http::MAX_BODY_LEN;
 use crate::hub::{
-    Clock, LocalKeyMaterial, LocalKeyMaterialFuture, identity_domain, lookup_uri, user_uri_domain,
+    Clock, Hub, LocalKeyMaterial, LocalKeyMaterialFuture, identity_domain, lookup_uri,
+    user_uri_domain,
 };
 use crate::store::{
     ClaimCandidate, ClaimError, ClientBinding, ClientRow, InsertOptions, KeyPackageClaim,
@@ -517,6 +530,12 @@ pub fn client_record_id(client_uri: &str) -> &str {
     client_uri.rsplit('/').next().unwrap_or(client_uri)
 }
 
+/// Test only: a hook that runs immediately before the contact check and
+/// claim.
+#[cfg(any(test, feature = "test-no-fsync"))]
+type BeforeClaimHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
 /// Local users' KeyPackages, and the keyMaterial endpoint that serves them.
 pub struct KeyPackages {
     store: Store,
@@ -535,6 +554,14 @@ pub struct KeyPackages {
     inbound_key_material: Option<InboundKeyMaterialRateLimiter>,
     /// Announces the user whose stored KeyPackages may have changed.
     changes: tokio::sync::broadcast::Sender<String>,
+    /// The hub whose current room participant lists can make the
+    /// requester a contact (decision mimid-1wgh.369). Weak because the
+    /// hub owns this KeyPackages through its local key material.
+    contact_oracle: OnceLock<Weak<Hub>>,
+    /// Test only: runs immediately before the contact check and claim,
+    /// so a test can change the account's mode or records in that window.
+    #[cfg(any(test, feature = "test-no-fsync"))]
+    before_claim: OnceLock<BeforeClaimHook>,
 }
 
 /// How many KeyPackage change announcements a slow subscriber may fall
@@ -575,7 +602,61 @@ impl KeyPackages {
             max_clients: Some(DEFAULT_MAX_CLIENTS),
             inbound_key_material: Some(inbound_key_material),
             changes: tokio::sync::broadcast::channel(KEY_PACKAGE_CHANGES_CAPACITY).0,
+            contact_oracle: OnceLock::new(),
+            #[cfg(any(test, feature = "test-no-fsync"))]
+            before_claim: OnceLock::new(),
         }
+    }
+
+    /// Sets the hub whose current room participant lists can make a
+    /// requester a contact for a target of this provider (decision
+    /// mimid-1wgh.369). It is a `Weak` reference: the hub owns this
+    /// KeyPackages, so a strong one would be a cycle. Call once, after
+    /// the hub is built; later calls leave the first in place.
+    pub fn set_contact_oracle(&self, hub: &Arc<Hub>) {
+        let _ = self.contact_oracle.set(Arc::downgrade(hub));
+    }
+
+    /// As [`KeyPackages::set_contact_oracle`], for a builder chain.
+    #[must_use]
+    pub fn with_contact_oracle(self, hub: &Arc<Hub>) -> Self {
+        self.set_contact_oracle(hub);
+        self
+    }
+
+    /// Sets a test hook run immediately before the contact check and
+    /// claim (feature `test-no-fsync`), so a test can change the
+    /// account's mode or consent records in that window.
+    #[cfg(any(test, feature = "test-no-fsync"))]
+    #[doc(hidden)]
+    pub fn set_before_claim_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let hook: BeforeClaimHook = Arc::new(move || Box::pin(hook()));
+        let _ = self.before_claim.set(hook);
+    }
+
+    /// Whether a contact oracle is wired, even if its hub has since gone.
+    fn has_contact_oracle(&self) -> bool {
+        self.contact_oracle.get().is_some()
+    }
+
+    /// Whether the request's own room is hosted by this provider and its
+    /// current participant list names both users (decision
+    /// mimid-1wgh.369). Without an oracle, or after the hub is gone, this
+    /// is false.
+    async fn contact_allowed(&self, request: &KeyMaterialRequestTbs) -> bool {
+        let Some(hub) = self.contact_oracle.get().and_then(Weak::upgrade) else {
+            return false;
+        };
+        hub.contact_allowed(
+            request.target_user.as_str(),
+            request.requesting_user.as_str(),
+            request.room_id.as_str(),
+        )
+        .await
     }
 
     /// Sets the inbound keyMaterial limits per (From domain, `targetUser`)
@@ -1103,9 +1184,23 @@ impl KeyPackages {
         }
         // docs/design/binary-live-stream.md §11.7 (bead mimid-1wgh.12.43),
         // with the account's explicit/implicit policy (decision
-        // mimid-1wgh.369). Contact is step 3's oracle; false for now.
-        if let Some(code) = consent::refusal(&self.store, tbs, false).await? {
+        // mimid-1wgh.369). Decisions and revokes are settled now. An
+        // explicit account with no decision can still be allowed by
+        // contact; without an oracle it is settled now rather than doing
+        // the work below.
+        let consent_check = consent::check(&self.store, tbs).await?;
+        if let Some(code) = consent_check.refusal {
             return refuse_with(target_user, code, "the target user refused consent");
+        }
+        if consent_check.contact_needed && !self.has_contact_oracle() {
+            let refusal = consent_check
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.evaluate(false))
+                .map(consent::user_code);
+            if let Some(code) = refusal {
+                return refuse_with(target_user, code, "the target user refused consent");
+            }
         }
         let clients = self.store.clients_of_user(&user).await?;
         if clients.is_empty() {
@@ -1217,9 +1312,23 @@ impl KeyPackages {
             claimed_at: now_ms,
             reuse_last_resort: self.reuse_last_resort,
         };
+        // Contact is linearized here, immediately before the claim:
+        // whatever the early snapshot said, the account may have changed
+        // since, and the claim re-reads its mode and decisions. When an
+        // oracle is wired it is consulted even if the early snapshot was
+        // implicit or had a grant, so a change to explicit or a destroyed
+        // grant cannot lose the contact it should have. A leave after
+        // this check does not retract an authorized request; the next
+        // request sees the new participant list (decision
+        // mimid-1wgh.369).
+        #[cfg(any(test, feature = "test-no-fsync"))]
+        if let Some(hook) = self.before_claim.get() {
+            hook().await;
+        }
+        let contact_allowed = self.contact_allowed(tbs).await;
         let chosen = match self
             .store
-            .claim_key_packages(&claim, &candidates, false)
+            .claim_key_packages(&claim, &candidates, contact_allowed)
             .await
         {
             Ok(chosen) => chosen,

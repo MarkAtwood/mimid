@@ -28,9 +28,12 @@
 //! The key material check ([`refusal`]) uses the target user's own
 //! consent policy (decision mimid-1wgh.369). An account is `explicit`
 //! unless its operator chose `implicit`: explicit mode needs a `grant`
-//! for the request's room, one for any room, or (step 3) hosted-room
-//! contact; a grant only for another room is `noConsentForThisRoom`, and
-//! no account is a refusal. Implicit mode keeps the behaviour every
+//! for the request's room, one for any room, or hosted-room contact;
+//! a grant only for another room is `noConsentForThisRoom`, and
+//! no account is a refusal. Contact is dynamic and room-scoped: the
+//! target's provider must host the request's room and its current
+//! participant list must name both users; no consent record is written.
+//! Implicit mode keeps the behaviour every
 //! account had before migration 0040: only a matching `revoke` refuses,
 //! one for the request's room before one for any room. Decisions
 //! received from other providers are never enforced here (decision
@@ -75,7 +78,8 @@ use crate::config::Domain;
 use crate::hub::{identity_domain, lookup_uri, user_uri_domain};
 use crate::peer::PeerError;
 use crate::store::{
-    ConsentDecision, ConsentKey, ConsentPatch, ConsentRefusal, ReceivedConsent, Store, StoreError,
+    ConsentDecision, ConsentKey, ConsentPatch, ConsentRefusal, ConsentSnapshot, ReceivedConsent,
+    Store, StoreError,
 };
 
 /// Open requests a peer may hold per local user beyond its users who
@@ -99,10 +103,59 @@ pub struct ConsentSwept {
     pub destroyed: u64,
 }
 
+/// The consent state of one keyMaterial request, for a caller that may
+/// still check hosted-room contact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConsentCheck {
+    /// The snapshot the check read; `None` when a corrupt policy or
+    /// decision was refused.
+    pub(crate) snapshot: Option<ConsentSnapshot>,
+    /// The refusal known without contact: a revoke, a grant, an implicit
+    /// account, a missing account, or corruption.
+    pub(crate) refusal: Option<KeyMaterialUserCode>,
+    /// Whether the account is explicit with no decision, so contact can
+    /// still change the answer (decision mimid-1wgh.369).
+    pub(crate) contact_needed: bool,
+}
+
+/// Reads the target account's consent state once, without consulting a
+/// contact oracle. If contact can still matter, `refusal` is `None`; the
+/// caller either settles it with no oracle or checks contact immediately
+/// before the claim, which re-reads the mode and decisions and evaluates
+/// the snapshot with [`ConsentSnapshot::evaluate`].
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if the store fails. A corrupt policy or
+/// decision is answered `noConsent`, not an internal error.
+pub(crate) async fn check(
+    store: &Store,
+    request: &KeyMaterialRequestTbs,
+) -> Result<ConsentCheck, StoreError> {
+    let Some(snapshot) = snapshot_for(store, request).await? else {
+        return Ok(ConsentCheck {
+            snapshot: None,
+            refusal: Some(KeyMaterialUserCode::NoConsent),
+            contact_needed: false,
+        });
+    };
+    let contact_needed = snapshot.needs_contact();
+    let refusal = if contact_needed {
+        None
+    } else {
+        snapshot.evaluate(false).map(user_code)
+    };
+    Ok(ConsentCheck {
+        snapshot: Some(snapshot),
+        refusal,
+        contact_needed,
+    })
+}
+
 /// Why the target user refuses `request`, if they do, under the target
 /// account's consent policy (decision mimid-1wgh.369). `contact_allowed`
-/// is step 3's hosted-room contact oracle; it is false until then. A
-/// missing account or a corrupt stored policy fails closed as
+/// is the hosted-room contact check for this request (false without an
+/// oracle). A missing account or a corrupt stored policy fails closed as
 /// `noConsent`.
 ///
 /// # Errors
@@ -114,11 +167,23 @@ pub async fn refusal(
     request: &KeyMaterialRequestTbs,
     contact_allowed: bool,
 ) -> Result<Option<KeyMaterialUserCode>, StoreError> {
+    let Some(snapshot) = snapshot_for(store, request).await? else {
+        return Ok(Some(KeyMaterialUserCode::NoConsent));
+    };
+    Ok(snapshot.evaluate(contact_allowed).map(user_code))
+}
+
+/// The snapshot for `request`, or `None` when a corrupt stored policy or
+/// decision is refused fail-closed.
+async fn snapshot_for(
+    store: &Store,
+    request: &KeyMaterialRequestTbs,
+) -> Result<Option<ConsentSnapshot>, StoreError> {
     let target = lookup_uri(request.target_user.as_str(), "targetUser");
     let requester = lookup_uri(request.requesting_user.as_str(), "requestingUser");
     let room = lookup_uri(request.room_id.as_str(), "roomId");
-    let snapshot = match store.consent_snapshot(&target, &requester, &room).await {
-        Ok(snapshot) => snapshot,
+    match store.consent_snapshot(&target, &requester, &room).await {
+        Ok(snapshot) => Ok(Some(snapshot)),
         Err(StoreError::Corrupt(what)) => {
             tracing::warn!(
                 name: "key_material_consent_unusable",
@@ -126,11 +191,10 @@ pub async fn refusal(
                 reason = what,
                 "stored consent policy is corrupt; keyMaterial refused"
             );
-            return Ok(Some(KeyMaterialUserCode::NoConsent));
+            Ok(None)
         }
-        Err(error) => return Err(error),
-    };
-    Ok(snapshot.evaluate(contact_allowed).map(user_code))
+        Err(error) => Err(error),
+    }
 }
 
 /// The protocol-07 §5.2 user status of a consent refusal.

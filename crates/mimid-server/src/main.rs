@@ -345,6 +345,10 @@ async fn main() -> anyhow::Result<()> {
         .with_wire_profiles(wire_profiles.clone())
         .with_asset_client(asset_client),
     );
+    // The KeyPackages is the hub's local key material, so the hub owns
+    // it; a Weak reference back is what makes hosted-room contact
+    // possible without a strong cycle (decision mimid-1wgh.369).
+    key_packages.set_contact_oracle(&hub);
     if follower
         .set_relay(Relay::new(Arc::clone(&hub), peers()?))
         .is_err()

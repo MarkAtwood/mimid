@@ -1139,6 +1139,47 @@ impl Hub {
         Ok(summaries)
     }
 
+    /// Whether `target_user` and `requester` are contacts for a
+    /// keyMaterial request in `room_id` (decision mimid-1wgh.369): the
+    /// target's provider is this hub's provider, this hub hosts the
+    /// room, and its current `participant_list` names both users. This
+    /// is one room lookup; nothing is stored and no other room counts.
+    pub(crate) async fn contact_allowed(
+        &self,
+        target_user: &str,
+        requester: &str,
+        room_id: &str,
+    ) -> bool {
+        let target = lookup_uri(target_user, "targetUser");
+        if identity_domain(target.as_bytes()).as_ref() != Some(&self.domain) {
+            return false;
+        }
+        let requester = lookup_uri(requester, "requestingUser");
+        let room_id = lookup_uri(room_id, "roomId");
+        let _gate = self.gate.read().await;
+        let Ok(held) = self.hold(room_id.as_ref()).await else {
+            return false;
+        };
+        let Ok(room) = held.get() else {
+            return false;
+        };
+        let Some(participants) = summary(room_id.as_ref(), &room.observer, None).participants
+        else {
+            return false;
+        };
+        let mut target_listed = false;
+        let mut requester_listed = false;
+        for (user, _) in participants {
+            let Ok(user) = std::str::from_utf8(&user) else {
+                continue;
+            };
+            let user = lookup_uri(user, "participant");
+            target_listed |= user == target.as_ref();
+            requester_listed |= user == requester.as_ref();
+        }
+        target_listed && requester_listed
+    }
+
     /// How many distinct users of `domain` are listed in the
     /// `participant_list` (protocol-07 §7.5) of a room among `room_ids`
     /// that this hub hosts and whose list also names `user` (RFC 3986

@@ -12,6 +12,9 @@ mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/key_packages.rs"]
 mod key_packages;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/update.rs"]
+mod update;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,13 +28,14 @@ use common::{
 };
 use key_packages::*;
 use mimi_mls::KeyPackageKind;
-use mimi_mls::member::{ExternalSender, Member};
+use mimi_mls::member::{AppDataUpdate, ComponentOp, ExternalSender, Member};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{AppDataDictionary, KeyPackageError, MAX_KEY_PACKAGE_LIFETIME_SECONDS};
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST};
 use mimi_protocol::{
     ClientKeyMaterial, KeyMaterialRequest, KeyMaterialResponse, KeyMaterialUserCode,
-    MAX_REQUIRED_COMPONENTS, ParticipantListData, REQUIRED_COMPONENTS, UserRolePair, WireProfile,
+    MAX_REQUIRED_COMPONENTS, ParticipantListData, ParticipantListUpdate, REQUIRED_COMPONENTS,
+    UpdateResult, UserRolePair, WireProfile,
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{Capability, Role, RoleData};
@@ -44,7 +48,7 @@ use mimid_server::follower::relay::LocalUser;
 use mimid_server::follower::{Follower, FollowerError};
 use mimid_server::http::router;
 use mimid_server::hub::Hub;
-use mimid_server::store::{ConsentDecision, KeyPackageInsert, NewKeyPackage, Store};
+use mimid_server::store::{ConsentDecision, ConsentMode, KeyPackageInsert, NewKeyPackage, Store};
 use tower::ServiceExt;
 
 /// The target user, at this provider (b.example).
@@ -1499,6 +1503,411 @@ async fn create_room(hub: &Hub) {
     )
     .await
     .unwrap();
+}
+
+/// A user of the hub's provider listed in a contact room but with no
+/// account: contact must not make key material available.
+const GHOST: &str = "mimi://a.example/u/ghost";
+
+/// The roles of a contact room: ADDER may add and remove participants.
+fn contact_roles() -> Vec<u8> {
+    let mut adder = role(
+        2,
+        "adder",
+        vec![
+            Capability::CAN_ADD_PARTICIPANT,
+            Capability::CAN_REMOVE_PARTICIPANT,
+            Capability::CAN_SEND_MESSAGE,
+        ],
+    );
+    adder.authorized_role_changes = vec![
+        mimi_room_policy::SingleSourceRoleChangeTargets {
+            from_role_index: 0,
+            target_role_indexes: vec![2],
+        },
+        mimi_room_policy::SingleSourceRoleChangeTargets {
+            from_role_index: 2,
+            target_role_indexes: vec![0],
+        },
+    ];
+    RoleData {
+        roles: vec![role(1, "banned", vec![]), adder],
+    }
+    .tls_serialize_detached()
+    .unwrap()
+}
+
+/// A hosted room whose participant list is `participants`, with the
+/// members [`update::member_group`] makes.
+async fn host_room_with(
+    hub: &Hub,
+    room_id: &str,
+    group_id: &[u8],
+    participants: &[&[u8]],
+) -> update::MemberRoom {
+    let participants = update::members_list(participants);
+    let (room, group_info, tree) = update::member_group_with(
+        hub,
+        group_id,
+        &participants,
+        contact_roles(),
+        common::base_room_policy(),
+    );
+    hub.create_room(room_id, ALICE, &group_info, &tree)
+        .await
+        .unwrap();
+    room
+}
+
+/// A hub of a.example whose local KeyPackages optionally has the
+/// production contact oracle, and a room listing ZOE, GHOST and the
+/// requester ADDER (BOB). ZOE has an explicit account and no consent
+/// records, so contact is the only thing that can allow a fetch.
+struct ContactFixture {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    store: Store,
+    hub: Arc<Hub>,
+    own: Arc<KeyPackages>,
+    room: update::MemberRoom,
+}
+
+async fn contact_fixture(oracle: bool) -> ContactFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = common::open_hub(&path).await;
+    let own = Arc::new(KeyPackages::new(
+        store.clone(),
+        common::domain(),
+        Arc::new(FixedClock(now_ms())),
+    ));
+    let hub = Arc::new(hub.with_local_key_material(Arc::clone(&own) as _));
+    if oracle {
+        own.set_contact_oracle(&hub);
+    }
+    let room = host_room_with(
+        &hub,
+        ROOM_ID,
+        b"contact-room",
+        &[ALICE, ADDER, ZOE.as_bytes(), GHOST.as_bytes()],
+    )
+    .await;
+    store
+        .create_account(&common::domain(), ZOE, now_ms())
+        .await
+        .unwrap();
+    ContactFixture {
+        _dir: dir,
+        path,
+        store,
+        hub,
+        own,
+        room,
+    }
+}
+
+impl ContactFixture {
+    fn request_for(&self, room_id: &str) -> Vec<u8> {
+        let adder = std::str::from_utf8(ADDER).unwrap();
+        request(&Ask {
+            requesting_user: adder,
+            credential_identity: adder,
+            target_user: ZOE,
+            room_id,
+            required_capabilities: NO_REQUIREMENTS,
+        })
+    }
+
+    async fn upload_target_key_package(&self) -> Vec<u8> {
+        let zoe = LocalUser::authenticated(&common::domain(), ZOE).unwrap();
+        let key_package = key_package_listing(&client(ZOE, 30 * DAY, &[]), &ROOM_REQUIRES);
+        self.own
+            .upload_key_package(&zoe, &key_package)
+            .await
+            .unwrap();
+        key_package
+    }
+
+    async fn via_hub(&self, request: &[u8]) -> Vec<u8> {
+        self.hub
+            .key_material(ZOE, &domain("b.example"), request)
+            .await
+            .unwrap()
+    }
+}
+
+/// Contact is the current participant list of the request's own room:
+/// it allows that room without writing a consent record, and a hosted
+/// room that does not list the target does not inherit it.
+#[tokio::test]
+async fn hosted_room_contact_allows_the_request_room_only() {
+    let f = contact_fixture(true).await;
+    let other = host_room_with(&f.hub, OTHER_ROOM, b"other-room", &[ALICE, ADDER]).await;
+    assert_ne!(other.alice_group.group_id(), f.room.alice_group.group_id());
+    let key_package = f.upload_target_key_package().await;
+
+    // The same provider hosts this room and ADDER may add in it, but ZOE
+    // is not in its participant list: contact does not follow her.
+    assert_eq!(f.via_hub(&f.request_for(OTHER_ROOM)).await, no_consent(ZOE));
+    assert!(claims_in(&f.path).await.is_empty());
+
+    let response = decode(&f.via_hub(&f.request_for(ROOM_ID)).await);
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response), [key_package]);
+    assert_eq!(f.store.consent_records(ZOE).await.unwrap(), Vec::new());
+    assert_eq!(f.store.consent_state(ZOE).await.unwrap(), 0);
+}
+
+/// A room this provider does not host is never a contact source, even if
+/// the requester names it.
+#[tokio::test]
+async fn a_followed_room_is_not_a_contact() {
+    let f = contact_fixture(true).await;
+    let followed = "mimi://c.example/r/followed";
+    let adder = std::str::from_utf8(ADDER).unwrap();
+    let request = request(&Ask {
+        requesting_user: adder,
+        credential_identity: adder,
+        target_user: ZOE,
+        room_id: followed,
+        required_capabilities: NO_REQUIREMENTS,
+    });
+    f.upload_target_key_package().await;
+    let response = f
+        .own
+        .serve_key_material(&domain("c.example"), ZOE, &request)
+        .await
+        .unwrap();
+    assert_eq!(response, no_consent(ZOE));
+    assert!(claims_in(&f.path).await.is_empty());
+}
+
+/// Removing the target from the room's participant list ends contact for
+/// the next request, without any stored consent record.
+#[tokio::test]
+async fn leaving_the_room_ends_contact() {
+    let mut f = contact_fixture(true).await;
+    let first = f.upload_target_key_package().await;
+    let response = decode(&f.via_hub(&f.request_for(ROOM_ID)).await);
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response), [first]);
+
+    let removal = ParticipantListUpdate {
+        changed_role_participants: vec![],
+        removed_indices: vec![2],
+        added_participants: vec![],
+    };
+    let app_update = AppDataUpdate::Update {
+        component_id: PARTICIPANT_LIST,
+        update: removal.tls_serialize_detached().unwrap(),
+    };
+    let apply = |component_id: u16,
+                 _current: Option<&[u8]>,
+                 op: ComponentOp<'_>|
+     -> Result<Option<Vec<u8>>, mimi_mls::ErrorSource> {
+        match (component_id, op) {
+            (PARTICIPANT_LIST, ComponentOp::Update(_)) => Ok(Some(
+                update::members_list(&[ALICE, ADDER, GHOST.as_bytes()])
+                    .tls_serialize_detached()
+                    .unwrap(),
+            )),
+            _ => Err("unexpected AppDataUpdate".into()),
+        }
+    };
+    let bundle = f
+        .room
+        .alice_group
+        .commit(&f.room.alice, &[], &[], &[app_update], apply)
+        .unwrap();
+    f.room
+        .alice_group
+        .merge_pending_commit(&f.room.alice)
+        .unwrap();
+    let update_request = update::commit_request(
+        &bundle.commit,
+        bundle.welcome.as_deref(),
+        &bundle.group_info,
+        &f.room.alice_group.ratchet_tree().unwrap(),
+    );
+    let response = f
+        .hub
+        .update(ROOM_ID, &common::domain(), &update_request)
+        .await
+        .unwrap();
+    let update_result = update::response(&response);
+    assert!(
+        matches!(update_result.0, UpdateResult::Success { .. }),
+        "{update_result:?}"
+    );
+
+    f.upload_target_key_package().await;
+    assert_eq!(f.via_hub(&f.request_for(ROOM_ID)).await, no_consent(ZOE));
+    assert_eq!(f.store.consent_records(ZOE).await.unwrap(), Vec::new());
+}
+
+/// The claim re-reads the account's mode. A request whose early
+/// snapshot saw implicit must still get its contact check, so changing
+/// to explicit in the claim window is answered by contact, not by the
+/// stale early answer (decision mimid-1wgh.369).
+#[tokio::test]
+async fn contact_is_checked_when_implicit_becomes_explicit_before_the_claim() {
+    let f = contact_fixture(true).await;
+    assert!(
+        f.store
+            .set_consent_mode(ZOE, ConsentMode::Implicit)
+            .await
+            .unwrap()
+    );
+    let key_package = f.upload_target_key_package().await;
+    let store = f.store.clone();
+    f.own.set_before_claim_hook(move || {
+        let store = store.clone();
+        async move {
+            assert!(
+                store
+                    .set_consent_mode(ZOE, ConsentMode::Explicit)
+                    .await
+                    .unwrap()
+            );
+        }
+    });
+    let response = decode(&f.via_hub(&f.request_for(ROOM_ID)).await);
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response), [key_package]);
+    assert!(claims_in(&f.path).await.len() == 1);
+}
+
+/// The claim re-reads the decisions. A grant destroyed after the early
+/// check leaves an explicit account with no decision, which is exactly
+/// when contact must still be consulted.
+#[tokio::test]
+async fn contact_is_checked_when_an_explicit_grant_is_destroyed_before_the_claim() {
+    let f = contact_fixture(true).await;
+    let adder = std::str::from_utf8(ADDER).unwrap();
+    let grant = f
+        .store
+        .create_consent_decision(adder, ZOE, Some(ROOM_ID), ConsentDecision::Grant, now_ms())
+        .await
+        .unwrap()
+        .unwrap();
+    let key_package = f.upload_target_key_package().await;
+    let store = f.store.clone();
+    let id = grant.id.clone();
+    f.own.set_before_claim_hook(move || {
+        let store = store.clone();
+        let id = id.clone();
+        async move {
+            assert!(
+                store
+                    .destroy_consent_record(ZOE, &id, now_ms())
+                    .await
+                    .unwrap()
+            );
+        }
+    });
+    let response = decode(&f.via_hub(&f.request_for(ROOM_ID)).await);
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response), [key_package]);
+}
+
+/// Without an oracle the same mode change is refused: there is no
+/// contact source, and the claim must not invent one.
+#[tokio::test]
+async fn a_mode_change_to_explicit_without_an_oracle_is_refused() {
+    let f = contact_fixture(false).await;
+    assert!(
+        f.store
+            .set_consent_mode(ZOE, ConsentMode::Implicit)
+            .await
+            .unwrap()
+    );
+    f.upload_target_key_package().await;
+    let store = f.store.clone();
+    f.own.set_before_claim_hook(move || {
+        let store = store.clone();
+        async move {
+            assert!(
+                store
+                    .set_consent_mode(ZOE, ConsentMode::Explicit)
+                    .await
+                    .unwrap()
+            );
+        }
+    });
+    assert_eq!(f.via_hub(&f.request_for(ROOM_ID)).await, no_consent(ZOE));
+    assert!(claims_in(&f.path).await.is_empty());
+}
+
+/// A stored revoke wins over contact.
+#[tokio::test]
+async fn a_revoke_beats_hosted_room_contact() {
+    let f = contact_fixture(true).await;
+    let adder = std::str::from_utf8(ADDER).unwrap();
+    set_consent_decision(
+        &f.store,
+        &common::domain(),
+        ZOE,
+        adder,
+        Some(ROOM_ID),
+        ConsentDecision::Revoke,
+        now_ms(),
+    )
+    .await;
+    f.upload_target_key_package().await;
+    assert_eq!(
+        f.via_hub(&f.request_for(ROOM_ID)).await,
+        no_consent_for_this_room(ZOE)
+    );
+    assert!(claims_in(&f.path).await.is_empty());
+}
+
+/// Without the oracle an explicit account has no contact source, so it
+/// needs a stored grant. A missing account is never allowed, even though
+/// the participant list names it.
+#[tokio::test]
+async fn explicit_accounts_need_an_oracle_or_a_grant_and_never_a_missing_account() {
+    let f = contact_fixture(false).await;
+    f.upload_target_key_package().await;
+    assert_eq!(f.via_hub(&f.request_for(ROOM_ID)).await, no_consent(ZOE));
+    assert!(claims_in(&f.path).await.is_empty());
+
+    let adder = std::str::from_utf8(ADDER).unwrap();
+    set_consent_decision(
+        &f.store,
+        &common::domain(),
+        ZOE,
+        adder,
+        Some(ROOM_ID),
+        ConsentDecision::Grant,
+        now_ms(),
+    )
+    .await;
+    f.upload_target_key_package().await;
+    let response = decode(&f.via_hub(&f.request_for(ROOM_ID)).await);
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+
+    // GHOST is in the same participant list, so contact is true, but the
+    // account is absent: the missing-account refusal wins.
+    let ghost = LocalUser::authenticated(&common::domain(), GHOST).unwrap();
+    let ghost_key_package = key_package_listing(&client(GHOST, 30 * DAY, &[]), &ROOM_REQUIRES);
+    f.own
+        .upload_key_package(&ghost, &ghost_key_package)
+        .await
+        .unwrap();
+    let ghost_request = request(&Ask {
+        requesting_user: adder,
+        credential_identity: adder,
+        target_user: GHOST,
+        room_id: ROOM_ID,
+        required_capabilities: NO_REQUIREMENTS,
+    });
+    assert_eq!(
+        f.own
+            .serve_key_material(&hub_domain(), GHOST, &ghost_request)
+            .await
+            .unwrap(),
+        no_consent(GHOST)
+    );
 }
 
 /// The hub asks its own provider for KeyPackages listing the components
