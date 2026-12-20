@@ -581,6 +581,54 @@ pub(crate) enum ReciprocalGrantState {
     ReadyToGrant,
 }
 
+/// Where a pending automatic reciprocal grant stands, for a front end
+/// (decision mimid-1wgh.369). INVENTED, NOT FROM SPEC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReciprocalGrantPhase {
+    /// The invite's Commit has not been accepted yet.
+    AwaitingAcceptance,
+    /// The invite may have been accepted: the grant is owed and is
+    /// retried until acknowledged or its deadline passes.
+    ReadyToGrant,
+}
+
+impl ReciprocalGrantPhase {
+    /// The phase as a short name, as the state stores it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AwaitingAcceptance => "awaiting_acceptance",
+            Self::ReadyToGrant => "ready_to_grant",
+        }
+    }
+}
+
+/// One automatic reciprocal grant this agent still owes (decision
+/// mimid-1wgh.369), for a front end's `consents` listing. INVENTED, NOT
+/// FROM SPEC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReciprocalGrantStatus {
+    /// The user the grant is owed to.
+    pub invitee: String,
+    /// The room it is scoped to.
+    pub room: String,
+    /// Where it stands.
+    pub phase: ReciprocalGrantPhase,
+    /// When the obligation was made, milliseconds since the Unix epoch
+    /// on this device's clock.
+    pub created_ms: u64,
+    /// When it became ready to grant, if it has.
+    pub ready_ms: Option<u64>,
+    /// When the next attempt may go, milliseconds on the same clock.
+    pub retry_at: u64,
+    /// The last failure, if an attempt has failed. A terminal failure is
+    /// reported as an [`crate::Event::Problem`] warning and the
+    /// obligation is removed.
+    pub last_error: Option<String>,
+}
+
 /// One automatic room-scoped consent grant this agent owes an invitee
 /// after inviting them (decision mimid-1wgh.369), keyed in
 /// [`State::reciprocal_grants`] by the outbox id of the invite's Commit.

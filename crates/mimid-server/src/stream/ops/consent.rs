@@ -1,6 +1,8 @@
-//! The Consent operations, `ListConsent`, `CreateConsent`,
-//! `UpdateConsent` and `DestroyConsent` (docs/design/binary-live-stream.md
-//! §11; bead mimid-1wgh.12.43).
+//! The Consent operations, `ListConsent`, `GetConsentPolicy`,
+//! `SetConsentPolicy`, `CreateConsent`, `UpdateConsent` and
+//! `DestroyConsent` (docs/design/binary-live-stream.md §11; bead
+//! mimid-1wgh.12.43). The two policy operations name no user: each is
+//! bound to the authenticated account (decision mimid-1wgh.369).
 //!
 //! A Consent record is one of the account's [`ConsentRecord`]s: one
 //! ConsentScope (protocol-07 §5.7) in which the account's user is the
@@ -8,8 +10,9 @@
 //! §6.2.2 normal form (decision mimid-1wgh.52). The type's state is the
 //! account's highest Consent modseq ([`Store::consent_state`]).
 //!
-//! Each change is delivered through [`Follower::send_consent`] before it
-//! is stored: a `request` or `cancel` when the user is the requester, a
+//! Each Consent record change is delivered through
+//! [`Follower::send_consent`] before it is stored: a `request` or
+//! `cancel` when the user is the requester, a
 //! `grant` or `revoke` when the user is the target. mimid sends revokes:
 //! the note (§11.4) lets a provider skip them, and a requester that is told can
 //! stop asking. An unknown other user is `invalidProperties` naming that
@@ -31,7 +34,7 @@ use mimi_protocol::ConsentOperation;
 use crate::follower::Follower;
 use crate::follower::consent::ConsentSendError;
 use crate::hub::{lookup_uri, user_uri_domain};
-use crate::store::{ConsentDecision, ConsentKey, ConsentPatch, ConsentRecord, Store};
+use crate::store::{ConsentDecision, ConsentKey, ConsentMode, ConsentPatch, ConsentRecord, Store};
 use crate::stream::auth::Account;
 use crate::stream::bus::{Change, ChangeBus};
 use crate::stream::{OpError, Refusal};
@@ -193,6 +196,58 @@ impl Cx<'_> {
             .consent_records(&self.owner)
             .await
             .map_err(|e| self.server_fail(&e))
+    }
+
+    /// The account's keyMaterial consent policy. The operation has no
+    /// user field: it is the authenticated account's own (decision
+    /// mimid-1wgh.369).
+    pub(crate) async fn policy(&self) -> Result<ConsentMode, OpError> {
+        match self
+            .store
+            .consent_mode(&self.owner)
+            .await
+            .map_err(|e| self.server_fail(&e))?
+        {
+            Some(mode) => Ok(mode),
+            None => {
+                tracing::error!(
+                    name: "consent_policy_missing",
+                    account_id = self.account_id,
+                    user = %self.owner,
+                    "the authenticated account has no consent policy"
+                );
+                Err(OpError::server_fail("the account has no consent policy"))
+            }
+        }
+    }
+
+    /// Sets the account's own keyMaterial consent policy (decision
+    /// mimid-1wgh.369). A policy change is a Consent notice: the
+    /// account's front ends show the mode with its records.
+    pub(crate) async fn set_policy(&self, mode: ConsentMode) -> Result<(), OpError> {
+        let changed = self
+            .store
+            .set_consent_mode(&self.owner, mode)
+            .await
+            .map_err(|e| self.server_fail(&e))?;
+        if !changed {
+            tracing::error!(
+                name: "consent_policy_missing",
+                account_id = self.account_id,
+                user = %self.owner,
+                "the authenticated account has no consent policy"
+            );
+            return Err(OpError::server_fail("the account has no consent policy"));
+        }
+        tracing::info!(
+            name: "consent_policy_changed",
+            account_id = self.account_id,
+            user = %self.owner,
+            mode = mode.as_str(),
+            "the account's consent policy changed through the live stream"
+        );
+        self.changed();
+        Ok(())
     }
 
     /// Checks a create; returns the scope, `requested` and `decision`, or

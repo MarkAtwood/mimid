@@ -138,6 +138,46 @@ pub(crate) struct OwnChat {
     pub accepted: bool,
 }
 
+/// An account's keyMaterial consent policy (decision mimid-1wgh.369).
+/// INVENTED, NOT FROM SPEC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConsentMode {
+    /// Only an explicit grant lets a requester fetch the account's
+    /// KeyPackages. The default.
+    #[default]
+    Explicit,
+    /// A requester may fetch them unless a matching revoke exists.
+    Implicit,
+}
+
+impl ConsentMode {
+    /// The value on the live stream and in the service command.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Implicit => "implicit",
+        }
+    }
+
+    /// Parses a mode name; anything else is `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "explicit" => Some(Self::Explicit),
+            "implicit" => Some(Self::Implicit),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ConsentMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One Consent record of the account (docs/design/binary-live-stream.md
 /// §11.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -617,6 +657,42 @@ impl ProviderHandle {
                 .collect()),
             other => Err(unexpected("Consent/get", &other)),
         }
+    }
+
+    /// The account's keyMaterial consent policy (`GetConsentPolicy`),
+    /// bound by the provider to the authenticated account (decision
+    /// mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal or a mode
+    /// outside the protocol's two.
+    pub async fn consent_policy(&self) -> Result<ConsentMode, AgentError> {
+        const WHAT: &str = "GetConsentPolicy";
+        match self.stream().ok(WHAT, Op::GetConsentPolicy).await? {
+            AckResult::GetConsentPolicy { consent_mode } => ConsentMode::parse(&consent_mode)
+                .ok_or_else(|| malformed(WHAT, format!("unknown consentMode {consent_mode:?}"))),
+            other => Err(unexpected(WHAT, &other)),
+        }
+    }
+
+    /// Sets the account's keyMaterial consent policy
+    /// (`SetConsentPolicy`), bound by the provider to the authenticated
+    /// account (decision mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn set_consent_policy(&self, mode: ConsentMode) -> Result<(), AgentError> {
+        const WHAT: &str = "SetConsentPolicy";
+        let op = Op::SetConsentPolicy {
+            consent_mode: mode.as_str().to_owned(),
+        };
+        let done = self.stream().ok(WHAT, op).await.map(drop);
+        // The next `consents` lists the records again; a mode line is
+        // read live, but the notice keeps a front end's view current.
+        self.mark_changed(crate::Notice::Consent);
+        done
     }
 
     /// The account's Client records (`ListClients`): id and signature key
@@ -1597,5 +1673,68 @@ mod tests {
         assert!(parse_hub_sender_bytes(&[0x01]).is_err());
         bytes[33] = 0x02;
         assert!(parse_hub_sender_bytes(&bytes).is_err());
+    }
+    /// The policy operations go on the live stream with no user field,
+    /// and a Set carries only the requested mode (decision
+    /// mimid-1wgh.369).
+    #[tokio::test]
+    async fn consent_policy_operations_use_their_live_shapes() {
+        let (base, mut accepted) = fake_provider().await;
+        let provider = Provider::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
+        let mut socket = accepted.recv().await.unwrap();
+
+        let get = provider.handle().consent_policy();
+        tokio::pin!(get);
+        let request = tokio::select! {
+            result = &mut get => panic!("the get finished before its answer: {result:?}"),
+            request = next_request(&mut socket) => request,
+        };
+        assert!(
+            matches!(request.op, Op::GetConsentPolicy),
+            "{:?}",
+            request.op
+        );
+        send(
+            &mut socket,
+            mimid_live::ProviderMessage::Ack(mimid_live::Ack {
+                v: mimid_live::VERSION,
+                id: request.id,
+                result: AckResult::GetConsentPolicy {
+                    consent_mode: "implicit".to_owned(),
+                },
+                extra: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(get.await.unwrap(), ConsentMode::Implicit);
+
+        let set = provider.handle().set_consent_policy(ConsentMode::Explicit);
+        tokio::pin!(set);
+        let request = tokio::select! {
+            result = &mut set => panic!("the set finished before its answer: {result:?}"),
+            request = next_request(&mut socket) => request,
+        };
+        assert!(
+            matches!(
+                &request.op,
+                Op::SetConsentPolicy { consent_mode } if consent_mode == "explicit"
+            ),
+            "{:?}",
+            request.op
+        );
+        send(
+            &mut socket,
+            mimid_live::ProviderMessage::Ack(mimid_live::Ack {
+                v: mimid_live::VERSION,
+                id: request.id,
+                result: AckResult::Done,
+                extra: Vec::new(),
+            }),
+        )
+        .await;
+        set.await.unwrap();
+        provider.close().await;
     }
 }

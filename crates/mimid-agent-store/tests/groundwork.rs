@@ -23,6 +23,7 @@ use mimid_agent_store::action::{MemberChanges, Outcome, RoomAccess, SendOptions,
 use mimid_agent_store::content::{BodyType, MARKDOWN_CONTENT_TYPE, MAX_RECEIVED_TEXT_LEN};
 use mimid_agent_store::record::{NoticeKind, Octets, Reply, Sender};
 use mimid_agent_store::{InvitePolicy, Store};
+use mimid_live::OpKind;
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -3542,6 +3543,102 @@ async fn consent_requests_continue_a_batch_and_keep_every_pending_invitee() {
                 && record.requested
         }));
     }
+}
+
+/// A reciprocal grant whose write fails stays visible as a warning in
+/// `consents` (decision mimid-1wgh.369). The membership is kept; the
+/// obligation is retried and is not silently dropped.
+#[tokio::test]
+async fn consents_lists_a_pending_reciprocal_grant_and_its_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut bob = agent(&server, BOB, dir.path()).await;
+    bob.publish_key_packages(2).await.unwrap();
+    let alice = Arc::new(Store::new(
+        agent(&server, ALICE, dir.path()).await,
+        InvitePolicy::Any,
+    ));
+    alice.open_database().await.unwrap();
+
+    // Give Alice a grant from Bob, so the invite itself needs no
+    // automatic consent request and the next CreateConsent is the
+    // reciprocal grant's.
+    alice
+        .agent()
+        .lock()
+        .await
+        .request_consent(BOB)
+        .await
+        .unwrap();
+    bob.allow(ALICE).await.unwrap();
+    let records = alice.agent().lock().await.consents().await.unwrap();
+    assert!(records.iter().any(|record| {
+        record.requester == ALICE
+            && record.target == BOB
+            && record.decision.as_deref() == Some("grant")
+    }));
+
+    // Hold the invite's Update until the first consent list is done,
+    // then fail the reciprocal flush's list: its error says the records
+    // could not be read and names no room. The warning must still say
+    // which room's grant is pending.
+    let room = alice
+        .create_room(alice.new_key(), "planning", &[])
+        .await
+        .unwrap();
+    let mut invite = MemberChanges::new();
+    invite.invite = vec![BOB.to_owned()];
+    let mut hold = alice.provider().hold_next(OpKind::Update);
+    let (outcome, ()) = tokio::join!(alice.change_members(&room.key, &invite), async {
+        hold.reached().await;
+        alice.provider().fail_next_request(OpKind::ListConsent);
+        hold.release();
+    });
+    assert_eq!(outcome.unwrap(), Outcome::Accepted, "the membership stands");
+    assert!(!room.uri.is_empty());
+
+    let pending = alice.reciprocal_grants().await;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].invitee, BOB);
+    assert_eq!(pending[0].room, room.uri);
+    assert_eq!(
+        pending[0].phase,
+        mimid_agent_core::ReciprocalGrantPhase::ReadyToGrant
+    );
+    let error = pending[0].last_error.as_deref().expect("a failed attempt");
+    assert!(
+        error.contains("consent records could not be read"),
+        "{error}"
+    );
+    assert!(
+        !error.contains(&room.uri),
+        "the fixture's error has no room"
+    );
+
+    let lines = mimid_agent_store::service::run_for_socket(
+        Arc::clone(&alice),
+        None,
+        "test",
+        "test 1",
+        "consents",
+    )
+    .await;
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("automatic reciprocal consent grant(s) pending")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("warning:")
+            && line.contains(BOB)
+            && line.contains(&room.uri)),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("consent policy:")),
+        "{lines:#?}"
+    );
 }
 
 /// The outcome precedence is queued, then consent requested, then

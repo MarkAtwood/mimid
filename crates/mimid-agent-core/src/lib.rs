@@ -432,14 +432,15 @@ pub use mimi_content::{ExternalPart, MessageId, MimiContent};
 pub use mimi_mls::mls_didwebvh;
 pub use mimi_protocol::{AbuseType, AbusiveMessage, UnverifiedAbusiveMessage};
 pub use provider::{
-    ACCEPTED_NAMESPACE, ChatList, ConsentRecord, KeyPackageList, ProviderHandle,
+    ACCEPTED_NAMESPACE, ChatList, ConsentMode, ConsentRecord, KeyPackageList, ProviderHandle,
     PublishedKeyPackage,
 };
 pub use server_tls::ServerTls;
 pub use state::RoomStatus;
 pub use state::{
-    DATABASE_FILE, MAX_PENDING_INVITES, MAX_RECIPROCAL_GRANTS, SCHEMA_VERSION, StoredRooms,
-    create_database_file, describe_state, mark_out_of_sync, rooms_at,
+    DATABASE_FILE, MAX_PENDING_INVITES, MAX_RECIPROCAL_GRANTS, ReciprocalGrantPhase,
+    ReciprocalGrantStatus, SCHEMA_VERSION, StoredRooms, create_database_file, describe_state,
+    mark_out_of_sync, rooms_at,
 };
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]

@@ -96,6 +96,8 @@
 //! | `consents`, `consent list` | the account's Consent records as the provider holds them, listed again now (`Store::consents_now`) ([`contacts`]; bead mimid-1wgh.138.10) | yes |
 //! | `consent request <user>` | asks the user for consent to fetch their KeyPackages, which inviting them needs; the provider sends protocol-07 §5.7 requestConsent to theirs (`Store::request_consent`) | yes |
 //! | `consent cancel <user>` | withdraws that request, §5.7 `cancel` (`Store::cancel_consent`) | yes |
+//! | `consent policy` | shows the account's keyMaterial consent policy: `explicit` or `implicit` (`Store::consent_policy`) | yes |
+//! | `consent policy explicit\|implicit` | sets it for the authenticated account only (`Store::set_consent_policy`); the live operation names no user | yes |
 //! | `contacts`, `contact list` | the contacts kept here, with their names and blocks | yes |
 //! | `contact add <user> [<name>]` | adds a contact here (`Store::add_person`); nothing is sent, consent unchanged | yes |
 //! | `contact rename <user> [<name>]` | sets or clears the user's name for a contact (`Store::rename_person`); local | yes |
@@ -172,7 +174,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use mimid_agent_core::{SignalKind, with_causes};
+use mimid_agent_core::{ConsentMode, SignalKind, with_causes};
 
 use crate::Store;
 use crate::action::RoomAccess;
@@ -417,6 +419,11 @@ pub const HELP: &[&str] = &[
     "  consent request <user>  ask someone for consent to invite them; sent",
     "                through your provider to theirs, and they allow or deny",
     "  consent cancel <user>  withdraw that request; sent as well",
+    "  consent policy [explicit|implicit]  show or set whether your",
+    "                KeyPackages need consent: explicit: only people you allow;",
+    "                implicit: unless you deny; with no mode, shows the policy;",
+    "                the policy is your account's, at your provider; no consent",
+    "                record is changed",
     "  contacts      the contacts kept here, with your names for them",
     "  contact add <user> [<name>]  add a contact here; local, nothing is sent",
     "  contact rename <user> [<name>]  your name for a contact; local; no name",
@@ -983,6 +990,13 @@ pub enum Command<'a> {
         verb: ConsentVerb,
         /// The user as typed.
         user: &'a str,
+    },
+    /// `consent policy` (show), or `consent policy explicit|implicit`
+    /// (set) the account's keyMaterial consent policy (decision
+    /// mimid-1wgh.369).
+    ConsentPolicy {
+        /// The mode to set, or `None` to show the current one.
+        mode: Option<ConsentMode>,
     },
     /// `contacts` or `contact list`: the contacts kept here.
     Contacts,
@@ -1872,6 +1886,7 @@ async fn run_inner<'a, C: Caller + Send>(
         Command::ForgetRead(room) => housekeeping::forget_read(caller, room).await,
         Command::Consents => contacts::consents(caller).await,
         Command::Consent { verb, user } => contacts::consent(caller, verb, user).await,
+        Command::ConsentPolicy { mode } => contacts::consent_policy(caller, mode).await,
         Command::Contacts => contacts::contacts(caller),
         Command::KeyPackages(verb) => repair::key_packages(caller, verb).await,
         Command::DidWebvhRefresh => repair::did_webvh_refresh(caller).await,

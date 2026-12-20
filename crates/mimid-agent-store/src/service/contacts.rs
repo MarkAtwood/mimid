@@ -16,6 +16,14 @@
 //!   requestConsent to the user's provider. `consent cancel <user>`
 //!   withdraws it ([`Store::cancel_consent`]; §5.7 `cancel`). The answer
 //!   to a request is the other user's `allow` or `deny`.
+//! - `consent policy` shows the account's keyMaterial policy, and
+//!   `consent policy explicit|implicit` sets it
+//!   ([`Store::consent_policy`], [`Store::set_consent_policy`]). The
+//!   live operations are bound to the authenticated account, so a
+//!   caller can never name another user's policy. `consents` shows the
+//!   mode, the records with their scope, and any automatic reciprocal
+//!   grant still owed; a terminal grant failure is an `Event::Problem`
+//!   warning.
 //! - `contacts` (or `contact list`) lists the contacts here.
 //! - `contact add <user> [<name>]`, `contact rename <user> [<name>]`,
 //!   `contact block <user>`, `contact unblock <user>` and `contact forget
@@ -37,12 +45,19 @@
 //!   request was for; with no room they answer each outstanding
 //!   request at its own scope. An invite whose target has not consented
 //!   makes its own room-scoped request; retry it after the target
-//!   answers, since it is not replayed automatically.
+//!   answers, since it is not replayed automatically. Incoming
+//!   requests, grants and refusals are pull-only, read with `consents`;
+//!   there is no incoming-request change-feed event. A reciprocal
+//!   grant's terminal failure is an `Event::Problem` warning, and a
+//!   still-pending grant appears in `consents` until it is acknowledged
+//!   or ends.
 //! - A contact's name is one line of text without control characters; a
 //!   name the user gave on another device through the self room may
 //!   differ, the last one written winning.
 //!
 //! [`Store::consents_now`]: crate::Store::consents_now
+//! [`Store::consent_policy`]: crate::Store::consent_policy
+//! [`Store::set_consent_policy`]: crate::Store::set_consent_policy
 //! [`Store::request_consent`]: crate::Store::request_consent
 //! [`Store::cancel_consent`]: crate::Store::cancel_consent
 //! [`Store::add_person`]: crate::Store::add_person
@@ -51,7 +66,7 @@
 //! [`Store::forget_person`]: crate::Store::forget_person
 
 use mimid_agent_core::uri::normalized_uri;
-use mimid_agent_core::with_causes;
+use mimid_agent_core::{ConsentMode, ReciprocalGrantPhase, with_causes};
 
 use super::{Caller, Command};
 use crate::record::{Key, Person};
@@ -86,8 +101,8 @@ pub enum ContactVerb {
 #[must_use]
 pub fn consent_usage(short: &str) -> String {
     format!(
-        "usage: consents, consent request <{short}>, consent cancel <{short}>; to answer a \
-         request, allow <{short}> or deny <{short}>"
+        "usage: consents, consent request <{short}>, consent cancel <{short}>, consent \
+         policy [explicit|implicit]; to answer a request, allow <{short}> or deny <{short}>"
     )
 }
 
@@ -109,6 +124,19 @@ pub(super) fn parse_consent<'a>(
 ) -> Command<'a> {
     let verb = match sub.to_ascii_lowercase().as_str() {
         "list" => return Command::Consents,
+        "policy" => {
+            let mode = match rest.next() {
+                None => None,
+                Some(name) => match ConsentMode::parse(&name.to_ascii_lowercase()) {
+                    Some(mode) => Some(mode),
+                    None => return Command::Usage(consent_usage(short)),
+                },
+            };
+            return match rest.next() {
+                None => Command::ConsentPolicy { mode },
+                Some(_) => Command::Usage(consent_usage(short)),
+            };
+        }
         "request" => ConsentVerb::Request,
         "cancel" => ConsentVerb::Cancel,
         _ => return Command::Usage(consent_usage(short)),
@@ -166,73 +194,158 @@ fn same_user(a: &str, b: &str) -> bool {
     normalized_uri(a) == normalized_uri(b)
 }
 
-/// `consents`: the account's Consent records, from the provider now.
+/// `consents`: the account's Consent records, its policy and its
+/// pending automatic reciprocal grants, from the provider now.
 pub(super) async fn consents<C: Caller + Send>(caller: &mut C) {
     let store = caller.store();
-    let records = match store.consents_now().await {
-        Ok(records) => records,
+    let me = store.user().to_owned();
+    match store.consents_now().await {
+        Ok(records) if records.is_empty() => {
+            caller.say(
+                "no consent records at your provider: nobody has asked you, you have asked \
+                 nobody, and you have allowed or denied nobody",
+            );
+        }
+        Ok(records) => {
+            caller.say(&format!(
+                "{} consent record(s), as your provider holds them:",
+                records.len()
+            ));
+            for record in records {
+                let scope = match &record.room {
+                    Some(room) => format!(", for room {room} only"),
+                    None => String::new(),
+                };
+                let decision = record.decision.as_deref();
+                let line = if same_user(&record.target, &me) {
+                    let from = who(caller, &record.requester);
+                    let handle = caller.handle(&record.requester);
+                    let state = match (decision, record.requested) {
+                        (Some("grant"), _) => "you allowed them".to_owned(),
+                        (Some("revoke"), _) => "you denied them".to_owned(),
+                        (Some(other), _) => format!("your decision is {other:?}"),
+                        (None, true) => format!(
+                            "asks for your consent to invite you; answer with allow {handle} or \
+                             deny {handle}, adding the room URI to answer for one room"
+                        ),
+                        (None, false) => "asked and withdrew; you decided nothing".to_owned(),
+                    };
+                    format!("  from {from}: {state}{scope}")
+                } else if same_user(&record.requester, &me) {
+                    let to = who(caller, &record.target);
+                    let handle = caller.handle(&record.target);
+                    let state = match (decision, record.requested) {
+                        (Some("grant"), _) => "they allowed you".to_owned(),
+                        (Some("revoke"), _) => "they denied you".to_owned(),
+                        (Some(other), _) => format!("their decision is {other:?}"),
+                        (None, true) => {
+                            format!(
+                                "you asked; no answer yet, and consent cancel {handle} \
+                                 withdraws it"
+                            )
+                        }
+                        (None, false) => "you withdrew your request; no answer".to_owned(),
+                    };
+                    format!("  to {to}: {state}{scope}")
+                } else {
+                    format!(
+                        "  {} to {}: requested {}, decision {:?}{scope}",
+                        record.requester, record.target, record.requested, decision
+                    )
+                };
+                caller.say(&line);
+            }
+        }
         Err(error) => {
             caller.say(&format!("consents failed: {}", with_causes(&error)));
-            return;
         }
-    };
-    let me = store.user().to_owned();
-    if records.is_empty() {
-        caller.say(
-            "no consent records at your provider: nobody has asked you, you have asked nobody, \
-             and you have allowed or denied nobody",
-        );
-        return;
     }
-    caller.say(&format!(
-        "{} consent record(s), as your provider holds them:",
-        records.len()
-    ));
-    for record in records {
-        let scope = match &record.room {
-            Some(room) => format!(", for room {room} only"),
-            None => String::new(),
-        };
-        let decision = record.decision.as_deref();
-        let line = if same_user(&record.target, &me) {
-            let from = who(caller, &record.requester);
-            let handle = caller.handle(&record.requester);
-            let state = match (decision, record.requested) {
-                (Some("grant"), _) => "you allowed them".to_owned(),
-                (Some("revoke"), _) => "you denied them".to_owned(),
-                (Some(other), _) => format!("your decision is {other:?}"),
-                (None, true) => format!(
-                    "asks for your consent to invite you; answer with allow {handle} or deny \
-                     {handle}, adding the room URI to answer for one room"
+    let pending = store.reciprocal_grants().await;
+    if !pending.is_empty() {
+        caller.say(&format!(
+            "{} automatic reciprocal consent grant(s) pending:",
+            pending.len()
+        ));
+        for grant in pending {
+            let to = who(caller, &grant.invitee);
+            let phase = grant.phase.as_str();
+            let line = match (grant.phase, grant.last_error) {
+                (ReciprocalGrantPhase::AwaitingAcceptance, _) => format!(
+                    "  to {to}: {phase}: the invite Commit for {} has not been accepted yet",
+                    grant.room
                 ),
-                (None, false) => "asked and withdrew; you decided nothing".to_owned(),
-            };
-            format!("  from {from}: {state}{scope}")
-        } else if same_user(&record.requester, &me) {
-            let to = who(caller, &record.target);
-            let handle = caller.handle(&record.target);
-            let state = match (decision, record.requested) {
-                (Some("grant"), _) => "they allowed you".to_owned(),
-                (Some("revoke"), _) => "they denied you".to_owned(),
-                (Some(other), _) => format!("their decision is {other:?}"),
-                (None, true) => {
-                    format!("you asked; no answer yet, and consent cancel {handle} withdraws it")
+                (ReciprocalGrantPhase::ReadyToGrant, Some(error)) => {
+                    format!(
+                        "  to {to}: {phase}: warning: grant for {}: {error}",
+                        grant.room
+                    )
                 }
-                (None, false) => "you withdrew your request; no answer".to_owned(),
+                (ReciprocalGrantPhase::ReadyToGrant, None) => format!(
+                    "  to {to}: {phase}: the grant for {} is ready and waiting for the \
+                     provider's Ack",
+                    grant.room
+                ),
+                _ => format!(
+                    "  to {to}: {phase}: the grant for {} is pending",
+                    grant.room
+                ),
             };
-            format!("  to {to}: {state}{scope}")
-        } else {
-            format!(
-                "  {} to {}: requested {}, decision {:?}{scope}",
-                record.requester, record.target, record.requested, decision
-            )
-        };
-        caller.say(&line);
+            caller.say(&line);
+        }
     }
+    match store.consent_policy().await {
+        Ok(mode) => caller.say(&policy_line(mode)),
+        Err(error) => caller.say(&format!(
+            "consent policy: unavailable ({})",
+            with_causes(&error)
+        )),
+    }
+    caller.say(
+        "  incoming requests, grants and refusals are pull-only: read them here; an invite \
+         waiting for consent is retried by you, not replayed automatically",
+    );
     caller.say(
         "  these are your provider's records, not this agent's: allow, deny, consent request \
          and consent cancel change them; contact block does not",
     );
+}
+
+/// The service's line for a consent policy (decision mimid-1wgh.369).
+fn policy_line(mode: ConsentMode) -> String {
+    match mode {
+        ConsentMode::Explicit => "consent policy: explicit (only people you allow may fetch \
+             your KeyPackages; new accounts start here)"
+            .to_owned(),
+        ConsentMode::Implicit => "consent policy: implicit (anyone may fetch your \
+             KeyPackages unless you deny them)"
+            .to_owned(),
+        _ => "consent policy: unknown".to_owned(),
+    }
+}
+
+/// `consent policy [explicit|implicit]`.
+pub(super) async fn consent_policy<C: Caller + Send>(caller: &mut C, mode: Option<ConsentMode>) {
+    let store = caller.store();
+    let Some(mode) = mode else {
+        match store.consent_policy().await {
+            Ok(mode) => caller.say(&policy_line(mode)),
+            Err(error) => caller.say(&format!("consent policy failed: {}", with_causes(&error))),
+        }
+        return;
+    };
+    match store.set_consent_policy(mode).await {
+        Ok(()) => {
+            caller.say(&policy_line(mode));
+            caller.say(
+                "  this is your provider's policy for your KeyPackages; it is not a grant or \
+                 a deny, and it does not change any consent record",
+            );
+        }
+        Err(error) => caller.say(&format!(
+            "consent policy {mode} failed: {}",
+            with_causes(&error)
+        )),
+    }
 }
 
 /// `consent request <user>` or `consent cancel <user>`.

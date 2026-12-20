@@ -1540,6 +1540,27 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
                     .collect(),
             }
         }
+        Op::GetConsentPolicy => {
+            let consents = consent::Cx::new(store, follower, &inner.bus, account);
+            AckResult::GetConsentPolicy {
+                consent_mode: consents
+                    .policy()
+                    .await
+                    .map_err(op_error)?
+                    .as_str()
+                    .to_owned(),
+            }
+        }
+        Op::SetConsentPolicy { consent_mode } => {
+            let consents = consent::Cx::new(store, follower, &inner.bus, account);
+            let Some(mode) = crate::store::ConsentMode::parse(&consent_mode) else {
+                return Err(set_error(
+                    Refusal::new("invalidProperties").with_properties(&["consentMode"]),
+                ));
+            };
+            consents.set_policy(mode).await.map_err(op_error)?;
+            AckResult::Done
+        }
         Op::CreateConsent {
             requester_uri,
             target_uri,

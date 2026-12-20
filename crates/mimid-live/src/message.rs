@@ -159,6 +159,15 @@ pub enum Op {
     },
     /// `ListConsent`: Consent/get.
     ListConsent,
+    /// `GetConsentPolicy`: the authenticated account's keyMaterial
+    /// consent policy (decision mimid-1wgh.369).
+    GetConsentPolicy,
+    /// `SetConsentPolicy`: sets the authenticated account's keyMaterial
+    /// consent policy (decision mimid-1wgh.369).
+    SetConsentPolicy {
+        /// `consentMode`: `explicit` or `implicit`.
+        consent_mode: String,
+    },
     /// `CreateConsent`: Consent/set create.
     CreateConsent {
         /// `requesterUri`.
@@ -232,6 +241,8 @@ pub enum OpKind {
     ListClients,
     DestroyClient,
     ListConsent,
+    GetConsentPolicy,
+    SetConsentPolicy,
     CreateConsent,
     UpdateConsent,
     DestroyConsent,
@@ -242,7 +253,7 @@ pub enum OpKind {
 }
 
 impl OpKind {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::Subscribe,
         Self::Barrier,
         Self::Send,
@@ -258,6 +269,8 @@ impl OpKind {
         Self::ListClients,
         Self::DestroyClient,
         Self::ListConsent,
+        Self::GetConsentPolicy,
+        Self::SetConsentPolicy,
         Self::CreateConsent,
         Self::UpdateConsent,
         Self::DestroyConsent,
@@ -285,6 +298,8 @@ impl OpKind {
             Self::ListClients => "ListClients",
             Self::DestroyClient => "DestroyClient",
             Self::ListConsent => "ListConsent",
+            Self::GetConsentPolicy => "GetConsentPolicy",
+            Self::SetConsentPolicy => "SetConsentPolicy",
             Self::CreateConsent => "CreateConsent",
             Self::UpdateConsent => "UpdateConsent",
             Self::DestroyConsent => "DestroyConsent",
@@ -326,6 +341,8 @@ impl Op {
             Self::ListClients => OpKind::ListClients,
             Self::DestroyClient { .. } => OpKind::DestroyClient,
             Self::ListConsent => OpKind::ListConsent,
+            Self::GetConsentPolicy => OpKind::GetConsentPolicy,
+            Self::SetConsentPolicy { .. } => OpKind::SetConsentPolicy,
             Self::CreateConsent { .. } => OpKind::CreateConsent,
             Self::UpdateConsent { .. } => OpKind::UpdateConsent,
             Self::DestroyConsent { .. } => OpKind::DestroyConsent,
@@ -386,6 +403,10 @@ impl Op {
                 client_id: f.text("clientId")?,
             },
             OpKind::ListConsent => Self::ListConsent,
+            OpKind::GetConsentPolicy => Self::GetConsentPolicy,
+            OpKind::SetConsentPolicy => Self::SetConsentPolicy {
+                consent_mode: consent_mode(f.text("consentMode")?)?,
+            },
             OpKind::CreateConsent => Self::CreateConsent {
                 requester_uri: f.text("requesterUri")?,
                 target_uri: f.text("targetUri")?,
@@ -478,7 +499,11 @@ impl Op {
             | Self::ListKeyPackages
             | Self::ListClients
             | Self::ListConsent
+            | Self::GetConsentPolicy
             | Self::ListChats => {}
+            Self::SetConsentPolicy { consent_mode } => {
+                w.text("consentMode", consent_mode);
+            }
             Self::DestroyClient { client_id } => {
                 w.text("clientId", client_id);
             }
@@ -531,6 +556,17 @@ fn envelope(f: &mut Fields) -> Result<(u64, String), DecodeError> {
     let v = f.uint("v")?;
     let t = f.text("t")?;
     Ok((v, t))
+}
+
+/// A `consentMode` value. The CDDL admits only the two modes, so a
+/// frame naming any other one does not decode (decision mimid-1wgh.369).
+fn consent_mode(value: String) -> Result<String, DecodeError> {
+    match value.as_str() {
+        "explicit" | "implicit" => Ok(value),
+        _ => Err(DecodeError::Invalid(
+            "consentMode is neither \"explicit\" nor \"implicit\"",
+        )),
+    }
 }
 
 /// One of `credentialTypes`: an RFC 9420 §5.3 `CredentialType`, a
@@ -851,6 +887,11 @@ pub enum AckResult {
         state: String,
         /// The records.
         records: Vec<ConsentEntry>,
+    },
+    /// `GetConsentPolicy`.
+    GetConsentPolicy {
+        /// The account's consent mode, `explicit` or `implicit`.
+        consent_mode: String,
     },
     /// `CreateConsent`.
     CreateConsent {
@@ -1183,6 +1224,7 @@ impl AckResult {
             | OpKind::DestroyClient
             | OpKind::UpdateConsent
             | OpKind::DestroyConsent
+            | OpKind::SetConsentPolicy
             | OpKind::SetChatAccepted => Self::Done,
             OpKind::FetchGroupInfo => Self::FetchGroupInfo {
                 status: f.text("status")?,
@@ -1206,6 +1248,9 @@ impl AckResult {
             OpKind::ListConsent => Self::ListConsent {
                 state: f.text("state")?,
                 records: records("records", f.array("records")?, consent)?,
+            },
+            OpKind::GetConsentPolicy => Self::GetConsentPolicy {
+                consent_mode: consent_mode(f.text("consentMode")?)?,
             },
             OpKind::CreateConsent => {
                 let mut record = records("record", vec![f.take_value("record")?], consent)?;
@@ -1292,6 +1337,9 @@ impl AckResult {
                     "records",
                     Value::Array(records.iter().map(ConsentEntry::value).collect()),
                 );
+            }
+            Self::GetConsentPolicy { consent_mode } => {
+                w.text("consentMode", consent_mode);
             }
             Self::CreateConsent { record } => {
                 w.put("record", record.value());

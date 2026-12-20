@@ -3241,6 +3241,38 @@ impl Store {
         Ok(self.list_consents().await?)
     }
 
+    /// The account's keyMaterial consent policy, read from the provider
+    /// now (`GetConsentPolicy`). The provider binds the operation to the
+    /// authenticated account (decision mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::Agent`] if the server cannot be reached or refuses.
+    pub async fn consent_policy(&self) -> Result<mimid_agent_core::ConsentMode, ActionError> {
+        Ok(self.provider().consent_policy().await?)
+    }
+
+    /// Sets the account's keyMaterial consent policy
+    /// (`SetConsentPolicy`) for this user only; the provider binds it to
+    /// the authenticated account (decision mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::consent_policy`].
+    pub async fn set_consent_policy(
+        &self,
+        mode: mimid_agent_core::ConsentMode,
+    ) -> Result<(), ActionError> {
+        self.provider().set_consent_policy(mode).await?;
+        Ok(())
+    }
+
+    /// The automatic reciprocal grants this agent still owes, for a
+    /// front end's `consents` listing (decision mimid-1wgh.369).
+    pub async fn reciprocal_grants(&self) -> Vec<mimid_agent_core::ReciprocalGrantStatus> {
+        self.agent.lock().await.reciprocal_grant_status()
+    }
+
     /// Asks `user` for consent to fetch their KeyPackages for any room,
     /// which inviting them needs (`Agent::request_consent`: a Consent/set
     /// create or `requested` set again; the provider sends protocol-07

@@ -661,3 +661,54 @@ async fn every_consent_change_section_7_names_is_pushed() {
         .unwrap();
     watcher.changed("Consent").await;
 }
+
+/// The policy operations name no user: each acts on the authenticated
+/// account, so Alice's `SetConsentPolicy` cannot change Bob's policy
+/// (decision mimid-1wgh.369).
+#[tokio::test]
+async fn consent_policy_operations_are_bound_to_the_caller() {
+    use mimid_live::Op;
+    use mimid_server::store::ConsentMode;
+
+    let f = fixture().await;
+    assert_eq!(
+        f.store.consent_mode(ALICE).await.unwrap(),
+        Some(ConsentMode::Explicit),
+        "new accounts are explicit"
+    );
+    assert_eq!(
+        f.store.consent_mode(BOB).await.unwrap(),
+        Some(ConsentMode::Explicit)
+    );
+
+    let mut alice = f.open(&f.alice).await;
+    assert_eq!(
+        alice.ok(Op::GetConsentPolicy).await,
+        AckResult::GetConsentPolicy {
+            consent_mode: "explicit".to_owned()
+        }
+    );
+    assert_eq!(
+        alice
+            .ok(Op::SetConsentPolicy {
+                consent_mode: "implicit".to_owned()
+            })
+            .await,
+        AckResult::Done
+    );
+    assert_eq!(
+        alice.ok(Op::GetConsentPolicy).await,
+        AckResult::GetConsentPolicy {
+            consent_mode: "implicit".to_owned()
+        }
+    );
+    assert_eq!(
+        f.store.consent_mode(ALICE).await.unwrap(),
+        Some(ConsentMode::Implicit)
+    );
+    assert_eq!(
+        f.store.consent_mode(BOB).await.unwrap(),
+        Some(ConsentMode::Explicit),
+        "the operation has no user field, so Bob is untouched"
+    );
+}

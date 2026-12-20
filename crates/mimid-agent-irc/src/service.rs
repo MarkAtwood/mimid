@@ -670,6 +670,7 @@ impl Session {
             // Bead mimid-1wgh.138.10: the agent asks the provider, and
             // holds the contacts; users come back as URIs.
             | Command::Consents
+            | Command::ConsentPolicy { .. }
             | Command::Contacts
             // Bead mimid-1wgh.138.11: the KeyPackages and the did:webvh
             // log are the agent's.

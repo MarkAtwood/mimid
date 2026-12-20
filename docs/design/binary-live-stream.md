@@ -530,6 +530,8 @@ name), `id`, and the operation's fields. The operations are:
 | `ListClients` | 10.1 | no |
 | `DestroyClient` | 10.2 | no |
 | `ListConsent` | 11.2 | no |
+| `GetConsentPolicy` | 11.8 | no |
+| `SetConsentPolicy` | 11.8 | no |
 | `CreateConsent` | 11.3 | to the other user's provider |
 | `UpdateConsent` | 11.4 | to the other user's provider |
 | `DestroyConsent` | 11.5 | to the other user's provider |
@@ -1825,7 +1827,11 @@ another provider unless the target user has consented
 and change explicit consent (draft-ietf-mimi-protocol-07 §5.7):
 requests the user sent or received, and decisions the user made or
 received. How a provider decides consent implicitly, for example from
-shared rooms, is its own policy.
+shared rooms, is its own policy. mimid's default is `explicit`: an
+account's KeyPackages are handed out only after its consent, unless it
+opts into `implicit` (decision mimid-1wgh.369). Migration 0040 gave
+existing accounts `explicit`; the policy is the account's own and no
+request names another user.
 
 ### 11.1. Consent Records
 
@@ -2012,7 +2018,30 @@ decides consent: a record for that room before a record for any room.
 A `"grant"` allows the request; a `"revoke"` refuses it with
 `noConsent` or `noConsentForThisRoom` as draft-ietf-mimi-protocol-07
 §5.2 describes. With no matching decision, the provider applies its own
-policy.
+policy. In `explicit` mode a grant for another room only gives
+`noConsentForThisRoom`; a revoke for another room only leaves the
+ordinary `noConsent`. In `implicit` mode a matching revoke refuses and
+anything else is allowed. `noConsentForThisRoom` says the target may
+have allowed another room; a provider that does not want to reveal
+that distinction may use the `noConsent` catch-all instead.
+
+One further source of consent is dynamic, room-scoped contact
+(INVENTED, NOT FROM SPEC; decision mimid-1wgh.369): a requester is a
+contact of the target when the KeyMaterial request's own room is hosted
+by the target's provider and both users are in that room's current
+participant list. It writes no record and appears in no `consents`
+answer; leaving the room ends it, and another room does not inherit it.
+It works only where the target's provider hosts the request room, so a
+request for a room hosted elsewhere still needs an explicit grant. A
+room or any-room revoke wins over contact. Requests between accounts of
+one provider are delivered locally, with the same Consent/set
+semantics, not through the peer-only HTTP endpoint. The agent's
+automatic request is room-scoped, while the manual `consent request`
+command remains any-room. `allow` and `deny` answer each outstanding
+request at its own scope; with an optional room URI they answer only
+that room, and with no outstanding request and no room they keep the
+any-room meaning. Thus accepting a room request never creates an
+any-room grant (decision mimid-1wgh.369).
 
 The agent asks before it invites (decision mimid-1wgh.369). For each
 invite it reads the requester-side records for the invitee. A room
@@ -2028,7 +2057,10 @@ consent and the request is pending, the agent returns
 returns the `NoKeyMaterial` code and sends nothing. The answer is
 pull-only: incoming requests, grants and refusals are read with
 `ListConsent` (the agent's `consents`), and a consent-requested invite
-is retried by the user, not replayed automatically.
+is retried by the user, not replayed automatically. There is no
+incoming-request change-feed event. The agent's `consents` also shows
+the policy mode and any automatic reciprocal grant still pending; a
+terminal grant failure is a warning.
 
 An accepted invite also leaves a durable reciprocal grant (decision
 mimid-1wgh.369): the inviter's agent writes the `requester`-side grant
@@ -2055,6 +2087,31 @@ as an `Event::Problem`, with the room and user, from the background
 flush. A successful grant is an ordinary Consent record: leaving or
 being removed from the room does not revoke it, and it is confined to
 the one room.
+
+### 11.8. Consent Policy
+
+The account's keyMaterial policy is one of two modes:
+`"explicit"`, where only consent allows a fetch, and `"implicit"`,
+where everything except a matching revoke is allowed. New accounts and
+accounts migrated to the policy start `explicit` (decision
+mimid-1wgh.369). The policy is not a Consent record: changing it
+writes no grant or revoke and does not change `ListConsent`'s state.
+
+`GetConsentPolicy` asks for the caller's own policy. It has no fields.
+Its `Ack` is `( "consentMode": consent-mode )`. `SetConsentPolicy`
+sets it with `"consentMode": consent-mode` and is answered `done-ack`.
+Neither operation names a user: the provider binds both to the
+authenticated account, so one account cannot read or change another's
+policy through them. A policy change is announced as a `Consent`
+notice so that a front end showing the mode refreshes it; it does not
+move the Consent records' state. `mimid-admin` does not use these
+operations: its operator command uses the local admin route, which
+names the user the operator manages.
+
+The agent's shared service command is `consent policy
+[explicit|implicit]`, on IRC, in the JMAP system Chat and over the
+front-end socket. It calls the same two operations. There is no JMAP
+`Consent/get`, `Consent/query` or `Consent/set` method.
 
 ## 12. Attachments
 
@@ -2329,7 +2386,8 @@ rq = ( "v": version, "id": req-id )
 request = Subscribe / Barrier / Send / Update / CreateRoom / Unbind
         / ReportAbuse / FetchGroupInfo / FetchKeyMaterial / PublishKeyPackage
         / ListKeyPackages / DestroyKeyPackage / ListClients
-        / DestroyClient / ListConsent / CreateConsent / UpdateConsent
+        / DestroyClient / ListConsent / GetConsentPolicy
+        / SetConsentPolicy / CreateConsent / UpdateConsent
         / DestroyConsent / ListChats / SetChatAccepted / Upload
         / FetchAsset
 
@@ -2363,6 +2421,9 @@ DestroyKeyPackage = { rq, "t": "DestroyKeyPackage",
 ListClients = { rq, "t": "ListClients", ext }
 DestroyClient = { rq, "t": "DestroyClient", "clientId": tstr, ext }
 ListConsent = { rq, "t": "ListConsent", ext }
+GetConsentPolicy = { rq, "t": "GetConsentPolicy", ext }
+SetConsentPolicy = { rq, "t": "SetConsentPolicy",
+  "consentMode": consent-mode, ext }
 CreateConsent = { rq, "t": "CreateConsent",
   "requesterUri": tstr, "targetUri": tstr,
   ? "room": room-id, ? "requested": bool, ? "decision": decision, ext }
@@ -2378,6 +2439,7 @@ FetchAsset = { rq, "t": "FetchAsset",
   "room": room-id, "url": tstr, ext }
 
 decision = "grant" / "revoke"
+consent-mode = "explicit" / "implicit"
 
 ; ---- answers: the shape of an Ack is that of its request's type ----
 
@@ -2386,8 +2448,8 @@ Ack = { "v": version, "t": "Ack", "id": req-id, ack-result, ext }
 ack-result = subscribe-ack // send-ack // update-ack // create-room-ack
   // done-ack // fetch-group-info-ack // fetch-key-material-ack
   // publish-key-package-ack // list-key-packages-ack
-  // list-clients-ack // list-consent-ack // create-consent-ack
-  // list-chats-ack // upload-ack // fetch-asset-ack
+  // list-clients-ack // list-consent-ack // get-consent-policy-ack
+  // create-consent-ack // list-chats-ack // upload-ack // fetch-asset-ack
 
 subscribe-ack = ( "state": position )
 send-ack = ( "acceptedAt": ms, ? "frank": tls,
@@ -2396,8 +2458,8 @@ update-ack = ( "acceptedAt": ms, ? "errorDescription": tstr,
                ? "messageIds": [* message-id] )
 create-room-ack = ( "chatId": chat-id )
 done-ack = ( )  ; Barrier, Unbind, ReportAbuse, DestroyKeyPackage,
-                ; DestroyClient, UpdateConsent, DestroyConsent,
-                ; SetChatAccepted
+                ; DestroyClient, SetConsentPolicy, UpdateConsent,
+                ; DestroyConsent, SetChatAccepted
 fetch-group-info-ack = ( "status": "success" / "notAuthorized"
                                    / "noSuchRoom",
                          "response": tls )      ; GroupInfoResponse
@@ -2406,6 +2468,7 @@ publish-key-package-ack = ( "keyPackageRef": tls, "lastResort": bool )
 list-key-packages-ack = ( "state": tstr, "keyPackages": [* key-package] )
 list-clients-ack = ( "state": tstr, "clients": [* client] )
 list-consent-ack = ( "state": tstr, "records": [* consent] )
+get-consent-policy-ack = ( "consentMode": consent-mode )
 create-consent-ack = ( "record": consent )
 list-chats-ack = ( "state": tstr, "chats": [* chat] )
 upload-ack = ( "blobId": tstr, "url": tstr, "size": uint )
@@ -3237,6 +3300,12 @@ version number, because nothing deployed speaks it yet:
   `fromNow` (Section 6.2) were added. An older provider ignores
   `fromNow` and replays the whole store, and answers `Barrier`
   `badMessage` as an unknown `t` (Section 3.4).
+- `GetConsentPolicy` and `SetConsentPolicy` (Section 11.8; decision
+  mimid-1wgh.369) were added, still in version 2 because nothing
+  deployed speaks it yet. Every request is version-checked before its
+  type is read, so an older provider answers `badMessage` as an unknown
+  `t`, and a client offering only version 1 shares no version with one
+  that serves them.
 - Section 4.6 states that a client MAY open several connections for one
   account and that a connection need not subscribe, which mimid's
   provider already allowed; mimid's agent moves attachments to a

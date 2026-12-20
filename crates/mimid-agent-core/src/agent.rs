@@ -5214,6 +5214,30 @@ impl Agent {
         warnings
     }
 
+    /// The automatic reciprocal grants this agent still owes, for a
+    /// front end's `consents` listing (decision mimid-1wgh.369).
+    #[must_use]
+    pub fn reciprocal_grant_status(&self) -> Vec<crate::ReciprocalGrantStatus> {
+        self.state
+            .reciprocal_grants
+            .values()
+            .map(|grant| crate::ReciprocalGrantStatus {
+                invitee: grant.invitee.clone(),
+                room: grant.room.clone(),
+                phase: match grant.state {
+                    ReciprocalGrantState::AwaitingAcceptance => {
+                        crate::ReciprocalGrantPhase::AwaitingAcceptance
+                    }
+                    ReciprocalGrantState::ReadyToGrant => crate::ReciprocalGrantPhase::ReadyToGrant,
+                },
+                created_ms: grant.created_ms,
+                ready_ms: grant.ready_ms,
+                retry_at: grant.retry_at,
+                last_error: grant.last_error.clone(),
+            })
+            .collect()
+    }
+
     /// The warning of a pending reciprocal grant for `invitee` in
     /// `room`, if there is one, for [`Agent::invite`]'s outcome.
     fn reciprocal_warning(&self, room: &str, invitee: &str) -> Option<String> {

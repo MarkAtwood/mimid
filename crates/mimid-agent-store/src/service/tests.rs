@@ -835,11 +835,29 @@ fn consent_and_contact_parse() {
             user: "bob"
         }
     );
+    assert_eq!(
+        parse("consent policy", &IRC),
+        Command::ConsentPolicy { mode: None }
+    );
+    assert_eq!(
+        parse("consent POLICY Explicit", &IRC),
+        Command::ConsentPolicy {
+            mode: Some(mimid_agent_core::ConsentMode::Explicit)
+        }
+    );
+    assert_eq!(
+        parse("consent policy implicit", &IRC),
+        Command::ConsentPolicy {
+            mode: Some(mimid_agent_core::ConsentMode::Implicit)
+        }
+    );
     for text in [
         "consent",
         "consent request",
         "consent request bob carol",
         "consent grant bob",
+        "consent policy allow",
+        "consent policy explicit now",
     ] {
         assert_eq!(
             parse(text, &IRC),

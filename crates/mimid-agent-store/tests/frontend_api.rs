@@ -40,6 +40,7 @@ const ROOM: &str = "mimi://a.example/r/service-scope";
 struct Server {
     base: String,
     tokens: BTreeMap<&'static str, String>,
+    store: mimid_server::store::Store,
 }
 
 /// a.example's stack as mimid-server's `main.rs` wires it, on
@@ -92,7 +93,7 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     }
     let stream_routes = stream::router(
         &base,
-        store,
+        store.clone(),
         Arc::clone(&hub),
         Arc::clone(&follower),
         StreamOptions::default(),
@@ -103,6 +104,7 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     Server {
         base: base_text,
         tokens,
+        store,
     }
 }
 
@@ -474,6 +476,67 @@ async fn the_socket_service_scopes_allow_and_deny_to_a_room() {
             .expect("room refusal")
             .as_deref(),
         Some("revoke")
+    );
+
+    // The service's pull-only listing keeps both scopes visible.
+    let lines = run("consents").await;
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("you allowed them") && !line.contains("for room ")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("for room ")
+            && line.contains(" only")
+            && line.contains("you denied them")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("pull-only")),
+        "{lines:#?}"
+    );
+}
+
+/// `consent policy` reads and sets the account's own keyMaterial policy
+/// through the live stream, and `consents` shows the mode (decision
+/// mimid-1wgh.369). The operation names no user, so it reaches only the
+/// caller's account.
+#[tokio::test]
+async fn the_socket_service_reads_and_sets_consent_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let store = Arc::new(open(&server, dir.path(), "alice").await);
+    let run = |text: &'static str| {
+        mimid_agent_store::service::run_for_socket(Arc::clone(&store), None, "test", "test 1", text)
+    };
+    use mimid_server::store::ConsentMode;
+
+    let lines = run("consent policy").await;
+    assert!(lines[0].contains("consent policy: explicit"), "{lines:?}");
+    let lines = run("consent policy implicit").await;
+    assert!(lines[0].contains("consent policy: implicit"), "{lines:?}");
+    assert_eq!(
+        server.store.consent_mode(ALICE).await.unwrap(),
+        Some(ConsentMode::Implicit)
+    );
+    assert_eq!(
+        server.store.consent_mode(BOB).await.unwrap(),
+        Some(ConsentMode::Explicit),
+        "the service names no other user"
+    );
+    let lines = run("consent policy").await;
+    assert!(lines[0].contains("consent policy: implicit"), "{lines:?}");
+    let lines = run("consents").await;
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("consent policy: implicit")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("pull-only")),
+        "{lines:?}"
     );
 }
 

@@ -472,6 +472,82 @@ async fn command(client: &Client, chat: &str, text: &str) -> String {
     created["id"].as_str().expect("an id").to_owned()
 }
 
+/// `consent policy` is one shared service command: IRC's `*mimid` and
+/// JMAP's system Chat read and set the same provider-side account
+/// policy, and `consents` shows it (decision mimid-1wgh.369).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_policy_is_the_same_on_irc_and_in_the_system_chat() {
+    use mimid_server::store::ConsentMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    server
+        .store
+        .set_consent_mode(ALICE, ConsentMode::Explicit)
+        .await
+        .unwrap();
+    let alice = Running::start(&with_irc(dir.path(), &server)).await;
+    let token = alice.token();
+    let (mut irc, _) = Irc::register(alice.irc.unwrap(), token.trim(), "irc", &CAPS).await;
+    alice.store.tell_reachability(false).await;
+    let client = alice.client().await;
+    let chat = alice.store.system_chat().unwrap().key;
+
+    // IRC reads the explicit default.
+    irc.send("PRIVMSG *mimid :consent policy").await;
+    let said = service_texts(&irc.sync().await);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("consent policy: explicit")),
+        "{said:?}"
+    );
+
+    // The system Chat reads the same policy.
+    command(&client, &chat, "consent policy").await;
+    let bodies: Vec<String> = client
+        .messages(&chat)
+        .await
+        .iter()
+        .filter_map(|m| m["body"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("consent policy: explicit")),
+        "{bodies:#?}"
+    );
+
+    // Set it from the system Chat; the provider sees only this account.
+    command(&client, &chat, "consent policy implicit").await;
+    assert_eq!(
+        server.store.consent_mode(ALICE).await.unwrap(),
+        Some(ConsentMode::Implicit)
+    );
+
+    // IRC sees the change and sets it back through the same service.
+    irc.send("PRIVMSG *mimid :consent policy").await;
+    let said = service_texts(&irc.sync().await);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("consent policy: implicit")),
+        "{said:?}"
+    );
+    irc.send("PRIVMSG *mimid :consent policy explicit").await;
+    let said = service_texts(&irc.sync().await);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("consent policy: explicit")),
+        "{said:?}"
+    );
+    assert_eq!(
+        server.store.consent_mode(ALICE).await.unwrap(),
+        Some(ConsentMode::Explicit)
+    );
+
+    drop(irc);
+    alice.stop().await;
+}
+
 /// Bead mimid-7n7n.31 (decision mimid-1wgh.222): a request written in
 /// the system Chat over JMAP stays as the owner's Message and is
 /// answered by a notice there; IRC shows the request as the user's

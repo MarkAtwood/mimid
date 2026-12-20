@@ -90,7 +90,10 @@
 //!   `INVITE` to the channel name its room will have, which JOIN accepts
 //!   (or to `&invite-<number>` when its Welcome could not be read, which
 //!   JOIN also accepts); `/msg *mimid allow <nick> [room URI]` and
-//!   `deny <nick> [room URI]` decide consent (`/msg *mimid help`).
+//!   `deny <nick> [room URI]` decide consent, `consent policy` shows or
+//!   sets this account's keyMaterial policy, and `consents` lists the
+//!   records, the policy and any pending reciprocal grant
+//!   (`/msg *mimid help`).
 //! - **Disappearing messages** (§7.20 to §7.22): a message is read once
 //!   its lines are written to a connected client, which deletes a
 //!   burn-on-read message (and starts a delete-after-read one's clock)

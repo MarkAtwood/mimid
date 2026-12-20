@@ -984,7 +984,11 @@ the service-command request, which the agent parses:
   The first version has `/allow` and `/deny` and buddy menu entries
   "Allow invites from" and "Deny" (`blist_node_menu`). Showing incoming
   requests as `purple_account_request_authorization` dialogs, which
-  suit them, needs a feed change and is left for later.
+  suit them, needs a feed change and is left for later. The policy
+  mode and any pending reciprocal grant are shown with the same
+  pull-only listing; a terminal reciprocal-grant failure is a warning
+  (decision mimid-1wgh.369). There is no JMAP `Consent/*` method to
+  mirror.
 - **Disappearing messages.** A message with an expiry is written with
   `PURPLE_MESSAGE_NO_LOG`, so Pidgin's conversation log does not keep
   what the store deletes, and with a prefix `(disappears in 1 h)`.

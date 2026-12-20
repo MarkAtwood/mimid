@@ -792,8 +792,21 @@ the shared ones. The important distinctions are:
   mimid-1wgh.182).
 - `allow` and `deny` are consent; `block` is local. `consent` and
   `contact` take subcommands, because bare `forget`, `block`,
-  `request` and `cancel` would mislead. `contact forget` keeps a block
-  (decision mimid-1wgh.251).
+  `request` and `cancel` would mislead. `consent policy` shows the
+  account's keyMaterial policy, and `consent policy
+  explicit|implicit` sets it through `GetConsentPolicy` /
+  `SetConsentPolicy`, which the provider binds to the authenticated
+  account; neither names another user. `consents` shows the mode, the
+  records with their scope and any pending automatic reciprocal grant,
+  and a terminal grant failure is a warning. `contact forget` keeps a
+  block (decision mimid-1wgh.251).
+- Incoming consent requests, grants and refusals are pull-only: the
+  front ends read them through `consents` (IRC and the system Chat) or
+  the front-end socket's `Consents` request. There is no
+  incoming-request change-feed event and no automatic invite replay
+  (decision mimid-1wgh.369). The service command exists on IRC, in the
+  JMAP system Chat and over the front-end socket; there is no JMAP
+  `Consent/get`, `Consent/query` or `Consent/set` method.
 - `decline` refuses a pending invite: the device leaves as `leave` or
   `unplug` does, or, when another device accepted already, only this
   device is removed (decision mimid-1wgh.358; bead mimid-1wgh.138.25).
@@ -998,8 +1011,9 @@ the outbox's durable obligation until the provider acknowledges the
 Consent write, retried with backoff, and never written over an
 explicit revoke. A warning is returned with the invite, or reported
 as `Event::Problem` when the background flush does it, if the grant
-remains pending or fails; leaving or removing someone does not revoke
-a grant already made.
+remains pending or fails; `consents` lists the pending obligation and
+its last error. Leaving or removing someone does not revoke a grant
+already made.
 A room whose add failed is abandoned.
 
 The hub enforces §5 (decision mimid-1wgh.89): only the creator, while
@@ -1121,7 +1135,11 @@ section described before (below, under History) is gone from both ends.
   the agent writes sets the notice, so the next read lists the decision.
   An automatic reciprocal grant after an accepted invite is written the
   same way; its durable obligation lives in the agent's state and outbox
-  until the Ack (decision mimid-1wgh.369).
+  until the Ack (decision mimid-1wgh.369). The service's `consents`
+  also reads the account's policy through the handle
+  (`GetConsentPolicy`) and lists the agent's pending reciprocal
+  obligations. `consent policy [explicit|implicit]` sets the policy
+  through the same handle, bound to the authenticated account.
   `Store::devices` lists the clients through the handle. No
   timer lists again (Mark, 2026-12-02): the server sends every `Changed`
   binary-live-stream.md §7 asks for (bead mimid-1wgh.177.1.40.4).

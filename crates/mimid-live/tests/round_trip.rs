@@ -60,6 +60,13 @@ fn ops() -> Vec<Op> {
             client_id: "c1".to_owned(),
         },
         Op::ListConsent,
+        Op::GetConsentPolicy,
+        Op::SetConsentPolicy {
+            consent_mode: "explicit".to_owned(),
+        },
+        Op::SetConsentPolicy {
+            consent_mode: "implicit".to_owned(),
+        },
         Op::CreateConsent {
             requester_uri: "mimi://a.example/u/a".to_owned(),
             target_uri: "mimi://b.example/u/b".to_owned(),
@@ -174,6 +181,13 @@ fn every_ack_round_trips() {
             },
         ),
         (
+            OpKind::GetConsentPolicy,
+            AckResult::GetConsentPolicy {
+                consent_mode: "explicit".to_owned(),
+            },
+        ),
+        (OpKind::SetConsentPolicy, AckResult::Done),
+        (
             OpKind::Upload,
             AckResult::Upload {
                 blob_id: "B".to_owned(),
@@ -212,4 +226,64 @@ fn an_error_with_every_member_round_trips() {
         ProviderMessage::decode(&message.encode(), |_| None).unwrap(),
         message
     );
+}
+
+#[test]
+fn a_consent_policy_names_only_the_two_modes() {
+    for mode in ["explicit", "implicit"] {
+        let message = ClientMessage::Request(Request {
+            v: VERSION,
+            id: 1,
+            op: Op::SetConsentPolicy {
+                consent_mode: mode.to_owned(),
+            },
+            extra: Vec::new(),
+        });
+        assert_eq!(
+            ClientMessage::decode(&message.encode()).unwrap(),
+            message,
+            "{mode}"
+        );
+    }
+    let invalid = ClientMessage::Request(Request {
+        v: VERSION,
+        id: 1,
+        op: Op::SetConsentPolicy {
+            consent_mode: "allow".to_owned(),
+        },
+        extra: Vec::new(),
+    });
+    assert!(ClientMessage::decode(&invalid.encode()).is_err());
+
+    let invalid = ProviderMessage::Ack(Ack {
+        v: VERSION,
+        id: 1,
+        result: AckResult::GetConsentPolicy {
+            consent_mode: "allow".to_owned(),
+        },
+        extra: Vec::new(),
+    });
+    assert!(
+        ProviderMessage::decode(&invalid.encode(), |_| Some(OpKind::GetConsentPolicy)).is_err()
+    );
+}
+
+#[test]
+fn consent_policy_operations_are_bound_to_the_live_version() {
+    // The operations belong to the version this crate speaks; a frame
+    // from another version is refused before its type is read.
+    for op in [
+        Op::GetConsentPolicy,
+        Op::SetConsentPolicy {
+            consent_mode: "implicit".to_owned(),
+        },
+    ] {
+        let message = ClientMessage::Request(Request {
+            v: VERSION + 1,
+            id: 1,
+            op,
+            extra: Vec::new(),
+        });
+        assert!(ClientMessage::decode(&message.encode()).is_err());
+    }
 }
