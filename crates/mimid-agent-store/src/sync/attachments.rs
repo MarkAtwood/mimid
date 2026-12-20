@@ -4,11 +4,25 @@
 //! safe) and media type and the plaintext's size and SHA-256. A fetch
 //! that may pass later is kept and retried ([`crate::retry`]).
 //!
+//! An emoji reaction (text at disposition `reaction`) is kept on its
+//! target message, not stored as a message. A MIMI media reaction
+//! (mimi-content-10 §5.3: a reaction of any other media type) is stored
+//! as a reply with its media as attachments
+//! (draft-atwood-jmap-chat-mimi-00 §Reactions; decision mimid-1wgh.388).
+//! Its external media takes the fetch path above; its inline non-text
+//! media is put in the blob store in the round's second phase, held
+//! until the save that writes the message.
+//!
 //! # Limitations
 //!
-//! - Without a blob store every received attachment is left out.
+//! - Without a blob store every received attachment, and every inline
+//!   media part of a media reaction, is left out.
 //! - A received attachment's media type is not checked against its
 //!   content, and an invalid one becomes [`FALLBACK_CONTENT_TYPE`].
+//! - Inline media of a media reaction is stored under the agent's lock
+//!   in the second phase, because it needs no fetch; a large inline
+//!   part delays that save, though one over [`crate::blobs::MAX_ATTACHMENT_LEN`]
+//!   is left out with a problem rather than written.
 //! - Attachments are fetched one at a time, without the agent's lock and
 //!   over the live stream's connection for attachments (decision
 //!   mimid-1wgh.184), so a large one delays no answer on the agent's: a
@@ -31,7 +45,7 @@
 
 use std::collections::BTreeMap;
 
-use mimi_content::{AvMetadataEntry, ExternalPart, MimiContent};
+use mimi_content::{AvMetadataEntry, ExternalPart, MimiContent, NestedPart, Part};
 use mimid_agent_core::{CallSignal, Event, ReceivedMessage, with_causes};
 
 use super::{SyncReport, now_ms};
@@ -130,9 +144,11 @@ pub(crate) type Wanted = (usize, u32, String, ExternalPart);
 
 /// The parts of `received` to fetch when it is stored as a new message:
 /// its attachments with their depth-first part indices (session parts
-/// are calls, never fetched), and none for an edit, a retraction, a
-/// reaction or a call signal, which are never stored as one. The store
-/// fetches these when it stores the message (`Store::store_message`),
+/// are calls, never fetched), and none for an edit, a retraction, an
+/// emoji reaction or a call signal, which are never stored as one. A
+/// media reaction is stored as a reply, so its external media is here.
+/// The store fetches these when it stores the message
+/// (`Store::store_message`),
 /// and [`Store::attachments_wanted`] reads them before the round's
 /// records are written, so the two agree on which parts a message has
 /// to fetch. The indices name the AV metadata entries that apply.
@@ -146,7 +162,123 @@ pub(crate) fn attachment_parts(received: &ReceivedMessage) -> Vec<(u16, &Externa
     received.attachments_with_indices()
 }
 
+/// The inline media parts of a media reaction, stored in `blobs` and
+/// held in `fetched` until the save that writes their message. Split
+/// from [`Store::store_inline_media`] so the failure paths (no blob
+/// store, a part over the blob cap) are testable without a store.
+async fn store_inline_parts(
+    blobs: Option<&crate::blobs::BlobStore>,
+    fetched: &std::sync::Mutex<Vec<crate::blobs::Held>>,
+    room: &str,
+    parts: &[(u16, &NestedPart)],
+    already: usize,
+    hints: &BTreeMap<u16, AttachmentHints>,
+    report: &mut SyncReport,
+) -> Vec<Attachment> {
+    let inline: Vec<(u16, &str, &[u8])> = parts
+        .iter()
+        .filter_map(|(index, part)| match &part.part {
+            Part::Single {
+                content_type,
+                content,
+            } if !content_type.to_ascii_lowercase().starts_with("text/") => {
+                Some((*index, content_type.as_str(), content.as_slice()))
+            }
+            _ => None,
+        })
+        .collect();
+    if inline.is_empty() {
+        return Vec::new();
+    }
+    let Some(blobs) = blobs else {
+        report.problems.push(format!(
+            "{room}: {} inline media parts left out: no blob store",
+            inline.len()
+        ));
+        return Vec::new();
+    };
+    let room_for = MAX_ATTACHMENTS_PER_MESSAGE.saturating_sub(already);
+    if inline.len() > room_for {
+        report.problems.push(format!(
+            "{room}: {} inline media parts past the first {MAX_ATTACHMENTS_PER_MESSAGE} left out",
+            inline.len() - room_for
+        ));
+    }
+    let mut attachments = Vec::with_capacity(inline.len().min(room_for));
+    for (number, (part_index, content_type, content)) in
+        (already + 1..).zip(inline.into_iter().take(room_for))
+    {
+        let part_hints = hints.get(&part_index).cloned().unwrap_or_default();
+        let stored = {
+            let blobs = blobs.clone();
+            let content = content.to_vec();
+            crate::store::offload(move || blobs.put_held(&content)).await
+        };
+        match stored {
+            Ok((info, held)) => {
+                // A `Vec` push leaves the vector valid if it panics,
+                // so a poisoned lock still guards a usable hold list.
+                fetched
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(held);
+                let mut attachment = Attachment {
+                    blob_id: info.id.to_string(),
+                    file_name: safe_filename(""),
+                    media_type: if is_media_type(content_type) {
+                        content_type.to_owned()
+                    } else {
+                        FALLBACK_CONTENT_TYPE.to_owned()
+                    },
+                    size: info.size,
+                    sha256: hex(&info.sha256),
+                    width: None,
+                    height: None,
+                    duration: None,
+                    alt: None,
+                };
+                part_hints.apply(&mut attachment);
+                attachments.push(attachment);
+            }
+            Err(error) => report.problems.push(format!(
+                "{room}: inline media {number} left out: {}",
+                with_causes(&error)
+            )),
+        }
+    }
+    attachments
+}
+
 impl Store {
+    /// Stores the inline media parts of a MIMI media reaction
+    /// (`received.media_reaction_parts`) in the blob store, each held
+    /// until the save that writes the message, as a fetched attachment
+    /// is (`Store::fetch_one`). Returns their [`Attachment`] records.
+    ///
+    /// `already` is how many external attachment parts the message has,
+    /// which with these counts towards [`MAX_ATTACHMENTS_PER_MESSAGE`].
+    /// A part that cannot be stored is reported and left out; the
+    /// message is still stored (decision mimid-1wgh.388).
+    pub(crate) async fn store_inline_media(
+        &self,
+        room: &str,
+        parts: &[(u16, &NestedPart)],
+        already: usize,
+        hints: &BTreeMap<u16, AttachmentHints>,
+        report: &mut SyncReport,
+    ) -> Vec<Attachment> {
+        store_inline_parts(
+            self.blobs.get(),
+            &self.fetched,
+            room,
+            parts,
+            already,
+            hints,
+            report,
+        )
+        .await
+    }
+
     /// Fetches, opens and stores the attachments `parts` of a message in
     /// `room`. Also returns, by position, the ones whose fetch failed in a
     /// way that may pass, for [`crate::retry`]. Any other failure is
@@ -420,6 +552,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blobs::{BlobStore, MAX_ATTACHMENT_LEN};
     use mimi_content::{
         AV_METADATA_KEY, AvMediaType, AvMetadata, AvMetadataEntry, Disposition, ExtensionKey,
         Extensions, NestedPart, Part, PartSemantics,
@@ -593,5 +726,77 @@ mod tests {
             ),
             (Some(640), Some(480), Some(9450), Some("laughter"))
         );
+    }
+
+    fn inline(content_type: &str, content: Vec<u8>) -> NestedPart {
+        NestedPart {
+            disposition: Disposition::REACTION,
+            language: String::new(),
+            part: Part::Single {
+                content_type: content_type.to_owned(),
+                content,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn an_inline_part_without_a_blob_store_is_reported_not_fatal() {
+        let part = inline("image/png", b"png".to_vec());
+        let parts = [(0, &part)];
+        let mut report = SyncReport::default();
+        let attachments = store_inline_parts(
+            None,
+            &std::sync::Mutex::new(Vec::new()),
+            "mimi://a.example/r/room",
+            &parts,
+            0,
+            &BTreeMap::new(),
+            &mut report,
+        )
+        .await;
+        assert!(attachments.is_empty());
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.contains("no blob store")),
+            "{:?}",
+            report.problems
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inline_part_over_the_blob_cap_is_reported_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let fetched = std::sync::Mutex::new(Vec::new());
+        let part = inline("image/png", vec![7; MAX_ATTACHMENT_LEN + 1]);
+        let parts = [(0, &part)];
+        let mut report = SyncReport::default();
+        let attachments = store_inline_parts(
+            Some(&blobs),
+            &fetched,
+            "mimi://a.example/r/room",
+            &parts,
+            0,
+            &BTreeMap::new(),
+            &mut report,
+        )
+        .await;
+        assert!(attachments.is_empty());
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.contains("left out")),
+            "{:?}",
+            report.problems
+        );
+        assert!(fetched.lock().unwrap().is_empty());
     }
 }

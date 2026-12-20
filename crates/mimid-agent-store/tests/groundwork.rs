@@ -3214,3 +3214,273 @@ async fn a_failed_initial_sync_returns_its_startup_permit() {
         runner.join().await;
     }
 }
+
+/// A MIMI media reaction from `user` to `target` in `room`, with one
+/// inline `part` (mimi-content-10 §5.3; draft-atwood-jmap-chat-mimi-00
+/// §Reactions), built by hand because the plain agent's
+/// `send_message_with` sends external media only.
+fn raw_media_reaction(
+    user: &str,
+    room: &str,
+    target: MessageId,
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> mimi_content::MimiContent {
+    mimi_content::MimiContent {
+        salt: [0x42; 16],
+        replaces: None,
+        topic_id: Vec::new(),
+        expires: None,
+        in_reply_to: Some(target),
+        mimi_extensions: mimi_content::Extensions {
+            sender_uri: Some(user.to_owned()),
+            room_uri: Some(room.to_owned()),
+            other: BTreeMap::new(),
+        },
+        nested_part: mimi_content::NestedPart {
+            disposition: mimi_content::Disposition::REACTION,
+            language: String::new(),
+            part: mimi_content::Part::Single {
+                content_type: content_type.to_owned(),
+                content: bytes,
+            },
+        },
+    }
+}
+
+/// The reply to `target` in `store`, once there is one.
+fn reply_to(store: &Store, target: &str) -> Option<String> {
+    store
+        .state()
+        .messages
+        .values()
+        .find(|message| {
+            message.key != target && message.in_reply_to == Some(Reply::Message(target.to_owned()))
+        })
+        .map(|message| message.key.clone())
+}
+
+#[tokio::test]
+async fn an_inline_media_reaction_is_a_reply_with_a_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, room_key, changes) = alice_and_bob(dir.path()).await;
+    bob.set_blobs(mimid_agent_store::blobs::BlobStore::open(dir.path().join("bob-blobs")).unwrap())
+        .unwrap();
+    let target = bob
+        .send_message(bob.new_key(), &room_key, "target", &[], &SendOptions::new())
+        .await
+        .unwrap();
+    let target_id = mimi_content::MessageId(target.mimi_id.unwrap().0);
+    let bytes = b"\x89PNG\r\n\x1a\ninline pixels".to_vec();
+    let content = raw_media_reaction(ALICE, &room, target_id, "image/png", bytes.clone());
+    alice.send_content(&room, &content).await.unwrap();
+
+    let mut watch = changes.watch(&bob);
+    let key = loop {
+        let report = bob.sync().await.unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        if let Some(key) = reply_to(&bob, &target.key) {
+            break key;
+        }
+        watch.again("bob stores the inline media reaction").await;
+    };
+    let state = bob.state();
+    let reply = &state.messages[&key];
+    assert_eq!(reply.in_reply_to, Some(Reply::Message(target.key.clone())));
+    assert!(reply.body.is_empty());
+    assert_eq!(reply.attachments.len(), 1, "{reply:?}");
+    let attachment = &reply.attachments[0];
+    assert_eq!(attachment.media_type, "image/png");
+    assert_eq!(attachment.file_name, "attachment");
+    assert_eq!(attachment.size, bytes.len() as u64);
+    let stored = bob
+        .blobs()
+        .unwrap()
+        .get(&attachment.blob_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, bytes);
+    assert!(
+        state.messages[&target.key].reactions.is_empty(),
+        "a media reaction is a reply, not a Reaction"
+    );
+}
+
+#[tokio::test]
+async fn an_inline_media_reaction_with_text_keeps_the_text_and_the_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, room_key, changes) = alice_and_bob(dir.path()).await;
+    bob.set_blobs(mimid_agent_store::blobs::BlobStore::open(dir.path().join("bob-blobs")).unwrap())
+        .unwrap();
+    let target = bob
+        .send_message(bob.new_key(), &room_key, "target", &[], &SendOptions::new())
+        .await
+        .unwrap();
+    let target_id = mimi_content::MessageId(target.mimi_id.unwrap().0);
+    let bytes = b"inline pixels".to_vec();
+    let mut content = raw_media_reaction(ALICE, &room, target_id, "image/png", bytes.clone());
+    content.nested_part = mimi_content::NestedPart {
+        disposition: mimi_content::Disposition::REACTION,
+        language: String::new(),
+        part: mimi_content::Part::Multi {
+            part_semantics: mimi_content::PartSemantics::ProcessAll,
+            parts: vec![
+                mimi_content::NestedPart {
+                    disposition: mimi_content::Disposition::REACTION,
+                    language: String::new(),
+                    part: mimi_content::Part::Single {
+                        content_type: "text/plain;charset=utf-8".to_owned(),
+                        content: b"look".to_vec(),
+                    },
+                },
+                mimi_content::NestedPart {
+                    disposition: mimi_content::Disposition::REACTION,
+                    language: String::new(),
+                    part: mimi_content::Part::Single {
+                        content_type: "image/png".to_owned(),
+                        content: bytes.clone(),
+                    },
+                },
+            ],
+        },
+    };
+    alice.send_content(&room, &content).await.unwrap();
+    let mut watch = changes.watch(&bob);
+    let key = loop {
+        let report = bob.sync().await.unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        if let Some(key) = reply_to(&bob, &target.key) {
+            break key;
+        }
+        watch.again("bob stores the media reaction with text").await;
+    };
+    let state = bob.state();
+    let reply = &state.messages[&key];
+    assert_eq!(reply.body, "look");
+    assert_eq!(reply.attachments.len(), 1, "{reply:?}");
+    assert_eq!(reply.attachments[0].media_type, "image/png");
+    assert_eq!(
+        bob.blobs()
+            .unwrap()
+            .get(&reply.attachments[0].blob_id)
+            .unwrap()
+            .unwrap(),
+        bytes
+    );
+    assert!(state.messages[&target.key].reactions.is_empty());
+}
+
+#[tokio::test]
+async fn an_inline_media_reaction_with_a_bad_media_type_uses_the_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, room_key, changes) = alice_and_bob(dir.path()).await;
+    bob.set_blobs(mimid_agent_store::blobs::BlobStore::open(dir.path().join("bob-blobs")).unwrap())
+        .unwrap();
+    let target = bob
+        .send_message(bob.new_key(), &room_key, "target", &[], &SendOptions::new())
+        .await
+        .unwrap();
+    let target_id = mimi_content::MessageId(target.mimi_id.unwrap().0);
+    let content = raw_media_reaction(ALICE, &room, target_id, "not a media type", b"x".to_vec());
+    alice.send_content(&room, &content).await.unwrap();
+    let mut watch = changes.watch(&bob);
+    let key = loop {
+        bob.sync().await.unwrap();
+        if let Some(key) = reply_to(&bob, &target.key) {
+            break key;
+        }
+        watch.again("bob stores the media reaction").await;
+    };
+    let state = bob.state();
+    assert_eq!(
+        state.messages[&key].attachments[0].media_type,
+        "application/octet-stream"
+    );
+}
+
+#[tokio::test]
+async fn an_inline_media_reaction_without_a_blob_store_is_a_problem_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, room_key, changes) = alice_and_bob(dir.path()).await;
+    assert!(bob.blobs().is_none());
+    let target = bob
+        .send_message(bob.new_key(), &room_key, "target", &[], &SendOptions::new())
+        .await
+        .unwrap();
+    let target_id = mimi_content::MessageId(target.mimi_id.unwrap().0);
+    let content = raw_media_reaction(ALICE, &room, target_id, "image/png", b"png".to_vec());
+    alice.send_content(&room, &content).await.unwrap();
+    let mut watch = changes.watch(&bob);
+    let (key, problems) = loop {
+        let report = bob.sync().await.unwrap();
+        if let Some(key) = reply_to(&bob, &target.key) {
+            break (key, report.problems);
+        }
+        watch.again("bob stores the media reaction").await;
+    };
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("no blob store")),
+        "{problems:?}"
+    );
+    let state = bob.state();
+    assert!(state.messages[&key].attachments.is_empty());
+    assert!(state.messages[&key].body.is_empty());
+    assert!(state.messages[&target.key].reactions.is_empty());
+}
+
+#[tokio::test]
+async fn an_external_media_reaction_uses_the_attachment_fetch_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, room_key, changes) = alice_and_bob(dir.path()).await;
+    bob.set_blobs(mimid_agent_store::blobs::BlobStore::open(dir.path().join("bob-blobs")).unwrap())
+        .unwrap();
+    let target = bob
+        .send_message(bob.new_key(), &room_key, "target", &[], &SendOptions::new())
+        .await
+        .unwrap();
+    let target_id = mimi_content::MessageId(target.mimi_id.unwrap().0);
+    let bytes = b"external pixels".to_vec();
+    let mut options = mimid_agent_core::ContentOptions::new();
+    options.in_reply_to = Some(target_id);
+    options.media_reaction = true;
+    alice
+        .send_message_with(
+            &room,
+            "look",
+            &[mimid_agent_core::OutgoingAttachment {
+                content: bytes.clone(),
+                content_type: "image/png".to_owned(),
+                filename: "external.png".to_owned(),
+            }],
+            &options,
+        )
+        .await
+        .unwrap();
+
+    let mut watch = changes.watch(&bob);
+    let key = loop {
+        let report = bob.sync().await.unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        if let Some(key) = reply_to(&bob, &target.key) {
+            break key;
+        }
+        watch.again("bob fetches the external media reaction").await;
+    };
+    let state = bob.state();
+    let reply = &state.messages[&key];
+    assert_eq!(reply.body, "look");
+    assert_eq!(reply.attachments.len(), 1, "no inline duplicate: {reply:?}");
+    let attachment = &reply.attachments[0];
+    assert_eq!(attachment.media_type, "image/png");
+    assert_eq!(attachment.file_name, "external.png");
+    let stored = bob
+        .blobs()
+        .unwrap()
+        .get(&attachment.blob_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, bytes);
+    assert!(state.messages[&target.key].reactions.is_empty());
+}

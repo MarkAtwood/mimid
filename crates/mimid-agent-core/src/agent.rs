@@ -670,6 +670,50 @@ impl ReceivedMessage {
     /// child's subtree. An AV metadata entry (draft-mahy-mimi-av-metadata
     /// -02 §3) names the part it describes with this index.
     pub fn attachments_with_indices(&self) -> Vec<(u16, &ExternalPart)> {
+        self.top_level_parts_with_indices()
+            .into_iter()
+            .filter(|(_, part)| part.disposition != Disposition::SESSION)
+            .filter_map(|(index, part)| match &part.part {
+                Part::External(external) => Some((index, external)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The media parts of a MIMI media reaction
+    /// (mimi-content-10 §5.3; draft-atwood-jmap-chat-mimi-00
+    /// §Reactions): the message's body is a reaction naming
+    /// `inReplyTo`, it is not an emoji reaction ([`Self::reactions`] is
+    /// `None`), and the parts are the non-text media at the top level or
+    /// in a top-level `processAll` MultiPart, external or inline, with
+    /// their depth-first part indices (content-10 §4.4). Session parts
+    /// are calls, not media. An empty vector for an emoji reaction or an
+    /// ordinary message.
+    pub fn media_reaction_parts(&self) -> Vec<(u16, &NestedPart)> {
+        let body = &self.content.nested_part;
+        if body.disposition != Disposition::REACTION
+            || self.content.in_reply_to.is_none()
+            || self.content.replaces.is_some()
+            || self.reactions().is_some()
+        {
+            return Vec::new();
+        }
+        self.top_level_parts_with_indices()
+            .into_iter()
+            .filter(|(_, part)| part.disposition != Disposition::SESSION)
+            .filter(|(_, part)| match &part.part {
+                Part::Single { content_type, .. } => {
+                    !content_type.to_ascii_lowercase().starts_with("text/")
+                }
+                Part::External(_) => true,
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// Every top-level part with its depth-first part index, as
+    /// [`Self::attachments_with_indices`] numbers them.
+    fn top_level_parts_with_indices(&self) -> Vec<(u16, &NestedPart)> {
         let mut parts = Vec::new();
         match &self.content.nested_part.part {
             Part::Multi {
@@ -688,13 +732,6 @@ impl ReceivedMessage {
             _ => parts.push((0, &self.content.nested_part)),
         }
         parts
-            .into_iter()
-            .filter(|(_, part)| part.disposition != Disposition::SESSION)
-            .filter_map(|(index, part)| match &part.part {
-                Part::External(external) => Some((index, external)),
-                _ => None,
-            })
-            .collect()
     }
 
     /// The message's parts of disposition `session` (mimi-content-10
@@ -921,11 +958,18 @@ pub struct ContentOptions {
     pub in_reply_to: Option<MessageId>,
     /// Further extensions; keys 1 and 2 are refused by the encoder.
     pub extensions: BTreeMap<ExtensionKey, RawValue>,
+    /// Sends a message with attachments as a MIMI media reaction
+    /// (mimi-content-10 §5.3; draft-atwood-jmap-chat-mimi-00
+    /// §Reactions): the text part, every media part and the root
+    /// MultiPart (or the one part) carry disposition `reaction`. The
+    /// default is false, which keeps the ordinary render/attachment
+    /// dispositions.
+    pub media_reaction: bool,
 }
 
 impl ContentOptions {
-    /// Neither a text content type, `topicId`, `expires`, `inReplyTo` nor
-    /// further extensions.
+    /// Neither a text content type, `topicId`, `expires`, `inReplyTo`,
+    /// a media reaction nor further extensions.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -6998,17 +7042,26 @@ impl Agent {
             return Err(AgentError::Invalid("message too long".to_owned()));
         }
         self.member(room)?;
+        let reaction = options.media_reaction;
         let mut parts = Vec::with_capacity(attachments.len() + 1);
         if !text.is_empty() {
             parts.push(NestedPart {
-                disposition: Disposition::RENDER,
+                disposition: if reaction {
+                    Disposition::REACTION
+                } else {
+                    Disposition::RENDER
+                },
                 language: String::new(),
                 part: options.text_part(text),
             });
         }
         for attachment in attachments {
             parts.push(NestedPart {
-                disposition: Disposition::ATTACHMENT,
+                disposition: if reaction {
+                    Disposition::REACTION
+                } else {
+                    Disposition::ATTACHMENT
+                },
                 language: String::new(),
                 part: Part::External(attachment.part.clone()),
             });
@@ -7030,7 +7083,11 @@ impl Agent {
                 parts.remove(0)
             } else {
                 NestedPart {
-                    disposition: Disposition::RENDER,
+                    disposition: if reaction {
+                        Disposition::REACTION
+                    } else {
+                        Disposition::RENDER
+                    },
                     language: String::new(),
                     part: Part::Multi {
                         part_semantics: PartSemantics::ProcessAll,

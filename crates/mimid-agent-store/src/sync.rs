@@ -67,10 +67,15 @@
 //!   reference octets, with its first MIMI message ID; a reply resolves
 //!   within the room, to any version. Edits and retractions change the
 //!   message they name, which keeps their whole IDs as its later versions
-//!   ([`replace`]). A reaction (mimi-content-10 §5.3) is kept on the
-//!   message it names, and taken back by its sender's unlike (§5.7).
-//!   Attachments are fetched into the blob store between a round's
-//!   phases, or kept for a retry ([`attachments`]). A part of disposition
+//!   ([`replace`]). An emoji reaction (mimi-content-10 §5.3) is kept on
+//!   the message it names, and taken back by its sender's unlike (§5.7).
+//!   A media reaction is stored as a reply with its media as
+//!   attachments, never in the target's reactions map
+//!   (draft-atwood-jmap-chat-mimi-00 §Reactions; decision
+//!   mimid-1wgh.388). Attachments are fetched into the blob store
+//!   between a round's phases, or kept for a retry ([`attachments`]);
+//!   inline media of a media reaction is stored in the second phase. A
+//!   part of disposition
 //!   `session` is a call to join, kept in the message as a
 //!   [`crate::record::Call`] and never fetched
 //!   (docs/design/agent-frontends.md §7.24).
@@ -104,7 +109,8 @@
 //!   since a sync lets go of the agent mid-round.
 //! - An attachment the first phase did not foresee
 //!   ([`attachments`]'s `Store::attachments_wanted`) is fetched under the
-//!   agent in the second.
+//!   agent in the second, as is the inline media of a media reaction,
+//!   which needs no fetch and is stored there directly.
 //! - Nothing lists the Chats or the Consent records again on a timer: a
 //!   `Changed` the provider never sends leaves a room accepted on another
 //!   device unjoined here, or an invite weighed against an old grant,
@@ -2048,6 +2054,7 @@ impl Store {
         // phase.
         let hints = attachments::av_hints(&received.content);
         let parts = attachments::attachment_parts(&received);
+        let media_reaction = received.media_reaction_parts();
         let calls = calls_of(&received, report);
         // A text past the receive limit is never cut, and not copied into
         // the record: the record keeps its size and the room gets one
@@ -2066,7 +2073,9 @@ impl Store {
             Some(_) if withheld.is_some() => String::new(),
             Some(text) => text.clone(),
             None if withheld.is_some() => String::new(),
-            None if !parts.is_empty() || !calls.is_empty() => String::new(),
+            None if !parts.is_empty() || !media_reaction.is_empty() || !calls.is_empty() => {
+                String::new()
+            }
             None => {
                 report.skipped.push(format!(
                     "{}: neither text nor attachments nor a call",
@@ -2075,9 +2084,13 @@ impl Store {
                 return;
             }
         };
-        let (attachments, retry) = self
+        let (mut attachments, retry) = self
             .fetch_attachments(&received.room, &parts, &hints, prefetched, report)
             .await;
+        let mut inline = self
+            .store_inline_media(&received.room, &media_reaction, parts.len(), &hints, report)
+            .await;
+        attachments.append(&mut inline);
         let kept_frank = keep_reportable(&received, report);
         let content = &received.content;
         let (extensions, left_out) = crate::content::kept_extensions(&content.mimi_extensions);

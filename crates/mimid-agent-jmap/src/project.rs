@@ -36,6 +36,14 @@
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
 //! | Read position | ReadPosition | `chatId` (made only), `lastReadMessageId`, `lastReadAt`; destroyed when the record is gone |
 //!
+//! A MIMI media reaction (mimi-content-10 §5.3) is a Message carrying
+//! its media as `attachments`, and `replyTo` when its `inReplyTo`
+//! resolves, never an entry in the target Message's `reactions`: that
+//! map holds only emoji and custom emoji Reactions
+//! (draft-atwood-jmap-chat-mimi-00 §Reactions; decision
+//! mimid-1wgh.388). A JMAP reply with `replyTo` and attachments is sent
+//! as a MIMI media reaction.
+//!
 //! A record deleted (a forgotten person, a deleted message, a room
 //! deleted with its messages and bans) destroys its object, if there is
 //! one; a message deleted at its expiry is hard-deleted

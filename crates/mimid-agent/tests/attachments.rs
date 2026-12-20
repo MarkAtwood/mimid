@@ -433,3 +433,118 @@ async fn a_file_sent_by_one_daemon_arrives_at_another() {
     bob.stop().await;
     alice.stop().await;
 }
+
+/// A JMAP reply with media is a MIMI media reaction
+/// (draft-atwood-jmap-chat-mimi-00 §Reactions; decision
+/// mimid-1wgh.388): the other account sees an ordinary reply with the
+/// media, and the target's `reactions` map stays empty, as a MIMI media
+/// reaction is not an emoji Reaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jmap_reply_with_an_attachment_arrives_as_a_reply_with_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let bob = Running::start(&config(&server, BOB, dir.path(), "any")).await;
+    let a = alice.client().await;
+    let b = bob.client().await;
+    let mut a_events = a.events().await;
+    let mut b_events = b.events().await;
+
+    let bob_contact = a.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat_a = a
+        .create(
+            "Chat",
+            json!({"kind": "group", "name": "media replies", "memberIds": [bob_contact]}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    b_events.until_changed("Chat").await;
+    let chat_b = b.get("Chat", None).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Bob replies to alice's message, with an image.
+    let target_a = a
+        .create(
+            "Message",
+            json!({"chatId": chat_a, "body": "target", "sentAt": SENT_AT}),
+        )
+        .await;
+    let target_b = loop {
+        b_events.until_changed("Message").await;
+        let messages = b.messages(&chat_b).await;
+        if let Some(target) = messages.into_iter().find(|m| m["body"] == json!("target")) {
+            break target;
+        }
+    };
+    let content: Vec<u8> = (0..=255u8).cycle().take(20_000).collect();
+    let (status, uploaded) = upload(
+        &b,
+        &b.account,
+        Some(&bob.token()),
+        "image/png",
+        content.clone(),
+    )
+    .await;
+    assert_eq!(status, 201, "{uploaded}");
+    let blob = uploaded["blobId"].as_str().unwrap().to_owned();
+    let attachment = json!({
+        "blobId": blob, "filename": "pixels.png", "contentType": "image/png",
+        "size": content.len(), "sha256": blob.strip_prefix('s').unwrap(),
+    });
+    let reply_b = b
+        .create(
+            "Message",
+            json!({"chatId": chat_b, "body": "look", "sentAt": SENT_AT,
+                   "replyTo": target_b["id"], "attachments": [attachment]}),
+        )
+        .await;
+    assert_eq!(reply_b["replyTo"], target_b["id"], "{reply_b}");
+
+    // Alice sees a reply carrying the media, not a Reaction on the target.
+    let reply_a = loop {
+        a_events.until_changed("Message").await;
+        let messages = a.messages(&chat_a).await;
+        if let Some(reply) = messages.into_iter().find(|m| m["body"] == json!("look")) {
+            break reply;
+        }
+    };
+    assert_eq!(reply_a["replyTo"], target_a["id"], "{reply_a}");
+    let received = &reply_a["attachments"];
+    assert_eq!(received.as_array().map(Vec::len), Some(1), "{reply_a}");
+    let received = &received[0];
+    assert_eq!(received["filename"], json!("pixels.png"), "{reply_a}");
+    assert_eq!(received["contentType"], json!("image/png"), "{reply_a}");
+    assert_eq!(received["size"], json!(content.len()), "{reply_a}");
+    assert_eq!(received["blobId"], json!(blob), "{reply_a}");
+    assert_eq!(
+        std::fs::read(alice.state_dir.join(BLOBS_DIR).join(&blob)).unwrap(),
+        content
+    );
+    let a_stored = a.messages(&chat_a).await;
+    let b_stored = b.messages(&chat_b).await;
+    for (account, messages, target) in [
+        ("alice", &a_stored, &target_a),
+        ("bob", &b_stored, &target_b),
+    ] {
+        let stored = messages
+            .iter()
+            .find(|m| m["id"] == target["id"])
+            .unwrap_or_else(|| panic!("{account}'s target is gone: {messages:?}"));
+        assert!(
+            stored["reactions"]
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty),
+            "{account}'s target gained a reaction: {stored}"
+        );
+    }
+
+    bob.stop().await;
+    alice.stop().await;
+}

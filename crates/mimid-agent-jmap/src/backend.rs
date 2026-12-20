@@ -712,8 +712,14 @@ impl AgentChat {
     /// `bodyType` asks, with each attachment's blob encrypted, uploaded
     /// and sent as an ExternalPart (`Agent::send_message`), and the
     /// stored Message, the client's attachments included, carries the
-    /// `senderMsgId` its recipients derive. crate-jmap has already checked each blob's size and digest
-    /// (`attachment_blob`); a blob gone since is `invalidProperties`.
+    /// `senderMsgId` its recipients derive. A reply with at least one
+    /// attachment is sent as a MIMI media reaction (disposition
+    /// `reaction` on the root and every part), and a text-only reply or
+    /// a JMAP Reaction keeps its ordinary path
+    /// (draft-atwood-jmap-chat-mimi-00 §Reactions; decision
+    /// mimid-1wgh.388). crate-jmap has already checked each blob's size
+    /// and digest (`attachment_blob`); a blob gone since is
+    /// `invalidProperties`.
     async fn create_message_in_room<F>(
         &self,
         build: F,
@@ -797,6 +803,11 @@ impl AgentChat {
                 return Err(action_failure(ActionError::NotReferable(key(target))));
             }
             options.in_reply_to = Some(key(target));
+            // draft-atwood-jmap-chat-mimi-00 §Reactions and decision
+            // mimid-1wgh.388: a JMAP reply carrying media is the inverse
+            // of a MIMI media reaction. A text-only reply stays an
+            // ordinary MIMI reply; an emoji Reaction is unaffected.
+            options.media_reaction = !files.is_empty();
         }
         // §Message `topicId`: "a reply inherits neither topicId nor
         // subject", so the store is told the topic, or none (decision

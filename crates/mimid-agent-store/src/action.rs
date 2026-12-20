@@ -671,6 +671,13 @@ pub struct SendOptions {
     /// §4.3), such as a bridge's [`crate::record::ON_BEHALF_OF_KEY`];
     /// keys 1 and 2 are refused by the encoder. The record keeps them.
     pub extensions: BTreeMap<mimi_content::ExtensionKey, mimi_content::RawValue>,
+    /// Sends this reply's attachments as a MIMI media reaction
+    /// (mimi-content-10 §5.3; draft-atwood-jmap-chat-mimi-00
+    /// §Reactions): every text and media part, and the root, carries
+    /// disposition `reaction`. The default is false: the JMAP front end
+    /// sets it when `replyTo` is present and at least one attachment is
+    /// sent (decision mimid-1wgh.388); other front ends leave it false.
+    pub media_reaction: bool,
 }
 
 /// The media type of the text part `body_type` sends as: the GFM-MIMI
@@ -1944,6 +1951,7 @@ impl Store {
         let mut agent = self.agent.lock().await;
         let mut content = crate::expiry::content_options(&expiry);
         content.text_content_type = wire_content_type(options.body_type);
+        content.media_reaction = options.media_reaction;
         content.in_reply_to = reply.as_ref().map(|(_, id)| *id);
         content.topic_id = topic.clone().map(String::into_bytes).unwrap_or_default();
         content.extensions.extend(
