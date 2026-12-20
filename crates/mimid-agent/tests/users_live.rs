@@ -380,9 +380,12 @@ async fn a_user_stopped_with_call_signals_is_let_go() {
     let before = Arc::strong_count(&daemon.alice);
     let mut socket = websocket(&daemon.base(), &passwords[0]).await.unwrap();
     enable_call_signals(&mut socket).await;
+    // `serve` starts the user's loops in another task, so `before` may or
+    // may not already count them. Only the pump's own new reference is
+    // the socket's doing.
     assert!(
-        Arc::strong_count(&daemon.alice) >= before + 2,
-        "the socket and its pump hold the user's store"
+        Arc::strong_count(&daemon.alice) > before,
+        "the call-signal pump holds the user's store"
     );
 
     let out = run(&live, &["disable", "alice"]).await.unwrap();
