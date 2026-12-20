@@ -109,8 +109,21 @@ async fn a_paused_commit_holds_its_room() {
     // Carol's kick of Bob follows them in the same fetch.
     alice.leave(&room).await.unwrap();
     // Carol stores Alice's proposals so her Commit can include them, as
-    // the hub requires; Bob has not read them yet.
-    carol.poll().await.unwrap();
+    // the hub requires; Bob has not read them yet. Her leave is two
+    // proposals (the Remove and the participant-list update), and one
+    // poll may deliver only the first: wait for both, not for a poll.
+    let mut proposals = 0;
+    common::poll_until(&mut carol, &server, |event| {
+        if matches!(
+            event,
+            Event::Proposal { room: r, sender }
+                if *r == room && sender.as_deref() == Some(ALICE)
+        ) {
+            proposals += 1;
+        }
+        (proposals == 2).then_some(())
+    })
+    .await;
     carol.kick(&room, BOB).await.unwrap();
     server.drained().await;
     bob.provider_handle().fail_next_request(OpKind::Update);
