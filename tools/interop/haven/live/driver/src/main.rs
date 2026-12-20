@@ -984,6 +984,7 @@ async fn main() {
         &Parameters {
             update_keys: Some(vec![first.multikey()]),
             next_key_hashes: Some(vec![UpdateKey::from_seed(&[8; 32]).key_hash()]),
+            portable: false,
         },
         &first,
         &[key],

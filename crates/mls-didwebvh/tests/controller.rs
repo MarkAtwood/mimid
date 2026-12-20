@@ -46,6 +46,7 @@ fn add_and_revoke_devices_with_pre_rotation_and_a_recovery_key() {
         &Parameters {
             update_keys: Some(vec![u1.multikey()]),
             next_key_hashes: Some(vec![u2.key_hash(), recovery.key_hash()]),
+            portable: false,
         },
         &u1,
         &[d1],
@@ -61,6 +62,7 @@ fn add_and_revoke_devices_with_pre_rotation_and_a_recovery_key() {
         &Parameters {
             update_keys: Some(vec![u2.multikey()]),
             next_key_hashes: Some(vec![u3.key_hash(), recovery.key_hash()]),
+            portable: false,
         },
         &u2,
         &[d1, d2],
@@ -76,6 +78,7 @@ fn add_and_revoke_devices_with_pre_rotation_and_a_recovery_key() {
         &Parameters {
             update_keys: Some(vec![recovery.multikey()]),
             next_key_hashes: Some(vec![u3.key_hash(), key(10).key_hash()]),
+            portable: false,
         },
         &recovery,
         &[d1],
@@ -108,6 +111,7 @@ fn a_key_the_previous_entry_did_not_commit_to_cannot_sign() {
         &Parameters {
             update_keys: Some(vec![u1.multikey()]),
             next_key_hashes: Some(vec![u2.key_hash()]),
+            portable: false,
         },
         &u1,
         &[[0xd1; 32]],
@@ -119,6 +123,7 @@ fn a_key_the_previous_entry_did_not_commit_to_cannot_sign() {
         &Parameters {
             update_keys: Some(vec![mallory.multikey()]),
             next_key_hashes: Some(vec![mallory.key_hash()]),
+            portable: false,
         },
         &mallory,
         &[[0xd1; 32], [0x66; 32]],
@@ -133,6 +138,7 @@ fn a_key_the_previous_entry_did_not_commit_to_cannot_sign() {
         &Parameters {
             update_keys: Some(vec![u1.multikey()]),
             next_key_hashes: Some(vec![u2.key_hash()]),
+            portable: false,
         },
         &u1,
         &[[0xd1; 32], [0x66; 32]],
@@ -155,6 +161,7 @@ fn without_pre_rotation_the_previous_update_key_signs() {
         &Parameters {
             update_keys: Some(vec![u1.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &u1,
         &[[0xb1; 32]],
@@ -181,6 +188,7 @@ fn unusable_dids_are_refused() {
     let params = Parameters {
         update_keys: Some(vec![u1.multikey()]),
         next_key_hashes: None,
+        portable: false,
     };
     for (domain, path) in [
         ("bücher.example", "a"),
@@ -209,6 +217,7 @@ fn also_known_as_is_written_and_kept() {
         &Parameters {
             update_keys: Some(vec![u1.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &u1,
         &[[0xa1; 32]],
@@ -230,4 +239,151 @@ fn also_known_as_is_written_and_kept() {
         serde_json::json!([uri])
     );
     assert_eq!(log.verified().head_also_known_as(), [uri.as_str()]);
+}
+
+const ALICE: &str = "mimi://example.com/u/alice";
+
+fn portable_log() -> DidLog {
+    let u1 = key(1);
+    DidLog::create_also_known_as(
+        "example.com",
+        "alice",
+        &time(1),
+        &Parameters {
+            update_keys: Some(vec![u1.multikey()]),
+            portable: true,
+            ..Parameters::default()
+        },
+        &u1,
+        &[[0xa1; 32]],
+        &[ALICE.to_owned()],
+    )
+    .expect("a portable first entry is written")
+}
+
+#[test]
+fn a_portable_first_entry_is_written_and_only_a_first_entry_can_set_it() {
+    let mut log = portable_log();
+    plain_did_webvh_accepts(&log);
+    let first: serde_json::Value =
+        serde_json::from_slice(log.did_log().split(|&b| b == b'\n').next().expect("line"))
+            .expect("json");
+    assert_eq!(
+        first["parameters"]["portable"],
+        serde_json::Value::Bool(true)
+    );
+
+    let refused = log.append(
+        &time(2),
+        &Parameters {
+            portable: true,
+            ..Parameters::default()
+        },
+        &key(1),
+        &[[0xa1; 32]],
+    );
+    assert_eq!(refused, Err(ControllerError::Portable));
+    assert_eq!(
+        log.verified().head_version_number(),
+        1,
+        "the log is unchanged"
+    );
+}
+
+#[test]
+fn a_portable_did_moves_to_another_host_and_keeps_its_scid() {
+    let mut log = portable_log();
+    let scid = log.verified().scid().to_owned();
+    log.append_with(
+        &time(2),
+        &Parameters::default(),
+        &key(1),
+        &[[0xa1; 32]],
+        Some("other.example"),
+        None,
+    )
+    .expect("a portable DID moves");
+    plain_did_webvh_accepts(&log);
+    assert_eq!(
+        log.verified().head_did(),
+        format!("did:webvh:{scid}:other.example:alice")
+    );
+    assert_eq!(log.verified().scid(), scid);
+    let previous = format!("did:webvh:{scid}:example.com:alice");
+    assert_eq!(
+        log.verified().head_also_known_as(),
+        [ALICE, previous.as_str()],
+        "the moved document lists the DID it moved from"
+    );
+}
+
+#[test]
+fn a_did_that_is_not_portable_does_not_move() {
+    let u1 = key(1);
+    let mut log = DidLog::create(
+        "example.com",
+        "alice",
+        &time(1),
+        &Parameters {
+            update_keys: Some(vec![u1.multikey()]),
+            ..Parameters::default()
+        },
+        &u1,
+        &[[0xa1; 32]],
+    )
+    .expect("create");
+    assert!(matches!(
+        log.append_with(
+            &time(2),
+            &Parameters::default(),
+            &u1,
+            &[[0xa1; 32]],
+            Some("other.example"),
+            None,
+        ),
+        Err(ControllerError::Invalid(_))
+    ));
+    assert!(matches!(
+        log.append_with(
+            &time(2),
+            &Parameters::default(),
+            &u1,
+            &[[0xa1; 32]],
+            Some("bad host"),
+            None,
+        ),
+        Err(ControllerError::InvalidDid)
+    ));
+    assert_eq!(
+        log.verified().head_version_number(),
+        1,
+        "the log is unchanged"
+    );
+}
+
+#[test]
+fn a_later_entry_replaces_also_known_as_and_append_keeps_it() {
+    let mut log = portable_log();
+    let renamed = ["mimi://example.com/u/alice2".to_owned()];
+    log.append_with(
+        &time(2),
+        &Parameters::default(),
+        &key(1),
+        &[[0xa1; 32]],
+        None,
+        Some(&renamed),
+    )
+    .expect("a new alsoKnownAs is written");
+    plain_did_webvh_accepts(&log);
+    assert_eq!(
+        log.verified().head_also_known_as(),
+        ["mimi://example.com/u/alice2"]
+    );
+    log.append(&time(3), &Parameters::default(), &key(1), &[[0xa1; 32]])
+        .expect("append");
+    assert_eq!(
+        log.verified().head_also_known_as(),
+        ["mimi://example.com/u/alice2"],
+        "append keeps it"
+    );
 }

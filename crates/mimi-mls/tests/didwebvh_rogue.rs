@@ -76,6 +76,7 @@ impl AliceLog {
             &Parameters {
                 update_keys: Some(vec![key.multikey()]),
                 next_key_hashes: None,
+                portable: false,
             },
             &key,
             devices,
@@ -307,6 +308,7 @@ fn room() -> Room {
         &Parameters {
             update_keys: Some(vec![bob_key.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &bob_key,
         &[key(&bob_d1)],

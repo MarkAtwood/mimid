@@ -122,6 +122,7 @@ fn log(name: &str, seed: u8, devices: &[PublicKey]) -> DidLog {
         &Parameters {
             update_keys: Some(vec![update.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &update,
         devices,
@@ -842,6 +843,7 @@ fn another_members_commit_of_a_revocation_removes_an_mls_rs_member() {
             &Parameters {
                 update_keys: Some(vec![update.multikey()]),
                 next_key_hashes: None,
+                portable: false,
             },
             &update,
             &[key(&alice.d2)],
@@ -1052,6 +1054,7 @@ fn revoke_d2(alice: &mut Alice) {
             &Parameters {
                 update_keys: Some(vec![update.multikey()]),
                 next_key_hashes: None,
+                portable: false,
             },
             &update,
             &[key(&alice.d1)],

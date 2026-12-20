@@ -683,6 +683,7 @@ async fn hosted(dir: &Path) -> Hosted {
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &[key(&a1), key(&a2)],
