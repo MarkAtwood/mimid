@@ -33,6 +33,9 @@ fn read(dir: &Path, name: &str) -> Vec<u8> {
 const STEP1: &[(&str, End)] = &[
     ("agent-hello", End::Agent),
     ("agent-hello-v2", End::Agent),
+    ("agent-hello-v3", End::Agent),
+    ("answer-action-consent-batch", End::Agent),
+    ("answer-action-consent-requested", End::Agent),
     ("answer-action-queued", End::Agent),
     ("answer-credential-active", End::Agent),
     ("answer-history-stub", End::Agent),
@@ -57,6 +60,7 @@ const STEP1: &[(&str, End)] = &[
     ("front-end-hello", End::FrontEnd),
     ("front-end-hello-v2", End::FrontEnd),
     ("front-end-hello-v3", End::FrontEnd),
+    ("front-end-hello-v4", End::FrontEnd),
     ("history", End::FrontEnd),
     ("join-catalogue-room", End::FrontEnd),
     ("load", End::FrontEnd),
@@ -133,7 +137,7 @@ fn c_decodes_every_step1_fixture_as_rust_does_and_re_encodes_it() {
         .collect();
     agree(&cases);
     // The comparison covers the re-encoding line; say it outright for the
-    // fixtures that decode, and that the five to refuse are refused.
+    // fixtures that decode, and that the six to refuse are refused.
     for (name, end, bytes) in &cases {
         let said = rust_says(*end, bytes);
         if let Some(line) = said.lines().find(|l| l.starts_with("reencoded ")) {
@@ -145,7 +149,7 @@ fn c_decodes_every_step1_fixture_as_rust_does_and_re_encodes_it() {
                     "noncanonical-ping",
                     "unknown-type",
                     "error-capability-refused",
-                    "front-end-hello-v3"
+                    "front-end-hello-v4"
                 ]
                 .contains(name),
                 "{name} refused: {said}"

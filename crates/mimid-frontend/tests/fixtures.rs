@@ -4,7 +4,7 @@
 
 use mimid_frontend::cbor::Value;
 use mimid_frontend::result::{
-    ActionResult, AnswerResult, HistoryEntry, HistoryPage, Outcome, ScramChallenge,
+    ActionResult, AnswerResult, ConsentRequest, HistoryEntry, HistoryPage, Outcome, ScramChallenge,
 };
 use mimid_frontend::{
     AgentHello, AgentMessage, Answer, Change, Changed, CredentialRevoked, DecodeError, Direction,
@@ -76,7 +76,8 @@ fn front_end_hello() {
 }
 
 /// Version 2 (decision mimid-1wgh.382): both hellos at v 2, the request
-/// it added and its answer; a hello of v 3 is refused.
+/// it added and its answer. Version 3 (decision mimid-1wgh.369) reads
+/// its hellos; a hello of v 4 is refused.
 #[test]
 fn version_2_and_credential_active() {
     front_end(
@@ -110,9 +111,28 @@ fn version_2_and_credential_active() {
             extra: Vec::new(),
         }),
     );
-    let refused = FrontEndMessage::decode(&fixture("front-end-hello-v3.hex")).unwrap_err();
+    front_end(
+        "front-end-hello-v3.hex",
+        FrontEndMessage::Hello(FrontEndHello {
+            v: 3,
+            front_end: "irc".to_owned(),
+            instance: "irc-1".to_owned(),
+            credential: Secret::new(b"token".to_vec()),
+            extra: Vec::new(),
+        }),
+    );
+    agent(
+        "agent-hello-v3.hex",
+        AgentMessage::Hello(AgentHello {
+            v: 3,
+            boot: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            user: "mimi://a.example/u/alice".to_owned(),
+            extra: Vec::new(),
+        }),
+    );
+    let refused = FrontEndMessage::decode(&fixture("front-end-hello-v4.hex")).unwrap_err();
     assert_eq!(refused.id, None);
-    assert_eq!(refused.error, DecodeError::UnknownVersion(3));
+    assert_eq!(refused.error, DecodeError::UnknownVersion(4));
 }
 
 #[test]
@@ -421,6 +441,84 @@ fn answers() {
             result: Some(queued.to_payload()),
             extra: Vec::new(),
         }),
+    );
+}
+
+/// An ActionResult whose outcome is consentRequested carries the
+/// pending request, one or a batch, in its value (decision
+/// mimid-1wgh.369).
+#[test]
+fn consent_requested_action_results() {
+    let one = ConsentRequest {
+        user: "mimi://a/u/b".to_owned(),
+        room: "mimi://a/r/one".to_owned(),
+        already_pending: false,
+    };
+    let single = ActionResult {
+        outcome: Some(Outcome::ConsentRequested),
+        value: Some(Payload::new(one.to_value()).unwrap()),
+        ..ActionResult::default()
+    };
+    // The result map's members in their wire order: the encoder's
+    // canonical order is value (5) before outcome (7).
+    let wire = |value: Value| {
+        Payload::new(Value::Map(vec![
+            (text("value"), value),
+            (text("outcome"), text("consentRequested")),
+        ]))
+        .unwrap()
+    };
+    let bytes = fixture("answer-action-consent-requested.hex");
+    let decoded = AgentMessage::decode(&bytes).unwrap();
+    let expected = AgentMessage::Answer(Answer {
+        id: 8,
+        result: Some(wire(one.to_value())),
+        extra: Vec::new(),
+    });
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.encode(), bytes);
+    let AgentMessage::Answer(decoded) = decoded else {
+        panic!("not an Answer");
+    };
+    assert_eq!(
+        ActionResult::from_payload(decoded.result.unwrap()),
+        Ok(single)
+    );
+
+    let two = ConsentRequest {
+        user: "mimi://a/u/c".to_owned(),
+        room: "mimi://a/r/two".to_owned(),
+        already_pending: true,
+    };
+    let batch = ActionResult {
+        outcome: Some(Outcome::ConsentRequested),
+        value: Some(
+            Payload::new(Value::Map(vec![(
+                text("pendingConsents"),
+                Value::Array(vec![one.to_value(), two.to_value()]),
+            )]))
+            .unwrap(),
+        ),
+        ..ActionResult::default()
+    };
+    let bytes = fixture("answer-action-consent-batch.hex");
+    let decoded = AgentMessage::decode(&bytes).unwrap();
+    let expected = AgentMessage::Answer(Answer {
+        id: 9,
+        result: Some(wire(Value::Map(vec![(
+            text("pendingConsents"),
+            Value::Array(vec![one.to_value(), two.to_value()]),
+        )]))),
+        extra: Vec::new(),
+    });
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.encode(), bytes);
+    let AgentMessage::Answer(decoded) = decoded else {
+        panic!("not an Answer");
+    };
+    assert_eq!(
+        ActionResult::from_payload(decoded.result.unwrap()),
+        Ok(batch)
     );
 }
 

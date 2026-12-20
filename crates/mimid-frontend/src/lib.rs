@@ -121,9 +121,10 @@ pub use message::{
 pub use payload::{Payload, RecordImage};
 
 /// The newest protocol version this crate speaks (`v`, in both hellos):
-/// 2 added [`Op::CredentialActive`]. INVENTED, NOT FROM SPEC (decisions
-/// mimid-1wgh.272, mimid-1wgh.382).
-pub const VERSION: u64 = 2;
+/// 2 added [`Op::CredentialActive`] (decision mimid-1wgh.382); 3 added
+/// the `consentRequested` action outcome (decision mimid-1wgh.369).
+/// INVENTED, NOT FROM SPEC.
+pub const VERSION: u64 = 3;
 
 /// The oldest protocol version this crate still speaks. A hello of any
 /// `v` from this to [`VERSION`] is read, and the connection speaks the

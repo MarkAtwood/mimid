@@ -397,7 +397,7 @@ pub use agent::DeliveryHook;
 pub use agent::FailPoint;
 pub use agent::{
     Agent, AgentConfig, ContentOptions, DEFAULT_CREATING_EXPIRY, Declined, Device, DidWebvhApplied,
-    Event, ForgottenDevice, HostOptions, IdentityAccepted, InviteDetails,
+    Event, ForgottenDevice, HostOptions, IdentityAccepted, InviteDetails, InviteOutcome,
     KEY_PACKAGE_EXPIRY_MARGIN, LEAVE_COMMIT_STAGGER, MAX_NOTE_LEN, MAX_REACTION_LEN,
     MAX_RECEIVED_TEXT_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, NotSent, OutgoingAttachment,
     OwnRoomsJoined, PendingInvite, ReceivedMessage, ReportOutcome, ReportedMessage, RoomInfo, Sent,

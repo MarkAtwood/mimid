@@ -82,6 +82,11 @@
 //!   [`Store::open_direct`] from the users its waiting Commit adds, read
 //!   from the pending Commit in the group's store, so a restart does not
 //!   lose it (bead mimid-hehk.257).
+//! - An invite whose target has not consented is not a failure: it
+//!   returns [`Outcome::ConsentRequested`] (or
+//!   [`Outcome::ConsentRequestedBatch`] for a batch), after making the
+//!   room-scoped request, and the user retries after the target answers.
+//!   The invite is not replayed automatically (decision mimid-1wgh.369).
 //! - Each method locks the agent for its own calls only; a front end that
 //!   needs several in a row ([`Store::change_members`]) gets them under
 //!   one lock, as [`Store::open_direct`] holds it over its look for the
@@ -91,8 +96,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mimid_agent_core::frank::{decode_abusive_message, decode_unverified_message};
 use mimid_agent_core::{
-    AbuseType, AgentError, Declined, HostOptions, MediaSecret, Notice, OutgoingAttachment,
-    ReportOutcome, ReportedMessage, RoomStatus, with_causes,
+    AbuseType, AgentError, Declined, HostOptions, InviteOutcome, MediaSecret, Notice,
+    OutgoingAttachment, ReportOutcome, ReportedMessage, RoomStatus, with_causes,
 };
 use sha2::{Digest, Sha256};
 
@@ -179,11 +184,37 @@ impl Sending {
     }
 }
 
+/// One user's invite whose consent request is pending (decision
+/// mimid-1wgh.369), as [`Outcome::ConsentRequestedBatch`] carries it for
+/// a batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PendingConsent {
+    /// The invited user.
+    pub user: String,
+    /// The room whose invite needs their consent.
+    pub room: String,
+    /// Whether the request was already pending before this invite.
+    pub already_pending: bool,
+}
+
+impl PendingConsent {
+    /// The pending invite of `user` to `room`.
+    #[must_use]
+    pub fn new(user: String, room: String, already_pending: bool) -> Self {
+        Self {
+            user,
+            room,
+            already_pending,
+        }
+    }
+}
+
 /// What a write that sends to the room came to, when it was not refused
 /// (bead mimid-7n7n.26): an edit, a reaction or its take-back, a
 /// retraction, a membership, role or subject change, a ban, an unban, a
 /// kick or a leave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Outcome {
     /// The hub accepted it, or there was nothing to send.
@@ -193,16 +224,84 @@ pub enum Outcome {
     /// keeps it in its outbox and sends the same bytes at a later sync. It is not a failure, and making it again would make it
     /// twice. A front end says it is queued.
     Queued,
+    /// KeyMaterial was refused for want of this user's consent, and a
+    /// room-scoped request is pending (decision mimid-1wgh.369). It is
+    /// not a failure: retry after the user answers; the invite is not
+    /// replayed automatically.
+    ConsentRequested {
+        /// The invited user.
+        user: String,
+        /// The room the request is for.
+        room: String,
+        /// Whether a request was already pending before this invite.
+        already_pending: bool,
+    },
+    /// A batch's pending consent requests, in invite order, when more
+    /// than one invite asked (decision mimid-1wgh.369). The front-end
+    /// protocol carries these as `pendingConsents`.
+    ConsentRequestedBatch {
+        /// The users whose invites wait for consent.
+        pending: Vec<PendingConsent>,
+    },
 }
 
 impl Outcome {
-    /// [`Outcome::Queued`] if either is.
+    /// The more consequential of two outcomes: `Queued` before
+    /// `ConsentRequested` before `Accepted`; two consent requests become
+    /// a batch (decision mimid-1wgh.369).
     #[must_use]
     pub fn and(self, other: Self) -> Self {
-        if self == Self::Queued || other == Self::Queued {
-            Self::Queued
-        } else {
-            Self::Accepted
+        use Outcome::*;
+        match (self, other) {
+            (Queued, _) | (_, Queued) => Queued,
+            (Accepted, other) => other,
+            (this, Accepted) => this,
+            (
+                ConsentRequested {
+                    user,
+                    room,
+                    already_pending,
+                },
+                ConsentRequested {
+                    user: other_user,
+                    room: other_room,
+                    already_pending: other_pending,
+                },
+            ) => ConsentRequestedBatch {
+                pending: vec![
+                    PendingConsent::new(user, room, already_pending),
+                    PendingConsent::new(other_user, other_room, other_pending),
+                ],
+            },
+            (
+                ConsentRequested {
+                    user,
+                    room,
+                    already_pending,
+                },
+                ConsentRequestedBatch { mut pending },
+            ) => {
+                pending.insert(0, PendingConsent::new(user, room, already_pending));
+                ConsentRequestedBatch { pending }
+            }
+            (
+                ConsentRequestedBatch { mut pending },
+                ConsentRequested {
+                    user,
+                    room,
+                    already_pending,
+                },
+            ) => {
+                pending.push(PendingConsent::new(user, room, already_pending));
+                ConsentRequestedBatch { pending }
+            }
+            (
+                ConsentRequestedBatch { mut pending },
+                ConsentRequestedBatch { pending: mut more },
+            ) => {
+                pending.append(&mut more);
+                ConsentRequestedBatch { pending }
+            }
         }
     }
 }
@@ -222,25 +321,48 @@ pub struct RoomAccess {
     pub open_join: bool,
 }
 
+/// A queued change, logged as such (the provider's answer and room may
+/// carry control characters).
+fn queued(what: String, cause: Box<AgentError>) -> Outcome {
+    let reason = with_causes(cause.as_ref());
+    tracing::info!(
+        name: "store_update_queued",
+        operation = what.as_str(),
+        reason = reason.as_str(),
+        "a change is queued until the provider can be reached"
+    );
+    Outcome::Queued
+}
+
 /// The outcome of an agent call that sends a Commit or proposals: one
 /// left queued (`AgentError::UpdateQueued`) is not an error, as the agent
 /// sends it again; every other error is.
 fn update_outcome(result: Result<(), AgentError>) -> Result<Outcome, AgentError> {
     match result {
         Ok(()) => Ok(Outcome::Accepted),
-        Err(AgentError::UpdateQueued { what, cause }) => {
-            // The provider's answer, and the room named in `what`, may
-            // carry control characters: record both as escaped strings.
-            let reason = with_causes(cause.as_ref());
-            tracing::info!(
-                name: "store_update_queued",
-                operation = what.as_str(),
-                reason = reason.as_str(),
-                "a change is queued until the provider can be reached"
-            );
-            Ok(Outcome::Queued)
-        }
+        Err(AgentError::UpdateQueued { what, cause }) => Ok(queued(what, cause)),
         Err(e) => Err(e),
+    }
+}
+
+/// The outcome of an invite: a consent request is not an error
+/// (decision mimid-1wgh.369).
+fn invite_outcome(result: Result<InviteOutcome, AgentError>) -> Result<Outcome, ActionError> {
+    match result {
+        Ok(InviteOutcome::Invited) => Ok(Outcome::Accepted),
+        Ok(InviteOutcome::ConsentRequested {
+            user,
+            room,
+            already_pending,
+        }) => Ok(Outcome::ConsentRequested {
+            user,
+            room,
+            already_pending,
+        }),
+        Err(AgentError::UpdateQueued { what, cause }) => Ok(queued(what, cause)),
+        Err(e) => Err(e.into()),
+        // A future non-exhaustive variant this build does not know.
+        Ok(_) => Ok(Outcome::Accepted),
     }
 }
 
@@ -248,8 +370,8 @@ fn update_outcome(result: Result<(), AgentError>) -> Result<Outcome, AgentError>
 /// (`outcome`), before the next change in `uri`: its Commit could not go
 /// until the queued one has (bead mimid-hehk.90), and an invite would
 /// first use up one of the invitee's KeyPackages.
-fn after_queued(outcome: Outcome, uri: &str) -> Result<(), ActionError> {
-    if outcome == Outcome::Queued {
+fn after_queued(outcome: &Outcome, uri: &str) -> Result<(), ActionError> {
+    if matches!(outcome, Outcome::Queued) {
         return Err(ActionError::Agent(AgentError::Invalid(format!(
             "a change to {uri} is queued until the provider can be reached; the changes after \
              it were not made"
@@ -859,6 +981,27 @@ impl Store {
         access: RoomAccess,
         invite: &[String],
     ) -> Result<Room, ActionError> {
+        Ok(self
+            .create_room_with_outcome(key, name, access, invite)
+            .await?
+            .0)
+    }
+
+    /// [`Store::create_room_with`] and the outcome of its invites
+    /// (decision mimid-1wgh.369). A consent request is not an error: the
+    /// room is still returned, and the outcome names the invitee whose
+    /// consent is pending.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::create_room_with`].
+    pub async fn create_room_with_outcome(
+        &self,
+        key: Key,
+        name: &str,
+        access: RoomAccess,
+        invite: &[String],
+    ) -> Result<(Room, Outcome), ActionError> {
         let options = HostOptions {
             discoverable: access.discoverable,
             open_join: access.open_join,
@@ -898,19 +1041,18 @@ impl Store {
         key: Key,
         options: &HostOptions,
         invite: &[String],
-    ) -> Result<Room, ActionError> {
+    ) -> Result<(Room, Outcome), ActionError> {
         let uri = agent.host_room(options).await?;
         tracing::Span::current().record("room", uri.as_str());
         // The invite the agent queued, as its index in `invite`; none
         // after it is tried (bead mimid-hehk.65).
         let mut queued = None;
+        let mut outcome = Outcome::Accepted;
         for (index, user) in invite.iter().enumerate() {
-            match update_outcome(agent.invite(&uri, user).await) {
-                Ok(Outcome::Accepted) => {}
-                Ok(Outcome::Queued) => {
-                    queued = Some(index);
-                    break;
-                }
+            // Boxed: the invite state machine is large enough to
+            // overflow a worker's stack when inlined into this loop.
+            let invited = match invite_outcome(Box::pin(agent.invite(&uri, user)).await) {
+                Ok(outcome) => outcome,
                 Err(e) => {
                     // Do not keep a room the caller is told was not made.
                     if let Err(leave) = agent.leave(&uri).await {
@@ -923,8 +1065,13 @@ impl Store {
                             "a half-made room could not be left"
                         );
                     }
-                    return Err(e.into());
+                    return Err(e);
                 }
+            };
+            outcome = outcome.and(invited);
+            if matches!(outcome, Outcome::Queued) {
+                queued = Some(index);
+                break;
             }
         }
         let participants = agent.participants(&uri).unwrap_or_default();
@@ -934,6 +1081,18 @@ impl Store {
         let call = agent.is_call_room(&uri).unwrap_or(false);
         let discoverable = agent.is_discoverable(&uri).unwrap_or(false);
         let open_join = agent.is_open_join(&uri).unwrap_or(false);
+        // A direct room made while its invite waits for consent keeps
+        // its intended peer, so a later open_direct finds it (decision
+        // mimid-1wgh.369).
+        let pending_direct_peer = match (&outcome, direct) {
+            (
+                Outcome::ConsentRequested {
+                    user: pending_user, ..
+                },
+                true,
+            ) => Some(pending_user.clone()),
+            _ => None,
+        };
         let room = Room {
             key,
             name: agent.room_name(&uri).ok().flatten(),
@@ -951,6 +1110,7 @@ impl Store {
             discoverable,
             open_join,
             access_set: None,
+            pending_direct_peer,
             ext: BTreeMap::new(),
         };
         self.state().insert_room(room.clone());
@@ -968,7 +1128,7 @@ impl Store {
                 ))));
             }
         }
-        Ok(room)
+        Ok((room, outcome))
     }
 
     /// Starts a call among the people in room `parent`
@@ -1014,6 +1174,22 @@ impl Store {
             .await
     }
 
+    /// [`Store::start_call`] and the outcome of its invites (decision
+    /// mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::start_call`].
+    pub async fn start_call_with_outcome(
+        &self,
+        key: Key,
+        parent: &str,
+        among: Option<&[String]>,
+    ) -> Result<(Room, Outcome), ActionError> {
+        self.start_call_with_options_outcome(key, parent, &CallOptions::among(among))
+            .await
+    }
+
     /// [`Store::start_call`] taking its options as a struct.
     ///
     /// NOTHING IS ANNOUNCED. Starting a call used to post a message into
@@ -1034,6 +1210,24 @@ impl Store {
         parent: &str,
         options: &CallOptions,
     ) -> Result<Room, ActionError> {
+        Ok(self
+            .start_call_with_options_outcome(key, parent, options)
+            .await?
+            .0)
+    }
+
+    /// [`Store::start_call_with`] and the outcome of its invites
+    /// (decision mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::start_call_with`].
+    pub async fn start_call_with_options_outcome(
+        &self,
+        key: Key,
+        parent: &str,
+        options: &CallOptions,
+    ) -> Result<(Room, Outcome), ActionError> {
         let among = options.among.as_deref();
         let parent_room = self
             .state()
@@ -1058,15 +1252,13 @@ impl Store {
             None => in_parent.iter().map(|user| (*user).to_owned()).collect(),
         };
         let mut agent = self.agent.lock().await;
-        let call = self
-            .host(
-                &mut agent,
-                key,
-                &HostOptions::call_in(parent_room.uri.clone()),
-                &invite,
-            )
-            .await?;
-        Ok(call)
+        self.host(
+            &mut agent,
+            key,
+            &HostOptions::call_in(parent_room.uri.clone()),
+            &invite,
+        )
+        .await
     }
 
     /// Sends one call signal in the call room `key`: an SDP offer or
@@ -1217,24 +1409,43 @@ impl Store {
         )
     )]
     pub async fn open_direct(&self, key: Key, user: &str) -> Result<(Room, bool), ActionError> {
+        let (room, made, _) = self.open_direct_with_outcome(key, user).await?;
+        Ok((room, made))
+    }
+
+    /// [`Store::open_direct`] and the outcome of its invite (decision
+    /// mimid-1wgh.369). A one-to-one room made while the invite's
+    /// consent is pending is still returned, with the pending request in
+    /// the outcome.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::open_direct`].
+    pub async fn open_direct_with_outcome(
+        &self,
+        key: Key,
+        user: &str,
+    ) -> Result<(Room, bool, Outcome), ActionError> {
         if user == self.user {
             return Err(ActionError::NotDirect);
         }
         let mut agent = self.agent.lock().await;
         let span = tracing::Span::current();
-        if let Some(found) = self.direct_room(user)
-            && let Some(room) = self.state().rooms.get(&found).cloned()
-        {
+        let found = self.direct_room(user);
+        let found_room = found.and_then(|key| self.state().rooms.get(&key).cloned());
+        if let Some(room) = found_room {
             span.record("room", room.uri.as_str());
             span.record("hosted", false);
-            return Ok((room, false));
+            let (room, outcome) = self.retry_pending_direct(&mut agent, room, user).await?;
+            return Ok((room, false, outcome));
         }
         if let Some(room) = self.reveal_direct(&agent, user) {
             span.record("room", room.uri.as_str());
             span.record("hosted", false);
-            return Ok((room, false));
+            let (room, outcome) = self.retry_pending_direct(&mut agent, room, user).await?;
+            return Ok((room, false, outcome));
         }
-        let room = self
+        let (room, outcome) = self
             .host(
                 &mut agent,
                 key,
@@ -1244,7 +1455,57 @@ impl Store {
             .await?;
         span.record("room", room.uri.as_str());
         span.record("hosted", true);
-        Ok((room, true))
+        Ok((room, true, outcome))
+    }
+
+    /// A direct room found by [`Store::open_direct`], with the
+    /// outcome of its pending invite. A room whose peer has not joined
+    /// keeps its key, and the invite is tried again under the agent's
+    /// lock: the request is not duplicated (the agent's step-5 dedup),
+    /// and no second Room/create is made (decision mimid-1wgh.369). The
+    /// pending peer is cleared once they are in the room.
+    async fn retry_pending_direct(
+        &self,
+        agent: &mut mimid_agent_core::Agent,
+        mut room: Room,
+        user: &str,
+    ) -> Result<(Room, Outcome), ActionError> {
+        let pending = room.pending_direct_peer.as_deref() == Some(user)
+            && !room.participants.iter().any(|p| p.user == user);
+        if !pending {
+            if room.pending_direct_peer.as_deref() == Some(user) {
+                self.clear_pending_direct_peer(&room.key);
+                room.pending_direct_peer = None;
+            }
+            return Ok((room, Outcome::Accepted));
+        }
+        // The Commit may have been sent while the record was not
+        // refreshed: then there is nothing to retry.
+        if agent
+            .participants(&room.uri)
+            .is_ok_and(|participants| participants.iter().any(|u| u == user))
+        {
+            self.clear_pending_direct_peer(&room.key);
+            room.pending_direct_peer = None;
+            return Ok((room, Outcome::Accepted));
+        }
+        let outcome = invite_outcome(Box::pin(agent.invite(&room.uri, user)).await)?;
+        // The invite may have added them: refresh the participants and
+        // let that clear the pending peer once they are in the room. If
+        // it did not, the pending peer stays, so the next open_direct
+        // finds this room rather than making another one.
+        self.refresh_participants(agent, &room.key, &room.uri);
+        if let Some(refreshed) = self.state().rooms.get(&room.key).cloned() {
+            room = refreshed;
+        }
+        Ok((room, outcome))
+    }
+
+    /// Clears the pending direct peer of room `key`, if it has one.
+    fn clear_pending_direct_peer(&self, key: &str) {
+        if let Some(room) = self.state().rooms.get_mut(key) {
+            room.pending_direct_peer = None;
+        }
     }
 
     /// The one-to-one room with `user` the agent is in, for
@@ -1375,15 +1636,16 @@ impl Store {
         let result = async {
             let mut outcome = Outcome::Accepted;
             for user in &changes.invite {
-                after_queued(outcome, &uri)?;
-                outcome = outcome.and(update_outcome(agent.invite(&uri, user).await)?);
+                after_queued(&outcome, &uri)?;
+                // Boxed for the same reason as in [`Store::host`].
+                outcome = outcome.and(invite_outcome(Box::pin(agent.invite(&uri, user)).await)?);
             }
             for user in &changes.remove {
-                after_queued(outcome, &uri)?;
+                after_queued(&outcome, &uri)?;
                 outcome = outcome.and(update_outcome(agent.remove(&uri, user).await)?);
             }
             for (user, role) in &changes.roles {
-                after_queued(outcome, &uri)?;
+                after_queued(&outcome, &uri)?;
                 let index = match (role, role.index_in(&RoomRoles::of(&agent, &uri))) {
                     (_, Ok(index)) => index,
                     // An open room's member role, or the agent's error.
@@ -1398,7 +1660,7 @@ impl Store {
                 outcome = outcome.and(update_outcome(agent.change_role(&uri, user, index).await)?);
             }
             if changes.leave {
-                after_queued(outcome, &uri)?;
+                after_queued(&outcome, &uri)?;
                 self.check_leave(&agent, &uri)?;
                 let left = update_outcome(agent.leave(&uri).await)?;
                 // A queued leave: the sync makes the record leaving once

@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimid_agent_core::{AbuseType, ReportOutcome};
 use mimid_agent_store::action::{
-    ActionError, MemberChanges, Outcome as StoreOutcome, OutgoingFile as StoreFile, Reported,
-    Role as StoreRole, RoomAccess, SendOptions, Topic as StoreTopic,
+    ActionError, MemberChanges, Outcome as StoreOutcome, OutgoingFile as StoreFile, PendingConsent,
+    Reported, Role as StoreRole, RoomAccess, SendOptions, Topic as StoreTopic,
 };
 use mimid_agent_store::api::{
     ApiFuture, Authenticator, BlobAccessError, RemoteError, ScramExchange, StoreApi, TooLarge,
@@ -29,8 +29,8 @@ use mimid_agent_store::record::{
 use mimid_agent_store::{Change, Direction, Page, Point, RecordCounts, State};
 use mimid_frontend::cbor::Value;
 use mimid_frontend::result::{
-    ActionResult, AnswerResult, BlobChunk, BlobInfo as WireBlobInfo, BlobUpload, Credential,
-    Link as WireLink, Outcome, ScramChallenge, ScramFinal, ServiceReply,
+    ActionResult, AnswerResult, BlobChunk, BlobInfo as WireBlobInfo, BlobUpload, ConsentRequest,
+    Credential, Link as WireLink, Outcome, ScramChallenge, ScramFinal, ServiceReply,
 };
 use mimid_frontend::{
     BLOB_CHUNK_LEN, BodyType as WireBodyType, MessageExpiry, Op, OutgoingFile, Payload,
@@ -77,10 +77,63 @@ fn record<T: DeserializeOwned>(
     mirror::typed(image, what).map_err(|e| bad(&e.to_string()))
 }
 
+/// [`outcome_of`] for the operations that gained an outcome only with
+/// `consentRequested` (decision mimid-1wgh.369): an answer with no
+/// `outcome` from an agent of version 1 or 2, which could not send one,
+/// means what the operation always meant before, the room made or the
+/// invite accepted. A version 3 agent must send it.
+fn outcome_of_or_accepted(
+    version: u64,
+    result: &ActionResult,
+) -> Result<StoreOutcome, RemoteError> {
+    if version < 3 && result.outcome.is_none() {
+        return Ok(StoreOutcome::Accepted);
+    }
+    outcome_of(result)
+}
+
 fn outcome_of(result: &ActionResult) -> Result<StoreOutcome, RemoteError> {
     match result.outcome {
         Some(Outcome::Accepted) => Ok(StoreOutcome::Accepted),
         Some(Outcome::Queued) => Ok(StoreOutcome::Queued),
+        Some(Outcome::ConsentRequested) => {
+            let value = result
+                .value
+                .as_ref()
+                .map(Payload::value)
+                .ok_or_else(|| bad("consentRequested carries no value"))?;
+            if let Some(request) = ConsentRequest::from_value(value) {
+                return Ok(StoreOutcome::ConsentRequested {
+                    user: request.user,
+                    room: request.room,
+                    already_pending: request.already_pending,
+                });
+            }
+            let Value::Map(entries) = value else {
+                return Err(bad("consentRequested's value is not a map"));
+            };
+            let pending = entries
+                .iter()
+                .find(|(key, _)| matches!(key, Value::Text(key) if key == "pendingConsents"))
+                .and_then(|(_, value)| match value {
+                    Value::Array(items) => Some(items),
+                    _ => None,
+                })
+                .ok_or_else(|| bad("consentRequested's value names no pendingConsents"))?;
+            let pending = pending
+                .iter()
+                .map(|value| {
+                    let request = ConsentRequest::from_value(value)
+                        .ok_or_else(|| bad("a pendingConsents entry is not a consent request"))?;
+                    Ok(PendingConsent::new(
+                        request.user,
+                        request.room,
+                        request.already_pending,
+                    ))
+                })
+                .collect::<Result<Vec<_>, RemoteError>>()?;
+            Ok(StoreOutcome::ConsentRequestedBatch { pending })
+        }
         None => Err(bad("the answer carries no outcome")),
     }
 }
@@ -292,6 +345,88 @@ fn expiry_of(expiry: &StoreExpiry) -> Option<MessageExpiry> {
 }
 
 impl Client {
+    /// `Store::create_room_with_outcome` over the socket (decision
+    /// mimid-1wgh.369): the room, and the outcome of its invites. The
+    /// record is still the room when an invite waits for consent.
+    ///
+    /// # Errors
+    ///
+    /// Those of the action and [`RemoteError`].
+    pub async fn create_room_with_outcome(
+        &self,
+        key: Key,
+        name: &str,
+        access: RoomAccess,
+        invite: &[String],
+    ) -> Result<(Room, StoreOutcome), ActionError> {
+        let version = self.shared.link().ok_or(RemoteError::AgentDown)?.version;
+        let (result, at) = self
+            .act_marked(Op::CreateRoom {
+                key,
+                name: name.to_owned(),
+                invite: invite.to_vec(),
+                discoverable: access.discoverable.then_some(true),
+                open_join: access.open_join.then_some(true),
+            })
+            .await?;
+        let room: Room = record(result.record.as_ref(), "Room")?;
+        let outcome = outcome_of_or_accepted(version, &result)?;
+        self.adopt(at, Typed::Room(room.clone()));
+        Ok((room, outcome))
+    }
+
+    /// `Store::open_direct_with_outcome` over the socket (decision
+    /// mimid-1wgh.369): the room, whether it was made, and the outcome
+    /// of its invite.
+    ///
+    /// # Errors
+    ///
+    /// Those of the action and [`RemoteError`].
+    pub async fn open_direct_with_outcome(
+        &self,
+        key: Key,
+        user: &str,
+    ) -> Result<(Room, bool, StoreOutcome), ActionError> {
+        let version = self.shared.link().ok_or(RemoteError::AgentDown)?.version;
+        let (result, at) = self
+            .act_marked(Op::OpenDirect {
+                key,
+                user: user.to_owned(),
+            })
+            .await?;
+        let room: Room = record(result.record.as_ref(), "Room")?;
+        let made = result.changed.unwrap_or(false);
+        let outcome = outcome_of_or_accepted(version, &result)?;
+        self.adopt(at, Typed::Room(room.clone()));
+        Ok((room, made, outcome))
+    }
+
+    /// `Store::start_call_with_outcome` over the socket (decision
+    /// mimid-1wgh.369).
+    ///
+    /// # Errors
+    ///
+    /// Those of the action and [`RemoteError`].
+    pub async fn start_call_with_outcome(
+        &self,
+        key: Key,
+        parent: &str,
+        among: Option<&[String]>,
+    ) -> Result<(Room, StoreOutcome), ActionError> {
+        let version = self.shared.link().ok_or(RemoteError::AgentDown)?.version;
+        let (result, at) = self
+            .act_marked(Op::StartCall {
+                key,
+                parent: parent.to_owned(),
+                among: among.map(<[String]>::to_vec),
+            })
+            .await?;
+        let room: Room = record(result.record.as_ref(), "Room")?;
+        let outcome = outcome_of_or_accepted(version, &result)?;
+        self.adopt(at, Typed::Room(room.clone()));
+        Ok((room, outcome))
+    }
+
     async fn send(
         &self,
         key: Key,
@@ -615,17 +750,9 @@ impl StoreApi for Client {
         invite: &'a [String],
     ) -> ApiFuture<'a, Result<Room, ActionError>> {
         Box::pin(async move {
-            let (result, at) = self
-                .act_marked(Op::CreateRoom {
-                    key,
-                    name: name.to_owned(),
-                    invite: invite.to_vec(),
-                    discoverable: None,
-                    open_join: None,
-                })
+            let (room, _) = self
+                .create_room_with_outcome(key, name, RoomAccess::default(), invite)
                 .await?;
-            let room: Room = record(result.record.as_ref(), "Room")?;
-            self.adopt(at, Typed::Room(room.clone()));
             Ok(room)
         })
     }
@@ -636,15 +763,8 @@ impl StoreApi for Client {
         user: &'a str,
     ) -> ApiFuture<'a, Result<(Room, bool), ActionError>> {
         Box::pin(async move {
-            let (result, at) = self
-                .act_marked(Op::OpenDirect {
-                    key,
-                    user: user.to_owned(),
-                })
-                .await?;
-            let room: Room = record(result.record.as_ref(), "Room")?;
-            self.adopt(at, Typed::Room(room.clone()));
-            Ok((room, result.changed.unwrap_or(false)))
+            let (room, made, _) = self.open_direct_with_outcome(key, user).await?;
+            Ok((room, made))
         })
     }
 
@@ -1074,5 +1194,85 @@ impl Authenticator for Client {
 
     fn limiter(&self) -> &Arc<Limiter> {
         &self.shared.limiter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An older agent's answer with no outcome means `accepted` for the
+    /// actions that gained one in version 3; a version 3 answer without
+    /// it is malformed (decision mimid-1wgh.369).
+    #[test]
+    fn a_missing_outcome_is_accepted_only_from_before_version_3() {
+        let missing = ActionResult::default();
+        assert_eq!(
+            outcome_of_or_accepted(2, &missing).unwrap(),
+            StoreOutcome::Accepted
+        );
+        assert!(outcome_of_or_accepted(3, &missing).is_err());
+    }
+
+    /// The client maps a consent-request outcome, one or a batch, back
+    /// to the Store's outcome (decision mimid-1wgh.369).
+    #[test]
+    fn consent_request_outcomes_map_back_to_the_store() {
+        let one = ActionResult {
+            outcome: Some(Outcome::ConsentRequested),
+            value: Some(
+                Payload::new(
+                    ConsentRequest {
+                        user: "mimi://a/u/b".to_owned(),
+                        room: "mimi://a/r/one".to_owned(),
+                        already_pending: false,
+                    }
+                    .to_value(),
+                )
+                .unwrap(),
+            ),
+            ..ActionResult::default()
+        };
+        assert_eq!(
+            outcome_of(&one).unwrap(),
+            StoreOutcome::ConsentRequested {
+                user: "mimi://a/u/b".to_owned(),
+                room: "mimi://a/r/one".to_owned(),
+                already_pending: false,
+            }
+        );
+
+        let two = ConsentRequest {
+            user: "mimi://a/u/c".to_owned(),
+            room: "mimi://a/r/two".to_owned(),
+            already_pending: true,
+        };
+        let batch = ActionResult {
+            outcome: Some(Outcome::ConsentRequested),
+            value: Some(
+                Payload::new(Value::Map(vec![(
+                    Value::Text("pendingConsents".to_owned()),
+                    Value::Array(vec![
+                        ConsentRequest {
+                            user: "mimi://a/u/b".to_owned(),
+                            room: "mimi://a/r/one".to_owned(),
+                            already_pending: false,
+                        }
+                        .to_value(),
+                        two.to_value(),
+                    ]),
+                )]))
+                .unwrap(),
+            ),
+            ..ActionResult::default()
+        };
+        let StoreOutcome::ConsentRequestedBatch { pending } = outcome_of(&batch).unwrap() else {
+            panic!("not a batch");
+        };
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            pending[1],
+            PendingConsent::new(two.user, two.room, two.already_pending)
+        );
     }
 }

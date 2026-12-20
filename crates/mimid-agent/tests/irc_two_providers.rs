@@ -260,7 +260,12 @@ async fn alice_on_a_hosts_and_bob_on_b_joins() {
     let contacts = jmap.get("ChatContact", Some(vec![sender])).await;
     assert_eq!(contacts[0]["identity"], json!(BOB_B), "{contacts:#?}");
 
-    // allow alice: her next invite is joined with no INVITE line.
+    // The first allow answers the first invite's room request. A second
+    // one, with nothing outstanding, is the any-room grant this test
+    // needs: her next invite is joined with no INVITE line.
+    bi.send(&format!("PRIVMSG *mimid :allow {ALICE_NICK}"))
+        .await;
+    bi.until_command("NOTICE").await;
     bi.send(&format!("PRIVMSG *mimid :allow {ALICE_NICK}"))
         .await;
     let allowed = bi.until_command("NOTICE").await;

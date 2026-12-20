@@ -538,6 +538,28 @@ pub struct PendingInvite {
     pub has_ratchet_tree: bool,
 }
 
+/// What [`Agent::invite`] did when it was not refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InviteOutcome {
+    /// The user's KeyPackages were fetched and the Commit adding them
+    /// was sent.
+    Invited,
+    /// The target's provider refused key material for want of consent,
+    /// and a room-scoped request is pending there (decision
+    /// mimid-1wgh.369). The user can retry the invite after the target
+    /// answers; the invite is not replayed automatically.
+    ConsentRequested {
+        /// The invited user.
+        user: String,
+        /// The room the request is for.
+        room: String,
+        /// Whether a request was already pending before this invite,
+        /// rather than sent by it.
+        already_pending: bool,
+    },
+}
+
 /// What the Welcome of a pending invite says ([`Agent::invite_details`]),
 /// read by staging it without joining.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1761,6 +1783,20 @@ fn bounded_take(pending: &VecDeque<Fetched>, max_deliveries: usize, max_octets: 
         octets = octets.saturating_add(len);
     }
     take
+}
+
+/// What the consent records say about inviting one user to one room,
+/// before the KeyMaterial request (decision mimid-1wgh.369).
+enum InviteConsent {
+    /// A matching room or any-room grant makes a request unnecessary.
+    NotNeeded,
+    /// An explicit revoke decides the invite without a request or a
+    /// KeyMaterial/fetch.
+    Refused(KeyMaterialUserCode),
+    /// A request is pending, newly sent or already there.
+    Pending { already_pending: bool },
+    /// The request could not be delivered; keyMaterial is still tried.
+    Failed(AgentError),
 }
 
 impl Agent {
@@ -4560,10 +4596,165 @@ impl Agent {
         .await
     }
 
+    /// Whether this agent's own role in `room` holds
+    /// `canAddParticipant` (room-policy-04 §3), or the room has no role
+    /// list to say otherwise. A refusal of keyMaterial for want of this
+    /// capability is the room's, not the target's, so it is not a
+    /// consent request (decision mimid-1wgh.369).
+    fn may_add_participant(&self, room: &str) -> bool {
+        // A self room is fixed at one user, whatever its roles say.
+        if self.is_self_room(room).unwrap_or(false) {
+            return false;
+        }
+        let (Ok(participants), Ok(capabilities)) =
+            (self.participant_roles(room), self.role_capabilities(room))
+        else {
+            return true;
+        };
+        let me = normalized_uri(&self.me);
+        // A fixed-membership room's creator names the other participants
+        // in its first Commit, while it is the only one (room-policy-04
+        // §5; decision mimid-1wgh.89).
+        if self.is_fixed_membership(room).unwrap_or(false) {
+            return participants.len() == 1
+                && participants
+                    .first()
+                    .is_some_and(|(user, _)| normalized_uri(user) == me);
+        }
+        let Some((_, role)) = participants
+            .iter()
+            .find(|(user, _)| normalized_uri(user) == me)
+        else {
+            return true;
+        };
+        let Some((_, capabilities)) = capabilities.iter().find(|(index, _)| index == role) else {
+            return true;
+        };
+        capabilities.contains(&Capability::CAN_ADD_PARTICIPANT)
+    }
+
+    /// What the consent records say about inviting `user` to `room`, and
+    /// the request that then exists there (decision mimid-1wgh.369).
+    ///
+    /// A room grant, or an any-room grant without a room revoke, needs
+    /// no request. A room revoke, or an any-room revoke without a room
+    /// grant, refuses the invite without one. Otherwise the request is
+    /// made at the room's scope unless one is already pending there or
+    /// for any room. A request-endpoint failure is returned as
+    /// [`InviteConsent::Failed`], so the caller can still try
+    /// KeyMaterial once.
+    async fn invite_consent(
+        &mut self,
+        user: &str,
+        room: &str,
+    ) -> Result<InviteConsent, AgentError> {
+        let requester = normalized_uri(&self.me).into_owned();
+        let target = normalized_uri(user).into_owned();
+        let room = normalized_uri(room).into_owned();
+        let records = self.provider.handle().consents().await?;
+        let mut room_decision = None;
+        let mut any_decision = None;
+        let mut room_requested = false;
+        let mut any_requested = false;
+        for record in records {
+            if normalized_uri(&record.requester) != requester
+                || normalized_uri(&record.target) != target
+            {
+                continue;
+            }
+            match record.room.as_deref().map(normalized_uri) {
+                Some(scope) if scope == room => {
+                    room_decision = record.decision;
+                    room_requested = record.requested;
+                }
+                None => {
+                    any_decision = record.decision;
+                    any_requested = record.requested;
+                }
+                _ => {}
+            }
+        }
+        if room_decision.as_deref() == Some("grant") {
+            return Ok(InviteConsent::NotNeeded);
+        }
+        if room_decision.as_deref() == Some("revoke") {
+            return Ok(InviteConsent::Refused(
+                KeyMaterialUserCode::NoConsentForThisRoom,
+            ));
+        }
+        if any_decision.as_deref() == Some("grant") {
+            return Ok(InviteConsent::NotNeeded);
+        }
+        if any_decision.as_deref() == Some("revoke") {
+            return Ok(InviteConsent::Refused(KeyMaterialUserCode::NoConsent));
+        }
+        if room_requested || any_requested {
+            return Ok(InviteConsent::Pending {
+                already_pending: true,
+            });
+        }
+        let create_error = match self
+            .provider
+            .create_consent_in_room(&self.me, user, room.as_ref(), None)
+            .await
+        {
+            Ok(()) => {
+                return Ok(InviteConsent::Pending {
+                    already_pending: false,
+                });
+            }
+            Err(error) => error,
+        };
+        // The create may have lost a race, or its answer may have been
+        // lost: look at the scope again before making a second record or
+        // reporting the request undelivered.
+        let Ok(records) = self.provider.handle().consents().await else {
+            return Ok(InviteConsent::Failed(create_error));
+        };
+        let existing = records.into_iter().find(|record| {
+            normalized_uri(&record.requester) == requester
+                && normalized_uri(&record.target) == target
+                && record.room.as_deref().map(normalized_uri).as_deref() == Some(room.as_str())
+        });
+        let Some(existing) = existing else {
+            return Ok(InviteConsent::Failed(create_error));
+        };
+        if existing.requested {
+            return Ok(InviteConsent::Pending {
+                already_pending: true,
+            });
+        }
+        match existing.decision.as_deref() {
+            Some("grant") => return Ok(InviteConsent::NotNeeded),
+            Some("revoke") => {
+                return Ok(InviteConsent::Refused(
+                    KeyMaterialUserCode::NoConsentForThisRoom,
+                ));
+            }
+            _ => {}
+        }
+        match self
+            .provider
+            .update_consent(&existing.id, Some(true), None)
+            .await
+        {
+            Ok(()) => Ok(InviteConsent::Pending {
+                already_pending: false,
+            }),
+            Err(error) => Ok(InviteConsent::Failed(error)),
+        }
+    }
+
     /// Adds `user` to `room`: their KeyPackages through KeyMaterial/fetch
     /// (protocol-07 §5.2), then one Commit with the Adds and one
     /// ParticipantListUpdate (§3.2). The server fans the Commit and the
     /// Welcome out.
+    ///
+    /// If key material is refused for want of consent, a room-scoped
+    /// request is made first and the result is
+    /// [`InviteOutcome::ConsentRequested`], without consuming a
+    /// KeyPackage (decision mimid-1wgh.369). An explicit revoke makes no
+    /// request and no KeyMaterial/fetch.
     ///
     /// # Errors
     ///
@@ -4585,7 +4776,7 @@ impl Agent {
         skip_all,
         fields(room = %room, user = %user)
     )]
-    pub async fn invite(&mut self, room: &str, user: &str) -> Result<(), AgentError> {
+    pub async fn invite(&mut self, room: &str, user: &str) -> Result<InviteOutcome, AgentError> {
         self.require_provider("inviting a user")?;
         if user_uri_domain(user).is_none() {
             return Err(AgentError::Invalid(format!("{user} is not a user URI")));
@@ -4611,14 +4802,46 @@ impl Agent {
         // Before the KeyPackages are fetched, so a Commit that could not
         // be built uses up none of them.
         self.nothing_waits(room)?;
+        let may_add = self.may_add_participant(room);
+        // Boxed: the state machine (record lookup, create, refresh) is
+        // large enough to overflow a worker's stack when it is inlined
+        // into every invite's future (AGENTS.md's stack note).
+        let consent = Box::pin(self.invite_consent(user, room)).await?;
+        let (request_pending, request_error) = match consent {
+            InviteConsent::NotNeeded => (None, None),
+            InviteConsent::Refused(code) => {
+                return Err(AgentError::NoKeyMaterial {
+                    user: user.to_owned(),
+                    code: format!("{code:?}"),
+                    request_error: None,
+                });
+            }
+            InviteConsent::Pending { already_pending } => (Some(already_pending), None),
+            InviteConsent::Failed(error) => (None, Some(Box::new(error))),
+        };
         let request = key_material_request(&self.me, user, room, &required)?;
         let response = self.provider.key_material(&request).await?;
         match response.user_status {
             KeyMaterialUserCode::Success | KeyMaterialUserCode::PartialSuccess => {}
+            KeyMaterialUserCode::NoConsent | KeyMaterialUserCode::NoConsentForThisRoom => {
+                if let Some(already_pending) = request_pending.filter(|_| may_add) {
+                    return Ok(InviteOutcome::ConsentRequested {
+                        user: user.to_owned(),
+                        room: room.to_owned(),
+                        already_pending,
+                    });
+                }
+                return Err(AgentError::NoKeyMaterial {
+                    user: user.to_owned(),
+                    code: format!("{:?}", response.user_status),
+                    request_error,
+                });
+            }
             code => {
                 return Err(AgentError::NoKeyMaterial {
                     user: user.to_owned(),
                     code: format!("{code:?}"),
+                    request_error,
                 });
             }
         }
@@ -4733,12 +4956,14 @@ impl Agent {
             return Err(AgentError::NoKeyMaterial {
                 user: user.to_owned(),
                 code: "no usable KeyPackage".to_owned(),
+                request_error,
             });
         }
         let adds: Vec<&[u8]> = key_packages.iter().map(Vec::as_slice).collect();
         let role = self.member_role(room)?;
         let update = list_change(vec![], &[target.as_str()], role)?;
-        self.commit(room, &adds, &[], &[update], "invite").await
+        self.commit(room, &adds, &[], &[update], "invite").await?;
+        Ok(InviteOutcome::Invited)
     }
 
     /// The user URI of the member that sent pending invite `number`: the

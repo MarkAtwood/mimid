@@ -145,10 +145,10 @@
 //!   again (decision mimid-1wgh.286), by a login or by
 //!   [`Client::credential_active`] (decision mimid-1wgh.382), which a
 //!   front end calls at each connection for what it keeps per credential.
-//! - The client says version 2 and, refused `unsupportedVersion`,
-//!   connects again saying version 1, logging that once
-//!   (`frontend_client_old_agent`); against such an agent
-//!   [`Client::credential_active`] answers `None`.
+//! - The client says version 3 and, refused `unsupportedVersion`,
+//!   tries each older version down to 1, logging once when it reaches
+//!   version 1 (`frontend_client_old_agent`), which has no
+//!   [`Client::credential_active`]; a version 2 agent keeps it.
 //! - The per-source limiter of failed logins is the agent's: the trait's
 //!   `check_plain` and `scram_start` give it no source, and count against
 //!   the socket's own; [`Client::check_plain_from`] and
@@ -956,28 +956,34 @@ async fn reconnect(shared: &Arc<Shared>) -> Result<Session, ConnectError> {
 }
 
 /// A new connection and its hello, of [`VERSION`]; with an agent that
-/// refuses it as `unsupportedVersion`, one more of [`OLDEST_VERSION`],
-/// logged once per client (decision mimid-1wgh.382). Each attempt is
-/// bounded by [`OPEN_TIMEOUT`], so an agent that accepts and says
-/// nothing fails the attempt instead of holding it for ever (bead
+/// refuses one as `unsupportedVersion`, each older version in turn down
+/// to [`OLDEST_VERSION`] (decision mimid-1wgh.382). Reaching version 1
+/// is logged once per client, since it has no `CredentialActive`. Each
+/// attempt is bounded by [`OPEN_TIMEOUT`], so an agent that accepts and
+/// says nothing fails the attempt instead of holding it for ever (bead
 /// mimid-hehk.189).
 async fn open(
     config: &Config,
     generation: u64,
     told_old: &AtomicBool,
 ) -> Result<(Link, AgentHello, Pushed), ConnectError> {
-    match open_within(config, generation, VERSION).await {
-        Err(ConnectError::Refused { code, .. }) if code == "unsupportedVersion" => {
-            if !told_old.swap(true, Ordering::SeqCst) {
-                tracing::warn!(
-                    name: "frontend_client_old_agent",
-                    version = OLDEST_VERSION,
-                    "the agent speaks an older version of the front-end protocol: it cannot be asked whether a credential is still active, so a credential revoked while this front end was not connected is not noticed"
-                );
+    let mut version = VERSION;
+    loop {
+        match open_within(config, generation, version).await {
+            Err(ConnectError::Refused { code, .. })
+                if code == "unsupportedVersion" && version > OLDEST_VERSION =>
+            {
+                version -= 1;
+                if version < 2 && !told_old.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(
+                        name: "frontend_client_old_agent",
+                        version,
+                        "the agent speaks an older version of the front-end protocol: it cannot be asked whether a credential is still active, so a credential revoked while this front end was not connected is not noticed"
+                    );
+                }
             }
-            open_within(config, generation, OLDEST_VERSION).await
+            other => return other,
         }
-        other => other,
     }
 }
 

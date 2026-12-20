@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * libmimidfe: a client of the mimid front-end protocol, version 1, in
- * C99; its decoders read version 2 as well (decision mimid-1wgh.382) (docs/design/agent-frontend-protocol.md §4; decision
+ * C99; its decoders read versions 2 and 3 as well (decisions mimid-1wgh.382, mimid-1wgh.369) (docs/design/agent-frontend-protocol.md §4; decision
  * mimid-1wgh.271).
  *
  * A front end opens a connection to the agent, says FrontEndHello with

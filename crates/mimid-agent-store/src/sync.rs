@@ -303,6 +303,7 @@ impl RoomRoles {
         room.participants = self.participants(participants);
         room.role_names = self.names();
         room.role_capabilities = self.capabilities();
+        room.clear_pending_direct_peer_if_joined();
     }
 
     /// The role capabilities by role index (decision mimid-1wgh.203).
@@ -1118,6 +1119,7 @@ impl Store {
             discoverable: agent.is_discoverable(uri).unwrap_or(false),
             open_join: agent.is_open_join(uri).unwrap_or(false),
             access_set: None,
+            pending_direct_peer: None,
             ext: BTreeMap::new(),
         });
         changes.push(Change::RoomAdded(key.clone()));

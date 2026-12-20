@@ -347,6 +347,7 @@ fn state(user_uri: &str, uri: &str, next_seq: u64) -> State {
         role_capabilities: BTreeMap::new(),
         message_expiry_seconds: None,
         direct: false,
+        pending_direct_peer: None,
         parent: None,
         call: false,
         discoverable: false,

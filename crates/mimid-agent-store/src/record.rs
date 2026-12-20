@@ -164,6 +164,14 @@ pub struct Room {
     /// [`Room::direct_peer`] says whom it is with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
+    /// For a one-to-one room whose first invite is waiting for the
+    /// other user's consent, that user (decision mimid-1wgh.369). Kept
+    /// so [`crate::Store::open_direct`] finds the same room after a
+    /// restart instead of making a second one; cleared as soon as the
+    /// user is in the participant list, and never reported as the
+    /// peer once they have been removed or banned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_direct_peer: Option<String>,
     /// The URI of this room's parent room, if it is a parent-dependent
     /// room (room-policy-04 §5 `parent_room`; `Agent::parent_room`), read
     /// from the room's policy when the record is made. A call made by
@@ -204,16 +212,37 @@ pub struct Room {
 impl Room {
     /// The other user of a one-to-one room: for a [`Room::direct`] room
     /// whose participants, the banned left out, are `user` and one other,
-    /// that other's URI. `None` for any other room, and for a direct one
-    /// whose other participant has not been added (or is banned).
+    /// that other's URI. While the other has not joined yet, the
+    /// [`Room::pending_direct_peer`] their invite is waiting for. `None`
+    /// for any other room, for a direct one whose other participant has
+    /// not been added without a pending invite, and for one whose other
+    /// participant has since been removed or banned.
     #[must_use]
     pub fn direct_peer(&self, user: &str) -> Option<&str> {
         if !self.direct {
             return None;
         }
         match self.others(user)[..] {
-            [other] => Some(other),
-            _ => None,
+            [other] => return Some(other),
+            [] => {}
+            _ => return None,
+        }
+        // A banned participant is left out of `others`; a participant
+        // who has been here is not the pending invite's, even after
+        // being removed.
+        if self.participants.iter().any(|p| p.user != user) {
+            return None;
+        }
+        self.pending_direct_peer.as_deref()
+    }
+
+    /// Clears [`Room::pending_direct_peer`] once that user is in the
+    /// participant list (decision mimid-1wgh.369).
+    pub fn clear_pending_direct_peer_if_joined(&mut self) {
+        if let Some(peer) = &self.pending_direct_peer
+            && self.participants.iter().any(|p| &p.user == peer)
+        {
+            self.pending_direct_peer = None;
         }
     }
 
@@ -1682,6 +1711,50 @@ mod tests {
 
     fn participant<'a>(room: &'a Room, user: &str) -> &'a Participant {
         room.participants.iter().find(|p| p.user == user).unwrap()
+    }
+    /// A direct room remembers the peer its first invite waits for,
+    /// but only until that peer has joined: a later removal or ban is
+    /// not reported as the pending peer (decision mimid-1wgh.369).
+    #[test]
+    fn a_pending_direct_peer_is_only_reported_until_they_join() {
+        let alice = "mimi://a.example/u/alice";
+        let bob = "mimi://a.example/u/bob";
+        let mut room: Room = serde_json::from_value(serde_json::json!({
+            "key": "D",
+            "uri": "mimi://a.example/r/direct",
+            "status": "active",
+            "direct": true,
+            "participants": [{"user": alice, "role": 2}],
+            "pendingDirectPeer": bob,
+        }))
+        .unwrap();
+        assert_eq!(room.direct_peer(alice), Some(bob));
+
+        room.participants.push(Participant {
+            user: bob.to_owned(),
+            role: Some(2),
+        });
+        room.clear_pending_direct_peer_if_joined();
+        assert_eq!(room.pending_direct_peer, None);
+        assert_eq!(room.direct_peer(alice), Some(bob));
+
+        room.participants.retain(|p| p.user != bob);
+        assert_eq!(room.direct_peer(alice), None);
+
+        let banned: Room = serde_json::from_value(serde_json::json!({
+            "key": "D",
+            "uri": "mimi://a.example/r/direct",
+            "status": "active",
+            "direct": true,
+            "participants": [
+                {"user": alice, "role": 2},
+                {"user": bob, "role": 1},
+            ],
+            "roleNames": {"1": "banned", "2": "member"},
+            "pendingDirectPeer": bob,
+        }))
+        .unwrap();
+        assert_eq!(banned.direct_peer(alice), None);
     }
 
     /// Oracle: room-policy-04 §8.1.2, §8.1.3 and §8.3 by hand (bug

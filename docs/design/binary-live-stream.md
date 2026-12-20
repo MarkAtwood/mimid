@@ -2014,6 +2014,22 @@ A `"grant"` allows the request; a `"revoke"` refuses it with
 §5.2 describes. With no matching decision, the provider applies its own
 policy.
 
+The agent asks before it invites (decision mimid-1wgh.369). For each
+invite it reads the requester-side records for the invitee. A room
+grant, or an any-room grant with no room revoke, needs no request; a
+room revoke stops the invite with `noConsentForThisRoom`, and an
+any-room revoke with no room grant stops it with `noConsent`, without a
+KeyMaterial/fetch. Otherwise it ensures a request at the invite's room
+scope: an already pending request is left alone, and an `alreadyExists`
+is refreshed rather than duplicated. A request-delivery failure does
+not stop the invite. KeyMaterial is then asked once. If it refuses for
+consent and the request is pending, the agent returns
+`ConsentRequested` without consuming a KeyPackage; an explicit revoke
+returns the `NoKeyMaterial` code and sends nothing. The answer is
+pull-only: incoming requests, grants and refusals are read with
+`ListConsent` (the agent's `consents`), and a consent-requested invite
+is retried by the user, not replayed automatically.
+
 ## 12. Attachments
 
 MIMI content refers to an attachment by URL (an ExternalPart,

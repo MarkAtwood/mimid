@@ -359,12 +359,13 @@ child processes:
 - A refused value is kept to 128 octets in `mfe_decode_error`
   (`MFE_ERROR_VALUE_MAX`).
 - `mfe_conn_hello` says version 1, and the connection speaks it with
-  an agent of version 1 or 2. `CredentialActive`, version 2's request
+  an agent of version 1, 2 or 3. `CredentialActive`, version 2's request
   (decision mimid-1wgh.382), can be built and is read by the decoder,
   but an agent refuses it on such a connection as `badMessage` and
   closes it: a C front end that keeps something per credential across
   connections has no way here to learn of a revocation made while it
-  was away.
+  was away. A version 3 agent likewise refuses to send this v1
+  connection a `consentRequested` outcome (decision mimid-1wgh.369).
 - One `mfe_conn` belongs to one thread.
 - No request has a typed builder beyond `Load`, `Subscribe` and `Ping`:
   the others are maps built with `mfe_put_*`, whose members the CDDL of

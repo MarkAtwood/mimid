@@ -1100,8 +1100,12 @@ async fn invites_and_consent_from_irc() {
     b.send("JOIN &invite-999").await;
     b.until_command("403").await;
 
-    // allow, by user@domain (§7.15): the next invite is joined without
-    // asking. The domain's case does not matter; the user part's is kept.
+    // The first allow answers the first invite's room request. A second
+    // one, with nothing outstanding, is the any-room grant this test
+    // means: the next invite is joined without asking. The domain's case
+    // does not matter; the user part's is kept.
+    b.send("PRIVMSG *mimid :allow alice@A.Example").await;
+    b.until_command("NOTICE").await;
     b.send("PRIVMSG *mimid :allow alice@A.Example").await;
     let allowed = b.until_command("NOTICE").await;
     assert_eq!(allowed.source, format!("*mimid!mimid@{SERVER}"));

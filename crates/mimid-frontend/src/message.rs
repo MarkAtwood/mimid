@@ -1,4 +1,4 @@
-//! The messages of versions 1 and 2 (docs/design/agent-frontend-protocol.md
+//! The messages of versions 1, 2 and 3 (docs/design/agent-frontend-protocol.md
 //! §4.3, whose CDDL each type mirrors). INVENTED, NOT FROM SPEC (decisions
 //! mimid-1wgh.261 to mimid-1wgh.272, mimid-1wgh.382).
 

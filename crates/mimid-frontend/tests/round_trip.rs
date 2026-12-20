@@ -4,8 +4,9 @@
 
 use mimid_frontend::cbor::Value;
 use mimid_frontend::result::{
-    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryEntry,
-    HistoryPage, Link, Outcome, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
+    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, ConsentRequest, Credential,
+    HistoryEntry, HistoryPage, Link, Outcome, RecordCounts, ScramChallenge, ScramFinal,
+    ServiceReply,
 };
 use mimid_frontend::{
     AgentHello, AgentMessage, Answer, BodyType, Change, Changed, CredentialRevoked, Direction,
@@ -537,5 +538,20 @@ fn every_result_round_trips() {
         changed: Some(false),
         value: Some(Payload::new(Value::Array(vec![Value::Null])).unwrap()),
         extra: Vec::new(),
+    });
+    round(ActionResult {
+        outcome: Some(Outcome::ConsentRequested),
+        value: Some(
+            Payload::new(
+                ConsentRequest {
+                    user: s("mimi://a/u/b"),
+                    room: s("mimi://a/r/one"),
+                    already_pending: false,
+                }
+                .to_value(),
+            )
+            .unwrap(),
+        ),
+        ..ActionResult::default()
     });
 }

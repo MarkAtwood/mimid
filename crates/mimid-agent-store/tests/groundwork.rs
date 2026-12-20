@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use mimi_content::{MessageId, Part};
 use mimid_agent_core::{Agent, AgentConfig, Event, HostOptions, ReceivedMessage};
-use mimid_agent_store::action::{SendOptions, Topic};
+use mimid_agent_store::action::{MemberChanges, Outcome, RoomAccess, SendOptions, Topic};
 use mimid_agent_store::content::{BodyType, MARKDOWN_CONTENT_TYPE, MAX_RECEIVED_TEXT_LEN};
 use mimid_agent_store::record::{NoticeKind, Octets, Reply, Sender};
 use mimid_agent_store::{InvitePolicy, Store};
@@ -3490,4 +3490,245 @@ async fn an_external_media_reaction_uses_the_attachment_fetch_path() {
         .unwrap();
     assert_eq!(stored, bytes);
     assert!(state.messages[&target.key].reactions.is_empty());
+}
+
+/// A batch of invites whose targets have not consented continues through
+/// every independent invite and reports each pending request (decision
+/// mimid-1wgh.369), rather than stopping at the first.
+#[tokio::test]
+async fn consent_requests_continue_a_batch_and_keep_every_pending_invitee() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    for user in [BOB, CAROL] {
+        server
+            .store
+            .set_consent_mode(user, mimid_server::store::ConsentMode::Explicit)
+            .await
+            .unwrap();
+    }
+    let mut bob = agent(&server, BOB, dir.path()).await;
+    let mut carol = agent(&server, CAROL, dir.path()).await;
+    bob.publish_key_packages(2).await.unwrap();
+    carol.publish_key_packages(2).await.unwrap();
+    let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
+    alice.open_database().await.unwrap();
+    let room = alice
+        .create_room(alice.new_key(), "planning", &[])
+        .await
+        .unwrap();
+
+    let mut changes = MemberChanges::new();
+    changes.invite = vec![BOB.to_owned(), CAROL.to_owned()];
+    let outcome = alice.change_members(&room.key, &changes).await.unwrap();
+    let Outcome::ConsentRequestedBatch { pending } = &outcome else {
+        panic!("not a batch of consent requests: {outcome:?}");
+    };
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    assert_eq!(pending[0].user, BOB);
+    assert_eq!(pending[0].room, room.uri);
+    assert!(!pending[0].already_pending);
+    assert_eq!(pending[1].user, CAROL);
+    assert_eq!(pending[1].room, room.uri);
+    assert!(!pending[1].already_pending);
+
+    for (user, records) in [
+        (BOB, bob.consents().await.unwrap()),
+        (CAROL, carol.consents().await.unwrap()),
+    ] {
+        assert!(records.iter().any(|record| {
+            record.requester == ALICE
+                && record.target == user
+                && record.room.as_deref() == Some(&room.uri)
+                && record.requested
+        }));
+    }
+}
+
+/// The outcome precedence is queued, then consent requested, then
+/// accepted (decision mimid-1wgh.369).
+#[test]
+fn consent_requested_sits_between_queued_and_accepted() {
+    let pending = || Outcome::ConsentRequested {
+        user: BOB.to_owned(),
+        room: "mimi://a.example/r/x".to_owned(),
+        already_pending: false,
+    };
+    assert_eq!(pending().and(Outcome::Accepted), pending());
+    assert_eq!(Outcome::Accepted.and(pending()), pending());
+    assert_eq!(pending().and(Outcome::Queued), Outcome::Queued);
+    assert_eq!(Outcome::Queued.and(pending()), Outcome::Queued);
+    let both = pending().and(pending());
+    assert!(matches!(both, Outcome::ConsentRequestedBatch { ref pending } if pending.len() == 2));
+    assert_eq!(both.and(Outcome::Queued), Outcome::Queued);
+}
+
+/// Creating a room or opening a one-to-one room with an unconsented
+/// invite keeps the room and reports the pending request beside it
+/// (decision mimid-1wgh.369).
+#[tokio::test]
+async fn create_and_direct_return_the_room_and_pending_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    server
+        .store
+        .set_consent_mode(BOB, mimid_server::store::ConsentMode::Explicit)
+        .await
+        .unwrap();
+    let mut bob = agent(&server, BOB, dir.path()).await;
+    bob.publish_key_packages(2).await.unwrap();
+    let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
+    alice.open_database().await.unwrap();
+
+    let (room, outcome) = alice
+        .create_room_with_outcome(
+            alice.new_key(),
+            "planning",
+            RoomAccess::default(),
+            &[BOB.to_owned()],
+        )
+        .await
+        .unwrap();
+    assert!(!room.uri.is_empty());
+    assert!(matches!(
+        outcome,
+        Outcome::ConsentRequested { ref user, room: ref asked, already_pending: false }
+            if user == BOB && asked == &room.uri
+    ));
+
+    let (direct, made, outcome) = alice
+        .open_direct_with_outcome(alice.new_key(), BOB)
+        .await
+        .unwrap();
+    assert!(made);
+    assert!(direct.direct);
+    assert!(matches!(
+        outcome,
+        Outcome::ConsentRequested { ref user, room: ref asked, already_pending: false }
+            if user == BOB && asked == &direct.uri
+    ));
+}
+
+/// A direct room made while the invite waits for consent is found
+/// again, not made twice, including after a restart; the peer's grant
+/// lets the retry add them under the same room key (decision
+/// mimid-1wgh.369).
+#[tokio::test]
+async fn a_consent_pending_direct_room_is_found_and_retried_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    server
+        .store
+        .set_consent_mode(BOB, mimid_server::store::ConsentMode::Explicit)
+        .await
+        .unwrap();
+    let mut bob = agent(&server, BOB, dir.path()).await;
+    bob.publish_key_packages(2).await.unwrap();
+    let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
+    alice.open_database().await.unwrap();
+
+    let (room, made, outcome) = alice
+        .open_direct_with_outcome(alice.new_key(), BOB)
+        .await
+        .unwrap();
+    assert!(made);
+    assert!(matches!(
+        outcome,
+        Outcome::ConsentRequested {
+            already_pending: false,
+            ..
+        }
+    ));
+    assert_eq!(room.pending_direct_peer.as_deref(), Some(BOB));
+    alice.save().await.unwrap();
+
+    let (again, made, outcome) = alice
+        .open_direct_with_outcome(alice.new_key(), BOB)
+        .await
+        .unwrap();
+    assert!(!made);
+    assert_eq!(again.key, room.key);
+    assert!(matches!(
+        outcome,
+        Outcome::ConsentRequested {
+            already_pending: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        alice
+            .state()
+            .rooms
+            .values()
+            .filter(|room| room.direct)
+            .count(),
+        1,
+        "the second call made no second room"
+    );
+    assert_eq!(
+        bob.consents()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                record.requester == ALICE
+                    && record.target == BOB
+                    && record.room.as_deref() == Some(&room.uri)
+            })
+            .count(),
+        1,
+        "the retry made no second request"
+    );
+    alice.save().await.unwrap();
+    drop(alice);
+
+    // A new store over the same state directory finds the pending room.
+    let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
+    alice.open_database().await.unwrap();
+    assert_eq!(
+        alice
+            .state()
+            .rooms
+            .get(&room.key)
+            .and_then(|room| room.pending_direct_peer.as_deref()),
+        Some(BOB),
+        "the pending peer survives the restart"
+    );
+    bob.allow_in_room(ALICE, &room.uri).await.unwrap();
+
+    let (retried, made, outcome) = alice
+        .open_direct_with_outcome(alice.new_key(), BOB)
+        .await
+        .unwrap();
+    assert!(!made);
+    assert_eq!(retried.key, room.key);
+    assert_eq!(outcome, Outcome::Accepted);
+    assert_eq!(retried.pending_direct_peer, None);
+    assert_eq!(
+        alice
+            .state()
+            .rooms
+            .get(&room.key)
+            .and_then(|room| room.pending_direct_peer.as_deref()),
+        None,
+        "the peer's arrival clears the pending peer"
+    );
+
+    // Before the sync has refreshed anything else, the accepted invite
+    // still finds this room, not a second one.
+    let (again, made, outcome) = alice
+        .open_direct_with_outcome(alice.new_key(), BOB)
+        .await
+        .unwrap();
+    assert!(!made);
+    assert_eq!(again.key, room.key);
+    assert_eq!(outcome, Outcome::Accepted);
+    assert_eq!(
+        alice
+            .state()
+            .rooms
+            .values()
+            .filter(|room| room.direct)
+            .count(),
+        1
+    );
 }

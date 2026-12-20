@@ -1419,7 +1419,15 @@ async fn changes_read_back_late(
             .expect("a queued retraction is not an error")
             .1,
     ];
-    assert_eq!(queued, [Outcome::Queued; 4]);
+    assert_eq!(
+        queued,
+        [
+            Outcome::Queued,
+            Outcome::Queued,
+            Outcome::Queued,
+            Outcome::Queued
+        ]
+    );
     drop(held);
     (keys, liked_before)
 }

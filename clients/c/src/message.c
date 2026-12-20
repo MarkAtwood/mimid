@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * The messages of versions 1 and 2 (docs/design/agent-frontend-protocol.md
+ * The messages of versions 1, 2 and 3 (docs/design/agent-frontend-protocol.md
  * §4.3; decision mimid-1wgh.382): decoding both ends' messages as crates/mimid-frontend/src/
  * message.rs does, member by member in its order, so that a frame is
  * refused for the same reason; building requests; and keys.

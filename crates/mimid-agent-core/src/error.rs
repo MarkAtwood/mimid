@@ -228,6 +228,10 @@ pub enum AgentError {
         user: String,
         /// The `userStatus`, or why the answer had no KeyPackage.
         code: String,
+        /// The automatic consent request's delivery failure, when there
+        /// was one (decision mimid-1wgh.369). KeyMaterial was still
+        /// asked, so the invite can succeed despite it.
+        request_error: Option<Box<AgentError>>,
     },
     /// The caller asked for something that cannot be done.
     #[error("{0}")]

@@ -790,6 +790,10 @@ async fn deny_answers_a_room_request_over_an_older_any_room_grant() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let (bob, mut alice, _own, room) =
         bob_and_alice_with_a_pending_invite(&server, dir.path()).await;
+    // Alice's automatic first-invite request is outstanding. Clear it,
+    // then make the older any-room grant this test needs, then ask at
+    // the room's scope again.
+    bob.deny_in_room(ALICE, &room).await.unwrap();
     bob.allow(ALICE).await.unwrap();
     alice.request_consent_in_room(BOB, &room).await.unwrap();
     bob.provider().barrier().await.unwrap();

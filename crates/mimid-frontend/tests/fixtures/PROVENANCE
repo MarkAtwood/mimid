@@ -65,12 +65,24 @@
 #   front-end-hello-v2.hex        front-end-hello.hex with v 2;
 #   agent-hello-v2.hex            agent-hello.hex with v 2.
 #
-# Five files are frames a receiver must refuse, each good CBOR:
+# Version 3 and its consent requests (bead mimid-ln78.5, added
+# 2026-12-20, hand-encoded the same way; decision mimid-1wgh.369):
+#   agent-hello-v3.hex                   agent-hello.hex with v 3;
+#   front-end-hello-v3.hex               front-end-hello.hex with v 3;
+#   front-end-hello-v4.hex               a hello of a version no reader
+#                                        speaks;
+#   answer-action-consent-requested.hex  an ActionResult whose outcome
+#                                        is consentRequested, its value
+#                                        {user, room, alreadyPending};
+#   answer-action-consent-batch.hex      the same with a pendingConsents
+#                                        array for two invitees.
+#
+# Six files are frames a receiver must refuse, each good CBOR:
 #   records-ext.hex               a record image with its "ext" member;
 #   noncanonical-ping.hex         map keys out of the core deterministic
 #                                 order;
 #   unknown-type.hex              a "t" no message of version 1 has;
-#   front-end-hello-v3.hex        a hello of a version no reader speaks;
+#   front-end-hello-v4.hex        a hello of a version no reader speaks;
 #   error-capability-refused.hex  a capability with a code other than
 #                                 notAllowed.
 #
@@ -80,7 +92,10 @@
 #
 # SHA-256:
 #   6683458cbbba6f7c702d360893a0da07d79db92a41dbee37537efd61a8e38074  agent-hello-v2.hex
+#   eec9b8a1bdfba79d402fed2fffdf33434d7c97cdca8a3661c709bf7072036e48  agent-hello-v3.hex
 #   fcd7834bf2af4e6954c0391ddd21bf6590b6d383bb14bf27e900c035a72e1cf1  agent-hello.hex
+#   096ceeb47d3c57236f388585bdbaa5a0944b9bddf54b4c75e55dd23d7fd7f856  answer-action-consent-batch.hex
+#   eb545ac0934bb2a5685c02303df4b4ebeaaa934940ccb8351a08c63cd0d73555  answer-action-consent-requested.hex
 #   0478856747e5275cf0c9773bde868af5924388c1821fa47584b5c32d112415f8  answer-action-queued.hex
 #   e24f298b6b86cdfe73228b84465d2e6c4625cb679de1d984e62c946067cfa379  answer-credential-active.hex
 #   2f2f130a45055da0607f209f8ba2bd5974bae94e48959726a37e8d13778e0f55  answer-history-stub.hex
@@ -103,7 +118,8 @@
 #   0cbe8295a0effa6f6d5e486079f1c6eef0a4ad4fa15971c36e946ffee1754491  error-refused-hub.hex
 #   e74533e32000f0baf5584c4f8cf9cc3521358a054235f133a21c54bec559e558  forget-catalogue-room.hex
 #   c1ce23bf046e1b8ace4ec9718257ac20832e7e892f6f9afb5144e93cccd409d1  front-end-hello-v2.hex
-#   4a04676de6ac88ca98d9380ad100d753516745bd5048a0f0a7fddc089de977c3  front-end-hello-v3.hex
+#   84e085c088a13336ad6e72e6873a79d606af86f1b18f1afeb3fac47543113274  front-end-hello-v3.hex
+#   e1754ae982e44a9ca9a071ea5d5230421d20f2bd64722efe0ff3ab3be4df1149  front-end-hello-v4.hex
 #   452e65a309ca3c9d0b55e171a20deaa2d3f61c100005690295e8d5ae536a2189  front-end-hello.hex
 #   663cf5c04071e13acafe634ae89f6eca603484dde5ec4566b08b885857577e9b  history.hex
 #   5918f89338cb0575f912172bb62b2d1c014772ee357da9b4e7a6e9132d0d1b26  join-catalogue-room.hex
@@ -126,4 +142,4 @@
 #   03df2891be428696d74208e4342ad2cd70411aff3bbfb3bd4701710e4c8cc17e  too-old.hex
 #   816429793f29a7af90c4053c6cfce15fc66ee3ebcd29d35a19e1a68156c286c5  unknown-type.hex
 #   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
-#   03ec95d1a55a152ba1a1328425a3a33a9741e2063fa0451fd4494f691e732b9d  oracle/cbor2_check.out
+#   8821ebc63c80ad0057bf68dad34717108b62517dd628e53d39d02f32295bff7b  oracle/cbor2_check.out

@@ -953,6 +953,7 @@ async fn the_self_room_appears_in_no_frame() {
             role_capabilities: Default::default(),
             message_expiry_seconds: None,
             direct: false,
+            pending_direct_peer: None,
             parent: None,
             call: false,
             discoverable: false,
@@ -1098,7 +1099,7 @@ async fn credential_active(fe: &mut Fe, id: i64) -> bool {
 /// revocation is pushed though the connection never logged in with it.
 /// A hello of version 1 is answered at version 1, and there
 /// `CredentialActive` is no message of the version: `badMessage`, and
-/// the connection closes. A hello of version 3 is `unsupportedVersion`.
+/// the connection closes. A hello of version 4 is `unsupportedVersion`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credential_active_answers_on_version_2_and_is_no_message_of_version_1() {
     let dir = tempfile::tempdir().unwrap();
@@ -1118,7 +1119,10 @@ async fn credential_active_answers_on_version_2_and_is_no_message_of_version_1()
         .expect("the agent token")
         .id;
 
-    let (mut fe, hello) = Fe::hello(&path, front_password.shown(), "two").await;
+    let (mut fe, answer) = Fe::hello_at(&path, front_password.shown().as_bytes(), "two", 2).await;
+    let AgentMessage::Hello(hello) = answer else {
+        panic!("hello refused: {answer:?}");
+    };
     assert_eq!(hello.v, 2);
     assert!(credential_active(&mut fe, phone.id.0).await);
     assert!(credential_active(&mut fe, operator.0).await);
@@ -1153,9 +1157,126 @@ async fn credential_active_answers_on_version_2_and_is_no_message_of_version_1()
     old.closed().await;
 
     let (mut newer, answer) =
-        Fe::hello_at(&path, front_password.shown().as_bytes(), "three", 3).await;
+        Fe::hello_at(&path, front_password.shown().as_bytes(), "four", 4).await;
     assert_eq!(error_code(&answer), ErrorCode::UnsupportedVersion);
     newer.closed().await;
+    alice.stop().await;
+}
+
+/// `consentRequested` is a member of version 3's closed `outcome` set
+/// (decision mimid-1wgh.369): a version 2 connection is refused with an
+/// existing error rather than sent it, and a version 3 connection reads
+/// it, for a room made by the action and for a direct room retried while
+/// its invite waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_request_outcome_is_delivered_only_to_version_3() {
+    use mimid_frontend::result::{ConsentRequest, Outcome as WireOutcome};
+    use mimid_server::store::ConsentMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    server
+        .store
+        .set_consent_mode(BOB, ConsentMode::Explicit)
+        .await
+        .unwrap();
+    let _bob = key_package_user(&server, BOB, dir.path()).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+
+    // A version 2 connection cannot be sent `consentRequested`.
+    let (mut v2, answer) = Fe::hello_at(&path, alice.token().as_bytes(), "two", 2).await;
+    match answer {
+        AgentMessage::Hello(hello) => assert_eq!(hello.v, 2),
+        other => panic!("hello refused: {other:?}"),
+    }
+    let id = v2
+        .request(Op::CreateRoom {
+            key: alice.store.new_key(),
+            name: "waiting".to_owned(),
+            invite: vec![BOB.to_owned()],
+            discoverable: None,
+            open_join: None,
+        })
+        .await;
+    match v2.answer(id).await {
+        AgentMessage::Error(error) => {
+            assert_eq!(error.id, Some(id));
+            assert_eq!(error.code, ErrorCode::NotAllowed);
+        }
+        other => panic!("a v2 connection was sent the v3 outcome: {other:?}"),
+    }
+
+    // Version 3 gets it, with the pending request and the made room.
+    let (mut v3, _) = Fe::hello(&path, &alice.token(), "three").await;
+    let made = v3
+        .act(Op::CreateRoom {
+            key: alice.store.new_key(),
+            name: "waiting too".to_owned(),
+            invite: vec![BOB.to_owned()],
+            discoverable: None,
+            open_join: None,
+        })
+        .await;
+    assert_eq!(made.outcome, Some(WireOutcome::ConsentRequested));
+    assert!(made.record.is_some(), "the room made is returned");
+    let request = ConsentRequest::from_value(made.value.expect("a pending request").value())
+        .expect("a consent request value");
+    assert_eq!(request.user, BOB);
+    assert!(!request.already_pending);
+
+    // The same for a direct room, and a retry of it is still pending,
+    // with `made` false and the same room.
+    let direct = v3
+        .act(Op::OpenDirect {
+            key: alice.store.new_key(),
+            user: BOB.to_owned(),
+        })
+        .await;
+    assert_eq!(direct.outcome, Some(WireOutcome::ConsentRequested));
+    assert_eq!(direct.changed, Some(true));
+    let direct_room = direct.record.clone().expect("the direct room");
+    let direct_key = direct
+        .value
+        .as_ref()
+        .and_then(|value| match value.value() {
+            Value::Map(entries) => entries.iter().find_map(|(key, value)| match (key, value) {
+                (Value::Text(key), Value::Text(room)) if key == "room" => Some(room.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the direct room's URI");
+    let again = v3
+        .act(Op::OpenDirect {
+            key: alice.store.new_key(),
+            user: BOB.to_owned(),
+        })
+        .await;
+    assert_eq!(again.outcome, Some(WireOutcome::ConsentRequested));
+    assert_eq!(again.changed, Some(false), "no second room");
+    assert_eq!(again.record, Some(direct_room));
+    let pending = ConsentRequest::from_value(again.value.expect("a pending request").value())
+        .expect("a consent request value");
+    assert!(pending.already_pending, "the request was not duplicated");
+    assert_eq!(pending.room, direct_key);
+
+    // The older connection is refused on that direct retry too, rather
+    // than sent the version 3 outcome.
+    let id = v2
+        .request(Op::OpenDirect {
+            key: alice.store.new_key(),
+            user: BOB.to_owned(),
+        })
+        .await;
+    match v2.answer(id).await {
+        AgentMessage::Error(error) => assert_eq!(error.code, ErrorCode::NotAllowed),
+        other => panic!("a v2 connection was sent the v3 outcome: {other:?}"),
+    }
+
+    drop(v2);
+    drop(v3);
     alice.stop().await;
 }
 

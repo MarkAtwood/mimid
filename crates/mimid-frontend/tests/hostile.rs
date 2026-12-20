@@ -470,8 +470,7 @@ fn hello_text_and_secret_limits() {
 
 #[test]
 fn a_hello_of_another_version_is_refused() {
-    // Versions 1 and 2 are read (decision mimid-1wgh.382); 0, 3 and the
-    // largest are not.
+    // Versions 1 to 3 are read; 0, 4 and the largest are not.
     for v in [OLDEST_VERSION, VERSION] {
         assert!(FrontEndMessage::decode(&hello(&[("v", Value::Uint(v))])).is_ok());
     }
@@ -495,7 +494,8 @@ fn a_hello_of_another_version_is_refused() {
     };
     assert!(AgentMessage::decode(&agent(vec![0; 16], 1)).is_ok());
     assert!(AgentMessage::decode(&agent(vec![0; 16], 2)).is_ok());
-    for v in [0, 3] {
+    assert!(AgentMessage::decode(&agent(vec![0; 16], 3)).is_ok());
+    for v in [0, VERSION + 1] {
         assert_eq!(
             agent_error(&agent(vec![0; 16], v)),
             DecodeError::UnknownVersion(v)

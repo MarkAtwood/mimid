@@ -1,6 +1,6 @@
 ; FrontEndHello = {"t": "FrontEndHello", "v": 3, "frontEnd": "irc",
 ;                  "instance": "irc-1", "credential": h'746f6b656e'}
-; A version no reader speaks yet: refused as UnknownVersion(3).
+; Version 3 (decision mimid-1wgh.369): the consent outcome's version.
 ; Keys in RFC 8949 §4.2.1 order: t, v, frontEnd, instance, credential.
 a5                                  ; map, 5 pairs
 61 74                               ; "t"

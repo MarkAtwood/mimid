@@ -159,7 +159,7 @@ async fn room_with(
     let mut look = server.look();
     look.until("the invite to go through", async || {
         match agent.invite(&room, user).await {
-            Ok(()) => Outcome::Ready(()),
+            Ok(_) => Outcome::Ready(()),
             Err(_) => Outcome::Waiting,
         }
     })

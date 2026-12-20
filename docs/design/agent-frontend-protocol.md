@@ -143,8 +143,10 @@ the hour, is `notFound` as one not kept, bead mimid-hehk.67); the PING that wait
 lock (`Ping`; decision mimid-1wgh.270); a user's password or SCRAM
 exchange, checked by the agent's credential table (`Login`,
 `ScramStart`, `ScramFinish`), with revocations pushed back
-(`CredentialRevoked`), and, from version 2, whether a credential is
-still active (`CredentialActive`; decision mimid-1wgh.382). The system
+(`CredentialRevoked`), from version 2 whether a credential is
+still active (`CredentialActive`; decision mimid-1wgh.382), and from
+version 3 an action's `consentRequested` outcome (decision
+mimid-1wgh.369). The system
 Chat comes as a `SystemChat` record with its messages, and as changes:
 `SystemChatAdded` and `SystemChatForgotten`, the latter with its
 contact and message keys. The `PeerIdentify` request and `PeerName`
@@ -303,11 +305,11 @@ message is `badMessage` (decision mimid-1wgh.334 item 6).
    agent answers `AgentHello` (version, `boot`, the user's URI) or an
    `Error` without `id` (`unsupportedVersion`, `unauthorized`, `busy`
    for an instance already connected; decision mimid-1wgh.266) and
-   closes. The versions are 1 and 2 (`OLDEST_VERSION` to `VERSION`); the
+   closes. The versions are 1 to 3 (`OLDEST_VERSION` to `VERSION`); the
    agent's `AgentHello` says the version the front end's hello said, and
-   the connection speaks it. A front end that says 2 and is answered
-   `unsupportedVersion`, by an agent of version 1, connects again saying
-   1 (decision mimid-1wgh.382).
+   the connection speaks it. A front end that says 3 and is answered
+   `unsupportedVersion` connects again saying each older version in
+   turn, down to 1 (decision mimid-1wgh.382).
 2. Every later frame from the front end is a request with an `id`,
    unique among its outstanding requests, of which it may have
    `MAX_OUTSTANDING` (16). Each is answered by an `Answer` or an
@@ -323,6 +325,9 @@ A frame that is no message of this version is answered `Error` with
 code `badMessage` (with the request's `id` if it was read) and the
 connection is dropped, since the stream may not be in step. A request
 of version 2 (`CredentialActive`) on a connection of version 1 is one.
+A `consentRequested` outcome is version 3's: on a connection of version
+1 or 2 the agent answers `notAllowed` rather than send a value outside
+the connection's closed `outcome` set.
 
 Members that the CDDL below does not name may appear in any message
 map: a reader keeps them and writes them back unchanged (mimid-live's
@@ -398,9 +403,9 @@ a daemon.
 ### 4.3 Messages
 
 ```cddl
-; Versions 1 and 2. A frame body is one map, as §4.1 and §4.2 have it.
-; Version 2 added CredentialActive and nothing else (decision
-; mimid-1wgh.382).
+; Versions 1 to 3. A frame body is one map, as §4.1 and §4.2 have it.
+; Version 2 added CredentialActive (decision mimid-1wgh.382); version 3
+; added the consentRequested action outcome (decision mimid-1wgh.369).
 front-end-message = FrontEndHello / Request
 agent-message = AgentHello / Records / Loaded / Changed / TooOld /
                 Answer / Error / CredentialRevoked
@@ -412,7 +417,7 @@ uri = tstr                         ; a user's URI
 list<T> = [0*1024 T]               ; MAX_LIST_LEN
 signal-kind = "offer" / "answer" / "candidate"
 
-version = 1 / 2                    ; OLDEST_VERSION to VERSION
+version = 1 / 2 / 3                ; OLDEST_VERSION to VERSION
 FrontEndHello = {
   t: "FrontEndHello", v: version,
   frontEnd: tstr .size (1..64),    ; "irc", "xmpp", "purple": MAX_FRONT_END_LEN
@@ -625,7 +630,8 @@ requests were added on 2026-12-05 (bead mimid-7n7n.41.12) without a new
 `v`, since no reader of the version before them was released (item 5);
 the next addition to a closed set takes one. `CredentialActive` was that
 addition, and took version 2 (decision mimid-1wgh.382; bead
-mimid-hehk.255). `Send` carries `bodyType` only when a front end sends
+mimid-hehk.255). The action outcome `consentRequested` was the next,
+and took version 3 (decision mimid-1wgh.369). `Send` carries `bodyType` only when a front end sends
 Markdown (bead mimid-1wgh.168): absent means `text/plain`, as every
 front end sent before, so an older reader ignores the unknown member
 and a plain send is byte-identical. `Send` carries no
@@ -660,10 +666,20 @@ CredentialActive = bool                           ; CredentialActive
 RecordCounts = {roomsActive: uint, roomsLeaving: uint, roomsLeft: uint,
                 messages: uint, people: uint, invitesPending: uint,
                 changeFeedAt: uint, unknown}
-ActionResult = {? outcome: "accepted" / "queued",
+PendingConsent = {user: tstr, room: tstr, alreadyPending: bool}
+ActionResult = {? outcome: "accepted" / "queued" / "consentRequested",
                 ? record: record-image, ? changed: bool, ? value: any,
                 unknown}                          ; every other StoreAction
 ```
+
+An action whose invite waits for consent has outcome
+`"consentRequested"`, and its `value` is `PendingConsent`; for a batch
+it is `{pendingConsents: [* PendingConsent]}` (decision mimid-1wgh.369).
+That outcome and its `value` are version 3's, and a connection of an
+older version is answered `notAllowed` instead.
+The room a create or direct action made is still in `record`; no
+membership changes for an existing-room invite. The user retries after
+the target answers: the agent does not replay the invite.
 
 A History page holds a message too large for one frame as its stub, a
 `HistoryStub`: a `RecordStub` whose type is `Message` (key, size, room),
@@ -687,9 +703,9 @@ credentials; it has no error of its own (decision mimid-1wgh.382).
 
 | Request | Members |
 |---|---|
-| `CreateRoom`, `StartCall` | `record` (the Room) |
-| `OpenDirect` | `record` (the Room), `changed` (a room was made) |
-| `ChangeMembers`, `SetSubject`, `Leave`, `Kick`, `SetRoomAccess` | `outcome` |
+| `CreateRoom`, `StartCall` | `record` (the Room), `outcome`, and `value` when it is `consentRequested` |
+| `OpenDirect` | `record` (the Room), `changed` (a room was made), `outcome`, and `value` when it is `consentRequested` |
+| `ChangeMembers`, `SetSubject`, `Leave`, `Kick`, `SetRoomAccess` | `outcome`, and `value` when it is `consentRequested` |
 | `LookupRoom` | `record` (the Catalogue record as the look-up left it) |
 | `JoinCatalogueRoom` | `value`: the room's URI in normal form |
 | `ForgetCatalogueRoom` | `changed` (the catalogue held the room) |
@@ -887,12 +903,15 @@ the `CredentialRevoked` frames it was pushed and from
 per credential across connections (mimid-irc's Web Push subscriptions)
 asks `credential_active` for each such credential at every connection,
 first and reconnection alike, since the agent pushes revocations only
-for credentials that connection was told of. The client says version 2
-and, refused `unsupportedVersion`, connects again saying 1, logging
-that once (`frontend_client_old_agent`); against such an agent
-`credential_active` answers `None` and a revocation made while the
-front end was away is not learned (decision mimid-1wgh.382; bead
-mimid-hehk.255).
+for credentials that connection was told of. The client says version 3
+and, refused `unsupportedVersion`, tries each older version down to 1,
+logging once when it reaches 1 (`frontend_client_old_agent`); against
+such an agent `credential_active` answers `None` and a revocation made
+while the front end was away is not learned (decision mimid-1wgh.382;
+bead mimid-hehk.255). An agent of version 2 answers it as before. An
+action answer from before version 3 carries no `outcome` for
+create/direct/call, and the client reads that as `accepted`, the only
+meaning it had then (decision mimid-1wgh.369).
 
 **Resuming.** On the agent's same run (`boot`) the client subscribes
 from where its mirror stands; on a new run, or on `TooOld`, it loads

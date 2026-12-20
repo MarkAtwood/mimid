@@ -429,6 +429,72 @@ names! {
         Accepted = "accepted",
         /// The agent keeps it in its outbox and sends it later.
         Queued = "queued",
+        /// The invite waits for the target's consent, and a room-scoped
+        /// request is pending (decision mimid-1wgh.369).
+        ConsentRequested = "consentRequested",
+    }
+}
+
+/// One pending consent request in an [`ActionResult`]'s `value`
+/// (decision mimid-1wgh.369): `{user, room, alreadyPending}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentRequest {
+    /// The invited user.
+    pub user: String,
+    /// The room the request is for.
+    pub room: String,
+    /// Whether the request was already pending before the invite.
+    pub already_pending: bool,
+}
+
+impl ConsentRequest {
+    /// Reads one from its `value` map. Unknown members are allowed, as in
+    /// every result.
+    #[must_use]
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let Value::Map(entries) = value else {
+            return None;
+        };
+        let mut user = None;
+        let mut room = None;
+        let mut already_pending = None;
+        for (key, value) in entries {
+            let Value::Text(key) = key else {
+                return None;
+            };
+            match (key.as_str(), value) {
+                ("user", Value::Text(text)) => user = Some(text.clone()),
+                ("room", Value::Text(text)) => room = Some(text.clone()),
+                ("alreadyPending", Value::Bool(value)) => already_pending = Some(*value),
+                _ => {}
+            }
+        }
+        Some(Self {
+            user: user?,
+            room: room?,
+            already_pending: already_pending?,
+        })
+    }
+
+    /// Its `value` map.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        // Core deterministic order (RFC 8949 §4.2.1): the encoded
+        // keys sort by length, then bytewise.
+        Value::Map(vec![
+            (
+                Value::Text("room".to_owned()),
+                Value::Text(self.room.clone()),
+            ),
+            (
+                Value::Text("user".to_owned()),
+                Value::Text(self.user.clone()),
+            ),
+            (
+                Value::Text("alreadyPending".to_owned()),
+                Value::Bool(self.already_pending),
+            ),
+        ])
     }
 }
 

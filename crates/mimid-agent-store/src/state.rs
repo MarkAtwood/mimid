@@ -1086,6 +1086,7 @@ mod tests {
             role_capabilities: BTreeMap::new(),
             message_expiry_seconds: None,
             direct: false,
+            pending_direct_peer: None,
             parent: None,
             call: false,
             discoverable: false,

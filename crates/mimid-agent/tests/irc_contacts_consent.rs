@@ -271,8 +271,6 @@ async fn contacts_are_local_and_block_is_not_deny() {
     assert_eq!(at_provider(&alice.store).await, alice_consents);
     let said = answer(&mut b, "MIMID contacts").await;
     assert!(said.contains("blocked here"), "{said}");
-    // alice can still fetch bob's KeyPackages: her invite adds him.
-    shared_channel(&mut a, &mut b, "#still").await;
 
     let said = answer(&mut b, &format!("MIMID contact unblock {ALICE}")).await;
     assert!(said.starts_with("unblocked"), "{said}");
@@ -300,6 +298,11 @@ async fn contacts_are_local_and_block_is_not_deny() {
     assert!(said.contains("blocked, as you blocked them"), "{said}");
     assert_eq!(contact(&bob.store, ALICE), Some((None, true)));
     assert_eq!(at_provider(&bob.store).await, consents);
+
+    // alice can still fetch bob's KeyPackages: her invite adds him. This
+    // is after the provider comparisons, because a first invite now
+    // leaves its own room-scoped request.
+    shared_channel(&mut a, &mut b, "#still").await;
 
     let said = answer(&mut b, "MIMID contact rename carol@a.example Carol").await;
     assert!(said.contains("is no contact here"), "{said}");

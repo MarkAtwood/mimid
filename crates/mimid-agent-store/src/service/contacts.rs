@@ -35,7 +35,9 @@
 //!   room; a request for one room has no command. `allow` and `deny`
 //!   take an optional room URI, so an answer can name the room the
 //!   request was for; with no room they answer each outstanding
-//!   request at its own scope.
+//!   request at its own scope. An invite whose target has not consented
+//!   makes its own room-scoped request; retry it after the target
+//!   answers, since it is not replayed automatically.
 //! - A contact's name is one line of text without control characters; a
 //!   name the user gave on another device through the self room may
 //!   differ, the last one written winning.

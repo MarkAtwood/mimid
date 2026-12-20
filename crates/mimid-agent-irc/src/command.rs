@@ -3837,6 +3837,22 @@ impl Session {
         changes.invite.push(user.clone());
         let store = self.store();
         match store.change_members(&key, &changes).await {
+            Ok(Outcome::ConsentRequested {
+                user,
+                room,
+                already_pending,
+            }) => {
+                let state = if already_pending {
+                    "is already pending"
+                } else {
+                    "was sent"
+                };
+                self.server_notice(&format!(
+                    "mimid: inviting {nick} to {channel} waits for their consent: the request                      for {room} {state}; retry after they allow it"
+                ));
+                let _ = user;
+                self.save().await;
+            }
             Ok(outcome) => {
                 self.tell_if_change_queued(&format!("your invite of {nick} to {channel}"), outcome);
                 let who = self.shared.names().identity(&user);

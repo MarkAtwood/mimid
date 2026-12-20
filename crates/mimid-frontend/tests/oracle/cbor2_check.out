@@ -1,7 +1,13 @@
 agent-hello-v2.hex: ok
   {'t': 'AgentHello', 'v': 2, 'boot': h'000102030405060708090a0b0c0d0e0f', 'user': 'mimi://a.example/u/alice'}
+agent-hello-v3.hex: ok
+  {'t': 'AgentHello', 'v': 3, 'boot': h'000102030405060708090a0b0c0d0e0f', 'user': 'mimi://a.example/u/alice'}
 agent-hello.hex: ok
   {'t': 'AgentHello', 'v': 1, 'boot': h'000102030405060708090a0b0c0d0e0f', 'user': 'mimi://a.example/u/alice'}
+answer-action-consent-batch.hex: ok
+  {'t': 'Answer', 'id': 9, 'result': {'value': {'pendingConsents': [{'room': 'mimi://a/r/one', 'user': 'mimi://a/u/b', 'alreadyPending': false}, {'room': 'mimi://a/r/two', 'user': 'mimi://a/u/c', 'alreadyPending': true}]}, 'outcome': 'consentRequested'}}
+answer-action-consent-requested.hex: ok
+  {'t': 'Answer', 'id': 8, 'result': {'value': {'room': 'mimi://a/r/one', 'user': 'mimi://a/u/b', 'alreadyPending': false}, 'outcome': 'consentRequested'}}
 answer-action-queued.hex: ok
   {'t': 'Answer', 'id': 8, 'result': {'outcome': 'queued'}}
 answer-credential-active.hex: ok
@@ -48,6 +54,8 @@ front-end-hello-v2.hex: ok
   {'t': 'FrontEndHello', 'v': 2, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
 front-end-hello-v3.hex: ok
   {'t': 'FrontEndHello', 'v': 3, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
+front-end-hello-v4.hex: ok
+  {'t': 'FrontEndHello', 'v': 4, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
 front-end-hello.hex: ok
   {'t': 'FrontEndHello', 'v': 1, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
 history.hex: ok

@@ -51,8 +51,9 @@ use mimid_agent_store::{
 };
 use mimid_frontend::cbor::{self, Value};
 use mimid_frontend::result::{
-    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryEntry,
-    HistoryPage, Link, Outcome, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
+    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, ConsentRequest, Credential,
+    HistoryEntry, HistoryPage, Link, Outcome, RecordCounts, ScramChallenge, ScramFinal,
+    ServiceReply,
 };
 use mimid_frontend::{
     AgentMessage, Answer, BLOB_CHUNK_LEN, BodyType, Change, Changed, Direction, ErrorCode,
@@ -114,8 +115,66 @@ fn action(result: ActionResult) -> Reply {
 fn outcome(outcome: StoreOutcome) -> Outcome {
     match outcome {
         StoreOutcome::Queued => Outcome::Queued,
+        StoreOutcome::ConsentRequested { .. } | StoreOutcome::ConsentRequestedBatch { .. } => {
+            Outcome::ConsentRequested
+        }
         _ => Outcome::Accepted,
     }
+}
+
+/// The `value` of a consent-request outcome: one `{user, room,
+/// alreadyPending}` map, or `pendingConsents` for a batch (decision
+/// mimid-1wgh.369).
+fn consent_value(outcome: &StoreOutcome) -> Result<Option<Payload>, Refused> {
+    let request = |user: &str, room: &str, already_pending: bool| {
+        ConsentRequest {
+            user: user.to_owned(),
+            room: room.to_owned(),
+            already_pending,
+        }
+        .to_value()
+    };
+    match outcome {
+        StoreOutcome::ConsentRequested {
+            user,
+            room,
+            already_pending,
+        } => payload(request(user, room, *already_pending)),
+        StoreOutcome::ConsentRequestedBatch { pending } => payload(map(vec![(
+            "pendingConsents",
+            Value::Array(
+                pending
+                    .iter()
+                    .map(|pending| request(&pending.user, &pending.room, pending.already_pending))
+                    .collect(),
+            ),
+        )])),
+        _ => Ok(None),
+    }
+}
+
+/// An `ActionResult` for a Store outcome, including its consent-request
+/// value (decision mimid-1wgh.369). A `consentRequested` outcome is a
+/// version 3 member of the closed `outcome` set, so a connection that
+/// negotiated an older version is refused rather than sent it.
+fn action_result(version: u64, store_outcome: StoreOutcome) -> Result<ActionResult, Refused> {
+    if version < 3
+        && matches!(
+            store_outcome,
+            StoreOutcome::ConsentRequested { .. } | StoreOutcome::ConsentRequestedBatch { .. }
+        )
+    {
+        return Err(refused(
+            ErrorCode::NotAllowed,
+            "consentRequested needs front-end protocol version 3",
+        ));
+    }
+    let value = consent_value(&store_outcome)?;
+    Ok(ActionResult {
+        outcome: Some(outcome(store_outcome)),
+        value,
+        ..ActionResult::default()
+    })
 }
 
 /// The code and text of a store action's error (decision
@@ -1598,22 +1657,23 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 discoverable: discoverable.unwrap_or(false),
                 open_join: open_join.unwrap_or(false),
             };
-            let room = store
-                .create_room_with(key, &name, access, &invite)
+            let (room, outcome) = store
+                .create_room_with_outcome(key, &name, access, &invite)
                 .await
                 .map_err(failed)?;
-            action(ActionResult {
-                record: image_of(&room, "room", &room.key),
-                ..ActionResult::default()
-            })
+            let mut result = action_result(ctx.version, outcome)?;
+            result.record = image_of(&room, "room", &room.key);
+            action(result)
         }
         Op::OpenDirect { key, user } => {
-            let (room, made) = store.open_direct(key, &user).await.map_err(failed)?;
-            action(ActionResult {
-                record: image_of(&room, "room", &room.key),
-                changed: Some(made),
-                ..ActionResult::default()
-            })
+            let (room, made, outcome) = store
+                .open_direct_with_outcome(key, &user)
+                .await
+                .map_err(failed)?;
+            let mut result = action_result(ctx.version, outcome)?;
+            result.record = image_of(&room, "room", &room.key);
+            result.changed = Some(made);
+            action(result)
         }
         Op::ChangeMembers {
             room,
@@ -1641,10 +1701,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 .change_members(&room, &changes)
                 .await
                 .map_err(failed)?;
-            action(ActionResult {
-                outcome: Some(outcome(done)),
-                ..ActionResult::default()
-            })
+            action(action_result(ctx.version, done)?)
         }
         Op::SetSubject { room, subject } => {
             let done = store.set_subject(&room, &subject).await.map_err(failed)?;
@@ -1983,14 +2040,13 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             Ok(None)
         }
         Op::StartCall { key, parent, among } => {
-            let room = store
-                .start_call(key, &parent, among.as_deref())
+            let (room, outcome) = store
+                .start_call_with_outcome(key, &parent, among.as_deref())
                 .await
                 .map_err(failed)?;
-            action(ActionResult {
-                record: image_of(&room, "room", &room.key),
-                ..ActionResult::default()
-            })
+            let mut result = action_result(ctx.version, outcome)?;
+            result.record = image_of(&room, "room", &room.key);
+            action(result)
         }
         Op::SendCallSignal { room, kind, sdp } => {
             let kind = match kind {
@@ -2148,6 +2204,74 @@ mod tests {
 
     use super::{BlobAccessError, ErrorCode, blob_access_failed};
     use mimid_agent_store::blobs::BlobError;
+
+    /// A consent-request outcome carries the pending invitee, one or a
+    /// batch, in the result's value (decision mimid-1wgh.369).
+    #[test]
+    fn consent_outcomes_carry_their_pending_invitees() {
+        use super::{StoreOutcome, action_result};
+        use mimid_agent_store::action::PendingConsent;
+        use mimid_frontend::cbor::Value;
+        use mimid_frontend::result::{ConsentRequest, Outcome};
+
+        let one = action_result(
+            mimid_frontend::VERSION,
+            StoreOutcome::ConsentRequested {
+                user: "mimi://a/u/b".to_owned(),
+                room: "mimi://a/r/one".to_owned(),
+                already_pending: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(one.outcome, Some(Outcome::ConsentRequested));
+        let value = one.value.expect("a single pending consent");
+        assert_eq!(
+            ConsentRequest::from_value(value.value()),
+            Some(ConsentRequest {
+                user: "mimi://a/u/b".to_owned(),
+                room: "mimi://a/r/one".to_owned(),
+                already_pending: false,
+            })
+        );
+
+        let batch = action_result(
+            mimid_frontend::VERSION,
+            StoreOutcome::ConsentRequestedBatch {
+                pending: vec![
+                    PendingConsent::new(
+                        "mimi://a/u/b".to_owned(),
+                        "mimi://a/r/one".to_owned(),
+                        false,
+                    ),
+                    PendingConsent::new(
+                        "mimi://a/u/c".to_owned(),
+                        "mimi://a/r/two".to_owned(),
+                        true,
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.outcome, Some(Outcome::ConsentRequested));
+        let Value::Map(entries) = batch.value.expect("a batch").into_value() else {
+            panic!("not a map");
+        };
+        let Some((_, Value::Array(pending))) = entries
+            .iter()
+            .find(|(key, _)| matches!(key, Value::Text(key) if key == "pendingConsents"))
+        else {
+            panic!("no pendingConsents: {entries:?}");
+        };
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            ConsentRequest::from_value(&pending[1]),
+            Some(ConsentRequest {
+                user: "mimi://a/u/c".to_owned(),
+                room: "mimi://a/r/two".to_owned(),
+                already_pending: true,
+            })
+        );
+    }
 
     /// A `tracing` writer into a shared buffer.
     #[derive(Clone, Default)]
