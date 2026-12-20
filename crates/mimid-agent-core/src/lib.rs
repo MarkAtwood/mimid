@@ -147,6 +147,20 @@
 //!   for it, which a provider keeping to docs/design/binary-live-stream.md
 //!   §6.1 does not send, still adds an entry to a list kept until the
 //!   receive ends, and each save writes the whole list.
+//! - An accepted invite leaves a durable reciprocal grant at the
+//!   invite's room scope (decision mimid-1wgh.369). Its obligation is
+//!   written with the invite's Commit in the outbox transaction, marked
+//!   ready on acceptance (including `merged_already` and an accepted
+//!   entry that cannot be applied), and cleared only after the
+//!   provider's Ack. A definite refusal removes it. An entry whose
+//!   bytes were handed to the provider is ambiguous, so an answer lost,
+//!   `wrongEpoch`, or its expiry keeps the obligation ready; an entry
+//!   definitely never sent drops it. A pending grant retries with
+//!   backoff until a week after it became ready, then warns and ends;
+//!   at most [`MAX_RECIPROCAL_GRANTS`] are kept and a new automatic
+//!   invitation at the cap is refused before it fetches key material
+//!   or makes a consent request. A grant already made is an ordinary
+//!   Consent record and is not revoked on leave or removal.
 //! - A device keeps at most [`MAX_PENDING_INVITES`] Welcomes for
 //!   [`Agent::join`], pending invites and Welcomes waiting for their tree
 //!   together: past it a new Welcome evicts the oldest Welcome waiting
@@ -359,6 +373,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+extern crate self as mimid_agent_core;
+
 mod agent;
 pub mod asset;
 pub mod backlog;
@@ -421,8 +438,8 @@ pub use provider::{
 pub use server_tls::ServerTls;
 pub use state::RoomStatus;
 pub use state::{
-    DATABASE_FILE, MAX_PENDING_INVITES, SCHEMA_VERSION, StoredRooms, create_database_file,
-    describe_state, mark_out_of_sync, rooms_at,
+    DATABASE_FILE, MAX_PENDING_INVITES, MAX_RECIPROCAL_GRANTS, SCHEMA_VERSION, StoredRooms,
+    create_database_file, describe_state, mark_out_of_sync, rooms_at,
 };
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]

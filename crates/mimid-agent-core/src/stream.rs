@@ -1748,7 +1748,10 @@ impl Stream {
             tokio::time::sleep_until(until).await;
             current = link.connection.lock().await;
         }
-        let connection = link.open_connection(&link.lost, true).await?;
+        // Boxed: the TLS handshake's state machine is large enough to
+        // overflow a runtime worker's stack when nested under a caller's
+        // own futures (AGENTS.md's stack note).
+        let connection = Box::pin(link.open_connection(&link.lost, true)).await?;
         *current = Arc::new(connection);
         // The new connection is not subscribed: the sync subscribes it
         // (module documentation).
@@ -1774,7 +1777,10 @@ impl Stream {
             tokio::time::sleep_until(until).await;
             current = link.connection.lock().await;
         }
-        let connection = link.open_connection(&link.lost, true).await?;
+        // Boxed: the TLS handshake's state machine is large enough to
+        // overflow a runtime worker's stack when nested under a caller's
+        // own futures (AGENTS.md's stack note).
+        let connection = Box::pin(link.open_connection(&link.lost, true)).await?;
         *current = Arc::new(connection);
         Ok(Arc::clone(&current))
     }
@@ -1817,7 +1823,11 @@ impl Stream {
                 // Never subscribed, so it wakes no sync: nothing is
                 // delivered on it, and no Changed (binary-live-stream.md
                 // Sections 4.6, 7).
-                let opened = link.open_connection(&bulk.lost, false).await;
+                // Boxed for the same reason as the stream's own
+                // connection: the TLS handshake's state machine must not
+                // sit on a runtime worker's stack under a caller's
+                // futures (AGENTS.md's stack note).
+                let opened = Box::pin(link.open_connection(&bulk.lost, false)).await;
                 let connection = match opened {
                     Ok(opened) => {
                         *lock(&bulk.reopen) = Reopen::default();

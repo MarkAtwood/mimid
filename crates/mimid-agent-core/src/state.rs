@@ -9,7 +9,9 @@
 //!   first in the key of every per-user table, and the `owner` of the
 //!   user's rows in OpenMLS's tables ([`crate::UserId::mls_owner`]);
 //! - `agent_state`: one row per user, the user and the public bookkeeping
-//!   ([`State`]) as JSON;
+//!   ([`State`]) as JSON, including the durable reciprocal-grant
+//!   obligations keyed by their invite Commits' outbox ids
+//!   ([`State::reciprocal_grants`], decision mimid-1wgh.369);
 //! - `pending_invite`: the Welcome and ratchet tree of each invite
 //!   pending ([`Invite`]), one row per invite written when it changes, so
 //!   the `agent_state` row that every message rewrites does not carry
@@ -568,6 +570,55 @@ pub(crate) enum OwnId {
     Id(String),
 }
 
+/// Where a room-scoped reciprocal grant owed for an invitation stands
+/// (decision mimid-1wgh.369). `AwaitingAcceptance` lasts until the
+/// invite's Commit is accepted; `ReadyToGrant` is the durable obligation
+/// the agent flushes to the invitee's Consent records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReciprocalGrantState {
+    AwaitingAcceptance,
+    ReadyToGrant,
+}
+
+/// One automatic room-scoped consent grant this agent owes an invitee
+/// after inviting them (decision mimid-1wgh.369), keyed in
+/// [`State::reciprocal_grants`] by the outbox id of the invite's Commit.
+/// It is written with that Commit and stays until the grant is
+/// acknowledged, so a crash or a lost answer cannot lose it. INVENTED,
+/// NOT FROM SPEC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReciprocalGrant {
+    /// The invited user, as the KeyPackage credential named them.
+    pub invitee: String,
+    /// The room the invitation was for.
+    pub room: String,
+    /// Whether the invite's Commit has been accepted (or may have been).
+    pub state: ReciprocalGrantState,
+    /// When the obligation was made, milliseconds since the Unix epoch
+    /// on this device's clock.
+    pub created_ms: u64,
+    /// When the obligation became ready to grant, milliseconds on the
+    /// same clock: the retry deadline is counted from here, not from
+    /// [`ReciprocalGrant::created_ms`], so an invite that waited a week
+    /// for acceptance gets its full retry window (decision
+    /// mimid-1wgh.369). `None` for an obligation still waiting for
+    /// acceptance, and for state written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_ms: Option<u64>,
+    /// When the next flush may try, milliseconds on the same clock; 0
+    /// means at once.
+    #[serde(default)]
+    pub retry_at: u64,
+    /// Failures in a row, for the retry backoff.
+    #[serde(default)]
+    pub failures: u32,
+    /// The last delivery failure, shown in the warning and kept so a
+    /// retry does not repeat it. `None` before the first attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// The `agent_state` row. Holds no private key: those are in OpenMLS's
 /// tables only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -766,6 +817,12 @@ pub(crate) struct State {
     /// replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_hello: Option<serde_json::Value>,
+    /// The room-scoped reciprocal grants owed to users this agent
+    /// invited, by the outbox id of each invite's Commit (decision
+    /// mimid-1wgh.369). Bounded by [`MAX_RECIPROCAL_GRANTS`]; old state
+    /// has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reciprocal_grants: BTreeMap<i64, ReciprocalGrant>,
     /// What the `pending_invite` table holds for this user as of the last
     /// [`save`] or [`read`]: each invite's number, and whether its row
     /// has a tree. [`save`] writes the rows of the invites that differ
@@ -813,6 +870,16 @@ pub(crate) type StoredInvites = BTreeMap<u64, bool>;
 /// [`mimid_live::MAX_MESSAGE_BYTES`], so this bounds the octets the
 /// invites hold.
 pub const MAX_PENDING_INVITES: usize = 32;
+
+/// The most automatic reciprocal grants a device keeps waiting or
+/// retrying, one per invite Commit in the outbox or accepted and not yet
+/// acknowledged (decision mimid-1wgh.369). Derived from
+/// [`MAX_PENDING_INVITES`]: a user owes at most one such grant per
+/// outstanding invitation, and the same bound keeps a hostile or broken
+/// provider from growing the state without limit. At the cap a new
+/// automatic invitation is refused rather than evicting an obligation.
+/// INVENTED, NOT FROM SPEC.
+pub const MAX_RECIPROCAL_GRANTS: usize = MAX_PENDING_INVITES;
 
 /// Used Welcomes remembered ([`State::consumed_welcomes`]), so a second
 /// copy is dropped. INVENTED, NOT FROM SPEC: the value.
@@ -1596,6 +1663,7 @@ impl StateDir {
             last_seen: BTreeMap::new(),
             gaps: BTreeMap::new(),
             provider_hello: None,
+            reciprocal_grants: BTreeMap::new(),
             stored_invites: Some(StoredInvites::new()),
             stored_held: Some(std::collections::BTreeSet::new()),
             stored_awaiting: Some(std::collections::BTreeSet::new()),
@@ -1779,6 +1847,12 @@ pub(crate) fn read(db: Db<'_>, user_uri: &str) -> Result<State, String> {
         return Err(format!(
             "holds the state of {}, not {user_uri}",
             state.user_uri
+        ));
+    }
+    if state.reciprocal_grants.len() > MAX_RECIPROCAL_GRANTS {
+        return Err(format!(
+            "holds {} reciprocal grants, more than {MAX_RECIPROCAL_GRANTS}",
+            state.reciprocal_grants.len()
         ));
     }
     read_invites(db, &mut state).map_err(|e| format!("cannot read the pending invites: {e}"))?;
@@ -2516,6 +2590,7 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
         "gaps": state.gaps.keys().cloned().collect::<Vec<String>>(),
         "invites": state.invites.len(),
         "awaiting_tree": state.awaiting.len(),
+        "reciprocal_grants": state.reciprocal_grants.len(),
         "key_packages": state.key_packages.len(),
         "key_package_state": state.key_package_state,
         "group_rooms": state.group_rooms.len(),

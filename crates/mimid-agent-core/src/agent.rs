@@ -56,7 +56,9 @@ use crate::outbox;
 use crate::provider::{
     Accepted, ChatList, ConsentRecord, Fetched, KeyPackageList, Provider, ProviderHandle,
 };
-use crate::state::{Held, HeldOctets, Room, RoomStatus, State, StateDir};
+use crate::state::{
+    Held, HeldOctets, ReciprocalGrant, ReciprocalGrantState, Room, RoomStatus, State, StateDir,
+};
 use crate::uri::{normalized_uri, user_uri_domain};
 use crate::write_gate;
 use crate::{AgentError, with_causes};
@@ -99,6 +101,51 @@ pub const KEY_PACKAGE_EXPIRY_MARGIN: std::time::Duration = std::time::Duration::
 /// Rooms kept in the state's `declining` list (decision mimid-1wgh.358).
 /// INVENTED, NOT FROM SPEC: the value.
 const MAX_DECLINING: usize = 64;
+
+/// How long an automatic reciprocal grant is retried after its invite
+/// was accepted (decision mimid-1wgh.369). After this, the obligation is
+/// dropped with a visible warning, and a later invite may make a new one.
+/// INVENTED, NOT FROM SPEC: a week covers a provider's outage or a
+/// user's offline weekend without leaving an obligation forever.
+const RECIPROCAL_GRANT_RETRY_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// A warning about an automatic reciprocal grant: the room and user it
+/// concerns, and what happened (decision mimid-1wgh.369).
+#[derive(Debug, Clone)]
+struct ReciprocalGrantWarning {
+    room: String,
+    invitee: String,
+    description: String,
+}
+
+/// What the invitee's consent records say about an automatic reciprocal
+/// grant at the invitation's room scope or any scope (decision
+/// mimid-1wgh.369).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReciprocalDecision {
+    /// No grant stands: create or update the exact room record.
+    Grant,
+    /// The invitee already granted what is needed; nothing to send.
+    Satisfied,
+    /// An explicit revoke stands: never overwrite it.
+    Revoked,
+}
+
+/// What one attempt to make an automatic reciprocal grant came to.
+#[derive(Debug)]
+enum ReciprocalAttempt {
+    /// The grant was already in place; the obligation is done.
+    Satisfied,
+    /// The grant was acknowledged; the obligation is done.
+    Granted,
+    /// The attempt may have had an effect but has no acknowledgement:
+    /// keep the obligation and try again later.
+    Retry(String),
+    /// The attempt is over for good: an explicit revoke, a permanent
+    /// refusal or the retry deadline.
+    Ended(String),
+}
 
 /// The keys [`crate::state::State::held`] files the messages of MLS group
 /// `group_id` under while it is not joined ([`Agent::incoming_mls`]): its
@@ -544,7 +591,14 @@ pub struct PendingInvite {
 pub enum InviteOutcome {
     /// The user's KeyPackages were fetched and the Commit adding them
     /// was sent.
-    Invited,
+    Invited {
+        /// A warning for the user when the automatic reciprocal consent
+        /// grant could not be confirmed at once (decision
+        /// mimid-1wgh.369): the invite stands, and the grant is retried
+        /// until it is acknowledged or its deadline passes. `None` when
+        /// the grant was made, was already in place, or was not needed.
+        warning: Option<String>,
+    },
     /// The target's provider refused key material for want of consent,
     /// and a room-scoped request is pending there (decision
     /// mimid-1wgh.369). The user can retry the invite after the target
@@ -558,6 +612,24 @@ pub enum InviteOutcome {
         /// rather than sent by it.
         already_pending: bool,
     },
+}
+
+impl InviteOutcome {
+    /// The successful outcome with no warning: the value
+    /// [`variant@InviteOutcome::Invited`] had when it was a unit variant, kept so
+    /// existing callers and pattern matches keep working.
+    #[allow(non_upper_case_globals)]
+    pub const Invited: Self = Self::Invited { warning: None };
+
+    /// The warning of a successful invite whose reciprocal grant is not
+    /// confirmed, if any.
+    #[must_use]
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            Self::Invited { warning } => warning.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// What the Welcome of a pending invite says ([`Agent::invite_details`]),
@@ -2875,10 +2947,10 @@ impl Agent {
                 mimi_mls::member::MemberError::Commit("injected by the test".into()),
             ))
         } else {
-            self.build_commit(room, &[], &[], &[], WHAT)
+            self.build_commit(room, &[], &[], &[], WHAT, None)
         };
         #[cfg(not(test))]
-        let built = self.build_commit(room, &[], &[], &[], WHAT);
+        let built = self.build_commit(room, &[], &[], &[], WHAT, None);
         drop(turn);
         match built {
             Ok(entry) => {
@@ -4195,6 +4267,7 @@ impl Agent {
                     queued_at,
                     retry_at: 0,
                     failures: 0,
+                    sent: false,
                 })
             })
             .await?;
@@ -4269,6 +4342,13 @@ impl Agent {
                 )))
             };
         };
+        // The request is about to leave: mark it before the send so a
+        // crash after this is ambiguous (decision mimid-1wgh.369).
+        self.transaction(|agent| {
+            outbox::mark_sent(agent.db(), entry.id)
+                .map_err(|e| agent.dir.database_error("writing the outbox", e))
+        })
+        .await?;
         let sent = self
             .provider
             .create_room(&entry.room, group_info, ratchet_tree)
@@ -4745,6 +4825,454 @@ impl Agent {
         }
     }
 
+    /// The automatic reciprocal grant `grant` owes, from the records
+    /// this account holds: whether the invitee has already granted or
+    /// revoked this user at the room's scope or at any scope (decision
+    /// mimid-1wgh.369). A room revoke wins over an any-room grant, and a
+    /// room grant over an any-room revoke, as the consent decision does.
+    fn reciprocal_decision(
+        records: &[ConsentRecord],
+        me: &str,
+        invitee: &str,
+        room: &str,
+    ) -> ReciprocalDecision {
+        let me = normalized_uri(me);
+        let invitee = normalized_uri(invitee);
+        let room = normalized_uri(room);
+        let mut exact = None;
+        let mut any_room = None;
+        for record in records {
+            if normalized_uri(&record.requester) != invitee || normalized_uri(&record.target) != me
+            {
+                continue;
+            }
+            match record.room.as_deref().map(normalized_uri) {
+                Some(record_room) if record_room == room => exact = record.decision.clone(),
+                None => any_room = record.decision.clone(),
+                _ => {}
+            }
+        }
+        if exact.as_deref() == Some("revoke") {
+            ReciprocalDecision::Revoked
+        } else if exact.as_deref() == Some("grant") {
+            ReciprocalDecision::Satisfied
+        } else if any_room.as_deref() == Some("revoke") {
+            ReciprocalDecision::Revoked
+        } else if any_room.as_deref() == Some("grant") {
+            ReciprocalDecision::Satisfied
+        } else {
+            ReciprocalDecision::Grant
+        }
+    }
+
+    /// The id of the exact room record for `invitee` and `room` in
+    /// `records`, if there is one: the record an automatic grant updates
+    /// rather than creates (decision mimid-1wgh.369).
+    fn reciprocal_record_id(
+        records: &[ConsentRecord],
+        me: &str,
+        invitee: &str,
+        room: &str,
+    ) -> Option<String> {
+        let me = normalized_uri(me);
+        let invitee = normalized_uri(invitee);
+        let room = normalized_uri(room);
+        records
+            .iter()
+            .find(|record| {
+                normalized_uri(&record.requester) == invitee
+                    && normalized_uri(&record.target) == me
+                    && record.room.as_deref().map(normalized_uri).as_deref() == Some(room.as_ref())
+            })
+            .map(|record| record.id.clone())
+    }
+
+    fn is_already_exists(error: &AgentError) -> bool {
+        matches!(error, AgentError::Method { kind, .. } if kind == "alreadyExists")
+    }
+
+    /// How an automatic grant attempt that failed for `error` ends: a
+    /// refusal ends it, anything else is retried (decision
+    /// mimid-1wgh.369).
+    fn reciprocal_refusal(grant: &ReciprocalGrant, error: AgentError) -> ReciprocalAttempt {
+        let description = format!(
+            "the reciprocal consent grant for {} in {} failed: {}",
+            grant.invitee,
+            grant.room,
+            with_causes(&error)
+        );
+        match error.request_outcome() {
+            RequestOutcome::Refused => ReciprocalAttempt::Ended(description),
+            RequestOutcome::Unknown | RequestOutcome::RetryLater => {
+                ReciprocalAttempt::Retry(description)
+            }
+        }
+    }
+
+    /// The account's consent records, for an automatic grant's decision
+    /// (decision mimid-1wgh.369). Kept as a small future of its own so
+    /// the flush's loop does not carry the whole live-stream call in its
+    /// state machine (AGENTS.md's stack note).
+    fn reciprocal_records(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ConsentRecord>, AgentError>> + Send {
+        let provider = self.provider.handle();
+        async move { provider.consents().await }
+    }
+
+    /// Creates or updates the exact-scope grant of `grant`: the
+    /// operation [`Agent::allow_in_room`] performs, called directly so
+    /// its future is small. `exact` is the existing record's id, if any.
+    async fn write_reciprocal_grant(
+        &mut self,
+        grant: &ReciprocalGrant,
+        exact: Option<String>,
+    ) -> Result<(), AgentError> {
+        let me = normalized_uri(&self.me).into_owned();
+        match exact {
+            Some(id) => self.provider.update_consent(&id, None, Some("grant")).await,
+            None => {
+                self.provider
+                    .create_consent_in_room(&grant.invitee, &me, &grant.room, Some("grant"))
+                    .await
+            }
+        }
+    }
+
+    /// Whether `grant`'s retry deadline has passed on this device's
+    /// clock. The deadline runs from when it became ready, so an invite
+    /// that waited in the outbox for acceptance keeps its full window
+    /// (decision mimid-1wgh.369).
+    fn reciprocal_deadline_passed(&self, grant: &ReciprocalGrant) -> bool {
+        let ready_at = grant.ready_ms.unwrap_or(grant.created_ms);
+        let deadline_ms =
+            u64::try_from(RECIPROCAL_GRANT_RETRY_DEADLINE.as_millis()).unwrap_or(u64::MAX);
+        self.wall_now_ms().saturating_sub(ready_at) >= deadline_ms
+    }
+
+    /// The deadline warning's text for `grant` (decision
+    /// mimid-1wgh.369).
+    fn reciprocal_deadline_detail(grant: &ReciprocalGrant) -> String {
+        let detail = grant
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "no acknowledgement was received".to_owned());
+        format!(
+            "the reciprocal consent grant for {} in {} was not confirmed \
+             within the retry deadline: {detail}",
+            grant.invitee, grant.room
+        )
+    }
+
+    /// Removes `grant`, past its retry deadline, and returns the warning
+    /// that says so (decision mimid-1wgh.369).
+    fn expire_reciprocal_grant(
+        &mut self,
+        id: i64,
+        grant: &ReciprocalGrant,
+    ) -> ReciprocalGrantWarning {
+        self.state.reciprocal_grants.remove(&id);
+        ReciprocalGrantWarning {
+            room: grant.room.clone(),
+            invitee: grant.invitee.clone(),
+            description: Self::reciprocal_deadline_detail(grant),
+        }
+    }
+
+    /// One flush of one due reciprocal grant (decision mimid-1wgh.369):
+    /// whether it changed the map, and a warning to show, if any.
+    async fn flush_reciprocal_grant_one(
+        &mut self,
+        id: i64,
+        grant: ReciprocalGrant,
+    ) -> (bool, Option<ReciprocalGrantWarning>) {
+        if self.reciprocal_deadline_passed(&grant) {
+            return (true, Some(self.expire_reciprocal_grant(id, &grant)));
+        }
+        // The same exact-scope operation as Agent::allow_in_room. It is
+        // done here rather than by calling it so the grant's network
+        // calls are not nested inside another large future: this runs
+        // under a front end's request, where the stack is the runtime's
+        // worker stack (AGENTS.md's stack note).
+        let outcome = match self.reciprocal_records().await {
+            Err(error) => ReciprocalAttempt::Retry(format!(
+                "the consent records could not be read: {}",
+                with_causes(&error)
+            )),
+            Ok(records) => {
+                if self.reciprocal_deadline_passed(&grant) {
+                    return (true, Some(self.expire_reciprocal_grant(id, &grant)));
+                }
+                let decision =
+                    Self::reciprocal_decision(&records, &self.me, &grant.invitee, &grant.room);
+                match decision {
+                    ReciprocalDecision::Satisfied => ReciprocalAttempt::Satisfied,
+                    ReciprocalDecision::Revoked => ReciprocalAttempt::Ended(format!(
+                        "{} has revoked consent for this room; no automatic grant was made",
+                        grant.invitee
+                    )),
+                    ReciprocalDecision::Grant => {
+                        let exact = Self::reciprocal_record_id(
+                            &records,
+                            &self.me,
+                            &grant.invitee,
+                            &grant.room,
+                        );
+                        if self.reciprocal_deadline_passed(&grant) {
+                            ReciprocalAttempt::Ended(Self::reciprocal_deadline_detail(&grant))
+                        } else {
+                            match self.write_reciprocal_grant(&grant, exact).await {
+                                Ok(()) => ReciprocalAttempt::Granted,
+                                Err(error) if Self::is_already_exists(&error) => {
+                                    // The create may have lost a race, or its
+                                    // answer may have been lost after the
+                                    // server wrote it. Read the scope again
+                                    // and make the same grant.
+                                    match self.reciprocal_records().await {
+                                        Err(error) => ReciprocalAttempt::Retry(format!(
+                                            "the consent record could not be read after \
+                                             alreadyExists: {}",
+                                            with_causes(&error)
+                                        )),
+                                        Ok(records) => {
+                                            if self.reciprocal_deadline_passed(&grant) {
+                                                ReciprocalAttempt::Ended(
+                                                    Self::reciprocal_deadline_detail(&grant),
+                                                )
+                                            } else {
+                                                let decision = Self::reciprocal_decision(
+                                                    &records,
+                                                    &self.me,
+                                                    &grant.invitee,
+                                                    &grant.room,
+                                                );
+                                                match decision {
+                                                    ReciprocalDecision::Satisfied => {
+                                                        ReciprocalAttempt::Satisfied
+                                                    }
+                                                    ReciprocalDecision::Revoked => {
+                                                        ReciprocalAttempt::Ended(format!(
+                                                            "{} has revoked consent for this room; \
+                                                             no automatic grant was made",
+                                                            grant.invitee
+                                                        ))
+                                                    }
+                                                    ReciprocalDecision::Grant => {
+                                                        let exact = Self::reciprocal_record_id(
+                                                            &records,
+                                                            &self.me,
+                                                            &grant.invitee,
+                                                            &grant.room,
+                                                        );
+                                                        if exact.is_none() {
+                                                            ReciprocalAttempt::Retry(
+                                                                "the consent record exists but could not \
+                                                                 be read again"
+                                                                    .to_owned(),
+                                                            )
+                                                        } else if self
+                                                            .reciprocal_deadline_passed(&grant)
+                                                        {
+                                                            ReciprocalAttempt::Ended(
+                                                                Self::reciprocal_deadline_detail(
+                                                                    &grant,
+                                                                ),
+                                                            )
+                                                        } else {
+                                                            match self
+                                                                .write_reciprocal_grant(
+                                                                    &grant, exact,
+                                                                )
+                                                                .await
+                                                            {
+                                                                Ok(()) => {
+                                                                    ReciprocalAttempt::Granted
+                                                                }
+                                                                Err(error) => {
+                                                                    Self::reciprocal_refusal(
+                                                                        &grant, error,
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(error) => Self::reciprocal_refusal(&grant, error),
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match outcome {
+            ReciprocalAttempt::Satisfied | ReciprocalAttempt::Granted => {
+                self.state.reciprocal_grants.remove(&id);
+                (true, None)
+            }
+            ReciprocalAttempt::Retry(detail) => {
+                if self.reciprocal_deadline_passed(&grant) {
+                    let mut overdue = grant.clone();
+                    overdue.last_error = Some(detail);
+                    return (true, Some(self.expire_reciprocal_grant(id, &overdue)));
+                }
+                let now = self.wall_now_ms();
+                let Some(entry) = self.state.reciprocal_grants.get_mut(&id) else {
+                    return (false, None);
+                };
+                let first = entry.last_error.is_none();
+                entry.failures = entry.failures.saturating_add(1);
+                let wait = outbox::RETRY.delay(entry.failures, None);
+                entry.retry_at =
+                    now.saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+                entry.last_error = Some(detail.clone());
+                if !first {
+                    return (true, None);
+                }
+                (
+                    true,
+                    Some(ReciprocalGrantWarning {
+                        room: grant.room.clone(),
+                        invitee: grant.invitee.clone(),
+                        description: format!(
+                            "the reciprocal consent grant for {} in {} is pending: {detail}",
+                            grant.invitee, grant.room
+                        ),
+                    }),
+                )
+            }
+            ReciprocalAttempt::Ended(detail) => {
+                self.state.reciprocal_grants.remove(&id);
+                (
+                    true,
+                    Some(ReciprocalGrantWarning {
+                        room: grant.room.clone(),
+                        invitee: grant.invitee.clone(),
+                        description: detail,
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Flushes the automatic reciprocal grants whose invite Commits have
+    /// been accepted (decision mimid-1wgh.369), outside any database
+    /// transaction. A grant is cleared only after the server's Ack, which
+    /// follows its local write; an ambiguous answer leaves it for the
+    /// next sync, which repeats the same idempotent create or update.
+    /// Returns the warnings to show.
+    async fn flush_reciprocal_grants(&mut self) -> Vec<ReciprocalGrantWarning> {
+        let ready: Vec<(i64, ReciprocalGrant)> = self
+            .state
+            .reciprocal_grants
+            .iter()
+            .filter(|(_, grant)| grant.state == ReciprocalGrantState::ReadyToGrant)
+            .map(|(id, grant)| (*id, grant.clone()))
+            .collect();
+        let mut warnings = Vec::new();
+        let mut changed = false;
+        for (id, grant) in ready {
+            if !self.state.reciprocal_grants.contains_key(&id) {
+                continue;
+            }
+            // The deadline is checked before any network write: an
+            // overdue obligation ends with a warning, and a success
+            // after the deadline is not allowed to make the grant.
+            if self.reciprocal_deadline_passed(&grant) {
+                warnings.push(self.expire_reciprocal_grant(id, &grant));
+                changed = true;
+                continue;
+            }
+            if grant.retry_at > self.wall_now_ms() {
+                continue;
+            }
+            let (changed_one, warning) = self.flush_reciprocal_grant_one(id, grant).await;
+            changed |= changed_one;
+            warnings.extend(warning);
+        }
+        if !warnings.is_empty() {
+            self.deliver(
+                warnings
+                    .iter()
+                    .map(|warning| Event::Problem {
+                        room: Some(warning.room.clone()),
+                        description: warning.description.clone(),
+                    })
+                    .collect(),
+            );
+        }
+        if changed && let Err(error) = self.save_now().await {
+            tracing::warn!(
+                name: "agent_reciprocal_grants_not_saved",
+                error = &error as &dyn std::error::Error,
+                "the reciprocal consent grants could not be saved; the next sync tries again"
+            );
+        }
+        warnings
+    }
+
+    /// The warning of a pending reciprocal grant for `invitee` in
+    /// `room`, if there is one, for [`Agent::invite`]'s outcome.
+    fn reciprocal_warning(&self, room: &str, invitee: &str) -> Option<String> {
+        let invitee = normalized_uri(invitee);
+        self.state
+            .reciprocal_grants
+            .values()
+            .find(|grant| grant.room == room && normalized_uri(&grant.invitee) == invitee)
+            .map(|grant| {
+                grant.last_error.clone().unwrap_or_else(|| {
+                    format!(
+                        "the reciprocal consent grant for {} in {room} is pending",
+                        grant.invitee
+                    )
+                })
+            })
+    }
+
+    /// Marks the reciprocal grant of outbox entry `entry` ready to
+    /// flush, when it has one, and stamps when it became ready so its
+    /// retry deadline starts then (decision mimid-1wgh.369).
+    fn mark_reciprocal_ready(&mut self, entry: i64) {
+        let now = self.wall_now_ms();
+        if let Some(grant) = self.state.reciprocal_grants.get_mut(&entry) {
+            if grant.state != ReciprocalGrantState::ReadyToGrant {
+                grant.state = ReciprocalGrantState::ReadyToGrant;
+                grant.ready_ms = Some(now);
+            } else if grant.ready_ms.is_none() {
+                grant.ready_ms = Some(now);
+            }
+        }
+    }
+
+    /// Settles the reciprocal grant of outbox entry `entry` when the
+    /// entry itself is going away without a definite answer. A sent
+    /// entry is ambiguous, so its grant stays ready; one definitely
+    /// never sent, such as an invite held behind another entry until it
+    /// expired, takes its obligation with it (decision mimid-1wgh.369).
+    fn settle_reciprocal_after_outbox_loss(&mut self, entry: &outbox::Pending) {
+        let Some(grant) = self.state.reciprocal_grants.get(&entry.id) else {
+            return;
+        };
+        if grant.state == ReciprocalGrantState::ReadyToGrant {
+            return;
+        }
+        if entry.sent {
+            self.mark_reciprocal_ready(entry.id);
+        } else {
+            self.state.reciprocal_grants.remove(&entry.id);
+        }
+    }
+
+    /// Drops the reciprocal grant of outbox entry `entry`, when it has
+    /// one: the invite was definitely refused, or the entry is known
+    /// never to have been sent (decision mimid-1wgh.369).
+    fn drop_reciprocal(&mut self, entry: i64) {
+        self.state.reciprocal_grants.remove(&entry);
+    }
+
     /// Adds `user` to `room`: their KeyPackages through KeyMaterial/fetch
     /// (protocol-07 §5.2), then one Commit with the Adds and one
     /// ParticipantListUpdate (§3.2). The server fans the Commit and the
@@ -4777,6 +5305,36 @@ impl Agent {
         fields(room = %room, user = %user)
     )]
     pub async fn invite(&mut self, room: &str, user: &str) -> Result<InviteOutcome, AgentError> {
+        let (outcome, target) = self.invite_inner(room, user).await?;
+        if !matches!(outcome, InviteOutcome::Invited { .. }) {
+            return Ok(outcome);
+        }
+        // The Commit was accepted. Flush its reciprocal grant here, so a
+        // caller that is not polling learns at once when it is still
+        // pending; the membership stays regardless (decision
+        // mimid-1wgh.369). This is outside `invite_inner`'s future so
+        // that large state machine is not on the stack while the
+        // provider is called (AGENTS.md's stack note).
+        let warnings = Box::pin(self.flush_reciprocal_grants()).await;
+        let warning = self.reciprocal_warning(room, &target).or_else(|| {
+            warnings
+                .into_iter()
+                .find(|warning| {
+                    warning.room == room
+                        && normalized_uri(&warning.invitee) == normalized_uri(&target)
+                })
+                .map(|warning| warning.description)
+        });
+        Ok(InviteOutcome::Invited { warning })
+    }
+
+    /// [`Agent::invite`] up to and including the invite's Commit, with
+    /// the verified identity of the invitee for the reciprocal grant.
+    async fn invite_inner(
+        &mut self,
+        room: &str,
+        user: &str,
+    ) -> Result<(InviteOutcome, String), AgentError> {
         self.require_provider("inviting a user")?;
         if user_uri_domain(user).is_none() {
             return Err(AgentError::Invalid(format!("{user} is not a user URI")));
@@ -4800,8 +5358,11 @@ impl Agent {
         let request_required = RequiredCapabilities::tls_deserialize_exact(&required)
             .map_err(|e| AgentError::tls("own RequiredCapabilities", e))?;
         // Before the KeyPackages are fetched, so a Commit that could not
-        // be built uses up none of them.
+        // be built uses up none of them, and before a consent request is
+        // made: at the cap the automatic invitation is refused with no
+        // side effect (decision mimid-1wgh.369).
         self.nothing_waits(room)?;
+        self.check_reciprocal_grant_capacity()?;
         let may_add = self.may_add_participant(room);
         // Boxed: the state machine (record lookup, create, refresh) is
         // large enough to overflow a worker's stack when it is inlined
@@ -4825,11 +5386,14 @@ impl Agent {
             KeyMaterialUserCode::Success | KeyMaterialUserCode::PartialSuccess => {}
             KeyMaterialUserCode::NoConsent | KeyMaterialUserCode::NoConsentForThisRoom => {
                 if let Some(already_pending) = request_pending.filter(|_| may_add) {
-                    return Ok(InviteOutcome::ConsentRequested {
-                        user: user.to_owned(),
-                        room: room.to_owned(),
-                        already_pending,
-                    });
+                    return Ok((
+                        InviteOutcome::ConsentRequested {
+                            user: user.to_owned(),
+                            room: room.to_owned(),
+                            already_pending,
+                        },
+                        user.to_owned(),
+                    ));
                 }
                 return Err(AgentError::NoKeyMaterial {
                     user: user.to_owned(),
@@ -4962,8 +5526,12 @@ impl Agent {
         let adds: Vec<&[u8]> = key_packages.iter().map(Vec::as_slice).collect();
         let role = self.member_role(room)?;
         let update = list_change(vec![], &[target.as_str()], role)?;
-        self.commit(room, &adds, &[], &[update], "invite").await?;
-        Ok(InviteOutcome::Invited)
+        let grant = outbox::Finish::ReciprocalGrant {
+            invitee: target.clone(),
+        };
+        self.commit_with_finish(room, &adds, &[], &[update], "invite", Some(&grant))
+            .await?;
+        Ok((InviteOutcome::Invited { warning: None }, target))
     }
 
     /// The user URI of the member that sent pending invite `number`: the
@@ -7561,6 +8129,11 @@ impl Agent {
         drop(turn);
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::BeforeSend)?;
+        self.transaction(|agent| {
+            outbox::mark_sent(agent.db(), entry)
+                .map_err(|e| agent.dir.database_error("writing the outbox", e))
+        })
+        .await?;
         let submit = tracing::debug_span!("provider_submit");
         let timed = crate::latency::ROUND_TRIP_SUBMIT.start();
         let sent = self
@@ -8944,7 +9517,20 @@ impl Agent {
             .instrument(tracing::debug_span!("finish_outbox"))
             .await;
         drop(timed);
-        let mut held = finished?;
+        let mut held = match finished {
+            Ok(held) => held,
+            Err(error) => {
+                // An accepted invite may already owe its grant even when
+                // another entry could not be finished (decision
+                // mimid-1wgh.369).
+                Box::pin(self.flush_reciprocal_grants()).await;
+                return Err(error);
+            }
+        };
+        // Accepted invite Commits left their reciprocal grants ready in
+        // their outbox transactions; this sends them now, outside any
+        // transaction, and retries earlier ones whose answers were lost.
+        Box::pin(self.flush_reciprocal_grants()).await;
         let recheck = self.recheck_certificates();
         if !recheck.is_empty() {
             self.deliver(recheck);
@@ -10004,6 +10590,7 @@ impl Agent {
             queued_at,
             retry_at: 0,
             failures: 0,
+            sent: false,
         })
     }
 
@@ -10017,9 +10604,23 @@ impl Agent {
         updates: &[AppDataUpdate],
         what: &str,
     ) -> Result<(), AgentError> {
+        self.commit_with_finish(room, adds, removes, updates, what, None)
+            .await
+    }
+
+    /// [`Agent::commit`] with what to record once the hub accepts it.
+    async fn commit_with_finish(
+        &mut self,
+        room: &str,
+        adds: &[&[u8]],
+        removes: &[u32],
+        updates: &[AppDataUpdate],
+        what: &str,
+        finish: Option<&outbox::Finish>,
+    ) -> Result<(), AgentError> {
         let entry = {
             let _turn = self.turn().await;
-            self.build_commit(room, adds, removes, updates, what)?
+            self.build_commit(room, adds, removes, updates, what, finish)?
         };
         self.send_update(&entry, what, false).await
     }
@@ -10152,6 +10753,19 @@ impl Agent {
             .any(|(earlier, r, _)| r == room && *earlier < id))
     }
 
+    /// Refuses a new automatic reciprocal grant when the map is at its
+    /// bound, rather than evicting an obligation (decision
+    /// mimid-1wgh.369).
+    fn check_reciprocal_grant_capacity(&self) -> Result<(), AgentError> {
+        if self.state.reciprocal_grants.len() >= crate::state::MAX_RECIPROCAL_GRANTS {
+            return Err(AgentError::Invalid(format!(
+                "{} reciprocal consent grants are still waiting; the invite is not made",
+                crate::state::MAX_RECIPROCAL_GRANTS
+            )));
+        }
+        Ok(())
+    }
+
     /// Refuses with [`AgentError::Invalid`] while an entry of `room` waits
     /// in the outbox, for a new Commit, which would go ahead of it while a
     /// Commit of this device's may still be pending in the group (bead
@@ -10185,10 +10799,19 @@ impl Agent {
         removes: &[u32],
         updates: &[AppDataUpdate],
         what: &str,
+        finish: Option<&outbox::Finish>,
     ) -> Result<outbox::Pending, AgentError> {
         self.require_provider(&format!("the {what} Commit"))?;
         self.nothing_waits(room)?;
         let _timed = crate::latency::MLS_COMMIT.start();
+        let finish = finish.cloned();
+        let reciprocal = match &finish {
+            Some(outbox::Finish::ReciprocalGrant { invitee }) => Some(invitee.clone()),
+            _ => None,
+        };
+        if reciprocal.is_some() {
+            self.check_reciprocal_grant_capacity()?;
+        }
         self.in_transaction(|agent| {
             let member = agent
                 .members
@@ -10220,10 +10843,25 @@ impl Agent {
                 &wire,
                 None,
                 &removed,
-                None,
+                finish.as_ref(),
                 queued_at,
             )
             .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
+            if let Some(invitee) = &reciprocal {
+                agent.state.reciprocal_grants.insert(
+                    id,
+                    ReciprocalGrant {
+                        invitee: invitee.clone(),
+                        room: room.to_owned(),
+                        state: ReciprocalGrantState::AwaitingAcceptance,
+                        created_ms: queued_at,
+                        ready_ms: None,
+                        retry_at: 0,
+                        failures: 0,
+                        last_error: None,
+                    },
+                );
+            }
             Ok(outbox::Pending {
                 id,
                 room: room.to_owned(),
@@ -10231,10 +10869,11 @@ impl Agent {
                 wire,
                 content: None,
                 removed,
-                finish: None,
+                finish: finish.clone(),
                 queued_at,
                 retry_at: 0,
                 failures: 0,
+                sent: false,
             })
         })
     }
@@ -10285,6 +10924,13 @@ impl Agent {
             self.fail_at(FailPoint::BeforeSend)?;
         }
         let timed = crate::latency::ROUND_TRIP_UPDATE.start();
+        // The bytes are about to leave: a crash from here on is
+        // ambiguous, not "never sent" (decision mimid-1wgh.369).
+        self.transaction(|agent| {
+            outbox::mark_sent(agent.db(), entry.id)
+                .map_err(|e| agent.dir.database_error("writing the outbox", e))
+        })
+        .await?;
         let updated = self.provider.update(&entry.room, &request).await;
         drop(timed);
         let (response, ids) = match updated {
@@ -10505,7 +11151,11 @@ impl Agent {
                 .is_some_and(|room| room.status == RoomStatus::Left)
             {
                 let id = entry.id;
-                self.transaction(|agent| agent.drop_outbox(id)).await?;
+                self.transaction(|agent| {
+                    agent.settle_reciprocal_after_outbox_loss(&entry);
+                    agent.drop_outbox(id)
+                })
+                .await?;
                 continue;
             }
             // Past the provider's retention a repeat is no longer
@@ -10627,6 +11277,11 @@ impl Agent {
                     };
                     let silent = outbox::is_silent(self.db(), id)
                         .map_err(|e| self.dir.database_error("reading the outbox", e))?;
+                    self.transaction(|agent| {
+                        outbox::mark_sent(agent.db(), id)
+                            .map_err(|e| agent.dir.database_error("writing the outbox", e))
+                    })
+                    .await?;
                     let timed = crate::latency::ROUND_TRIP_SUBMIT.start();
                     let sent = self.provider.send(&entry.room, &message, silent).await;
                     drop(timed);
@@ -10892,6 +11547,10 @@ impl Agent {
         let pending = outbox::get(self.db(), entry)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .ok_or_else(|| AgentError::Invalid(format!("outbox entry {entry} is gone")))?;
+        // The hub accepted the invite: the reciprocal grant is owed.
+        // This is in the same transaction as the Commit's merge and the
+        // outbox removal (decision mimid-1wgh.369).
+        self.mark_reciprocal_ready(entry);
         let room = pending.room.as_str();
         let member = self
             .members
@@ -11097,6 +11756,15 @@ impl Agent {
         lost_race: bool,
         reason: &str,
     ) -> Result<bool, AgentError> {
+        // A wrongEpoch after a lost answer is ambiguous: the hub may
+        // have accepted the invite, so its reciprocal grant stays and is
+        // retried. Any other refusal was not applied, so its obligation
+        // ends with the outbox entry (decision mimid-1wgh.369).
+        if lost_race {
+            self.mark_reciprocal_ready(entry.id);
+        } else {
+            self.drop_reciprocal(entry.id);
+        }
         let mut rejoin = false;
         match (entry.kind, &entry.finish) {
             (outbox::Kind::Commit, _) => {
@@ -11289,6 +11957,10 @@ impl Agent {
         entry: &outbox::Pending,
         error: &AgentError,
     ) -> Result<(), AgentError> {
+        // The hub accepted it: even though this device cannot apply it,
+        // the reciprocal grant it earned is still owed (decision
+        // mimid-1wgh.369).
+        self.mark_reciprocal_ready(entry.id);
         let why = format!(
             "the hub accepted it, but this device cannot apply it: {}",
             with_causes(error)
@@ -11342,6 +12014,10 @@ impl Agent {
     /// itself: the entry is gone, and an automatic rejoin would hide
     /// that the room's state is not known.
     fn expire_outbox(&mut self, entry: &outbox::Pending) -> Result<(), AgentError> {
+        // A sent entry is ambiguous, so its reciprocal grant stays
+        // ready; one that was never sent, held behind another entry, is
+        // dropped with it (decision mimid-1wgh.369).
+        self.settle_reciprocal_after_outbox_loss(entry);
         let what = match entry.kind {
             outbox::Kind::Message => "a message",
             outbox::Kind::Commit => "a Commit",
@@ -11478,7 +12154,19 @@ impl Agent {
         // Nothing queued for a room this device leaves can be sent: its
         // group is going away with it. In particular, a Commit left queued
         // by receive's paused path must not be answered after the removal
-        // Commit that ends the room (bead mimid-hehk.272).
+        // Commit that ends the room (bead mimid-hehk.272). A grant already
+        // made is an ordinary Consent record and is not revoked here
+        // (decision mimid-1wgh.369). For one still owed, an entry that
+        // was sent is ambiguous and stays ready; one never sent takes
+        // its obligation with it.
+        let entries =
+            outbox::all(self.db()).map_err(|e| self.dir.database_error("reading the outbox", e))?;
+        for entry in entries.iter().filter(|entry| entry.room == room) {
+            self.settle_reciprocal_after_outbox_loss(entry);
+        }
+        self.state.reciprocal_grants.retain(|_, grant| {
+            grant.room != room || grant.state == ReciprocalGrantState::ReadyToGrant
+        });
         outbox::remove_room(self.db(), room)
             .map_err(|e| self.dir.database_error("dropping a left room's outbox", e))?;
         self.outbox_not_before.remove(room);
@@ -14498,3 +15186,6 @@ mod policy_tests;
 #[cfg(test)]
 #[path = "agent_lookup_tests.rs"]
 mod lookup_tests;
+
+#[cfg(all(test, feature = "fail-points"))]
+mod reciprocal_grant_tests;

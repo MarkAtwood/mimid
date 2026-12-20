@@ -63,6 +63,13 @@
 //! the hub accepted with its answer lost is still pending in the group,
 //! which holds only one (bead mimid-hehk.90).
 //!
+//! An entry's `sent` column is set immediately before the provider is
+//! called. False means the entry is definitely unsent (newly made, or
+//! still waiting behind an earlier one); true may mean only that the
+//! agent crashed between the mark and the call, which is indistinguishable
+//! from an answer lost. Reciprocal consent obligations use that
+//! distinction when an entry is given up (decision mimid-1wgh.369).
+//!
 //! # Limitations
 //!
 //! - A provider that does not answer a repeated request from its record
@@ -221,6 +228,14 @@ pub(crate) enum Finish {
         /// The MLS group ID, hex.
         group_id: String,
     },
+    /// This invite's Commit: once it is accepted, the inviter owes
+    /// `invitee` a room-scoped reciprocal consent grant (decision
+    /// mimid-1wgh.369). Kept in the outbox entry with the Commit, so the
+    /// obligation survives a crash before the answer.
+    ReciprocalGrant {
+        /// The invited user.
+        invitee: String,
+    },
 }
 
 /// How long an entry the provider answers `serverFail`,
@@ -309,6 +324,13 @@ pub(crate) struct Pending {
     /// `serverFail`, `serverUnavailable` or `unauthorized`: the backoff's
     /// doubling count ([`RETRY`]).
     pub failures: u32,
+    /// Whether the bytes were sent, or at least handed to the provider.
+    /// Written before the send is attempted, so a crash after that is
+    /// ambiguous (the hub may have it) rather than "never sent"; an
+    /// entry still waiting behind another one has this false. It is what
+    /// decides whether a reciprocal grant owed by the entry may still be
+    /// made (decision mimid-1wgh.369).
+    pub sent: bool,
 }
 
 impl Pending {
@@ -395,18 +417,23 @@ CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT,
                      silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)),
                      queued_at INTEGER NOT NULL DEFAULT 0,
                      retry_at INTEGER NOT NULL DEFAULT 0,
-                     failures INTEGER NOT NULL DEFAULT 0);
+                     failures INTEGER NOT NULL DEFAULT 0,
+                     sent INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)));
 CREATE UNIQUE INDEX outbox_user_id ON outbox (user_id, id);
 ";
 
-/// Adds the retry columns to an `outbox` table made before bead
-/// mimid-hehk.286, in the caller's transaction. An existing row's
-/// `queued_at` is the time of the upgrade: when it was queued is not
-/// recorded, and giving it a whole retention from now loses less than
-/// treating it as already expired. A row written since, including one
-/// whose `queued_at` a test sets to 0, is left alone.
+/// Adds the retry and `sent` columns to an `outbox` table made before
+/// them, in the caller's transaction. An existing row's `queued_at` is
+/// the time of the upgrade: when it was queued is not recorded, and
+/// giving it a whole retention from now loses less than treating it as
+/// already expired. A row written since, including one whose
+/// `queued_at` a test sets to 0, is left alone. Existing rows are
+/// marked sent because an earlier version did not record whether they
+/// were: they are ambiguous, not definitely unsent (decision
+/// mimid-1wgh.369).
 pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
     let mut added_queued_at = false;
+    let mut added_sent = false;
     for (name, alter) in [
         (
             "queued_at",
@@ -420,6 +447,11 @@ pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
             "failures",
             "ALTER TABLE outbox ADD COLUMN failures INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "sent",
+            "ALTER TABLE outbox ADD COLUMN sent INTEGER NOT NULL DEFAULT 0 \
+             CHECK (sent IN (0, 1))",
+        ),
     ] {
         let present: bool = connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info('outbox') WHERE name = ?1)",
@@ -429,7 +461,16 @@ pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
         if !present {
             connection.execute_batch(alter)?;
             added_queued_at |= name == "queued_at";
+            added_sent |= name == "sent";
         }
+    }
+    if added_sent {
+        // An entry an earlier version left may already have been sent:
+        // nothing then recorded which. It is ambiguous, not definitely
+        // unsent, so its reciprocal obligation, if any, is kept
+        // (decision mimid-1wgh.369). A new row starts at the default,
+        // false, until its bytes are about to leave.
+        connection.execute("UPDATE outbox SET sent = 1", [])?;
     }
     if added_queued_at {
         let now = std::time::SystemTime::now()
@@ -502,12 +543,13 @@ fn rebuild(connection: &Connection) -> rusqlite::Result<()> {
              silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)),
              queued_at INTEGER NOT NULL DEFAULT 0,
              retry_at INTEGER NOT NULL DEFAULT 0,
-             failures INTEGER NOT NULL DEFAULT 0);
+             failures INTEGER NOT NULL DEFAULT 0,
+             sent INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)));
          INSERT INTO outbox_new
              (id, user_id, room, kind, wire, content, removed, finish, silent,
-              queued_at, retry_at, failures)
+              queued_at, retry_at, failures, sent)
          SELECT id, user_id, room, kind, wire, content, removed, finish, silent,
-                queued_at, retry_at, failures
+                queued_at, retry_at, failures, sent
          FROM outbox;
          DROP TABLE outbox;
          ALTER TABLE outbox_new RENAME TO outbox;",
@@ -573,6 +615,18 @@ pub(crate) fn schedule_retry(
     connection.execute(
         "UPDATE outbox SET failures = ?3, retry_at = ?4 WHERE user_id = ?1 AND id = ?2",
         params![user, id, i64::from(failures), to_sql_int(retry_at)],
+    )?;
+    Ok(())
+}
+
+/// Marks entry `id` as sent (or at least handed to the provider), in
+/// the caller's transaction, before the send is attempted. A crash
+/// after this is ambiguous, not "never sent" (decision mimid-1wgh.369).
+pub(crate) fn mark_sent(db: Db<'_>, id: i64) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
+    connection.execute(
+        "UPDATE outbox SET sent = 1 WHERE user_id = ?1 AND id = ?2",
+        params![user, id],
     )?;
     Ok(())
 }
@@ -670,7 +724,7 @@ pub(crate) fn get(db: Db<'_>, id: i64) -> rusqlite::Result<Option<Pending>> {
     connection
         .query_row(
             "SELECT id, room, kind, wire, content, removed, finish,
-                    queued_at, retry_at, failures FROM outbox
+                    queued_at, retry_at, failures, sent FROM outbox
              WHERE user_id = ?1 AND id = ?2",
             params![user, id],
             row,
@@ -684,7 +738,7 @@ pub(crate) fn all(db: Db<'_>) -> rusqlite::Result<Vec<Pending>> {
     let (connection, user) = (db.connection(), db.user());
     let mut select = connection.prepare(
         "SELECT id, room, kind, wire, content, removed, finish,
-                queued_at, retry_at, failures FROM outbox
+                queued_at, retry_at, failures, sent FROM outbox
          WHERE user_id = ?1 ORDER BY id",
     )?;
     let rows = select.query_map([user], row)?;
@@ -744,6 +798,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         queued_at: from_sql_int(row.get(7)?),
         retry_at: from_sql_int(row.get(8)?),
         failures: u32::try_from(row.get::<_, i64>(9)?).unwrap_or(u32::MAX),
+        sent: row.get::<_, i64>(10)? != 0,
     }))
 }
 
@@ -907,6 +962,7 @@ mod tests {
                     queued_at: 0,
                     retry_at: 0,
                     failures: 0,
+                    sent: false,
                 },
                 Pending {
                     id: second,
@@ -919,6 +975,7 @@ mod tests {
                     queued_at: 0,
                     retry_at: 0,
                     failures: 0,
+                    sent: false,
                 },
                 Pending {
                     id: third,
@@ -931,6 +988,7 @@ mod tests {
                     queued_at: 0,
                     retry_at: 0,
                     failures: 0,
+                    sent: false,
                 },
                 Pending {
                     id: fourth,
@@ -943,6 +1001,7 @@ mod tests {
                     queued_at: 0,
                     retry_at: 0,
                     failures: 0,
+                    sent: false,
                 },
             ]
         );
@@ -1061,6 +1120,7 @@ mod tests {
                 queued_at: 12,
                 retry_at: 0,
                 failures: 0,
+                sent: true,
             })
         );
         let finish = Finish::CreateRoom {

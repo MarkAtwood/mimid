@@ -349,7 +349,7 @@ fn update_outcome(result: Result<(), AgentError>) -> Result<Outcome, AgentError>
 /// (decision mimid-1wgh.369).
 fn invite_outcome(result: Result<InviteOutcome, AgentError>) -> Result<Outcome, ActionError> {
     match result {
-        Ok(InviteOutcome::Invited) => Ok(Outcome::Accepted),
+        Ok(InviteOutcome::Invited { .. }) => Ok(Outcome::Accepted),
         Ok(InviteOutcome::ConsentRequested {
             user,
             room,

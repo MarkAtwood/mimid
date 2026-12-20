@@ -2030,6 +2030,32 @@ pull-only: incoming requests, grants and refusals are read with
 `ListConsent` (the agent's `consents`), and a consent-requested invite
 is retried by the user, not replayed automatically.
 
+An accepted invite also leaves a durable reciprocal grant (decision
+mimid-1wgh.369): the inviter's agent writes the `requester`-side grant
+for the invitee at the invite's room scope, so the invitee may fetch the
+inviter's KeyPackages for that room only. The grant's obligation is
+written with the invite's Commit in the agent's outbox transaction, so
+a crash cannot lose it, and it is flushed only after the Commit's
+acceptance, outside the database transaction. The agent clears it only
+after the provider's Ack, which follows its local write; an ambiguous
+answer is retried with the same idempotent create or update. An
+explicit revoke at the room scope, or at any scope with no room grant,
+ends the automatic attempt with a warning and is never overwritten. A
+grant already in place satisfies it. An invite is ambiguous once its
+bytes have been handed to the provider: an answer lost then, a
+`wrongEpoch`, an acceptance, or an accepted entry the agent cannot
+apply keeps the obligation ready, while an entry definitely never sent
+is dropped with it. Pending grants retry with backoff until a week
+(INVENTED, NOT FROM SPEC) after they became ready has passed, then end
+with a warning; at most `MAX_RECIPROCAL_GRANTS` (INVENTED, NOT FROM SPEC, the
+pending-invite capacity) are kept, and a new automatic invitation at
+the cap is refused rather than evicting one. The warning appears in
+the invite's outcome when the immediate flush leaves it pending and
+as an `Event::Problem`, with the room and user, from the background
+flush. A successful grant is an ordinary Consent record: leaving or
+being removed from the room does not revoke it, and it is confined to
+the one room.
+
 ## 12. Attachments
 
 MIMI content refers to an attachment by URL (an ExternalPart,

@@ -992,6 +992,14 @@ receive, reply, react and report, but no participant add or remove, no
 which adds the other user's clients and participant entry and sends
 the Welcome; the KeyMaterial request goes through the other provider,
 so consent applies. On the other side it is an invite like any other.
+Once the first Commit is accepted, the inviter's agent also makes the
+room-scoped reciprocal grant (decision mimid-1wgh.369): it is kept in
+the outbox's durable obligation until the provider acknowledges the
+Consent write, retried with backoff, and never written over an
+explicit revoke. A warning is returned with the invite, or reported
+as `Event::Problem` when the background flush does it, if the grant
+remains pending or fails; leaving or removing someone does not revoke
+a grant already made.
 A room whose add failed is abandoned.
 
 The hub enforces §5 (decision mimid-1wgh.89): only the creator, while
@@ -1111,6 +1119,9 @@ section described before (below, under History) is gone from both ends.
   listed before the sync takes the agent when the `Consent` notice is
   set, and `Store::consents` reads the same cache; each Consent record
   the agent writes sets the notice, so the next read lists the decision.
+  An automatic reciprocal grant after an accepted invite is written the
+  same way; its durable obligation lives in the agent's state and outbox
+  until the Ack (decision mimid-1wgh.369).
   `Store::devices` lists the clients through the handle. No
   timer lists again (Mark, 2026-12-02): the server sends every `Changed`
   binary-live-stream.md §7 asks for (bead mimid-1wgh.177.1.40.4).
