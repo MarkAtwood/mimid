@@ -3,13 +3,17 @@
   "title": "Update webpki-root-certs past RUSTSEC-2026-0383",
   "description": "cargo deny reports its wasm32-only webpki-root-certs 1.0.9 ignore can now be removed by updating to \u003e=1.0.10. Update the lock, remove the deny.toml ignore, and run cargo deny plus relevant TLS builds. The crate is not compiled for mimid's native targets, but the exception no longer needs to stay.",
   "acceptance_criteria": "webpki-root-certs \u003e=1.0.10 is locked, the ignore is removed, and cargo deny passes.",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
+  "assignee": "claude-code/6ef004e3",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-19T02:16:53.330958257Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-24T23:38:06.883828363Z",
+  "updated_at": "2026-12-24T23:43:46.520899893Z",
+  "started_at": "2026-12-24T23:41:59.439422855Z",
+  "closed_at": "2026-12-24T23:43:46.520899893Z",
+  "close_reason": "webpki-root-certs 1.0.10 locked (6c90183e), RUSTSEC-2026-0383 ignore removed from deny.toml, cargo deny check advisories passes. No build change: the crate is a wasm32-only dependency of rustls-platform-verifier and is never compiled. Worktree mimid-worktrees/mimid-scrc and branch bead/mimid-scrc removed.",
   "labels": [
     "security"
   ]
