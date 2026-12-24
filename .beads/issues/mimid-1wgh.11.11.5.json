@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.11.11.5",
+  "title": "Decision: status_notification_policy is an updatable policy component",
+  "description": "room-policy-04 §6.1 defines StatusNotificationPolicy, StatusNotificationPolicyData and StatusNotificationPolicyUpdate for component 0x0028, with update semantics of full replacement like the other policy components. Decision mimid-1wgh.6.53 had excluded the room-policy-04 §6 and §7 components from mimi-protocol's component update logic because mimid did not use them.\n\nChosen: now that mimid hosts rooms with status_notification_policy (mimid-1wgh.11.11), register 0x0028 as a policy component: is_policy_component accepts it, apply_updates decodes StatusNotificationPolicyUpdate and the last update replaces the data (decision mimid-1wgh.3.20), and the hub's existing policy-component removal refusal covers it. A room that sets the component also lists 0x0028 in base_room_policy.policy_component_ids (room-policy-04 §5), so peers discover it. This narrows decision mimid-1wgh.6.53 for this one component; the other §6 and §7 components remain unhandled until used.\n\nSpec pointers: draft-ietf-mimi-room-policy-04 §5, §6.1; decision mimid-1wgh.6.53; decision mimid-1wgh.3.20.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T04:58:00.235817669Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T04:58:06.756451318Z",
+  "closed_at": "2026-12-20T04:58:06.756451318Z",
+  "close_reason": "Register 0x0028 as an updatable policy component and list it in base_room_policy when set; narrows mimid-1wgh.6.53 for this component.",
+  "labels": [
+    "feature"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.11.11.5",
+      "depends_on_id": "mimid-1wgh.11.11",
+      "type": "parent-child",
+      "created_at": "2026-12-20T04:58:00.303206193Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

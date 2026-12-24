@@ -1,0 +1,17 @@
+{
+  "id": "mimid-2gx0",
+  "title": "Package mimid, mimid-agent and mimid-irc as OCI images",
+  "description": "Implement decision mimid-tmwz: publishable OCI images for the three shipped programs. Add reproducible multi-stage image builds, non-root minimal runtime images, documented build/run commands and local smoke tests. Choose and document registry/image names, tags and platforms; do not publish or push anything without Mark's explicit OK. Keep source build instructions until images are actually published.",
+  "acceptance_criteria": "All three images build locally from a clean checkout, run their --help or equivalent smoke check as non-root, and docs/installing.md accurately describes the unpublished image workflow and source-build fallback.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-19T01:55:10.96581816Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-19T03:08:59.239090608Z",
+  "started_at": "2026-12-19T01:55:32.920760344Z",
+  "closed_at": "2026-12-19T03:08:59.239090608Z",
+  "close_reason": "Implemented and verified: Containerfile targets for all three programs, nonroot distroless runtimes, repeatable locked builds, smoke script, and unpublished-image documentation. Commit fea43659f0bf94f1b9c4f1e628a5abd5fae8c84a. Podman and Buildah built all three; smoke tests passed as UID/GID 65532; final image sizes are 57587037, 92119955 and 57631589 bytes. No publish or push."
+}

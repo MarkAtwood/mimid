@@ -1,2 +1,3 @@
 {"id":"01a1fff9-0450-7df2-ba19-54088ed1ba6d","issue_id":"mimid-qqtk","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-11-21T21:17:52.080915455Z"}
 {"id":"01a1fff9-0455-71e6-89ed-4cd289aa86de","issue_id":"mimid-qqtk","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: agent","created_at":"2026-11-21T21:17:52.085125991Z"}
+{"id":"01a28cb6-8b86-785e-928a-ebba87dade17","issue_id":"mimid-qqtk","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"All six store groundwork sub-issues are closed: replies, reactions, MIMI extensions, direct rooms, attachment URLs, and paged history. The full workspace gate passes on main.","created_at":"2026-12-19T05:11:43.23854924Z"}

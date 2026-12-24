@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.385",
+  "title": "JMAP mapping for a received text withheld at 256 KiB: a body placeholder and mimid.invalid:withheld",
+  "description": "INVENTED, NOT FROM SPEC. Bead mimid-hehk.309, from the receive limit of\ndecision mimid-1wgh.381 (draft-ietf-mimi-content-10 §4 and §5 set no text\nlength). draft-atwood-jmap-chat-00 §Message Object Fields has no property\nfor a text its server did not keep: `body` is the message content and is\nempty when there is none. draft-atwood-jmap-chat-mimi-00 has no conversion\nrule for this either, and cannot have one: withholding is the local\nagent's receive limit, not something a MIMI message carries.\n\nDecision, for the JMAP front end's projection:\n\n1. The Message `body` is the placeholder\n   `[message too long to show: N KiB]`, N the stored octet count rounded\n   up (the same text IRC shows, mimid_agent_store::content::\n   withheld_placeholder; decision mimid-1wgh.381 rounds its notice the\n   same way), so a client that knows no extension still shows something\n   other than an empty message.\n2. A Message whose record has `withheld = Some(octets)` also has the\n   vendor property `mimid.invalid:withheld` (JSON UnsignedInt, the octet\n   count). RFC 8620 §1.8 names an extension property with a domain and a\n   colon, the convention `mimid.invalid:onBehalfOf` already follows\n   (docs/design/agent-frontends.md item 28), so no unprefixed field is\n   invented. The property is absent when `withheld` is None; it is the\n   state a client reads to tell the placeholder from text the sender\n   wrote, and the exact size, rather than parsing the placeholder.\n3. A Message is otherwise unchanged: an ordinary message has neither\n   the placeholder nor the property.\n\nWhy a body placeholder and a property: the stub must explain itself\nwithout the TextTooLong notice (bead mimid-hehk.309). A body alone cannot\nbe told from a sender's literal text; a property alone leaves every\nexisting JMAP client showing an empty message. The property is local\npresentation metadata only: it is never sent over MIMI, and it does not\nmake the withheld text available.\n\nLimitations: a revision of a stubbed version in editHistory has an empty\nbody and no size (decision mimid-1wgh.381), so it is not given a\nplaceholder; a client that needs the exact history uses the Message's\ncurrent state.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-17T12:52:23.383119564Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-17T12:52:23.383119564Z",
+  "closed_at": "2026-12-17T12:52:24.383119564Z",
+  "labels": [
+    "jmap"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.385",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-17T12:52:25.349566113Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

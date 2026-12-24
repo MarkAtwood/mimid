@@ -1,0 +1,30 @@
+{
+  "id": "mimid-1wgh.4.81.39.1",
+  "title": "Decision: the did_webvh credential supports one virtual client sharing one key",
+  "description": "draft-atwood-mls-didwebvh-credential-01 §5.3 binds a LeafNode's signature_key to a key authorized by the head's DID document. §5.5.3's Authorization rule checks each leaf against the recorded head's authorized_keys. Neither rule limits a key to one device, one credential, or one group. RFC 9420 §7.3 and §16.7 require signature keys to be unique among the leaves of one group, not across groups. draft-ietf-mls-virtual-clients-02 §5 has one emulation group emulate exactly one virtual client and represents it by one leaf in any given higher-level group; §5.2 leaves the source of the virtual client's signing key application-defined; §6.1 and §6.2 leave credential and signature-key generation/distribution to the application. So a DID log can list one key held by several emulators, and that key can be the one virtual-client leaf in each room. This validates under the rules as written; no credential wire change and no new group rule is needed.\n\nReadings: (a) \"each device has its own key\" makes the shared-key use invalid; (b) the credential is valid whenever each leaf's key is authorized, so a virtual client may share one key, at most one leaf per room. Chosen: (b). This is credential-level support only: mimid has no MLS virtual-client emulation implementation, and the emulator group's admission policy still decides who can act for the user (Open Issue 7; the admission question stays open for Mark/WG). Evidence: crates/mimi-mls/tests/didwebvh_group.rs `one_shared_key_leaf_in_two_rooms`.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T17:15:11.549741409Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T17:15:17.092865116Z",
+  "closed_at": "2026-12-18T17:15:17.092865116Z",
+  "close_reason": "Chosen by agent in mimid-1wgh.4.81.39; credential rules already accept one shared virtual-client key, tested in didwebvh_group",
+  "labels": [
+    "didwebvh",
+    "spec",
+    "virtual-clients",
+    "feature"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.4.81.39.1",
+      "depends_on_id": "mimid-1wgh.4.81.39",
+      "type": "parent-child",
+      "created_at": "2026-12-18T17:15:11.637685769Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

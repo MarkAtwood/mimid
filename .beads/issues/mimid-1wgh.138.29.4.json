@@ -1,0 +1,39 @@
+{
+  "id": "mimid-1wgh.138.29.4",
+  "title": "Goguma MIMI config and command card",
+  "description": "Add the config-only Goguma pack under clients/irc/goguma: README using the existing setup goguma output/QR and the ircs URL, plus a generated command card for common MIMI verbs via /quote MIMID. Document that Goguma has no extension API, that secret/media commands are excluded, and what it cannot do. Test the card against the shared catalogue and the URL/setup behaviour, and update docs/agent.md.",
+  "acceptance_criteria": "Goguma pack has correct setup URL and complete common-verb card; no secret/media commands; limitations are explicit; catalogue/setup tests and docs pass.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T22:06:44.081967913Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T22:37:15.762831127Z",
+  "started_at": "2026-12-18T22:31:26.883004992Z",
+  "closed_at": "2026-12-18T22:37:15.762831127Z",
+  "close_reason": "Added the config-only Goguma pack: clients/irc/goguma/README.md documents 'mimid-agent \u003cconfig\u003e setup goguma \u003cdevice\u003e' for the app password, SASL PLAIN, TLS and ircs://\u003cnick\u003e@\u003chost\u003e:\u003cport\u003e QR URL; /quote MIMID \u003cusage\u003e, /msg *mimid \u003cusage\u003e and SQUERY *mimid; no extension API/plugin/aliases; secret/media/operator/transport exclusions and the client-log warning. Added crates/mimid-agent-irc/tests/goguma_pack.rs, reading the real README and generated COMMANDS.md: exact rows for all common verbs, no secret/media/operator/excluded names in the card, setup/URL/MIMID/SQUERY/log-warning references, and no secret command offered as an alias or ready-made line. Did not touch COMMANDS.md, the catalogue, generator, harness, docs/agent.md or shared client docs. Checks passed: cargo fmt --all --check; typos; cargo clippy -p mimid-agent-irc --all-features --all-targets -- -D warnings; RUSTDOCFLAGS='-D warnings' cargo doc -p mimid-agent-irc --no-deps --all-features; cargo nextest run -p mimid-agent-irc (149/149); cargo test -p mimid-agent-irc --all-features --doc; and the existing mimid-agent setup test cargo nextest run -p mimid-agent --test front_end_auth setup_prints_what_the_client_needs, which verifies the Goguma setup server, nickname, password, ircs URL and QR. A real-device Goguma run still needs a phone with the app, a reachable TLS listener/trusted or pinned certificate, and manual verification that the camera opens the ircs URL and SASL login works; offline tests cannot cover those.",
+  "labels": [
+    "agent",
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.29.4",
+      "depends_on_id": "mimid-1wgh.138.29",
+      "type": "parent-child",
+      "created_at": "2026-12-18T22:06:45.676535529Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.138.29.4",
+      "depends_on_id": "mimid-1wgh.138.29.1",
+      "type": "blocks",
+      "created_at": "2026-12-18T22:06:46.115358533Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "id": "mimid-xj0s",
+  "title": "Update rustix to 1.1.6 for RUSTSEC-2026-0486",
+  "description": "The workspace pins rustix =1.1.5 while 1.1.6 fixes the unsound xattr API. mimid does not call that API, but the fixed pin can remove the advisory exception if no other constraint holds it back. Update the pin/lock, remove the deny.toml ignore, and run cargo deny plus affected builds.",
+  "acceptance_criteria": "rustix 1.1.6 or later is locked, the ignore is removed, and cargo deny and relevant tests pass.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-19T02:05:31.713185789Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-19T03:48:23.396560246Z",
+  "started_at": "2026-12-19T02:46:41.910440799Z",
+  "closed_at": "2026-12-19T03:48:23.396560246Z",
+  "close_reason": "Fixed in commit 852a3d28 on branch mimid-xj0s-rustix-1.1.6 (worktree /data/PROJECT/mimid-xj0s, not merged/pushed). All four rustix pins (mimid-agent x2, mimid-agent-store, mimid-server) now =1.1.6; Cargo.lock refreshed minimally to 1.1.6; RUSTSEC-2026-0486 ignore removed from deny.toml. Evidence: cargo deny check advisories exit 0 (advisories ok); cargo check --locked --offline -p mimid-agent -p mimid-agent-store -p mimid-server --all-targets --all-features exit 0; cargo nextest run same packages --all-features: 2227 run, 2227 passed, 18 skipped; cargo fmt --all --check, typos, git diff --check pass. Full cargo deny check's licenses section is a pre-existing unrelated failure (deny.toml is advisory-only per its header), not caused by this change.",
+  "labels": [
+    "security"
+  ]
+}

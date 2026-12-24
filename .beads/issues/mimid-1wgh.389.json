@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.389",
+  "title": "Decision: opt-in profiles for opaque GroupInfoOption payloads and Haven DIV-12",
+  "description": "protocol-07 section 5.3 encodes GroupInfoOption as a select: a representation byte followed directly by GroupInfo (full) or PartialGroupInfo (partial). PR #203 changes both arms to opaque payload\u003cV\u003e so a receiver can skip a representation it does not implement; Haven's mimi-core already length-prefixes only the partial payload (DIV-12). These encodings are not self-identifying. Decision: (1) keep protocol-07 bytes on the default Draft07 profile and keep the existing tls_codec surface there; (2) encode/decode the PR #203 payload form only for peers configured Extensions190; (3) add a separate opt-in HavenDiv12 profile for length-prefixed partial with protocol-07 full, because Haven does not implement the PR #220 extension dictionaries; (4) never auto-detect either encoding, since a length prefix can also be a valid first field of the bare structure; (5) under Extensions190, an unknown representation is read with its opaque payload and retained so following fields can be parsed, then consumers that require GroupInfo reject it as unusable. Rationale: wire compatibility is per configured peer, as decision mimid-1wgh.353 established.",
+  "design": "Chosen: profile-aware GroupInfoOption/HandshakeBundle/UpdateRequest methods. tls_codec traits stay protocol-07. Extensions190 wraps full and partial payloads in opaque\u003cV\u003e; HavenDiv12 keeps full bare and wraps partial in opaque\u003cV\u003e; both preserve Unknown{representation,payload} only where the payload is skippable. Config [wire_profiles] gains \"haven-div12\". Hub consumers that need GroupInfo reject an Unknown representation rather than failing internally; protocol decoding itself can skip it and reach following fields.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T09:09:59.96063856Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T09:10:14.412455094Z",
+  "closed_at": "2026-12-20T09:10:14.412455094Z",
+  "close_reason": "Recorded the opt-in profile design; implementation is mimid-1wgh.55.8.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.389",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-20T09:10:00.040086474Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

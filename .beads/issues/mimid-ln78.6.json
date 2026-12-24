@@ -1,0 +1,37 @@
+{
+  "id": "mimid-ln78.6",
+  "title": "Consent step 6: durable idempotent reciprocal grants",
+  "description": "Implement step 6 of mimid-ln78's approved design. outbox::Finish::ReciprocalGrant and bounded serde-defaulted reciprocal_grants map in agent State, written with outbox row in one transaction. Acceptance (including merged_already/given-up) marks ready in same transaction; definite refusal removes; ambiguous keeps/grants. flush_reciprocal_grants outside transaction creates/updates exact-scope grant, respects revokes, clears after Ack, bounded retries/deadline/warnings via Event::Problem. Tests: crash points, refusal/ambiguous/accept, idempotent grant, queued invite, revoke blocks, cap/deadline/permanent failure, old state decodes. No sub-beads.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T10:34:23.762567668Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T21:58:14.352687538Z",
+  "started_at": "2026-12-20T19:14:36.305612413Z",
+  "closed_at": "2026-12-20T21:58:14.352687538Z",
+  "close_reason": "Implemented in fa99cec2 and merged into the consent feature branch; reciprocal-grant state/deadline/cap regressions, full workspace tests and review passed.",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-ln78.6",
+      "depends_on_id": "mimid-ln78",
+      "type": "parent-child",
+      "created_at": "2026-12-20T10:34:23.845809511Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-ln78.6",
+      "depends_on_id": "mimid-ln78.4",
+      "type": "blocks",
+      "created_at": "2026-12-20T10:34:30.251508823Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

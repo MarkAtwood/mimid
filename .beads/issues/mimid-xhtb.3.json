@@ -1,0 +1,35 @@
+{
+  "id": "mimid-xhtb.3",
+  "title": "mimi-mls: add the emls backend behind a cargo feature",
+  "description": "Step 3 of mimid-xhtb's plan, approved by Mark 2026-12-17. Add emls as a build-time backend behind a cargo feature (OpenMLS stays the default), implementing the interface from mimid-xhtb.2, with its record writes applied in mimid's own SQLite transaction. Run the existing fixture and interop tests against both backends and record any behavioral difference as a bug in one backend or a decision/wg bead, per AGENTS.md. Ask before any write to ../emls; if emls lacks a needed feature, file that separately. No emls dependency in a default build.",
+  "notes": "mimid-xhtb.1 inventory (docs/design/emls-backend-coverage.md) says this is not a drop-in port. Before starting, resolve or explicitly accept: external-join by-value AppDataUpdate, arrival-ordered all-or-fail cached proposals, persisted pending-Commit control, forget_later_epochs erasure, OwnMessage, configurable extension semantics (GREASE required components, SafeAAD item membership, supported_wire_formats, malformed leaf lists), per-call component apply vs Registry, and the Read-based tls_codec/slice-based emls-codec bridge. xhtb.2 should carry the corresponding interface hooks.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-17T23:06:04.139755053Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-17T23:38:18.484174056Z",
+  "labels": [
+    "architecture",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.3",
+      "depends_on_id": "mimid-xhtb",
+      "type": "parent-child",
+      "created_at": "2026-12-17T23:06:04.203243834Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-xhtb.3",
+      "depends_on_id": "mimid-xhtb.2",
+      "type": "blocks",
+      "created_at": "2026-12-17T23:06:04.259935967Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

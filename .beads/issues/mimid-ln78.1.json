@@ -1,0 +1,27 @@
+{
+  "id": "mimid-ln78.1",
+  "title": "Consent step 1: per-account policy storage and operator surface",
+  "description": "Implement step 1 of mimid-ln78's approved design. Migration 0039 adds account.consent_mode default 'explicit' with CHECK; ConsentMode, Store::consent_mode/set_consent_mode; admin consent-policy command and GET/POST /local/v1/users/{user}/consent-policy with typed mimid-admin JSON and consentMode in user/list output; startup/change logging. Tests: migration from 0038 preserving account/profile/token, constraint, read/set/missing/corrupt mode, admin route and caller authorization. No sub-beads.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T10:34:20.765461046Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T11:36:28.846451069Z",
+  "closed_at": "2026-12-20T11:36:28.846451069Z",
+  "close_reason": "Implemented in e0a72550 and merged into the consent feature branch; targeted checks and review passed.",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-ln78.1",
+      "depends_on_id": "mimid-ln78",
+      "type": "parent-child",
+      "created_at": "2026-12-20T10:34:20.831491042Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "id": "mimid-ln78.5",
+  "title": "Consent step 5: first-invite consent requests and ConsentRequested",
+  "description": "Implement step 5 of mimid-ln78's approved design. Every local/remote invite ensures a room-scoped request: inspect cached records, don't duplicate pending, don't ask after revoke, attempt keyMaterial once. Add InviteOutcome/ConsentRequested with user/room/already_pending through Store outcomes, front-end protocol ActionResult.value, mimid-agent mapping and mimid-frontend-client, strict codecs/CDDL/C profile comparisons. Multi-invite continues; precedence Queued \u003e ConsentRequested \u003e Accepted; no auto replay. Tests: implicit/contact succeeds first invite, explicit refusal consumes no KeyPackage, pending not duplicated, revoke no request/keyMaterial, same-provider request, batch outcomes. No sub-beads.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T10:34:22.991276338Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T19:14:36.123803203Z",
+  "started_at": "2026-12-20T16:14:26.63681438Z",
+  "closed_at": "2026-12-20T19:14:36.123803203Z",
+  "close_reason": "Implemented in 39e3ab8a and merged into the consent feature branch; direct-room retry and protocol v3 gating fixes, full workspace tests and review passed.",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-ln78.5",
+      "depends_on_id": "mimid-ln78",
+      "type": "parent-child",
+      "created_at": "2026-12-20T10:34:23.053578658Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-ln78.5",
+      "depends_on_id": "mimid-ln78.4",
+      "type": "blocks",
+      "created_at": "2026-12-20T10:34:30.147847085Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

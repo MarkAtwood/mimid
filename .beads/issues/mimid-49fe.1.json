@@ -1,0 +1,27 @@
+{
+  "id": "mimid-49fe.1",
+  "title": "mimid-admin: command parser, wire types, AdminApi and HTTP client",
+  "description": "Plan step (a) of mimid-49fe's design. Create the library crate below both binaries: admin Command enum and parser moved from mimid-server/src/admin.rs, strict request/response types and JSON codec, async AdminApi trait, reqwest loopback client, thiserror non_exhaustive errors, rustdoc limitations and AGENTS.md crate-map row. No dependency on mimid-server or mimid-agent; no command handlers yet beyond the client calls they need. Tests: parser cases, request encoding per command, strict response decoding, client against a fake loopback server.",
+  "acceptance_criteria": "Crate builds in the workspace and feature powerset; every existing admin command has a parser/request test; response decoding is strict; AGENTS.md names the crate and its allowed dependencies.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T19:37:37.201910016Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T21:22:34.073195963Z",
+  "started_at": "2026-12-18T20:28:27.229859752Z",
+  "closed_at": "2026-12-18T21:22:34.073195963Z",
+  "close_reason": "Created mimid-admin with the shared command parser, strict typed local-control request/response codec, async AdminApi, no-proxy loopback reqwest client, redacted token/secret Debug, and dump-file handling. mimid-server's CLI is a thin bridge; routes and authorization stay in the server. Tests cover every command, every response shape including unknown-field and duplicate/trailing rejection, a fake loopback server, real local routes, and the no-proxy child. fmt, clippy, rustdoc, doctests, and the targeted admin tests pass; the interop lockfiles are updated for --locked.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-49fe.1",
+      "depends_on_id": "mimid-49fe",
+      "type": "parent-child",
+      "created_at": "2026-12-18T19:37:37.345581642Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.11.12",
+  "title": "MIMI media reactions as JMAP replies with media",
+  "description": "Implement draft-atwood-jmap-chat-mimi-00 section Reactions: a MIMI media reaction (a reaction that is not an emoji) is carried in JMAP Chat as a reply containing the media, and a JMAP reply containing media is sent as a MIMI media reaction. Emoji reactions keep the existing reactions map. Implements decision mimid-1wgh.388.",
+  "design": "Milestone: MIMI media reactions (mimi-content-10 section 5.3; draft-atwood-jmap-chat-mimi-00 section Reactions; decision mimid-1wgh.388). No mimi-content codec change: the existing NestedPart dispositions and ExternalPart already carry the wire form.\n\nmimid-agent-core:\n- Add ContentOptions.media_reaction: bool, default false. It applies to a send with attachments: send_uploaded_with gives the text part, each media part, and the root (single or processAll MultiPart) disposition reaction; media_reaction false leaves the existing render/attachment dispositions byte-identical. It does not change send_text, send_reaction (emoji), session links, or edits.\n- Add ReceivedMessage.media_reaction_parts(): for a message whose body is a reaction naming inReplyTo and which is not an emoji reaction (ReceivedMessage.reactions() is None), the non-text top-level media parts, external or inline. Existing reactions() remains the emoji path.\n\nmimid-agent-store:\n- Add SendOptions.media_reaction: bool, default false; send_message passes it to ContentOptions. JMAP sets it; other front ends keep normal attachment replies.\n- Received media reactions are already stored as messages with in_reply_to, not in the target's reaction list. Preserve that: a media reaction is a reply with media, not a JMAP Reaction.\n- External media parts use the existing attachment fetch/retry path. Inline non-text media parts of a media reaction are stored in the blob store (held until the save, as fetched attachments are), with fallback file name and media type, so a reply with inline media is not dropped as 'neither text nor attachments nor a call'. A missing blob store reports the part left out without failing the message.\n- Update the attachment module's limitations/docs: emoji reactions are not messages; media reactions are, as replies with media.\n\nmimid-agent-jmap:\n- In the Message/set send path, set SendOptions.media_reaction exactly when replyTo is present and at least one attachment is sent (decision mimid-1wgh.388). Calls to join and text-only replies keep their current paths. The JMAP replyTo stays the target Message, and attachments project normally.\n- Document that media reactions never appear in a Message's reactions map.\n\nTests:\n- Agent-core integration: send an attachment reply with media_reaction true and decode the received MimiContent; assert inReplyTo, reaction disposition on the root and every part, and ReceivedMessage.reactions() None / attachments() sees the media. Cover one media part and text plus two media parts. A media_reaction false control keeps render/attachment.\n- Agent-store integration: send a raw MIMI inline image reaction from a plain agent; the store keeps a reply message with a blob attachment whose bytes match, target reactions empty. Cover external media through the existing fetch path (no inline blob write).\n- Daemon/JMAP end-to-end: two daemons; a reply Message/set with replyTo and an attachment reaches the other account as a reply with the same media and replyTo, not as an entry in the target's reactions. Existing emoji reaction tests stay green.\n- Hostile/edge: non-media content type falls back; an inline part over the blob cap is reported without failing the message; no blob store leaves the message with a problem, not a panic.\n\nChecks per AGENTS: fmt, typos, clippy touched crates all features/targets, tests for touched crates, stable rustdoc -D warnings per touched crate, doc tests. One commit, no sub-beads, no .beads staging, no merge/push/close.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "feature",
+  "assignee": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T07:19:13.945082753Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T08:46:59.601544948Z",
+  "started_at": "2026-12-20T07:19:18.205627085Z",
+  "closed_at": "2026-12-20T08:46:59.601544948Z",
+  "close_reason": "Merged in edda5d76; media reactions map to JMAP media replies both ways, and the full workspace gate passed with 4,555 tests and 19 skipped.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.11.12",
+      "depends_on_id": "mimid-1wgh.11",
+      "type": "parent-child",
+      "created_at": "2026-12-20T07:19:14.026337399Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

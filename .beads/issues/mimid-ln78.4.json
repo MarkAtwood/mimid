@@ -1,0 +1,37 @@
+{
+  "id": "mimid-ln78.4",
+  "title": "Consent step 4: scope-aware agent primitives and FromAllowed",
+  "description": "Implement step 4 of mimid-ln78's approved design. Provider::create_consent_in_room, Agent::allow_in_room/request_consent_in_room, scope-aware consent_id, Store allow_in_room/deny_in_room, service allow/deny optional room URI preserving outstanding request scope. FromAllowed matches (requester, Option\u003croom\u003e): any-room grant or exact room only; other-room grant never global. Tests: local/remote scopes, request acceptance preserves scope, FromAllowed room/any-room matching, URI normalization. No sub-beads.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T10:34:22.415454511Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T16:14:26.434074584Z",
+  "started_at": "2026-12-20T14:56:59.275909101Z",
+  "closed_at": "2026-12-20T16:14:26.434074584Z",
+  "close_reason": "Implemented in d8b69f46 and merged into the consent feature branch; FromAllowed revoke precedence fixes, regression tests and review passed.",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-ln78.4",
+      "depends_on_id": "mimid-ln78",
+      "type": "parent-child",
+      "created_at": "2026-12-20T10:34:22.478403396Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-ln78.4",
+      "depends_on_id": "mimid-ln78.3",
+      "type": "blocks",
+      "created_at": "2026-12-20T10:34:30.03868039Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

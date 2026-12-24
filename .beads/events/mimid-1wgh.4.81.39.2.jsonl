@@ -1,0 +1,6 @@
+{"id":"01a28a26-9146-7695-ad2d-160fb37a96de","issue_id":"mimid-1wgh.4.81.39.2","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-18T17:15:13.094432053Z"}
+{"id":"01a28a26-9150-79cc-ae0d-038bebbfa371","issue_id":"mimid-1wgh.4.81.39.2","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: didwebvh","created_at":"2026-12-18T17:15:13.104642562Z"}
+{"id":"01a28a26-915c-7338-bef8-7774c98ad67b","issue_id":"mimid-1wgh.4.81.39.2","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: spec","created_at":"2026-12-18T17:15:13.116211446Z"}
+{"id":"01a28a26-9168-7bd7-b58f-b720f93b32d2","issue_id":"mimid-1wgh.4.81.39.2","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: virtual-clients","created_at":"2026-12-18T17:15:13.128776696Z"}
+{"id":"01a28a26-9175-7438-8c6f-82fe13279fac","issue_id":"mimid-1wgh.4.81.39.2","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: feature","created_at":"2026-12-18T17:15:13.141277386Z"}
+{"id":"01a28a26-a1cf-78ca-a50a-922ff43f37a1","issue_id":"mimid-1wgh.4.81.39.2","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Chosen by agent in mimid-1wgh.4.81.39; draft text belongs to IETF-i83f, not this repository","created_at":"2026-12-18T17:15:17.327577008Z"}

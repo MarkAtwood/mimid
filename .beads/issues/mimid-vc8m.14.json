@@ -1,0 +1,35 @@
+{
+  "id": "mimid-vc8m.14",
+  "title": "Bound the store's catch-up write: one user's backlog must not hold the gate for seconds",
+  "description": "First follow-up in the order mimid-q13m asked (tools/loadtest; docs/design/multi-user-agent.md §5.2). The write gate and Agent::receive batching work, and no run saw SQLITE_BUSY, but the store's round save (records, self-state and acknowledgement in one transaction) is not split and is the largest transaction left to bound. Quiet catch-up runs: N=30, one user with a 500-message backlog while the other 29 send, target caught up in 621 ms, gate wait mean 24.3 ms / max 176 ms, hold max 143 ms; other users' p50/p99 during catch-up 238/329 ms (113 deliveries), whole phase 242/413 ms. An earlier catch-up run while another workspace test suite was active showed multi-second waits, so measure under controlled load before and after. Bound the transaction size for catch-up while keeping the invariant that a delivery's records and its acknowledgement commit together. Acceptance: tools/loadtest catch-up N=30 B=500 shows lower hold/wait and no lost or duplicated delivery; crash/failed-delivery tests still pass; §5.2 records before/after numbers.",
+  "acceptance_criteria": "tools/loadtest catch-up N=30 B=500 before/after numbers in §5.2; no multi-second hold when run beside competing writes; crash/failed-delivery tests pass; no lost or duplicated delivery.",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T05:46:03.354748153Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T10:04:04.637555215Z",
+  "started_at": "2026-12-18T09:04:32.218951917Z",
+  "closed_at": "2026-12-18T10:04:04.637555215Z",
+  "close_reason": "Implemented bounded catch-up writes. Agent::receive_bounded returns at most MAX_BATCH_DELIVERIES (64) / MAX_BATCH_OCTETS (1 MiB) of one fetch and keeps the rest in memory; Store::sync applies and saves each batch with its own Receipt before receiving the next, so records, self-state registers and acknowledgement still commit together. Tombstone cleanup waits for the last batch. Added tests for bounded store saves, a failed second-batch save followed by reopen/replay (no loss or duplicate), and multi-user gate fairness across a batch boundary; existing crash/failed-delivery tests pass.\n\nMeasured with tools/loadtest catch-up --users 30 --backlog 500 --messages 100 --rate 20 --senders 8 on 18 CPUs/32 GiB, before checkout 9ccf5fbd vs after: target catch-up 1112 -\u003e 1686 ms (other senders get more turns); other-user deliveries before target finished 206 -\u003e 672; others p50/p99 during catch-up 203/297 -\u003e 116/285 ms; whole phase 251/729 -\u003e 200/362 ms; achieved 6.18 -\u003e 10.79 msg/s; gate wait mean/max 25.0/508.9 -\u003e 20.1/111.3 ms; gate hold max 264.7 -\u003e 47.6 ms; SQLITE_BUSY 0; all 500 backlog and 2800 other copies delivered once. Exact commands and table in docs/design/multi-user-agent.md §5.2.\n\nChecks: fmt, typos, clippy -p mimid-agent-core -p mimid-agent-store --all-features --all-targets -D warnings, stable rustdoc -D warnings for both, doctests, interop-tool check loop all pass. Full nextest: 4314/4315 pass; the one failure is pre-existing and unrelated: mimid-agent-store::frontend_api the_traits_cover_what_irc_calls expects StoreApi.operator while mimid-agent-irc calls Store::operator in unchanged code. No commit, push, or .beads staging.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-vc8m.14",
+      "depends_on_id": "mimid-vc8m",
+      "type": "parent-child",
+      "created_at": "2026-12-18T05:46:03.430532974Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-vc8m.14",
+      "depends_on_id": "mimid-q13m",
+      "type": "discovered-from",
+      "created_at": "2026-12-18T05:46:03.491066258Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

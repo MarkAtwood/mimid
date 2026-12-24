@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.386",
+  "title": "Decision: danger sql is execution-unsafe, not secret output",
+  "description": "mimid-49fe.4 classified `danger sql` answers as secret on the premise that they can expose arbitrary database rows. The strict DangerSqlResponse actually contains only rows changed, rooms and warnings; the statement is never returned. JMAP's system Chat must still refuse the command before execution because arbitrary SQL has irreversible side effects, not because its current answer is secret. Competing readings: (A) keep it in output_is_secret and document the conservative conflation; (B) separate output sensitivity from stored-chat execution safety, remove DangerSql from the secret sets, and add Command::allowed_in_system_chat, false for secret-output commands and DangerSql. Chosen B: accurate classification, JMAP still refuses before any request, IRC and the front-end socket may run it with the operator warning, and the statement stays out of logs. INVENTED, NOT FROM SPEC: the system-Chat execution-safety method.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-19T03:54:35.150661671Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-19T03:54:54.418190023Z",
+  "closed_at": "2026-12-19T03:54:54.418190023Z",
+  "close_reason": "Chose separate output sensitivity and system-Chat execution safety after inspecting DangerSqlResponse (rows, rooms, warnings only). Implementation follows in a task.",
+  "labels": [
+    "INVENTED"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.386",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-19T03:54:39.643906541Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

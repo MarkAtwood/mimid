@@ -1,0 +1,31 @@
+{
+  "id": "mimid-hehk.353",
+  "title": "Peer- or user-supplied text logged with % Display in four more places (sync/replace.rs, agent-core x509.rs, agent-store action.rs, server hub/operator.rs)",
+  "description": "Follow-up of mimid-hehk.168 (fixed in runner.rs and agent.rs received(), merge on main). The same kind of log forging remains: sync/replace.rs logs the sender's identity; mimid-agent-core x509.rs x509_certificate_unverified logs problem = %problem; mimid-agent-store action.rs logs the provider's text; mimid-server hub/operator.rs logs a user's identity. Fix: record as a string value (field = value.as_str()) so the text format quotes and escapes it, and do not echo peer-claimed identifiers; one log-forging test per site.",
+  "notes": "Committed as d79685d0 (fix: escape peer text in log fields), rebased onto the batch and fast-forwarded onto main. Worktree and private target removed. Full AGENTS.md gate runs now.\nBatch gate on main at 072b4c55 passed: fmt, typos, clippy, cargo hack feature-powerset, nightly rustdoc, nextest (3941 run, 3941 passed, 17 skipped), doc tests, and all eight interop-tool checks. Disposable target /home/mark/Cache/mimid-target-gate removed. sccache basedirs are configured in ~/.config/sccache/config and exported via SCCACHE_BASEDIRS in ~/.profile and ~/.bashrc for cross-target Rust hits.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "bug",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-15T16:44:41.912984378Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-16T18:02:34.644773687Z",
+  "started_at": "2026-12-16T08:31:43.337903415Z",
+  "closed_at": "2026-12-16T09:52:51.976436387Z",
+  "close_reason": "Fixed on branch hehk353 (uncommitted, per instructions): sync/replace.rs no longer echoes the peer-chosen MLS credential sender in a refused edit/retraction; agent-core x509.rs records problem as an escaped string value; agent-store action.rs records provider cause (and the queued operation) as escaped string values; server hub/operator.rs logs user_index instead of the peer-chosen user bytes. One regression test per site fails on the old behavior and passes now. Evidence: cargo nextest run -p mimid-agent-core -p mimid-agent-store -p mimid-server -p mimid-agent --all-features: 2275 run, 2275 passed, 17 skipped; clippy on those crates --all-features --all-targets -D warnings: passed; RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features on those crates: passed; doc tests: passed; cargo fmt --all --check and typos: passed.",
+  "labels": [
+    "review",
+    "correctness"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.353",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-15T16:44:44.804578288Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

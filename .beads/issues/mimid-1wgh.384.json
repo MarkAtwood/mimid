@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.384",
+  "title": "Decision: mimid has no Tailscale integration",
+  "description": "mimid has no Tailscale integration (Mark, 2026-12-15).\n\nRemoved: [tailnet] identity (IRC login by Tailscale node, the deny list, `tailnet` and `tailnet deny` service commands, PeerIdentity in mimid-agent-irc, PeerIdentify and PeerName in the front-end protocol and the C client, mimid-irc's [tailnet]); [tls] source = \"tailscale\" (certificates from tailscaled's LocalAPI, its consent file, `mimid-agent setup tls`).\n\nWhy: it is not MIMI. It was the one login with no credential, so the costliest part of the authentication surface to keep correct: the 2026-12-11 review found five bugs in it (mimid-hehk.73, .146, .156, .251, .197). It had leaked into the front-end wire protocol, so every front end carried it. An IRC client stores an app password and sends it by SASL, so the loss is one setting per device.\n\nSupersedes, where they concern Tailscale: mimid-1wgh.91, mimid-1wgh.270 (PeerIdentify), mimid-1wgh.277 ([tailnet] without [irc]), mimid-1wgh.303 (tailnet deny), mimid-1wgh.220 (the `tailnet` command), and decisions A6, A7, A8 of docs/design/frontend-auth.md. Do not reintroduce Tailscale-specific code, configuration, protocol or documentation. Binding a plain listener to any address, a tailnet's included (mimid-1wgh.92), is just an address and is unaffected.\n\nWire: PeerIdentify is removed under the existing versions with no new `v`; nothing reading the front-end protocol has been released, and its only sender was mimid-irc from this tree (agent-frontend-protocol.md §4.3 records the removal).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-15T17:04:32.359470554Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-15T17:05:37.086778598Z",
+  "closed_at": "2026-12-15T17:05:37.086778598Z",
+  "close_reason": "Decided by Mark 2026-12-15.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.384",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-15T17:04:34.709088373Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

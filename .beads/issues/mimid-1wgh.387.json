@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.387",
+  "title": "Decision: project AV metadata hints into JMAP Attachment vendor properties",
+  "description": "INVENTED, NOT FROM SPEC. draft-atwood-jmap-chat-00 §Attachment defines blobId, filename, contentType, size and sha256 only; draft-atwood-jmap-chat-mimi-00 has no AV metadata conversion rule. draft-mahy-mimi-av-metadata-02 §3 defines width, height, duration and accessibility_text for MIMI parts, not JMAP.\n\nCompeting readings: (1) put unprefixed width/height/duration/alt properties on JMAP Attachment; (2) put them in vendor-prefixed properties so a future JMAP field cannot collide; (3) do not project them.\n\nChosen: vendor-prefixed extension properties on the JMAP Attachment, using the RFC 8620 §1.8 domain-colon form already used by mimid.invalid:withheld: mimid.invalid:avWidth, mimid.invalid:avHeight, mimid.invalid:avDuration (milliseconds) and mimid.invalid:avAlt (the accessibility text). They are absent when the AV entry has no such hint. They are local presentation metadata only: never sent over MIMI, never used to allocate or fetch, and the sender values are claims.\n\nWhy: JMAP defines no fields for these hints; unprefixed names would invent JMAP surface and could collide with a later standard; the vendor names are preserved by crate-jmap Attachment::extra and are explicit about being mimid's. The four are the fields decision mimid-1wgh.44.46 named. Rotation and preview_index stay in the MIMI codec and are not projected until JMAP has a defined place for them.\n\nSpec pointers: draft-mahy-mimi-av-metadata-02 §3; draft-atwood-jmap-chat-00 §Attachment; draft-atwood-jmap-chat-mimi-00 (no AV mapping); decision mimid-1wgh.44.46; RFC 8620 §1.8.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T00:35:17.514976333Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T00:35:21.601080523Z",
+  "closed_at": "2026-12-20T00:35:21.601080523Z",
+  "close_reason": "Chosen vendor-prefixed JMAP Attachment properties (mimid.invalid:avWidth/avHeight/avDuration/avAlt); implementation in mimid-1wgh.14.1.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.387",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-20T00:35:17.572206668Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

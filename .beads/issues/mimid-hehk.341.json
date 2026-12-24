@@ -1,13 +1,18 @@
 {
   "id": "mimid-hehk.341",
   "title": "docs: PeerClient::catch_up rustdoc still says the out-of-window refusal is HTTP 410 (a response code in a 200 since decision mimid-1wgh.37.104.14)",
-  "status": "open",
+  "notes": "Committed as d20774c4 (docs(server): correct catch-up refusal semantics) and fast-forwarded onto main. Worktree and private target removed. Full AGENTS.md gate runs once after the current batch.",
+  "status": "closed",
   "priority": 3,
   "issue_type": "bug",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-14T04:24:26.382926707Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-14T04:24:26.382926707Z",
+  "updated_at": "2026-12-16T21:03:11.981501924Z",
+  "started_at": "2026-12-16T20:51:15.591333568Z",
+  "closed_at": "2026-12-16T21:02:27.851185997Z",
+  "close_reason": "Fixed PeerClient::catch_up rustdoc in crates/mimid-server/src/peer.rs: catch-up refusals, including outOfWindow with oldest_held, are a CatchUpResponse in HTTP 200 and return Ok(Some(body)); PeerError::Rejected is for non-200 statuses. Verified hub/catchup.rs, http::respond/protocol_body, follower response-code handling, and hub/follower/two-provider catch-up tests; no code mismatch. Checks passed: cargo fmt --all --check; typos; clippy -p mimid-server --all-features --all-targets -- -D warnings; stable RUSTDOCFLAGS=-D warnings cargo doc --no-deps --all-features -p mimid-server; cargo test -p mimid-server --all-features (including doc tests, 0 doc tests). Only peer.rs modified; no commit, push, or staging.",
   "labels": [
     "review"
   ],

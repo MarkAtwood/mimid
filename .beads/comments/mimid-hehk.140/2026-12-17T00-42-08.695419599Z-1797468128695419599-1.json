@@ -1,0 +1,7 @@
+{
+  "id": "1797468128695419599-1",
+  "issue_id": "mimid-hehk.140",
+  "author": "Mark Atwood",
+  "text": "The test-only hook is the `test-panics` feature (a `Service` command that panics), required by the `frontend_request_panic` test target and never enabled in shipping builds. Branch hehk140; changes left uncommitted as instructed.",
+  "created_at": "2026-12-17T00:42:08.695419599Z"
+}

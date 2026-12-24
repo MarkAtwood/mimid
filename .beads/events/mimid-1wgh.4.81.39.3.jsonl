@@ -1,0 +1,6 @@
+{"id":"01a28a26-9157-744e-a3fa-b1a8957e1338","issue_id":"mimid-1wgh.4.81.39.3","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-18T17:15:13.111282946Z"}
+{"id":"01a28a26-9162-7927-ac38-859ca26c2120","issue_id":"mimid-1wgh.4.81.39.3","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: didwebvh","created_at":"2026-12-18T17:15:13.122600715Z"}
+{"id":"01a28a26-916f-7413-afb0-392098a25370","issue_id":"mimid-1wgh.4.81.39.3","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: spec","created_at":"2026-12-18T17:15:13.135267866Z"}
+{"id":"01a28a26-917a-77e9-8dd5-0f1b077cae76","issue_id":"mimid-1wgh.4.81.39.3","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: virtual-clients","created_at":"2026-12-18T17:15:13.146519458Z"}
+{"id":"01a28a26-9183-7dc7-99a9-8d2f8d713166","issue_id":"mimid-1wgh.4.81.39.3","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: feature","created_at":"2026-12-18T17:15:13.155903636Z"}
+{"id":"01a28a26-a1df-75a2-8931-5bad6514b8b3","issue_id":"mimid-1wgh.4.81.39.3","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Chosen by agent in mimid-1wgh.4.81.39; rotation + group-rule removal tested in didwebvh_group","created_at":"2026-12-18T17:15:17.343370078Z"}

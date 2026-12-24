@@ -1,0 +1,37 @@
+{
+  "id": "mimid-ln78.3",
+  "title": "Consent step 3: hosted-room contact and grant sources",
+  "description": "Implement step 3 of mimid-ln78's approved design. Exact-scope consent create/update helpers. Contact v1: dynamic current co-membership of the KeyMaterial request's own room hosted by the target provider, via Weak\u003cHub\u003e oracle into KeyPackages, no stored grant, leaving ends it, revokes still win. Later provider-synced contacts stay out of scope. Tests: contact allows request room only, other/followed rooms no, leave ends, revoke wins, explicit fallback with no oracle. No sub-beads.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T10:34:21.750003742Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T14:56:59.087738587Z",
+  "started_at": "2026-12-20T13:44:54.344632401Z",
+  "closed_at": "2026-12-20T14:56:59.087738587Z",
+  "close_reason": "Implemented in 753e76ea and merged into the consent feature branch; contact/claim race regression tests and review passed.",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-ln78.3",
+      "depends_on_id": "mimid-ln78",
+      "type": "parent-child",
+      "created_at": "2026-12-20T10:34:21.81771338Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-ln78.3",
+      "depends_on_id": "mimid-ln78.2",
+      "type": "blocks",
+      "created_at": "2026-12-20T10:34:29.934058618Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

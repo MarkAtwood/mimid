@@ -1,0 +1,3 @@
+{"id":"01a29304-46e0-7855-91df-570652dc11a0","issue_id":"mimid-ln78.1","event_type":"created","actor":"opencode/ses_d85339997ffe6XOKRrGhshZTUY","old_value":"","new_value":"","created_at":"2026-12-20T10:34:20.768547497Z"}
+{"id":"01a29304-46e4-7084-af38-3e1632a1ecb9","issue_id":"mimid-ln78.1","event_type":"label_added","actor":"opencode/ses_d85339997ffe6XOKRrGhshZTUY","comment":"Added label: human","created_at":"2026-12-20T10:34:20.772038621Z"}
+{"id":"01a2933d-29b3-7606-a80d-88f00f0a6126","issue_id":"mimid-ln78.1","event_type":"closed","actor":"opencode/ses_d85339997ffe6XOKRrGhshZTUY","old_value":"","new_value":"Implemented in e0a72550 and merged into the consent feature branch; targeted checks and review passed.","created_at":"2026-12-20T11:36:28.851396081Z"}

@@ -1,0 +1,7 @@
+{
+  "id": "1797490993280832938-1",
+  "issue_id": "mimid-hehk.165",
+  "author": "Mark Atwood",
+  "text": "Mutation check details (the close reason lost backtick-quoted text to the shell): (1) In received() at agent.rs, changing `claimed != sender` to `false` made both forged-sender tests fail: agent test peer_problems.rs:196 and store test groundwork.rs:2770. The room is franked, so frank::check is a second gate; the mutation still rejects the forged message but with \"the frank does not verify\" instead of the senderUri error, which is what those assertions failed on. (2) In incoming_mls at agent.rs, replacing `r.out_of_sync = out_of_sync;` with a no-op made an_unprocessable_commit... fail at peer_problems.rs:389 with backlog.out_of_sync empty. Both mutations were reverted; git diff shows only test files.",
+  "created_at": "2026-12-17T07:03:13.280832938Z"
+}

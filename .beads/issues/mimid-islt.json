@@ -1,0 +1,18 @@
+{
+  "id": "mimid-islt",
+  "title": "Decide whether JMAP Chat Reaction needs a trust property",
+  "description": "Follow-up to mimid-hehk.276 and decisions mimid-1wgh.380/.208. Message senderDeviceId/senderTrust now move with an edit or retraction from another device and keep the worse mark, but the Reaction object has no trust property, so a reaction's trust cannot be shown or updated the same way. Decide whether to add one to draft-atwood-jmap-chat-00 (which would need Mark's approval for the write), and if so whether it follows the reaction's own device snapshot or the message's. Context: mimid's internal Reaction keeps its own device snapshot (mimid-1wgh.208 amendment), while JMAP Chat's Reaction has only senderId and sentAt.",
+  "design": "DECIDED 2026-12-17 (Mark): add senderDeviceId and senderTrust to Reaction, with the reacting device's own snapshot; independent of the Message author's trust and of the Message's edits/retractions; never rewritten by later verification. Clients may prefer current device trust while the device is listed, then fall back to the snapshot. Rejected senderTrust-only and no-trust: the pair matches Message and keeps attribution of a verified/unverified device consistent; senderTrust-only would not permit current-trust lookup. Write approved with the same answer and committed locally as jmap-chat-spec 37b6cf2 (not pushed). mimid's Reaction record already keeps sender_trust; senderDeviceId will need the reacting device key retained if the projection adds it.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-17T19:40:14.457281538Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-17T20:06:24.60428702Z",
+  "closed_at": "2026-12-17T20:06:24.60428702Z",
+  "close_reason": "Decided and written: jmap-chat-spec 37b6cf2 adds senderDeviceId and senderTrust to Reaction using the reacting device's snapshot, independent of the message and never rewritten by verification. Not pushed.",
+  "labels": [
+    "human"
+  ]
+}

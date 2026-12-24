@@ -1,0 +1,17 @@
+{
+  "id": "mimid-oqje",
+  "title": "Decision: inline operator commands use the user's operator flag; no IRC OPER and no fresh re-authentication",
+  "description": "For bead mimid-9pkw. IRC's connection is already authenticated as exactly one user (MU5/MU6), and JMAP's system Chat belongs to one user. The operator flag on users is set only by the CLI, and one service-layer check (mimid_agent_store::service::users_command) authorizes every operator command.\n\nCHOSEN: no OPER verb and no fresh re-authentication for now. OPER has no O-line or operator block in mimid, and the operator model is per user, not per connection: adding OPER with a password would create a second credential and a second authorization mechanism, while JMAP has no equivalent step-up. The host CLI is the stronger boundary for changing the flag. Every connection of an operator user may run the commands, including a long-lived one; that is accepted and documented in multi-user-agent.md §6, to revisit if a deployment needs step-up.\n\nMIMID/QUOTE and *mimid are the same service path, and JMAP's system Chat uses the same handler, so both front ends have the same authority.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T06:23:49.430895473Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T06:24:05.695137608Z",
+  "closed_at": "2026-12-18T06:24:05.695137608Z",
+  "close_reason": "Chosen and built in mimid-9pkw: operator flag on users, set only by CLI; no OPER and no fresh re-authentication; recorded for the operator guide",
+  "labels": [
+    "human"
+  ]
+}

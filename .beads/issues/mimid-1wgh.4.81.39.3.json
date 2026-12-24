@@ -1,0 +1,30 @@
+{
+  "id": "mimid-1wgh.4.81.39.3",
+  "title": "Decision: removing a virtual-client emulator rotates the shared key and removes the old leaf under the did_webvh rules",
+  "description": "draft-ietf-mls-virtual-clients-02 §6.3 requires removing an emulator from the emulation group, supplying new credentials and authentication key material, updating the virtual client's key material in every higher-level group, and uploading fresh KeyPackages. §6.3 says the application SHOULD revoke long-lived credentials the removed emulator had, and §7.5 explains why: a removed emulator that keeps a valid signing key and credential can rejoin a higher-level group by external Commit. Removing an emulator from the emulation group, or advancing its epoch, alone does not invalidate the old shared key in a higher-level group.\n\nQuestion whether draft-atwood-mls-didwebvh-credential-01 §6.2 \"Revoking a Device\" should describe removal by rotating the shared key. Chosen: yes. The operation is the same one §6.2 already specifies for a revoked device key: (1) append a log entry that drops the old shared key and authorizes a fresh one; (2) in every room, commit a new virtual-client leaf carrying the new key and the new log, the Remove of the old shared-key leaf, and the AppDataUpdate that raises did_webvh_heads. §5.5.3's Authorization rule requires that Remove: a recorded head that no longer authorizes the old key makes the old leaf invalid, and §6.2 already says the required Removes are not a policy choice. A committer whose own leaf is the old shared key cannot send this Commit, because it would remove its own leaf (RFC 9420 §12.2); another member commits the new leaf and the required Remove. The log entry must drop the old key, not merely add the new one, or the old emulator's leaf stays authorized and §7.5's external-Commit rejoin remains possible.\n\nEvidence: crates/mimi-mls/tests/didwebvh_group.rs `removing_an_emulator_rotates_the_shared_key_and_removes_the_old_leaf`. It rotates the log to a fresh shared key, has another member commit, checks the group rules remove the old leaf, checks the new leaf joins and talks, and checks the old key's external-Commit rejoin is refused as Unauthorized. This is a key rotation, not a new kind of \"emulator revocation\": the log need not name individual emulators. The §6.2 wording belongs in the -01 submission (IETF-i83f).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T17:15:13.102051242Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T17:15:17.334898824Z",
+  "closed_at": "2026-12-18T17:15:17.334898824Z",
+  "close_reason": "Chosen by agent in mimid-1wgh.4.81.39; rotation + group-rule removal tested in didwebvh_group",
+  "labels": [
+    "didwebvh",
+    "spec",
+    "virtual-clients",
+    "feature"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.4.81.39.3",
+      "depends_on_id": "mimid-1wgh.4.81.39",
+      "type": "parent-child",
+      "created_at": "2026-12-18T17:15:13.232305414Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

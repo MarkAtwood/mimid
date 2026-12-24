@@ -1,6 +1,7 @@
 {
   "id": "mimid-1wgh.177.1.14",
   "title": "A send may wait about 100 ms for the agent lock behind a sync (seen while porting tests, not investigated)",
+  "notes": "ANNOTATION 2026-12-18 (mimid-5yke): the historical lock_latency numbers referenced in this bead were taken through the harness's bare axum::serve listener, which did not set TCP_NODELAY. They include the Nagle/delayed-ACK mode (about 40 ms on Linux, scheduling-dependent) and are preserved unchanged. The harness now uses mimid_server::net::serve, production's accept path, so new numbers are not directly comparable without this caveat.",
   "status": "closed",
   "priority": 2,
   "issue_type": "task",
@@ -8,7 +9,7 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T02:07:34.453008374Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T09:15:59.933593939Z",
+  "updated_at": "2026-12-18T20:33:34.527710305Z",
   "started_at": "2026-12-02T09:04:02.287660506Z",
   "closed_at": "2026-12-02T09:15:59.933593939Z",
   "close_reason": "02bc2510, merged (ignored measurement test lock_latency.rs). Sync holds the agent lock across Chat/get every sync, top-up round trips, and attachment downloads (up to 16 MiB). 50 ms link: send behind sync 180-213 ms vs 112-124 alone. No code change: design question filed.",

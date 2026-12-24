@@ -1,0 +1,43 @@
+{
+  "id": "mimid-49fe.4",
+  "title": "Shared admin front ends: full IRC surface, safe JMAP subset, secret canaries",
+  "description": "Plan step (d) of mimid-49fe's design, after the CLI and agent migrations. Expose the shared commands on IRC *mimid/MIMID/SQUERY and the non-secret subset in JMAP system Chat. Mark token issuance and any other secret output in the shared result: IRC shows it once to the operator only; JMAP refuses it; no shared handler logs it. Update docs/agent.md, docs/design/multi-user-agent.md §6, docs/operating.md and AGENTS.md security notes.",
+  "acceptance_criteria": "Both front ends use one handler implementation; token output never enters JMAP system Chat or logs; non-secret commands work on both; canaries and documentation tests pass.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T19:37:38.853931107Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-19T00:46:50.906770678Z",
+  "started_at": "2026-12-18T23:14:40.014864291Z",
+  "closed_at": "2026-12-19T00:46:50.906770678Z",
+  "close_reason": "Security follow-up: classified `danger sql` as secret in shared mimid-admin. Command::output_is_secret and Answer::is_secret now include DangerSql because its answer can expose arbitrary database rows (tokens, keys, verifiers), and the handler's fail-closed output flag follows it. JMAP therefore refuses `admin danger sql` before any hub request or SQL execution; IRC and the front-end socket still run it and show the answer once with the secret warning. Updated mimid-admin docs/tests, service/operator/JMAP docs and tests, docs/agent.md, docs/design/multi-user-agent.md §6, docs/operating.md and AGENTS.md. Added the regression test danger_sql_is_refused_before_any_request_reaches_the_hub_and_no_answer_is_stored (request counter unchanged, no rows/warnings answer stored), kept the statement-not-logged canary, and adjusted the non-secret reachability test. Checks: fmt --check, typos, clippy -D warnings on touched crates, stable rustdoc -D warnings on touched crates, mimid-admin tests (26 passed), mimid-admin + mimid-agent-store nextest (615 passed, 2 skipped), mimid-agent-irc + mimid-agent-jmap nextest (232 passed), and the admin front-end/operator tests (8 passed, including the new regression). No commit, push, or .beads staging.\n",
+  "dependencies": [
+    {
+      "issue_id": "mimid-49fe.4",
+      "depends_on_id": "mimid-49fe",
+      "type": "parent-child",
+      "created_at": "2026-12-18T19:37:39.091782442Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-49fe.4",
+      "depends_on_id": "mimid-49fe.2",
+      "type": "blocks",
+      "created_at": "2026-12-18T19:37:39.266005846Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-49fe.4",
+      "depends_on_id": "mimid-49fe.3",
+      "type": "blocks",
+      "created_at": "2026-12-18T19:37:39.427903208Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

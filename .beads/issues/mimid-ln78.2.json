@@ -1,0 +1,37 @@
+{
+  "id": "mimid-ln78.2",
+  "title": "Consent step 2: one decision at keyMaterial and claim time",
+  "description": "Implement step 2 of mimid-ln78's approved design. Consent snapshot in one read transaction; explicit/implicit evaluation order including no account, room/any-room revoke/grant, other-room grants, and contact oracle hook; claim_key_packages BEGIN IMMEDIATE rechecks mode/consent/account on its transaction connection and returns typed refusal before claiming; map to KeyMaterial refusal, never 500. Tests: explicit/implicit, precedence, other-room codes, missing account, claim race. No sub-beads.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T10:34:21.264511867Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T13:44:54.154333748Z",
+  "started_at": "2026-12-20T11:36:29.029070285Z",
+  "closed_at": "2026-12-20T13:44:54.154333748Z",
+  "close_reason": "Implemented in c013702b and merged into the consent feature branch; targeted checks, seed/ignored-fixture verification and review passed.",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-ln78.2",
+      "depends_on_id": "mimid-ln78",
+      "type": "parent-child",
+      "created_at": "2026-12-20T10:34:21.334434688Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-ln78.2",
+      "depends_on_id": "mimid-ln78.1",
+      "type": "blocks",
+      "created_at": "2026-12-20T10:34:29.774102605Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

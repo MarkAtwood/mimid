@@ -1,0 +1,30 @@
+{
+  "id": "mimid-1wgh.4.81.39.2",
+  "title": "Decision: the did_webvh Overview must describe a shared virtual-client key, not only one key per device",
+  "description": "draft-atwood-mls-didwebvh-credential-01 §3 currently says \"The user's DID document is the list of the user's devices. Each device has its own MLS signature key, and each such key is listed in the DID document as an authorized key.\"\n\nQuestion whether the Overview should say that a virtual client may share one key. Chosen: yes. The sentence is inaccurate for draft-ietf-mls-virtual-clients-02: one key can be held by several emulators and appear as one member in each higher-level group (§5), and §5.2 explicitly permits application-provided signing-key material. The Overview should say that the DID document lists the user's authorized MLS signature keys, that a key may belong to one device or be shared by the emulators of one virtual client, and that the log lists each such key once. It should point at the two consequences: adding an emulator is governed by emulation-group admission rather than necessarily by a log entry (Open Issues 7 and 9), and removing one requires the shared-key rotation described in §6.2.\n\nReadings: (a) leave the device-per-key wording and let Open Issues 9 carry the case; (b) revise the Overview so the main trust model covers it. Chosen: (b), because the Overview is the first statement of what a key authorizes, and the unqualified sentence would otherwise be read as forbidding the shared-key case even though §5.3 and §5.5.3 accept it. The Overview must not imply that virtual clients alone give the user control of emulator admission: that depends on the credential the emulation group requires (Open Issue 7). The draft text itself is edited in the IETF-i83f submission, not in this repository.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T17:15:13.088907022Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T17:15:17.320009599Z",
+  "closed_at": "2026-12-18T17:15:17.320009599Z",
+  "close_reason": "Chosen by agent in mimid-1wgh.4.81.39; draft text belongs to IETF-i83f, not this repository",
+  "labels": [
+    "didwebvh",
+    "spec",
+    "virtual-clients",
+    "feature"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.4.81.39.2",
+      "depends_on_id": "mimid-1wgh.4.81.39",
+      "type": "parent-child",
+      "created_at": "2026-12-18T17:15:13.219497938Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

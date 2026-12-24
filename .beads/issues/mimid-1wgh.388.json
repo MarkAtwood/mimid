@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.388",
+  "title": "Decision: a JMAP reply carrying media is a MIMI media reaction",
+  "description": "draft-atwood-jmap-chat-mimi-00 section Reactions says a MIMI media reaction is carried in JMAP Chat as a reply containing the media, and MIMI Content section 5.3 allows a reaction of any media type. Decide how the converting party maps the other direction. Competing readings: (1) implement only MIMI-to-JMAP, leaving no way to send a media reaction from JMAP; (2) treat a JMAP reply that carries one or more attachments as a MIMI media reaction, with every part at disposition reaction, because JMAP supplies no other signal and this is the inverse of the stated mapping; (3) add an invented JMAP marker, which the mapping does not define and another gateway would not set. Chosen: (2). A normal MIMI reply with attachments remains representable by peer implementations, but a reply this gateway sends from JMAP is necessarily a media reaction; text-only replies and JMAP Reactions (emoji) are unchanged. Inline non-text reaction parts are stored as attachments; external media uses the existing attachment path.",
+  "design": "Chosen mapping: Message.replyTo plus one or more Message.attachments becomes a MIMI message with inReplyTo and body disposition reaction, with every text and media part at disposition reaction (mimi-content-10 section 5.3; draft-atwood-jmap-chat-mimi-00 section Reactions). A reply without attachments remains render. A JMAP Reaction remains the emoji path. The inverse mapping is the reason a JMAP user's media reply reaches a MIMI peer as a reaction; there is no JMAP bit to distinguish it from a file reply, so the gateway must choose, and the mapping's sentence is the only interoperable choice.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T07:19:07.220184944Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T07:19:13.818540708Z",
+  "closed_at": "2026-12-20T07:19:13.818540708Z",
+  "close_reason": "Decided: a JMAP reply with media is the inverse of the mapping's media-reaction-as-reply form.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.388",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-20T07:19:07.287496003Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

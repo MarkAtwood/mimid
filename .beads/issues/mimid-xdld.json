@@ -1,0 +1,17 @@
+{
+  "id": "mimid-xdld",
+  "title": "Approve pushing the openmls proposal-order fix",
+  "description": "mimid-hehk.92 is implemented and committed locally on /home/mark/PROJECT/openmls branch mimid-0.9.2 as 75db94d024f495bc3b22668dae49b90c8862a9d5 (ORDER BY rowid plus reload test). The mimid hehk92 worktree pins that revision and its reload test passes with a path patch, but normal cargo resolution cannot fetch the commit until the fork branch is pushed. Mark must approve pushing mimid-0.9.2 to origin; then merge the hehk92 branch and verify the normal gate. Do not push without that approval.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-17T17:07:08.828669037Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-17T18:51:31.86531815Z",
+  "closed_at": "2026-12-17T18:51:31.86531815Z",
+  "close_reason": "Mark approved the push. origin/mimid-0.9.2 is now 75db94d024f495bc3b22668dae49b90c8862a9d5, so mimid can fetch the proposal-order fix.",
+  "labels": [
+    "human"
+  ]
+}

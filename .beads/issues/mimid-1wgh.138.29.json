@@ -1,0 +1,30 @@
+{
+  "id": "mimid-1wgh.138.29",
+  "title": "IRC client packs: configs and extensions for mimid's MIMI verbs",
+  "description": "Make stock IRC clients first-class for mimid's MIMI service verbs. Reuse the existing 'mimid-agent \u003cconfig\u003e setup \u003cclient\u003e \u003cdevice\u003e' output for TLS, SASL and the connection; add a per-client config, script or plugin for the MIMI layer: /mimi-style aliases for MIMID and *mimid, SQUERY and CTCP fallbacks, readable service answers, and the verbs IRC cannot express (leave/unplug/plug, remove/kick, role/ban terms, consent/contacts, invites, identity/verification, msgid, status/resync, calls where a media stack exists). Each client gets an installable artifact under clients/irc/\u003cclient\u003e/, documentation, and an offline test or fixture replay against the real agent that checks the bytes sent and the answers shown. Secrets (app passwords, media-secret) must not be logged or sent to a room. Clients without an extension API get a config-only pack and the /quote MIMID path, with limitations stated. Initial candidates: WeeChat, irssi, HexChat, Textual; config-only for Goguma, Halloy and The Lounge where scripting is not available. Sub-issues per client are filed only after this epic's plan is approved.",
+  "design": "PLAN, approved by Mark 2026-12-18. First wave: WeeChat (Python), irssi (Perl), Goguma (config/command card). HexChat, Textual, Halloy and The Lounge are deferred. Connection setup stays with 'mimid-agent \u003cconfig\u003e setup \u003cclient\u003e \u003cdevice\u003e'; these packs add only the MIMI verb layer.\n\nARCHITECTURE\n- mimid-agent-irc owns an IRC-specific verb catalogue: every service verb is classified common, secret, media, operator or excluded, with usage/summary. Tests hold it to mimid_agent_store::service::VERBS and HELP.\n- A generator example writes committed artifacts under clients/irc/: verbs.json, per-client command tables, and the Goguma card. --check plus a test fail on stale files; users need no build step.\n- Adapters are thin: /mimi, raw MIMID fallback, SQUERY/*mimid documented, predictable service-reply routing, and no remapping of ordinary IRC commands with different semantics.\n- Secret commands (password/passwords, media-secret) and media commands (call, start-call, call-signal, rekey) are excluded from common packs. Config-only clients get raw-command instructions and explicit gaps.\n- Offline tests load the real artifacts with Python/Perl client-API stubs and assert sent bytes and replies; Goguma's card is checked against the catalogue and setup URL output.\n\nSUB-ISSUES: .1 shared catalogue/generator/conformance; .2 WeeChat; .3 irssi; .4 Goguma. Each pack updates docs/agent.md and its README. Full gate and interop checks after the batch.",
+  "notes": "Real-client verification completed after the epic closed: bead mimid-z4o1 (merged 3a95983f) ran WeeChat 4.1.1, irssi 1.4.5 and Goguma 0.9.0. All three install/load and exact-wire paths passed; irssi needed the raw event-notice target-prefix fix and Goguma's card uses /quote PRIVMSG because it has no /msg. Pack READMEs record the evidence.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "epic",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T20:16:02.362790703Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-19T03:17:25.165196408Z",
+  "closed_at": "2026-12-18T23:13:59.479699782Z",
+  "close_reason": "First wave complete: shared service-verb catalogue/generator/conformance harness (mimid-1wgh.138.29.1), WeeChat Python pack (.2), irssi Perl pack (.3), and Goguma config/command card (.4). Generated common tables exclude secret, media, operator and transport-only verbs; offline tests load the real artifacts and check exact sent bytes and service-reply handling. Real-client runs remain documented as manual verification. Full gate on 20279b29 passed (fmt, typos, clippy, feature powerset, rustdoc, workspace nextest, doctests, eight interop tools and loadtest).",
+  "labels": [
+    "agent",
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.29",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-18T20:16:05.10792868Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

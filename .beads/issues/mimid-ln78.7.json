@@ -1,0 +1,45 @@
+{
+  "id": "mimid-ln78.7",
+  "title": "Consent step 7: front-end policy and consent surfaces",
+  "description": "Implement step 7 of mimid-ln78's approved design. GetConsentPolicy/SetConsentPolicy live operations and agent service 'consent policy [explicit|implicit]' bound to authenticated account; mimid-admin uses operator route. Update binary-live-stream.md operation table/CDDL and strict codec tests. Keep consent answers pull-only in consents with scope; pending reciprocal obligations/warnings shown; no JMAP Consent methods. Update docs for explicit default, contact limit, same-provider requests, room-scoped reciprocity, allow/deny scope, migration. Tests: codec, service/system Chat, IRC/JMAP parity, authorization, pull-only output. No sub-beads.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-20T10:34:23.767094015Z",
+  "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+  "updated_at": "2026-12-20T23:31:02.04330564Z",
+  "started_at": "2026-12-20T21:58:14.554804369Z",
+  "closed_at": "2026-12-20T23:31:02.04330564Z",
+  "close_reason": "Implemented in 5d765260 and merged into the consent feature branch; consent policy live operations, service surfaces and room-scoped warning tests passed review.",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-ln78.7",
+      "depends_on_id": "mimid-ln78",
+      "type": "parent-child",
+      "created_at": "2026-12-20T10:34:23.840448557Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-ln78.7",
+      "depends_on_id": "mimid-ln78.5",
+      "type": "blocks",
+      "created_at": "2026-12-20T10:34:30.343968769Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-ln78.7",
+      "depends_on_id": "mimid-ln78.6",
+      "type": "blocks",
+      "created_at": "2026-12-20T10:34:30.4722839Z",
+      "created_by": "opencode/ses_d85339997ffe6XOKRrGhshZTUY",
+      "metadata": "{}"
+    }
+  ]
+}

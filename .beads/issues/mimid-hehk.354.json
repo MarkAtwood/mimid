@@ -1,0 +1,31 @@
+{
+  "id": "mimid-hehk.354",
+  "title": "agent-store: Frontend::before_save loses the source behind FileError::Frontend",
+  "description": "Found while implementing mimid-hehk.124. `Frontend::before_save` returns `Result\u003c_, String\u003e` (`FileError::Frontend(String)`), so an in-process front end that fails to show a sync\\u0027s changes can only hand back a rendered string and the source chain is lost at the reporting boundary, as it was for the errors fixed in mimid-hehk.124.\n\nThis is a separate public API change from mimid-hehk.124 and was deliberately left unchanged there. The extension point should return an open-ended error that preserves sources. AGENTS.md keeps anyhow to binaries, so the fitting form is `Result\u003c_, Box\u003cdyn std::error::Error + Send + Sync\u003e\u003e` (as AgentError uses), not anyhow::Error; assess all implementations and callers before changing it.\n\nAcceptance: `Frontend::before_save` preserves a front end error\\u0027s source chain into the sync report/log, with a regression test whose outer error has a source, and no peer/hub-visible text gains causes.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T06:32:28.877432433Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T12:02:39.709625797Z",
+  "started_at": "2026-12-18T10:47:47.432889434Z",
+  "closed_at": "2026-12-18T12:02:39.709625797Z",
+  "close_reason": "Frontend::before_save now returns Result\u003c(), FrontendError\u003e (Box\u003cdyn Error + Send + Sync\u003e, not anyhow); FileError::Frontend and the new PersistError::Frontend hold it as #[source], the runner logs the whole SyncError, and JMAP's sync/persist path preserves the chain. Updated JmapExt, IrcExt and every test impl; regression tests prove a front end's outer error and its source survive into the sync error and the agent_sync_failed log, with no peer/hub-bound text changed. Verified: fmt, typos, clippy -D warnings (mimid-agent-store/-jmap/-irc, all targets/features), stable rustdoc -D warnings for those crates, cargo nextest --workspace --all-features (4320 passed, 19 skipped), cargo test --workspace --all-features --doc. No commit, push or .beads staging.",
+  "labels": [
+    "error-handling",
+    "idiomatic-rust",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.354",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-18T06:32:29.217007207Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

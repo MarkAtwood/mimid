@@ -1,0 +1,35 @@
+{
+  "id": "mimid-49fe.3",
+  "title": "Agent: use mimid-admin for hub admin and inline operator commands",
+  "description": "Plan step (c) of mimid-49fe's design, after the crate. Replace mimid-agent/src/users.rs's private Admin helper with the shared client, including enrolment operations (hub sender, account existence, create/delete user, issue token, close room, rooms of one user). Keep mimid_agent_store::service as the one authorization check for inline operators and route IRC and JMAP through the same shared handlers. No dependency on mimid-server.",
+  "acceptance_criteria": "The agent's admin operations all go through mimid-admin; a non-operator is refused on IRC and JMAP; enrolment and removal tests pass; no second authorization path is added.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-18T19:37:38.222612196Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-18T22:30:06.68224065Z",
+  "started_at": "2026-12-18T21:55:55.095459318Z",
+  "closed_at": "2026-12-18T22:30:06.68224065Z",
+  "close_reason": "Agent admin operations now use mimid-admin's AdminClient and handler. Added AdminClient::with_timeout (CLI default unchanged), typed command/answer mappings for hub-sender, add-user, token with HUB_TOKEN_NAME, account existence/deletion, close-room and rooms_of_only, with transport/refusal/malformed/loopback mapping preserved. mimid_agent_store::service remains the inline authorization boundary; IRC/JMAP operator paths use the same users handlers. Tests: mimid-admin 25/25; full nextest mimid-admin+mimid-agent+mimid-agent-store 1221 passed, 2 skipped; clippy -D warnings, stable rustdoc -D warnings, doctests, cargo fmt --check, typos all pass.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-49fe.3",
+      "depends_on_id": "mimid-49fe",
+      "type": "parent-child",
+      "created_at": "2026-12-18T19:37:38.382759698Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-49fe.3",
+      "depends_on_id": "mimid-49fe.1",
+      "type": "blocks",
+      "created_at": "2026-12-18T19:37:38.552387589Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

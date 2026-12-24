@@ -2,13 +2,15 @@
   "id": "mimid-hehk.349",
   "title": "didwebvh -01 §5.2 Lengths: base58btc text over 4,096 characters MUST be rejected; check proofValue and other base58btc fields (crate-jmap did:webvh verifier)",
   "description": "From mimid-hehk.346/347: mls-didwebvh applies the 4,096-digit limit to updateKeys only. Other base58btc text (proofValue, etc.) is decoded in crate-jmap; check whether it enforces the limit. A fix there needs Mark's per-write approval.",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-14T20:06:22.556984273Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-14T20:06:22.556984273Z",
+  "updated_at": "2026-12-17T20:05:14.280517788Z",
+  "closed_at": "2026-12-17T20:05:14.280517788Z",
+  "close_reason": "No crate-jmap write needed. Its decode_base58btc caps all decoded base58btc at MAX_MULTIBASE_LEN = 256 characters (crate-jmap-did-types/src/key.rs:254), and both proofValue and multikeys use it. That is stricter than the draft's 4,096-character limit and cannot reject a valid Ed25519 multikey (~50) or proofValue (~88). A longer value is invalid for its field anyway. Mark chose no write on 2026-12-17.",
   "labels": [
     "human",
     "review"
