@@ -25,16 +25,6 @@ all-features = true
 
 [advisories]
 ignore = [
-    # Not applicable: rustls-platform-verifier 0.7.1 depends on
-    # webpki-root-certs only for `target_arch = "wasm32"`, where it supplies
-    # the root store. The package is in Cargo.lock because Cargo records
-    # every target's dependencies, but mimid builds no wasm target, so the
-    # crate is never compiled.
-    {
-        id = "RUSTSEC-2026-0383",
-        reason = "not compiled: webpki-root-certs is a wasm32-only dependency of rustls-platform-verifier; mimid builds no wasm target",
-    },
-
     # Applies: elliptic-curve 0.13.8 (p256/k256/p384/ecdsa, reached through
     # openmls_rust_crypto and hpke-rs-rust-crypto) does secret-scalar
     # arithmetic with crypto-bigint 0.5.5. No compatible fix exists:
