@@ -6,11 +6,10 @@
   "status": "open",
   "priority": 4,
   "issue_type": "task",
-  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-24T16:33:50.019611459Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-24T19:02:53.33140682Z",
+  "updated_at": "2026-12-24T23:39:08.316719578Z",
   "started_at": "2026-11-24T19:01:40.852227132Z",
   "labels": [
     "auth",
