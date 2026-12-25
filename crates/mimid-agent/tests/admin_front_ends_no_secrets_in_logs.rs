@@ -3,8 +3,7 @@
 //! output while an operator runs `admin token`, `admin provider-key
 //! --private`, `admin dump <key material> --to <file>` and `admin danger
 //! sql` from IRC holds none of the issued token, the private key, the
-//! dump's rows, the statement, or the answer `danger sql` can expose.
-//! The audit events name who and what.
+//! dump's rows, or the statement. The audit events name who and what.
 //!
 //! Its own test binary, because the capture is a process-wide `tracing`
 //! subscriber.
@@ -160,7 +159,7 @@ async fn no_admin_secret_reaches_the_log_or_stored_notices() {
     );
     assert!(
         danger.iter().any(|line| line.contains("sent only")),
-        "the secret answer warns: {danger:#?}"
+        "the operator warning: {danger:#?}"
     );
 
     // Nothing secret is in a record the front ends read, either.

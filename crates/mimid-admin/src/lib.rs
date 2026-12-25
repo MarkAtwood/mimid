@@ -11,15 +11,17 @@
 //! The client is loopback only and disables proxies, so a configured
 //! bearer token cannot leave the host. [`AdminToken`] has a redacted
 //! `Debug`, and response bodies are never included in `Debug` output:
-//! token issuance, a private provider-key export and a `danger sql`
-//! answer are secret.
+//! token issuance and a private provider-key export are secret.
 //!
 //! [`handle`] runs a command through any [`AdminApi`] and returns an
 //! [`Output`] that says whether the answer is secret. The CLI's
 //! [`run`] uses it, so every front end shares the same command handling
 //! and the same classification: a front end that logs or stores output
 //! can refuse [`Output::is_secret`] instead of guessing from command
-//! names.
+//! names. A front end that stores answers asks
+//! [`Command::allowed_in_system_chat`] before it runs a command: that
+//! also refuses `danger sql`, whose answer is public but whose statement
+//! has irreversible side effects (decision mimid-1wgh.386).
 //!
 //! # Commands
 //!
@@ -53,10 +55,12 @@
 //! the one private seed the operator named.
 //!
 //! A statement given to `danger sql` is never logged: it may contain a
-//! verifier or a key. Its answer is secret too: it can expose arbitrary
-//! database rows, including tokens, keys and verifiers. It reports the
-//! rows changed, the rooms the hub then holds, and the tables it named
-//! that cost another provider or user.
+//! verifier or a key. Its answer is not secret: it reports only the rows
+//! changed, the rooms the hub then holds, and the tables it named that
+//! cost another provider or user. The statement can still change or
+//! destroy the database, so a system Chat refuses it before execution
+//! ([`Command::allowed_in_system_chat`]); IRC and the front-end socket
+//! run it for the operator with a warning.
 //!
 //! # Limitations
 //!
@@ -74,8 +78,8 @@
 //!   [`Output::is_secret`] before logging, storing or forwarding it.
 //!   Secret classification knows the server's key-material tables by
 //!   name; a server that adds one must add it to [`KEY_MATERIAL_TABLES`]
-//!   in the same change. Every `danger sql` answer is secret, because
-//!   the statement can expose arbitrary database rows.
+//!   in the same change. [`Command::allowed_in_system_chat`] is the
+//!   separate execution-safety rule for a stored-answer Chat.
 //!
 //! [`SocketAddr`]: std::net::SocketAddr
 

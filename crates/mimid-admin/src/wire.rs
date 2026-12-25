@@ -413,8 +413,8 @@ pub enum Answer {
     DumpTables(DumpTablesResponse),
     /// `dump table`.
     DumpTable(DumpTableResponse),
-    /// `danger sql`. Secret: its answer can expose arbitrary database
-    /// rows, including tokens, keys and verifiers.
+    /// `danger sql`. Its answer carries only the rows changed, the
+    /// rooms the hub then held and the warnings.
     DangerSql(DangerSqlResponse),
     /// `views room`.
     RoomView(RoomView),
@@ -483,13 +483,14 @@ impl Answer {
     ///
     /// The same classification as the command that produced it
     /// ([`Command::output_is_secret`](crate::Command::output_is_secret)):
-    /// a bearer token, the provider's private signing key, the rows of
-    /// a table the server marks as key material, or the answer of
-    /// `danger sql`, which can expose arbitrary database rows.
+    /// a bearer token, the provider's private signing key, or the rows of
+    /// a table the server marks as key material. A `danger sql` answer is
+    /// not secret: it carries only the rows changed, the rooms the hub
+    /// then held and the warnings.
     #[must_use]
     pub fn is_secret(&self) -> bool {
         match self {
-            Self::Token(_) | Self::PrivateProviderKey(_) | Self::DangerSql(_) => true,
+            Self::Token(_) | Self::PrivateProviderKey(_) => true,
             Self::DumpTable(dump) => is_key_material_table(&dump.table),
             _ => false,
         }

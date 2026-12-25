@@ -76,7 +76,7 @@
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) | refused (decision mimid-1wgh.221) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
 //! | `users list`, `users add <name>`, ... | the operator's user management (bead mimid-9pkw; [`operator`]): the CLI's `users` commands through the daemon's roster, after one check of the user's operator flag | yes, except `users add` and `users password`, whose new password may not be stored in a system Chat notice (decision mimid-1wgh.221) |
-//! | `admin <command> ...` | the hub's loopback admin commands (bead mimid-49fe.4): [`mimid_admin::Command`]'s parser and handler through `[provider] admin`, after the same one check of the operator flag | yes, except `token`, `provider-key --private`, a key-material `dump`, and `danger sql`, whose answers are secret and may be shown only once, to the operator |
+//! | `admin <command> ...` | the hub's loopback admin commands (bead mimid-49fe.4): [`mimid_admin::Command`]'s parser and handler through `[provider] admin`, after the same one check of the operator flag | yes, except `token`, `provider-key --private`, a key-material `dump`, whose answers are secret and may be shown only once, to the operator, and `danger sql`, whose arbitrary SQL can change or destroy the hub's database with no undo; both are refused here before execution |
 //! | `push` | lists the user's Web Push subscriptions, oldest first, each with its short stable id: front end, the credential that registered it, when made, and the push service's host only, never the endpoint's path or keys ([`push`]; beads mimid-hehk.254, mimid-hehk.326) | yes |
 //! | `push drop <id>` | drops the subscription whose full id starts with `id`, naming it (`PushSubscriptions::unregister`); an id that names none or more than one is refused, never guessed | yes |
 //! | `remove <room> <user>[,<user>...] [<reason>]` | as IRC's `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182; [`rooms`]) | yes |
@@ -145,9 +145,11 @@
 //!   without that configuration (bead mimid-49fe.4). Their answer is the
 //!   CLI's JSON, or `written to <path>` for a dump to a file. A command
 //!   whose answer is secret is refused where the answer would be stored,
-//!   before it runs; elsewhere it is shown once. `danger sql` is one:
-//!   its answer can expose arbitrary database rows, including tokens,
-//!   keys and verifiers, and its statement is not written to a log.
+//!   before it runs; elsewhere it is shown once. `danger sql` is refused
+//!   there too, although its answer is only counts, because its statement
+//!   can change or destroy the hub's database with no undo; on IRC and
+//!   over the front-end socket it runs with a warning, and its statement
+//!   is not written to a log (decision mimid-1wgh.386).
 
 pub mod calls;
 pub mod catalogue;
@@ -323,7 +325,8 @@ pub const HELP: &[&str] = &[
     "  admin <command> [argument ...]  operator: run the hub's admin command,",
     "                as `mimid admin <config.toml>` takes it, through",
     "                [provider] admin; the answer is its JSON, or the file a",
-    "                dump wrote; a secret answer is shown once only",
+    "                dump wrote; a secret answer is shown once only, and",
+    "                danger sql runs with a warning",
     "  push          list your Web Push subscriptions, each with its short",
     "                stable id: the front end, the password that registered",
     "                it, when, and the push service's host",
@@ -2026,15 +2029,24 @@ fn authorized_operator<C: Caller + Send>(
 const SECRET_SHOWN_ONCE: &str = "this answer is secret and is sent only to the connection that \\
      asked, once; the client may log it, so keep it nowhere else";
 
+/// The operator's warning after `danger sql`: its answer is not secret,
+/// but the statement's changes cannot be undone, and the answer goes
+/// only to the connection that asked.
+const DANGER_SQL_SHOWN_ONCE: &str = "the statement ran with the operator's authority and cannot be undone; \\
+     its answer is sent only to the connection that asked, once, and the client may log it";
+
 /// `admin <command> ...` (bead mimid-49fe.4): the hub's shared admin
 /// handler, through `[provider] admin`, after the same
 /// [`authorized_operator`] check as `users`.
 ///
-/// A command whose [`mimid_admin::Command::output_is_secret`] is set is
-/// refused before it runs where the answer would be stored (JMAP's
-/// system Chat). The handler's [`mimid_admin::CommandOutput::is_secret`]
-/// is then the fail-closed check: if a transport ever marks an answer
-/// secret that the command did not predict, it is not shown there.
+/// A command for which [`mimid_admin::Command::allowed_in_system_chat`]
+/// is false is refused before it runs where the answer would be stored
+/// (JMAP's system Chat): that is every command whose answer is secret
+/// and `danger sql`, whose side effects are irreversible even though its
+/// answer is only counts (decision mimid-1wgh.386). The handler's
+/// [`mimid_admin::CommandOutput::is_secret`] is then the fail-closed
+/// check: if a transport ever marks an answer secret that the command
+/// did not predict, it is not shown there.
 async fn admin_command<C: Caller + Send>(caller: &mut C, command: mimid_admin::Command) {
     let name = command.name();
     let qualified = format!("admin.{name}");
@@ -2044,10 +2056,12 @@ async fn admin_command<C: Caller + Send>(caller: &mut C, command: mimid_admin::C
         return;
     };
     // Decision mimid-1wgh.221: an answer stored for every client of the
-    // account is no place for a secret. This check is before execution:
-    // the command's side effect (a token issued, a dump written) must
-    // not happen. The handler's flag is checked again afterwards.
-    if command.output_is_secret() && !caller.secrets_shown_once() {
+    // account is no place for a secret; decision mimid-1wgh.386: nor for
+    // a command that runs arbitrary SQL with no undo. This check is
+    // before execution: the command's side effect (a token issued, a
+    // dump written, a statement run) must not happen. The handler's
+    // secret flag is checked again afterwards.
+    if !caller.secrets_shown_once() && !command.allowed_in_system_chat() {
         audit("secret-refused");
         caller.say(operator::NO_STORED_SECRET);
         return;
@@ -2066,6 +2080,8 @@ async fn admin_command<C: Caller + Send>(caller: &mut C, command: mimid_admin::C
                 }
                 if secret {
                     caller.say(SECRET_SHOWN_ONCE);
+                } else if matches!(&command, mimid_admin::Command::DangerSql(_)) {
+                    caller.say(DANGER_SQL_SHOWN_ONCE);
                 }
                 "ok"
             }

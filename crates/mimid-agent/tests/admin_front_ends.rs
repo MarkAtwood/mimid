@@ -8,7 +8,10 @@
 //!   handler's JSON. A secret command (`token`, `provider-key --private`,
 //!   a key-material `dump`) is refused in the system Chat before the
 //!   hub's admin API is called, and over IRC is shown once to the
-//!   operator only.
+//!   operator only. `danger sql` is refused there too, not because its
+//!   answer is secret but because its SQL can change or destroy the
+//!   hub's database with no undo (decision mimid-1wgh.386); over IRC it
+//!   runs with the operator's warning.
 //!
 //! Oracles: the admin API's request count, the service NOTICEs, the
 //! system Chat notices, and the hub's own records.
@@ -279,6 +282,38 @@ async fn danger_sql_is_refused_before_any_request_reaches_the_hub_and_no_answer_
         1,
         "one refusal is stored: {stored}"
     );
+
+    // The front-end socket is an operator-only answer, so the same
+    // command runs there: the hub is asked, and the answer carries the
+    // operator warning even though it is not secret.
+    let before = hits.count("/local/v1/");
+    let socket_answer = mimid_agent_store::service::run_for_socket(
+        Arc::clone(&daemon.alice),
+        None,
+        "test",
+        "test",
+        "admin danger sql DELETE FROM outbox WHERE 0",
+    )
+    .await;
+    assert_eq!(
+        hits.count("/local/v1/"),
+        before + 1,
+        "the socket's command did not run: {socket_answer:#?}"
+    );
+    assert!(
+        socket_answer.iter().any(|line| line.starts_with('{')),
+        "{socket_answer:#?}"
+    );
+    assert!(
+        socket_answer
+            .iter()
+            .any(|line| line.contains("cannot be undone")),
+        "the operator warning: {socket_answer:#?}"
+    );
+    assert!(
+        socket_answer.iter().any(|line| line.contains("sent only")),
+        "the answer goes only to the front end that asked: {socket_answer:#?}"
+    );
     drop(alice_client);
     daemon.stop().await;
 }
@@ -305,7 +340,6 @@ async fn secret_admin_commands_are_refused_before_execution_in_jmap_and_shown_on
     let mut refused = vec![
         format!("admin token {bob_uri}"),
         "admin provider-key --private".to_owned(),
-        "admin danger sql DELETE FROM outbox WHERE 0".to_owned(),
     ];
     let mut dumps = Vec::new();
     for table in mimid_admin::KEY_MATERIAL_TABLES {

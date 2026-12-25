@@ -11,7 +11,7 @@
 //! caller gets the same rule: a new file with mode 0600 on Unix, and an
 //! existing path refused, a symlink included. No handler logs the answer
 //! or the command: a token, a private key, key material, and a `danger
-//! sql` statement and its answer are all secrets.
+//! sql` statement stay out of logs and audit events.
 
 use std::path::{Path, PathBuf};
 
@@ -23,8 +23,7 @@ use crate::{AdminApi, AdminError, AdminResponse, Answer, Command};
 pub enum Sensitivity {
     /// Ordinary operator output.
     Public,
-    /// A token, a private key, key material, or a `danger sql` answer
-    /// that can expose arbitrary database rows.
+    /// A token, a private key, or key material.
     Secret,
 }
 
@@ -41,9 +40,8 @@ impl Sensitivity {
 /// The answer is decoded strictly into its typed form, and the original
 /// JSON is kept so `mimid admin` can print the server's answer byte for
 /// byte. [`is_secret`](Self::is_secret) says whether that answer is a
-/// bearer token, the provider's private signing key, a table dump
-/// whose rows are key material, or a `danger sql` answer that can
-/// expose arbitrary database rows. `Debug` prints neither the body nor the
+/// bearer token, the provider's private signing key, or a table dump
+/// whose rows are key material. `Debug` prints neither the body nor the
 /// answer.
 #[derive(Clone)]
 pub struct CommandOutput {

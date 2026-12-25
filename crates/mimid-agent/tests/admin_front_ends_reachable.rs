@@ -128,9 +128,10 @@ async fn every_non_secret_admin_command_is_reachable_on_both_front_ends() {
         "admin provider-key".to_owned(),
         "admin dump tables".to_owned(),
         "admin dump account".to_owned(),
-        // `danger sql` is secret: its answer can expose arbitrary
-        // database rows, so the system Chat refuses it before running
-        // it (admin_front_ends.rs); IRC runs it.
+        // `danger sql` is not secret output: its answer is counts. The
+        // system Chat still refuses it before running it, because
+        // arbitrary SQL can change or destroy the hub's database with
+        // no undo (decision mimid-1wgh.386); IRC runs it.
         format!("admin views room {missing_room}"),
         "admin views retention".to_owned(),
         "admin views followers".to_owned(),

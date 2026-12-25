@@ -1468,8 +1468,11 @@ fn the_operator_users_commands_parse() {
 }
 
 /// Bead mimid-49fe.4: the shared hub-admin commands are the CLI's
-/// parser after `admin`, and the secret ones are those
-/// `mimid_admin::Command::output_is_secret` names.
+/// parser after `admin`; the secret ones are those
+/// `mimid_admin::Command::output_is_secret` names, and the system Chat
+/// also refuses `danger sql` through
+/// `mimid_admin::Command::allowed_in_system_chat` (decision
+/// mimid-1wgh.386).
 #[test]
 fn the_shared_admin_commands_parse_after_admin() {
     use mimid_admin::{Command as Admin, ViewKind};
@@ -1569,12 +1572,12 @@ fn the_shared_admin_commands_parse_after_admin() {
         "admin dump hub_secret",
         "admin dump token --to /tmp/x",
         "admin dump provider_signing_key",
-        "admin danger sql DELETE FROM outbox WHERE 0",
     ] {
         let Command::Admin(command) = parse(secret, &IRC) else {
             panic!("{secret} did not parse as admin");
         };
         assert!(command.output_is_secret(), "{secret}");
+        assert!(!command.allowed_in_system_chat(), "{secret}");
     }
     for public in [
         "admin hub-sender",
@@ -1584,10 +1587,18 @@ fn the_shared_admin_commands_parse_after_admin() {
         "admin dump account",
         "admin tokens mimi://a.example/u/bob",
         "admin consent-policy mimi://a.example/u/bob",
+        "admin danger sql DELETE FROM outbox WHERE 0",
     ] {
         let Command::Admin(command) = parse(public, &IRC) else {
             panic!("{public} did not parse as admin");
         };
         assert!(!command.output_is_secret(), "{public}");
+        if matches!(command, Admin::DangerSql(_)) {
+            // The answer is counts only; arbitrary SQL still has no
+            // undo, so the system Chat refuses it before execution.
+            assert!(!command.allowed_in_system_chat(), "{public}");
+        } else {
+            assert!(command.allowed_in_system_chat(), "{public}");
+        }
     }
 }

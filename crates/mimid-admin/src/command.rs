@@ -257,8 +257,9 @@ impl Command {
     /// A token and the provider's private signing key are credentials.
     /// A table dump is secret exactly when the server marks that table
     /// as key material ([`KEY_MATERIAL_TABLES`](crate::KEY_MATERIAL_TABLES)).
-    /// A `danger sql` answer is secret: the statement can read or return
-    /// arbitrary database rows, including tokens, keys and verifiers.
+    /// A `danger sql` answer is not one: it holds only the rows changed,
+    /// the rooms the hub then held and the warnings
+    /// ([`DangerSqlResponse`](crate::DangerSqlResponse)).
     /// A caller that must not show or store a secret asks this before it
     /// runs the command, so the command's side effect cannot happen
     /// first. The handler's [`crate::CommandOutput::is_secret`] is the
@@ -266,10 +267,27 @@ impl Command {
     #[must_use]
     pub fn output_is_secret(&self) -> bool {
         match self {
-            Self::Token { .. } | Self::ProviderKeyPrivate | Self::DangerSql(_) => true,
+            Self::Token { .. } | Self::ProviderKeyPrivate => true,
             Self::DumpTable { table, .. } => is_key_material_table(table),
             _ => false,
         }
+    }
+
+    /// Whether this command may run in a system Chat, whose request and
+    /// answer are stored for every client of the account.
+    ///
+    /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.386): output
+    /// sensitivity and execution safety are different questions. This is
+    /// false for every command whose answer is secret
+    /// ([`output_is_secret`](Self::output_is_secret)) and for
+    /// [`DangerSql`](Self::DangerSql), whose statement can change or
+    /// destroy the hub's database with no undo even though its answer is
+    /// only counts. A caller that stores answers must ask this before it
+    /// runs the command; IRC and the front-end socket, whose answers go
+    /// only to the operator's connection, do not.
+    #[must_use]
+    pub fn allowed_in_system_chat(&self) -> bool {
+        !self.output_is_secret() && !matches!(self, Self::DangerSql(_))
     }
 
     /// The response this command expects.

@@ -166,9 +166,6 @@ fn commands_classify_their_output_before_running() {
             table: "provider_signing_key".to_owned(),
             to: Some("/tmp/key".into()),
         },
-        // The statement can read arbitrary rows: tokens, keys,
-        // verifiers.
-        Command::DangerSql("select 1".to_owned()),
     ];
     let public = [
         Command::Users,
@@ -187,12 +184,51 @@ fn commands_classify_their_output_before_running() {
             user: "mimi://a.example/u/alice".to_owned(),
             mode: Some(mimid_admin::ConsentMode::Implicit),
         },
+        // The answer is counts only; the statement's side effects are
+        // the reason a system Chat refuses it.
+        Command::DangerSql("select 1".to_owned()),
     ];
     for command in secret {
         assert!(command.output_is_secret(), "{}", command.name());
     }
     for command in public {
         assert!(!command.output_is_secret(), "{}", command.name());
+    }
+}
+
+#[test]
+fn a_system_chat_refuses_secret_output_and_danger_sql_before_running_them() {
+    let refused = [
+        Command::Token {
+            user: "mimi://a.example/u/alice".to_owned(),
+            name: None,
+        },
+        Command::ProviderKeyPrivate,
+        Command::DumpTable {
+            table: "hub_secret".to_owned(),
+            to: None,
+        },
+        Command::DangerSql("DELETE FROM outbox WHERE 0".to_owned()),
+    ];
+    let allowed = [
+        Command::Users,
+        Command::ProviderKey,
+        Command::Tokens("mimi://a.example/u/alice".to_owned()),
+        Command::DumpTable {
+            table: "account".to_owned(),
+            to: None,
+        },
+        Command::DumpTables,
+        Command::ConsentPolicy {
+            user: "mimi://a.example/u/alice".to_owned(),
+            mode: Some(mimid_admin::ConsentMode::Implicit),
+        },
+    ];
+    for command in refused {
+        assert!(!command.allowed_in_system_chat(), "{}", command.name());
+    }
+    for command in allowed {
+        assert!(command.allowed_in_system_chat(), "{}", command.name());
     }
 }
 
@@ -283,14 +319,14 @@ fn ordinary_answers_are_public() {
 }
 
 #[test]
-fn danger_sql_answers_are_secret() {
+fn danger_sql_answers_are_public() {
     let answer = Answer::decode(
         ResponseKind::DangerSql,
         br#"{"rooms":1,"rows":2,"warnings":["room: another provider holds it"]}"#,
     )
     .unwrap();
-    assert_eq!(classify(&answer), Sensitivity::Secret);
-    assert!(answer.is_secret());
+    assert_eq!(classify(&answer), Sensitivity::Public);
+    assert!(!answer.is_secret());
 }
 
 #[tokio::test]
@@ -325,7 +361,7 @@ async fn the_handler_passes_the_command_to_the_api() {
 }
 
 #[tokio::test]
-async fn debug_output_never_carries_a_commands_secret_statement() {
+async fn debug_output_never_carries_a_danger_sql_statement() {
     let statement = "INSERT INTO token VALUES ('a-secret-verifier')";
     let command = Command::DangerSql(statement.to_owned());
     let output = handle(
@@ -337,7 +373,7 @@ async fn debug_output_never_carries_a_commands_secret_statement() {
     )
     .await
     .unwrap();
-    assert!(output.is_secret(), "a danger sql answer can expose rows");
+    assert!(!output.is_secret(), "the answer holds counts only");
     let shown = format!("{output:?}");
     assert!(!shown.contains(statement), "{shown}");
     assert!(!shown.contains("a-secret-verifier"), "{shown}");

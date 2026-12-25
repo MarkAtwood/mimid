@@ -67,7 +67,7 @@ included.
 |---|---|---|
 | `mimid-telemetry` | What each binary (`mimid`, `mimid-agent`, `mimid-irc`) says about itself: the log's JSON format and the event-name policy all three keep, the `[telemetry]` OpenTelemetry export (`tracing` stays the instrumentation API; beads mimid-bfzm, mimid-ndov, mimid-c90r), and the refusals whose lines are rate limited and whose count is `mimid.refusals` (bead mimid-sami) | Depend on any other mimid crate; hold a call site, or an instrument named in one binary's own vocabulary |
 | `mimid-test-rules` | The rules the workspace's test code and events keep that no compiler checks, checked by reading the sources under `crates/`: a `sleep` in test code carries `// clock is the event: <why>` on its line (bead mimid-67e0); an INFO, WARN or ERROR event has a `name:`, and a DEBUG or TRACE event has none except the named sweeps (bead mimid-hehk.207) | Depend on any crate; ship; build or run the code it reads |
-| `mimid-admin` | The hub-admin `Command` parser, the typed `/local/v1` request and response JSON with its strict codec, the async `AdminApi` trait, the no-proxy loopback reqwest client, and the command handlers that return structured output whose secret flag marks token issuance, private provider-key export, key-material table dumps and `danger sql` answers that can expose arbitrary database rows, shared by `mimid` and the agent (bead mimid-49fe): one home for command parsing, endpoint paths, bearer authentication, command handling and `dump <table> --to` file handling | Depend on any other mimid crate; serve the admin endpoints or hold hub and store types |
+| `mimid-admin` | The hub-admin `Command` parser, the typed `/local/v1` request and response JSON with its strict codec, the async `AdminApi` trait, the no-proxy loopback reqwest client, and the command handlers that return structured output whose secret flag marks token issuance, private provider-key export and key-material table dumps, shared by `mimid` and the agent (bead mimid-49fe): one home for command parsing, endpoint paths, bearer authentication, command handling and `dump <table> --to` file handling. Its INVENTED `Command::allowed_in_system_chat` (decision mimid-1wgh.386) is false for secret output and for `danger sql`, whose answer is only counts but whose arbitrary SQL has irreversible side effects | Depend on any other mimid crate; serve the admin endpoints or hold hub and store types |
 | `mls-didwebvh` | draft-atwood-mls-didwebvh-credential: the credential codec, did:webvh log verification (over crate-jmap's `jmap-did-types`), the `did_webvh_heads` record, the group rules over abstract leaves, the controller side | Depend on openmls (`mimi-mls` applies its rules to OpenMLS groups); do I/O |
 | `mimi-mls` | All OpenMLS usage, the `wire` newtypes, label helpers, the MLS `Store` whose SQLite connection callers share for their own tables and transactions | Do I/O |
 | `mimi-content` | mimi-content-10 CBOR and MessageId | Depend on openmls or tokio; contain encryption (attachments are `.14`) |
@@ -198,10 +198,14 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
   `mimid_agent_store::service::authorized_operator`, which reads the
   calling user's `users.operator` once; a front end never decides.
   Secret admin output (`token`, `provider-key --private`, a
-  key-material `dump`, and `danger sql`, whose answer can expose
-  arbitrary database rows) is refused by `Command::output_is_secret` before
-  the command runs where an answer is stored, and the handler's
-  `CommandOutput::is_secret` is the fail-closed check afterwards.
+  key-material `dump`) is refused by `Command::output_is_secret` before
+  the command runs where an answer is stored. `danger sql`, whose answer
+  is only counts but whose arbitrary SQL has irreversible side effects,
+  is refused there by `Command::allowed_in_system_chat` (INVENTED, NOT
+  FROM SPEC; decision mimid-1wgh.386), which is false for secret output
+  too; IRC and the front-end socket still run it with the operator
+  warning. The handler's `CommandOutput::is_secret` is the fail-closed
+  check afterwards.
 - **The envelope's sender must match the authenticated MLS sender**, checked before any write.
 - **MLS validity alone picks the winning Commit**, and the first valid Commit per epoch in hub order wins. Room policy is checked afterwards.
 - **Never delete group state because decryption fails.** Mark the group out of sync and wait.
@@ -211,8 +215,7 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
   - never log full request bodies at INFO.
   - the shared `mimid-admin` handlers log neither a command nor its
     answer: an issued token, a private provider key, a key-material
-    dump, a `danger sql` statement and its answer, which can expose
-    arbitrary database rows, stay out of logs and audit events
+    dump and a `danger sql` statement stay out of logs and audit events
     (bead mimid-49fe.4);
 - **The agent treats everything a server or peer sends as untrusted:** it passes content to clients as data, never interprets HTML, and never lets a peer-supplied field claim another user's identity (the sender is always the authenticated MLS sender). Rendering safety (bidi isolation, no raw HTML) is the JMAP client's job.
 

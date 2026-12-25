@@ -1379,14 +1379,18 @@ As built (bead mimid-49fe.4; the shared hub admin commands):
   `[provider] admin`, with the agent's timeout. The answer is the CLI's
   JSON, or `written to <path>` for a dump to a file. A long answer is
   split into as many IRC NOTICEs as the 512-octet line needs.
-- **Secrets.** `mimid_admin::Command::output_is_secret` is checked before
-  the handler: `token`, `provider-key --private`, a `dump` of a
-  key-material table and `danger sql` are refused in the system Chat
-  before any request, so no token is issued, no private key read, no
-  dump written and no statement executed. `danger sql` is secret
-  because its answer can expose arbitrary database rows, including
-  tokens, keys and verifiers. On IRC, and over the front-end socket,
-  these are shown once to the operator's connection. The handler's
+- **Secrets and execution safety.** `mimid_admin::Command::output_is_secret`
+  is checked before the handler: `token`, `provider-key --private` and
+  a `dump` of a key-material table are refused in the system Chat
+  before any request, so no token is issued, no private key read and no
+  dump written. `danger sql` is not secret output: its answer carries
+  only `rows`, `rooms` and `warnings`. The system Chat still refuses it
+  before any request, because its arbitrary SQL can change or destroy
+  the hub's database with no undo, through the INVENTED
+  `Command::allowed_in_system_chat` (decision mimid-1wgh.386), which is
+  false for secret output too. On IRC, and over the front-end socket,
+  secret answers are shown once to the operator's connection and
+  `danger sql` runs with the operator warning. The handler's
   `mimid_admin::CommandOutput::is_secret` is then checked again and
   fails closed: an answer the handler marks secret is not shown or
   stored where a secret may not go, even if the command's own flag
