@@ -74,6 +74,11 @@ pub enum Refusal {
     /// mimid-agent-jmap: a push entry that does not fit a push body,
     /// once per entry (`push_deliver`).
     AgentJmapPushTooLarge,
+    /// mimid-agent: a front-end request the agent could not serve,
+    /// once per request (`frontend_socket::request`). The failure is the
+    /// agent's own, a failing database above all, and a front end that
+    /// retries decides how many (bead mimid-hehk.224).
+    FrontendRequestFailed,
     /// mimid-agent-core: a live-stream frame that does not decode, once
     /// per frame (`stream`). An unknown type does not end the
     /// connection, so a server can send any number.
@@ -240,10 +245,11 @@ pub enum Refusal {
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::AgentMessageDiscarded,
         Self::AgentSyncProblem,
         Self::AgentJmapPushTooLarge,
+        Self::FrontendRequestFailed,
         Self::LiveStreamFrameRefused,
         Self::FanoutDeliveryRefused,
         Self::CatchUpRefused,
@@ -291,6 +297,7 @@ impl Refusal {
             Self::AgentMessageDiscarded => "agent_message_discarded",
             Self::AgentSyncProblem => "agent_sync_problem",
             Self::AgentJmapPushTooLarge => "agent_jmap_push_too_large",
+            Self::FrontendRequestFailed => "frontend_request_failed",
             Self::LiveStreamFrameRefused => "live_stream_frame_refused",
             Self::FanoutDeliveryRefused => "fanout_delivery_refused",
             Self::CatchUpRefused => "catch_up_refused",

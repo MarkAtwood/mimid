@@ -98,6 +98,71 @@ pub fn cap_secret_bearing(directives: &str) -> String {
     capped
 }
 
+/// The filter all three binaries keep when `RUST_LOG` is unset or does
+/// not parse.
+pub const DEFAULT_DIRECTIVES: &str = "info";
+
+/// What `RUST_LOG` comes to: the directives to build the layers' filters
+/// from, and the value that had to be rejected to arrive at them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LogDirectives {
+    /// `RUST_LOG` when it parses and [`DEFAULT_DIRECTIVES`] otherwise,
+    /// in both cases with [`cap_secret_bearing`] applied.
+    pub directives: String,
+    /// `RUST_LOG`'s value when it was set and did not parse, for the
+    /// caller to report; `None` when it was unset or parsed.
+    ///
+    /// It is handed back rather than logged here because no subscriber
+    /// is installed yet at the point the filter is built: an event
+    /// emitted here would go nowhere. The caller reports it once the
+    /// subscriber is in place (bead mimid-hehk.224).
+    pub rejected: Option<String>,
+}
+
+/// [`LogDirectives`] for `value`, what `RUST_LOG` holds, or `None` where
+/// it is unset.
+///
+/// A value that `EnvFilter` does not accept is rejected whole, as all
+/// three binaries already did: a filter half applied would be a third
+/// behaviour for an operator to learn. An empty value is a value, and
+/// `EnvFilter` accepts it as "no directives", so it turns off mimid's
+/// own events rather than being treated as unset.
+#[must_use]
+pub fn directives_of(value: Option<&str>) -> LogDirectives {
+    match value {
+        Some(value) if EnvFilter::try_new(value).is_ok() => LogDirectives {
+            directives: cap_secret_bearing(value),
+            rejected: None,
+        },
+        Some(value) => LogDirectives {
+            directives: cap_secret_bearing(DEFAULT_DIRECTIVES),
+            rejected: Some(value.to_owned()),
+        },
+        None => LogDirectives {
+            directives: cap_secret_bearing(DEFAULT_DIRECTIVES),
+            rejected: None,
+        },
+    }
+}
+
+/// [`directives_of`] for this process's `RUST_LOG`.
+///
+/// A value that is not UTF-8 is a value that cannot parse, and is
+/// reported as rejected, with the bytes as [`String::from_utf8_lossy`]
+/// writes them.
+#[must_use]
+pub fn directives_from_env() -> LogDirectives {
+    match std::env::var("RUST_LOG") {
+        Ok(value) => directives_of(Some(&value)),
+        Err(std::env::VarError::NotPresent) => directives_of(None),
+        Err(std::env::VarError::NotUnicode(value)) => LogDirectives {
+            directives: cap_secret_bearing(DEFAULT_DIRECTIVES),
+            rejected: Some(value.to_string_lossy().into_owned()),
+        },
+    }
+}
+
 /// A log output format, chosen by [`LOG_FORMAT_VAR`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -731,5 +796,47 @@ mod tests {
         for value in ["JSON", "Text", " json", "yaml"] {
             assert!(LogFormat::parse(&value.into()).is_err(), "{value:?}");
         }
+    }
+
+    /// Bead mimid-hehk.224: a `RUST_LOG` that does not parse is rejected
+    /// whole and handed back, so the binary can say so; the filter that
+    /// takes its place is the default, capped as every filter is.
+    #[test]
+    fn an_unparsable_rust_log_is_reported_and_the_default_takes_over() {
+        let default = cap_secret_bearing(DEFAULT_DIRECTIVES);
+
+        // Unset: the default, nothing to report.
+        assert_eq!(
+            directives_of(None),
+            LogDirectives {
+                directives: default.clone(),
+                rejected: None,
+            }
+        );
+
+        // Parses: kept, capped, nothing to report.
+        let kept = directives_of(Some("mimid_agent=debug"));
+        assert_eq!(kept.directives, cap_secret_bearing("mimid_agent=debug"));
+        assert_eq!(kept.rejected, None);
+        assert!(kept.directives.contains("tungstenite=debug"), "{kept:?}");
+
+        // Does not parse: the default, and the value comes back whole so
+        // the operator sees what they typed.
+        for value in ["mimid_agent=bogus", "=", "a=b=c", "!"] {
+            assert_eq!(
+                directives_of(Some(value)),
+                LogDirectives {
+                    directives: default.clone(),
+                    rejected: Some(value.to_owned()),
+                },
+                "{value:?}"
+            );
+        }
+
+        // Empty is a value EnvFilter accepts: no directives, and nothing
+        // to report. Only the caps remain, so mimid's own events are off.
+        let empty = directives_of(Some(""));
+        assert_eq!(empty.rejected, None);
+        assert_eq!(empty.directives, cap_secret_bearing(""));
     }
 }

@@ -50,7 +50,6 @@ use mimid_agent_store::Store;
 use mimid_telemetry::Telemetry;
 use mimid_telemetry::logging::{LogFormat, LogLevel, log_layer};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -140,13 +139,13 @@ async fn main() -> anyhow::Result<()> {
     // spans the text log does not print, and a filter on the subscriber
     // would refuse them before any layer saw them (decision
     // mimid-1wgh.46.20.1.2).
-    let log_directives = match std::env::var("RUST_LOG") {
-        Ok(value) if EnvFilter::try_new(&value).is_ok() => value,
-        _ => "info".to_owned(),
-    };
     // The WebSocket layer writes frames, the live stream's bearer token
-    // among them, at TRACE: capped whatever RUST_LOG says.
-    let log_directives = mimid_telemetry::logging::cap_secret_bearing(&log_directives);
+    // among them, at TRACE: `directives_from_env` caps them whatever
+    // RUST_LOG says. A RUST_LOG that does not parse comes back in
+    // `rejected` instead of being reported here, where no subscriber is
+    // installed yet and an event would go nowhere (bead mimid-hehk.224).
+    let logs = mimid_telemetry::logging::directives_from_env();
+    let log_directives = logs.directives;
     // A registry rather than `fmt()`'s subscriber: every layer here has
     // a filter of its own, which only a registry supports. SIGUSR2
     // changes the log layer's alone.
@@ -155,6 +154,18 @@ async fn main() -> anyhow::Result<()> {
         .with(log)
         .with(telemetry.layers(&log_directives))
         .init();
+    // The first thing the log says, before the daemon's own lines: the
+    // filter in force is not the one the operator asked for. A bad
+    // MIMID_LOG_FORMAT stops the start, but a filter has a usable
+    // default, and a daemon that already serves is not worth refusing to
+    // start over one (bead mimid-hehk.224).
+    if let Some(filter) = &logs.rejected {
+        tracing::warn!(
+            name: "agent_log_filter_invalid",
+            filter = filter.as_str(),
+            "RUST_LOG does not parse; the default filter is in force"
+        );
+    }
     // Before any startup work and before the first line, so a signal
     // from here on stops the daemon gracefully rather than killing it.
     let signals = shutdown_signal();
@@ -191,7 +202,47 @@ async fn main() -> anyhow::Result<()> {
             "available memory unknown; the did:webvh log cache keeps its fixed fallback share"
         ),
     }
-    let daemon = Daemon::start(&config)
+    // Everything that can fail from here runs inside `serve`, so its
+    // failure is an event in the log and the export like any other, and
+    // the flush below runs whatever happened. A `?` here would leave
+    // only the runtime's print on stderr, and skip the flush, losing the
+    // buffered records about the failure itself (bead mimid-hehk.224).
+    let served = serve(&config, signals, &serving).await;
+    if let Err(error) = &served {
+        tracing::error!(
+            name: "agent_stopped_with_error",
+            error = error.as_ref() as &dyn std::error::Error,
+            "mimid-agent stopped with an error"
+        );
+    }
+    // Whatever the daemon ended with: the buffered spans and records are
+    // the account of how it ended.
+    for failure in telemetry.shutdown() {
+        tracing::warn!(
+            name: "agent_telemetry_flush_failed",
+            failure,
+            "telemetry not flushed at shutdown"
+        );
+    }
+    served
+}
+
+/// Starts the daemon and serves until `signals` says to stop: every
+/// fallible step after the subscriber is installed, so one place logs
+/// what went wrong (bead mimid-hehk.224).
+///
+/// `serving` is set once the daemon is up, for the SIGUSR1 handler that
+/// was spawned before this.
+///
+/// # Errors
+///
+/// Whatever stopped the daemon: starting it, or serving.
+async fn serve(
+    config: &Config,
+    signals: impl Future<Output = ()> + Send + 'static,
+    serving: &Arc<OnceLock<Arc<Store>>>,
+) -> anyhow::Result<()> {
+    let daemon = Daemon::start(config)
         .await
         .context("starting mimid-agent")?;
     // Only this sets it, once.
@@ -204,17 +255,7 @@ async fn main() -> anyhow::Result<()> {
         served = daemon.serve(signals) => served,
         () = reloads => unreachable!("the reload loop does not end"),
     };
-    // Whatever the daemon ended with: the buffered spans and records are
-    // the account of how it ended.
-    for failure in telemetry.shutdown() {
-        tracing::warn!(
-            name: "agent_telemetry_flush_failed",
-            failure,
-            "telemetry not flushed at shutdown"
-        );
-    }
-    served.context("serving the JMAP endpoint")?;
-    Ok(())
+    served.context("serving the JMAP endpoint")
 }
 
 /// Installs the SIGHUP handler and reloads the configuration on every

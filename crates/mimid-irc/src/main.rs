@@ -37,19 +37,48 @@ async fn main() -> anyhow::Result<()> {
         bail!(USAGE);
     };
     let format = LogFormat::from_env()?;
-    let directives = match std::env::var("RUST_LOG") {
-        Ok(value) if tracing_subscriber::EnvFilter::try_new(&value).is_ok() => value,
-        _ => "info".to_owned(),
-    };
-    let directives = mimid_telemetry::logging::cap_secret_bearing(&directives);
-    let (log, _level) = log_layer(format, &directives, std::io::stdout);
+    // A RUST_LOG that does not parse comes back in `rejected` and is
+    // reported below: here there is no subscriber yet, so an event would
+    // go nowhere (bead mimid-hehk.224).
+    let logs = mimid_telemetry::logging::directives_from_env();
+    let (log, _level) = log_layer(format, &logs.directives, std::io::stdout);
     tracing_subscriber::registry().with(log).init();
+    if let Some(filter) = &logs.rejected {
+        tracing::warn!(
+            name: "irc_log_filter_invalid",
+            filter = filter.as_str(),
+            "RUST_LOG does not parse; the default filter is in force"
+        );
+    }
 
+    // Everything that can fail from here runs inside `run`, so the
+    // failure that ends the program is an event in the log and not only
+    // the runtime's print on stderr (bead mimid-hehk.224).
+    let served = run(&path).await;
+    if let Err(error) = &served {
+        tracing::error!(
+            name: "irc_program_stopped_with_error",
+            error = error.as_ref() as &dyn std::error::Error,
+            "mimid-irc stopped with an error"
+        );
+    }
+    served
+}
+
+/// Connects to the agent and serves IRC until a signal stops it: every
+/// fallible step after the subscriber is installed, so one place logs
+/// what went wrong (bead mimid-hehk.224).
+///
+/// # Errors
+///
+/// Installing a signal handler, reading `path`, starting the program, or
+/// serving.
+async fn run(path: &std::path::Path) -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate()).context("installing SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("installing SIGINT")?;
     let mut hangup = signal(SignalKind::hangup()).context("installing SIGHUP")?;
 
-    let config = Config::load(&path)?;
+    let config = Config::load(path)?;
     // `Program::start` connects to the agent, and an agent that accepts
     // and says nothing must not keep SIGTERM and SIGINT unread until
     // the connect timeout (bead mimid-hehk.139): race the start, so a

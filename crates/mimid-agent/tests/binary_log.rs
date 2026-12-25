@@ -264,6 +264,47 @@ async fn json_log_format_writes_named_events() {
     );
 }
 
+/// Bead mimid-hehk.224: a `RUST_LOG` that does not parse is reported,
+/// where before it silently became `info` and the operator who mistyped
+/// their filter had no sign of it. The daemon still starts, on the
+/// default filter: unlike `MIMID_LOG_FORMAT`, which names the whole
+/// output and stops the start when it is wrong, a filter has a usable
+/// default, and refusing to start would be a worse answer for an
+/// operator whose daemon is already serving.
+///
+/// The event carries the value as typed, so the mistake is visible
+/// without reading the unit file.
+#[tokio::test]
+async fn an_unparsable_rust_log_is_reported_and_the_agent_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = config_file(dir.path(), &server.base, &server.tokens[ALICE], "");
+    let mut agent = Agent::start(
+        &config,
+        &[
+            ("RUST_LOG", "mimid_agent=verbose"),
+            ("MIMID_LOG_FORMAT", "json"),
+        ],
+        "agent_log_filter_invalid",
+    )
+    .await;
+    // It still serves, on the default filter: `agent_listening` is an
+    // INFO event, which `info` keeps.
+    agent.wait_for("agent_listening").await;
+    let status = agent.interrupt().await;
+    assert!(status.success(), "{status:?}\n{}", agent.logs());
+
+    let stdout = agent.exited_stdout().await;
+    let text = stdout.join("\n");
+    let line: serde_json::Value = stdout
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap_or(serde_json::Value::Null))
+        .find(|line| line["event"] == "agent_log_filter_invalid")
+        .unwrap_or_else(|| panic!("no agent_log_filter_invalid line:\n{text}"));
+    assert_eq!(line["level"], "WARN");
+    assert_eq!(line["fields"]["filter"], "mimid_agent=verbose");
+}
+
 /// A `MIMID_LOG_FORMAT` that names no format stops the agent at startup
 /// with a message naming the variable, rather than logging in the
 /// default format and leaving the operator with neither.

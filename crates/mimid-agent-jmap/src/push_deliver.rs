@@ -605,8 +605,19 @@ async fn send(
                 status = response.status().as_u16(),
                 "a push endpoint is gone; the subscription is dropped"
             );
-            if let Some(store) = chat.push_store() {
-                let _ = store.unregister(FRONT_END, &subscription.endpoint).await;
+            if let Some(store) = chat.push_store()
+                && let Err(error) = store.unregister(FRONT_END, &subscription.endpoint).await
+            {
+                // The line above says the subscription is dropped. It
+                // was not, so say that too, or the log is wrong and the
+                // row comes back on the next round (bead mimid-hehk.224;
+                // IRC's webpush does the same).
+                tracing::warn!(
+                    name: "agent_jmap_push_gone_drop_failed",
+                    host = %host,
+                    error = &error as &dyn std::error::Error,
+                    "a push subscription that is gone was not dropped"
+                );
             }
         }
         Ok(response) => log_refused(&host, response.status().as_u16()),

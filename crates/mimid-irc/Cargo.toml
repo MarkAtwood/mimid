@@ -43,3 +43,6 @@ tempfile = "=3.23.0"
 rcgen = { version = "=0.14.5", default-features = false, features = ["aws_lc_rs", "pem"] }
 # Captures the state mode warnings as JSON lines (src/lib.rs).
 mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
+# Reads those JSON lines in tests/binary.rs, so a test asserts an event's
+# level and fields rather than matching substrings of a line.
+serde_json.workspace = true

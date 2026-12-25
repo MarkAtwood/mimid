@@ -1835,7 +1835,10 @@ impl Roster {
                             mimid_agent_core::users::set_disabled_at(path, name, true)
                         })
                         .await?;
-                        let _ = self.logins.refresh();
+                        // `refresh_logins` logs a table it cannot read;
+                        // the bare call threw that away (bead
+                        // mimid-hehk.224).
+                        self.refresh_logins();
                     }
                     return Err(error);
                 }

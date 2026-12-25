@@ -486,6 +486,72 @@ async fn json_log_format_writes_named_events() {
     assert_eq!(listening["fields"]["domain"], "b.example");
 }
 
+/// Bead mimid-hehk.224: a `RUST_LOG` that does not parse is reported
+/// rather than silently becoming `info`, and a start that fails after
+/// the subscriber is installed leaves an event in the log, where before
+/// it left only the runtime's print on stderr and skipped the telemetry
+/// flush.
+///
+/// Both in one run: the database is under a directory that does not
+/// exist, so opening it fails, which is the first fallible step after
+/// the subscriber is installed.
+#[test]
+fn an_unparsable_rust_log_and_a_failed_start_are_both_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("mimid.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "domain = \"b.example\"\n\
+             listen = \"127.0.0.1:0\"\n\
+             base_url = \"https://b.example\"\n\
+             database = \"{database}\"\n\
+             \n\
+             [provider_auth]\n\
+             dns_keys = false\ndane = false\n",
+            database = dir.path().join("no-such-directory/mimid.sqlite").display(),
+        ),
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mimid"))
+        .arg(&config_path)
+        .env("RUST_LOG", "mimid_server=verbose")
+        .env("MIMID_LOG_FORMAT", "json")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let logged = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<serde_json::Value> = logged
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+        .collect();
+
+    let invalid = lines
+        .iter()
+        .find(|line| line["event"] == "log_filter_invalid")
+        .unwrap_or_else(|| panic!("no log_filter_invalid line:\n{logged}"));
+    assert_eq!(invalid["level"], "WARN");
+    assert_eq!(invalid["fields"]["filter"], "mimid_server=verbose");
+
+    let stopped = lines
+        .iter()
+        .find(|line| line["event"] == "server_stopped_with_error")
+        .unwrap_or_else(|| panic!("no server_stopped_with_error line:\n{logged}"));
+    assert_eq!(stopped["level"], "ERROR");
+    assert!(
+        stopped["fields"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("opening database"),
+        "{stopped}"
+    );
+    // The shutdown still ran: the line after it is there.
+    assert!(
+        lines.iter().any(|line| line["event"] == "server_stopped"),
+        "the flush and the final line were skipped:\n{logged}"
+    );
+}
+
 /// A `MIMID_LOG_FORMAT` that names no format stops the binary at startup
 /// with a message naming the variable.
 #[test]

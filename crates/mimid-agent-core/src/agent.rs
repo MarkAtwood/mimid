@@ -9906,9 +9906,20 @@ impl Agent {
             Ok(value)
         });
         if done.is_err() {
-            let _ = self
+            // A rollback that fails leaves the savepoint open and the
+            // next write in a transaction it did not start, so it is
+            // worth an event even though the caller already has the
+            // error that got us here (bead mimid-hehk.224).
+            if let Err(error) = self
                 .connection()
-                .execute_batch("ROLLBACK TO delivery; RELEASE delivery");
+                .execute_batch("ROLLBACK TO delivery; RELEASE delivery")
+            {
+                tracing::warn!(
+                    name: "agent_delivery_rollback_failed",
+                    error = &error as &dyn std::error::Error,
+                    "a delivery could not be rolled back"
+                );
+            }
             self.reread();
         }
         done
@@ -10451,7 +10462,17 @@ impl Agent {
     /// Rolls back the open transaction and reads the state and groups
     /// again from the database.
     fn roll_back(&mut self) {
-        let _ = self.connection().execute_batch("ROLLBACK");
+        // The state is read again below whatever happened, so a failed
+        // rollback does not stop anything here; it is logged because a
+        // transaction still open changes what the next write means
+        // (bead mimid-hehk.224).
+        if let Err(error) = self.connection().execute_batch("ROLLBACK") {
+            tracing::warn!(
+                name: "agent_rollback_failed",
+                error = &error as &dyn std::error::Error,
+                "an open transaction could not be rolled back"
+            );
+        }
         self.reread();
     }
 
@@ -11811,8 +11832,19 @@ impl Agent {
         let mut rejoin = false;
         match (entry.kind, &entry.finish) {
             (outbox::Kind::Commit, _) => {
-                if let Some(member) = self.members.get_mut(&entry.room) {
-                    let _ = member.clear_pending_commit(&self.identity);
+                if let Some(member) = self.members.get_mut(&entry.room)
+                    && let Err(error) = member.clear_pending_commit(&self.identity)
+                {
+                    // The group keeps a Commit that will never be sent:
+                    // the next one is refused until it is cleared, so
+                    // the room stops moving and the log is the only
+                    // sign of why (bead mimid-hehk.224).
+                    tracing::warn!(
+                        name: "agent_pending_commit_not_cleared",
+                        room_id = entry.room.as_str(),
+                        error = &error as &dyn std::error::Error,
+                        "an abandoned Commit was left pending on the group"
+                    );
                 }
             }
             (outbox::Kind::ExternalCommit, Some(outbox::Finish::Join { group_id, .. })) => {

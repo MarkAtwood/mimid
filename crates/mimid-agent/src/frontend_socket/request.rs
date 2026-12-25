@@ -547,12 +547,30 @@ impl Ctx {
                 text,
                 capability,
                 hub,
-            }) => AgentMessage::Error(ErrorMessage {
-                text,
-                capability,
-                hub,
-                ..ErrorMessage::new(Some(id), code)
-            }),
+            }) => {
+                // A `serverFail` is the agent's own failure, not the
+                // caller's: without this only the front end, another
+                // process, knows that this agent's database is failing.
+                // One line per window, because a front end that retries
+                // decides how many (bead mimid-hehk.224).
+                if code == ErrorCode::ServerFail
+                    && let Some(suppressed) = Refusal::FrontendRequestFailed.count()
+                {
+                    tracing::error!(
+                        name: "frontend_request_failed",
+                        request = id,
+                        reason = text.as_deref().unwrap_or("no reason given"),
+                        suppressed,
+                        "a front end's request could not be served"
+                    );
+                }
+                AgentMessage::Error(ErrorMessage {
+                    text,
+                    capability,
+                    hub,
+                    ..ErrorMessage::new(Some(id), code)
+                })
+            }
         };
         self.send(message).await;
     }

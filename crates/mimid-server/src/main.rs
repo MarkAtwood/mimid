@@ -102,7 +102,6 @@ use mimid_server::tls::ProxyPolicy;
 use mimid_telemetry::Telemetry;
 use mimid_telemetry::logging::{LogFormat, LogLevel, log_layer};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -149,14 +148,15 @@ async fn main() -> anyhow::Result<()> {
     // spans the text log does not print, and a filter on the subscriber
     // would refuse them before any layer saw them (decision
     // mimid-1wgh.46.20.1.2). An unparsable `RUST_LOG` falls back to
-    // `info`, as it did when `try_from_default_env` chose it.
-    let log_directives = match std::env::var("RUST_LOG") {
-        Ok(value) if EnvFilter::try_new(&value).is_ok() => value,
-        _ => "info".to_owned(),
-    };
+    // `info`, as it did when `try_from_default_env` chose it, and comes
+    // back in `rejected` to be reported once the subscriber is installed
+    // (bead mimid-hehk.224).
+    //
     // The WebSocket layer writes frames, the live stream's bearer token
-    // among them, at TRACE: capped whatever RUST_LOG says.
-    let log_directives = mimid_telemetry::logging::cap_secret_bearing(&log_directives);
+    // among them, at TRACE: `directives_from_env` caps them whatever
+    // RUST_LOG says.
+    let logs = mimid_telemetry::logging::directives_from_env();
+    let log_directives = logs.directives;
     // A registry rather than `fmt()`'s subscriber: every layer here has
     // a filter of its own, which only a registry supports. SIGUSR2
     // changes the log layer's alone.
@@ -165,6 +165,18 @@ async fn main() -> anyhow::Result<()> {
         .with(log)
         .with(telemetry.layers(&log_directives))
         .init();
+    // The first thing the log says, before the server's own lines: the
+    // filter in force is not the one the operator asked for. A bad
+    // MIMID_LOG_FORMAT stops the start, but a filter has a usable
+    // default and a server is not worth refusing to start over one
+    // (bead mimid-hehk.224).
+    if let Some(filter) = &logs.rejected {
+        tracing::warn!(
+            name: "log_filter_invalid",
+            filter = filter.as_str(),
+            "RUST_LOG does not parse; the default filter is in force"
+        );
+    }
     // Before any other startup work, so a signal from here on shuts down
     // cleanly (bead mimid-8jsy).
     let signals = shutdown_signal();
@@ -189,6 +201,47 @@ async fn main() -> anyhow::Result<()> {
             "OpenTelemetry export configured"
         );
     }
+    // Everything that can fail from here runs inside `serve`, so its
+    // failure is an event in the log and the export like any other,
+    // and the flush below runs whatever happened. A `?` here would
+    // leave only the runtime's print on stderr and skip the flush,
+    // losing the buffered records about the failure itself (bead
+    // mimid-hehk.224).
+    let served = serve(&config, signals, &serving).await;
+    if let Err(error) = &served {
+        tracing::error!(
+            name: "server_stopped_with_error",
+            error = error.as_ref() as &dyn std::error::Error,
+            "mimid stopped with an error"
+        );
+    }
+    tracing::info!(name: "server_stopped", "mimid stopped");
+    for failure in telemetry.shutdown() {
+        tracing::warn!(
+            name: "telemetry_flush_failed",
+            failure,
+            "telemetry not flushed at shutdown"
+        );
+    }
+    served
+}
+
+/// Opens the store and serves until a signal stops it: every fallible
+/// step after the subscriber is installed, so one place logs what went
+/// wrong (bead mimid-hehk.224).
+///
+/// `serving` is set once the database is open, for the SIGUSR1 handler
+/// that was spawned before this.
+///
+/// # Errors
+///
+/// Whatever stopped the server: opening the database, reading a key or
+/// an anchor, binding a listener, or serving.
+async fn serve(
+    config: &Config,
+    signals: impl Future<Output = ()> + Send + 'static,
+    serving: &Arc<OnceLock<DumpSources>>,
+) -> anyhow::Result<()> {
     // The process-wide did:webvh log cache's share of memory, from the
     // memory available now and again whenever the cache is about to grow,
     // at most once a second (beads mimid-hehk.289, mimid-hehk.321,
@@ -635,14 +688,6 @@ async fn main() -> anyhow::Result<()> {
             grace_secs = SHUTDOWN_GRACE.as_secs(),
             "requests still in flight after the shutdown grace period are abandoned"
         ),
-    }
-    tracing::info!(name: "server_stopped", "mimid stopped");
-    for failure in telemetry.shutdown() {
-        tracing::warn!(
-            name: "telemetry_flush_failed",
-            failure,
-            "telemetry not flushed at shutdown"
-        );
     }
     Ok(())
 }

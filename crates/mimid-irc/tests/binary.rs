@@ -120,6 +120,53 @@ fn an_agent_that_is_not_there_is_named_and_the_lock_let_go() {
     drop(mimid_agent_core::StateLock::acquire(&state).unwrap());
 }
 
+/// Bead mimid-hehk.224: a `RUST_LOG` that does not parse is reported
+/// rather than silently becoming `info`, and a start that fails after
+/// the subscriber is installed leaves an event in the log and not only
+/// the runtime's print on stderr.
+///
+/// Both in one run, because the run that fails to start is the one that
+/// shows the second: there is no agent at the configured socket.
+#[test]
+fn an_unparsable_rust_log_and_a_failed_start_are_both_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _state) = config(dir.path(), 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_mimid-irc"))
+        .arg(&path)
+        .env("RUST_LOG", "mimid_irc=verbose")
+        .env("MIMID_LOG_FORMAT", "json")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let logged = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<serde_json::Value> = logged
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+        .collect();
+
+    let invalid = lines
+        .iter()
+        .find(|line| line["event"] == "irc_log_filter_invalid")
+        .unwrap_or_else(|| panic!("no irc_log_filter_invalid line:\n{logged}"));
+    assert_eq!(invalid["level"], "WARN");
+    assert_eq!(invalid["fields"]["filter"], "mimid_irc=verbose");
+
+    // The default filter took over, so the INFO lines are there at all.
+    let stopped = lines
+        .iter()
+        .find(|line| line["event"] == "irc_program_stopped_with_error")
+        .unwrap_or_else(|| panic!("no irc_program_stopped_with_error line:\n{logged}"));
+    assert_eq!(stopped["level"], "ERROR");
+    assert!(
+        stopped["fields"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("starting mimid-irc"),
+        "{stopped}"
+    );
+    assert!(!logged.contains(SECRET), "{logged}");
+}
+
 /// An agent that accepts the front-end connection and says nothing must
 /// not keep SIGTERM unread: the signal handlers are installed before
 /// `Program::start`, and `main` races the start against them (bead
