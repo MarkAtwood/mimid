@@ -1004,6 +1004,23 @@ pub struct UploadedAttachment {
     pub(crate) part: ExternalPart,
 }
 
+impl From<ExternalPart> for UploadedAttachment {
+    /// The part of an upload made earlier, reused as it is (bead
+    /// mimid-1wgh.177.1.45): the bytes at its URL are the ciphertext of
+    /// the same plaintext under the same key and nonce.
+    fn from(part: ExternalPart) -> Self {
+        Self { part }
+    }
+}
+
+impl UploadedAttachment {
+    /// The ExternalPart a receiver fetches and opens.
+    #[must_use]
+    pub fn part(&self) -> &ExternalPart {
+        &self.part
+    }
+}
+
 impl std::fmt::Debug for UploadedAttachment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UploadedAttachment")

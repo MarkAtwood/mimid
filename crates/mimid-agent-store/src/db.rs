@@ -23,7 +23,11 @@
 //! database. The `uploads` table of the user's upload records (bead
 //! mimid-hehk.323) has a version of its own, the `uploads` row: it is
 //! additive, so a database of store version 16 gains it on its next open
-//! without a conversion of the records.
+//! without a conversion of the records. The receiver's `fetched_parts`
+//! and the sender's `sent_parts` attachment indexes (bead
+//! mimid-1wgh.177.1.45) share the `attachment_reuse` row the same way;
+//! both hold an ExternalPart's key material, so they are not dumpable to
+//! a terminal.
 //!
 //! [`Database::save`] writes what changed since the last save or load, and
 //! nothing else, in one transaction, so a crash leaves the database as
@@ -204,6 +208,78 @@ CREATE TABLE IF NOT EXISTS uploads (user_id INTEGER NOT NULL REFERENCES users(id
                                     uploaded_at INTEGER NOT NULL,
                                     PRIMARY KEY (user_id, blob_id));
 ";
+
+/// The attachment reuse indexes' row in `schema_version` (bead
+/// mimid-1wgh.177.1.45). Additive like `uploads`, so a database of store
+/// version 16 gains it on its next open without a conversion.
+const REUSE_SCHEMA_PART: &str = "attachment_reuse";
+/// The version of the attachment reuse index tables.
+const REUSE_SCHEMA_VERSION: i64 = 1;
+/// The receiver's fetched-ciphertext index and the sender's
+/// earlier-upload index, each a row per user and key. Both hold an
+/// ExternalPart's key material in `record`, so [`crate::dump`] treats
+/// them as secret. `fetched_parts` is keyed by the two mimi-content-10
+/// §4.5 fields that name the stored content; `sent_parts` by the
+/// lowercase hex SHA-256 of the plaintext.
+const REUSE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS fetched_parts (user_id INTEGER NOT NULL REFERENCES users(id),
+                                          hash_alg INTEGER NOT NULL,
+                                          content_hash BLOB NOT NULL,
+                                          record TEXT NOT NULL,
+                                          PRIMARY KEY (user_id, hash_alg, content_hash));
+CREATE TABLE IF NOT EXISTS sent_parts (user_id INTEGER NOT NULL REFERENCES users(id),
+                                       plaintext_sha256 TEXT NOT NULL,
+                                       record TEXT NOT NULL,
+                                       PRIMARY KEY (user_id, plaintext_sha256));
+";
+
+/// Makes an additive schema's tables and records its version, or refuses
+/// a later one. Used by `uploads` and the attachment reuse indexes, each
+/// of which a store database of any records schema can gain on its next
+/// open.
+fn ensure_additive_schema(
+    gate: &Arc<WriteGate>,
+    connection: &mut Connection,
+    path: &Path,
+    part: &str,
+    version: i64,
+    schema: &str,
+) -> Result<(), FileError> {
+    let database = |source| FileError::Database {
+        path: path.to_owned(),
+        source,
+    };
+    let tx = gate.begin(connection).map_err(database)?;
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT version FROM schema_version WHERE part = ?1",
+            [part],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database)?;
+    match found {
+        None => {
+            tx.execute_batch(schema).map_err(database)?;
+            tx.execute(
+                "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
+                params![part, version],
+            )
+            .map_err(database)?;
+            tx.commit().map_err(database)?;
+        }
+        Some(found) if found == version => {
+            tx.execute_batch(schema).map_err(database)?;
+            tx.commit().map_err(database)?;
+        }
+        Some(other) => {
+            return Err(malformed(format!(
+                "{part} schema version {other}; this agent reads only version {version}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// How long a statement waits for the agent's write lock.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -664,40 +740,27 @@ impl Database {
                 )));
             }
         }
-        // The uploads table is versioned apart from the records' schema
-        // (bead mimid-hehk.323), so a database of store version 16 gains
-        // it here without a conversion. A later version is refused before
-        // anything of it is changed.
-        let tx = gate.begin(&mut connection).map_err(database)?;
-        let uploads_version: Option<i64> = tx
-            .query_row(
-                "SELECT version FROM schema_version WHERE part = ?1",
-                [UPLOADS_SCHEMA_PART],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database)?;
-        match uploads_version {
-            None => {
-                tx.execute_batch(UPLOADS_SCHEMA).map_err(database)?;
-                tx.execute(
-                    "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
-                    params![UPLOADS_SCHEMA_PART, UPLOADS_SCHEMA_VERSION],
-                )
-                .map_err(database)?;
-                tx.commit().map_err(database)?;
-            }
-            Some(UPLOADS_SCHEMA_VERSION) => {
-                tx.execute_batch(UPLOADS_SCHEMA).map_err(database)?;
-                tx.commit().map_err(database)?;
-            }
-            Some(other) => {
-                return Err(malformed(format!(
-                    "uploads schema version {other}; this agent reads only version \
-                     {UPLOADS_SCHEMA_VERSION}"
-                )));
-            }
-        }
+        // The uploads table and the attachment reuse indexes are versioned
+        // apart from the records' schema (beads mimid-hehk.323,
+        // mimid-1wgh.177.1.45), so a database of store version 16 gains
+        // them here without a conversion. A later version is refused
+        // before anything of it is changed.
+        ensure_additive_schema(
+            &gate,
+            &mut connection,
+            path,
+            UPLOADS_SCHEMA_PART,
+            UPLOADS_SCHEMA_VERSION,
+            UPLOADS_SCHEMA,
+        )?;
+        ensure_additive_schema(
+            &gate,
+            &mut connection,
+            path,
+            REUSE_SCHEMA_PART,
+            REUSE_SCHEMA_VERSION,
+            REUSE_SCHEMA,
+        )?;
         Ok(Self {
             path: path.to_owned(),
             connection,
@@ -1087,6 +1150,149 @@ impl Database {
             uploads.insert(id, from_unix_nanos(at));
         }
         Ok(uploads)
+    }
+
+    /// The user's receiver-index rows: `(hashAlg, contentHash, record)`
+    /// (bead mimid-1wgh.177.1.45).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub(crate) fn read_fetched_parts(&self) -> Result<Vec<(u8, Vec<u8>, String)>, FileError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT hash_alg, content_hash, record FROM fetched_parts WHERE user_id = ?1")
+            .map_err(self.error())?;
+        let rows = statement
+            .query_map([self.user], |row| {
+                Ok((
+                    row.get::<_, u8>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(self.error())?;
+        rows.collect::<Result<_, _>>().map_err(self.error())
+    }
+
+    /// Records that the user's fetch of `(hash_alg, content_hash)` gave
+    /// the blob in `record` (bead mimid-1wgh.177.1.45).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub(crate) fn write_fetched_part(
+        &mut self,
+        hash_alg: u8,
+        content_hash: &[u8],
+        record: &str,
+    ) -> Result<(), FileError> {
+        let path = self.path.clone();
+        let database = |source| FileError::Database {
+            path: path.clone(),
+            source,
+        };
+        let tx = self.gate.begin(&mut self.connection).map_err(database)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO fetched_parts
+             (user_id, hash_alg, content_hash, record) VALUES (?1, ?2, ?3, ?4)",
+            params![self.user, hash_alg, content_hash, record],
+        )
+        .map_err(database)?;
+        tx.commit().map_err(database)
+    }
+
+    /// Forgets the user's receiver-index row for `(hash_alg,
+    /// content_hash)` (bead mimid-1wgh.177.1.45).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub(crate) fn delete_fetched_part(
+        &mut self,
+        hash_alg: u8,
+        content_hash: &[u8],
+    ) -> Result<(), FileError> {
+        let path = self.path.clone();
+        let database = |source| FileError::Database {
+            path: path.clone(),
+            source,
+        };
+        let tx = self.gate.begin(&mut self.connection).map_err(database)?;
+        tx.execute(
+            "DELETE FROM fetched_parts
+             WHERE user_id = ?1 AND hash_alg = ?2 AND content_hash = ?3",
+            params![self.user, hash_alg, content_hash],
+        )
+        .map_err(database)?;
+        tx.commit().map_err(database)
+    }
+
+    /// The user's sender-index rows: `(plaintext_sha256, record)` (bead
+    /// mimid-1wgh.177.1.45).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub(crate) fn read_sent_parts(&self) -> Result<Vec<(String, String)>, FileError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT plaintext_sha256, record FROM sent_parts WHERE user_id = ?1")
+            .map_err(self.error())?;
+        let rows = statement
+            .query_map([self.user], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(self.error())?;
+        rows.collect::<Result<_, _>>().map_err(self.error())
+    }
+
+    /// Records the user's earlier upload `record` of the file whose
+    /// plaintext SHA-256 is `plaintext_sha256` (bead
+    /// mimid-1wgh.177.1.45).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub(crate) fn write_sent_part(
+        &mut self,
+        plaintext_sha256: &str,
+        record: &str,
+    ) -> Result<(), FileError> {
+        let path = self.path.clone();
+        let database = |source| FileError::Database {
+            path: path.clone(),
+            source,
+        };
+        let tx = self.gate.begin(&mut self.connection).map_err(database)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sent_parts (user_id, plaintext_sha256, record)
+             VALUES (?1, ?2, ?3)",
+            params![self.user, plaintext_sha256, record],
+        )
+        .map_err(database)?;
+        tx.commit().map_err(database)
+    }
+
+    /// Forgets the user's sender-index row for `plaintext_sha256` (bead
+    /// mimid-1wgh.177.1.45).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub(crate) fn delete_sent_part(&mut self, plaintext_sha256: &str) -> Result<(), FileError> {
+        let path = self.path.clone();
+        let database = |source| FileError::Database {
+            path: path.clone(),
+            source,
+        };
+        let tx = self.gate.begin(&mut self.connection).map_err(database)?;
+        tx.execute(
+            "DELETE FROM sent_parts WHERE user_id = ?1 AND plaintext_sha256 = ?2",
+            params![self.user, plaintext_sha256],
+        )
+        .map_err(database)?;
+        tx.commit().map_err(database)
     }
 }
 
@@ -1920,6 +2126,76 @@ mod tests {
         let uploads = db.read_uploads().unwrap();
         assert_eq!(uploads.len(), 1);
         assert!(uploads.contains_key(&fresh));
+    }
+
+    /// The attachment reuse indexes have a version of their own (bead
+    /// mimid-1wgh.177.1.45), so a store database made before them gains
+    /// them without a conversion of its records.
+    #[test]
+    fn a_store_database_without_attachment_reuse_gains_the_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        let mut db = open_db(&dir);
+        db.save(&State::new(BOB)).unwrap();
+        drop(db);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE fetched_parts;
+                 DROP TABLE sent_parts;
+                 DELETE FROM schema_version WHERE part = 'attachment_reuse';",
+            )
+            .unwrap();
+        drop(connection);
+
+        let mut db = open_db(&dir);
+        assert!(db.read_fetched_parts().unwrap().is_empty());
+        assert!(db.read_sent_parts().unwrap().is_empty());
+        assert!(db.load(BOB).unwrap().is_some(), "the records were lost");
+        let version: i64 = db
+            .connection
+            .query_row(
+                "SELECT version FROM schema_version WHERE part = 'attachment_reuse'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, REUSE_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn attachment_index_rows_are_one_per_key_and_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = vec![7u8; 32];
+        let plaintext = format!("{:064x}", 1);
+        let mut db = open_db(&dir);
+        db.write_fetched_part(1, &hash, "first").unwrap();
+        db.write_fetched_part(1, &hash, "second").unwrap();
+        db.write_sent_part(&plaintext, "sent one").unwrap();
+        db.write_sent_part(&plaintext, "sent two").unwrap();
+        assert_eq!(
+            db.read_fetched_parts().unwrap(),
+            vec![(1, hash.clone(), "second".to_owned())]
+        );
+        assert_eq!(
+            db.read_sent_parts().unwrap(),
+            vec![(plaintext.clone(), "sent two".to_owned())]
+        );
+        drop(db);
+
+        let mut db = open_db(&dir);
+        assert_eq!(
+            db.read_fetched_parts().unwrap(),
+            vec![(1, hash.clone(), "second".to_owned())]
+        );
+        assert_eq!(
+            db.read_sent_parts().unwrap(),
+            vec![(plaintext.clone(), "sent two".to_owned())]
+        );
+        db.delete_fetched_part(1, &hash).unwrap();
+        db.delete_sent_part(&plaintext).unwrap();
+        assert!(db.read_fetched_parts().unwrap().is_empty());
+        assert!(db.read_sent_parts().unwrap().is_empty());
     }
 
     /// The uploads table has a version of its own (bead mimid-hehk.323),

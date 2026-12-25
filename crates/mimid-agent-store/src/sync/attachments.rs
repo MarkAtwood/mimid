@@ -49,7 +49,7 @@ use mimi_content::{AvMetadataEntry, ExternalPart, MimiContent, NestedPart, Part}
 use mimid_agent_core::{CallSignal, Event, ReceivedMessage, with_causes};
 
 use super::{SyncReport, now_ms};
-use crate::blobs::{hex, is_media_type};
+use crate::blobs::{BlobInfo, hex, is_media_type};
 use crate::change::Change;
 use crate::content::safe_filename;
 use crate::convert::message_ref;
@@ -249,6 +249,30 @@ async fn store_inline_parts(
     attachments
 }
 
+/// The Attachment `info` names for `part`: its file name made safe, its
+/// media type (or the fallback), and the plaintext's size and digest.
+/// Whether the plaintext came from the network or the receiver index.
+fn attachment_of(part: &ExternalPart, info: &BlobInfo) -> Attachment {
+    let media_type = if is_media_type(&part.content_type) {
+        part.content_type.clone()
+    } else {
+        FALLBACK_CONTENT_TYPE.to_owned()
+    };
+    Attachment {
+        blob_id: info.id.to_string(),
+        file_name: safe_filename(&part.filename),
+        media_type,
+        size: info.size,
+        sha256: hex(&info.sha256),
+        // The hints are applied by the caller, which knows the part's
+        // index; a fetch on its own has none.
+        width: None,
+        height: None,
+        duration: None,
+        alt: None,
+    }
+}
+
 impl Store {
     /// Stores the inline media parts of a MIMI media reaction
     /// (`received.media_reaction_parts`) in the blob store, each held
@@ -424,6 +448,21 @@ impl Store {
         let Some(blobs) = self.blobs.get().cloned() else {
             return Err(("no blob store".to_owned(), false, None));
         };
+        // A repeated ExternalPart (bead mimid-1wgh.177.1.45): the
+        // ciphertext and keying material were fetched before, and its
+        // plaintext blob is still held. An expired part is not fetched at
+        // all, as ProviderHandle::fetch_part enforces, so it is not
+        // reused either.
+        let now = crate::retry::now_secs();
+        let unexpired = part.expires == 0 || u64::from(part.expires) >= now;
+        if unexpired && let Some((info, held)) = self.reuse_fetched(part) {
+            // Held like a fresh fetch until the save that names it.
+            self.fetched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(held);
+            return Ok(attachment_of(part, &info));
+        }
         let plaintext = self.provider().fetch_part(room, part).await.map_err(|e| {
             (
                 with_causes(&e),
@@ -438,24 +477,10 @@ impl Store {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(held);
-        let media_type = if is_media_type(&part.content_type) {
-            part.content_type.clone()
-        } else {
-            FALLBACK_CONTENT_TYPE.to_owned()
-        };
-        Ok(Attachment {
-            blob_id: info.id.to_string(),
-            file_name: safe_filename(&part.filename),
-            media_type,
-            size: info.size,
-            sha256: hex(&info.sha256),
-            // The hints are applied by the caller, which knows the
-            // part's index; a fetch on its own has none.
-            width: None,
-            height: None,
-            duration: None,
-            alt: None,
-        })
+        // Only after the content checked and decrypted: the index maps
+        // the ciphertext hash to the plaintext it gave.
+        self.record_fetched(part, info.id.as_ref()).await;
+        Ok(attachment_of(part, &info))
     }
 
     /// Fetches again up to [`MAX_RETRIES_PER_SYNC`] pending attachments

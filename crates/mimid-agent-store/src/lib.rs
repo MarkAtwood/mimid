@@ -62,6 +62,12 @@
 //!   it within the hour. Uploads are recorded in the user's `uploads`
 //!   rows and loaded when the store opens, so a restart keeps them until
 //!   their hour is up (bead mimid-hehk.323).
+//! - An attachment sent again before its earlier upload expires is sent
+//!   as that upload's ExternalPart, with no second `Upload`, and a
+//!   received ExternalPart whose ciphertext hash was fetched before is
+//!   opened from the plaintext blob, with no second `FetchAsset` (bead
+//!   mimid-1wgh.177.1.45). The indexes hold the attachments' key
+//!   material and are not in [`dump::PLAIN`].
 //! - The change log is in memory and bounded ([`feed`]); a front end that
 //!   falls behind it shows its state again from the records.
 //! - [`record::Person::clients`], the count a front end reads as
@@ -144,6 +150,7 @@ pub mod record;
 pub mod remove;
 pub mod report;
 pub mod retry;
+mod reuse;
 pub mod runner;
 pub mod self_state;
 pub mod service;

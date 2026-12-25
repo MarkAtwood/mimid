@@ -2087,6 +2087,11 @@ impl Store {
                 deleted += 1;
             }
         }
+        if deleted > 0 {
+            // An index entry lives no longer than its blob (bead
+            // mimid-1wgh.177.1.45).
+            self.prune_reuse(crate::retry::now_secs());
+        }
         Ok(deleted)
     }
 
@@ -2094,6 +2099,12 @@ impl Store {
     /// `text/plain` MIMI message (`Agent::send_message`: each blob is read
     /// from the blob store, encrypted, uploaded and sent as an
     /// ExternalPart), and records it under `key` as the user's.
+    ///
+    /// A file sent before whose earlier upload's ExternalPart has not
+    /// expired goes as that part, with no second `Upload` (bead
+    /// mimid-1wgh.177.1.45): the same plaintext under the earlier random
+    /// key and nonce gives the same ciphertext. The message's own file
+    /// name and media type are kept.
     ///
     /// A message the agent could not hand to the provider, or whose
     /// answer was lost, is queued in the agent's outbox and sent again at
@@ -2202,8 +2213,30 @@ impl Store {
             return Err(AgentError::Invalid("message too long".to_owned()).into());
         }
         let mut uploaded = Vec::with_capacity(outgoing.len());
-        for file in &outgoing {
-            uploaded.push(self.provider().upload_attachment(file).await?);
+        let now = crate::retry::now_secs();
+        for (file, attachment) in outgoing.iter().zip(&attachments) {
+            // The same plaintext sent before its earlier upload expires
+            // reuses that ExternalPart (bead mimid-1wgh.177.1.45): the
+            // key and nonce are the earlier random ones, so the same
+            // plaintext gives the same ciphertext and no second Upload.
+            // The message's own file name and media type are kept.
+            let reused = self
+                .reuse_sent(&attachment.sha256, &file.content, now)
+                .map(|mut part| {
+                    part.content_type = file.content_type.clone();
+                    part.filename = file.filename.clone();
+                    part.description = String::new();
+                    mimid_agent_core::UploadedAttachment::from(part)
+                });
+            match reused {
+                Some(upload) => uploaded.push(upload),
+                None => {
+                    let upload = self.provider().upload_attachment(file).await?;
+                    self.record_sent(&attachment.sha256, &attachment.blob_id, upload.part())
+                        .await;
+                    uploaded.push(upload);
+                }
+            }
         }
         // The agent stays locked until the record is in: the agent has
         // journaled the message as this user's own (docs/design/

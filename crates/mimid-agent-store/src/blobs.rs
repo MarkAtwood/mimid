@@ -570,6 +570,35 @@ impl BlobStore {
         self.write(content, SystemTime::now())
     }
 
+    /// Holds blob `id`, which the store already has, as [`BlobStore::put_held`]
+    /// holds a new one: for an attachment a receiver reuses, so a sweep,
+    /// eviction or deletion cannot take it before the record that names it
+    /// is saved (bead mimid-1wgh.177.1.45). Its time is set to `now` as well,
+    /// so a deletion already under way with an earlier cutoff leaves it.
+    /// `None` if the store has no such blob (or `id` is not a blob id).
+    ///
+    /// The hold is taken before the file's time is set, so a deletion that
+    /// computes what is in use after the hold sees it; one that computed
+    /// before finds the new time later than its cutoff.
+    ///
+    /// # Errors
+    ///
+    /// [`BlobError::Io`] if the file exists but its time cannot be set.
+    pub(crate) fn hold(&self, id: &str, now: SystemTime) -> Result<Option<Held>, BlobError> {
+        if digest_of(id).is_none() {
+            return Ok(None);
+        }
+        let path = self.dir.join(id);
+        *held_map().entry(path.clone()).or_default() += 1;
+        let held = Held { path: path.clone() };
+        let _writing = self.lock();
+        match set_modified(&path, now) {
+            Ok(()) => Ok(Some(held)),
+            Err(BlobError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// [`BlobStore::put`], with the blob held ([`BlobStore::held`]) until
     /// the [`Held`] is dropped: for a received attachment, which a record
     /// names only from the save after it is stored (bead mimid-hehk.66).
@@ -1952,6 +1981,25 @@ mod tests {
             Err(BlobError::TooLarge { .. })
         ));
         assert!(store.held().is_empty());
+    }
+
+    /// Bead mimid-1wgh.177.1.45: the hold of a reused attachment's blob
+    /// is the same hold for every store of the directory, and is gone
+    /// with its guard; a missing blob is not held.
+    #[test]
+    fn an_existing_blob_can_be_held_for_a_reused_attachment() {
+        let (_dir, store) = store();
+        let same = BlobStore::open(store.dir.clone()).unwrap();
+        let info = store.put(b"reused").unwrap();
+        let id = BTreeSet::from([info.id.to_string()]);
+        let now = SystemTime::now();
+        let held = store.hold(info.id.as_str(), now).unwrap().unwrap();
+        assert_eq!(same.held(), id);
+        drop(held);
+        assert!(same.held().is_empty());
+        assert!(store.hold("../nope", now).unwrap().is_none());
+        assert!(store.hold(&format!("s{:064x}", 7), now).unwrap().is_none());
+        assert!(same.held().is_empty());
     }
 
     /// Oracle: docs/design/agent-frontends.md §7.9 and RFC 8620 §6: a

@@ -25,7 +25,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1212,14 +1212,23 @@ async fn attachments_travel_sealed_and_arrive_whole() {
     assert_eq!(*assets.fetched_rooms.lock().unwrap(), vec![room]);
 
     // Two attachments with no text; the stored octets of the second are
-    // altered before bob fetches them.
+    // altered before bob fetches them. They are new content, not the
+    // first message's file: that one would be reused, not uploaded again
+    // (bead mimid-1wgh.177.1.45).
     let other = alice.chat.store().put_blob(b"abc").unwrap();
     let abc = abc_attachment(other.id.as_ref(), 3, SHA256_ABC);
+    let tampered_content = b"another file".to_vec();
+    let tampered_blob = alice.chat.store().put_blob(&tampered_content).unwrap();
+    let second = json!({
+        "blobId": tampered_blob.id, "filename": "data.bin",
+        "contentType": "application/x-test", "size": tampered_content.len(),
+        "sha256": sha256_hex(&tampered_content),
+    });
     alice
         .create(
             "Message",
             json!({"chatId": chat_a, "body": "", "sentAt": SENT_AT,
-                   "attachments": [abc, attachment]}),
+                   "attachments": [abc, second]}),
         )
         .await;
     let ids = assets.ids();
@@ -1251,6 +1260,322 @@ async fn attachments_travel_sealed_and_arrive_whole() {
         "{problems:?}"
     );
     assert!(!problems[0].contains("data.bin"), "{problems:?}");
+}
+
+/// A group Chat with `bob_contact` named `name`, as `client` creates it.
+async fn group_chat(client: &Client, bob_contact: &str, name: &str) -> String {
+    client
+        .create(
+            "Chat",
+            json!({"kind": "group", "name": name, "memberIds": [bob_contact]}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Bob's Chat named `name`.
+async fn chat_named(client: &Client, name: &str) -> String {
+    let chats = client.get("Chat", None).await;
+    chats
+        .iter()
+        .find(|chat| chat["name"] == json!(name))
+        .unwrap_or_else(|| panic!("{name} among {chats:?}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A file sent into two rooms with bob is uploaded once and fetched once
+/// (bead mimid-1wgh.177.1.45): the sender reuses the unexpired
+/// ExternalPart of the same plaintext, and bob's fetched-ciphertext index
+/// reuses the blob instead of fetching the same ExternalPart again.
+///
+/// Oracles: the stand-in's request counters; both messages open to the
+/// very octets alice sent.
+#[tokio::test]
+async fn a_forwarded_attachment_is_fetched_once_and_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = Assets::default();
+    let server = server_with(dir.path(), &[ALICE, BOB], Some(assets.clone())).await;
+    let alice = Client::open(&server, ALICE, "alice", dir.path(), false, true).await;
+    let bob = Client::open(&server, BOB, "bob", dir.path(), true, true).await;
+    bob.chat.agent().lock().await.allow(ALICE).await.unwrap();
+    let bob_contact = alice.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first = group_chat(&alice, &bob_contact, "files").await;
+    bob.sync_until(|r| async move { (!r.joined.is_empty()).then_some(r) })
+        .await;
+    let first_b = chat_named(&bob, "files").await;
+    let second = group_chat(&alice, &bob_contact, "forwarded").await;
+    bob.sync_until(|r| async move { (!r.joined.is_empty()).then_some(r) })
+        .await;
+    let second_b = chat_named(&bob, "forwarded").await;
+
+    let content = b"the same file, forwarded".to_vec();
+    let blob = alice.chat.store().put_blob(&content).unwrap();
+    let attachment = json!({
+        "blobId": blob.id, "filename": "same.txt", "contentType": "text/plain",
+        "size": content.len(), "sha256": sha256_hex(&content),
+    });
+    alice
+        .create(
+            "Message",
+            json!({"chatId": first, "body": "first", "sentAt": SENT_AT,
+                   "attachments": [attachment.clone()]}),
+        )
+        .await;
+    let got = bob.sync_until_messages(&first_b, 1).await;
+    assert_eq!(
+        bob.chat
+            .blobs()
+            .unwrap()
+            .get(got[0]["attachments"][0]["blobId"].as_str().unwrap())
+            .unwrap()
+            .unwrap(),
+        content
+    );
+    assert_eq!(assets.ids().len(), 1, "one Upload");
+    assert_eq!(
+        assets.fetched_rooms.lock().unwrap().len(),
+        1,
+        "one FetchAsset"
+    );
+
+    // The same ExternalPart in a second room, as a forwarded message:
+    // alice's send reuses its upload, and bob's fetch index its blob.
+    alice
+        .create(
+            "Message",
+            json!({"chatId": second, "body": "forwarded", "sentAt": SENT_AT,
+                   "attachments": [attachment.clone()]}),
+        )
+        .await;
+    let got = bob.sync_until_messages(&second_b, 1).await;
+    assert_eq!(got[0]["attachments"][0]["filename"], json!("same.txt"));
+    assert_eq!(
+        bob.chat
+            .blobs()
+            .unwrap()
+            .get(got[0]["attachments"][0]["blobId"].as_str().unwrap())
+            .unwrap()
+            .unwrap(),
+        content
+    );
+    assert_eq!(assets.ids().len(), 1, "a second Upload");
+    assert_eq!(
+        assets.fetched_rooms.lock().unwrap().len(),
+        1,
+        "a second FetchAsset"
+    );
+}
+
+/// Resending the same file in the same room uploads nothing a second
+/// time and the receiver fetches nothing a second time (bead
+/// mimid-1wgh.177.1.45).
+///
+/// Oracles: the stand-in's request counters; both messages open to the
+/// very octets alice sent.
+#[tokio::test]
+async fn resending_a_file_uploads_once_and_fetches_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = Assets::default();
+    let server = server_with(dir.path(), &[ALICE, BOB], Some(assets.clone())).await;
+    let alice = Client::open(&server, ALICE, "alice", dir.path(), false, true).await;
+    let bob = Client::open(&server, BOB, "bob", dir.path(), true, true).await;
+    bob.chat.agent().lock().await.allow(ALICE).await.unwrap();
+    let bob_contact = alice.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat_a = group_chat(&alice, &bob_contact, "files").await;
+    bob.sync_until(|r| async move { (!r.joined.is_empty()).then_some(r) })
+        .await;
+    let chat_b = chat_named(&bob, "files").await;
+
+    let content = b"the same file, sent again".to_vec();
+    let blob = alice.chat.store().put_blob(&content).unwrap();
+    let attachment = json!({
+        "blobId": blob.id, "filename": "same.txt", "contentType": "text/plain",
+        "size": content.len(), "sha256": sha256_hex(&content),
+    });
+    for body in ["first", "again"] {
+        alice
+            .create(
+                "Message",
+                json!({"chatId": chat_a, "body": body, "sentAt": SENT_AT,
+                       "attachments": [attachment.clone()]}),
+            )
+            .await;
+    }
+    let got = bob.sync_until_messages(&chat_b, 2).await;
+    for message in &got {
+        assert_eq!(message["attachments"][0]["filename"], json!("same.txt"));
+        assert_eq!(
+            bob.chat
+                .blobs()
+                .unwrap()
+                .get(message["attachments"][0]["blobId"].as_str().unwrap())
+                .unwrap()
+                .unwrap(),
+            content
+        );
+    }
+    assert_eq!(assets.ids().len(), 1, "a second Upload");
+    assert_eq!(
+        assets.fetched_rooms.lock().unwrap().len(),
+        1,
+        "a second FetchAsset"
+    );
+}
+
+/// A receiver index row lives no longer than the blob it names (bead
+/// mimid-1wgh.177.1.45): once the blob store no longer holds the
+/// plaintext, the next sweep forgets the ciphertext hash.
+#[tokio::test]
+async fn a_receiver_index_row_goes_with_its_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = Assets::default();
+    let server = server_with(dir.path(), &[ALICE, BOB], Some(assets.clone())).await;
+    let alice = Client::open(&server, ALICE, "alice", dir.path(), true, true).await;
+    let bob = Client::open(&server, BOB, "bob", dir.path(), true, true).await;
+    bob.chat.agent().lock().await.allow(ALICE).await.unwrap();
+    let bob_contact = alice.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat_a = group_chat(&alice, &bob_contact, "files").await;
+    bob.sync_until(|r| async move { (!r.joined.is_empty()).then_some(r) })
+        .await;
+    let chat_b = chat_named(&bob, "files").await;
+
+    let content = b"an indexed attachment".to_vec();
+    let blob = alice.chat.store().put_blob(&content).unwrap();
+    let attachment = json!({
+        "blobId": blob.id, "filename": "f.bin", "contentType": "application/octet-stream",
+        "size": content.len(), "sha256": sha256_hex(&content),
+    });
+    alice
+        .create(
+            "Message",
+            json!({"chatId": chat_a, "body": "a file", "sentAt": SENT_AT,
+                   "attachments": [attachment]}),
+        )
+        .await;
+    let got = bob.sync_until_messages(&chat_b, 1).await;
+    let blob_id = got[0]["attachments"][0]["blobId"].as_str().unwrap();
+    let database = bob.chat.store().database_path().to_owned();
+    let rows = || {
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row("SELECT count(*) FROM fetched_parts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(rows(), 1, "the fetch was indexed");
+
+    // The blob goes, though a message still names it (the operator's
+    // direct removal), and the next sweep forgets the index row.
+    assert!(
+        bob.chat
+            .blobs()
+            .unwrap()
+            .delete_if_unreferenced(
+                blob_id,
+                &BTreeSet::new(),
+                std::time::SystemTime::now() + std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+    );
+    bob.chat
+        .store()
+        .sweep_blobs(std::time::SystemTime::now() + std::time::Duration::from_secs(2));
+    assert_eq!(rows(), 0, "the index outlived its blob");
+}
+
+/// The two reuse indexes are rows of the agent's database, so they
+/// survive a restart with the blobs they name (bead
+/// mimid-1wgh.177.1.45).
+///
+/// Oracles: the stand-in's request counters stay at one Upload and one
+/// FetchAsset across the restart; both messages open.
+#[tokio::test]
+async fn the_attachment_reuse_indexes_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = Assets::default();
+    let server = server_with(dir.path(), &[ALICE, BOB], Some(assets.clone())).await;
+    let alice = Client::open(&server, ALICE, "alice", dir.path(), true, true).await;
+    let bob = Client::open(&server, BOB, "bob", dir.path(), true, true).await;
+    bob.chat.agent().lock().await.allow(ALICE).await.unwrap();
+    let bob_contact = alice.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat_a = group_chat(&alice, &bob_contact, "files").await;
+    bob.sync_until(|r| async move { (!r.joined.is_empty()).then_some(r) })
+        .await;
+    let chat_b = chat_named(&bob, "files").await;
+
+    let content = b"kept across a restart".to_vec();
+    let blob = alice.chat.store().put_blob(&content).unwrap();
+    let blob_id = blob.id.as_str().to_owned();
+    let attachment = json!({
+        "blobId": blob_id.clone(), "filename": "same.txt", "contentType": "text/plain",
+        "size": content.len(), "sha256": sha256_hex(&content),
+    });
+    alice
+        .create(
+            "Message",
+            json!({"chatId": chat_a, "body": "before", "sentAt": SENT_AT,
+                   "attachments": [attachment.clone()]}),
+        )
+        .await;
+    bob.sync_until_messages(&chat_b, 1).await;
+    assert_eq!(assets.ids().len(), 1, "one Upload");
+    assert_eq!(
+        assets.fetched_rooms.lock().unwrap().len(),
+        1,
+        "one FetchAsset"
+    );
+
+    drop(alice);
+    drop(bob);
+    let alice = Client::open(&server, ALICE, "alice", dir.path(), true, true).await;
+    let bob = Client::open(&server, BOB, "bob", dir.path(), true, true).await;
+    // The same bytes are the same blob, and the indexes name it.
+    assert_eq!(
+        alice.chat.store().put_blob(&content).unwrap().id.as_str(),
+        blob_id
+    );
+    alice
+        .create(
+            "Message",
+            json!({"chatId": chat_a, "body": "after", "sentAt": SENT_AT,
+                   "attachments": [attachment]}),
+        )
+        .await;
+    let got = bob.sync_until_messages(&chat_b, 2).await;
+    for message in &got {
+        assert_eq!(
+            bob.chat
+                .blobs()
+                .unwrap()
+                .get(message["attachments"][0]["blobId"].as_str().unwrap())
+                .unwrap()
+                .unwrap(),
+            content
+        );
+    }
+    assert_eq!(assets.ids().len(), 1, "a second Upload after the restart");
+    assert_eq!(
+        assets.fetched_rooms.lock().unwrap().len(),
+        1,
+        "a second FetchAsset after the restart"
+    );
 }
 
 /// A received attachment whose fetch fails for a reason that may pass is

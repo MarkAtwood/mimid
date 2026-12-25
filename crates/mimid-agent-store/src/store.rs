@@ -206,6 +206,9 @@ pub struct Store {
     /// Held across one upload ([`Store::put_blob_at`]), so the user's
     /// uploads are counted against their share one at a time.
     upload_turn: Arc<Mutex<()>>,
+    /// The fetched-ciphertext and earlier-upload indexes (bead
+    /// mimid-1wgh.177.1.45), in memory beside their database rows.
+    pub(crate) reuse: Arc<Mutex<crate::reuse::Reuse>>,
     /// This user's share of the blob directory's quota of unreferenced
     /// blobs while the store holds a blob store ([`BlobStore::share`];
     /// bead mimid-hehk.292).
@@ -295,7 +298,7 @@ impl std::fmt::Debug for Store {
 /// records.
 #[derive(Clone)]
 pub(crate) struct StoreIo {
-    blobs: Arc<OnceLock<BlobStore>>,
+    pub(crate) blobs: Arc<OnceLock<BlobStore>>,
     /// Serializes one user's uploads through quota admission, as
     /// [`Store::put_blob_at`] does on the caller's thread.
     upload_turn: Arc<Mutex<()>>,
@@ -305,10 +308,13 @@ pub(crate) struct StoreIo {
     uploads: Arc<Mutex<BTreeMap<String, std::time::SystemTime>>>,
     /// The database's write gate, taken before `file` when an upload is
     /// recorded, as [`Store::write`] takes it.
-    gate: Arc<mimid_agent_core::write_gate::WriteGate>,
+    pub(crate) gate: Arc<mimid_agent_core::write_gate::WriteGate>,
     state: Arc<Mutex<State>>,
     frontends: Arc<Mutex<Vec<Arc<dyn Frontend>>>>,
-    file: Arc<Mutex<Option<Database>>>,
+    pub(crate) file: Arc<Mutex<Option<Database>>>,
+    /// The fetched-ciphertext and earlier-upload indexes (bead
+    /// mimid-1wgh.177.1.45).
+    pub(crate) reuse: Arc<Mutex<crate::reuse::Reuse>>,
 }
 
 impl StoreIo {
@@ -531,6 +537,7 @@ impl Store {
             unsaved: Mutex::new(Vec::new()),
             uploads: Arc::new(Mutex::new(BTreeMap::new())),
             upload_turn: Arc::new(Mutex::new(())),
+            reuse: Arc::new(Mutex::new(crate::reuse::Reuse::default())),
             blob_share: OnceLock::new(),
             expiry_wake: Arc::new(Notify::new()),
             silent_edits: std::sync::atomic::AtomicBool::new(true),
@@ -604,6 +611,9 @@ impl Store {
         *self.self_state() = database.load_self_state()?;
         let uploads = database.read_uploads()?;
         self.merge_uploads(uploads);
+        let fetched = database.read_fetched_parts()?;
+        let sent = database.read_sent_parts()?;
+        self.merge_reuse(fetched, sent, crate::retry::now_secs());
         *self.file.lock().unwrap_or_else(PoisonError::into_inner) = Some(database);
         Ok(())
     }
@@ -867,6 +877,9 @@ impl Store {
                 }
             }
         }
+        // An index entry lives no longer than its blob (bead
+        // mimid-1wgh.177.1.45).
+        self.prune_reuse(crate::retry::now_secs());
     }
 
     /// Deletes every file in the blob store that nothing names
@@ -886,7 +899,16 @@ impl Store {
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
             .and_then(|in_use| blobs.sweep(&in_use, now).map_err(|e| Box::new(e) as _));
         match swept {
-            Ok(swept) => swept,
+            Ok(swept) => {
+                // The sweep may have taken blobs an index names: an
+                // index entry lives no longer than its blob (bead
+                // mimid-1wgh.177.1.45).
+                let now = now
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                self.prune_reuse(now);
+                swept
+            }
             Err(error) => {
                 tracing::error!(
                     name: "agent_blob_sweep_failed",
@@ -931,6 +953,9 @@ impl Store {
                 );
             }
         }
+        // An index entry lives no longer than its blob (bead
+        // mimid-1wgh.177.1.45).
+        self.prune_reuse(crate::retry::now_secs());
     }
 
     /// Keeps `room`'s blobs for deletion after the next save that writes.
@@ -1440,6 +1465,7 @@ impl Store {
             state: Arc::clone(&self.state),
             frontends: Arc::clone(&self.frontends),
             file: Arc::clone(&self.file),
+            reuse: Arc::clone(&self.reuse),
         }
     }
 
