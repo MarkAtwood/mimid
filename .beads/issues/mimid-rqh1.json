@@ -3,17 +3,17 @@
   "title": "Separate danger sql execution safety from secret output",
   "description": "Implement decision mimid-1wgh.386. DangerSqlResponse has only rows/rooms/warnings, so remove DangerSql from Command::output_is_secret and Answer::is_secret and from every 'arbitrary database rows' rationale. Add INVENTED Command::allowed_in_system_chat (or the name chosen in code review) returning false for secret-output commands and DangerSql, and make JMAP use it before execution. IRC and the front-end socket must still run danger sql with the operator warning; the statement remains unlogged. Update AGENTS.md, mimid-admin docs/tests, service/operator/JMAP docs and tests, docs/agent.md, multi-user-agent.md, operating.md, and canaries. Preserve the test that JMAP refuses before any hub request/SQL execution and no answer is stored.",
   "acceptance_criteria": "No source/doc claims the current DangerSqlResponse exposes arbitrary rows; JMAP still refuses before execution; output classification is accurate; statement logging canary and all touched tests pass.",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "assignee": "claude-code/6ef004e3",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-19T03:55:03.188415946Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-25T00:28:35.305142737Z",
+  "updated_at": "2026-12-25T00:59:37.074329661Z",
   "started_at": "2026-12-25T00:23:49.257086803Z",
-  "lease_expires_at": "2026-12-25T00:33:35.305142737Z",
-  "heartbeat_at": "2026-12-25T00:28:35.305142737Z",
+  "closed_at": "2026-12-25T00:59:37.074329661Z",
+  "close_reason": "Landed as ecdacd7e, implementing decision mimid-1wgh.386. DangerSql is out of Command::output_is_secret and Answer::is_secret; the INVENTED Command::allowed_in_system_chat is false for secret output and for danger sql, and JMAP checks it before execution. IRC and the front-end socket run it with a new undo warning. Every 'arbitrary database rows' claim is gone from source and docs (grep is empty). 1390 tests pass across mimid-admin, mimid-agent-store, mimid-agent-jmap and mimid-agent, including the preserved refuse-before-any-request test, the no-secrets-in-logs canary and a new front-end-socket case proving the socket does run it. fmt, typos, clippy and rustdoc clean for the four crates. Worktree mimid-worktrees/mimid-rqh1 is still to be removed once the batch gate passes.",
   "labels": [
     "security"
   ]
