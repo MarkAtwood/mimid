@@ -104,6 +104,13 @@ pub struct RoomClient {
     /// document (`did:webvh:<SCID>:<domain>...`), which the draft says
     /// applications SHOULD display; `None` for a BasicCredential leaf.
     pub did: Option<String>,
+    /// The `did:key` entries of the leaf's head DID document's
+    /// `alsoKnownAs`, in document order, as
+    /// [`mimi_mls::didwebvh::did_keys`] reads them; empty for a
+    /// BasicCredential leaf and for a log that publishes none. Display
+    /// names only: the did:webvh log is the authority, and a `did:key`
+    /// conveys no MLS authority (decision mimid-1wgh.97).
+    pub did_keys: Vec<String>,
     /// The leaf's SignaturePublicKey octets, without the length prefix:
     /// what names the client across rooms
     /// (docs/design/binary-live-stream.md §10), where the leaf index

@@ -1145,6 +1145,7 @@ impl Store {
             user: user.to_owned(),
             display_name: None,
             did: None,
+            did_keys: Vec::new(),
             did_changed_at: None,
             clients: None,
             first_seen: now_ms(),
@@ -1544,10 +1545,13 @@ impl Store {
     /// the SCID an [`Event::IdentityChanged`] reported) picks the DID with
     /// that SCID, so `did` changes when the identity notice goes out;
     /// otherwise the one the record has is kept, and failing that the
-    /// first in order. Replacing or clearing a DID the record had sets
-    /// `did_changed_at`, and so does binding one to a person who had one
-    /// before (the record's `did_changed_at`, set when it was cleared,
-    /// says so); a person's first binding does not
+    /// first in order. The `did:key` entries of the same head DID
+    /// document's `alsoKnownAs` are kept beside it in `did_keys`, in the
+    /// log's document order (decision mimid-1wgh.97); they are display
+    /// names and carry no MLS authority. Replacing or clearing a DID the
+    /// record had sets `did_changed_at`, and so does binding one to a
+    /// person who had one before (the record's `did_changed_at`, set when
+    /// it was cleared, says so); a person's first binding does not
     /// (draft-atwood-jmap-chat-did-00 §DID changes; decision
     /// mimid-1wgh.289).
     pub(crate) fn refresh_dids(
@@ -1556,11 +1560,12 @@ impl Store {
         changed: Option<(&str, Option<&str>)>,
         changes: &mut Vec<Change>,
     ) {
-        // user -> (SCID, DID) of its did_webvh leaves; Basic-only users map
-        // to an empty list.
-        let mut seen: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        // The user's own, which goes to `State::own_did`.
-        let mut mine: Vec<(String, String)> = Vec::new();
+        // user -> (SCID, DID, did:key aliases) of its did_webvh leaves;
+        // Basic-only users map to an empty list.
+        let mut seen: BTreeMap<String, Vec<(String, String, Vec<String>)>> = BTreeMap::new();
+        // The user's own, which goes to `State::own_did` and
+        // `State::own_did_keys`.
+        let mut mine: Vec<(String, String, Vec<String>)> = Vec::new();
         for (_, clients) in self.room_leaves(agent) {
             for client in clients.iter() {
                 if client.user.is_empty() {
@@ -1577,24 +1582,30 @@ impl Store {
                     seen.entry(client.user.clone()).or_default()
                 };
                 if let (Some(scid), Some(did)) = (&client.scid, &client.did)
-                    && !entry.iter().any(|(_, d)| d == did)
+                    && !entry.iter().any(|(_, d, _)| d == did)
                 {
-                    entry.push((scid.clone(), did.clone()));
+                    entry.push((scid.clone(), did.clone(), client.did_keys.clone()));
                 }
             }
         }
         let mut state = self.state();
         // The user's own DID, under the same rule as everyone else's:
         // the one the record holds if their leaves still carry it, else
-        // the first in order.
-        mine.sort();
+        // the first in order. Its aliases are those of the same leaf.
+        mine.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let kept = state
             .own_did
             .clone()
-            .filter(|held| mine.iter().any(|(_, did)| did == held));
-        state.own_did = kept.or_else(|| mine.first().map(|(_, did)| did.clone()));
+            .filter(|held| mine.iter().any(|(_, did, _)| did == held));
+        let own_did = kept.or_else(|| mine.first().map(|(_, did, _)| did.clone()));
+        state.own_did_keys = own_did
+            .as_deref()
+            .and_then(|did| mine.iter().find(|(_, d, _)| d == did))
+            .map(|(_, _, keys)| keys.clone())
+            .unwrap_or_default();
+        state.own_did = own_did;
         for (user, mut dids) in seen {
-            dids.sort();
+            dids.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
             let key = self.person_for(&mut state, &user, changes);
             let Some(person) = state.people.get_mut(&key) else {
                 continue;
@@ -1603,21 +1614,28 @@ impl Store {
             let preferred = changed
                 .filter(|(u, _)| *u == user)
                 .and_then(|(_, scid)| scid)
-                .and_then(|scid| dids.iter().find(|(s, _)| s == scid))
-                .map(|(_, did)| did.clone());
-            let kept = current.clone().filter(|c| dids.iter().any(|(_, d)| d == c));
-            let wanted = preferred
-                .or(kept)
-                .or_else(|| dids.first().map(|(_, did)| did.clone()));
-            if wanted == current {
+                .and_then(|scid| dids.iter().find(|(s, _, _)| s == scid))
+                .cloned();
+            let kept = current
+                .clone()
+                .filter(|c| dids.iter().any(|(_, d, _)| d == c))
+                .and_then(|c| dids.iter().find(|(_, d, _)| d == &c))
+                .cloned();
+            let chosen = preferred.or(kept).or_else(|| dids.first().cloned());
+            let wanted = chosen.as_ref().map(|(_, did, _)| did.clone());
+            let wanted_keys = chosen.map(|(_, _, keys)| keys).unwrap_or_default();
+            if wanted == current && wanted_keys == person.did_keys {
                 continue;
             }
-            // A person without a DID who has a `did_changed_at` lost the
-            // one they had; a first binding leaves it absent.
-            if current.is_some() || person.did_changed_at.is_some() {
-                person.did_changed_at = Some(now_ms());
+            if wanted != current {
+                // A person without a DID who has a `did_changed_at` lost
+                // the one they had; a first binding leaves it absent.
+                if current.is_some() || person.did_changed_at.is_some() {
+                    person.did_changed_at = Some(now_ms());
+                }
+                person.did = wanted;
             }
-            person.did = wanted;
+            person.did_keys = wanted_keys;
             changes.push(Change::PersonChanged(key));
         }
     }

@@ -82,6 +82,7 @@ pub(crate) async fn get_state(State(endpoint): State<Arc<Endpoint>>) -> Response
         "live": true,
         "user": state.user,
         "own_did": state.own_did,
+        "own_did_keys": state.own_did_keys,
         "invites": invites,
         "rooms": state.rooms.len(),
         "people": state.people.len(),

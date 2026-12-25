@@ -2468,6 +2468,7 @@ async fn a_person_record_counts_the_clients_in_a_shared_group() {
             user: CAROL.to_owned(),
             display_name: None,
             did: None,
+            did_keys: Vec::new(),
             did_changed_at: None,
             clients: None,
             first_seen: 0,

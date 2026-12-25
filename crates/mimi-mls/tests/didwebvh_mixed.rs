@@ -16,10 +16,10 @@
 
 use std::convert::Infallible;
 
-use mimi_mls::didwebvh::{DidWebvhError, mimi_user_uri};
+use mimi_mls::didwebvh::{DidWebvhError, did_keys, mimi_user_uri};
 use mimi_mls::member::{ComponentOp, Incoming, Member, MemberError};
 use mimi_mls::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
-use mimi_mls::mls_didwebvh::{CodePoints, PublicKey};
+use mimi_mls::mls_didwebvh::{CodePoints, DidWebvhCredential, PublicKey, verify_credential};
 use mimi_mls::observer::{Observed, Observer, ObserverError, ObserverStart, ProposalKind};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{KeyPackage, RequiredCapabilities};
@@ -78,7 +78,11 @@ fn alice_log(devices: &[PublicKey]) -> DidLog {
         },
         &signer,
         devices,
-        &[ALICE.to_owned(), "did:web:example.com:alice".to_owned()],
+        &[
+            ALICE.to_owned(),
+            "did:web:example.com:alice".to_owned(),
+            "did:key:z6MkAlice".to_owned(),
+        ],
     )
     .expect("create")
 }
@@ -437,6 +441,71 @@ fn info_suite() -> mimi_mls::wire::CipherSuite {
     mimi_mls::wire::CipherSuite::tls_deserialize_exact([0x00, 0x01]).expect("suite")
 }
 
+/// Decision mimid-1wgh.97: many `did:key` aliases are all read in
+/// document order, they survive the credential's encode/decode round
+/// trip (the fixture direction of AGENTS.md), and they leave
+/// `mimi_user_uri` and credential acceptance as they were: the log is
+/// the only authority.
+#[test]
+fn many_did_key_aliases_survive_a_credential_round_trip() {
+    let alice = device(b"unset");
+    let signer = UpdateKey::from_seed(&[0x33; 32]);
+    let wanted: Vec<String> = (0..64).map(|n| format!("did:key:z6Mk{n:02}")).collect();
+    let mut also_known_as = vec![ALICE.to_owned(), "did:web:example.com".to_owned()];
+    also_known_as.extend(wanted.iter().cloned());
+    also_known_as.push("did:key:z6MkLast".to_owned());
+    let log = DidLog::create_also_known_as(
+        "example.com",
+        "alice",
+        &time(1),
+        &Parameters {
+            update_keys: Some(vec![signer.multikey()]),
+            next_key_hashes: None,
+        },
+        &signer,
+        &[key(&alice)],
+        &also_known_as,
+    )
+    .expect("create");
+    let mut expected = wanted.clone();
+    expected.push("did:key:z6MkLast".to_owned());
+
+    assert_eq!(
+        did_keys(log.verified()),
+        expected.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    // The mimi: URI is still the one there, and it is all the user
+    // binding reads; the did:key entries change nothing about it.
+    assert_eq!(mimi_user_uri(log.verified()), Some(ALICE));
+
+    // Round trip: decode the credential's exact bytes, verify, read.
+    let credential = log.credential().expect("credential");
+    let encoded = credential.encode().expect("encode");
+    let decoded = DidWebvhCredential::decode(&encoded).expect("decode");
+    assert_eq!(decoded, credential);
+    let verified = verify_credential(&decoded).expect("verify");
+    assert_eq!(
+        did_keys(&verified),
+        expected.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // A log with no did:key reads as empty, not as a refusal.
+    let plain = DidLog::create_also_known_as(
+        "example.com",
+        "alice",
+        &time(1),
+        &Parameters {
+            update_keys: Some(vec![signer.multikey()]),
+            next_key_hashes: None,
+        },
+        &signer,
+        &[key(&alice)],
+        &[ALICE.to_owned(), "did:web:example.com".to_owned()],
+    )
+    .expect("create");
+    assert!(did_keys(plain.verified()).is_empty());
+}
+
 /// `Member::leaves` reads each leaf's user URI, signature key, SCID and
 /// DID with one decode of its credential (bead mimid-7n7n.24).
 ///
@@ -462,7 +531,16 @@ fn leaves_read_the_user_scid_and_did_of_each_leaf() {
     let leaves: Vec<_> = b
         .leaves(&bob)
         .into_iter()
-        .map(|l| (l.leaf, l.identity, l.signature_key, l.scid, l.did))
+        .map(|l| {
+            (
+                l.leaf,
+                l.identity,
+                l.signature_key,
+                l.scid,
+                l.did,
+                l.did_keys,
+            )
+        })
         .collect();
     assert_eq!(
         leaves,
@@ -472,7 +550,8 @@ fn leaves_read_the_user_scid_and_did_of_each_leaf() {
                 BOB.to_vec(),
                 bob.signature_public_key().to_vec(),
                 None,
-                None
+                None,
+                Vec::new(),
             ),
             (
                 1,
@@ -480,6 +559,7 @@ fn leaves_read_the_user_scid_and_did_of_each_leaf() {
                 alice_d1.signature_public_key().to_vec(),
                 Some(log.verified().scid().to_owned()),
                 Some(log.verified().head_did().to_owned()),
+                vec!["did:key:z6MkAlice".to_owned()],
             ),
         ]
     );

@@ -1239,6 +1239,19 @@ pub struct Person {
     /// Their did:webvh DID, from their leaves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did: Option<String>,
+    /// The `did:key` entries the head DID document of the log that
+    /// carries [`Person::did`] lists in its `alsoKnownAs`, in document
+    /// order, as mimi-mls's `didwebvh::did_keys` reads them. Empty when
+    /// [`Person::did`] is `None`, when the log lists none, and until a
+    /// sync has read the leaves.
+    ///
+    /// Display names only: the did:webvh log is the person's only
+    /// authority, and a `did:key` here conveys no MLS authority
+    /// (decision mimid-1wgh.97). Kept on the record so a front end can
+    /// show it without verifying the log again (bead
+    /// mimid-1wgh.4.81.38).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub did_keys: Vec<String>,
     /// When their DID last changed, in milliseconds: absent until a DID
     /// bound to them is replaced or cleared, a first binding being no
     /// change (decision mimid-1wgh.289).
@@ -1582,6 +1595,33 @@ pub fn invite_number(key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bead mimid-1wgh.4.81.38: a person record written before
+    /// `did_keys` existed reads with none, and the field round-trips.
+    #[test]
+    fn person_did_keys_default_and_round_trip() {
+        let old: Person = serde_json::from_value(serde_json::json!({
+            "key": "P1",
+            "user": "mimi://a.example/u/alice",
+            "firstSeen": 0,
+        }))
+        .unwrap();
+        assert!(old.did_keys.is_empty());
+
+        let mut person = old;
+        person.did = Some("did:webvh:QmX:a.example".to_owned());
+        person.did_keys = vec![
+            "did:key:z6MkFirst".to_owned(),
+            "did:key:z6MkSecond".to_owned(),
+        ];
+        let encoded = serde_json::to_value(&person).unwrap();
+        assert_eq!(
+            encoded["didKeys"],
+            serde_json::json!(["did:key:z6MkFirst", "did:key:z6MkSecond"])
+        );
+        let decoded: Person = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, person);
+    }
 
     /// Oracle: Crockford base32 of the 128-bit value by hand: 1 is 25
     /// zeros and a 1; 32 is "10" in the last two places.

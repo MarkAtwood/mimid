@@ -869,8 +869,8 @@ fn state(
         "journal": {"first_seq": journal.0, "last_seq": journal.1},
         "blobs": {"directory": blobs.display().to_string(), "files": blob_files},
         "not_saved": [
-            "mimid-agent-store's State::own_did, read from the user's own leaves at \
-             each sync and kept in memory; `dump live` asks the daemon for it",
+            "mimid-agent-store's State::own_did and State::own_did_keys, read from the user's own leaves at \
+             each sync and kept in memory; `dump live` asks the daemon for them",
             "mimid-agent-store's State::invites, the same; the agent's own `invites` \
              under `agent` is a different one, and is saved",
         ],

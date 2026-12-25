@@ -441,6 +441,36 @@ const USER_METADATA_KEYS: [&str; 2] = ["display-name", "identity"];
 /// (mimid-jzdg).
 const CHANNEL_METADATA_KEYS: [&str; 1] = ["display-name"];
 
+/// The `identity` METADATA value of `did` and its `did:key` aliases:
+/// the minimal DID document bead mimid-i0id.11 settled on, with an
+/// `alsoKnownAs` array when the log publishes any (decision
+/// mimid-1wgh.97). The values are JSON-encoded rather than formatted
+/// into place because an alias is peer-written text.
+///
+/// `None` only if a string cannot be JSON-encoded, which it cannot.
+fn identity_document(did: &str, did_keys: &[String]) -> Option<String> {
+    let did = serde_json::to_string(did).ok()?;
+    if did_keys.is_empty() {
+        return Some(format!("{{\"id\":{did}}}"));
+    }
+    let also_known_as = serde_json::to_string(did_keys).ok()?;
+    Some(format!("{{\"id\":{did},\"alsoKnownAs\":{also_known_as}}}"))
+}
+
+/// The `did:key` aliases of `uri`: the user's own from the state's
+/// unsaved `own_did_keys`, a contact's from their person record, in the
+/// order the verified log lists them. Empty where there are none.
+fn did_keys_of(state: &mimid_agent_store::State, uri: &str) -> Vec<String> {
+    if uri == state.user {
+        return state.own_did_keys.clone();
+    }
+    state
+        .person_of_user(uri)
+        .and_then(|key| state.people.get(key))
+        .map(|person| person.did_keys.clone())
+        .unwrap_or_default()
+}
+
 /// What WHOIS's 320 and METADATA say of the user's own DID outside the
 /// agent's process, where it does not cross the socket (decisions
 /// mimid-1wgh.286 and mimid-1wgh.301). INVENTED, NOT FROM SPEC.
@@ -2758,6 +2788,10 @@ impl Session {
                 // The user's own DID is not on a person record, so this
                 // asks the store rather than the records (bead
                 // mimid-i0id.16).
+                let did_keys = {
+                    let state = self.shared.store.state();
+                    did_keys_of(&state, &uri)
+                };
                 let did = self.shared.store.did_of(&uri).await;
                 // 320 in meshIRCd's shape, so one convention covers both
                 // of Mark's servers and a script can parse either
@@ -2765,11 +2799,20 @@ impl Session {
                 // mimid-i0id.11). "Verified" is honest here: a did:webvh
                 // DID on a leaf was verified as a condition of
                 // membership, and its absence means the provider's word
-                // is all there is (decision mimid-1wgh.4.81).
+                // is all there is (decision mimid-1wgh.4.81). The `AKA`
+                // lines are the did:key names that same verified log
+                // publishes (decision mimid-1wgh.97): names, not
+                // credentials, so they say nothing about MLS authority.
                 match &did {
                     Some(did) => {
                         self.numeric("320", &[&who.nick, &format!("DID {did}")]);
                         self.numeric("320", &[&who.nick, "Verified true"]);
+                        for key in &did_keys {
+                            self.numeric_cut(
+                                "320",
+                                &[&who.nick, &format!("AKA {}", one_line(key))],
+                            );
+                        }
                     }
                     // Outside the agent's process the user's own DID is
                     // no record and does not cross the socket (decision
@@ -2963,7 +3006,11 @@ impl Session {
     /// `{"id":"<did>"}`: meshIRCd's is the whole JSON-LD document its
     /// client set, while mimid has only the DID, because the document
     /// lives in the did:webvh log the agent verified and does not
-    /// republish. INVENTED, NOT FROM SPEC: the shape is chosen so a
+    /// republish. When that log's `alsoKnownAs` publishes `did:key`
+    /// names, the value carries them as
+    /// `"alsoKnownAs":["did:key:..."]` beside `id` (decision
+    /// mimid-1wgh.97); they are names only and say nothing about MLS
+    /// authority. INVENTED, NOT FROM SPEC: the shape is chosen so a
     /// consumer written for meshIRCd can read it.
     fn metadata(&mut self, line: &Line) {
         let (Some(target), Some(verb)) = (line.param(0), line.param(1)) else {
@@ -3241,21 +3288,28 @@ impl Session {
                 // The DID of whoever this is, the user's own included,
                 // which no person record carries (bead mimid-i0id.16).
                 if key == "identity" {
-                    // Only `id`: see [`Session::metadata`]. Read from the
-                    // records as `Store::did_of` reads them, since a
-                    // METADATA reply is written in step with the feed
-                    // and does not wait; outside the agent's process the
-                    // user's own is not there (`metadata_get` says so).
+                    // Only `id`, plus `alsoKnownAs` when the log
+                    // publishes did:key names: see
+                    // [`Session::metadata`]. Read from the records
+                    // as `Store::did_of` reads them, since a METADATA
+                    // reply is written in step with the feed and does
+                    // not wait; outside the agent's process the user's
+                    // own is not there (`metadata_get` says so).
                     let state = self.shared.store.state();
-                    let did = if *uri == state.user {
-                        state.own_did.clone()
+                    let (did, did_keys) = if *uri == state.user {
+                        (state.own_did.clone(), state.own_did_keys.clone())
                     } else {
-                        state
+                        let person = state
                             .person_of_user(uri)
-                            .and_then(|key| state.people.get(key))
-                            .and_then(|person| person.did.clone())
+                            .and_then(|key| state.people.get(key));
+                        (
+                            person.and_then(|person| person.did.clone()),
+                            person
+                                .map(|person| person.did_keys.clone())
+                                .unwrap_or_default(),
+                        )
                     };
-                    return did.map(|did| format!("{{\"id\":\"{did}\"}}"));
+                    return did.and_then(|did| identity_document(&did, &did_keys));
                 }
                 let state = self.shared.store.state();
                 let person = state
@@ -4151,5 +4205,30 @@ mod tests {
             out.to_wire(false),
             ":mimid.invalid 382 alice-a /etc/mimid/agent.toml Rehashing\r\n"
         );
+    }
+
+    /// Oracle: bead mimid-i0id.11's minimal `{"id":"<did>"}`, with
+    /// decision mimid-1wgh.97's did:key names as `alsoKnownAs` beside
+    /// it, and peer-written text JSON-escaped rather than spliced in.
+    #[test]
+    fn identity_metadata_carries_the_did_key_names_as_json() {
+        let did = "did:webvh:QmX:a.example";
+        assert_eq!(
+            identity_document(did, &[]).as_deref(),
+            Some("{\"id\":\"did:webvh:QmX:a.example\"}")
+        );
+        let keys = [
+            "did:key:z6MkFirst".to_owned(),
+            "did:key:z6Mk\"\\\r\n".to_owned(),
+        ];
+        let value = identity_document(did, &keys).expect("json");
+        assert_eq!(
+            value,
+            "{\"id\":\"did:webvh:QmX:a.example\",\"alsoKnownAs\":[\"did:key:z6MkFirst\",\"did:key:z6Mk\\\"\\\\\\r\\n\"]}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&value).expect("valid JSON");
+        assert_eq!(parsed["id"], did);
+        assert_eq!(parsed["alsoKnownAs"][0], "did:key:z6MkFirst");
+        assert_eq!(parsed["alsoKnownAs"][1], "did:key:z6Mk\"\\\r\n");
     }
 }

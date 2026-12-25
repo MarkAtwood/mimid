@@ -70,7 +70,10 @@ write made keeps its JMAP id as its key.
   History is ordered by (`accepted_at`, sequence). `senderMsgId` gives the
   same id to sender and receivers; the sequence is local only.
 - **Person**: key; user URI; display name (local, set by the user);
-  did:webvh DID and `did_changed_at`; first seen; `verified_scid` and
+  did:webvh DID and `did_changed_at`; the `did:key` names the same
+  verified log's `alsoKnownAs` publishes, in its document order, which
+  are display names only and carry no MLS authority (decision
+  mimid-1wgh.97); first seen; `verified_scid` and
   `verified_at`, the did:webvh SCID the user verified by comparison code
   and when (identity-trust.md §2.2).
 - **Client**: a device, one signature key seen as a leaf of a room this
@@ -600,7 +603,10 @@ independently. `CASEMAPPING=ascii` folds exactly ASCII.
 - **Hostmask**: `<nick>!<local>@<domain>`, the provider domain from the
   URI. The service's is `*mimid!mimid@<server>`, its user part without
   the `*`, as ZNC's is `*status!znc@znc.in`. WHOIS 311 carries the full
-  URI as the real name, and 320 the did:webvh DID if there is one. The
+  URI as the real name, and 320 the did:webvh DID if there is one,
+  that it was verified, and an `AKA did:key:...` line for each did:key
+  name the same log's `alsoKnownAs` publishes, as meshIRCd's 320 does
+  (decision mimid-1wgh.97; names only, no MLS authority). The
   domain is shown with every character outside `[A-Za-z0-9.-]` as `_`:
   a user URI reaches the front end from a peer and from the client's
   own line, and Modern says 311's and 314's `<host>` cannot start with

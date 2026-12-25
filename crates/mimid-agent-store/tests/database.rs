@@ -127,6 +127,10 @@ fn state() -> State {
         user: ALICE.to_owned(),
         display_name: Some("Alice A.".to_owned()),
         did: Some("did:webvh:x:a.example".to_owned()),
+        did_keys: vec![
+            "did:key:z6MkFirst".to_owned(),
+            "did:key:z6MkSecond".to_owned(),
+        ],
         did_changed_at: Some(1_700_000_000_123),
         clients: Some(2),
         blocked: false,

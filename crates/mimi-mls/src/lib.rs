@@ -65,7 +65,11 @@
 //!   the MIMI user URI its log lists in `alsoKnownAs`
 //!   ([`didwebvh::mimi_user_uri`]; decision mimid-1wgh.4.81.21, INVENTED,
 //!   NOT FROM SPEC), and is reported with an empty identity when it lists
-//!   none or several. The credential is carried inside an `opaque<V>`, and
+//!   none or several. The `did:key` entries the same `alsoKnownAs` may
+//!   list are read only for display ([`didwebvh::did_keys`]): the log
+//!   remains the only authority and a `did:key` conveys no MLS authority
+//!   (decision mimid-1wgh.97). The credential is carried inside an
+//!   `opaque<V>`, and
 //!   the `did_webvh_heads` record is an `app_data_dictionary` component
 //!   changed by AppDataUpdate proposals, as -01 specifies (-00 had neither,
 //!   and a peer implementing -00 does not interoperate); the default

@@ -3017,7 +3017,8 @@ impl Agent {
     /// for a `did_webvh` leaf its SCID
     /// (draft-atwood-mls-didwebvh-credential-01 §Negotiation:
     /// "Applications SHOULD indicate to users which members are
-    /// authenticated by a did_webvh credential"), and its binding now
+    /// authenticated by a did_webvh credential"), its DID and the
+    /// `did:key` names its log publishes, and its binding now
     /// (module [`crate::binding`]).
     ///
     /// # Errors
@@ -3038,6 +3039,7 @@ impl Agent {
                 user: String::from_utf8_lossy(&leaf.identity).into_owned(),
                 scid: leaf.scid.clone(),
                 did: leaf.did.clone(),
+                did_keys: leaf.did_keys.clone(),
                 signature_key: leaf.signature_key.clone(),
                 binding: leaf_binding(leaf, &leaves.x509, &self.state.pinned_scids, &me),
             })

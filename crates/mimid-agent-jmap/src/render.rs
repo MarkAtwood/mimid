@@ -805,6 +805,7 @@ mod tests {
             user: ALICE.into(),
             display_name: Some("Alice A.".into()),
             did: None,
+            did_keys: Vec::new(),
             did_changed_at: None,
             clients: None,
             blocked: false,

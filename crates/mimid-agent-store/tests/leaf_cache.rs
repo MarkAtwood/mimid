@@ -149,9 +149,24 @@ async fn did_webvh_agent(
     dir: &Path,
     seed: u8,
 ) -> (Agent, String) {
+    did_webvh_agent_with_aliases(server, user, dir, seed, &[]).await
+}
+
+/// [`did_webvh_agent`] with `did_keys` appended to the log's
+/// `alsoKnownAs` after `user`: the `did:key` names the person publishes
+/// (decision mimid-1wgh.97).
+async fn did_webvh_agent_with_aliases(
+    server: &Server,
+    user: &'static str,
+    dir: &Path,
+    seed: u8,
+    did_keys: &[String],
+) -> (Agent, String) {
     let mut agent = agent(server, user, dir).await;
     let signer = UpdateKey::from_seed(&[seed; 32]);
     let device: PublicKey = agent.signature_public_key().try_into().unwrap();
+    let mut also_known_as = vec![user.to_owned()];
+    also_known_as.extend_from_slice(did_keys);
     let log = DidLog::create_also_known_as(
         "a.example",
         user.rsplit('/').next().unwrap(),
@@ -162,7 +177,7 @@ async fn did_webvh_agent(
         },
         &signer,
         &[device],
-        &[user.to_owned()],
+        &also_known_as,
     )
     .unwrap();
     agent
@@ -352,4 +367,61 @@ async fn a_room_left_is_dropped_from_the_cache() {
         "dave shares no room with bob"
     );
     assert_eq!(person(&bob, ALICE), (Some(1), Some(alice_did)));
+}
+
+/// Decision mimid-1wgh.97 and bead mimid-1wgh.4.81.38: the person
+/// record keeps the `did:key` names the verified log publishes, in the
+/// log's document order, so a front end can show them without verifying
+/// the log again. A user whose log publishes none keeps an empty list.
+#[tokio::test]
+async fn a_person_keeps_the_did_key_entries_of_the_verified_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let keys = vec![
+        "did:key:z6MkFirst".to_owned(),
+        "did:key:z6MkSecond".to_owned(),
+    ];
+    let (mut alice, alice_did) =
+        did_webvh_agent_with_aliases(&server, ALICE, dir.path(), 0x11, &keys).await;
+    // Carol's log names no did:key.
+    let (mut carol, carol_did) = did_webvh_agent(&server, CAROL, dir.path(), 0x22).await;
+    let bob = bob(&server, dir.path(), 2).await;
+    let one = alice.host_room(&HostOptions::named("one")).await.unwrap();
+    let two = carol.host_room(&HostOptions::named("two")).await.unwrap();
+    for room in [&one, &two] {
+        let host = if room == &one { &mut alice } else { &mut carol };
+        host.invite(room, BOB).await.unwrap();
+    }
+    until_store(&bob, &server.changes, |s| {
+        in_rooms(s, &[one.clone(), two.clone()])
+    })
+    .await;
+    until_store(&bob, &server.changes, |s| {
+        let state = s.state();
+        let has = |user: &str, did: &str, keys: &[String]| {
+            state
+                .person_of_user(user)
+                .and_then(|key| state.people.get(key))
+                .is_some_and(|person| {
+                    person.did.as_deref() == Some(did) && person.did_keys.as_slice() == keys
+                })
+        };
+        has(ALICE, &alice_did, &keys) && has(CAROL, &carol_did, &[])
+    })
+    .await;
+
+    let state = bob.state();
+    let person = |user: &str| {
+        state
+            .person_of_user(user)
+            .and_then(|key| state.people.get(key))
+            .cloned()
+            .expect("a person record")
+    };
+    let alice_record = person(ALICE);
+    assert_eq!(alice_record.did.as_deref(), Some(alice_did.as_str()));
+    assert_eq!(alice_record.did_keys, keys);
+    let carol_record = person(CAROL);
+    assert_eq!(carol_record.did.as_deref(), Some(carol_did.as_str()));
+    assert!(carol_record.did_keys.is_empty());
 }

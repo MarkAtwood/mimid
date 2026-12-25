@@ -96,6 +96,13 @@ pub struct State {
     /// (`mimid-agent-jmap`'s `project_person`). `None` where no leaf of
     /// theirs carries a did:webvh credential (bead mimid-i0id.16).
     pub own_did: Option<String>,
+    /// The `did:key` entries the head DID document of the log behind
+    /// [`State::own_did`] lists in its `alsoKnownAs`, in document order,
+    /// read from the user's own leaves with it at each sync and not
+    /// saved, as [`State::own_did`] is not. Empty where there is no such
+    /// DID, or its log publishes none. Display names only: the log is
+    /// the authority (decision mimid-1wgh.97).
+    pub own_did_keys: Vec<String>,
     /// The agent's identity facts a front end needs without the agent:
     /// the SCID of this device's own `did_webvh` credential, this
     /// device's own Client key, and each contact's pinned and presented
@@ -1297,6 +1304,7 @@ mod tests {
             user: "mimi://a.example/u/bob".into(),
             display_name: None,
             did: None,
+            did_keys: Vec::new(),
             did_changed_at: None,
             clients: None,
             blocked: false,

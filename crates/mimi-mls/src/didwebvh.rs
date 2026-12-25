@@ -868,6 +868,49 @@ pub fn mimi_user_uri(log: &VerifiedLog) -> Option<&str> {
     only_mimi_uri(log.head_also_known_as().into_iter())
 }
 
+/// The `did:key` entries of a verified log's head DID document's
+/// `alsoKnownAs` (DID Core §5.1.3), in document order.
+///
+/// Unlike [`mimi_user_uri`], which is one or none, a person may publish
+/// any number of keys, so every entry is returned and a log is never
+/// refused for having several. Non-string entries are skipped, as
+/// [`VerifiedLog::head_also_known_as`] skips them.
+///
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.97): these are display
+/// names only. The did:webvh log remains the identity's only authority;
+/// a `did:key` here is a second name the same person publishes, signed
+/// by their update keys, and it conveys no MLS authority. Nothing here
+/// makes one acceptable as a credential.
+#[must_use]
+pub fn did_keys(log: &VerifiedLog) -> Vec<&str> {
+    did_keys_in(log.head_document())
+}
+
+/// The `did:key:` strings of `document`'s `alsoKnownAs` array, in its
+/// order, as [`did_keys`] reads them. Anything that is not a string is
+/// skipped, as [`VerifiedLog::head_also_known_as`] does.
+fn did_keys_in(document: &serde_json::Value) -> Vec<&str> {
+    document
+        .get("alsoKnownAs")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|entry| is_did_key(entry))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `entry` names a `did:key` DID. The scheme is ASCII
+/// case-insensitive as a URI scheme, like [`only_mimi_uri`]'s `mimi:`.
+fn is_did_key(entry: &str) -> bool {
+    entry
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("did:key:"))
+}
+
 /// The one `mimi:` URI among `entries`, or `None` if there is none or more
 /// than one.
 fn only_mimi_uri<'a>(mut entries: impl Iterator<Item = &'a str>) -> Option<&'a str> {
@@ -918,22 +961,24 @@ pub(crate) fn did_of(code_points: CodePoints, credential: &Credential) -> Option
 
 /// What [`identifiers_of`] reads from one `did_webvh` credential: what
 /// [`user_uri_of`], [`scid_of`] and [`did_of`] each read, each `None`
-/// where that function's would be.
+/// where that function's would be, and the [`did_keys`] entries.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Identifiers {
     pub(crate) user: Option<String>,
     pub(crate) scid: Option<String>,
     pub(crate) did: Option<String>,
+    pub(crate) did_keys: Vec<String>,
 }
 
-/// [`user_uri_of`], [`scid_of`] and [`did_of`] of a `did_webvh`
-/// credential already verified, from one decode of the credential and
-/// one JSON parse of each of the log's first and last entries (one parse
-/// when they are the same line); `None` for another credential type or a
-/// credential that does not decode, where each of the three is `None`
-/// too. A log may be up to a mebibyte, so a caller that wants more than
-/// one of the three reads them here rather than decoding it again for
-/// each (bead mimid-7n7n.24).
+/// [`user_uri_of`], [`scid_of`], [`did_of`] and [`did_keys`] of a
+/// `did_webvh` credential already verified, from one decode of the
+/// credential and one JSON parse of each of the log's first and last
+/// entries (one parse when they are the same line); `None` for another
+/// credential type or a credential that does not decode, where the
+/// three options are `None` and the list is empty too. A log may be up
+/// to a mebibyte, so a caller that wants more than one of them reads
+/// them here rather than decoding it again for each (bead
+/// mimid-7n7n.24).
 pub(crate) fn identifiers_of(
     code_points: CodePoints,
     credential: &Credential,
@@ -967,7 +1012,20 @@ pub(crate) fn identifiers_of(
         .and_then(|entry| entry["state"]["alsoKnownAs"].as_array())
         .and_then(|entries| only_mimi_uri(entries.iter().filter_map(serde_json::Value::as_str)))
         .map(str::to_owned);
-    Some(Identifiers { user, scid, did })
+    let did_keys = head
+        .as_ref()
+        .and_then(|entry| entry.get("state"))
+        .map(did_keys_in)
+        .unwrap_or_default()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    Some(Identifiers {
+        user,
+        scid,
+        did,
+        did_keys,
+    })
 }
 
 /// The SCID of a `did_webvh` credential already verified, read from the
@@ -1035,6 +1093,38 @@ mod tests {
     use super::*;
 
     const CP: CodePoints = CodePoints::DEFAULT;
+
+    /// Decision mimid-1wgh.97: every `did:key` entry is read, in the
+    /// order the document lists it, however many there are; entries of
+    /// other schemes and non-string entries are skipped, as
+    /// `VerifiedLog::head_also_known_as` skips them.
+    #[test]
+    fn did_keys_reads_every_did_key_in_document_order() {
+        let document = serde_json::json!({
+            "alsoKnownAs": [
+                "mimi://example.com/u/alice",
+                "did:key:z6MkFirst",
+                7,
+                null,
+                {"id": "did:key:z6MkObject"},
+                false,
+                "did:web:example.com",
+                "did:key:z6MkSecond",
+            ]
+        });
+        assert_eq!(
+            did_keys_in(&document),
+            ["did:key:z6MkFirst", "did:key:z6MkSecond"]
+        );
+        // Not an array, and absent: nothing.
+        assert!(did_keys_in(&serde_json::json!({"alsoKnownAs": "did:key:z6Mk"})).is_empty());
+        assert!(did_keys_in(&serde_json::json!({})).is_empty());
+        // No keys: nothing, and the log is not refused.
+        let no_key = serde_json::json!({
+            "alsoKnownAs": ["mimi://example.com/u/alice", "did:web:example.com"]
+        });
+        assert!(did_keys_in(&no_key).is_empty());
+    }
 
     /// A user's log listing one device, and the head of each version:
     /// `heads[0]` is v1, `heads[1]` v2.

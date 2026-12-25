@@ -5,7 +5,7 @@
 //!
 //! | Command | Does |
 //! |---|---|
-//! | `identity <user>` | the user's DID, the comparison code (three rows of four groups), the contact's half alone with the one-sided label, or the line that there is nothing per-user to verify; then each device: fingerprint, credential, trust, first seen |
+//! | `identity <user>` | the user's DID, the `did:key` names its log publishes in `alsoKnownAs` (display only, no MLS authority), the comparison code (three rows of four groups), the contact's half alone with the one-sided label, or the line that there is nothing per-user to verify; then each device: fingerprint, credential, trust, first seen |
 //! | `identity <yourself>` | your own half of a code, for a contact to read, when you have did:webvh |
 //! | `devices` | your own devices, each with its fingerprint |
 //! | `devices <user>` | that user's devices, as `identity` lists them |
@@ -264,6 +264,12 @@ pub fn identity_lines(
                 Some(at) => format!("  that DID last changed at {}", server_time(at)),
                 None => "  that DID has not changed since first seen".to_owned(),
             });
+            // Decision mimid-1wgh.97: the same log's did:key names,
+            // shown as names and not as credentials: they carry no MLS
+            // authority.
+            for key in &person.did_keys {
+                lines.push(format!("  also known as: {}", one_line_data(key)));
+            }
         }
     }
     match shown {
@@ -467,6 +473,14 @@ pub async fn identity_command<C: Caller + Send>(caller: &mut C, name: &str) {
     let contact = normalized_uri(&user).into_owned();
     if contact == normalized_uri(store.user()) {
         caller.say(&format!("{user} is you"));
+        // Own did:key names are not on a Person record (the user is not
+        // their own contact); they are read from the user's own leaves
+        // with `State::own_did` at each sync. Display only, as for a
+        // contact (decision mimid-1wgh.97).
+        let own_did_keys = store.state().own_did_keys.clone();
+        for key in &own_did_keys {
+            caller.say(&format!("  also known as: {}", one_line_data(key)));
+        }
         match store.comparison_code(&user).await {
             Ok(Comparison {
                 code: Code::Own(half),
@@ -886,6 +900,43 @@ mod tests {
         );
         assert!(!text.contains("no per-user identity"), "{text}");
         assert!(!text.contains("CHANGED"), "{text}");
+    }
+
+    /// Oracle: decision mimid-1wgh.97: the log's did:key names are shown
+    /// as names, in its order, on one line each; they never stand in for
+    /// the DID or the comparison code.
+    #[test]
+    fn identity_shows_the_did_key_names_of_the_same_log() {
+        let mut p = person(Some("did:webvh:QmX:a.example:bob"), None);
+        p.did_keys = vec![
+            "did:key:z6MkFirst".to_owned(),
+            "did:key:z6MkSecond".to_owned(),
+        ];
+        let lines = identity_lines(BOB, "bob-a", Some(&p), &Shown::NoIdentity, None, &[]);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("also known as"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            [
+                "  also known as: did:key:z6MkFirst".to_owned(),
+                "  also known as: did:key:z6MkSecond".to_owned(),
+            ],
+            "{lines:#?}"
+        );
+
+        // A peer-written name cannot start another line.
+        p.did_keys = vec!["did:key:z6Mk\r\nPRIVMSG #x :hi\0".to_owned()];
+        let lines = identity_lines(BOB, "bob-a", Some(&p), &Shown::NoIdentity, None, &[]);
+        assert!(
+            lines.iter().all(|line| !line.contains(['\r', '\n', '\0'])),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"  also known as: did:key:z6Mk  PRIVMSG #x :hi\u{2400}".to_owned()),
+            "{lines:#?}"
+        );
     }
 
     /// Oracle: decision mimid-1wgh.207's label, as the store words it,

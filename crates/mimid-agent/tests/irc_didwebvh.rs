@@ -88,10 +88,20 @@ async fn device_key(server: &Server, user: &'static str, dir: &Path, name: &str)
     agent.signature_public_key().try_into().unwrap()
 }
 
-/// A controller for `user`, listing `devices`, and the log written into
-/// place at `path` as a controller should.
-fn write_controller(seed: u8, id: &str, user: &str, devices: &[PublicKey], path: &Path) {
+/// A controller for `user`, listing `devices` and `did_keys` in
+/// `alsoKnownAs`, and the log written into place at `path` as a
+/// controller should.
+fn write_controller(
+    seed: u8,
+    id: &str,
+    user: &str,
+    devices: &[PublicKey],
+    did_keys: &[&str],
+    path: &Path,
+) {
     let signer = UpdateKey::from_seed(&[seed; 32]);
+    let mut also_known_as = vec![user.to_owned()];
+    also_known_as.extend(did_keys.iter().map(|key| (*key).to_owned()));
     let log = DidLog::create_also_known_as(
         "a.example",
         id,
@@ -102,7 +112,7 @@ fn write_controller(seed: u8, id: &str, user: &str, devices: &[PublicKey], path:
         },
         &signer,
         devices,
-        &[user.to_owned()],
+        &also_known_as,
     )
     .unwrap();
     let temporary = path.with_extension("tmp");
@@ -123,8 +133,10 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
     let bob_key = device_key(&server, BOB, dir, "bob").await;
     let alice_log = dir.join("alice.jsonl");
     let bob_log = dir.join("bob.jsonl");
-    write_controller(0x5a, "alice", ALICE, &[alice_key], &alice_log);
-    write_controller(0x7b, "bob", BOB, &[bob_key], &bob_log);
+    let alice_keys = ["did:key:z6MkAlice"];
+    let bob_keys = ["did:key:z6MkBobOne", "did:key:z6MkBobTwo"];
+    write_controller(0x5a, "alice", ALICE, &[alice_key], &alice_keys, &alice_log);
+    write_controller(0x7b, "bob", BOB, &[bob_key], &bob_keys, &bob_log);
     let table = |file: &Path| format!("[did_webvh]\nlog_file = \"{}\"\n", file.display());
     let alice = Running::start(&config(
         &server,
@@ -166,6 +178,19 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
         .and_then(|person| person.did.clone())
         .expect("bob's DID");
     assert!(bob_did.starts_with("did:webvh:"), "{bob_did}");
+    let bob_did_keys = alice
+        .store
+        .state()
+        .people
+        .values()
+        .find(|person| person.user == BOB)
+        .map(|person| person.did_keys.clone())
+        .expect("bob's person");
+    assert_eq!(
+        bob_did_keys,
+        bob_keys.map(str::to_owned),
+        "bob's did:key names, in his log's order"
+    );
 
     let (mut a, burst) = Irc::register(
         alice.irc.unwrap(),
@@ -189,6 +214,12 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
         texts.contains(&"Verified true"),
         "and that it was verified: {texts:#?}"
     );
+    for key in bob_keys {
+        assert!(
+            texts.contains(&format!("AKA {key}").as_str()),
+            "the did:key name {key}: {texts:#?}"
+        );
+    }
     let nick = said
         .iter()
         .find(|m| m.command == "311")
@@ -197,7 +228,10 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
 
     // 760 RPL_WHOISKEYVALUE carries it too, to this client, which took
     // the capability (bead mimid-i0id.13).
-    let document = format!("{{\"id\":\"{bob_did}\"}}");
+    let document = format!(
+        "{{\"id\":\"{bob_did}\",\"alsoKnownAs\":[\"{}\",\"{}\"]}}",
+        bob_keys[0], bob_keys[1]
+    );
     let keys: Vec<&common::irc::Msg> = said.iter().filter(|m| m.command == "760").collect();
     assert_eq!(keys.len(), 1, "{said:#?}");
     assert_eq!(
@@ -238,6 +272,23 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
         "set, not unset: {said:#?}"
     );
 
+    // The service's `identity` is the long form of the same facts (bead
+    // mimid-i0id.11): it names the did:key aliases as names, not as
+    // credentials (decision mimid-1wgh.97).
+    a.send(&format!("PRIVMSG *mimid :identity {nick}")).await;
+    let said = a.sync().await;
+    let identity: Vec<&str> = said
+        .iter()
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+        .map(|m| m.text())
+        .collect();
+    for key in bob_keys {
+        assert!(
+            identity.contains(&format!("  also known as: {key}").as_str()),
+            "the service's identity line for {key}: {identity:#?}"
+        );
+    }
+
     // The registration burst carries alice's own identity, which is not
     // on a person record of hers -- a person record is a contact -- but
     // on `State::own_did`, read from her own leaves at each sync (bead
@@ -252,6 +303,11 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
     );
     let mine = own[0].params[3].clone();
     assert_ne!(mine, document, "her own DID, not bob's");
+    assert!(
+        mine.contains("\"alsoKnownAs\":[\"did:key:z6MkAlice\"]"),
+        "her own did:key names: {}",
+        own[0].raw
+    );
 
     // And `METADATA * GET identity` answers it rather than 766.
     a.send("METADATA * GET identity").await;
@@ -280,6 +336,10 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
         "{hers:#?}"
     );
     assert!(hers.contains(&"Verified true"), "{hers:#?}");
+    assert!(
+        hers.contains(&"AKA did:key:z6MkAlice"),
+        "her own did:key name: {hers:#?}"
+    );
 
     // A channel SYNC carries one line per member who has a DID, which
     // is the case the subscription list was built to bound. The channel

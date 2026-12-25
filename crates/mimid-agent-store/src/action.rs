@@ -2967,6 +2967,7 @@ impl Store {
             user: user.to_owned(),
             display_name,
             did: None,
+            did_keys: Vec::new(),
             did_changed_at: None,
             clients: None,
             first_seen: now_ms(),

@@ -240,6 +240,13 @@ pub struct Leaf {
     /// The DID of a `did_webvh` leaf, as [`Member::did_webvh_member_dids`]
     /// gives it; `None` where `scid` is.
     pub did: Option<String>,
+    /// The `did:key` entries of the leaf's head DID document's
+    /// `alsoKnownAs`, in document order, as
+    /// [`crate::didwebvh::did_keys`] reads them; empty for another
+    /// credential, for an identity that does not use `did_webvh`, and
+    /// for a log that publishes none. Display names only: the log is the
+    /// authority (decision mimid-1wgh.97).
+    pub did_keys: Vec<String>,
 }
 
 /// An external sender for the GroupContext `external_senders` extension
@@ -3082,14 +3089,17 @@ impl Member {
                         signature_key,
                         scid: read.scid,
                         did: read.did,
+                        did_keys: read.did_keys,
                     };
                 }
+                let read = wanted.and_then(|cp| didwebvh::identifiers_of(cp, &member.credential));
                 Leaf {
                     leaf: index,
                     identity: member_identity(self.code_points, &member.credential),
                     signature_key,
-                    scid: wanted.and_then(|cp| didwebvh::scid_of(cp, &member.credential)),
-                    did: wanted.and_then(|cp| didwebvh::did_of(cp, &member.credential)),
+                    scid: read.as_ref().and_then(|read| read.scid.clone()),
+                    did: read.as_ref().and_then(|read| read.did.clone()),
+                    did_keys: read.map(|read| read.did_keys).unwrap_or_default(),
                 }
             })
             .collect()
