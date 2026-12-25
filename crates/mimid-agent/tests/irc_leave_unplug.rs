@@ -88,6 +88,48 @@ fn uri_of(store: &Store, name: Option<&str>) -> Option<String> {
         .map(|r| r.uri.clone())
 }
 
+/// Waits on `daemon`'s own change feed until the leaves its agent
+/// holds in `uri` are exactly `users`.
+///
+/// The membership is `daemon`'s, so the wait is on `daemon`'s feed.
+/// Waiting on the other side's store instead says that side has caught
+/// up, not this one: the two moved apart under a loaded workspace run
+/// and the read came too early (bead mimid-kgau). A set that never
+/// converges hangs here and is reported by nextest's `terminate-after`,
+/// which is the honest outcome.
+async fn until_leaf_users(what: &str, daemon: &Running, uri: &str, users: &[&str]) {
+    let mut changes = daemon.store.subscribe();
+    let mut woken = 0u64;
+    loop {
+        let held = leaf_users(daemon, uri).await;
+        if held == users {
+            return;
+        }
+        if woken.is_multiple_of(32) {
+            eprintln!(
+                "waiting for {what}: the change feed has moved {woken} times, holding {held:?}"
+            );
+        }
+        woken += 1;
+        match changes.recv().await {
+            Ok(_) => {}
+            // The store dropped its sender, so no further change is
+            // coming and the set will not start matching.
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                assert_eq!(
+                    leaf_users(daemon, uri).await,
+                    users,
+                    "the store closed before {what}"
+                );
+                return;
+            }
+            // Fell behind the log. The condition is about the leaves as
+            // they are now, so look again rather than replay.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+        }
+    }
+}
+
 /// The users of the leaves alice's agent holds in `uri`.
 async fn leaf_users(daemon: &Running, uri: &str) -> Vec<String> {
     let mut users: Vec<String> = daemon
@@ -178,7 +220,13 @@ async fn leave_and_unplug_through_the_service() {
         record(s, &direct).is_some_and(|(status, _)| status == RoomStatus::Left)
     })
     .await;
-    assert_eq!(leaf_users(&alice, &direct).await, [ALICE]);
+    until_leaf_users(
+        "bob off the one-to-one room at alice's",
+        &alice,
+        &direct,
+        &[ALICE],
+    )
+    .await;
     assert_eq!(
         record(&alice.store, &direct),
         Some((RoomStatus::Active, both.clone()))
@@ -202,7 +250,7 @@ async fn leave_and_unplug_through_the_service() {
         record(s, &planning).is_some_and(|(status, _)| status == RoomStatus::Left)
     })
     .await;
-    assert_eq!(leaf_users(&alice, &planning).await, [ALICE]);
+    until_leaf_users("bob off #planning at alice's", &alice, &planning, &[ALICE]).await;
     assert_eq!(
         record(&alice.store, &planning),
         Some((RoomStatus::Active, both.clone()))
@@ -221,7 +269,13 @@ async fn leave_and_unplug_through_the_service() {
         record(s, &direct).is_some_and(|(status, _)| status == RoomStatus::Active)
     })
     .await;
-    assert_eq!(leaf_users(&alice, &direct).await, [ALICE, BOB]);
+    until_leaf_users(
+        "bob back in the one-to-one room at alice's",
+        &alice,
+        &direct,
+        &[ALICE, BOB],
+    )
+    .await;
     says(&mut a, "bob@a.example", "welcome back", &mut b, ALICE_MASK).await;
     says(&mut b, ALICE_NICK, "glad to be", &mut a, BOB_MASK).await;
 
@@ -242,7 +296,13 @@ async fn leave_and_unplug_through_the_service() {
         record(s, &planning).is_some_and(|(status, _)| status == RoomStatus::Active)
     })
     .await;
-    assert_eq!(leaf_users(&alice, &planning).await, [ALICE, BOB]);
+    until_leaf_users(
+        "bob back in #planning at alice's",
+        &alice,
+        &planning,
+        &[ALICE, BOB],
+    )
+    .await;
     assert_eq!(
         record(&alice.store, &planning),
         Some((RoomStatus::Active, both.clone()))
@@ -366,7 +426,13 @@ async fn leave_and_unplug_outside_the_agents_process() {
         record(s, &direct).is_some_and(|(status, _)| status == RoomStatus::Left)
     })
     .await;
-    assert_eq!(leaf_users(&alice, &direct).await, [ALICE]);
+    until_leaf_users(
+        "bob off the one-to-one room at alice's",
+        &alice,
+        &direct,
+        &[ALICE],
+    )
+    .await;
 
     // The channel goes as its room's URI, which the answer names.
     let planning = shared_channel(&mut a, &mut b, &alice, "#planning").await;
@@ -397,7 +463,13 @@ async fn leave_and_unplug_outside_the_agents_process() {
         record(s, &direct).is_some_and(|(status, _)| status == RoomStatus::Active)
     })
     .await;
-    assert_eq!(leaf_users(&alice, &direct).await, [ALICE, BOB]);
+    until_leaf_users(
+        "bob back in the one-to-one room at alice's",
+        &alice,
+        &direct,
+        &[ALICE, BOB],
+    )
+    .await;
     b.send(&format!("PRIVMSG *mimid :plug {planning}")).await;
     let plugged = notice(&mut b).await;
     assert!(
@@ -411,7 +483,13 @@ async fn leave_and_unplug_outside_the_agents_process() {
         record(s, &planning).is_some_and(|(status, _)| status == RoomStatus::Active)
     })
     .await;
-    assert_eq!(leaf_users(&alice, &planning).await, [ALICE, BOB]);
+    until_leaf_users(
+        "bob back in #planning at alice's",
+        &alice,
+        &planning,
+        &[ALICE, BOB],
+    )
+    .await;
     says(&mut a, "#planning", "agenda", &mut b, ALICE_MASK).await;
 
     stop.send_replace(true);

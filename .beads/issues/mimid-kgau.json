@@ -1,0 +1,19 @@
+{
+  "id": "mimid-kgau",
+  "title": "Flaky: irc_leave_unplug asserts alice's leaves after waiting on bob's store",
+  "description": "Both tests in crates/mimid-agent/tests/irc_leave_unplug.rs failed in the full-workspace run of 2026-12-24 (4643 tests, these the only two failures), and both pass when the binary runs alone:\n\n    leave_and_unplug_through_the_service      irc_leave_unplug.rs:224\n    leave_and_unplug_outside_the_agents_process  irc_leave_unplug.rs:400\n\n      left: [\"mimi://a.example/u/alice\"]\n     right: [\"mimi://a.example/u/alice\", \"mimi://a.example/u/bob\"]\n\nThe cause is in the test, not the product. After `plug`, each site waits on bob's store:\n\n    common::until_store(\"bob's one-to-one room to be active\", \u0026bob.store, ...)\n\nand then asserts on alice's MLS group:\n\n    assert_eq!(leaf_users(\u0026alice, \u0026direct).await, [ALICE, BOB]);\n\nBob's record turning Active says bob processed the rejoin. Alice's group holding bob again is a different event on a different store, and nothing waits for it, so under a loaded parallel run alice lags and the assert reads her group too early.\n\nAll seven leaf_users(\u0026alice, ...) assertions in the file have this shape; each is preceded by a wait on bob's store. Line 268 shows the author knew the difference, waiting there on alice's store. The shape dates from 3524d568 (plug, the way back from unplug), so it predates the consent epic and is not a regression from it.\n\nFix: wait on alice's own change feed until her leaves hold the expected set, instead of asserting straight after a wait on bob's. The wait is then the assertion, and a set that never converges hangs and is reported by nextest's terminate-after rather than failing at random (AGENTS.md: tests wait on events, never on clocks; .config/nextest.toml). Related: mimid-x7bc, another load-dependent flake.\n",
+  "status": "in_progress",
+  "priority": 2,
+  "issue_type": "bug",
+  "assignee": "claude-code/6ef004e3",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-25T00:37:21.818500984Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-25T00:37:26.670694487Z",
+  "started_at": "2026-12-25T00:37:26.670694487Z",
+  "lease_expires_at": "2026-12-25T00:42:26.670694487Z",
+  "heartbeat_at": "2026-12-25T00:37:26.670694487Z",
+  "labels": [
+    "review"
+  ]
+}
