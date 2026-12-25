@@ -194,12 +194,12 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::{crypto::OpenMlsCrypto, types::Ciphersuite};
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
+use crate::backend::openmls::Provider;
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
     APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, LAST_RESORT_KEY_PACKAGE,
     SAFE_AAD, leaf_capabilities, leaf_extensions,
 };
-use crate::store::Provider;
 use crate::wire::check_safe_aad;
 use crate::x509::{ChainProblem, TrustStore, X509Credential, X509Error};
 use crate::{ComponentId, ErrorSource, Identity};
@@ -2642,7 +2642,7 @@ impl Member {
     /// Finishes [`Member::process`] for a message OpenMLS has verified.
     fn apply_processed<E: Into<ErrorSource>>(
         &mut self,
-        provider: &crate::store::Provider,
+        provider: &crate::backend::openmls::Provider,
         code_points: Option<mls_didwebvh::CodePoints>,
         processed: ProcessedMessage,
         apply: &mut impl FnMut(
@@ -3277,7 +3277,7 @@ impl Member {
     /// has resolved them. Any other message is returned unchanged.
     fn resolve<E: Into<ErrorSource>>(
         &self,
-        provider: &crate::store::Provider,
+        provider: &crate::backend::openmls::Provider,
         processed: ProcessedMessage,
         apply: &mut impl FnMut(
             ComponentId,

@@ -3,6 +3,14 @@
 //! All OpenMLS usage is confined to this crate so that OpenMLS API churn
 //! stays out of the MIMI protocol, content, and server crates.
 //!
+//! Which MLS library holds the group is [`backend`]: OpenMLS today
+//! ([`DefaultBackend`]), behind [`backend::Mls`] so that a second library
+//! can be built against the same contract and compared with it in one
+//! test (bead mimid-xhtb.2; `docs/design/mls-backend-interface.md`).
+//! Every public type names the backend this build chose through an
+//! alias, [`Store`] for [`StoreOf`] among them, so a caller writes the
+//! alias and never the backend.
+//!
 //! A client is an [`Identity`]: an MLS BasicCredential plus an Ed25519
 //! signature key, fixed to ciphersuite
 //! `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (RFC 9420 suite 1). An
@@ -175,6 +183,7 @@
 //!   [`observer`], and cannot be reloaded after a restart.
 #![forbid(unsafe_code)]
 
+pub mod backend;
 pub mod didwebvh;
 mod identity;
 pub mod label;
@@ -206,7 +215,25 @@ pub type ComponentId = u16;
 /// backend's SQLite storage moves version. The version is otherwise an
 /// implementation detail of the backend.
 pub use rusqlite;
-pub use store::{Store, StoredKeyPackage};
+pub use store::{StoreOf, StoredKeyPackage};
+
+/// The MLS library this build is on (bead mimid-xhtb.2).
+///
+/// OpenMLS, the one this crate was written against. A second backend is
+/// bead mimid-xhtb.3, and the aliases below are what move with it: a
+/// caller writes [`Store`], not [`StoreOf`], unless it is comparing two
+/// backends in one test.
+pub type DefaultBackend = backend::OpenMls;
+
+/// The MLS state database, on the backend this build is on: what a
+/// caller means by a store.
+pub type Store = StoreOf<DefaultBackend>;
+
+/// The TLS presentation language the drafts are written in, re-exported
+/// for the same reason as [`rusqlite`]: [`wire`]'s types implement its
+/// traits, so a caller decoding one needs that exact version, and naming
+/// it here keeps them on it without a pin of their own. It is not an MLS
+/// backend's choice, and both backends agree on it (emls-pzqw.25).
 pub use tls_codec;
 
 /// The SQLite connection type [`Store`] and its callers share.

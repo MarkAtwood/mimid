@@ -99,6 +99,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::RustCrypto;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
+use crate::backend::openmls::Provider;
 use crate::identity::{CIPHERSUITE, SAFE_AAD};
 use crate::member::{
     AppDataUpdate, CommitSummary, ComponentOp, RequiredLists, Sender, SharedError,
@@ -106,7 +107,6 @@ use crate::member::{
     decode_components_list, member_identity, member_leaf, required_lists, resolve_app_data_updates,
     summarize,
 };
-use crate::store::Provider;
 use crate::wire::{
     ExternalSender, GroupInfo, KeyPackageRef, PartialGroupInfo, ProposalRef, RatchetTreePresence,
     WireFormats, check_safe_aad,

@@ -2,82 +2,34 @@
 
 use std::path::Path;
 
-use openmls::prelude::OpenMlsProvider;
-use openmls_rust_crypto::RustCrypto;
-use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
-
+use crate::backend::{Mls, MlsState as _};
 use crate::{Connection, Error};
-
-/// Serializes OpenMLS storage entities as JSON.
-#[derive(Default)]
-pub(crate) struct JsonCodec;
-
-impl Codec for JsonCodec {
-    type Error = serde_json::Error;
-
-    fn to_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
-        serde_json::to_vec(value)
-    }
-
-    fn from_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
-        serde_json::from_slice(slice)
-    }
-}
-
-/// The OpenMLS provider: RustCrypto for crypto and randomness, SQLite for
-/// storage. Kept private so OpenMLS traits stay out of the public API.
-///
-/// It borrows the [`Store`]'s connection and is made for each use
-/// ([`Store::provider`]), so the connection stays the `Store`'s own and the
-/// caller can run its own statements and transactions on it
-/// ([`Store::connection`]): openmls_sqlite_storage opens no transaction of
-/// its own, so OpenMLS's writes join the caller's. A `&Connection` is not
-/// `Send` (`Connection` is not `Sync`); the provider never outlives the
-/// synchronous call that made it.
-pub(crate) struct Provider<'a> {
-    crypto: &'a RustCrypto,
-    storage: SqliteStorageProvider<JsonCodec, &'a Connection>,
-}
-
-impl<'a> OpenMlsProvider for Provider<'a> {
-    type CryptoProvider = RustCrypto;
-    type RandProvider = RustCrypto;
-    type StorageProvider = SqliteStorageProvider<JsonCodec, &'a Connection>;
-
-    fn storage(&self) -> &Self::StorageProvider {
-        &self.storage
-    }
-
-    fn crypto(&self) -> &Self::CryptoProvider {
-        self.crypto
-    }
-
-    fn rand(&self) -> &Self::RandProvider {
-        self.crypto
-    }
-}
 
 /// An SQLite database holding a client's MLS private state.
 ///
 /// The database holds private keys in the clear; see the crate-level
 /// `# Limitations`. The caller may keep its own tables in the same
-/// database and wrap OpenMLS's writes in its own transactions
-/// ([`Store::connection`]).
+/// database and wrap the MLS backend's writes in its own transactions
+/// ([`StoreOf::connection`]).
 ///
 /// One database can hold several clients' state, each under its own
-/// **owner**, an opaque byte string ([`Store::from_connection_for`]): a
-/// `Store` reads, writes and deletes only its owner's rows, so two
-/// owners in the same group keep separate state. Every other constructor
-/// is the empty owner (docs/design/multi-user-agent.md §2.1).
-pub struct Store {
+/// **owner**, an opaque byte string ([`StoreOf::from_connection_for`]): a
+/// store reads, writes and deletes only its owner's rows, so two owners
+/// in the same group keep separate state. Every other constructor is the
+/// empty owner (docs/design/multi-user-agent.md §2.1).
+///
+/// `B` is the MLS library holding the state ([`crate::backend`]). Name
+/// [`crate::Store`], the alias for the one this build chose, unless the
+/// point is to compare two backends.
+pub struct StoreOf<B: Mls> {
     connection: Connection,
-    crypto: RustCrypto,
+    state: B::State,
     owner: Vec<u8>,
 }
 
-impl Store {
+impl<B: Mls> StoreOf<B> {
     /// Opens (creating if needed) the database at `path` and applies the
-    /// OpenMLS schema migrations.
+    /// backend's schema migrations.
     ///
     /// # Errors
     ///
@@ -106,7 +58,7 @@ impl Store {
     /// re-exported), so the caller's own tables can share the database
     /// without pinning a second SQLite version.
     ///
-    /// [`Store::open`] configures nothing, so its migrations run under
+    /// [`StoreOf::open`] configures nothing, so its migrations run under
     /// SQLite's defaults: a rollback journal at `synchronous = FULL`,
     /// whatever the database is set to afterwards. A caller that sets
     /// `journal_mode` or `synchronous` wants them in force for the
@@ -115,43 +67,42 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// As [`Store::open`], less what opening the file can fail at: the
+    /// As [`StoreOf::open`], less what opening the file can fail at: the
     /// migrations, and the pragmas this sets on top of the caller's.
     pub fn from_connection(connection: Connection) -> Result<Self, Error> {
         Self::from_connection_for(connection, Vec::new())
     }
 
-    /// As [`Store::from_connection`], for one `owner` among several in the
-    /// same database: everything this `Store` and the identities and
+    /// As [`StoreOf::from_connection`], for one `owner` among several in
+    /// the same database: everything this store and the identities and
     /// groups over it store is under `owner`, and nothing under another
     /// owner is visible to it. The empty owner is the one every other
     /// constructor uses.
     ///
-    /// Each owner's `Store` has a connection of its own, to the same
-    /// file; a transaction the caller opens on one takes in only that
-    /// owner's writes.
+    /// Each owner's store has a connection of its own, to the same file;
+    /// a transaction the caller opens on one takes in only that owner's
+    /// writes.
     ///
     /// # Errors
     ///
-    /// As [`Store::from_connection`].
+    /// As [`StoreOf::from_connection`].
     pub fn from_connection_for(mut connection: Connection, owner: Vec<u8>) -> Result<Self, Error> {
-        SqliteStorageProvider::<JsonCodec, &mut Connection>::new(&mut connection)
-            .run_migrations()
-            .map_err(|e| Error::StoreOpen(e.into()))?;
+        let state = B::State::open(&mut connection)?;
         Ok(Self {
             connection,
-            crypto: RustCrypto::default(),
+            state,
             owner,
         })
     }
 
-    /// The database connection OpenMLS writes through, for the caller's
-    /// own tables and transactions in the same database (bead
-    /// mimid-1vul.10). OpenMLS runs each statement on it as it comes and
-    /// opens no transaction of its own, so a transaction the caller has
-    /// open takes in OpenMLS's writes too, and a rollback undoes them.
-    /// Leave OpenMLS's tables (`openmls_*`, `vc_*` and the migration
-    /// history) to it.
+    /// The database connection the MLS backend writes through, for the
+    /// caller's own tables and transactions in the same database (bead
+    /// mimid-1vul.10). The backend runs each statement on it as it comes
+    /// and opens no transaction of its own, so a transaction the caller
+    /// has open takes in the backend's writes too, and a rollback undoes
+    /// them ([`crate::backend::MlsState`]). Leave the backend's own
+    /// tables to it; OpenMLS's are `openmls_*`, `vc_*` and its migration
+    /// history.
     ///
     /// This is [`crate::Connection`], the re-exported
     /// [`crate::rusqlite::Connection`]; use that path in the caller so
@@ -165,117 +116,60 @@ impl Store {
     /// The IDs of the groups this store's owner holds state for, in no
     /// particular order: what a caller compares with its own record of
     /// the groups it uses, to find state nothing names any more (bead
-    /// mimid-hehk.107). Read from OpenMLS's group table, whose keys are
-    /// the group IDs as this store's codec writes them.
+    /// mimid-hehk.107).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StoreRead`] if the table cannot be read or holds a
-    /// key that does not decode as a group ID.
+    /// Returns [`Error::StoreRead`] if the state cannot be read or holds a
+    /// group ID that does not decode.
     pub fn group_ids(&self) -> Result<Vec<Vec<u8>>, Error> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT DISTINCT group_id FROM openmls_group_data WHERE owner = ?1")
-            .map_err(|e| Error::StoreRead(e.into()))?;
-        let keys = statement
-            .query_map([self.owner.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-            .map_err(|e| Error::StoreRead(e.into()))?;
-        keys.iter()
-            .map(|key| {
-                <JsonCodec as Codec>::from_slice::<openmls::prelude::GroupId>(key)
-                    .map(|id| id.as_slice().to_vec())
-                    .map_err(|e| Error::StoreRead(e.into()))
-            })
-            .collect()
+        self.state.group_ids(&self.connection, &self.owner)
     }
 
     /// The KeyPackages whose private keys this store's owner holds, in no
     /// particular order: every one [`crate::Identity::key_package`] minted
-    /// that no join has consumed and [`Store::delete_key_package`] has not
-    /// deleted, published or not. What a caller weighs to delete those no
-    /// Welcome can use any more (RFC 9420 §16.8; bead mimid-hehk.285).
-    /// Read from OpenMLS's KeyPackage table, as [`Store::group_ids`] reads
-    /// its group table.
+    /// that no join has consumed and [`StoreOf::delete_key_package`] has
+    /// not deleted, published or not. What a caller weighs to delete those
+    /// no Welcome can use any more (RFC 9420 §16.8; bead mimid-hehk.285).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StoreRead`] if the table cannot be read or holds a
-    /// row that does not decode.
+    /// Returns [`Error::StoreRead`] if the state cannot be read or holds a
+    /// KeyPackage that does not decode.
     pub fn key_packages(&self) -> Result<Vec<StoredKeyPackage>, Error> {
-        use openmls::prelude::{KeyPackageBundle, KeyPackageRef};
-        use tls_codec::{Deserialize as _, Serialize as _};
-
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT key_package_ref, key_package FROM openmls_key_packages WHERE owner = ?1",
-            )
-            .map_err(|e| Error::StoreRead(e.into()))?;
-        let rows = statement
-            .query_map([self.owner.as_slice()], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-            .map_err(|e| Error::StoreRead(e.into()))?;
-        rows.iter()
-            .map(|(key, bundle)| {
-                let reference = <JsonCodec as Codec>::from_slice::<KeyPackageRef>(key)
-                    .map_err(|e| Error::StoreRead(e.into()))?
-                    .tls_serialize_detached()
-                    .and_then(crate::wire::KeyPackageRef::tls_deserialize_exact)
-                    .map_err(|e| Error::StoreRead(e.into()))?;
-                let bundle = <JsonCodec as Codec>::from_slice::<KeyPackageBundle>(bundle)
-                    .map_err(|e| Error::StoreRead(e.into()))?;
-                let lifetime = bundle.key_package().life_time();
-                Ok(StoredKeyPackage {
-                    reference,
-                    not_before: lifetime.not_before(),
-                    not_after: lifetime.not_after(),
-                })
-            })
-            .collect()
+        self.state.key_packages(&self.connection, &self.owner)
     }
 
     /// Deletes the private keys of this store's owner's KeyPackage
     /// `reference` (its init and leaf encryption keys), so no Welcome to it
     /// can be read any more. Deleting one the store does not hold does
     /// nothing. Any KeyPackage may be deleted, a last-resort one too: which
-    /// ones to delete is the caller's choice ([`Store::key_packages`]).
+    /// ones to delete is the caller's choice ([`StoreOf::key_packages`]).
     ///
     /// # Errors
     ///
     /// Returns [`Error::StoreWrite`] if `reference` does not decode or the
     /// row cannot be deleted.
     pub fn delete_key_package(&self, reference: &crate::wire::KeyPackageRef) -> Result<(), Error> {
-        use openmls::prelude::KeyPackageRef;
-        use openmls_traits::storage::StorageProvider as _;
-        use tls_codec::Deserialize as _;
-
-        let reference = KeyPackageRef::tls_deserialize_exact(reference.as_bytes())
-            .map_err(|e| Error::StoreWrite(e.into()))?;
-        self.provider()
-            .storage()
-            .delete_key_package(&reference)
-            .map_err(|e| Error::StoreWrite(e.into()))
-    }
-
-    pub(crate) fn provider(&self) -> Provider<'_> {
-        Provider {
-            crypto: &self.crypto,
-            storage: SqliteStorageProvider::with_owner(&self.connection, self.owner.as_slice()),
-        }
+        self.state
+            .delete_key_package(&self.connection, &self.owner, reference)
     }
 }
 
-/// A KeyPackage whose private keys a [`Store`] holds
-/// ([`Store::key_packages`]).
+impl StoreOf<crate::backend::OpenMls> {
+    pub(crate) fn provider(&self) -> crate::backend::openmls::Provider<'_> {
+        self.state.provider(&self.connection, &self.owner)
+    }
+}
+
+/// A KeyPackage whose private keys a [`StoreOf`] holds
+/// ([`StoreOf::key_packages`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StoredKeyPackage {
     /// Its `KeyPackageRef` (RFC 9420 §5.2), by which a Welcome names it
     /// ([`crate::wire::Welcome::new_member_refs`]) and
-    /// [`Store::delete_key_package`] deletes it.
+    /// [`StoreOf::delete_key_package`] deletes it.
     pub reference: crate::wire::KeyPackageRef,
     /// Its LeafNode's `lifetime.not_before` (RFC 9420 §7.2), seconds since
     /// the Unix epoch: the first second at which a member may add it.
@@ -285,7 +179,7 @@ pub struct StoredKeyPackage {
     pub not_after: u64,
 }
 
-impl std::fmt::Debug for Store {
+impl<B: Mls> std::fmt::Debug for StoreOf<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Store").finish_non_exhaustive()
     }
@@ -295,6 +189,7 @@ impl std::fmt::Debug for Store {
 mod tests {
     use super::*;
     use crate::Identity;
+    use crate::Store;
     use crate::member::Member;
 
     /// The migrations leave the caller's `synchronous` as it was, which

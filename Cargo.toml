@@ -19,7 +19,12 @@ openmls_sqlite_storage = { version = "=0.3.0", features = ["extensions-draft"] }
 openmls_traits = "=0.6.0"
 
 # Exact pins: wire encodings and hashes the spec crates must reproduce byte for byte.
-# tls_codec must stay the version openmls uses, since mimi-mls re-exports it.
+# tls_codec is the TLS presentation language the drafts are written in, not an
+# MLS backend's choice: mimi-protocol and mimi-room-policy use it directly. The
+# version follows the backend's, because mimi-mls's wire types implement its
+# traits and `mimi_mls::tls_codec` keeps callers on that same version, as
+# `mimi_mls::rusqlite` does for the store (bead mimid-hehk.18). emls speaks
+# tls_codec 0.5 too (emls-pzqw.25), so the two backends agree on the boundary.
 tls_codec = { version = "=0.5.0", features = ["derive", "mls"] }
 minicbor = { version = "=2.3.0", features = ["alloc"] }
 sha2 = "=0.11.1"

@@ -14,8 +14,8 @@ use tls_codec::Serialize;
 
 use mls_didwebvh::{CodePoints, DidWebvhCredential, VerifiedLog};
 
+use crate::backend::openmls::Provider;
 use crate::didwebvh::{DidWebvhError, openmls_credential};
-use crate::store::Provider;
 use crate::x509::{self, TrustStore, X509Credential};
 use crate::{ComponentId, Error, Store};
 
