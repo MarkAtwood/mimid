@@ -1,0 +1,23 @@
+{
+  "id": "mimid-1wgh.4.83",
+  "title": "openmls fork rev: bump the emls interop harness with mimid's pin",
+  "description": "mimid's workspace pins the fork at 75db94d02 (fix(sqlite_storage): load queued proposals in arrival order). emls/interop/mimid, which builds mimi-mls as a path dependency, still patches crates-io to 1b4b64aaf (feat: read a SemiPrivateMessage as an external receiver) and must mirror mimid's pin, as its Cargo.toml comment says.\n\n1b4b64aaf is two commits behind: 02476968c (feat(sqlite_storage): several clients in one database) then 75db94d02. 02476968c added SqliteStorageProvider::with_owner, which crates/mimi-mls/src/store.rs:266 now calls, so the harness fails to build with E0599. A fast-forward, no rebase needed.\n\nNoticed from the emls side 2026-12-25, where it is filed as emls-kjvq (P2). The harness's lock is validated by emls's check.sh but the workspace is never built there, so the breakage went unseen.\n\nAlso stale at an older rev: tools/interop/haven/live/driver, pinned at 02476968c.",
+  "notes": "Bumping mimid's openmls pin does not break mimid, but it does silently break any downstream tree that patches crates-io to the same fork. Worth a grep for the old rev outside this repo on each bump.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-25T16:34:12.57884911Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-25T16:34:12.57884911Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.4.83",
+      "depends_on_id": "mimid-1wgh.4",
+      "type": "parent-child",
+      "created_at": "2026-12-25T16:34:12.662306416Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
