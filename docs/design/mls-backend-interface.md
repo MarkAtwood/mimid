@@ -475,21 +475,39 @@ that distinction itself, and `MemberError::after_authentication()`
 states the rule once: `Decode`, `UnexpectedMessage` and `Process` are
 the only refusals a message can reach before its signature is checked.
 
+### `ProposalKind`: a proposal is one thing
+
+`MlsMember::store_proposal` consumes the processed message, and mimid
+checks a proposal's leaf and its did:webvh rules and drops a duplicate
+*before* it stores one, so the interface had to grow a way to look
+first: `MlsMember::proposal`, which hands back the same
+`CachedProposal` a stored proposal reads as. One shape, so one set of
+rules reads both, and `check_proposal_leaf` and
+`didwebvh::check_proposal` now take it instead of OpenMLS's
+`QueuedProposal` and `Proposal`. `didwebvh.rs` names no OpenMLS
+proposal type at all.
+
+Making one view serve both reshaped `CachedProposal`. It had three
+loose options beside each other — `removes`, `leaf`, `app_data` — of
+which `leaf` had no caller at all, and which could be set in
+combinations that mean nothing. They are one `kind` now, a
+`ProposalKind` whose variants are the proposals RFC 9420 §12.1 and
+mls-extensions-11 define, each carrying what the rules read from it:
+an Add's and an Update's leaf, a Remove's index, an AppDataUpdate's
+component *and operation*, a GroupContextExtensions proposal's
+`external_senders`. `removes()` and `app_data_component()` stay as
+methods on `CachedProposal` because the first needs the sender: a
+SelfRemove removes the sender's own leaf, which the kind does not
+know.
+
+The test for it is the echo — alice's own proposal, stored by the
+library when she made it, coming back from the hub — because that is
+the case the duplicate check exists for, and it also pins the two
+facts the caller depends on: the view's reference is the stored one's,
+and the library will happily store a second copy if asked. A Commit
+over two copies would reference one AppDataUpdate and apply it twice.
+
 ### What stage 2b did not finish
-
-`member.rs` still reaches the library directly in two places, both
-through one named accessor, `OpenMlsMember::proposals_only`:
-
-- **An incoming proposal.** mimid checks the proposal's leaf and its
-  did:webvh rules and drops a duplicate before storing it, and
-  `MlsMember::store_proposal` consumes the processed message, so there
-  is nowhere to look first. The interface needs a read-only view of a
-  proposal, as `CachedProposal` is one of a stored proposal, but
-  carrying what `didwebvh::check_proposal` reads: a
-  GroupContextExtensions proposal's `external_senders` and an
-  AppDataUpdate's operation, neither of which `CachedProposal` has.
-- **`discard_proposals`**, which validates each held proposal by
-  processing it, for the reference alone.
 
 `observer.rs` still resolves an incoming Commit's AppDataUpdates
 itself, through `app_data_ops_of` and `write_resolved`; that is stage

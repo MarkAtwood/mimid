@@ -916,6 +916,24 @@ pub trait MlsMember: Sized {
         processed: Self::Processed,
     ) -> Result<(), MemberError>;
 
+    /// The proposal `processed` carries, read without storing it, or
+    /// `None` if `processed` is not a proposal.
+    ///
+    /// [`MlsMember::store_proposal`] consumes the processed message,
+    /// and mimid checks a proposal's leaf and its did:webvh rules and
+    /// drops a duplicate before it stores one, so there has to be a way
+    /// to look first. The answer is the same shape as a stored
+    /// proposal's, so one set of rules reads both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Encode`] if the proposal's reference or
+    /// an external sender's index cannot be read.
+    fn proposal<'a>(
+        &self,
+        processed: &'a Self::Processed,
+    ) -> Result<Option<CachedProposal<'a>>, MemberError>;
+
     /// Drops the cached proposal `reference`. Dropping one that is not
     /// cached does nothing.
     ///
@@ -1117,21 +1135,63 @@ pub struct CachedProposal<'a> {
     pub reference: ProposalRef,
     /// Who sent it, as the library authenticated it.
     pub sender: Sender,
-    /// The leaf it removes: a Remove's `removed` (RFC 9420 §12.1.3) or a
-    /// SelfRemove's sender; `None` for any other proposal.
-    pub removes: Option<u32>,
-    /// The leaf an Add or Update proposal carries, for the leaf checks
-    /// mimid runs before a Commit covers it; `None` for any other
+    /// Which proposal it is, and what mimid reads from it.
+    pub kind: ProposalKind<'a>,
+}
+
+impl CachedProposal<'_> {
+    /// The leaf this proposal removes: a Remove's `removed`
+    /// (RFC 9420 §12.1.3), or a SelfRemove's sender, which is why this
+    /// is here and not on [`ProposalKind`]. `None` for any other
     /// proposal.
-    pub leaf: Option<&'a dyn LeafView>,
+    #[must_use]
+    pub fn removes(&self) -> Option<u32> {
+        match (&self.kind, self.sender) {
+            (ProposalKind::Remove(index), _) => Some(*index),
+            (ProposalKind::SelfRemove, Sender::Member(index)) => Some(index),
+            _ => None,
+        }
+    }
+
     /// The component an AppDataUpdate proposal names
     /// (mls-extensions-11 §4.7); `None` for any other proposal.
+    #[must_use]
+    pub fn app_data_component(&self) -> Option<ComponentId> {
+        match &self.kind {
+            ProposalKind::AppDataUpdate(component_id, _) => Some(*component_id),
+            _ => None,
+        }
+    }
+}
+
+/// Which proposal a [`CachedProposal`] is, carrying what mimid's rules
+/// read from it and nothing else.
+///
+/// One field rather than a `leaf`, a `removes` and an `app_data` beside
+/// each other, because those could be set together and mean nothing: a
+/// proposal is one of these.
+pub enum ProposalKind<'a> {
+    /// RFC 9420 §12.1.1, with the KeyPackage's leaf.
+    Add(&'a dyn LeafView),
+    /// RFC 9420 §12.1.2, with the leaf that replaces the sender's.
+    Update(&'a dyn LeafView),
+    /// RFC 9420 §12.1.3, with the leaf index it removes.
+    Remove(u32),
+    /// The sender removes its own leaf (mls-extensions-11 §4.4).
+    SelfRemove,
+    /// mls-extensions-11 §4.7: the component and the operation.
     ///
-    /// The component and not the operation, because the one caller asks
-    /// only whether a Commit built now would change a given component:
-    /// a stored proposal's own operation is applied when the Commit that
-    /// covers it is processed, not here.
-    pub app_data: Option<ComponentId>,
+    /// Never [`AppDataOp::Conflict`], which only a merge of several
+    /// proposals can produce, and an [`AppDataOp::Update`] here holds
+    /// exactly this proposal's one update.
+    AppDataUpdate(ComponentId, AppDataOp),
+    /// RFC 9420 §12.1.8, with the `external_senders` of the extensions
+    /// it proposes, each TLS-encoded as [`ContextView::external_senders`]
+    /// gives them. Empty when it proposes none.
+    GroupContextExtensions(Vec<Vec<u8>>),
+    /// A proposal mimid's rules do not read: PreSharedKey,
+    /// ReInit, ExternalInit, or one this backend does not know.
+    Other,
 }
 
 #[cfg(test)]

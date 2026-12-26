@@ -86,14 +86,13 @@ use mls_didwebvh::{
     CodePoints, DecodeError, DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog,
 };
 use openmls::component::ComponentsList;
-use openmls::messages::proposals::{AppDataUpdateOperation, Proposal};
 use openmls::prelude::{Credential, CredentialType, Extensions, GroupContext, LeafNode};
 use tls_codec::{Deserialize, Serialize};
 
 use crate::ComponentId;
 use crate::backend::{
     AppData, AppDataOp, CachedProposal, ContextView, CredentialView, GroupView, LeafView,
-    ResultingLeaf, StagedView,
+    ProposalKind, ResultingLeaf, StagedView,
 };
 use crate::identity::APP_COMPONENTS;
 use crate::member::AppDataUpdate;
@@ -502,7 +501,7 @@ pub(crate) fn stored_proposals_change_record(
 ) -> bool {
     stored
         .iter()
-        .any(|cached| cached.app_data == Some(code_points.heads_component()))
+        .any(|cached| cached.app_data_component() == Some(code_points.heads_component()))
 }
 
 /// The members of `current` whose leaves lack AppDataUpdate
@@ -669,33 +668,31 @@ pub(crate) fn check_external_join<'a>(
 pub(crate) fn check_proposal(
     code_points: CodePoints,
     cache: &LogCache,
-    proposal: &Proposal,
+    proposal: &CachedProposal<'_>,
 ) -> Result<(), DidWebvhError> {
-    match proposal {
-        Proposal::Add(add) => {
-            cache.verify_leaf(code_points, add.key_package().leaf_node())?;
+    match &proposal.kind {
+        ProposalKind::Add(leaf) | ProposalKind::Update(leaf) => {
+            cache.verify_leaf(code_points, *leaf)?;
         }
-        Proposal::Update(update) => {
-            cache.verify_leaf(code_points, update.leaf_node())?;
-        }
-        Proposal::GroupContextExtensions(gce) => {
-            if ContextView::external_senders(gce.extensions())
-                .iter()
-                .any(|sender| {
-                    external_sender_credential_type(sender) == Some(code_points.credential_type())
-                })
-            {
+        ProposalKind::GroupContextExtensions(external_senders) => {
+            if external_senders.iter().any(|sender| {
+                external_sender_credential_type(sender) == Some(code_points.credential_type())
+            }) {
                 return Err(DidWebvhError::ExternalSender);
             }
         }
-        Proposal::AppDataUpdate(update)
-            if update.component_id() == code_points.heads_component() =>
+        ProposalKind::AppDataUpdate(component_id, operation)
+            if *component_id == code_points.heads_component() =>
         {
-            match update.operation() {
-                AppDataUpdateOperation::Update(data) => {
-                    DidWebvhHeads::decode(data.as_slice()).map_err(DidWebvhError::Heads)?;
+            match operation {
+                AppDataOp::Update(updates) => {
+                    for update in updates {
+                        DidWebvhHeads::decode(update).map_err(DidWebvhError::Heads)?;
+                    }
                 }
-                AppDataUpdateOperation::Remove => return Err(DidWebvhError::HeadsRemoved),
+                AppDataOp::Remove | AppDataOp::Conflict => {
+                    return Err(DidWebvhError::HeadsRemoved);
+                }
             }
         }
         _ => {}

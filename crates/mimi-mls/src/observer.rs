@@ -723,8 +723,11 @@ impl Observer {
         match processed.into_content() {
             ProcessedMessageContent::ProposalMessage(proposal)
             | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
-                check_proposal_leaf(&proposal, &self.group)?;
-                self.check_did_webvh_proposal(proposal.proposal())?;
+                let view = crate::backend::openmls::cached_proposal(&proposal)
+                    .map_err(|e| ObserverError::Encode(e.into()))?;
+                check_proposal_leaf(&view, &self.group)?;
+                self.check_did_webvh_proposal(&view)?;
+                drop(view);
                 self.group
                     .add_proposal(provider.storage(), *proposal)
                     .map_err(|e| ObserverError::Merge(e.into()))?;
@@ -806,8 +809,11 @@ impl Observer {
         match processed.into_content() {
             ProcessedMessageContent::ProposalMessage(proposal)
             | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
-                check_proposal_leaf(&proposal, &self.group)?;
-                self.check_did_webvh_proposal(proposal.proposal())?;
+                let view = crate::backend::openmls::cached_proposal(&proposal)
+                    .map_err(|e| ObserverError::Encode(e.into()))?;
+                check_proposal_leaf(&view, &self.group)?;
+                self.check_did_webvh_proposal(&view)?;
+                drop(view);
                 let detail = self.proposal_detail(&proposal)?;
                 self.group
                     .add_proposal(store.provider().storage(), *proposal)
@@ -1208,7 +1214,7 @@ impl Observer {
     /// proposal's leaf is checked on its own, when the rules are enforced.
     fn check_did_webvh_proposal(
         &mut self,
-        proposal: &openmls::messages::proposals::Proposal,
+        proposal: &crate::backend::CachedProposal<'_>,
     ) -> Result<(), ObserverError> {
         match self.did_webvh {
             Some(code_points) => {

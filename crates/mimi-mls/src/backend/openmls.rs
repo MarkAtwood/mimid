@@ -25,8 +25,8 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 use super::{
     AppData, AppDataOp, CachedProposal, Committed, ContextView, CredentialView, GroupSpec,
-    GroupView, LeafSpec, LeafView, Mls, MlsMember, MlsState, ProcessedContent, ProposalSpec,
-    Resolved, ResultingLeaf, Session, StagedView,
+    GroupView, LeafSpec, LeafView, Mls, MlsMember, MlsState, ProcessedContent, ProposalKind,
+    ProposalSpec, Resolved, ResultingLeaf, Session, StagedView,
 };
 use crate::{
     ComponentId, Connection, Error,
@@ -658,6 +658,97 @@ mod tests {
         assert_eq!(identities, vec![b"alice".as_slice(), b"bob".as_slice()]);
     }
 
+    /// An incoming proposal is readable before it is stored, which is
+    /// what [`MlsMember::proposal`] is for: mimid checks a proposal's
+    /// leaf and its did:webvh rules and drops a duplicate, and
+    /// [`MlsMember::store_proposal`] consumes the processed message, so
+    /// there is no second chance to look.
+    #[test]
+    fn an_incoming_proposal_is_read_before_it_is_stored() {
+        const LOG: ComponentId = 0xf00d;
+
+        let fixture = Fixture::new();
+        let suites = [u16::from(crate::identity::CIPHERSUITE)];
+        let app_data = [(LOG, b"before".to_vec())];
+        let spec = GroupSpec {
+            group_id: b"room",
+            external_senders: &[],
+            app_data: &app_data,
+            extensions: &[],
+            leaf: leaf_spec(b"alice", &[], &suites),
+        };
+        let mut alice = OpenMlsMember::create(fixture.session(), &spec).expect("create");
+
+        let message = alice
+            .propose(
+                fixture.session(),
+                &ProposalSpec {
+                    removes: &[],
+                    app_updates: &[(LOG, AppDataOp::Update(vec![b"after".to_vec()]))],
+                    self_remove: false,
+                    credential: None,
+                },
+            )
+            .expect("propose");
+
+        let processed = alice
+            .process(fixture.session(), &message, |_| {
+                unreachable!("a proposal is not a Commit, so nothing resolves")
+            })
+            .expect("process");
+        let view = alice
+            .proposal(&processed)
+            .expect("read")
+            .expect("the message is a proposal");
+        match &view.kind {
+            ProposalKind::AppDataUpdate(component_id, AppDataOp::Update(updates)) => {
+                assert_eq!(*component_id, LOG);
+                assert_eq!(
+                    updates,
+                    &vec![b"after".to_vec()],
+                    "the operation is the proposal's own single update"
+                );
+            }
+            _ => panic!("an AppDataUpdate proposal reads back as one"),
+        }
+        assert_eq!(view.removes(), None, "an AppDataUpdate removes no leaf");
+        assert_eq!(view.app_data_component(), Some(LOG));
+        let reference = view.reference.clone();
+
+        // Nothing was applied: reading a proposal is not processing it.
+        assert_eq!(
+            AppData::app_data(alice.group(), LOG),
+            Some(b"before".as_slice()),
+            "reading a proposal must not apply it"
+        );
+
+        // This is the echo: the library stored alice's proposal when
+        // she made it, and the hub has now sent it back to her. The
+        // view's reference is the stored one's, which is how the caller
+        // recognises the repeat and declines to store a second copy.
+        // Two copies would make a Commit reference one AppDataUpdate
+        // and apply it twice.
+        let stored = alice.cached_proposals();
+        assert_eq!(stored.len(), 1, "the library stored alice's own proposal");
+        assert_eq!(
+            stored[0].reference, reference,
+            "the echoed proposal is recognised as the stored one"
+        );
+        assert_eq!(stored[0].app_data_component(), Some(LOG));
+
+        // Storing it anyway is what the caller must not do, and the
+        // library does not stop it: the duplicate is the caller's to
+        // prevent, which is why reading comes first.
+        alice
+            .store_proposal(fixture.session(), processed)
+            .expect("store");
+        assert_eq!(
+            alice.cached_proposals().len(),
+            2,
+            "the library keeps duplicates, so the caller checks first"
+        );
+    }
+
     /// A Commit this member does not want is cleared, and the group is
     /// as it was: the trait promises the group changes at the merge and
     /// not before.
@@ -774,27 +865,6 @@ impl OpenMlsMember {
     /// (bead mimid-xhtb.2, stage 2b).
     pub(crate) fn from_mls_group(group: ::openmls::group::MlsGroup) -> Self {
         Self::from_group(group)
-    }
-
-    /// The library's group, for the two things `member.rs` does that
-    /// [`MlsMember`] cannot yet express.
-    ///
-    /// Both are about an incoming proposal. mimid checks a proposal's
-    /// leaf and its did:webvh rules and drops a duplicate before storing
-    /// it, and [`MlsMember::store_proposal`] consumes the processed
-    /// message, so there is nowhere to look first: the interface needs a
-    /// read-only view of a proposal, the way [`CachedProposal`] is one of
-    /// a stored proposal, carrying enough for
-    /// `didwebvh::check_proposal` — a GroupContextExtensions proposal's
-    /// `external_senders` and an AppDataUpdate's operation, which
-    /// [`CachedProposal`] does not have. Designing that is the next step
-    /// of bead mimid-xhtb.2, and until then `member.rs` stages the
-    /// proposal itself.
-    ///
-    /// Nothing else may use this. Every other call `member.rs` makes is
-    /// a trait method.
-    pub(crate) fn proposals_only(&mut self) -> &mut ::openmls::group::MlsGroup {
-        &mut self.group
     }
 }
 
@@ -1408,41 +1478,30 @@ impl MlsMember for OpenMlsMember {
         self.group
             .pending_proposals()
             .filter_map(|queued| {
-                let sender = sender_of(queued.sender()).ok()?;
-                let removes = match (queued.proposal(), sender) {
-                    (::openmls::messages::proposals::Proposal::Remove(remove), _) => {
-                        Some(remove.removed().u32())
-                    }
-                    (
-                        ::openmls::messages::proposals::Proposal::SelfRemove,
-                        Sender::Member(index),
-                    ) => Some(index),
-                    _ => None,
-                };
-                let leaf: Option<&dyn LeafView> = match queued.proposal() {
-                    ::openmls::messages::proposals::Proposal::Add(add) => {
-                        Some(add.key_package().leaf_node())
-                    }
-                    ::openmls::messages::proposals::Proposal::Update(update) => {
-                        Some(update.leaf_node())
-                    }
-                    _ => None,
-                };
-                let app_data = match queued.proposal() {
-                    ::openmls::messages::proposals::Proposal::AppDataUpdate(update) => {
-                        Some(update.component_id())
-                    }
-                    _ => None,
-                };
                 Some(CachedProposal {
                     reference: wire_proposal_ref(queued).ok()?,
-                    sender,
-                    removes,
-                    leaf,
-                    app_data,
+                    sender: sender_of(queued.sender()).ok()?,
+                    kind: proposal_kind(queued.proposal()),
                 })
             })
             .collect()
+    }
+
+    fn proposal<'a>(
+        &self,
+        processed: &'a Self::Processed,
+    ) -> Result<Option<CachedProposal<'a>>, MemberError> {
+        let (::openmls::prelude::ProcessedMessageContent::ProposalMessage(queued)
+        | ::openmls::prelude::ProcessedMessageContent::ExternalJoinProposalMessage(queued)) =
+            processed.content()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CachedProposal {
+            reference: wire_proposal_ref(queued)?,
+            sender: sender_of(processed.sender())?,
+            kind: proposal_kind(queued.proposal()),
+        }))
     }
 
     fn store_proposal(
@@ -2079,6 +2138,49 @@ fn committed(bundle: ::openmls::group::CommitMessageBundle) -> Result<Committed,
             .tls_serialize_detached()
             .map_err(|e| MemberError::Encode(e.into()))?,
     })
+}
+
+/// `queued` as the neutral view mimid's rules read, for `observer.rs`,
+/// which holds a `PublicGroup` and not an [`OpenMlsMember`], so it
+/// cannot reach [`MlsMember::proposal`].
+///
+/// # Errors
+///
+/// Returns [`MemberError::Encode`] if the reference or an external
+/// sender's index cannot be read.
+pub(crate) fn cached_proposal(
+    queued: &::openmls::group::QueuedProposal,
+) -> Result<CachedProposal<'_>, MemberError> {
+    Ok(CachedProposal {
+        reference: wire_proposal_ref(queued)?,
+        sender: sender_of(queued.sender())?,
+        kind: proposal_kind(queued.proposal()),
+    })
+}
+
+/// What `proposal` is, as mimid's rules read it.
+fn proposal_kind(proposal: &::openmls::messages::proposals::Proposal) -> ProposalKind<'_> {
+    use ::openmls::messages::proposals::{AppDataUpdateOperation, Proposal};
+
+    match proposal {
+        Proposal::Add(add) => ProposalKind::Add(add.key_package().leaf_node()),
+        Proposal::Update(update) => ProposalKind::Update(update.leaf_node()),
+        Proposal::Remove(remove) => ProposalKind::Remove(remove.removed().u32()),
+        Proposal::SelfRemove => ProposalKind::SelfRemove,
+        Proposal::AppDataUpdate(update) => ProposalKind::AppDataUpdate(
+            update.component_id(),
+            match update.operation() {
+                AppDataUpdateOperation::Update(data) => {
+                    AppDataOp::Update(vec![data.as_slice().to_vec()])
+                }
+                AppDataUpdateOperation::Remove => AppDataOp::Remove,
+            },
+        ),
+        Proposal::GroupContextExtensions(gce) => {
+            ProposalKind::GroupContextExtensions(ContextView::external_senders(gce.extensions()))
+        }
+        _ => ProposalKind::Other,
+    }
 }
 
 /// The RFC 9420 §5.2 ProposalRef of `queued`, as mimid's own type.

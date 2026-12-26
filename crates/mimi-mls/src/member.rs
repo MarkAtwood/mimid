@@ -174,13 +174,12 @@ use std::collections::BTreeSet;
 use openmls::ciphersuite::hash_ref::make_proposal_ref;
 use openmls::component::ComponentsList;
 use openmls::grease::random_grease_value;
-use openmls::group::QueuedProposal;
 use openmls::group::{
     LeafNodeLifetimePolicy, MIXED_PLAINTEXT_WIRE_FORMAT_POLICY, MlsGroup, MlsGroupJoinConfig,
     StagedWelcome,
 };
 use openmls::messages::group_info::VerifiableGroupInfo;
-use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal, Proposal};
+use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal};
 use openmls::prelude::{
     ContentType, CreationFromExternalError, ExternalCommitBuilderError, GroupContext, KeyPackageIn,
     LeafNode, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
@@ -194,8 +193,8 @@ use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 use crate::backend::openmls::OpenMlsMember;
 use crate::backend::openmls::Provider;
 use crate::backend::{
-    AppData, AppDataOp, CredentialView, GroupView, LeafView, MlsMember as _, ProposalSpec,
-    Resolved, StagedView,
+    AppData, AppDataOp, CachedProposal, CredentialView, GroupView, LeafView, MlsMember as _,
+    ProposalKind, ProposalSpec, Resolved, StagedView,
 };
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
@@ -2208,7 +2207,7 @@ impl Member {
             .into_iter()
             .map(|cached| PendingProposal {
                 sender: cached.sender,
-                removes: cached.removes,
+                removes: cached.removes(),
             })
             .collect())
     }
@@ -2312,34 +2311,28 @@ impl Member {
     ) -> Result<usize, MemberError> {
         self.check_identity(identity)?;
         self.check_in_sync()?;
-        let provider = &identity.provider();
         let mut kept = Vec::with_capacity(held.len());
         for bytes in held {
-            let message = match MlsMessageIn::tls_deserialize_exact(bytes)
+            match MlsMessageIn::tls_deserialize_exact(bytes)
                 .map_err(|e| MemberError::Decode(e.into()))?
                 .try_into_protocol_message()
             {
                 // A PublicMessage is validated without any change to the
                 // group: no secret is used up.
                 Ok(message @ ProtocolMessage::PublicMessage(_))
-                    if message.content_type() == ContentType::Proposal =>
-                {
-                    message
-                }
-                _ => return Err(MemberError::UnexpectedMessage),
-            };
-            let processed = self
-                .group
-                .proposals_only()
-                .process_message(provider, message)
-                .map_err(|e| MemberError::Process(e.into()))?;
-            match processed.into_content() {
-                ProcessedMessageContent::ProposalMessage(proposal)
-                | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
-                    kept.push(wire_reference(proposal.proposal_reference_ref())?);
-                }
+                    if message.content_type() == ContentType::Proposal => {}
                 _ => return Err(MemberError::UnexpectedMessage),
             }
+            // Processed but never stored: this wants the reference
+            // alone. The resolver refuses, because the check above
+            // leaves only proposals, and a Commit has no business here.
+            let processed = self.group.process(identity.session(), bytes, |_| {
+                Err(MemberError::UnexpectedMessage)
+            })?;
+            let Some(proposal) = self.group.proposal(&processed)? else {
+                return Err(MemberError::UnexpectedMessage);
+            };
+            kept.push(proposal.reference);
         }
         let dropped: Vec<_> = self
             .group
@@ -2408,12 +2401,11 @@ impl Member {
             {
                 return Err(MemberError::UnexpectedMessage);
             }
-            let reference = proposal_reference(&public, ciphersuite, provider.crypto())?;
-            let encoded = reference
-                .tls_serialize_detached()
-                .map_err(|e| MemberError::Encode(e.into()))?;
-            crate::wire::ProposalRef::tls_deserialize_exact(&encoded)
-                .map_err(|e| MemberError::Decode(e.into()))
+            wire_reference(&proposal_reference(
+                &public,
+                ciphersuite,
+                provider.crypto(),
+            )?)
         };
         let mut keep = Vec::with_capacity(still_pending.len());
         for bytes in still_pending {
@@ -2558,6 +2550,31 @@ impl Member {
             .map(|credential| member_identity(code_points, &credential))
             .unwrap_or_default();
 
+        // A proposal is read before anything is stored: its leaf and
+        // its did:webvh rules decide whether it is kept at all.
+        if let Some(proposal) = self.group.proposal(&processed)? {
+            check_proposal_leaf(&proposal, self.group.group())?;
+            // draft-atwood-mls-didwebvh-credential-01 §When the Rules
+            // Apply: a proposal's leaf is checked on its own.
+            if let Some(code_points) = code_points {
+                didwebvh::check_proposal(code_points, didwebvh::shared(), &proposal)
+                    .map_err(MemberError::DidWebvh)?;
+            }
+            // A proposal that arrives again, such as this member's own
+            // proposal echoed by the hub, is stored once. The library
+            // keeps duplicates, and a Commit built over them would
+            // reference an AppDataUpdate once but apply it twice.
+            let duplicate = self
+                .group
+                .cached_proposals()
+                .iter()
+                .any(|stored| stored.reference == proposal.reference);
+            if !duplicate {
+                self.group.store_proposal(identity.session(), processed)?;
+            }
+            return Ok(Incoming::Proposal { sender });
+        }
+
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(message) => {
                 let Sender::Member(sender) = sender else {
@@ -2570,33 +2587,10 @@ impl Member {
                     safe_aad,
                 })
             }
-            ProcessedMessageContent::ProposalMessage(proposal)
-            | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
-                check_proposal_leaf(&proposal, self.group.group())?;
-                // draft-atwood-mls-didwebvh-credential-01 §When the Rules
-                // Apply: a proposal's leaf is checked on its own.
-                if let Some(code_points) = code_points {
-                    didwebvh::check_proposal(code_points, didwebvh::shared(), proposal.proposal())
-                        .map_err(MemberError::DidWebvh)?;
-                }
-                // A proposal that arrives again, such as this member's own
-                // proposal echoed by the hub, is stored once. The library
-                // keeps duplicates, and a Commit built over them would
-                // reference an AppDataUpdate once but apply it twice.
-                let reference = proposal.proposal_reference_ref();
-                let stored = self
-                    .group
-                    .proposals_only()
-                    .pending_proposals()
-                    .any(|stored| stored.proposal_reference_ref() == reference);
-                if !stored {
-                    let storage = identity.provider();
-                    self.group
-                        .proposals_only()
-                        .store_pending_proposal(storage.storage(), *proposal)
-                        .map_err(|e| MemberError::Merge(e.into()))?;
-                }
-                Ok(Incoming::Proposal { sender })
+            ProcessedMessageContent::ProposalMessage(_)
+            | ProcessedMessageContent::ExternalJoinProposalMessage(_) => {
+                // Handled above, before anything was stored.
+                Err(MemberError::UnexpectedMessage)
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 let summary = {
@@ -3405,18 +3399,19 @@ pub(crate) fn check_tree(
 /// stored (mls-extensions-11 §5; decisions
 /// mimid-krmn.7, mimid-krmn.9). Other proposals carry no LeafNode.
 pub(crate) fn check_proposal_leaf(
-    proposal: &QueuedProposal,
+    proposal: &CachedProposal<'_>,
     current: &dyn GroupView,
 ) -> Result<(), SharedError> {
-    let leaf = match proposal.proposal() {
-        Proposal::Add(add) => add.key_package().leaf_node(),
-        Proposal::Update(update) => update.leaf_node(),
+    let leaf = match proposal.kind {
+        ProposalKind::Add(leaf) | ProposalKind::Update(leaf) => leaf,
         _ => return Ok(()),
     };
     check_credential(leaf)?;
-    if let Proposal::Update(_) = proposal.proposal()
-        && let openmls::prelude::Sender::Member(index) = proposal.sender()
-        && let Some(old) = current.leaf(index.u32())
+    // Only an Update replaces a leaf, and the leaf it replaces is its
+    // sender's (RFC 9420 §12.1.2). An Add's leaf succeeds nothing.
+    if let ProposalKind::Update(_) = proposal.kind
+        && let Sender::Member(index) = proposal.sender
+        && let Some(old) = current.leaf(index)
     {
         check_credential_successor(old, leaf)?;
     }
