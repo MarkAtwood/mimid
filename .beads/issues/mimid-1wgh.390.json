@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.390",
+  "title": "Decision: no service-desc or api-catalog for mimid's HTTP surfaces",
+  "description": "RFC 9727 (api-catalog) and the RFC 8615 `service-desc` link relation offer a machine-readable description of an HTTP API. The question is whether mimid should publish one for the hub's MIMI endpoints, the agent's JMAP endpoint, /mimid/live, /mimid/frontend, /mimid/users/* or the /mimid/ca pages.\n\nState of the tree: a grep over crates/, docs/ and tools/ for api-catalog, service-desc, openapi and swagger returns nothing. mimid publishes no such document and advertises no such link today.\n\nState of the drafts: draft-ietf-mimi-protocol-07 defines no OpenAPI document, so a catalog would have nothing to point at. Its endpoints are specified in prose plus TLS presentation language, with the wire bodies as TLS structs, not as a REST API with a machine-readable schema; its discovery story is the .well-known path layout plus the delivery-service lookup. draft-ietf-mimi-arch-03 says nothing about API catalogs either.\n\nCompeting readings: (A) publish a static OpenAPI document plus a service-desc link, for the convenience of anyone pointing a tool at the hub; (B) publish nothing, and record why.\n\nChosen B. For the MIMI endpoints an OpenAPI description would be INVENTED, NOT FROM SPEC, and mimid is a reference implementation whose purpose is to prove the drafts as written. It is also not free: a static file plus a header goes permanently wrong the first time an endpoint changes, unless something tests it against the real routes. For the agent's JMAP surface the question is already answered by a better document: JMAP requires the /.well-known/jmap session resource (RFC 8620 section 2), which is what a JMAP client actually reads to find capabilities and endpoints. An api-catalog beside it would be a second, weaker answer to a settled question.\n\nRevisit if other MIMI implementations start publishing descriptions and the WG converges on one; that is an interop argument, not this one.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-26T19:38:08.819105957Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-26T19:38:12.779123946Z",
+  "closed_at": "2026-12-26T19:38:12.779123946Z",
+  "close_reason": "Chose B: publish nothing. Verified by grep that no api-catalog, service-desc, OpenAPI or Swagger reference exists in the tree. protocol-07 defines no OpenAPI document for a catalog to point at, and the agent's JMAP surface already answers discovery with its RFC 8620 session resource.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.390",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-26T19:38:08.888658456Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
