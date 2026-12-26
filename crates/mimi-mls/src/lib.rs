@@ -227,7 +227,7 @@ pub type DefaultBackend = backend::OpenMls;
 
 /// The MLS state database, on the backend this build is on: what a
 /// caller means by a store.
-pub type Store = StoreOf<DefaultBackend>;
+pub type Store = StoreOf<<DefaultBackend as backend::Mls>::State>;
 
 /// The TLS presentation language the drafts are written in, re-exported
 /// for the same reason as [`rusqlite`]: [`wire`]'s types implement its

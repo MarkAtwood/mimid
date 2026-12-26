@@ -24,8 +24,9 @@ use openmls_traits::types::Ciphersuite;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use super::{
-    AppData, AppDataOp, CachedProposal, Committed, CredentialView, GroupSpec, LeafSpec, LeafView,
-    Mls, MlsMember, MlsState, ProcessedContent, ProposalSpec, Resolved, ResultingLeaf, Session,
+    AppData, AppDataOp, CachedProposal, Committed, CredentialView, GroupSpec, GroupView, LeafSpec,
+    LeafView, Mls, MlsMember, MlsState, ProcessedContent, ProposalSpec, Resolved, ResultingLeaf,
+    Session,
 };
 use crate::{
     ComponentId, Connection, Error,
@@ -95,6 +96,8 @@ pub struct OpenMls;
 
 impl Mls for OpenMls {
     type State = OpenMlsState;
+    type Signer = SignatureKeyPair;
+    type Member = OpenMlsMember;
 }
 
 /// OpenMLS's state in the caller's database: its `openmls_*` and `vc_*`
@@ -216,7 +219,7 @@ impl MlsState for OpenMlsState {
 /// orphan rule allows because `mimi-mls` owns the trait. A wrapper would
 /// have to be stored somewhere to be borrowed, and the tree is walked as
 /// `&dyn LeafView` borrowed straight from the group
-/// ([`MlsMember::leaves`]), so a newtype would mean a Box per leaf for
+/// ([`GroupView::leaves`]), so a newtype would mean a Box per leaf for
 /// nothing.
 impl AppData for ::openmls::prelude::LeafNode {
     fn app_data(&self, component_id: ComponentId) -> Option<&[u8]> {
@@ -240,10 +243,62 @@ impl AppData for ::openmls::prelude::LeafNode {
     }
 }
 
+/// The library's public group — its tree and GroupContext — is what
+/// mimid's checks read, for a member and an observer alike.
+impl AppData for ::openmls::prelude::PublicGroup {
+    fn app_data(&self, component_id: ComponentId) -> Option<&[u8]> {
+        self.group_context()
+            .extensions()
+            .app_data_dictionary()?
+            .dictionary()
+            .get(&component_id)
+    }
+
+    fn app_data_ids(&self) -> Vec<ComponentId> {
+        self.group_context()
+            .extensions()
+            .app_data_dictionary()
+            .map(|extension| {
+                extension
+                    .dictionary()
+                    .entries()
+                    .map(::openmls::component::ComponentData::id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl GroupView for ::openmls::prelude::PublicGroup {
+    fn leaf(&self, index: u32) -> Option<&dyn LeafView> {
+        self.leaf(LeafNodeIndex::new(index))
+            .map(|leaf| leaf as &dyn LeafView)
+    }
+
+    fn leaves(&self) -> Vec<(u32, &dyn LeafView)> {
+        self.members()
+            .filter_map(|member| {
+                ::openmls::prelude::PublicGroup::leaf(self, member.index)
+                    .map(|leaf| (member.index.u32(), leaf as &dyn LeafView))
+            })
+            .collect()
+    }
+
+    fn group_extension(&self, extension_type: u16) -> Option<&[u8]> {
+        self.group_context()
+            .extensions()
+            .iter()
+            .find_map(|extension| match extension {
+                Extension::Unknown(id, body) if *id == extension_type => Some(body.0.as_slice()),
+                _ => None,
+            })
+    }
+}
+
 /// The library's own credential type, for the places mimid still reads
 /// one that is not a leaf's: the member listing of a group
 /// (`MlsGroup::members`), which stage 2b of bead mimid-xhtb.2 replaces
-/// with [`MlsMember::leaves`].
+/// with [`GroupView::leaves`].
 impl CredentialView for ::openmls::prelude::Credential {
     fn credential_type(&self) -> u16 {
         self.credential_type().into()
@@ -432,17 +487,17 @@ mod tests {
             u16::from(crate::identity::CIPHERSUITE)
         );
         assert_eq!(
-            member.group_app_data(0x0001),
+            member.group().app_data(0x0001),
             Some([0x00, 0x00].as_slice()),
             "the GroupContext carries the entry the spec asked for"
         );
-        assert_eq!(member.group_app_data_ids(), vec![0x0001]);
+        assert_eq!(member.group().app_data_ids(), vec![0x0001]);
         assert_eq!(
             member.external_senders().expect("senders"),
             Vec::<Vec<u8>>::new()
         );
 
-        let leaves = member.leaves();
+        let leaves = member.group().leaves();
         assert_eq!(leaves.len(), 1);
         let (index, leaf) = leaves[0];
         assert_eq!(index, 0);
@@ -538,6 +593,7 @@ mod tests {
         assert_eq!(member.epoch(), 1);
         assert!(!member.has_pending_commit());
         let mut identities: Vec<&[u8]> = member
+            .group()
             .leaves()
             .into_iter()
             .map(|(_, leaf)| leaf.credential_content())
@@ -574,7 +630,7 @@ mod tests {
             .expect("clear");
         assert!(!member.has_pending_commit());
         assert_eq!(member.epoch(), 0);
-        assert_eq!(member.leaves().len(), 1, "bob was never added");
+        assert_eq!(member.group().leaves().len(), 1, "bob was never added");
         assert!(member.pending_leaves().is_empty());
     }
 
@@ -809,38 +865,8 @@ impl MlsMember for OpenMlsMember {
         self.group.own_leaf().map(|leaf| leaf as &dyn LeafView)
     }
 
-    fn leaves(&self) -> Vec<(u32, &dyn LeafView)> {
-        let public = self.group.public_group();
-        public
-            .members()
-            .filter_map(|member| {
-                public
-                    .leaf(member.index)
-                    .map(|leaf| (member.index.u32(), leaf as &dyn LeafView))
-            })
-            .collect()
-    }
-
-    fn group_app_data(&self, component_id: ComponentId) -> Option<&[u8]> {
-        self.group
-            .extensions()
-            .app_data_dictionary()?
-            .dictionary()
-            .get(&component_id)
-    }
-
-    fn group_app_data_ids(&self) -> Vec<ComponentId> {
-        self.group
-            .extensions()
-            .app_data_dictionary()
-            .map(|extension| {
-                extension
-                    .dictionary()
-                    .entries()
-                    .map(::openmls::component::ComponentData::id)
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn group(&self) -> &dyn GroupView {
+        self.group.public_group()
     }
 
     fn external_senders(&self) -> Result<Vec<Vec<u8>>, MemberError> {
@@ -857,16 +883,6 @@ impl MlsMember for OpenMlsMember {
                     .collect()
             },
         )
-    }
-
-    fn group_extension(&self, extension_type: u16) -> Option<&[u8]> {
-        self.group
-            .extensions()
-            .iter()
-            .find_map(|extension| match extension {
-                Extension::Unknown(id, body) if *id == extension_type => Some(body.0.as_slice()),
-                _ => None,
-            })
     }
 
     fn ratchet_tree(&self) -> Result<Vec<u8>, MemberError> {

@@ -33,14 +33,25 @@ pub use openmls::OpenMls;
 /// [`crate::StoreOf`] among them.
 pub trait Mls {
     /// The library's own state in the caller's database.
+    ///
+    /// [`crate::StoreOf`] is parameterized by this and not by the
+    /// library, because a store touches nothing else; a library's state
+    /// can therefore be implemented and tested without a member.
     type State: MlsState;
-    // A `Member: MlsMember` belongs here, and arrives with the code that
-    // needs it: `MemberOf<B>` in stage 2b of bead mimid-xhtb.2. Adding it
-    // now would make every backend name a member type before anything
-    // reads it, which for the storage-only backend this crate tests with
-    // would mean stubbing all of `MlsMember` to satisfy a bound nothing
-    // uses. [`MlsMember`] carries its own `State` and `Signer` meanwhile,
-    // so the two traits already agree on what must line up.
+
+    /// The private signature key the library signs with, held by
+    /// `crate::IdentityOf` and handed to every operation that signs
+    /// ([`Session::signer`]).
+    ///
+    /// Opaque here: mimid never reads it, because a library that keeps
+    /// its keys in a device's secure element has nothing to hand over.
+    type Signer;
+
+    /// One group this client is a member of, which
+    /// `crate::MemberOf` wraps. (Both arrive with the struct conversion
+    /// of stage 2b; they are named here because they are what these two
+    /// types exist for.)
+    type Member: MlsMember<State = Self::State, Signer = Self::Signer>;
 }
 
 /// An MLS library's state in the caller's SQLite database.
@@ -258,6 +269,42 @@ pub struct ResultingLeaf<'a> {
 ///
 /// It is a borrowed bundle and never stored, so a backend cannot keep a
 /// connection past the call that was given one.
+/// A group's tree and GroupContext, as mimid's policy checks read them.
+///
+/// Everything mimid checks about a group it reaches through here: the
+/// leaf checks of mls-extensions-11 §5, the did:webvh group consistency
+/// rules, and the X.509 credential rules. That is a small surface —
+/// a leaf by index, the leaves, the GroupContext's dictionary and one
+/// extension body — because the checks are about leaves and the
+/// context, and the rest of a group is the library's business.
+///
+/// Separate from [`MlsMember`] because three different things have one:
+/// the group a member holds, the group an observer follows without
+/// being in it ([`crate::observer::Observer`]), and the tree a joiner
+/// checks before it is a member. A check written against this runs over
+/// all three.
+///
+/// The [`AppData`] it carries is the **GroupContext's**
+/// `app_data_dictionary` (mls-extensions-11 §4.6), not any leaf's.
+pub trait GroupView: AppData {
+    /// The leaf at `index`, or `None` for a blank or out-of-range one.
+    fn leaf(&self, index: u32) -> Option<&dyn LeafView>;
+
+    /// Every leaf in the tree with its index, in ascending index order,
+    /// blanks left out.
+    ///
+    /// One method for what mimid presents half a dozen ways: the member
+    /// list, the signature keys, the did:webvh members and the X.509
+    /// members are all this, read differently, and reading them is
+    /// mimid's own code.
+    fn leaves(&self) -> Vec<(u32, &dyn LeafView)>;
+
+    /// The body of the GroupContext extension `extension_type`, as
+    /// received, for an extension mimid encodes itself
+    /// ([`GroupSpec::extensions`]); `None` when the group has none.
+    fn group_extension(&self, extension_type: u16) -> Option<&[u8]>;
+}
+
 pub struct Session<'a, S, K> {
     /// The library's state, as [`MlsState::open`] returned it.
     pub state: &'a S,
@@ -570,22 +617,15 @@ pub trait MlsMember: Sized {
     /// This member's own leaf, or `None` once it has been removed.
     fn own_leaf(&self) -> Option<&dyn LeafView>;
 
-    /// Every leaf in the tree with its index, in ascending index order.
+    /// The group's tree and GroupContext, as mimid's policy checks read
+    /// them ([`GroupView`]).
     ///
-    /// One method for what mimid presents half a dozen ways: the member
-    /// list, the signature keys, the did:webvh members and the X.509
-    /// members are all this, read differently, and reading them is
-    /// mimid's own code.
-    fn leaves(&self) -> Vec<(u32, &dyn LeafView)>;
-
-    /// The value of the GroupContext's `app_data_dictionary` entry
-    /// `component_id` (mls-extensions-11 §5), or `None` when the group
-    /// has no such entry, no dictionary, or one that does not decode.
-    fn group_app_data(&self, component_id: ComponentId) -> Option<&[u8]>;
-
-    /// The `component_id`s of the GroupContext's `app_data_dictionary`,
-    /// in ascending order; empty when the group has none.
-    fn group_app_data_ids(&self) -> Vec<ComponentId>;
+    /// One accessor rather than a tree method and a context method on
+    /// this trait, because the checks do not run only against the group
+    /// a member holds: an observer follows a group it is not in, and a
+    /// joiner checks a tree before there is a member at all. Each of
+    /// those has a [`GroupView`] and no [`MlsMember`].
+    fn group(&self) -> &dyn GroupView;
 
     /// The GroupContext's `external_senders` (RFC 9420 §12.1.8.1), in
     /// order, each TLS-encoded as the spec writes it.
@@ -604,11 +644,6 @@ pub trait MlsMember: Sized {
     ///
     /// Returns [`MemberError::Encode`] if a sender cannot be encoded.
     fn external_senders(&self) -> Result<Vec<Vec<u8>>, MemberError>;
-
-    /// The body of the GroupContext extension `extension_type`, as
-    /// received, for an extension mimid encodes itself
-    /// ([`GroupSpec::extensions`]); `None` when the group has none.
-    fn group_extension(&self, extension_type: u16) -> Option<&[u8]>;
 
     /// The group's ratchet tree, TLS-encoded as the `ratchet_tree`
     /// extension's content (RFC 9420 §12.4.3.3).
@@ -956,18 +991,16 @@ mod tests {
     use super::*;
     use crate::StoreOf;
 
-    /// A backend that holds no MLS state at all, written from
+    /// A library's state that holds no MLS state at all, written from
     /// [`MlsState`] alone: the proof that the trait is a seam and not
     /// OpenMLS's shape under another name, and the stand-in for the emls
     /// backend (bead mimid-xhtb.3) until it exists. It records what
     /// [`StoreOf`] hands it in a table of its own, so a test can read
     /// back which connection, owner and arguments arrived.
-    struct Fake;
-
-    impl Mls for Fake {
-        type State = FakeState;
-    }
-
+    ///
+    /// It implements [`MlsState`] and not [`Mls`], which is the point of
+    /// [`StoreOf`] taking a state: a library's storage stands on its own,
+    /// so proving the store seam costs no member implementation.
     struct FakeState;
 
     impl MlsState for FakeState {
@@ -1016,7 +1049,7 @@ mod tests {
         KeyPackageRef::tls_deserialize_exact(&encoded).expect("a 32-byte hash reference decodes")
     }
 
-    fn rows(store: &StoreOf<Fake>) -> i64 {
+    fn rows(store: &StoreOf<FakeState>) -> i64 {
         store
             .connection()
             .query_row("SELECT count(*) FROM fake_state", [], |row| row.get(0))
@@ -1029,7 +1062,8 @@ mod tests {
     #[test]
     fn a_backend_that_is_not_openmls_serves_a_store() {
         let connection = Connection::open_in_memory().unwrap();
-        let store = StoreOf::<Fake>::from_connection_for(connection, b"alice".to_vec()).unwrap();
+        let store =
+            StoreOf::<FakeState>::from_connection_for(connection, b"alice".to_vec()).unwrap();
 
         assert_eq!(rows(&store), 0, "the backend's migrations ran on open");
         assert_eq!(
@@ -1061,7 +1095,7 @@ mod tests {
         for (end, kept) in [("ROLLBACK", 0), ("COMMIT", 1)] {
             let connection = Connection::open_in_memory().unwrap();
             let store =
-                StoreOf::<Fake>::from_connection_for(connection, b"alice".to_vec()).unwrap();
+                StoreOf::<FakeState>::from_connection_for(connection, b"alice".to_vec()).unwrap();
 
             store.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
             store.delete_key_package(&key_package_ref()).unwrap();
@@ -1078,11 +1112,12 @@ mod tests {
     #[test]
     fn each_owner_gets_its_own_bytes() {
         let connection = Connection::open_in_memory().unwrap();
-        let alice = StoreOf::<Fake>::from_connection_for(connection, b"alice".to_vec()).unwrap();
+        let alice =
+            StoreOf::<FakeState>::from_connection_for(connection, b"alice".to_vec()).unwrap();
         assert_eq!(alice.group_ids().unwrap(), vec![b"alice".to_vec()]);
 
         let connection = Connection::open_in_memory().unwrap();
-        let bob = StoreOf::<Fake>::from_connection_for(connection, b"bob".to_vec()).unwrap();
+        let bob = StoreOf::<FakeState>::from_connection_for(connection, b"bob".to_vec()).unwrap();
         assert_eq!(bob.group_ids().unwrap(), vec![b"bob".to_vec()]);
     }
 }

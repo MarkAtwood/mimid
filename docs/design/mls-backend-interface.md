@@ -291,6 +291,59 @@ satisfy it, which is the argument for landing 2a before 2b:
   backend. OpenMLS keeps them private on a LeafNode, so putting them
   here would mean re-encoding a key to read it back.
 
+### Each type takes the part of the library it uses
+
+Stage 2b gives `Mls` the two associated types the switchover needs,
+`Signer` and `Member`, and at that point `StoreOf<B: Mls>` becomes
+`StoreOf<S: MlsState>`.
+
+The reason is a test. `backend.rs` proves the store seam with a state
+that holds no MLS state at all, so that `StoreOf` is shown to serve
+something other than OpenMLS. Under `StoreOf<B: Mls>` that fixture
+would have had to name a member type, and so to stub every method of
+`MlsMember` to satisfy a bound no store ever calls — rising again at
+stage 3 with the observer.
+
+The bound was the error, not the fixture. A store touches a library's
+state and nothing else; a library's members and its signer are nothing
+to it. So each generic type now takes the part of the library it uses:
+`StoreOf<S: MlsState>`, and `MemberOf<B: Mls>` and `IdentityOf<B: Mls>`,
+which need a member and a signer as well as a state. `Store` stays one
+alias, `StoreOf<<DefaultBackend as Mls>::State>`, so no caller outside
+the crate sees the change.
+
+The cost is that `Mls` is no longer the single bound that reaches
+everything: code generic over a whole library writes `B: Mls` and code
+generic over storage writes `S: MlsState`, and a reader must know which
+it is looking at. In exchange, a library's storage can be written and
+tested before its members exist — which is the order the emls backend
+will actually be built in (bead mimid-xhtb.3).
+
+### `GroupView`: the checks are about leaves and the context
+
+Porting `Member`'s body revealed that the deep tie is not `MlsGroup`
+but `PublicGroup`: thirteen free functions across `member.rs` and
+`didwebvh.rs` take one, and `self.group.public_group()` is the single
+most common call in `member.rs`.
+
+What those functions ask of it is small — a leaf by index, the leaves,
+the GroupContext's `app_data_dictionary`, one extension body — because
+mimid's checks are about leaves and the context, and the rest of a
+group is the library's business. `required_lists`, for one, needs
+nothing but `AppData`.
+
+So `GroupView: AppData` carries exactly that, and `MlsMember::group()`
+returns one. It replaces four methods that stage 2a had put on
+`MlsMember` directly (`leaves`, `group_app_data`, `group_app_data_ids`,
+`group_extension`), which were the same reading made twice.
+
+Keeping it off `MlsMember` is what makes it reusable: three different
+things have a group view and only one of them is a member — the group a
+member holds, the group an `Observer` follows without being in it, and
+the tree a joiner checks before it is a member. A check written against
+`GroupView` runs over all three, which is most of what stage 3 needs
+before it starts.
+
 ## 6. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with

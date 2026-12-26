@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::backend::{Mls, MlsState as _};
+use crate::backend::MlsState;
 use crate::{Connection, Error};
 
 /// An SQLite database holding a client's MLS private state.
@@ -18,16 +18,18 @@ use crate::{Connection, Error};
 /// in the same group keep separate state. Every other constructor is the
 /// empty owner (docs/design/multi-user-agent.md §2.1).
 ///
-/// `B` is the MLS library holding the state ([`crate::backend`]). Name
-/// [`crate::Store`], the alias for the one this build chose, unless the
-/// point is to compare two backends.
-pub struct StoreOf<B: Mls> {
+/// `S` is the MLS library's state ([`crate::backend::MlsState`]), and
+/// not the library itself, because that is all a store touches: a
+/// library's members and signer are nothing to it. Name [`crate::Store`],
+/// the alias for the state this build chose, unless the point is to
+/// compare two backends.
+pub struct StoreOf<S: MlsState> {
     connection: Connection,
-    state: B::State,
+    state: S,
     owner: Vec<u8>,
 }
 
-impl<B: Mls> StoreOf<B> {
+impl<S: MlsState> StoreOf<S> {
     /// Opens (creating if needed) the database at `path` and applies the
     /// backend's schema migrations.
     ///
@@ -87,7 +89,7 @@ impl<B: Mls> StoreOf<B> {
     ///
     /// As [`StoreOf::from_connection`].
     pub fn from_connection_for(mut connection: Connection, owner: Vec<u8>) -> Result<Self, Error> {
-        let state = B::State::open(&mut connection)?;
+        let state = S::open(&mut connection)?;
         Ok(Self {
             connection,
             state,
@@ -156,7 +158,7 @@ impl<B: Mls> StoreOf<B> {
     }
 }
 
-impl StoreOf<crate::backend::OpenMls> {
+impl StoreOf<crate::backend::openmls::OpenMlsState> {
     pub(crate) fn provider(&self) -> crate::backend::openmls::Provider<'_> {
         self.state.provider(&self.connection, &self.owner)
     }
@@ -179,7 +181,7 @@ pub struct StoredKeyPackage {
     pub not_after: u64,
 }
 
-impl<B: Mls> std::fmt::Debug for StoreOf<B> {
+impl<S: MlsState> std::fmt::Debug for StoreOf<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Store").finish_non_exhaustive()
     }
