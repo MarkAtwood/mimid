@@ -86,7 +86,7 @@ use mls_didwebvh::{
     CodePoints, DecodeError, DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog,
 };
 use openmls::component::ComponentsList;
-use openmls::prelude::{Credential, CredentialType, Extensions, GroupContext, LeafNode};
+use openmls::prelude::{Credential, CredentialType, Extensions, GroupContext};
 use tls_codec::{Deserialize, Serialize};
 
 use crate::ComponentId;
@@ -605,14 +605,14 @@ pub(crate) fn plan(
 pub(crate) fn check_join<'a>(
     code_points: CodePoints,
     cache: &LogCache,
-    extensions: &Extensions<GroupContext>,
-    leaves: impl IntoIterator<Item = &'a LeafNode>,
+    context: &dyn ContextView,
+    leaves: impl IntoIterator<Item = &'a dyn LeafView>,
 ) -> Result<(), DidWebvhError> {
-    let heads = check_group_context(code_points, extensions)?.unwrap_or_default();
+    let heads = check_group_context(code_points, context)?.unwrap_or_default();
     let mut owned = Vec::new();
     for leaf in leaves {
         if let Some(log) = cache.verify_leaf(code_points, leaf)? {
-            owned.push((leaf.signature_key().as_slice().to_vec(), log));
+            owned.push((leaf.signature_key().to_vec(), log));
         }
     }
     let rule_leaves: Vec<Leaf<'_>> = owned

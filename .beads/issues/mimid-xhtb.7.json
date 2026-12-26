@@ -1,0 +1,26 @@
+{
+  "id": "mimid-xhtb.7",
+  "title": "mimi-mls: port the external join onto the interface, or prove it",
+  "design": "`MlsMember::join_external` has an implementation and no caller.\n`Member::join_external_with` builds its own external Commit against\nOpenMLS, and `OpenMlsMember::from_mls_group` exists only so it can\nwrap the result.\n\nThat is the same state four methods were in before the field flip of\nmimid-xhtb.2: written to a signature, never run, and wrong in ways\nonly a caller could show (a stubbed `forget_later_epochs`, an unset\nleaf lifetime policy, `into_contents` for `into_messages`, a\nrecomputed ProposalRef that hashed the wrong bytes). Treat this\nmethod as unproven until something calls it.\n\nWhat the real path does, between `build_group` (which writes nothing)\nand `finalize` (which writes), that the current signature has no room\nfor:\n\n- `required_lists` over the GroupContext, failing closed (decisions\n  mimid-1wgh.4.57, mimid-1wgh.4.59);\n- for a resync, `inspect_tree` over the GroupInfo's tree, which yields\n  both the leaf to remove and the did:webvh record to set (decision\n  mimid-1wgh.4.55, mls-extensions-11 section 5, decision mimid-krmn.7);\n- `didwebvh::record_updates`, which *adds* AppDataUpdates the caller\n  did not ask for, and refuses one that would change `app_components`\n  (decision mimid-1wgh.4.81.33);\n- building the joiner's own leaf and checking it against the required\n  lists before it goes on the wire (decision mimid-1wgh.4.54, because\n  the library gives no access to the staged external Commit).\n\nSo the closure is not `check` but a planner: it sees the GroupContext\nand the tree and answers with the extra app_updates and whatever the\ncaller wants back, as `join_welcome`'s `check` now returns `T`.\nSomething like\n\n    fn join_external\u003cT\u003e(\n        session, group_info, ratchet_tree, app_updates, leaf,\n        plan: impl FnOnce(\u0026ExternalJoinView\u003c'_\u003e)\n            -\u003e Result\u003c(Vec\u003c(ComponentId, AppDataOp)\u003e, T), MemberError\u003e,\n        resolve: ...,\n    ) -\u003e Result\u003c(Self, Committed, T), MemberError\u003e;\n\nPort `Member::join_external_with` onto it, delete\n`OpenMlsMember::from_mls_group`, and add a backend test that a\nrefused external join stores nothing, as\n`a_refused_welcome_stores_no_group` does for the Welcome path.\n\nNot urgent in behaviour: the live path checks before `finalize`, so\ndecision mimid-krmn.10 holds today. It is urgent in risk, because the\nunproven method is what the emls backend would be written against.",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-26T21:25:03.488434849Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-26T21:25:20.011632503Z",
+  "labels": [
+    "architecture",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.7",
+      "depends_on_id": "mimid-xhtb",
+      "type": "parent-child",
+      "created_at": "2026-12-26T21:25:03.577449597Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

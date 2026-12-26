@@ -311,6 +311,28 @@ pub struct StagedView<'a> {
 ///
 /// It is a borrowed bundle and never stored, so a backend cannot keep a
 /// connection past the call that was given one.
+/// A verified Welcome, before the library has stored anything.
+///
+/// What [`MlsMember::join_welcome`] hands its `check`: the group the
+/// Welcome admits this member to, as mimid must judge it *before* it
+/// exists on disk. Decision mimid-krmn.10: a group mimid refuses is
+/// never stored, so there is no state to undo and no half-joined group
+/// to find after a crash.
+pub struct WelcomeView<'a> {
+    /// The GroupContext the Welcome carries.
+    pub context: &'a dyn ContextView,
+    /// The group's id (RFC 9420 §8.1).
+    pub group_id: &'a [u8],
+    /// The epoch the Welcome admits this member at.
+    pub epoch: u64,
+    /// Every leaf of the ratchet tree, verified against the signed
+    /// GroupInfo, in leaf order.
+    pub leaves: Vec<&'a dyn LeafView>,
+    /// The leaf that signed the GroupInfo: whoever invited this member
+    /// (RFC 9420 §12.4.3.1).
+    pub inviter: &'a dyn LeafView,
+}
+
 /// A GroupContext, as mimid's policy checks read it.
 ///
 /// A group's own context, the context a staged Commit leads to and the
@@ -664,12 +686,33 @@ pub trait MlsMember: Sized {
     /// tree and none was given, [`MemberError::Decode`] if the Welcome
     /// does not decode and [`MemberError::Join`] if the library refuses
     /// it, which includes a Welcome this member holds no KeyPackage for.
-    fn join_welcome(
+    /// Stages `welcome` and hands `read` the group it describes,
+    /// without joining and without storing anything: the KeyPackage it
+    /// was addressed to stays usable for a later
+    /// [`MlsMember::join_welcome`].
+    ///
+    /// For showing a pending invite before accepting it. Same view as
+    /// `join_welcome`'s `check`, because the questions are the same
+    /// ones; only the outcome differs.
+    ///
+    /// # Errors
+    ///
+    /// As [`MlsMember::join_welcome`], short of the storing, and
+    /// whatever `read` returns.
+    fn inspect_welcome<T>(
+        session: Session<'_, Self::State, Self::Signer>,
+        welcome: &[u8],
+        ratchet_tree: Option<&[u8]>,
+        read: impl FnOnce(&WelcomeView<'_>) -> Result<T, MemberError>,
+    ) -> Result<T, MemberError>;
+
+    fn join_welcome<T>(
         session: Session<'_, Self::State, Self::Signer>,
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
         leaf: &LeafSpec<'_>,
-    ) -> Result<Self, MemberError>;
+        check: impl FnOnce(&WelcomeView<'_>) -> Result<T, MemberError>,
+    ) -> Result<(Self, T), MemberError>;
 
     /// Joins the group `group_info` describes by external Commit
     /// (RFC 9420 §12.4.3.2), carrying `app_updates` by value, and stores

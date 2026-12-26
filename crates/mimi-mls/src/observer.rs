@@ -595,7 +595,9 @@ impl Observer {
             code_points,
             crate::didwebvh::shared(),
             self.group.group_context().extensions(),
-            leaves,
+            leaves
+                .into_iter()
+                .map(|leaf| leaf as &dyn crate::backend::LeafView),
         )
         .map_err(ObserverError::DidWebvh)?;
         self.did_webvh = Some(code_points);

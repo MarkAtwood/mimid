@@ -181,25 +181,24 @@ use openmls::group::{
 use openmls::messages::group_info::VerifiableGroupInfo;
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal};
 use openmls::prelude::{
-    ContentType, CreationFromExternalError, ExternalCommitBuilderError, GroupContext, KeyPackageIn,
-    LeafNode, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
-    ProcessedMessageContent, ProposalStore, ProtocolMessage, ProtocolVersion, PublicGroup,
-    RatchetTreeIn, Sender as OpenMlsSender, WelcomeError, WireFormat,
+    ContentType, ExternalCommitBuilderError, GroupContext, KeyPackageIn, LeafNode, LeafNodeIndex,
+    LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider, ProcessedMessageContent,
+    ProposalStore, ProtocolMessage, ProtocolVersion, PublicGroup, RatchetTreeIn,
+    Sender as OpenMlsSender, WireFormat,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::{crypto::OpenMlsCrypto, types::Ciphersuite};
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
 use crate::backend::openmls::OpenMlsMember;
-use crate::backend::openmls::Provider;
 use crate::backend::{
     AppData, AppDataOp, CachedProposal, CredentialView, GroupView, LeafView, MlsMember as _,
     ProposalKind, ProposalSpec, Resolved, StagedView,
 };
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
-    APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, LAST_RESORT_KEY_PACKAGE,
-    SAFE_AAD, leaf_app_data, leaf_capabilities,
+    APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, SAFE_AAD, leaf_app_data,
+    leaf_capabilities,
 };
 use crate::wire::check_safe_aad;
 use crate::x509::{ChainProblem, TrustStore, X509Credential, X509Error};
@@ -1018,68 +1017,47 @@ impl Member {
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<WelcomeJoin, MemberError> {
-        let (staged, tree, key_package) = stage_welcome(identity, welcome, ratchet_tree)?;
-        let provider = &identity.provider();
-        let inviter = welcome_signer(identity, &staged)?;
-        // Decoded before into_group stores the group; fails closed
-        // (decisions mimid-1wgh.4.57, mimid-1wgh.4.59).
-        let required = required_lists(staged.group_context().extensions())?;
-        // mls-extensions-11 §5: never join a
-        // group whose tree has a leaf, this identity's included, that misses
-        // a required component (decisions mimid-krmn.6, mimid-krmn.7).
-        // Checked before into_group, so a refused group is never stored
-        // (decision mimid-krmn.10).
-        //
-        // ponytail: StagedWelcome exposes no leaf but this identity's, so
-        // the tree build has just verified against the signed GroupInfo is
-        // verified again here to reach its leaves. Ceiling: every Welcome
-        // join checks the leaf signatures twice. Upgrade: an OpenMLS
-        // StagedWelcome tree accessor (an openmls fork change, which needs
-        // Mark's approval).
-        let tree = tree
-            .ok_or_else(|| MemberError::Join("OpenMLS staged no ratchet tree".into()))?
-            .into_verified(
-                staged.group_context().ciphersuite(),
-                provider.crypto(),
-                staged.group_context().group_id(),
-            )
-            .map_err(|e| MemberError::Join(e.into()))?;
-        for leaf in tree.leaves() {
-            check_credential(leaf)?;
-            check_leaf(leaf, &required)?;
-        }
-        // draft-atwood-mls-didwebvh-credential-01 §Group Consistency Rules:
-        // a joiner by Welcome checks the tree and GroupContext it receives.
-        if let Some(code_points) = identity.did_webvh_code_points() {
-            didwebvh::check_join(
-                code_points,
-                didwebvh::shared(),
-                staged.group_context().extensions(),
-                tree.leaves(),
-            )
-            .map_err(MemberError::DidWebvh)?;
-        }
-        // OpenMLS keeps a KeyPackage through into_group only when it
-        // carries OpenMLS's pre-standard type-10 last-resort marker.
-        // mimid marks a last-resort KeyPackage with the mls-extensions-11
-        // §6.4 component instead, so its bundle is saved here and put back
-        // after a successful join (decision mimid-1wgh.12.16; bug
-        // mimid-hehk.313).
-        let last_resort = last_resort_bundle(provider, key_package.as_ref())?;
-        let group = staged.into_group(provider).map_err(welcome_error)?;
-        if let Some((reference, bundle)) = last_resort {
-            use openmls_traits::storage::StorageProvider as _;
-
-            // Same connection as into_group: a caller's transaction covers
-            // the delete OpenMLS just did and this write together.
-            provider
-                .storage()
-                .write_key_package(&reference, &bundle)
-                .map_err(|e| MemberError::Storage(e.into()))?;
-        }
-        // The Welcome was decrypted with this identity's KeyPackage, so the
-        // new leaf belongs to it.
-        let member = Self::from_group(OpenMlsMember::from_mls_group(group), identity);
+        let lists = identity.leaf_lists(&[]).map_err(MemberError::Identity)?;
+        let code_points = identity.did_webvh_code_points();
+        // Everything mimid judges about the group happens here, before
+        // the backend stores it: a refused group is never written
+        // (decision mimid-krmn.10). The answer is the inviter, which
+        // only this view can name.
+        let (group, inviter) = OpenMlsMember::join_welcome(
+            identity.session(),
+            welcome,
+            ratchet_tree,
+            &lists.spec(),
+            |view| {
+                // A malformed list fails closed (decisions
+                // mimid-1wgh.4.57, mimid-1wgh.4.59).
+                let required = required_lists(view.context)?;
+                // mls-extensions-11 §5: never join a group whose tree
+                // has a leaf, this identity's included, that misses a
+                // required component (decisions mimid-krmn.6,
+                // mimid-krmn.7).
+                for leaf in &view.leaves {
+                    check_credential(*leaf)?;
+                    check_leaf(*leaf, &required)?;
+                }
+                // draft-atwood-mls-didwebvh-credential-01 §Group
+                // Consistency Rules: a joiner by Welcome checks the tree
+                // and GroupContext it receives.
+                if let Some(code_points) = code_points {
+                    didwebvh::check_join(
+                        code_points,
+                        didwebvh::shared(),
+                        view.context,
+                        view.leaves.iter().copied(),
+                    )
+                    .map_err(MemberError::DidWebvh)?;
+                }
+                welcome_signer(code_points, view.inviter)
+            },
+        )?;
+        // The Welcome was decrypted with this identity's KeyPackage, so
+        // the new leaf belongs to it.
+        let member = Self::from_group(group, identity);
         Ok(WelcomeJoin { member, inviter })
     }
 
@@ -1116,8 +1094,9 @@ impl Member {
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<Vec<u8>, MemberError> {
-        let (staged, _, _) = stage_welcome(identity, welcome, ratchet_tree)?;
-        welcome_signer(identity, &staged)
+        OpenMlsMember::inspect_welcome(identity.session(), welcome, ratchet_tree, |view| {
+            welcome_signer(identity.did_webvh_code_points(), view.inviter)
+        })
     }
 
     /// The group ID of the group a Welcome is for, found by staging it as
@@ -1132,8 +1111,9 @@ impl Member {
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<Vec<u8>, MemberError> {
-        let (staged, _, _) = stage_welcome(identity, welcome, ratchet_tree)?;
-        Ok(staged.group_context().group_id().as_slice().to_vec())
+        OpenMlsMember::inspect_welcome(identity.session(), welcome, ratchet_tree, |view| {
+            Ok(view.group_id.to_vec())
+        })
     }
 
     /// The sender of a Welcome, as [`Member::welcome_sender`] gives it,
@@ -1152,10 +1132,11 @@ impl Member {
         welcome: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<WelcomeDetails, MemberError> {
-        let (staged, _, _) = stage_welcome(identity, welcome, ratchet_tree)?;
-        Ok(WelcomeDetails {
-            sender: welcome_signer(identity, &staged)?,
-            group: group_of_context(staged.group_context()),
+        OpenMlsMember::inspect_welcome(identity.session(), welcome, ratchet_tree, |view| {
+            Ok(WelcomeDetails {
+                sender: welcome_signer(identity.did_webvh_code_points(), view.inviter)?,
+                group: group_of_view(view),
+            })
         })
     }
 }
@@ -1185,29 +1166,40 @@ impl Member {
             .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
             .build();
         let provider = &identity.provider();
-        let builder =
-            StagedWelcome::build_from_welcome(provider, &config, welcome).map_err(welcome_error)?;
+        let builder = StagedWelcome::build_from_welcome(provider, &config, welcome)
+            .map_err(crate::backend::openmls::welcome_error)?;
         let group_info = builder.processed_welcome().unverified_group_info();
         Ok(group_of_context(group_info.group_context()))
     }
 }
 
-/// What `context` says of its group: its ID, epoch and components.
+/// What `context` says of its group: its ID, epoch and components, for
+/// the two previews that read an unverified GroupInfo rather than a
+/// staged Welcome, and so hold the library's own GroupContext.
 fn group_of_context(context: &GroupContext) -> WelcomeGroup {
     WelcomeGroup {
         group_id: context.group_id().as_slice().to_vec(),
         epoch: context.epoch().as_u64(),
         components: context
             .extensions()
-            .app_data_dictionary()
-            .map(|extension| {
-                extension
-                    .dictionary()
-                    .entries()
-                    .map(|entry| (entry.id(), entry.data().to_vec()))
-                    .collect()
-            })
-            .unwrap_or_default(),
+            .app_data_ids()
+            .into_iter()
+            .filter_map(|id| Some((id, context.extensions().app_data(id)?.to_vec())))
+            .collect(),
+    }
+}
+
+/// What a staged Welcome says of its group, as [`group_of_context`].
+fn group_of_view(view: &crate::backend::WelcomeView<'_>) -> WelcomeGroup {
+    WelcomeGroup {
+        group_id: view.group_id.to_vec(),
+        epoch: view.epoch,
+        components: view
+            .context
+            .app_data_ids()
+            .into_iter()
+            .filter_map(|id| Some((id, view.context.app_data(id)?.to_vec())))
+            .collect(),
     }
 }
 
@@ -1217,12 +1209,12 @@ fn group_of_context(context: &GroupContext) -> WelcomeGroup {
 /// checked it yet on the preview paths: an `x509` end entity must be bound
 /// to the leaf's key ([`check_credential`]; bead mimid-hehk.15), and a
 /// `did_webvh` log is verified and bound to the leaf.
-fn welcome_signer(identity: &Identity, staged: &StagedWelcome) -> Result<Vec<u8>, MemberError> {
-    let leaf = staged
-        .welcome_sender()
-        .map_err(|e| MemberError::Join(e.into()))?;
+fn welcome_signer(
+    code_points: Option<mls_didwebvh::CodePoints>,
+    leaf: &dyn LeafView,
+) -> Result<Vec<u8>, MemberError> {
     check_credential(leaf)?;
-    if let Some(code_points) = identity.did_webvh_code_points()
+    if let Some(code_points) = code_points
         && let Some(log) = didwebvh::shared()
             .verify_leaf(code_points, leaf)
             .map_err(MemberError::DidWebvh)?
@@ -1232,118 +1224,6 @@ fn welcome_signer(identity: &Identity, staged: &StagedWelcome) -> Result<Vec<u8>
             .unwrap_or_default());
     }
     Ok(presented_identity(leaf))
-}
-
-/// The stored bundle of the KeyPackage a staged Welcome was built with,
-/// when mimid marked it last-resort: its KeyPackage extensions carry an
-/// `app_data_dictionary` with an empty `last_resort_key_package` component
-/// (mls-extensions-11 §6.4). `StagedWelcome::into_group` deletes such a
-/// KeyPackage because it checks only OpenMLS's pre-standard type-10
-/// marker, so the caller re-stores the bundle after a successful join.
-/// Returns nothing for a KeyPackage OpenMLS keeps by itself (type 10) or
-/// for an ordinary one-time KeyPackage.
-fn last_resort_bundle(
-    provider: &Provider<'_>,
-    key_package: Option<&openmls::prelude::KeyPackage>,
-) -> Result<
-    Option<(
-        openmls::prelude::KeyPackageRef,
-        openmls::prelude::KeyPackageBundle,
-    )>,
-    MemberError,
-> {
-    use openmls::prelude::{KeyPackageBundle, KeyPackageRef};
-    use openmls_traits::storage::StorageProvider as _;
-
-    let Some(key_package) = key_package else {
-        return Ok(None);
-    };
-    if key_package.last_resort()
-        || !key_package
-            .extensions()
-            .app_data_dictionary()
-            .and_then(|extension| extension.dictionary().get(&LAST_RESORT_KEY_PACKAGE))
-            .is_some_and(<[u8]>::is_empty)
-    {
-        return Ok(None);
-    }
-    let reference = key_package
-        .hash_ref(provider.crypto())
-        .map_err(|e| MemberError::Storage(e.into()))?;
-    let bundle = provider
-        .storage()
-        .key_package::<KeyPackageRef, KeyPackageBundle>(&reference)
-        .map_err(|e| MemberError::Storage(e.into()))?;
-    Ok(bundle.map(|bundle| (reference, bundle)))
-}
-
-/// Stages a TLS-encoded Welcome `MLSMessage` for `identity` (RFC 9420
-/// §12.4.3.1) and returns it with the ratchet tree the build used: the
-/// GroupInfo's `ratchet_tree` extension, else `ratchet_tree`. Stores
-/// nothing; OpenMLS consumes the KeyPackage only in `into_group`.
-fn stage_welcome(
-    identity: &Identity,
-    welcome: &[u8],
-    ratchet_tree: Option<&[u8]>,
-) -> Result<
-    (
-        StagedWelcome,
-        Option<RatchetTreeIn>,
-        Option<openmls::prelude::KeyPackage>,
-    ),
-    MemberError,
-> {
-    let message =
-        MlsMessageIn::tls_deserialize_exact(welcome).map_err(|e| MemberError::Decode(e.into()))?;
-    let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
-        return Err(MemberError::UnexpectedMessage);
-    };
-    let ratchet_tree = ratchet_tree
-        .map(RatchetTreeIn::tls_deserialize_exact)
-        .transpose()
-        .map_err(|e| MemberError::Decode(e.into()))?;
-    let config = MlsGroupJoinConfig::builder()
-        .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
-        .build();
-    let provider = &identity.provider();
-    let mut builder = StagedWelcome::build_from_welcome(provider, &config, welcome)
-        .map_err(welcome_error)?
-        // RFC 9420 §7.3; decision mimid-1wgh.4.56.
-        .skip_lifetime_validation();
-    // The tree build stages, chosen as OpenMLS chooses it: the
-    // GroupInfo's ratchet_tree extension, else the one given.
-    let tree = builder
-        .processed_welcome()
-        .unverified_group_info()
-        .extensions()
-        .ratchet_tree()
-        .map(|extension| extension.ratchet_tree().clone())
-        .or_else(|| ratchet_tree.clone());
-    if let Some(ratchet_tree) = ratchet_tree {
-        builder = builder.with_ratchet_tree(ratchet_tree);
-    }
-    // Only a Welcome staged for a join needs the KeyPackage back: joining
-    // consumes it (see last_resort_bundle). Read it from the processed
-    // Welcome, which owns the stored bundle until into_group.
-    let key_package = builder.processed_welcome().own_key_package().cloned();
-    let staged = builder.build().map_err(welcome_error)?;
-    Ok((staged, tree, key_package))
-}
-
-/// An OpenMLS Welcome error as a [`MemberError`]: [`MemberError::Storage`]
-/// when the storage provider failed, [`MemberError::Join`] for the rest,
-/// which are failures of the Welcome itself (or OpenMLS's own
-/// `LibraryError`).
-fn welcome_error<E: std::error::Error + Send + Sync + 'static>(
-    error: WelcomeError<E>,
-) -> MemberError {
-    match error {
-        WelcomeError::StorageError(_)
-        | WelcomeError::PublicGroupError(CreationFromExternalError::WriteToStorageError(_)) => {
-            MemberError::Storage(error.into())
-        }
-        error => MemberError::Join(error.into()),
-    }
 }
 
 impl Member {
@@ -3098,8 +2978,13 @@ fn inspect_tree(
             .members()
             .filter_map(|member| group.leaf(member.index))
             .collect();
-        didwebvh::check_join(code_points, cache, extensions, leaves.iter().copied())
-            .map_err(MemberError::DidWebvh)?;
+        didwebvh::check_join(
+            code_points,
+            cache,
+            extensions,
+            leaves.iter().map(|leaf| *leaf as &dyn LeafView),
+        )
+        .map_err(MemberError::DidWebvh)?;
         let own = identity.credential_with_key();
         let after = group
             .members()

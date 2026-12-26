@@ -475,6 +475,39 @@ that distinction itself, and `MemberError::after_authentication()`
 states the rule once: `Decode`, `UnexpectedMessage` and `Process` are
 the only refusals a message can reach before its signature is checked.
 
+### `WelcomeView`: refuse before the write
+
+`join_welcome` was the interface's one wrong contract. Its signature
+handed back a joined group, so there was no instant at which mimid
+could judge the tree and the GroupContext and decline — and decision
+mimid-krmn.10 requires that a group mimid refuses is never stored, so
+that no half-joined group survives a crash. `member.rs` got this right
+only by staging the Welcome itself and never calling the trait.
+
+It takes a `check` now, as `commit` and `process` take their closures,
+and `check` returns a value rather than `()`: the caller computes what
+it needs from the view and gets it back with the group. mimid's one
+caller uses that for the inviter, which only this view can name,
+because the inviter is the leaf that signed the GroupInfo and is gone
+once the Welcome is consumed.
+
+The staging, the tree verification, the Welcome error mapping and the
+last-resort KeyPackage dance all moved into the backend, which is
+where they belonged: every one of them is a fact about how OpenMLS
+stages a Welcome. The same view serves `inspect_welcome`, the
+read-only path behind `welcome_sender`, `welcome_group_id` and
+`welcome_details`, because the questions a client asks before
+accepting an invite are the questions mimid asks before joining; only
+the outcome differs.
+
+The test for the contract is at the trait, not through `Member`: a
+caller that refuses, then the assertion that no group loads *and* that
+the same Welcome still joins afterwards. The second half is the one
+that matters, because it proves the refusal consumed nothing — the
+KeyPackage the Welcome was addressed to is still usable. `Member`'s
+own test could not say whether the property came from the interface or
+from the caller staging the join itself.
+
 ### `ProposalKind`: a proposal is one thing
 
 `MlsMember::store_proposal` consumes the processed message, and mimid
@@ -513,15 +546,15 @@ over two copies would reference one AppDataUpdate and apply it twice.
 itself, through `app_data_ops_of` and `write_resolved`; that is stage
 3's work.
 
-`join_welcome` is the interface's one wrong contract, and it is not
-merely unfinished. Its signature gives mimid no place to check the
-Welcome's tree and GroupContext before the library stores the group,
-and decision mimid-krmn.10 requires refusing before anything is
-stored. The fix is the closure idiom `commit` and `process` already
-use: a `check` callback taking the context and the verified tree's
-leaves. Until then `member.rs` stages both joining paths itself and
-wraps the result with `OpenMlsMember::from_mls_group`, which exists to
-be deleted.
+`join_external` has an implementation and no caller.
+`Member::join_external_with` builds its own external Commit, and
+`OpenMlsMember::from_mls_group` exists only so it can wrap the result.
+That is precisely the state the four defects above were in: written to
+a signature, never run. Treat it as unproven. Its closure cannot be a
+`check` either, because the real path *adds* AppDataUpdates the caller
+did not ask for (`didwebvh::record_updates`) and builds the joiner's
+own leaf, so it needs a planner that answers with proposals. Bead
+mimid-xhtb.7 carries the shape and the port.
 
 ## 6. Limitations
 
