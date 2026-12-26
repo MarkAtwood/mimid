@@ -173,18 +173,14 @@ use std::collections::BTreeSet;
 
 use openmls::ciphersuite::hash_ref::make_proposal_ref;
 use openmls::component::ComponentsList;
-use openmls::grease::random_grease_value;
 use openmls::group::{
-    LeafNodeLifetimePolicy, MIXED_PLAINTEXT_WIRE_FORMAT_POLICY, MlsGroup, MlsGroupJoinConfig,
-    StagedWelcome,
+    LeafNodeLifetimePolicy, MIXED_PLAINTEXT_WIRE_FORMAT_POLICY, MlsGroupJoinConfig, StagedWelcome,
 };
-use openmls::messages::group_info::VerifiableGroupInfo;
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal};
 use openmls::prelude::{
-    ContentType, ExternalCommitBuilderError, GroupContext, KeyPackageIn, LeafNode, LeafNodeIndex,
-    LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider, ProcessedMessageContent,
-    ProposalStore, ProtocolMessage, ProtocolVersion, PublicGroup, RatchetTreeIn,
-    Sender as OpenMlsSender, WireFormat,
+    ContentType, GroupContext, KeyPackageIn, LeafNodeIndex, MlsMessageBodyIn, MlsMessageIn,
+    OpenMlsProvider, ProcessedMessageContent, ProposalStore, ProtocolMessage, ProtocolVersion,
+    PublicGroup, RatchetTreeIn, Sender as OpenMlsSender, WireFormat,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::{crypto::OpenMlsCrypto, types::Ciphersuite};
@@ -197,8 +193,7 @@ use crate::backend::{
 };
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
-    APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, SAFE_AAD, leaf_app_data,
-    leaf_capabilities,
+    APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, SAFE_AAD,
 };
 use crate::wire::check_safe_aad;
 use crate::x509::{ChainProblem, TrustStore, X509Credential, X509Error};
@@ -1472,165 +1467,114 @@ impl Member {
                 return Err(MemberError::InvalidAppDataUpdate(component_id));
             }
         }
-        let message = MlsMessageIn::tls_deserialize_exact(group_info)
-            .map_err(|e| MemberError::Decode(e.into()))?;
-        let MlsMessageBodyIn::GroupInfo(group_info) = message.extract() else {
-            return Err(MemberError::UnexpectedMessage);
-        };
-        let ratchet_tree = ratchet_tree
-            .map(RatchetTreeIn::tls_deserialize_exact)
-            .transpose()
-            .map_err(|e| MemberError::Decode(e.into()))?;
-        // Decision mimid-1wgh.23: the identity's key and leaf are suite 1.
-        if group_info.ciphersuite() != CIPHERSUITE {
-            return Err(MemberError::InvalidGroupInfo(
-                "the group does not use ciphersuite 1".into(),
-            ));
-        }
-        // Read only after build_group has verified the GroupInfo signature,
-        // which covers the GroupContext.
-        let group_context = group_info.group_context().clone();
-        // The tree build_group uses: the GroupInfo's own, else the one given.
-        let resync_lookup = group_info
-            .extensions()
-            .ratchet_tree()
-            .map(|extension| extension.ratchet_tree().clone())
-            .or_else(|| ratchet_tree.clone())
-            .map(|tree| (tree, group_info.clone()));
-
-        let provider = &identity.provider();
-        // OpenMLS refuses a group ID its store holds when creating a group
-        // and when joining by Welcome, but not here, and finalize writes
-        // the new group over the stored one (bead mimid-hehk.122).
-        if MlsGroup::load(provider.storage(), group_info.group_context().group_id())
-            .map_err(|e| MemberError::Load(e.into()))?
-            .is_some()
-        {
-            return Err(MemberError::GroupAlreadyExists);
-        }
-        let rand = provider.rand();
-        let config = MlsGroupJoinConfig::builder()
-            .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
-            .build();
-        let mut builder = MlsGroup::external_commit_builder()
-            .with_config(config)
-            // RFC 9420 §7.3; decision mimid-1wgh.4.56.
-            .skip_lifetime_validation();
-        if let Some(ratchet_tree) = ratchet_tree {
-            builder = builder.with_ratchet_tree(ratchet_tree);
-        }
-        // build_group writes nothing to storage; finalize does.
-        let mut builder = builder
-            .build_group(provider, group_info, identity.credential_with_key().clone())
-            .map_err(|e| match e {
-                ExternalCommitBuilderError::MissingRatchetTree => MemberError::MissingRatchetTree,
-                ExternalCommitBuilderError::MissingExternalPub => MemberError::MissingExternalPub,
-                ExternalCommitBuilderError::PublicGroupError(e) => {
-                    MemberError::InvalidGroupInfo(e.into())
-                }
-                e => MemberError::Join(e.into()),
-            })?;
-
-        // A malformed list fails closed (decisions mimid-1wgh.4.57,
-        // mimid-1wgh.4.59).
-        let required = required_lists(group_context.extensions())?;
-        // Decision mimid-1wgh.4.55, and mls-extensions-11 §5 for the existing leaves
-        // (decision mimid-krmn.7). Without a tree, build_group has failed.
-        let (resync_removed, record) = match resync_lookup {
-            Some((tree, group_info)) => {
-                inspect_tree(provider.crypto(), tree, group_info, identity, &required)?
-            }
-            None => (None, None),
-        };
-        // An external Commit can set the record (mls-extensions-11 §4.7:
-        // AppDataUpdate "can be included in an external Commit"; decision
-        // mimid-1wgh.4.81.33). The joiner does not change app_components,
-        // so the record must already be listed.
-        let mut app_updates = app_updates.to_vec();
-        if let Some(heads) = record
-            && let Some(code_points) = identity.did_webvh_code_points()
-        {
-            for update in didwebvh::record_updates(code_points, group_context.extensions(), &heads)
-                .map_err(MemberError::DidWebvh)?
-            {
-                if matches!(&update, AppDataUpdate::Update { component_id, .. } if *component_id == APP_COMPONENTS)
-                {
-                    return Err(MemberError::DidWebvh(DidWebvhError::HeadsNotListed));
-                }
-                app_updates.push(update);
-            }
-        }
-
-        // Decision mimid-1wgh.4.54: OpenMLS gives no access to the staged
-        // external Commit before finalize stores it, so the new leaf is
-        // checked here. The Commit
-        // holds only ExternalInit and possibly a Remove, so the GroupContext
-        // extensions it leads to are these (decision mimid-1wgh.4.49).
-        let leaf_components = identity
-            .group_leaf_components(leaf_components)
+        let lists = identity
+            .leaf_lists(leaf_components)
             .map_err(MemberError::Identity)?;
-        let leaf_app_data = leaf_app_data(rand, &leaf_components).map_err(MemberError::Identity)?;
-        check_leaf(&leaf_app_data, &required)?;
-        let leaf_extensions = crate::backend::openmls::leaf_extensions(&leaf_app_data)?;
-        let leaf = LeafNodeParameters::builder()
-            .with_capabilities(leaf_capabilities(
-                rand,
-                random_grease_value(rand),
-                identity.did_webvh_code_points(),
-                identity.x509_trust().is_some(),
-            ))
-            .with_extensions(leaf_extensions)
-            .build();
+        let code_points = identity.did_webvh_code_points();
+        let own = identity.credential();
 
-        for update in &app_updates {
-            builder = builder.add_app_data_update_proposal(update.to_proposal());
-        }
-        let mut builder = builder
-            .leaf_node_parameters(leaf)
-            .load_psks(provider.storage())
-            .map_err(|e| MemberError::Commit(e.into()))?
-            // Without a ratchet_tree extension, as in Member::commit.
-            .create_group_info(true);
-        // As in Member::commit: OpenMLS takes the resulting dictionary from
-        // the committer (mls-extensions-11 §4.7).
-        // The dictionary the resolver reads, as in `Member::commit`.
-        let current: Vec<(ComponentId, Vec<u8>)> = group_context
-            .extensions()
-            .app_data_ids()
-            .into_iter()
-            .filter_map(|id| Some((id, group_context.extensions().app_data(id)?.to_vec())))
-            .collect();
-        let app_data_proposals = crate::backend::openmls::staged_app_data(&builder);
-        if !app_data_proposals.is_empty() {
-            let resolved = resolve_app_data_updates(
-                &current,
-                &app_data_proposals,
-                identity.did_webvh_code_points(),
-                &mut apply,
-            )?;
-            let mut updater = builder.app_data_dictionary_updater();
-            crate::backend::openmls::write_resolved(&mut updater, resolved);
-            let changes = updater.changes();
-            builder.with_app_data_dictionary_updates(changes);
-        }
-        let (group, bundle) = builder
-            .build(rand, provider.crypto(), identity.signer(), |_| true)
-            .map_err(|e| MemberError::Commit(e.into()))?
-            .finalize(provider)
-            .map_err(|e| MemberError::Merge(e.into()))?;
-        let (commit, welcome, group_info) = bundle.into_messages();
-        let group_info = group_info
-            .ok_or_else(|| MemberError::Commit("OpenMLS exported no GroupInfo".into()))?;
+        // The dictionary the resolver reads. Filled by the planner,
+        // because only the view has the verified GroupContext, and read
+        // by the resolver, which the backend calls afterwards. A
+        // `RefCell` because both closures are handed over at once, so
+        // the compiler cannot see that the two uses do not overlap.
+        let current: std::cell::RefCell<Vec<(ComponentId, Vec<u8>)>> =
+            std::cell::RefCell::new(Vec::new());
+        let (group, committed, resync_removed) = OpenMlsMember::join_external(
+            identity.session(),
+            group_info,
+            ratchet_tree,
+            &app_data_ops(app_updates),
+            &lists.spec(),
+            |view| {
+                *current.borrow_mut() = view
+                    .context
+                    .app_data_ids()
+                    .into_iter()
+                    .filter_map(|id| Some((id, view.context.app_data(id)?.to_vec())))
+                    .collect();
+                // A malformed list fails closed (decisions
+                // mimid-1wgh.4.57, mimid-1wgh.4.59).
+                let required = required_lists(view.context)?;
+                // Decision mimid-1wgh.4.55, and mls-extensions-11 §5 for
+                // the existing leaves (decision mimid-krmn.7). The
+                // resync's old leaf leaves in this Commit, so only the
+                // leaves that stay are judged.
+                for (index, leaf) in &view.leaves {
+                    if Some(*index) == view.resync {
+                        continue;
+                    }
+                    check_credential(*leaf)?;
+                    check_leaf(*leaf, &required)?;
+                }
+                // Decision mimid-1wgh.4.54: the library gives no access
+                // to the staged external Commit, so the joiner's own
+                // leaf is checked here, before it goes on the wire.
+                check_leaf(&lists.spec(), &required)?;
+
+                let mut extra: Vec<AppDataUpdate> = Vec::new();
+                let Some(code_points) = code_points else {
+                    // No did:webvh: no record to set, but the resync
+                    // still happened and the caller is told of it.
+                    return Ok((Vec::new(), view.resync));
+                };
+                let cache = didwebvh::shared();
+                // draft-atwood-mls-didwebvh-credential-01 §Rules: the
+                // GroupInfo's tree and GroupContext are checked as a
+                // Welcome's are.
+                didwebvh::check_join(
+                    code_points,
+                    cache,
+                    view.context,
+                    view.leaves.iter().map(|(_, leaf)| *leaf),
+                )
+                .map_err(MemberError::DidWebvh)?;
+                // Then the tree after this Commit: the leaves that stay,
+                // plus the joiner's own.
+                let after = view
+                    .leaves
+                    .iter()
+                    .filter(|(index, _)| Some(*index) != view.resync)
+                    .map(|(_, leaf)| (leaf.signature_key(), *leaf as &dyn CredentialView))
+                    .chain(std::iter::once((
+                        identity.signature_public_key(),
+                        &own as &dyn CredentialView,
+                    )));
+                let record = didwebvh::check_external_join(code_points, cache, view.context, after)
+                    .map_err(MemberError::DidWebvh)?;
+                // An external Commit can set the record
+                // (mls-extensions-11 §4.7: AppDataUpdate "can be included
+                // in an external Commit"; decision mimid-1wgh.4.81.33).
+                // The joiner does not change app_components, so the
+                // record must already be listed.
+                if let Some(heads) = record {
+                    for update in didwebvh::record_updates(code_points, view.context, &heads)
+                        .map_err(MemberError::DidWebvh)?
+                    {
+                        if matches!(&update, AppDataUpdate::Update { component_id, .. } if *component_id == APP_COMPONENTS)
+                        {
+                            return Err(MemberError::DidWebvh(DidWebvhError::HeadsNotListed));
+                        }
+                        extra.push(update);
+                    }
+                }
+                Ok((app_data_ops(&extra), view.resync))
+            },
+            |updates| {
+                resolve_app_data_updates(&*current.borrow(), updates, code_points, &mut apply)
+                    .map_err(MemberError::from)
+            },
+        )?;
         let commit_bundle = CommitBundle {
-            commit: encode(&commit)?,
-            welcome: welcome.as_ref().map(encode).transpose()?,
-            group_info: encode(&group_info)?,
+            commit: committed.commit,
+            welcome: committed.welcome,
+            group_info: committed.group_info,
             // An external Commit removes no one for lacking AppDataUpdate
             // (decision mimid-1wgh.4.81.37; see `# Limitations`).
             removed_without_app_data_update: Vec::new(),
         };
         Ok(ExternalJoin {
-            member: Self::from_group(OpenMlsMember::from_mls_group(group), identity),
+            member: Self::from_group(group, identity),
             commit_bundle,
             resync_removed,
         })
@@ -2929,79 +2873,6 @@ impl Member {
     }
 }
 
-/// The leaf index of `identity`'s existing leaf in the group that
-/// `group_info` and `tree` describe: the leaf OpenMLS's external Commit
-/// builder removes for a resync, the first with the same signature key.
-/// Also checks every other leaf against `required` (mls-extensions-11 §5; decision
-/// mimid-krmn.7), so a refused join stores nothing.
-///
-/// ponytail: OpenMLS exposes neither the staged external Commit nor the
-/// leaf positions of a `RatchetTreeIn`, so the GroupInfo and tree, already
-/// verified by `build_group`, are loaded again into a throwaway in-memory
-/// PublicGroup (never the identity's Store). Ceiling: every external join
-/// verifies the tree twice. Upgrade: an OpenMLS accessor for the staged
-/// external Commit (an openmls fork change, which needs Mark's approval).
-fn inspect_tree(
-    crypto: &impl openmls::prelude::OpenMlsCrypto,
-    tree: RatchetTreeIn,
-    group_info: VerifiableGroupInfo,
-    identity: &Identity,
-    required: &RequiredLists,
-) -> Result<(Option<u32>, Option<mls_didwebvh::DidWebvhHeads>), MemberError> {
-    let scratch = OpenMlsRustCrypto::default();
-    // RFC 9420 §7.3; decision mimid-1wgh.4.56.
-    let (group, _) = PublicGroup::from_external_with_lifetime_policy(
-        crypto,
-        scratch.storage(),
-        tree,
-        group_info,
-        ProposalStore::new(),
-        LeafNodeLifetimePolicy::Skip,
-    )
-    .map_err(|e| MemberError::Join(e.into()))?;
-    let key = identity.signature_public_key();
-    let resync = group
-        .members()
-        .find(|member| member.signature_key == key)
-        .map(|member| member.index);
-    // The resync's old leaf leaves the group in the Commit, so only the
-    // leaves that stay are judged.
-    check_tree(&group, required, resync.map(|index| index.u32()))?;
-    // draft-atwood-mls-didwebvh-credential-01 §Rules: the GroupInfo's tree
-    // and GroupContext are checked as a Welcome's are; then the tree after
-    // the external Commit, which cannot change the record, must satisfy the
-    // rules with the record unchanged.
-    if let Some(code_points) = identity.did_webvh_code_points() {
-        let cache = didwebvh::shared();
-        let extensions = group.group_context().extensions();
-        let leaves: Vec<&LeafNode> = group
-            .members()
-            .filter_map(|member| group.leaf(member.index))
-            .collect();
-        didwebvh::check_join(
-            code_points,
-            cache,
-            extensions,
-            leaves.iter().map(|leaf| *leaf as &dyn LeafView),
-        )
-        .map_err(MemberError::DidWebvh)?;
-        let own = identity.credential_with_key();
-        let after = group
-            .members()
-            .filter(|member| Some(member.index) != resync)
-            .filter_map(|member| group.leaf(member.index))
-            .map(|leaf| (leaf.signature_key().as_slice(), leaf.credential()))
-            .chain(std::iter::once((
-                own.signature_key.as_slice(),
-                &own.credential,
-            )));
-        let record = didwebvh::check_external_join(code_points, cache, extensions, after)
-            .map_err(MemberError::DidWebvh)?;
-        return Ok((resync.map(|index| index.u32()), record));
-    }
-    Ok((resync.map(|index| index.u32()), None))
-}
-
 impl std::fmt::Debug for Member {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The OpenMLS group holds epoch secrets, so it is not printed.
@@ -3693,12 +3564,6 @@ pub(crate) fn check_credential_successor(
         (new.credential_type(), new.credential_content()),
     )
     .map_err(SharedError::X509)
-}
-
-fn encode(message: &impl Serialize) -> Result<Vec<u8>, MemberError> {
-    message
-        .tls_serialize_detached()
-        .map_err(|e| MemberError::Encode(e.into()))
 }
 
 #[cfg(test)]

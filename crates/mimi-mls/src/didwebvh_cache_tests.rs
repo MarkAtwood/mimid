@@ -128,7 +128,7 @@ fn welcome_and_external_join_hit_the_shared_cache() {
     let (carol, carol_log) = did_device("cache-paths-carol", 83);
     for identity in [&alice, &bob, &carol] {
         super::shared()
-            .verify(CP, &identity.credential_with_key().credential)
+            .verify(CP, &identity.credential())
             .expect("verifies")
             .expect("did_webvh");
     }

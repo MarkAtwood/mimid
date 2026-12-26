@@ -333,6 +333,32 @@ pub struct WelcomeView<'a> {
     pub inviter: &'a dyn LeafView,
 }
 
+/// The group a GroupInfo describes, before an external Commit joins it.
+///
+/// What [`MlsMember::join_external`] hands its `plan`, after the
+/// library has verified the GroupInfo's signature and the tree against
+/// it, and before anything is built or stored.
+///
+/// `plan`, not `check`, because this one answers: an external Commit
+/// may carry AppDataUpdates (mls-extensions-11 §4.7), and mimid adds
+/// some of its own that the caller never asked for — the did:webvh
+/// record a joining device must set. So the closure returns the
+/// proposals to add, not just a verdict.
+pub struct ExternalJoinView<'a> {
+    /// The GroupContext the GroupInfo carries, verified.
+    pub context: &'a dyn ContextView,
+    /// The group's id (RFC 9420 §8.1).
+    pub group_id: &'a [u8],
+    /// The epoch the GroupInfo describes, which the Commit leaves.
+    pub epoch: u64,
+    /// The tree the GroupInfo describes, each leaf with its index.
+    pub leaves: Vec<(u32, &'a dyn LeafView)>,
+    /// An earlier leaf of this same joiner, found by its signature
+    /// key: the one leaf an external Commit may remove (RFC 9420
+    /// §12.2). `None` when the joiner is not already in the tree.
+    pub resync: Option<u32>,
+}
+
 /// A GroupContext, as mimid's policy checks read it.
 ///
 /// A group's own context, the context a staged Commit leads to and the
@@ -542,6 +568,7 @@ pub struct Committed {
 /// One AppDataUpdate a Commit carries for a component
 /// (mls-extensions-11 §4.7), as the backend read it from the Commit's
 /// proposals.
+#[derive(Clone)]
 pub enum AppDataOp {
     /// The `update` fields of the component's update proposals, in the
     /// order the Commit holds them.
@@ -732,16 +759,27 @@ pub trait MlsMember: Sized {
     /// Returns [`MemberError::MissingRatchetTree`] or
     /// [`MemberError::MissingExternalPub`] if the GroupInfo lacks what an
     /// external Commit needs, [`MemberError::InvalidGroupInfo`] if it
-    /// does not decode or verify, and [`MemberError::Commit`] if the
-    /// library cannot build the Commit.
-    fn join_external(
+    /// does not decode or verify or is not this backend's ciphersuite,
+    /// [`MemberError::GroupAlreadyExists`] if the state already holds
+    /// the group (the library does not refuse this one, and `finalize`
+    /// would write over it; bead mimid-hehk.122),
+    /// [`MemberError::Commit`] if the library cannot build the Commit,
+    /// [`MemberError::Merge`] if it cannot be stored, and whatever
+    /// `plan` or `resolve` returns.
+    ///
+    /// Nothing is stored unless this returns `Ok`: `plan` and `resolve`
+    /// both run before the write (decision mimid-krmn.10).
+    fn join_external<T>(
         session: Session<'_, Self::State, Self::Signer>,
         group_info: &[u8],
         ratchet_tree: Option<&[u8]>,
         app_updates: &[(ComponentId, AppDataOp)],
         leaf: &LeafSpec<'_>,
+        plan: impl FnOnce(
+            &ExternalJoinView<'_>,
+        ) -> Result<(Vec<(ComponentId, AppDataOp)>, T), MemberError>,
         resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, MemberError>,
-    ) -> Result<(Self, Committed), MemberError>;
+    ) -> Result<(Self, Committed, T), MemberError>;
 
     /// Loads the stored group `group_id`, or `None` if the state holds
     /// none.

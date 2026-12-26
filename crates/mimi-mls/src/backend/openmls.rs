@@ -24,9 +24,9 @@ use openmls_traits::types::Ciphersuite;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use super::{
-    AppData, AppDataOp, CachedProposal, Committed, ContextView, CredentialView, GroupSpec,
-    GroupView, LeafSpec, LeafView, Mls, MlsMember, MlsState, ProcessedContent, ProposalKind,
-    ProposalSpec, Resolved, ResultingLeaf, Session, StagedView, WelcomeView,
+    AppData, AppDataOp, CachedProposal, Committed, ContextView, CredentialView, ExternalJoinView,
+    GroupSpec, GroupView, LeafSpec, LeafView, Mls, MlsMember, MlsState, ProcessedContent,
+    ProposalKind, ProposalSpec, Resolved, ResultingLeaf, Session, StagedView, WelcomeView,
 };
 use crate::{
     ComponentId, Connection, Error,
@@ -737,6 +737,79 @@ mod tests {
         assert_eq!(joined.epoch(), 1);
     }
 
+    /// Decision mimid-krmn.10 for the other joining path: an external
+    /// join the caller refuses leaves no group behind. `build_group`
+    /// writes nothing and `finalize` is the write, so `plan` runs
+    /// between them.
+    ///
+    /// Also pins what `plan` is given, since nothing else can: the
+    /// verified GroupContext, the tree, and the joiner's own earlier
+    /// leaf when the tree has one.
+    #[test]
+    fn a_refused_external_join_stores_no_group() {
+        let alice = Fixture::new();
+        let suites = [u16::from(crate::identity::CIPHERSUITE)];
+        let spec = GroupSpec {
+            group_id: b"room",
+            external_senders: &[],
+            app_data: &[],
+            extensions: &[],
+            leaf: leaf_spec(b"alice", &[], &suites),
+        };
+        let mut group = OpenMlsMember::create(alice.session(), &spec).expect("create");
+        let committed = group
+            .commit(alice.session(), &[], &[], &[], None, |_| unreachable!())
+            .expect("commit");
+        group.merge_pending_commit(alice.session()).expect("merge");
+        let group_info = committed.group_info;
+        let tree = group.ratchet_tree().expect("tree");
+
+        let bob = Identity::generate(b"bob", Store::open_in_memory().expect("store")).expect("bob");
+        let lists = bob.leaf_lists(&[]).expect("lists");
+
+        let refused = OpenMlsMember::join_external(
+            bob.session(),
+            &group_info,
+            Some(&tree),
+            &[],
+            &lists.spec(),
+            |view| {
+                assert_eq!(view.group_id, b"room");
+                assert_eq!(view.leaves.len(), 1, "alice alone");
+                assert_eq!(view.leaves[0].1.credential_content(), b"alice");
+                assert_eq!(view.resync, None, "bob has no earlier leaf in this tree");
+                Err::<(Vec<(ComponentId, AppDataOp)>, ()), _>(MemberError::Join(
+                    "bob says no".into(),
+                ))
+            },
+            |_| unreachable!("the plan refused, so nothing resolves"),
+        );
+        assert!(
+            matches!(refused, Err(MemberError::Join(_))),
+            "the caller's refusal is the error"
+        );
+
+        let session = bob.session();
+        let loaded = OpenMlsMember::load(session.state, session.connection, session.owner, b"room")
+            .expect("load");
+        assert!(loaded.is_none(), "a refused external join stores no group");
+
+        // Accepting works from the same GroupInfo, so the refusal
+        // consumed nothing.
+        let (joined, _, planned) = OpenMlsMember::join_external(
+            bob.session(),
+            &group_info,
+            Some(&tree),
+            &[],
+            &lists.spec(),
+            |view| Ok((Vec::new(), view.leaves.len())),
+            |_| Ok(Vec::new()),
+        )
+        .expect("bob joins");
+        assert_eq!(planned, 1, "the plan's answer comes back with the group");
+        assert_eq!(joined.group_id(), b"room");
+    }
+
     /// An incoming proposal is readable before it is stored, which is
     /// what [`MlsMember::proposal`] is for: mimid checks a proposal's
     /// leaf and its did:webvh rules and drops a duplicate, and
@@ -929,21 +1002,6 @@ impl OpenMlsMember {
     fn from_group(mut group: ::openmls::group::MlsGroup) -> Self {
         group.set_leaf_node_lifetime_policy(::openmls::group::LeafNodeLifetimePolicy::Skip);
         Self { group }
-    }
-
-    /// [`Self::from_group`], for a group `member.rs` still builds itself.
-    ///
-    /// The two joining paths — a Welcome and an external Commit — are
-    /// the ones [`MlsMember`] cannot yet express, because mimid must
-    /// check the tree and GroupContext it is offered and refuse before
-    /// the library stores anything (decision mimid-krmn.10), and
-    /// [`MlsMember::join_welcome`] gives it nowhere to do that. Until
-    /// those two take a check the way [`MlsMember::commit`] takes a
-    /// resolver, `member.rs` stages the join itself and wraps the result
-    /// here, which at least keeps the leaf lifetime policy in one place
-    /// (bead mimid-xhtb.2, stage 2b).
-    pub(crate) fn from_mls_group(group: ::openmls::group::MlsGroup) -> Self {
-        Self::from_group(group)
     }
 }
 
@@ -1399,26 +1457,56 @@ impl MlsMember for OpenMlsMember {
         Ok((Self::from_group(group), checked))
     }
 
-    fn join_external(
+    fn join_external<T>(
         session: Session<'_, Self::State, Self::Signer>,
         group_info: &[u8],
         ratchet_tree: Option<&[u8]>,
         app_updates: &[(ComponentId, AppDataOp)],
         leaf: &LeafSpec<'_>,
+        plan: impl FnOnce(
+            &ExternalJoinView<'_>,
+        ) -> Result<(Vec<(ComponentId, AppDataOp)>, T), MemberError>,
         resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, MemberError>,
-    ) -> Result<(Self, Committed), MemberError> {
+    ) -> Result<(Self, Committed, T), MemberError> {
         let provider = provider(&session);
         let message = ::openmls::prelude::MlsMessageIn::tls_deserialize_exact(group_info)
             .map_err(|e| MemberError::Decode(e.into()))?;
         let ::openmls::prelude::MlsMessageBodyIn::GroupInfo(group_info) = message.extract() else {
             return Err(MemberError::UnexpectedMessage);
         };
+        // Decision mimid-1wgh.23: this backend's key and leaf are suite 1.
+        if group_info.ciphersuite() != crate::identity::CIPHERSUITE {
+            return Err(MemberError::InvalidGroupInfo(
+                "the group does not use ciphersuite 1".into(),
+            ));
+        }
         let tree = ratchet_tree
             .map(|bytes| {
                 ::openmls::prelude::RatchetTreeIn::tls_deserialize_exact(bytes)
                     .map_err(|e| MemberError::Decode(e.into()))
             })
             .transpose()?;
+        // The library refuses a group id its store holds when creating a
+        // group and when joining by Welcome, but not here, and `finalize`
+        // writes the new group over the stored one (bead mimid-hehk.122).
+        if ::openmls::group::MlsGroup::load(
+            provider.storage(),
+            group_info.group_context().group_id(),
+        )
+        .map_err(|e| MemberError::Load(e.into()))?
+        .is_some()
+        {
+            return Err(MemberError::GroupAlreadyExists);
+        }
+        // The tree `build_group` will use: the GroupInfo's own, else the
+        // one given. Kept for the view, which needs the leaves.
+        let view_tree = group_info
+            .extensions()
+            .ratchet_tree()
+            .map(|extension| extension.ratchet_tree().clone())
+            .or_else(|| tree.clone())
+            .map(|tree| (tree, group_info.clone()));
+
         let config = ::openmls::group::MlsGroupJoinConfig::builder()
             .wire_format_policy(::openmls::group::MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
             .build();
@@ -1448,21 +1536,76 @@ impl MlsMember for OpenMlsMember {
                 }
                 e => MemberError::Join(e.into()),
             })?;
+
+        // Decision mimid-1wgh.4.54: the library gives no access to the
+        // staged external Commit before `finalize` stores it, so the
+        // group is read from a scratch `PublicGroup` built from the same
+        // verified GroupInfo and tree. Nothing of it is kept.
+        //
+        // ponytail: this verifies the tree a second time. Ceiling: every
+        // external join pays for two tree builds. Upgrade: an accessor on
+        // the external commit builder, a change to the openmls fork that
+        // needs Mark's approval (bead mimid-ksrh).
+        let (tree, info) = view_tree.ok_or(MemberError::MissingRatchetTree)?;
+        let scratch = ::openmls_rust_crypto::OpenMlsRustCrypto::default();
+        // RFC 9420 §7.3; decision mimid-1wgh.4.56.
+        let (scratch_group, _) = ::openmls::group::PublicGroup::from_external_with_lifetime_policy(
+            provider.crypto(),
+            scratch.storage(),
+            tree,
+            info,
+            ::openmls::group::ProposalStore::new(),
+            ::openmls::group::LeafNodeLifetimePolicy::Skip,
+        )
+        .map_err(|e| MemberError::Join(e.into()))?;
+        let own_key = session.signer.public();
+        let view = ExternalJoinView {
+            context: scratch_group.group_context().extensions(),
+            group_id: scratch_group.group_context().group_id().as_slice(),
+            epoch: scratch_group.group_context().epoch().as_u64(),
+            leaves: scratch_group
+                .members()
+                .filter_map(|member| {
+                    Some((
+                        member.index.u32(),
+                        scratch_group.leaf(member.index)? as &dyn LeafView,
+                    ))
+                })
+                .collect(),
+            resync: scratch_group
+                .members()
+                .find(|member| member.signature_key == own_key)
+                .map(|member| member.index.u32()),
+        };
+        // Nothing is stored yet: `finalize` below is the write, so a
+        // refusal here leaves no group behind (decision mimid-krmn.10).
+        let (extra, planned) = plan(&view)?;
+        drop(view);
+        drop(scratch_group);
+
+        let mut all: Vec<(ComponentId, AppDataOp)> = app_updates.to_vec();
+        all.extend(extra);
         let mut builder = builder;
-        for proposal in app_data_update_proposals(app_updates)? {
+        for proposal in app_data_update_proposals(&all)? {
             builder = builder.add_app_data_update_proposal(proposal);
         }
+        let leaf_parameters = ::openmls::prelude::LeafNodeParameters::builder()
+            .with_capabilities(capabilities(leaf, provider.rand()))
+            .with_extensions(leaf_extensions(leaf.app_data)?)
+            .build();
         let mut builder = builder
+            .leaf_node_parameters(leaf_parameters)
             .load_psks(provider.storage())
             .map_err(|e| MemberError::Commit(e.into()))?
+            // Without a ratchet_tree extension, as in `commit`.
             .create_group_info(true);
         apply_app_data(&mut builder, resolve)?;
         let (group, bundle) = builder
             .build(provider.rand(), provider.crypto(), session.signer, |_| true)
             .map_err(|e| MemberError::Commit(e.into()))?
             .finalize(&provider)
-            .map_err(|e| MemberError::Commit(e.into()))?;
-        Ok((Self::from_group(group), committed(bundle)?))
+            .map_err(|e| MemberError::Merge(e.into()))?;
+        Ok((Self::from_group(group), committed(bundle)?, planned))
     }
 
     fn commit(
@@ -2183,17 +2326,6 @@ pub(crate) fn app_data_ops_of<'a>(
     proposals: impl Iterator<Item = &'a ::openmls::messages::proposals::AppDataUpdateProposal>,
 ) -> Vec<(ComponentId, AppDataOp)> {
     app_data_ops(proposals)
-}
-
-/// The AppDataUpdates a Commit under construction holds, by component
-/// (mls-extensions-11 §4.7).
-///
-/// `pub(crate)` for `member.rs`'s external join, the one Commit it still
-/// builds itself (bead mimid-xhtb.2, stage 2b).
-pub(crate) fn staged_app_data<G: BorrowMut<::openmls::group::MlsGroup>>(
-    builder: &::openmls::group::CommitBuilder<'_, ::openmls::group::LoadedPsks, G>,
-) -> Vec<(ComponentId, AppDataOp)> {
-    app_data_ops(builder.app_data_update_proposals())
 }
 
 /// mimid's [`Resolved`] written into `updater`.

@@ -570,10 +570,6 @@ impl Identity {
     ) -> crate::backend::Session<'_, crate::backend::openmls::OpenMlsState, SignatureKeyPair> {
         self.store.session(&self.signer)
     }
-
-    pub(crate) fn signer(&self) -> &SignatureKeyPair {
-        &self.signer
-    }
 }
 
 /// Signs with the identity's signature key, the key of every leaf it
@@ -649,10 +645,6 @@ impl Identity {
             credential.credential_type().into(),
             credential.serialized_content().to_vec(),
         )
-    }
-
-    pub(crate) fn credential_with_key(&self) -> &CredentialWithKey {
-        &self.credential_with_key
     }
 
     /// Generates a KeyPackage, stores its private keys in the [`Store`], and

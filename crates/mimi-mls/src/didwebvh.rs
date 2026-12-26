@@ -86,7 +86,7 @@ use mls_didwebvh::{
     CodePoints, DecodeError, DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog,
 };
 use openmls::component::ComponentsList;
-use openmls::prelude::{Credential, CredentialType, Extensions, GroupContext};
+use openmls::prelude::{Credential, CredentialType};
 use tls_codec::{Deserialize, Serialize};
 
 use crate::ComponentId;
@@ -636,10 +636,10 @@ pub(crate) fn check_join<'a>(
 pub(crate) fn check_external_join<'a>(
     code_points: CodePoints,
     cache: &LogCache,
-    extensions: &Extensions<GroupContext>,
-    leaves: impl IntoIterator<Item = (&'a [u8], &'a Credential)>,
+    context: &dyn ContextView,
+    leaves: impl IntoIterator<Item = (&'a [u8], &'a dyn CredentialView)>,
 ) -> Result<Option<DidWebvhHeads>, DidWebvhError> {
-    let record = check_group_context(code_points, extensions)?.unwrap_or_default();
+    let record = check_group_context(code_points, context)?.unwrap_or_default();
     let mut owned = Vec::new();
     for (key, credential) in leaves {
         if let Some(log) = cache.verify(code_points, credential)? {
@@ -1086,7 +1086,7 @@ mod tests {
             for (id, data) in entries {
                 dictionary.insert(*id, data.clone());
             }
-            Extensions::single(Extension::AppDataDictionary(
+            openmls::prelude::Extensions::single(Extension::AppDataDictionary(
                 AppDataDictionaryExtension::new(dictionary),
             ))
             .expect("extensions")

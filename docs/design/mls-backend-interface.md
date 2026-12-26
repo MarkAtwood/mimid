@@ -540,21 +540,50 @@ facts the caller depends on: the view's reference is the stored one's,
 and the library will happily store a second copy if asked. A Commit
 over two copies would reference one AppDataUpdate and apply it twice.
 
-### What stage 2b did not finish
+### `ExternalJoinView`: a plan, not a check
+
+The external join could not take a `check`, because mimid does not
+only judge the group it is joining: it *adds* AppDataUpdates the
+caller never asked for, the did:webvh record a joining device must
+set, and it builds the joiner's own leaf and validates it against the
+group's required lists before it goes on the wire. So `join_external`
+takes a `plan` that answers with proposals and a value, and the
+backend appends those proposals to the caller's before building.
+
+Porting it proved the method, which is the point: it had an
+implementation and no caller, exactly the state the four defects above
+were in. It was missing five things the live path does — the
+ciphersuite check, the `GroupAlreadyExists` check that stops
+`finalize` writing over a stored group (bead mimid-hehk.122), the
+whole tree inspection, the joiner's own leaf parameters (so every
+external join would have produced a leaf with default capabilities and
+no `app_data_dictionary`), and `Merge` rather than `Commit` for a
+storage failure. None of that was visible while nothing called it.
+
+`inspect_tree` is gone: the backend builds the scratch `PublicGroup`
+now, because reading the group a GroupInfo describes is the library's
+business, not mimid's. The second tree build is still there and still
+a ponytail, for the same reason as the Welcome path: the external
+commit builder exposes nothing.
+
+`OpenMlsMember::from_mls_group` is deleted, and `member.rs` no longer
+names `MlsGroup` at all.
+
+### What is left
 
 `observer.rs` still resolves an incoming Commit's AppDataUpdates
-itself, through `app_data_ops_of` and `write_resolved`; that is stage
-3's work.
+itself, through `app_data_ops_of` and `write_resolved`, and builds its
+staged view through a free function rather than the trait, because it
+holds a `PublicGroup` and not an `OpenMlsMember`. That is stage 3.
 
-`join_external` has an implementation and no caller.
-`Member::join_external_with` builds its own external Commit, and
-`OpenMlsMember::from_mls_group` exists only so it can wrap the result.
-That is precisely the state the four defects above were in: written to
-a signature, never run. Treat it as unproven. Its closure cannot be a
-`check` either, because the real path *adds* AppDataUpdates the caller
-did not ask for (`didwebvh::record_updates`) and builds the joiner's
-own leaf, so it needs a planner that answers with proposals. Bead
-mimid-xhtb.7 carries the shape and the port.
+`member.rs` names `StagedWelcome`, `PublicGroup` and `RatchetTreeIn`
+in one place still: the two previews that read an *unverified*
+GroupInfo (`welcome_group`, `group_info_details`) rather than a staged
+Welcome, and so hold the library's own `GroupContext`. They store
+nothing and judge nothing; they exist to show a user what an invite
+claims to be. Moving them behind the interface is worth doing when
+stage 3 is done, not before, because what they should hand back is the
+same view question the observer will settle.
 
 ## 6. Limitations
 
