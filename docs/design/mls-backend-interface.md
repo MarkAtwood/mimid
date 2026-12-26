@@ -344,6 +344,64 @@ the tree a joiner checks before it is a member. A check written against
 `GroupView` runs over all three, which is most of what stage 3 needs
 before it starts.
 
+### `StagedView`: one walk, not a method each
+
+The staged Commit went the other way. Stage 2a gave `MlsMember` three
+methods over one — `staged_leaves`, `staged_app_data`,
+`staged_removes` — and every caller wanted several at once: the
+did:webvh rules want the resulting leaves, the record the Commit sets
+and the leaves it removes together, and each method made the backend
+walk the Commit again. They are now one `StagedView`, a plain struct
+of what mimid's rules read out of a Commit that is not yet merged.
+
+It is a struct and not a trait because none of it is a question the
+library answers lazily: the backend walks the Commit once and hands
+back four values. A trait here would buy nothing but indirection.
+
+`StagedView` describes the Commit alone. Every rule that compares it
+with the group before it — and most do — still takes that group's
+`GroupView`, because a leaf the Commit removes is not in the view: it
+is in the tree the view was built from.
+
+This is what let `didwebvh.rs` stop naming `StagedCommit`. Four rule
+functions (`check_staged`, `plan`, `required_removes`,
+`removes_without_app_data_update`) take a `StagedView`, and
+`didwebvh`'s copy of `resulting_leaves` — the duplicate noted above —
+is gone, leaving the backend's as the one implementation.
+
+One derivation changed in the move, and it is the only place in this
+stage where the new code is not a transcription of the old.
+`required_removes` builds its set of vouching SCIDs from the
+committer's leaf plus **the new leaf of each Update proposal**. A
+`StagedView` has no proposals, so that reads "a leaf the Commit
+changes that was already in the tree, other than the committer's" —
+equal to the old set because RFC 9420 §12.1.2 forbids a committer an
+Update of itself, so the committer's own changed leaf is always its
+UpdatePath leaf, and §12.2 forbids an Update and a Remove of the same
+leaf, so no Update's leaf vanishes from the view. The
+Update-proposal path is the one
+`the_update_proposal_fallback_commits_with_a_pending_group_context_extensions_proposal`
+in `tests/didwebvh_appdata.rs` exercises, where the vouching SCID comes
+from another member's Update and not from the committer.
+
+### `ContextView`: a context is not a group
+
+`check_staged` needs the `external_senders` of the GroupContext the
+Commit leads to, which `AppData` does not carry and `GroupView` could
+not supply, because the context a Commit leads to has no tree. So
+`ContextView: AppData` holds what a GroupContext answers — its
+dictionary, its `external_senders`, one extension body — and
+`GroupView: ContextView` adds the tree. Three things are contexts
+without being groups: the context a staged Commit leads to, the
+GroupInfo a joiner checks, and extensions mimid has just built.
+
+`external_senders` hands back TLS-encoded bytes rather than a parsed
+sender because OpenMLS keeps an `ExternalSender`'s credential and
+signature key private, which is why `didwebvh.rs` already read the
+credential type out of the encoding. The seam did not make that worse;
+it moved the serialization the parser was already doing behind the
+trait.
+
 ## 6. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with

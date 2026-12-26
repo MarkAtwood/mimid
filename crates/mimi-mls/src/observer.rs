@@ -719,13 +719,17 @@ impl Observer {
                     member_leaf(&sender),
                     self.did_webvh,
                 )?;
+                let view = crate::backend::openmls::staged_view(
+                    &staged,
+                    &self.group,
+                    member_leaf(&sender),
+                );
                 if let Some(code_points) = self.did_webvh {
                     crate::didwebvh::check_staged(
                         code_points,
                         crate::didwebvh::shared(),
-                        &staged,
+                        &view,
                         &self.group,
-                        member_leaf(&sender),
                     )
                     .map_err(ObserverError::DidWebvh)?;
                 }
@@ -741,7 +745,7 @@ impl Observer {
                         return Err(ObserverError::UnexpectedMessage);
                     }
                 };
-                let summary = summarize(sender, &staged, &self.group, false, self.did_webvh);
+                let summary = summarize(sender, &staged, &view, &self.group, false, self.did_webvh);
                 self.pending_commit = Some((*staged, sender, committer));
                 Ok(Observed::Commit(summary))
             }
@@ -1059,15 +1063,17 @@ impl Observer {
             .queued_proposals()
             .map(|queued| self.proposal_detail(queued))
             .collect::<Result<_, _>>()?;
+        let view =
+            crate::backend::openmls::staged_view(staged, &self.group, member_leaf(committer));
         let did_webvh_required_removes = match (self.did_webvh, committer) {
             (Some(code_points), Sender::Member(index)) => {
-                crate::didwebvh::required_removes(code_points, staged, &self.group, *index)
+                crate::didwebvh::required_removes(code_points, &view, &self.group, *index)
             }
             _ => Vec::new(),
         };
         let did_webvh_removes_without_app_data_update = match (self.did_webvh, committer) {
             (Some(code_points), Sender::Member(_)) => {
-                crate::didwebvh::removes_without_app_data_update(code_points, staged, &self.group)
+                crate::didwebvh::removes_without_app_data_update(code_points, &view, &self.group)
             }
             _ => Vec::new(),
         };

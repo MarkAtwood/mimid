@@ -79,7 +79,6 @@
 //! [`Member`]: crate::member::Member
 //! [`Observer`]: crate::observer::Observer
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mls_didwebvh::rules::{self, Leaf, RuleError};
@@ -87,12 +86,15 @@ use mls_didwebvh::{
     CodePoints, DecodeError, DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog,
 };
 use openmls::component::ComponentsList;
-use openmls::group::{QueuedProposal, StagedCommit};
+use openmls::group::QueuedProposal;
 use openmls::messages::proposals::{AppDataUpdateOperation, Proposal};
 use openmls::prelude::{Credential, CredentialType, Extensions, GroupContext, LeafNode};
 use tls_codec::{Deserialize, Serialize};
 
-use crate::backend::{AppData, CredentialView, GroupView, LeafView, ResultingLeaf};
+use crate::ComponentId;
+use crate::backend::{
+    AppData, AppDataOp, ContextView, CredentialView, GroupView, LeafView, ResultingLeaf, StagedView,
+};
 use crate::identity::APP_COMPONENTS;
 use crate::member::AppDataUpdate;
 
@@ -259,11 +261,11 @@ pub(crate) fn record_updates(
     Ok(updates)
 }
 
-/// The credential type of an `ExternalSender`. OpenMLS keeps its getters
+/// The credential type of a TLS-encoded `ExternalSender`
+/// ([`ContextView::external_senders`]). MLS libraries keep its getters
 /// private, so it is read from the encoding: `SignaturePublicKey
 /// signature_key<V>` then `Credential`, whose first two bytes are the type.
-fn external_sender_credential_type(sender: &openmls::extensions::ExternalSender) -> Option<u16> {
-    let bytes = sender.tls_serialize_detached().ok()?;
+pub(crate) fn external_sender_credential_type(bytes: &[u8]) -> Option<u16> {
     let first = *bytes.first()?;
     let (length, prefix) = match first >> 6 {
         0 => (usize::from(first), 1),
@@ -298,105 +300,18 @@ fn external_sender_credential_type(sender: &openmls::extensions::ExternalSender)
 /// the rule does not depend on the order of the checks.
 pub(crate) fn check_group_context(
     code_points: CodePoints,
-    extensions: &Extensions<GroupContext>,
+    context: &dyn ContextView,
 ) -> Result<Option<DidWebvhHeads>, DidWebvhError> {
-    if let Some(senders) = extensions.external_senders()
-        && senders
-            .iter()
-            .any(|s| external_sender_credential_type(s) == Some(code_points.credential_type()))
-    {
+    if context.external_senders().iter().any(|sender| {
+        external_sender_credential_type(sender) == Some(code_points.credential_type())
+    }) {
         return Err(DidWebvhError::ExternalSender);
     }
-    let heads = heads(code_points, extensions)?;
-    if heads.is_some() && !listed_components(extensions)?.contains(&code_points.heads_component()) {
+    let heads = heads(code_points, context)?;
+    if heads.is_some() && !listed_components(context)?.contains(&code_points.heads_component()) {
         return Err(DidWebvhError::HeadsNotListed);
     }
     Ok(heads)
-}
-
-/// One leaf of the tree a staged Commit leads to.
-/// The leaves of the epoch `staged` leads to, from `current` (the group
-/// before it) and the Commit's proposals and UpdatePath. `committer` is the
-/// committer's leaf, `None` for an external Commit. An external Commit's
-/// Remove is the old leaf its UpdatePath leaf replaces (RFC 9420
-/// §12.4.3.2).
-pub(crate) fn resulting_leaves<'a>(
-    staged: &'a StagedCommit,
-    current: &'a dyn GroupView,
-    committer: Option<u32>,
-) -> Vec<ResultingLeaf<'a>> {
-    let mut leaves: BTreeMap<u32, ResultingLeaf<'a>> = current
-        .leaves()
-        .into_iter()
-        .map(|(index, leaf)| {
-            (
-                index,
-                ResultingLeaf {
-                    leaf,
-                    index: Some(index),
-                    replaces: None,
-                    changed: false,
-                },
-            )
-        })
-        .collect();
-    let mut added = Vec::new();
-    // RFC 9420 §12.2: an external Commit's Remove removes an old version
-    // of the joiner, and its UpdatePath leaf replaces that leaf.
-    // `committer` is None for an external Commit, so remember the removed
-    // leaf here for the path leaf below.
-    let mut external_removed = None;
-    for queued in staged.queued_proposals() {
-        let sender = match queued.sender() {
-            openmls::prelude::Sender::Member(index) => Some(index.u32()),
-            _ => None,
-        };
-        match queued.proposal() {
-            Proposal::Remove(remove) => {
-                leaves.remove(&remove.removed().u32());
-                if committer.is_none() {
-                    external_removed.get_or_insert(remove.removed().u32());
-                }
-            }
-            Proposal::SelfRemove => {
-                if let Some(index) = sender {
-                    leaves.remove(&index);
-                }
-            }
-            Proposal::Update(update) => {
-                if let Some(index) = sender
-                    && let Some(slot) = leaves.get_mut(&index)
-                {
-                    slot.replaces = Some(slot.leaf);
-                    slot.leaf = update.leaf_node();
-                    slot.changed = true;
-                }
-            }
-            Proposal::Add(add) => added.push(ResultingLeaf {
-                leaf: add.key_package().leaf_node(),
-                index: None,
-                replaces: None,
-                changed: true,
-            }),
-            _ => {}
-        }
-    }
-    if let Some(path_leaf) = staged.update_path_leaf_node() {
-        match committer.and_then(|index| leaves.get_mut(&index)) {
-            Some(slot) => {
-                slot.replaces.get_or_insert(slot.leaf);
-                slot.leaf = path_leaf;
-                slot.changed = true;
-            }
-            None => added.push(ResultingLeaf {
-                leaf: path_leaf,
-                index: None,
-                replaces: external_removed.and_then(|index| current.leaf(index)),
-                changed: true,
-            }),
-        }
-    }
-    leaves.into_values().chain(added).collect()
 }
 
 /// What a Commit must change to satisfy the rules: the record to set, if
@@ -482,21 +397,19 @@ fn as_rule_leaves<'a>(
 pub(crate) fn check_staged(
     code_points: CodePoints,
     cache: &LogCache,
-    staged: &StagedCommit,
-    current: &dyn GroupView,
-    committer: Option<u32>,
+    staged: &StagedView<'_>,
+    current: &dyn AppData,
 ) -> Result<(), DidWebvhError> {
-    let leaves = resulting_leaves(staged, current, committer);
-    let logs = did_leaves(code_points, cache, &leaves)?;
+    let logs = did_leaves(code_points, cache, &staged.leaves)?;
     let previous = heads(code_points, current)?;
-    let resulting = check_group_context(code_points, staged.group_context().extensions())?;
+    let resulting = check_group_context(code_points, staged.context)?;
     if previous.is_some() && resulting.is_none() {
         return Err(DidWebvhError::HeadsRemoved);
     }
     rules::check_commit(
         &previous.unwrap_or_default(),
         &resulting.unwrap_or_default(),
-        &as_rule_leaves(&leaves, &logs),
+        &as_rule_leaves(&staged.leaves, &logs),
     )
     .map_err(DidWebvhError::Rule)
 }
@@ -519,7 +432,7 @@ pub(crate) fn check_staged(
 /// one.
 pub(crate) fn required_removes(
     code_points: CodePoints,
-    staged: &StagedCommit,
+    staged: &StagedView<'_>,
     current: &dyn GroupView,
     committer: u32,
 ) -> Vec<u32> {
@@ -528,9 +441,13 @@ pub(crate) fn required_removes(
         .and_then(|leaf| scid_of(code_points, leaf))
         .into_iter()
         .collect();
-    for queued in staged.queued_proposals() {
-        if let Proposal::Update(update) = queued.proposal()
-            && let Some(scid) = scid_of(code_points, update.leaf_node())
+    // A leaf the Commit changes that was already in the tree is an
+    // Update, except the committer's own, which is its UpdatePath leaf:
+    // RFC 9420 §12.1.2 forbids a committer an Update of itself.
+    for leaf in &staged.leaves {
+        if leaf.changed
+            && leaf.index.is_some_and(|index| index != committer)
+            && let Some(scid) = scid_of(code_points, leaf.leaf)
             && !vouching.contains(&scid)
         {
             vouching.push(scid);
@@ -539,23 +456,18 @@ pub(crate) fn required_removes(
     if vouching.is_empty() {
         return Vec::new();
     }
-    if !changes_record(
-        code_points,
-        staged.queued_proposals().map(QueuedProposal::proposal),
-    ) {
+    if !changes_record(code_points, &staged.app_data) {
         return Vec::new();
     }
-    let Ok(Some(record)) = heads(code_points, staged.group_context().extensions()) else {
+    let Ok(Some(record)) = heads(code_points, staged.context) else {
         return Vec::new();
     };
     staged
-        .queued_proposals()
-        .filter_map(|queued| match queued.proposal() {
-            Proposal::Remove(remove) => Some(remove.removed()),
-            _ => None,
-        })
+        .removes
+        .iter()
+        .copied()
         .filter(|&removed| {
-            current.leaf(removed.u32()).is_some_and(|leaf| {
+            current.leaf(removed).is_some_and(|leaf| {
                 scid_of(code_points, leaf).is_some_and(|scid| {
                     vouching.contains(&scid)
                         && record
@@ -564,7 +476,6 @@ pub(crate) fn required_removes(
                 })
             })
         })
-        .map(|removed| removed.u32())
         .collect()
 }
 
@@ -576,24 +487,27 @@ pub(crate) fn supports_app_data_update(leaf: &dyn LeafView) -> bool {
     leaf.supports_proposal_type(0x0008)
 }
 
-/// Whether `proposals` hold an AppDataUpdate of the record component.
-fn changes_record<'a>(
-    code_points: CodePoints,
-    mut proposals: impl Iterator<Item = &'a Proposal>,
-) -> bool {
-    proposals.any(|proposal| {
-        matches!(proposal, Proposal::AppDataUpdate(update)
-            if update.component_id() == code_points.heads_component())
-    })
+/// Whether `app_data` holds an AppDataUpdate of the record component.
+fn changes_record(code_points: CodePoints, app_data: &[(ComponentId, AppDataOp)]) -> bool {
+    app_data
+        .iter()
+        .any(|(component_id, _)| *component_id == code_points.heads_component())
 }
 
 /// Whether the stored proposals of a group, which a Commit built now
 /// covers, hold an AppDataUpdate of the record component.
+///
+/// Reads the library's own proposals: a stored proposal reaches mimid as
+/// a `CachedProposal`, which carries no AppDataUpdate, so this is one of
+/// the seams stage 2b of bead mimid-xhtb.2 leaves standing.
 pub(crate) fn stored_proposals_change_record<'a>(
     code_points: CodePoints,
     stored: impl Iterator<Item = &'a QueuedProposal>,
 ) -> bool {
-    changes_record(code_points, stored.map(QueuedProposal::proposal))
+    stored.map(QueuedProposal::proposal).any(|proposal| {
+        matches!(proposal, Proposal::AppDataUpdate(update)
+            if update.component_id() == code_points.heads_component())
+    })
 }
 
 /// The members of `current` whose leaves lack AppDataUpdate
@@ -631,33 +545,27 @@ pub(crate) fn members_without_app_data_update(current: &dyn GroupView, committer
 /// mimid-1wgh.4.81.37).
 pub(crate) fn removes_without_app_data_update(
     code_points: CodePoints,
-    staged: &StagedCommit,
+    staged: &StagedView<'_>,
     current: &dyn GroupView,
 ) -> Vec<u32> {
-    if !changes_record(
-        code_points,
-        staged.queued_proposals().map(QueuedProposal::proposal),
-    ) {
+    if !changes_record(code_points, &staged.app_data) {
         return Vec::new();
     }
     let previous = heads(code_points, current);
-    let resulting = heads(code_points, staged.group_context().extensions());
+    let resulting = heads(code_points, staged.context);
     match (previous, resulting) {
         (Ok(previous), Ok(resulting)) if previous != resulting => {}
         _ => return Vec::new(),
     }
     staged
-        .queued_proposals()
-        .filter_map(|queued| match queued.proposal() {
-            Proposal::Remove(remove) => Some(remove.removed()),
-            _ => None,
-        })
+        .removes
+        .iter()
+        .copied()
         .filter(|&removed| {
             current
-                .leaf(removed.u32())
+                .leaf(removed)
                 .is_some_and(|leaf| !supports_app_data_update(leaf))
         })
-        .map(|removed| removed.u32())
         .collect()
 }
 
@@ -666,15 +574,15 @@ pub(crate) fn removes_without_app_data_update(
 pub(crate) fn plan(
     code_points: CodePoints,
     cache: &LogCache,
-    staged: &StagedCommit,
-    current: &dyn GroupView,
+    staged: &StagedView<'_>,
+    current: &dyn AppData,
     committer: u32,
 ) -> Result<Plan, DidWebvhError> {
-    let leaves = resulting_leaves(staged, current, Some(committer));
-    let logs = did_leaves(code_points, cache, &leaves)?;
+    let leaves = &staged.leaves;
+    let logs = did_leaves(code_points, cache, leaves)?;
     let previous = heads(code_points, current)?.unwrap_or_default();
-    let resulting = heads(code_points, staged.group_context().extensions())?;
-    let rule_leaves = as_rule_leaves(&leaves, &logs);
+    let resulting = heads(code_points, staged.context)?;
+    let rule_leaves = as_rule_leaves(leaves, &logs);
     let expected = rules::expected_heads(&previous, &rule_leaves).map_err(DidWebvhError::Rule)?;
     let mut removes = Vec::new();
     for position in rules::unauthorized_leaves(&expected, &rule_leaves) {
@@ -776,9 +684,10 @@ pub(crate) fn check_proposal(
             cache.verify_leaf(code_points, update.leaf_node())?;
         }
         Proposal::GroupContextExtensions(gce) => {
-            if let Some(senders) = gce.extensions().external_senders()
-                && senders.iter().any(|s| {
-                    external_sender_credential_type(s) == Some(code_points.credential_type())
+            if ContextView::external_senders(gce.extensions())
+                .iter()
+                .any(|sender| {
+                    external_sender_credential_type(sender) == Some(code_points.credential_type())
                 })
             {
                 return Err(DidWebvhError::ExternalSender);

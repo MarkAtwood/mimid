@@ -195,7 +195,7 @@ use openmls_traits::{crypto::OpenMlsCrypto, types::Ciphersuite};
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
 use crate::backend::openmls::Provider;
-use crate::backend::{AppData, CredentialView, GroupView, LeafView};
+use crate::backend::{AppData, CredentialView, GroupView, LeafView, StagedView};
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
     APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, LAST_RESORT_KEY_PACKAGE,
@@ -1900,10 +1900,15 @@ impl Member {
                 && let Some(code_points) = code_points
                 && let Some(staged) = self.group.pending_commit()
             {
+                let staged = crate::backend::openmls::staged_view(
+                    staged,
+                    self.group.public_group(),
+                    Some(own_index.u32()),
+                );
                 checked = match didwebvh::plan(
                     code_points,
                     didwebvh::shared(),
-                    staged,
+                    &staged,
                     self.group.public_group(),
                     own_index.u32(),
                 ) {
@@ -1911,9 +1916,8 @@ impl Member {
                         didwebvh::check_staged(
                             code_points,
                             didwebvh::shared(),
-                            staged,
+                            &staged,
                             self.group.public_group(),
-                            Some(own_index.u32()),
                         )
                         .map_err(MemberError::DidWebvh)
                     }
@@ -1960,7 +1964,11 @@ impl Member {
             let removed_without_app_data_update = match (code_points, self.group.pending_commit()) {
                 (Some(code_points), Some(staged)) => didwebvh::removes_without_app_data_update(
                     code_points,
-                    staged,
+                    &crate::backend::openmls::staged_view(
+                        staged,
+                        self.group.public_group(),
+                        Some(own_index.u32()),
+                    ),
                     self.group.public_group(),
                 ),
                 _ => Vec::new(),
@@ -2719,21 +2727,26 @@ impl Member {
                     member_leaf(&sender),
                     code_points,
                 )?;
+                let view = crate::backend::openmls::staged_view(
+                    &staged,
+                    self.group.public_group(),
+                    member_leaf(&sender),
+                );
                 // draft-atwood-mls-didwebvh-credential-01 §Group Consistency
                 // Rules, once per Commit, against the epoch it leads to.
                 if let Some(code_points) = code_points {
                     didwebvh::check_staged(
                         code_points,
                         didwebvh::shared(),
-                        &staged,
+                        &view,
                         self.group.public_group(),
-                        member_leaf(&sender),
                     )
                     .map_err(MemberError::DidWebvh)?;
                 }
                 let summary = summarize(
                     sender,
                     &staged,
+                    &view,
                     self.group.public_group(),
                     staged.self_removed(),
                     code_points,
@@ -2749,9 +2762,15 @@ impl Member {
                     .group
                     .pending_commit()
                     .map(|staged| {
+                        let view = crate::backend::openmls::staged_view(
+                            staged,
+                            self.group.public_group(),
+                            member_leaf(&sender),
+                        );
                         summarize(
                             sender,
                             staged,
+                            &view,
                             self.group.public_group(),
                             staged.self_removed(),
                             code_points,
@@ -3387,12 +3406,13 @@ impl std::fmt::Debug for Member {
 pub(crate) fn summarize(
     committer: Sender,
     staged: &StagedCommit,
+    view: &StagedView<'_>,
     current: &dyn GroupView,
     self_removed: bool,
     code_points: Option<mls_didwebvh::CodePoints>,
 ) -> CommitSummary {
     let removed_without_app_data_update = code_points
-        .map(|code_points| didwebvh::removes_without_app_data_update(code_points, staged, current))
+        .map(|code_points| didwebvh::removes_without_app_data_update(code_points, view, current))
         .unwrap_or_default();
     let added = staged
         .add_proposals()
@@ -3403,10 +3423,7 @@ pub(crate) fn summarize(
             )
         })
         .collect();
-    let removed = staged
-        .remove_proposals()
-        .map(|remove| remove.remove_proposal().removed().u32())
-        .collect();
+    let removed = view.removes.clone();
     let committer_leaf = match committer {
         Sender::Member(leaf) => current.leaf(leaf),
         Sender::NewMemberCommit => staged
@@ -3415,12 +3432,12 @@ pub(crate) fn summarize(
         Sender::External(_) | Sender::NewMemberProposal => None,
     };
     let committer_identity = committer_leaf.map(|leaf| member_identity(code_points, leaf));
-    let mut components: Vec<ComponentId> = staged
-        .app_data_update_proposals()
-        .map(|queued| queued.app_data_update_proposal().component_id())
+    // Already ascending and one entry per component.
+    let components: Vec<ComponentId> = view
+        .app_data
+        .iter()
+        .map(|(component_id, _)| *component_id)
         .collect();
-    components.sort_unstable();
-    components.dedup();
     CommitSummary {
         committer,
         committer_identity,

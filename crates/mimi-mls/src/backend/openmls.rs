@@ -24,9 +24,9 @@ use openmls_traits::types::Ciphersuite;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use super::{
-    AppData, AppDataOp, CachedProposal, Committed, CredentialView, GroupSpec, GroupView, LeafSpec,
-    LeafView, Mls, MlsMember, MlsState, ProcessedContent, ProposalSpec, Resolved, ResultingLeaf,
-    Session,
+    AppData, AppDataOp, CachedProposal, Committed, ContextView, CredentialView, GroupSpec,
+    GroupView, LeafSpec, LeafView, Mls, MlsMember, MlsState, ProcessedContent, ProposalSpec,
+    Resolved, ResultingLeaf, Session, StagedView,
 };
 use crate::{
     ComponentId, Connection, Error,
@@ -280,6 +280,38 @@ impl AppData for ::openmls::prelude::PublicGroup {
     }
 }
 
+impl ContextView for Extensions<::openmls::prelude::GroupContext> {
+    fn external_senders(&self) -> Vec<Vec<u8>> {
+        self.external_senders().map_or_else(Vec::new, |senders| {
+            senders
+                .iter()
+                .filter_map(|sender| sender.tls_serialize_detached().ok())
+                .collect()
+        })
+    }
+
+    fn group_extension(&self, extension_type: u16) -> Option<&[u8]> {
+        self.iter().find_map(|extension| match extension {
+            Extension::Unknown(id, body) if *id == extension_type => Some(body.0.as_slice()),
+            _ => None,
+        })
+    }
+}
+
+impl ContextView for ::openmls::prelude::PublicGroup {
+    fn external_senders(&self) -> Vec<Vec<u8>> {
+        // Not `.external_senders()`: that is the library's own inherent
+        // method on the extensions, which hands back its private type.
+        ContextView::external_senders(self.group_context().extensions())
+    }
+
+    fn group_extension(&self, extension_type: u16) -> Option<&[u8]> {
+        self.group_context()
+            .extensions()
+            .group_extension(extension_type)
+    }
+}
+
 impl GroupView for ::openmls::prelude::PublicGroup {
     fn leaf(&self, index: u32) -> Option<&dyn LeafView> {
         self.leaf(LeafNodeIndex::new(index))
@@ -293,16 +325,6 @@ impl GroupView for ::openmls::prelude::PublicGroup {
                     .map(|leaf| (member.index.u32(), leaf as &dyn LeafView))
             })
             .collect()
-    }
-
-    fn group_extension(&self, extension_type: u16) -> Option<&[u8]> {
-        self.group_context()
-            .extensions()
-            .iter()
-            .find_map(|extension| match extension {
-                Extension::Unknown(id, body) if *id == extension_type => Some(body.0.as_slice()),
-                _ => None,
-            })
     }
 }
 
@@ -583,9 +605,14 @@ mod tests {
         // it would move to are already readable.
         assert!(member.has_pending_commit());
         assert_eq!(member.epoch(), 0);
-        let pending = member.pending_leaves();
-        assert_eq!(pending.len(), 2, "alice's leaf and the one bob is added at");
+        let pending = member.pending_view().expect("a Commit is pending");
+        assert_eq!(
+            pending.leaves.len(),
+            2,
+            "alice's leaf and the one bob is added at"
+        );
         let added: Vec<&[u8]> = pending
+            .leaves
             .iter()
             .filter(|leaf| leaf.index.is_none())
             .map(|leaf| leaf.leaf.credential_content())
@@ -593,9 +620,14 @@ mod tests {
         assert_eq!(added, vec![b"bob".as_slice()], "the added leaf is bob's");
         assert!(
             pending
+                .leaves
                 .iter()
                 .all(|leaf| leaf.index.is_some() || leaf.changed),
             "an added leaf is a changed leaf"
+        );
+        assert!(
+            pending.removes.is_empty() && pending.app_data.is_empty(),
+            "the Commit only adds"
         );
 
         member
@@ -642,7 +674,7 @@ mod tests {
         assert!(!member.has_pending_commit());
         assert_eq!(member.epoch(), 0);
         assert_eq!(member.group().leaves().len(), 1, "bob was never added");
-        assert!(member.pending_leaves().is_empty());
+        assert!(member.pending_view().is_none());
     }
 
     /// The padding a group pads its PrivateMessages to is the caller's
@@ -971,13 +1003,6 @@ impl MlsMember for OpenMlsMember {
         sender_of(processed.sender())
     }
 
-    fn staged_removes(&self, staged: &Self::Staged) -> Vec<u32> {
-        staged
-            .remove_proposals()
-            .map(|remove| remove.remove_proposal().removed().u32())
-            .collect()
-    }
-
     fn send(
         &mut self,
         session: Session<'_, Self::State, Self::Signer>,
@@ -1238,12 +1263,11 @@ impl MlsMember for OpenMlsMember {
             .map_err(|e| MemberError::Encode(e.into()))
     }
 
-    fn pending_leaves(&self) -> Vec<ResultingLeaf<'_>> {
+    fn pending_view(&self) -> Option<StagedView<'_>> {
         let own = self.group.own_leaf_index().u32();
         self.group
             .pending_commit()
-            .map(|staged| resulting_leaves(staged, self.group.public_group(), Some(own)))
-            .unwrap_or_default()
+            .map(|staged| staged_view(staged, self.group.public_group(), Some(own)))
     }
 
     fn cached_proposals(&self) -> Vec<CachedProposal<'_>> {
@@ -1363,22 +1387,12 @@ impl MlsMember for OpenMlsMember {
         }
     }
 
-    fn staged_leaves<'a>(
+    fn staged_view<'a>(
         &'a self,
         staged: &'a Self::Staged,
         committer: Option<u32>,
-    ) -> Vec<ResultingLeaf<'a>> {
-        resulting_leaves(staged, self.group.public_group(), committer)
-    }
-
-    fn staged_app_data(&self, staged: &Self::Staged) -> Vec<(ComponentId, AppDataOp)> {
-        // Collected first: the library yields each queued proposal by
-        // value and the proposal borrows from it.
-        let proposals: Vec<_> = staged
-            .app_data_update_proposals()
-            .map(|queued| queued.app_data_update_proposal().clone())
-            .collect();
-        app_data_ops(proposals.iter())
+    ) -> StagedView<'a> {
+        staged_view(staged, self.group.public_group(), committer)
     }
 
     fn merge_staged(
@@ -1444,6 +1458,35 @@ fn proposal_ref(
 ) -> Result<::openmls::ciphersuite::hash_ref::ProposalRef, MemberError> {
     ::openmls::ciphersuite::hash_ref::ProposalRef::tls_deserialize_exact(reference.as_bytes())
         .map_err(|e| MemberError::Decode(e.into()))
+}
+
+/// What `staged` does, read against `current`, the group before it.
+///
+/// Also a free function, and not only [`MlsMember::staged_view`],
+/// because `member.rs` and `observer.rs` still hold the library's own
+/// `StagedCommit` and `PublicGroup`; both call sites become the trait
+/// method when they hold an [`OpenMlsMember`] instead, and this goes
+/// back to being private (bead mimid-xhtb.2, stage 2b).
+pub(crate) fn staged_view<'a>(
+    staged: &'a ::openmls::group::StagedCommit,
+    current: &'a ::openmls::group::PublicGroup,
+    committer: Option<u32>,
+) -> StagedView<'a> {
+    // Collected first: the library yields each queued proposal by value
+    // and the proposal borrows from it.
+    let app_data: Vec<_> = staged
+        .app_data_update_proposals()
+        .map(|queued| queued.app_data_update_proposal().clone())
+        .collect();
+    StagedView {
+        leaves: resulting_leaves(staged, current, committer),
+        removes: staged
+            .remove_proposals()
+            .map(|remove| remove.remove_proposal().removed().u32())
+            .collect(),
+        app_data: app_data_ops(app_data.iter()),
+        context: staged.group_context().extensions(),
+    }
 }
 
 /// The leaves of the epoch `staged` leads to, from `current` (the group

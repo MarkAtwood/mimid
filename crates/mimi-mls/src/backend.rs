@@ -240,9 +240,9 @@ pub trait LeafView: AppData + CredentialView {
 
 /// A leaf of the epoch a Commit leads to, with what it replaces.
 ///
-/// This is what [`MlsMember::staged_leaves`] returns, and it is the
-/// hinge of the whole interface: one call gives mimid the whole tree a
-/// Commit would produce, so the backend is the only code that walks a
+/// These are the `leaves` of a [`StagedView`], and they are the hinge of
+/// the whole interface: one call gives mimid the whole tree a Commit
+/// would produce, so the backend is the only code that walks a
 /// StagedCommit and a PublicGroup, and `didwebvh.rs` and the leaf checks
 /// above it read nothing but [`LeafView`].
 pub struct ResultingLeaf<'a> {
@@ -259,6 +259,33 @@ pub struct ResultingLeaf<'a> {
     pub changed: bool,
 }
 
+/// What mimid's rules read out of a Commit that is staged but not yet
+/// merged.
+///
+/// One value rather than a method each, because every caller wants
+/// several of these at once and the library computes them from one walk
+/// of the Commit: the did:webvh rules want the leaves, the record the
+/// Commit sets and the leaves it removes together, and the leaf policy
+/// of mls-extensions-11 §5 wants the leaves and the context.
+///
+/// It describes the Commit alone. A rule that compares the Commit with
+/// the group before it — and most do — also takes that group's
+/// [`GroupView`], because a leaf the Commit removes is no longer here.
+pub struct StagedView<'a> {
+    /// The leaves of the epoch the Commit leads to, with what each
+    /// replaces.
+    pub leaves: Vec<ResultingLeaf<'a>>,
+    /// The leaf indices the Commit's Remove proposals take out, as they
+    /// were before it. A SelfRemove is not one of these.
+    pub removes: Vec<u32>,
+    /// The AppDataUpdates the Commit carries, by component, in ascending
+    /// component order (mls-extensions-11 §4.7). mimid applies them: the
+    /// library reports them and changes nothing.
+    pub app_data: Vec<(ComponentId, AppDataOp)>,
+    /// The GroupContext the Commit leads to.
+    pub context: &'a dyn ContextView,
+}
+
 /// What the caller holds open while a backend works.
 ///
 /// Every operation that reads or writes the library's state takes one of
@@ -269,6 +296,35 @@ pub struct ResultingLeaf<'a> {
 ///
 /// It is a borrowed bundle and never stored, so a backend cannot keep a
 /// connection past the call that was given one.
+/// A GroupContext, as mimid's policy checks read it.
+///
+/// A group's own context, the context a staged Commit leads to and the
+/// context of a GroupInfo a joiner is checking all answer this, and only
+/// one of the three has a tree: that is why it is not part of
+/// [`GroupView`], which adds the tree to it.
+///
+/// The [`AppData`] it carries is the GroupContext's
+/// `app_data_dictionary` (mls-extensions-11 §4.6), not any leaf's.
+pub trait ContextView: AppData {
+    /// The `external_senders` extension's entries (RFC 9420 §12.1.8.1),
+    /// each TLS-encoded as an `ExternalSender`; empty when the context
+    /// carries no such extension.
+    ///
+    /// Encoded rather than taken apart because MLS libraries keep an
+    /// `ExternalSender`'s credential and signature key private — OpenMLS
+    /// does — so the bytes are the whole of what a backend can hand
+    /// over, and mimid reads the credential type out of them
+    /// (`didwebvh::external_sender_credential_type`). An entry the
+    /// library cannot encode is left out, which is what an entry mimid
+    /// cannot parse already came to.
+    fn external_senders(&self) -> Vec<Vec<u8>>;
+
+    /// The body of the GroupContext extension `extension_type`, as
+    /// received, for an extension mimid encodes itself
+    /// ([`GroupSpec::extensions`]); `None` when the context has none.
+    fn group_extension(&self, extension_type: u16) -> Option<&[u8]>;
+}
+
 /// A group's tree and GroupContext, as mimid's policy checks read them.
 ///
 /// Everything mimid checks about a group it reaches through here: the
@@ -283,10 +339,7 @@ pub struct ResultingLeaf<'a> {
 /// being in it ([`crate::observer::Observer`]), and the tree a joiner
 /// checks before it is a member. A check written against this runs over
 /// all three.
-///
-/// The [`AppData`] it carries is the **GroupContext's**
-/// `app_data_dictionary` (mls-extensions-11 §4.6), not any leaf's.
-pub trait GroupView: AppData {
+pub trait GroupView: ContextView {
     /// The leaf at `index`, or `None` for a blank or out-of-range one.
     fn leaf(&self, index: u32) -> Option<&dyn LeafView>;
 
@@ -298,11 +351,6 @@ pub trait GroupView: AppData {
     /// members are all this, read differently, and reading them is
     /// mimid's own code.
     fn leaves(&self) -> Vec<(u32, &dyn LeafView)>;
-
-    /// The body of the GroupContext extension `extension_type`, as
-    /// received, for an extension mimid encodes itself
-    /// ([`GroupSpec::extensions`]); `None` when the group has none.
-    fn group_extension(&self, extension_type: u16) -> Option<&[u8]>;
 }
 
 pub struct Session<'a, S, K> {
@@ -459,7 +507,7 @@ pub enum ProcessedContent<S> {
     /// Commit if mimid accepts it.
     Proposal,
     /// A Commit, staged and not applied: mimid checks it through
-    /// [`MlsMember::staged_leaves`] and then merges it with
+    /// [`MlsMember::staged_view`] and then merges it with
     /// [`MlsMember::merge_staged`] or drops it.
     Commit(S),
     /// A PrivateMessage this member sent itself, which it cannot decrypt
@@ -728,10 +776,9 @@ pub trait MlsMember: Sized {
     /// Whether a Commit of this member's own is pending.
     fn has_pending_commit(&self) -> bool;
 
-    /// The leaves of the epoch this member's own pending Commit leads
-    /// to, as [`Self::staged_leaves`] gives them for an incoming one;
-    /// empty when none is pending.
-    fn pending_leaves(&self) -> Vec<ResultingLeaf<'_>>;
+    /// This member's own pending Commit, as [`Self::staged_view`]
+    /// describes an incoming one; `None` when none is pending.
+    fn pending_view(&self) -> Option<StagedView<'_>>;
 
     /// Applies this member's own pending Commit, moving the group to the
     /// next epoch. Does nothing when none is pending.
@@ -842,8 +889,7 @@ pub trait MlsMember: Sized {
     /// What `processed` turned out to be.
     fn content(&self, processed: Self::Processed) -> ProcessedContent<Self::Staged>;
 
-    /// The leaves of the epoch `staged` leads to, with what each
-    /// replaces.
+    /// What `staged` does, read against this member's current tree.
     ///
     /// `committer` is the committer's leaf index, and `None` for an
     /// external Commit, whose one Remove takes out an old leaf of the
@@ -852,21 +898,12 @@ pub trait MlsMember: Sized {
     /// This is the one call that needs the library's object model, and
     /// having it here is why mimid's leaf policy needs none: the backend
     /// walks the staged Commit and the current tree, and mimid reads
-    /// [`LeafView`]s.
-    fn staged_leaves<'a>(
+    /// [`LeafView`]s and a [`ContextView`].
+    fn staged_view<'a>(
         &'a self,
         staged: &'a Self::Staged,
         committer: Option<u32>,
-    ) -> Vec<ResultingLeaf<'a>>;
-
-    /// The AppDataUpdates `staged` carries, by component, in ascending
-    /// component order (mls-extensions-11 §4.7). mimid applies them: the
-    /// library reports them and changes nothing.
-    fn staged_app_data(&self, staged: &Self::Staged) -> Vec<(ComponentId, AppDataOp)>;
-
-    /// The leaf indices `staged` removes, as they were before the
-    /// Commit.
-    fn staged_removes(&self, staged: &Self::Staged) -> Vec<u32>;
+    ) -> StagedView<'a>;
 
     /// Applies `staged`, moving the group to the next epoch.
     ///
