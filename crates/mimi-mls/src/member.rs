@@ -195,7 +195,7 @@ use openmls_traits::{crypto::OpenMlsCrypto, types::Ciphersuite};
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
 use crate::backend::openmls::Provider;
-use crate::backend::{AppData, CredentialView, LeafView};
+use crate::backend::{AppData, CredentialView, GroupView, LeafView};
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
     APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, LAST_RESORT_KEY_PACKAGE,
@@ -1890,7 +1890,7 @@ impl Member {
             // those of stored proposals, and the GroupContext it leads to.
             let mut checked = match self.group.pending_commit() {
                 Some(staged) => {
-                    check_staged_leaves(staged, self.group.public_group(), Some(own_index))
+                    check_staged_leaves(staged, self.group.public_group(), Some(own_index.u32()))
                         .map_err(MemberError::from)
                 }
                 None => Err(MemberError::Commit("OpenMLS left no Commit pending".into())),
@@ -1905,7 +1905,7 @@ impl Member {
                     didwebvh::shared(),
                     staged,
                     self.group.public_group(),
-                    own_index,
+                    own_index.u32(),
                 ) {
                     Ok(plan) if plan.heads.is_none() && plan.removes.is_empty() => {
                         didwebvh::check_staged(
@@ -1913,7 +1913,7 @@ impl Member {
                             didwebvh::shared(),
                             staged,
                             self.group.public_group(),
-                            Some(own_index),
+                            Some(own_index.u32()),
                         )
                         .map_err(MemberError::DidWebvh)
                     }
@@ -1939,8 +1939,8 @@ impl Member {
                         return Err(MemberError::Commit("no Commit plan".into()));
                     };
                     for index in plan.removes {
-                        if !removes.contains(&index.u32()) {
-                            removes.push(index.u32());
+                        if !removes.contains(&index) {
+                            removes.push(index);
                         }
                     }
                     if let Some(heads) = &plan.heads {
@@ -1982,10 +1982,11 @@ impl Member {
     /// mimid-1wgh.4.81.37).
     fn remove_members_without_app_data_update(&self, removes: &mut Vec<u32>) {
         let own_index = self.group.own_leaf_index();
-        for index in didwebvh::members_without_app_data_update(self.group.public_group(), own_index)
+        for index in
+            didwebvh::members_without_app_data_update(self.group.public_group(), own_index.u32())
         {
-            if !removes.contains(&index.u32()) {
-                removes.push(index.u32());
+            if !removes.contains(&index) {
+                removes.push(index);
             }
         }
     }
@@ -2314,7 +2315,7 @@ impl Member {
                 let sender = convert_sender(queued.sender()).map_err(MemberError::from)?;
                 let removes = match queued.proposal() {
                     Proposal::Remove(remove) => Some(remove.removed().u32()),
-                    Proposal::SelfRemove => member_leaf(&sender).map(|leaf| leaf.u32()),
+                    Proposal::SelfRemove => member_leaf(&sender),
                     _ => None,
                 };
                 Ok(PendingProposal { sender, removes })
@@ -3338,7 +3339,7 @@ fn inspect_tree(
         .map(|member| member.index);
     // The resync's old leaf leaves the group in the Commit, so only the
     // leaves that stay are judged.
-    check_tree(&group, required, resync)?;
+    check_tree(&group, required, resync.map(|index| index.u32()))?;
     // draft-atwood-mls-didwebvh-credential-01 §Rules: the GroupInfo's tree
     // and GroupContext are checked as a Welcome's are; then the tree after
     // the external Commit, which cannot change the record, must satisfy the
@@ -3386,7 +3387,7 @@ impl std::fmt::Debug for Member {
 pub(crate) fn summarize(
     committer: Sender,
     staged: &StagedCommit,
-    current: &PublicGroup,
+    current: &dyn GroupView,
     self_removed: bool,
     code_points: Option<mls_didwebvh::CodePoints>,
 ) -> CommitSummary {
@@ -3407,8 +3408,10 @@ pub(crate) fn summarize(
         .map(|remove| remove.remove_proposal().removed().u32())
         .collect();
     let committer_leaf = match committer {
-        Sender::Member(leaf) => current.leaf(LeafNodeIndex::new(leaf)),
-        Sender::NewMemberCommit => staged.update_path_leaf_node(),
+        Sender::Member(leaf) => current.leaf(leaf),
+        Sender::NewMemberCommit => staged
+            .update_path_leaf_node()
+            .map(|leaf| leaf as &dyn LeafView),
         Sender::External(_) | Sender::NewMemberProposal => None,
     };
     let committer_identity = committer_leaf.map(|leaf| member_identity(code_points, leaf));
@@ -3523,8 +3526,8 @@ pub(crate) fn decode_components_list(
 /// closed (INTERPRETATION, decision mimid-1wgh.4.49: -11 is silent).
 pub(crate) fn check_staged_leaves(
     staged: &StagedCommit,
-    current: &PublicGroup,
-    committer: Option<LeafNodeIndex>,
+    current: &dyn GroupView,
+    committer: Option<u32>,
 ) -> Result<(), SharedError> {
     check_staged_leaves_with_code_points(staged, current, committer, None)
 }
@@ -3533,8 +3536,8 @@ pub(crate) fn check_staged_leaves(
 /// enforces, for the external Commit's Remove check.
 pub(crate) fn check_staged_leaves_with_code_points(
     staged: &StagedCommit,
-    current: &PublicGroup,
-    committer: Option<LeafNodeIndex>,
+    current: &dyn GroupView,
+    committer: Option<u32>,
     code_points: Option<mls_didwebvh::CodePoints>,
 ) -> Result<(), SharedError> {
     // RFC 9420 §12.2: an external Commit's Remove, and the
@@ -3547,7 +3550,7 @@ pub(crate) fn check_staged_leaves_with_code_points(
     // the UpdatePath against the GroupContext before the Commit
     // (mls-extensions-11 §5; decisions mimid-krmn.7,
     // mimid-krmn.9).
-    let before = required_lists(current.group_context().extensions())?;
+    let before = required_lists(current)?;
     for add in staged.add_proposals() {
         let leaf = add.add_proposal().key_package().leaf_node();
         check_credential(leaf)?;
@@ -3557,7 +3560,7 @@ pub(crate) fn check_staged_leaves_with_code_points(
         let leaf = update.update_proposal().leaf_node();
         check_credential(leaf)?;
         if let openmls::prelude::Sender::Member(index) = update.sender()
-            && let Some(old) = current.leaf(*index)
+            && let Some(old) = current.leaf(index.u32())
         {
             check_credential_successor(old, leaf)?;
         }
@@ -3589,11 +3592,11 @@ pub(crate) fn check_staged_leaves_with_code_points(
     for queued in staged.queued_proposals() {
         match queued.proposal() {
             Proposal::Remove(remove) => {
-                replaced.insert(remove.removed());
+                replaced.insert(remove.removed().u32());
             }
             Proposal::Update(_) | Proposal::SelfRemove => {
                 if let openmls::prelude::Sender::Member(index) = queued.sender() {
-                    replaced.insert(*index);
+                    replaced.insert(index.u32());
                 }
             }
             _ => {}
@@ -3602,13 +3605,11 @@ pub(crate) fn check_staged_leaves_with_code_points(
     if staged.update_path_leaf_node().is_some() {
         replaced.extend(committer);
     }
-    for member in current.members() {
-        if replaced.contains(&member.index) {
+    for (index, leaf) in current.leaves() {
+        if replaced.contains(&index) {
             continue;
         }
-        if let Some(leaf) = current.leaf(member.index) {
-            check_leaf(leaf, &required)?;
-        }
+        check_leaf(leaf, &required)?;
     }
     Ok(())
 }
@@ -3654,13 +3655,8 @@ impl RequiredLists {
 /// `app_components` list does not name (mls-extensions-11 §5; decision mimid-krmn.6). Every caller judges a GroupContext
 /// through here: group creation, the epoch a Commit leads to, and the
 /// GroupContext a joiner receives.
-pub(crate) fn required_lists(
-    extensions: &Extensions<GroupContext>,
-) -> Result<RequiredLists, SharedError> {
-    let dictionary = extensions
-        .app_data_dictionary()
-        .map(AppDataDictionaryExtension::dictionary);
-    let required = |component_id| match dictionary.and_then(|d| d.get(&component_id)) {
+pub(crate) fn required_lists(group: &dyn AppData) -> Result<RequiredLists, SharedError> {
+    let required = |component_id| match group.app_data(component_id) {
         Some(data) => decode_components_list(component_id, data),
         None => Ok(Vec::new()),
     };
@@ -3668,9 +3664,9 @@ pub(crate) fn required_lists(
         safe_aad: required(SAFE_AAD)?,
         app_components: required(APP_COMPONENTS)?,
     };
-    let unlisted = dictionary
+    let unlisted = group
+        .app_data_ids()
         .into_iter()
-        .flat_map(|dictionary| dictionary.entries().map(ComponentData::id))
         .find(|id| ![APP_COMPONENTS, SAFE_AAD].contains(id) && !lists.app_components.contains(id));
     match unlisted {
         Some(component_id) => Err(SharedError::ComponentNotListed(component_id)),
@@ -3683,18 +3679,16 @@ pub(crate) fn required_lists(
 /// in a group that misses a required component is invalid; decision
 /// mimid-krmn.7).
 pub(crate) fn check_tree(
-    group: &PublicGroup,
+    group: &dyn GroupView,
     required: &RequiredLists,
-    skip: Option<LeafNodeIndex>,
+    skip: Option<u32>,
 ) -> Result<(), SharedError> {
-    for member in group.members() {
-        if Some(member.index) == skip {
+    for (index, leaf) in group.leaves() {
+        if Some(index) == skip {
             continue;
         }
-        if let Some(leaf) = group.leaf(member.index) {
-            check_credential(leaf)?;
-            check_leaf(leaf, required)?;
-        }
+        check_credential(leaf)?;
+        check_leaf(leaf, required)?;
     }
     Ok(())
 }
@@ -3705,7 +3699,7 @@ pub(crate) fn check_tree(
 /// mimid-krmn.7, mimid-krmn.9). Other proposals carry no LeafNode.
 pub(crate) fn check_proposal_leaf(
     proposal: &QueuedProposal,
-    current: &PublicGroup,
+    current: &dyn GroupView,
 ) -> Result<(), SharedError> {
     let leaf = match proposal.proposal() {
         Proposal::Add(add) => add.key_package().leaf_node(),
@@ -3715,11 +3709,11 @@ pub(crate) fn check_proposal_leaf(
     check_credential(leaf)?;
     if let Proposal::Update(_) = proposal.proposal()
         && let openmls::prelude::Sender::Member(index) = proposal.sender()
-        && let Some(old) = current.leaf(*index)
+        && let Some(old) = current.leaf(index.u32())
     {
         check_credential_successor(old, leaf)?;
     }
-    let required = required_lists(current.group_context().extensions())?;
+    let required = required_lists(current)?;
     check_leaf(leaf, &required)
 }
 
@@ -3891,9 +3885,9 @@ pub(crate) fn resolve_app_data_updates<E: Into<ErrorSource>>(
 }
 
 /// The leaf of a member sender, or `None` for any other sender.
-pub(crate) fn member_leaf(sender: &Sender) -> Option<LeafNodeIndex> {
+pub(crate) fn member_leaf(sender: &Sender) -> Option<u32> {
     match sender {
-        Sender::Member(index) => Some(LeafNodeIndex::new(*index)),
+        Sender::Member(index) => Some(*index),
         _ => None,
     }
 }
@@ -4012,7 +4006,7 @@ pub(crate) fn check_credential(leaf: &dyn LeafView) -> Result<(), SharedError> {
 /// RFC's rule where an application must (RFC 9420 §12.2).
 pub(crate) fn check_external_commit(
     staged: &StagedCommit,
-    current: &PublicGroup,
+    current: &dyn GroupView,
     code_points: Option<mls_didwebvh::CodePoints>,
 ) -> Result<(), SharedError> {
     // RFC 9420 §12.4.3.2: an external Commit has a path.
@@ -4029,7 +4023,7 @@ pub(crate) fn check_external_commit(
         ));
     }
     let removed = remove.remove_proposal().removed();
-    let Some(old) = current.leaf(removed) else {
+    let Some(old) = current.leaf(removed.u32()) else {
         return Err(SharedError::InvalidExternalCommit(
             "the Remove names a blank leaf",
         ));
@@ -4048,8 +4042,8 @@ pub(crate) fn check_external_commit(
 /// the same SCID.
 fn is_joiners_old_leaf(
     code_points: Option<mls_didwebvh::CodePoints>,
-    path: &LeafNode,
-    removed: &LeafNode,
+    path: &dyn LeafView,
+    removed: &dyn LeafView,
 ) -> bool {
     let path_identity = member_identity(code_points, path);
     let removed_identity = member_identity(code_points, removed);

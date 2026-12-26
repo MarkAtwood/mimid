@@ -1060,12 +1060,9 @@ impl Observer {
             .map(|queued| self.proposal_detail(queued))
             .collect::<Result<_, _>>()?;
         let did_webvh_required_removes = match (self.did_webvh, committer) {
-            (Some(code_points), Sender::Member(index)) => crate::didwebvh::required_removes(
-                code_points,
-                staged,
-                &self.group,
-                LeafNodeIndex::new(*index),
-            ),
+            (Some(code_points), Sender::Member(index)) => {
+                crate::didwebvh::required_removes(code_points, staged, &self.group, *index)
+            }
             _ => Vec::new(),
         };
         let did_webvh_removes_without_app_data_update = match (self.did_webvh, committer) {
@@ -1370,7 +1367,7 @@ impl Observer {
                         crate::didwebvh::shared(),
                         old,
                         update.leaf_node(),
-                        *index,
+                        index.u32(),
                     )
                     .map_err(ObserverError::DidWebvh)?;
                 }

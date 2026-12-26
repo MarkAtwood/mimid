@@ -243,21 +243,20 @@ impl AppData for ::openmls::prelude::LeafNode {
     }
 }
 
-/// The library's public group — its tree and GroupContext — is what
-/// mimid's checks read, for a member and an observer alike.
-impl AppData for ::openmls::prelude::PublicGroup {
+/// A GroupContext's `app_data_dictionary` (mls-extensions-11 §4.6).
+///
+/// On the extensions rather than only on [`::openmls::prelude::PublicGroup`]
+/// because mimid reads the same dictionary where there is no group yet:
+/// out of a GroupInfo before joining, out of a StagedCommit's resulting
+/// context, and out of the extensions it has just built for a group it
+/// is creating.
+impl AppData for Extensions<::openmls::prelude::GroupContext> {
     fn app_data(&self, component_id: ComponentId) -> Option<&[u8]> {
-        self.group_context()
-            .extensions()
-            .app_data_dictionary()?
-            .dictionary()
-            .get(&component_id)
+        self.app_data_dictionary()?.dictionary().get(&component_id)
     }
 
     fn app_data_ids(&self) -> Vec<ComponentId> {
-        self.group_context()
-            .extensions()
-            .app_data_dictionary()
+        self.app_data_dictionary()
             .map(|extension| {
                 extension
                     .dictionary()
@@ -266,6 +265,18 @@ impl AppData for ::openmls::prelude::PublicGroup {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+/// The library's public group — its tree and GroupContext — is what
+/// mimid's checks read, for a member and an observer alike.
+impl AppData for ::openmls::prelude::PublicGroup {
+    fn app_data(&self, component_id: ComponentId) -> Option<&[u8]> {
+        self.group_context().extensions().app_data(component_id)
+    }
+
+    fn app_data_ids(&self) -> Vec<ComponentId> {
+        self.group_context().extensions().app_data_ids()
     }
 }
 

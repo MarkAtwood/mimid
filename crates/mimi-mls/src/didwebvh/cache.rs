@@ -104,6 +104,7 @@ use openmls::prelude::{Credential, CredentialType};
 use sha2::{Digest, Sha256};
 
 use super::DidWebvhError;
+use crate::backend::{CredentialView, LeafView};
 
 /// What the process-wide cache's logs and prefixes may weigh together,
 /// in octets, until it has read a figure for the memory available (no
@@ -414,12 +415,12 @@ impl LogCache {
     pub(crate) fn verify(
         &self,
         code_points: CodePoints,
-        credential: &Credential,
+        credential: &dyn CredentialView,
     ) -> Result<Option<Arc<VerifiedLog>>, DidWebvhError> {
-        if credential.credential_type() != CredentialType::from(code_points.credential_type()) {
+        if credential.credential_type() != code_points.credential_type() {
             return Ok(None);
         }
-        let content = credential.serialized_content();
+        let content = credential.credential_content();
         let key: Key = Sha256::digest(content).into();
         {
             let mut inner = self.lock();
@@ -502,12 +503,12 @@ impl LogCache {
     pub(crate) fn verify_leaf(
         &self,
         code_points: CodePoints,
-        leaf: &openmls::prelude::LeafNode,
+        leaf: &dyn LeafView,
     ) -> Result<Option<Arc<VerifiedLog>>, DidWebvhError> {
-        let Some(log) = self.verify(code_points, leaf.credential())? else {
+        let Some(log) = self.verify(code_points, leaf)? else {
             return Ok(None);
         };
-        mls_didwebvh::rules::check_binding(leaf.signature_key().as_slice(), &log)
+        mls_didwebvh::rules::check_binding(leaf.signature_key(), &log)
             .map_err(DidWebvhError::Rule)?;
         Ok(Some(log))
     }
