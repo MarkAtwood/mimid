@@ -2930,8 +2930,6 @@ pub(crate) fn summarize(
 /// [`Observer`](crate::observer::Observer) share. Each converts into the
 /// public error variant of the same name.
 pub(crate) enum SharedError {
-    Encode(ErrorSource),
-    UnexpectedMessage,
     InvalidAppDataUpdate(ComponentId),
     AppDataRejected {
         component_id: ComponentId,
@@ -2952,8 +2950,6 @@ pub(crate) enum SharedError {
 impl From<SharedError> for MemberError {
     fn from(error: SharedError) -> Self {
         match error {
-            SharedError::Encode(source) => Self::Encode(source),
-            SharedError::UnexpectedMessage => Self::UnexpectedMessage,
             SharedError::InvalidAppDataUpdate(component_id) => {
                 Self::InvalidAppDataUpdate(component_id)
             }
@@ -3159,7 +3155,7 @@ pub(crate) fn check_proposal_leaf(
     current: &dyn GroupView,
 ) -> Result<(), SharedError> {
     let leaf = match proposal.kind {
-        ProposalKind::Add(leaf) | ProposalKind::Update(leaf) => leaf,
+        ProposalKind::Add(leaf, _) | ProposalKind::Update(leaf) => leaf,
         _ => return Ok(()),
     };
     check_credential(leaf)?;
@@ -3411,24 +3407,6 @@ fn proposal_reference(
     authenticated.extend_from_slice(&content);
     make_proposal_ref(&authenticated, ciphersuite, crypto)
         .map_err(|e| MemberError::Process(e.into()))
-}
-
-pub(crate) fn convert_sender(sender: &openmls::prelude::Sender) -> Result<Sender, SharedError> {
-    Ok(match sender {
-        openmls::prelude::Sender::Member(index) => Sender::Member(index.u32()),
-        openmls::prelude::Sender::External(index) => {
-            // OpenMLS keeps the u32 sender_index private; its TLS encoding
-            // is the four big-endian bytes (RFC 9420 §6).
-            let bytes: [u8; 4] = index
-                .tls_serialize_detached()
-                .map_err(|e| SharedError::Encode(e.into()))?
-                .try_into()
-                .map_err(|_| SharedError::UnexpectedMessage)?;
-            Sender::External(u32::from_be_bytes(bytes))
-        }
-        openmls::prelude::Sender::NewMemberProposal => Sender::NewMemberProposal,
-        openmls::prelude::Sender::NewMemberCommit => Sender::NewMemberCommit,
-    })
 }
 
 /// The identity a member is known by: the BasicCredential identity, or,

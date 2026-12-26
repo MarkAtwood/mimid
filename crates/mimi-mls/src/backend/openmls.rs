@@ -25,9 +25,12 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 use super::{
     AppData, AppDataOp, CachedProposal, Committed, ContextView, CredentialView, ExternalJoinView,
-    GroupSpec, GroupView, LeafSpec, LeafView, Mls, MlsMember, MlsState, ProcessedContent,
-    ProposalKind, ProposalSpec, Resolved, ResultingLeaf, Session, StagedView, WelcomeView,
+    GroupSpec, GroupView, LeafSpec, LeafView, Mls, MlsMember, MlsObserver, MlsState,
+    ProcessedContent, ProposalKind, ProposalSpec, Resolved, ResultingLeaf, Session, StagedView,
+    Watch, WelcomeView,
 };
+use crate::backend::ExternalReceiver;
+use crate::observer::ObserverError;
 use crate::{
     ComponentId, Connection, Error,
     member::{MemberError, Sender},
@@ -1763,8 +1766,9 @@ impl MlsMember for OpenMlsMember {
             .filter_map(|queued| {
                 Some(CachedProposal {
                     reference: wire_proposal_ref(queued).ok()?,
+                    inline: is_inline(queued),
                     sender: sender_of(queued.sender()).ok()?,
-                    kind: proposal_kind(queued.proposal()),
+                    kind: proposal_kind(queued.proposal()).ok()?,
                 })
             })
             .collect()
@@ -1782,8 +1786,9 @@ impl MlsMember for OpenMlsMember {
         };
         Ok(Some(CachedProposal {
             reference: wire_proposal_ref(queued)?,
+            inline: is_inline(queued),
             sender: sender_of(processed.sender())?,
-            kind: proposal_kind(queued.proposal()),
+            kind: proposal_kind(queued.proposal())?,
         }))
     }
 
@@ -2529,6 +2534,304 @@ fn last_resort_bundle(
     Ok(bundle.map(|bundle| (reference, bundle)))
 }
 
+/// The OpenMLS public group an [`Observer`] keeps.
+///
+/// [`Observer`]: crate::observer::Observer
+pub struct OpenMlsObserver {
+    group: ::openmls::group::PublicGroup,
+}
+
+impl MlsObserver for OpenMlsObserver {
+    type State = OpenMlsState;
+    type Processed = ::openmls::prelude::ProcessedMessage;
+    type Staged = Box<::openmls::group::StagedCommit>;
+
+    fn from_group_info<T>(
+        watch: Watch<'_, Self::State>,
+        group_info: &[u8],
+        ratchet_tree: Option<&[u8]>,
+        check: impl FnOnce(&dyn GroupView) -> Result<T, ObserverError>,
+    ) -> Result<(Self, T), ObserverError> {
+        let provider = watch.state.provider(watch.connection, watch.owner);
+        let message = ::openmls::prelude::MlsMessageIn::tls_deserialize_exact(group_info)
+            .map_err(|e| ObserverError::Decode(e.into()))?;
+        let ::openmls::prelude::MlsMessageBodyIn::GroupInfo(group_info) = message.extract() else {
+            return Err(ObserverError::UnexpectedMessage);
+        };
+        let ratchet_tree = match ratchet_tree {
+            Some(bytes) => ::openmls::prelude::RatchetTreeIn::tls_deserialize_exact(bytes)
+                .map_err(|e| ObserverError::Decode(e.into()))?,
+            None => group_info
+                .extensions()
+                .ratchet_tree()
+                .map(|extension| extension.ratchet_tree().clone())
+                .ok_or(ObserverError::MissingRatchetTree)?,
+        };
+        // RFC 9420 §7.3; decision mimid-1wgh.4.38. The policy stays on
+        // the group, covering later Add, Update and UpdatePath leaves
+        // too. It is not persisted: a reload must set Skip again.
+        let (group, _) = ::openmls::group::PublicGroup::from_external_with_lifetime_policy(
+            provider.crypto(),
+            provider.storage(),
+            ratchet_tree,
+            group_info,
+            ::openmls::group::ProposalStore::new(),
+            ::openmls::group::LeafNodeLifetimePolicy::Skip,
+        )
+        .map_err(|e| ObserverError::InvalidGroupInfo(e.into()))?;
+        // `from_external` has stored the group already, so a refused
+        // one is deleted again. The trait promises the end state, and
+        // this is how the library lets it be reached.
+        match check(&group) {
+            Ok(checked) => Ok((Self { group }, checked)),
+            Err(error) => {
+                ::openmls::group::PublicGroup::delete(provider.storage(), group.group_id())
+                    .map_err(|e| ObserverError::InvalidGroupInfo(e.into()))?;
+                Err(error)
+            }
+        }
+    }
+
+    fn group(&self) -> &dyn GroupView {
+        &self.group
+    }
+
+    fn group_id(&self) -> &[u8] {
+        self.group.group_context().group_id().as_slice()
+    }
+
+    fn epoch(&self) -> u64 {
+        self.group.group_context().epoch().as_u64()
+    }
+
+    fn confirmation_tag(&self) -> Result<Vec<u8>, ObserverError> {
+        self.group
+            .confirmation_tag()
+            .tls_serialize_detached()
+            .map_err(|e| ObserverError::Encode(e.into()))
+    }
+
+    fn group_context(&self) -> Result<Vec<u8>, ObserverError> {
+        self.group
+            .group_context()
+            .tls_serialize_detached()
+            .map_err(|e| ObserverError::Encode(e.into()))
+    }
+
+    fn ratchet_tree(&self) -> Result<Vec<u8>, ObserverError> {
+        self.group
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .map_err(|e| ObserverError::Encode(e.into()))
+    }
+
+    fn process(
+        &mut self,
+        watch: Watch<'_, Self::State>,
+        message: &[u8],
+        receiver: Option<ExternalReceiver<'_>>,
+        resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, ObserverError>,
+    ) -> Result<Self::Processed, ObserverError> {
+        let provider = watch.state.provider(watch.connection, watch.owner);
+        let body = ::openmls::prelude::MlsMessageIn::tls_deserialize_exact(message)
+            .map_err(|e| ObserverError::Decode(e.into()))?
+            .extract();
+        // A PrivateMessage, and a SemiPrivateMessage with no key to
+        // read it, are refused before the SafeAAD check.
+        let receiver = match (&body, receiver) {
+            (::openmls::prelude::MlsMessageBodyIn::PublicMessage(_), _) => None,
+            (::openmls::prelude::MlsMessageBodyIn::SemiPrivateMessage(_), Some(receiver)) => {
+                Some(receiver)
+            }
+            _ => return Err(ObserverError::UnexpectedMessage),
+        };
+        // Bug mimid-1wgh.33: checked before the library parses the
+        // SafeAAD, as in `MlsMember::process`.
+        if AppData::app_data(&self.group, crate::identity::SAFE_AAD).is_some() {
+            crate::wire::check_safe_aad(message)
+                .map_err(|e| ObserverError::InvalidSafeAad(e.into()))?;
+        }
+        let crypto = provider.crypto();
+        let processed = match (body, receiver) {
+            (::openmls::prelude::MlsMessageBodyIn::PublicMessage(message), _) => self
+                .group
+                .process_message(crypto, ::openmls::framing::ProtocolMessage::from(message))
+                .map_err(|e| ObserverError::Process(e.into()))?,
+            // semiprivatemessage-08 §3.3; bead mimid-1wgh.4.79.13.
+            (::openmls::prelude::MlsMessageBodyIn::SemiPrivateMessage(frame), Some(receiver)) => {
+                self.group
+                    .process_semiprivate_message(
+                        crypto,
+                        frame,
+                        receiver.reference,
+                        &::openmls_traits::types::HpkePrivateKey::from(
+                            receiver.private_key.to_vec(),
+                        ),
+                    )
+                    .map_err(|e| ObserverError::Process(e.into()))?
+            }
+            _ => return Err(ObserverError::UnexpectedMessage),
+        };
+        // mls-extensions-11 §4.9: the whole authenticated_data is
+        // SafeAAD, as in `MlsMember::process`.
+        if processed.safe_aad().is_some() && !processed.tail_aad().is_empty() {
+            return Err(ObserverError::TrailingAad);
+        }
+        let ::openmls::prelude::ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) =
+            processed.content()
+        else {
+            return Ok(processed);
+        };
+        let proposals = app_data_ops_of(unresolved.app_data_update_proposals());
+        let resolved = resolve(&proposals)?;
+        let mut updater = self.group.app_data_dictionary_updater();
+        write_resolved(&mut updater, resolved);
+        let changes = updater.changes();
+        self.group
+            .resolve_app_data_commit(provider.crypto(), processed, changes)
+            .map_err(|e| ObserverError::Process(e.into()))
+    }
+
+    fn sender(&self, processed: &Self::Processed) -> Result<Sender, ObserverError> {
+        sender_of(processed.sender()).map_err(|_| ObserverError::UnexpectedMessage)
+    }
+
+    fn safe_aad(&self, processed: &Self::Processed) -> Option<Vec<(ComponentId, Vec<u8>)>> {
+        processed.safe_aad().map(|aad| {
+            aad.items()
+                .iter()
+                .map(|item| (item.component_id(), item.data().to_vec()))
+                .collect()
+        })
+    }
+
+    fn content(&self, processed: Self::Processed) -> ProcessedContent<Self::Staged> {
+        match processed.into_content() {
+            ::openmls::prelude::ProcessedMessageContent::ApplicationMessage(message) => {
+                ProcessedContent::Application(message.into_bytes())
+            }
+            ::openmls::prelude::ProcessedMessageContent::ProposalMessage(_)
+            | ::openmls::prelude::ProcessedMessageContent::ExternalJoinProposalMessage(_) => {
+                ProcessedContent::Proposal
+            }
+            ::openmls::prelude::ProcessedMessageContent::StagedCommitMessage(staged) => {
+                ProcessedContent::Commit(staged)
+            }
+            // `process` resolved any AppDataUpdates before it returned.
+            _ => ProcessedContent::OwnMessage,
+        }
+    }
+
+    fn staged_view<'a>(
+        &'a self,
+        staged: &'a Self::Staged,
+        committer: Option<u32>,
+    ) -> StagedView<'a> {
+        // An observer has no leaf of its own, so no Commit can remove
+        // it: `own_leaf` is None.
+        staged_view(staged, &self.group, committer, None)
+    }
+
+    fn external_commit_sender(&self, staged: &Self::Staged) -> Result<u32, ObserverError> {
+        self.group
+            .ext_commit_sender_index(staged)
+            .map(|index| index.u32())
+            .map_err(|e| ObserverError::Process(e.into()))
+    }
+
+    fn proposal<'a>(
+        &self,
+        processed: &'a Self::Processed,
+    ) -> Result<Option<CachedProposal<'a>>, ObserverError> {
+        let (::openmls::prelude::ProcessedMessageContent::ProposalMessage(proposal)
+        | ::openmls::prelude::ProcessedMessageContent::ExternalJoinProposalMessage(proposal)) =
+            processed.content()
+        else {
+            return Ok(None);
+        };
+        cached_proposal(proposal)
+            .map(Some)
+            .map_err(|e| ObserverError::Encode(e.into()))
+    }
+
+    fn staged_proposals<'a>(
+        &self,
+        staged: &'a Self::Staged,
+    ) -> Result<Vec<CachedProposal<'a>>, ObserverError> {
+        staged
+            .queued_proposals()
+            .map(|queued| cached_proposal(queued).map_err(|e| ObserverError::Encode(e.into())))
+            .collect()
+    }
+
+    fn store_proposal(
+        &mut self,
+        watch: Watch<'_, Self::State>,
+        proposal: Self::Processed,
+    ) -> Result<(), ObserverError> {
+        let provider = watch.state.provider(watch.connection, watch.owner);
+        let (::openmls::prelude::ProcessedMessageContent::ProposalMessage(proposal)
+        | ::openmls::prelude::ProcessedMessageContent::ExternalJoinProposalMessage(proposal)) =
+            proposal.into_content()
+        else {
+            return Err(ObserverError::UnexpectedMessage);
+        };
+        self.group
+            .add_proposal(provider.storage(), *proposal)
+            .map_err(|e| ObserverError::Merge(e.into()))
+    }
+
+    fn cached_proposals<T>(
+        &self,
+        watch: Watch<'_, Self::State>,
+        read: impl FnOnce(&[CachedProposal<'_>]) -> Result<T, ObserverError>,
+    ) -> Result<T, ObserverError> {
+        let provider = watch.state.provider(watch.connection, watch.owner);
+        let queued = self
+            .group
+            .queued_proposals(provider.storage())
+            .map_err(|e| ObserverError::Merge(e.into()))?;
+        let views = queued
+            .iter()
+            .map(|(_, queued)| cached_proposal(queued).map_err(|e| ObserverError::Encode(e.into())))
+            .collect::<Result<Vec<_>, _>>()?;
+        read(&views)
+    }
+
+    fn merge_staged(
+        &mut self,
+        watch: Watch<'_, Self::State>,
+        staged: Self::Staged,
+    ) -> Result<(), ObserverError> {
+        let provider = watch.state.provider(watch.connection, watch.owner);
+        self.group
+            .merge_commit(provider.storage(), *staged)
+            .map_err(|e| ObserverError::Merge(e.into()))
+    }
+}
+
+impl OpenMlsObserver {
+    /// The library's own group, for the two places in `observer.rs`
+    /// that still read OpenMLS's data model rather than a view of it:
+    ///
+    /// - `check_stored_proposals`, whose key-uniqueness walk (RFC 9420
+    ///   §12.2) needs each Add's init key and each Add's and Update's
+    ///   encryption key. [`LeafView`] carries neither, and the init key
+    ///   is the KeyPackage's rather than the leaf's.
+    /// - `group_info`, which rebuilds a GroupInfo's extension list
+    ///   (ratchet-tree-options-02 §4) in the library's
+    ///   `Extensions<GroupInfo>`, the ratchet-tree extension included.
+    ///
+    /// ponytail: a hole in the seam. Ceiling: these two functions are
+    /// OpenMLS-only and will not compile against a second backend.
+    /// Upgrade: a KeyPackage view carrying the init and encryption
+    /// keys, and a neutral extension list in `wire` for the GroupInfo
+    /// (bead mimid-xhtb.8).
+    pub(crate) fn public(&self) -> &::openmls::group::PublicGroup {
+        &self.group
+    }
+}
+
 /// `queued` as the neutral view mimid's rules read, for `observer.rs`,
 /// which holds a `PublicGroup` and not an [`OpenMlsMember`], so it
 /// cannot reach [`MlsMember::proposal`].
@@ -2542,17 +2845,34 @@ pub(crate) fn cached_proposal(
 ) -> Result<CachedProposal<'_>, MemberError> {
     Ok(CachedProposal {
         reference: wire_proposal_ref(queued)?,
+        inline: is_inline(queued),
         sender: sender_of(queued.sender())?,
-        kind: proposal_kind(queued.proposal()),
+        kind: proposal_kind(queued.proposal())?,
     })
 }
 
 /// What `proposal` is, as mimid's rules read it.
-fn proposal_kind(proposal: &::openmls::messages::proposals::Proposal) -> ProposalKind<'_> {
+///
+/// # Errors
+///
+/// Returns [`crate::Error`] if an Add's KeyPackage does not hash.
+fn proposal_kind(
+    proposal: &::openmls::messages::proposals::Proposal,
+) -> Result<ProposalKind<'_>, MemberError> {
     use ::openmls::messages::proposals::{AppDataUpdateOperation, Proposal};
 
-    match proposal {
-        Proposal::Add(add) => ProposalKind::Add(add.key_package().leaf_node()),
+    Ok(match proposal {
+        Proposal::Add(add) => {
+            let key_package = add.key_package();
+            let reference = key_package
+                .hash_ref(&::openmls_rust_crypto::RustCrypto::default())
+                .map_err(|e| MemberError::Encode(e.into()))?
+                .tls_serialize_detached()
+                .map_err(|e| MemberError::Encode(e.into()))?;
+            let reference = KeyPackageRef::tls_deserialize_exact(&reference)
+                .map_err(|e| MemberError::Decode(e.into()))?;
+            ProposalKind::Add(key_package.leaf_node(), reference)
+        }
         Proposal::Update(update) => ProposalKind::Update(update.leaf_node()),
         Proposal::Remove(remove) => ProposalKind::Remove(remove.removed().u32()),
         Proposal::SelfRemove => ProposalKind::SelfRemove,
@@ -2568,8 +2888,8 @@ fn proposal_kind(proposal: &::openmls::messages::proposals::Proposal) -> Proposa
         Proposal::GroupContextExtensions(gce) => {
             ProposalKind::GroupContextExtensions(ContextView::external_senders(gce.extensions()))
         }
-        _ => ProposalKind::Other,
-    }
+        other => ProposalKind::Other(other.proposal_type().into()),
+    })
 }
 
 /// The RFC 9420 §5.2 ProposalRef of `queued`, as mimid's own type.
@@ -2578,6 +2898,14 @@ fn proposal_kind(proposal: &::openmls::messages::proposals::Proposal) -> Proposa
 /// proposal's whole `AuthenticatedContent`, not the `Proposal` struct,
 /// so a reference hashed again from `queued.proposal()` would be a
 /// different value and would match nothing the hub holds.
+/// Whether a Commit carried `queued` inline (RFC 9420 §12.4).
+fn is_inline(queued: &::openmls::group::QueuedProposal) -> bool {
+    matches!(
+        queued.proposal_or_ref_type(),
+        ::openmls::messages::proposals::ProposalOrRefType::Proposal
+    )
+}
+
 fn wire_proposal_ref(
     queued: &::openmls::group::QueuedProposal,
 ) -> Result<ProposalRef, MemberError> {

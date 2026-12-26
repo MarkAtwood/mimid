@@ -83,33 +83,27 @@
 //!   credential is a BasicCredential; [`crate::wire::Credential::identity`]
 //!   is `None` for any other type.
 
-use openmls::group::{
-    LeafNodeLifetimePolicy, ProposalStore, PublicGroup, QueuedProposal, StagedCommit,
-};
+use openmls::group::StagedCommit;
 use openmls::messages::group_info::{GroupInfo as OpenMlsGroupInfo, VerifiableGroupInfo};
-use openmls::messages::proposals::{
-    AppDataUpdateOperation, Proposal as OpenMlsProposal, ProposalOrRefType,
-};
+use openmls::messages::proposals::{AppDataUpdateOperation, Proposal as OpenMlsProposal};
 use openmls::prelude::{
-    Extension, Extensions, ExternalProposal, LeafNodeIndex, MlsMessageBodyIn, MlsMessageIn,
-    OpenMlsProvider, ProcessedMessage, ProcessedMessageContent, ProtocolMessage,
-    RatchetTreeExtension, RatchetTreeIn, SenderExtensionIndex,
+    Extension, Extensions, ExternalProposal, LeafNodeIndex, OpenMlsProvider, RatchetTreeExtension,
+    SenderExtensionIndex,
 };
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
-use crate::backend::openmls::Provider;
+use crate::backend::openmls::{OpenMlsObserver, Provider};
+use crate::backend::{AppDataOp, CachedProposal, MlsObserver, ProcessedContent};
 use crate::identity::{CIPHERSUITE, SAFE_AAD};
 use crate::member::{
     AppDataUpdate, CommitSummary, ComponentOp, RequiredLists, Sender, SharedError,
-    check_proposal_leaf, check_staged_leaves_with_code_points, check_tree, convert_sender,
-    decode_components_list, member_identity, member_leaf, required_lists, resolve_app_data_updates,
-    summarize,
+    check_proposal_leaf, check_staged_leaves_with_code_points, check_tree, decode_components_list,
+    member_identity, member_leaf, required_lists, resolve_app_data_updates, summarize,
 };
 use crate::wire::{
     ExternalSender, GroupInfo, KeyPackageRef, PartialGroupInfo, ProposalRef, RatchetTreePresence,
-    WireFormats, check_safe_aad,
+    WireFormats,
 };
 use crate::{ComponentId, ErrorSource, Store, label};
 
@@ -224,6 +218,15 @@ pub enum ProposalKind {
     /// Any other proposal type, by its RFC 9420 §17.4 `ProposalType` value.
     Custom(u16),
 }
+
+/// `psk` (RFC 9420 §17.4).
+const PSK_PROPOSAL: u16 = 0x0004;
+/// `reinit` (RFC 9420 §17.4).
+const REINIT_PROPOSAL: u16 = 0x0005;
+/// `external_init` (RFC 9420 §17.4).
+const EXTERNAL_INIT_PROPOSAL: u16 = 0x0006;
+/// `app_ephemeral` (mls-extensions-11 §4.8).
+const APP_EPHEMERAL_PROPOSAL: u16 = 0x000a;
 
 /// The UpdatePath of a pending Commit (RFC 9420 §12.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,8 +428,6 @@ pub enum ObserverError {
 impl From<SharedError> for ObserverError {
     fn from(error: SharedError) -> Self {
         match error {
-            SharedError::Encode(source) => Self::Encode(source),
-            SharedError::UnexpectedMessage => Self::UnexpectedMessage,
             SharedError::InvalidAppDataUpdate(component_id) => {
                 Self::InvalidAppDataUpdate(component_id)
             }
@@ -467,10 +468,10 @@ impl From<SharedError> for ObserverError {
 /// [`Member`](crate::member::Member) of the same group uses: OpenMLS keys
 /// both by group ID.
 pub struct Observer {
-    group: PublicGroup,
+    group: OpenMlsObserver,
     /// The Commit staged by [`Observer::process`], not yet merged, with its
     /// sender and its committer's leaf index in the new epoch.
-    pending_commit: Option<(StagedCommit, Sender, LeafNodeIndex)>,
+    pending_commit: Option<(Box<StagedCommit>, Sender, LeafNodeIndex)>,
     /// The leaf index of the committer of the last merged Commit.
     committer: Option<LeafNodeIndex>,
     /// The code points under which the draft-atwood-mls-didwebvh-credential-01
@@ -518,49 +519,21 @@ impl Observer {
         group_info: &[u8],
         ratchet_tree: Option<&[u8]>,
     ) -> Result<ObserverStart, ObserverError> {
-        let message = MlsMessageIn::tls_deserialize_exact(group_info)
-            .map_err(|e| ObserverError::Decode(e.into()))?;
-        let MlsMessageBodyIn::GroupInfo(group_info) = message.extract() else {
-            return Err(ObserverError::UnexpectedMessage);
-        };
-        let ratchet_tree = match ratchet_tree {
-            Some(bytes) => RatchetTreeIn::tls_deserialize_exact(bytes)
-                .map_err(|e| ObserverError::Decode(e.into()))?,
-            None => group_info
-                .extensions()
-                .ratchet_tree()
-                .map(|extension| extension.ratchet_tree().clone())
-                .ok_or(ObserverError::MissingRatchetTree)?,
-        };
-        // Decoded before anything is stored, and fails closed (decisions
-        // mimid-1wgh.4.57, mimid-1wgh.4.59). Used only after the GroupInfo signature, which
-        // covers the GroupContext, has been verified below.
-        let required = required_lists(group_info.group_context().extensions())?;
-        let provider = &store.provider();
-        // RFC 9420 §7.3; decision mimid-1wgh.4.38. The policy stays on the
-        // group, covering later Add, Update and UpdatePath leaves too. It is
-        // not persisted: a future reload must set Skip again.
-        let (group, _group_info) = PublicGroup::from_external_with_lifetime_policy(
-            provider.crypto(),
-            provider.storage(),
-            ratchet_tree,
-            group_info,
-            ProposalStore::new(),
-            LeafNodeLifetimePolicy::Skip,
-        )
-        .map_err(|e| ObserverError::InvalidGroupInfo(e.into()))?;
-        // mls-extensions-11 §5: a tree with a leaf that misses a required component is
-        // invalid (mls-extensions-11 §5; decision
-        // mimid-krmn.7). from_external has stored the group already, so a
-        // refused one is deleted again.
-        if let Err(error) = check_tree(&group, &required, None) {
-            PublicGroup::delete(provider.storage(), group.group_id())
-                .map_err(|e| ObserverError::InvalidGroupInfo(e.into()))?;
-            return Err(error.into());
-        }
+        let (observer, ()) =
+            OpenMlsObserver::from_group_info(store.watch(), group_info, ratchet_tree, |group| {
+                // Fails closed (decisions mimid-1wgh.4.57,
+                // mimid-1wgh.4.59). Read only here, where the
+                // GroupInfo signature, which covers the GroupContext,
+                // has been verified.
+                let required = required_lists(group)?;
+                // mls-extensions-11 §5: a tree with a leaf that misses
+                // a required component is invalid (decision
+                // mimid-krmn.7).
+                check_tree(group, &required, None).map_err(ObserverError::from)
+            })?;
         Ok(ObserverStart {
             observer: Self {
-                group,
+                group: observer,
                 pending_commit: None,
                 committer: None,
                 did_webvh: None,
@@ -588,13 +561,15 @@ impl Observer {
     ) -> Result<(), ObserverError> {
         let leaves: Vec<_> = self
             .group
-            .members()
-            .filter_map(|member| self.group.leaf(member.index))
+            .group()
+            .leaves()
+            .into_iter()
+            .map(|(_, leaf)| leaf)
             .collect();
         crate::didwebvh::check_join(
             code_points,
             crate::didwebvh::shared(),
-            self.group.group_context().extensions(),
+            self.group.group(),
             leaves
                 .into_iter()
                 .map(|leaf| leaf as &dyn crate::backend::LeafView),
@@ -611,7 +586,9 @@ impl Observer {
         if let Some(code_points) = self.did_webvh {
             self.held.set(
                 code_points,
-                crate::backend::GroupView::leaves(&self.group)
+                self.group
+                    .group()
+                    .leaves()
                     .into_iter()
                     .map(|(_, leaf)| leaf as &dyn crate::backend::CredentialView),
             );
@@ -690,63 +667,62 @@ impl Observer {
     where
         E: Into<ErrorSource>,
     {
-        let processed = self.validate(store, message, receiver)?;
-        let provider = &store.provider();
-        let sender = convert_sender(processed.sender())?;
+        if self.pending_commit.is_some() {
+            return Err(ObserverError::PendingCommit);
+        }
+        // The dictionary the resolver reads, as in `Member::process`.
+        // Snapshotted before the call, because the backend resolves
+        // inside it and the view then shows the new values.
+        let current: Vec<(ComponentId, Vec<u8>)> =
+            crate::backend::AppData::app_data_ids(self.group.group())
+                .into_iter()
+                .filter_map(|id| {
+                    Some((
+                        id,
+                        crate::backend::AppData::app_data(self.group.group(), id)?.to_vec(),
+                    ))
+                })
+                .collect();
+        let did_webvh = self.did_webvh;
+        let processed = self.group.process(
+            store.watch(),
+            message,
+            receiver.map(|key| crate::backend::ExternalReceiver {
+                reference: key.reference,
+                private_key: key.private_key.expose_private_key(),
+            }),
+            |proposals| {
+                resolve_app_data_updates(&current, proposals, did_webvh, &mut apply)
+                    .map_err(ObserverError::from)
+            },
+        )?;
+        let sender = self.group.sender(&processed)?;
 
-        let processed = if let ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) =
-            processed.content()
-        {
-            // The dictionary the resolver reads, as in `Member::process`.
-            let current: Vec<(ComponentId, Vec<u8>)> =
-                crate::backend::AppData::app_data_ids(&self.group)
-                    .into_iter()
-                    .filter_map(|id| {
-                        Some((
-                            id,
-                            crate::backend::AppData::app_data(&self.group, id)?.to_vec(),
-                        ))
-                    })
-                    .collect();
-            let proposals =
-                crate::backend::openmls::app_data_ops_of(unresolved.app_data_update_proposals());
-            let resolved =
-                resolve_app_data_updates(&current, &proposals, self.did_webvh, &mut apply)?;
-            let mut updater = self.group.app_data_dictionary_updater();
-            crate::backend::openmls::write_resolved(&mut updater, resolved);
-            let changes = updater.changes();
-            self.group
-                .resolve_app_data_commit(provider.crypto(), processed, changes)
-                .map_err(|e| ObserverError::Process(e.into()))?
-        } else {
-            processed
-        };
+        // A proposal is read before anything is stored: its leaf and
+        // its did:webvh rules decide whether it is kept at all.
+        if let Some(view) = self.group.proposal(&processed)? {
+            check_proposal_leaf(&view, self.group.group())?;
+            self.check_did_webvh_proposal(&view)?;
+            drop(view);
+            self.group.store_proposal(store.watch(), processed)?;
+            return Ok(Observed::Proposal { sender });
+        }
 
-        match processed.into_content() {
-            ProcessedMessageContent::ProposalMessage(proposal)
-            | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
-                let view = crate::backend::openmls::cached_proposal(&proposal)
-                    .map_err(|e| ObserverError::Encode(e.into()))?;
-                check_proposal_leaf(&view, &self.group)?;
-                self.check_did_webvh_proposal(&view)?;
-                drop(view);
-                self.group
-                    .add_proposal(provider.storage(), *proposal)
-                    .map_err(|e| ObserverError::Merge(e.into()))?;
-                Ok(Observed::Proposal { sender })
-            }
-            ProcessedMessageContent::StagedCommitMessage(staged) => {
-                // No own leaf: an observer is not a member of the
-                // group it follows, so no Commit removes it.
-                let view = crate::backend::openmls::staged_view(
-                    &staged,
-                    &self.group,
-                    member_leaf(&sender),
-                    None,
-                );
+        match self.group.content(processed) {
+            ProcessedContent::Commit(staged) => {
+                let committer = match sender {
+                    Sender::Member(index) => index,
+                    // RFC 9420 §12.4.3.2: the joiner takes the leftmost
+                    // leaf left free after the Commit's Removes.
+                    Sender::NewMemberCommit => self.group.external_commit_sender(&staged)?,
+                    Sender::External(_) | Sender::NewMemberProposal => {
+                        return Err(ObserverError::UnexpectedMessage);
+                    }
+                };
+                let view = self.group.staged_view(&staged, member_leaf(&sender));
                 check_staged_leaves_with_code_points(
                     &view,
-                    &self.group,
+                    self.group.group(),
                     member_leaf(&sender),
                     self.did_webvh,
                 )?;
@@ -755,24 +731,13 @@ impl Observer {
                         code_points,
                         crate::didwebvh::shared(),
                         &view,
-                        &self.group,
+                        self.group.group(),
                     )
                     .map_err(ObserverError::DidWebvh)?;
                 }
-                let committer = match sender {
-                    Sender::Member(index) => LeafNodeIndex::new(index),
-                    // RFC 9420 §12.4.3.2: the joiner takes the leftmost
-                    // leaf left free after the Commit's Removes.
-                    Sender::NewMemberCommit => self
-                        .group
-                        .ext_commit_sender_index(&staged)
-                        .map_err(|e| ObserverError::Process(e.into()))?,
-                    Sender::External(_) | Sender::NewMemberProposal => {
-                        return Err(ObserverError::UnexpectedMessage);
-                    }
-                };
-                let summary = summarize(sender, &view, &self.group, self.did_webvh);
-                self.pending_commit = Some((*staged, sender, committer));
+                let summary = summarize(sender, &view, self.group.group(), self.did_webvh);
+                drop(view);
+                self.pending_commit = Some((staged, sender, LeafNodeIndex::new(committer)));
                 Ok(Observed::Commit(summary))
             }
             _ => Err(ObserverError::UnexpectedMessage),
@@ -807,23 +772,23 @@ impl Observer {
         store: &Store,
         message: &[u8],
     ) -> Result<ProposalDetail, ObserverError> {
-        let processed = self.validate(store, message, None)?;
-        match processed.into_content() {
-            ProcessedMessageContent::ProposalMessage(proposal)
-            | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
-                let view = crate::backend::openmls::cached_proposal(&proposal)
-                    .map_err(|e| ObserverError::Encode(e.into()))?;
-                check_proposal_leaf(&view, &self.group)?;
-                self.check_did_webvh_proposal(&view)?;
-                drop(view);
-                let detail = self.proposal_detail(&proposal)?;
-                self.group
-                    .add_proposal(store.provider().storage(), *proposal)
-                    .map_err(|e| ObserverError::Merge(e.into()))?;
-                Ok(detail)
-            }
-            _ => Err(ObserverError::UnexpectedMessage),
+        if self.pending_commit.is_some() {
+            return Err(ObserverError::PendingCommit);
         }
+        let processed = self.group.process(store.watch(), message, None, |_| {
+            // A proposal carries no AppDataUpdates to resolve: only a
+            // Commit reaches the resolver.
+            Err(ObserverError::UnexpectedMessage)
+        })?;
+        let Some(view) = self.group.proposal(&processed)? else {
+            return Err(ObserverError::UnexpectedMessage);
+        };
+        check_proposal_leaf(&view, self.group.group())?;
+        self.check_did_webvh_proposal(&view)?;
+        drop(view);
+        let detail = self.proposal_detail(&processed)?;
+        self.group.store_proposal(store.watch(), processed)?;
+        Ok(detail)
     }
 
     /// Builds an AppDataUpdate proposal (mls-extensions-11 §4.7) from the
@@ -887,14 +852,14 @@ impl Observer {
         sender_index: u32,
         update: &AppDataUpdate,
     ) -> Result<Vec<u8>, ObserverError> {
-        let context = self.group.group_context();
         // mls-extensions-11 §4.9: with safe_aad present, the whole
         // authenticated_data is a SafeAAD struct, here with no items.
-        let authenticated_data = if context.safe_aad_required() {
-            EMPTY_SAFE_AAD.to_vec()
-        } else {
-            Vec::new()
-        };
+        let authenticated_data =
+            if crate::backend::AppData::app_data(self.group.group(), SAFE_AAD).is_some() {
+                EMPTY_SAFE_AAD.to_vec()
+            } else {
+                Vec::new()
+            };
         let proposal = update.to_proposal();
         let component_id = proposal.component_id();
         // §4.7: "invalid if ... it specifies the removal of state for a
@@ -918,8 +883,8 @@ impl Observer {
         let message = ExternalProposal::new_app_data_update::<Provider>(
             component_id,
             proposal.operation().clone(),
-            self.group.group_id().clone(),
-            context.epoch(),
+            openmls::group::GroupId::from_slice(self.group.group_id()),
+            openmls::group::GroupEpoch::from(self.group.epoch()),
             &signer,
             SenderExtensionIndex::new(sender_index),
             authenticated_data,
@@ -973,12 +938,12 @@ impl Observer {
         sender_index: u32,
         removed: u32,
     ) -> Result<Vec<u8>, ObserverError> {
-        let context = self.group.group_context();
-        let authenticated_data = if context.safe_aad_required() {
-            EMPTY_SAFE_AAD.to_vec()
-        } else {
-            Vec::new()
-        };
+        let authenticated_data =
+            if crate::backend::AppData::app_data(self.group.group(), SAFE_AAD).is_some() {
+                EMPTY_SAFE_AAD.to_vec()
+            } else {
+                Vec::new()
+            };
         let senders = self.external_senders()?;
         let sender = senders.get(sender_index as usize).ok_or_else(|| {
             ObserverError::Propose(
@@ -992,71 +957,14 @@ impl Observer {
         );
         let message = ExternalProposal::new_remove_with_aad::<Provider>(
             LeafNodeIndex::new(removed),
-            self.group.group_id().clone(),
-            context.epoch(),
+            openmls::group::GroupId::from_slice(self.group.group_id()),
+            openmls::group::GroupEpoch::from(self.group.epoch()),
             &signer,
             SenderExtensionIndex::new(sender_index),
             authenticated_data,
         )
         .map_err(|e| ObserverError::Propose(e.into()))?;
         encode(&message)
-    }
-
-    /// Checks that `message` is a PublicMessage for this group, or a
-    /// SemiPrivateMessage `receiver` can read, and passes MLS validation.
-    /// Changes nothing.
-    fn validate(
-        &self,
-        store: &Store,
-        message: &[u8],
-        receiver: Option<ExternalReceiverKey<'_>>,
-    ) -> Result<ProcessedMessage, ObserverError> {
-        if self.pending_commit.is_some() {
-            return Err(ObserverError::PendingCommit);
-        }
-        let bytes = message;
-        let body = MlsMessageIn::tls_deserialize_exact(bytes)
-            .map_err(|e| ObserverError::Decode(e.into()))?
-            .extract();
-        // PrivateMessages, and SemiPrivateMessages with no key to read
-        // them, are refused before the SafeAAD check, as before.
-        let receiver = match (&body, receiver) {
-            (MlsMessageBodyIn::PublicMessage(_), _) => None,
-            (MlsMessageBodyIn::SemiPrivateMessage(_), Some(receiver)) => Some(receiver),
-            _ => return Err(ObserverError::UnexpectedMessage),
-        };
-        // Bug mimid-1wgh.33: checked before OpenMLS parses the SafeAAD, as
-        // in Member::process.
-        if self.group.group_context().safe_aad_required() {
-            check_safe_aad(bytes).map_err(|e| ObserverError::InvalidSafeAad(e.into()))?;
-        }
-        let provider = store.provider();
-        let crypto = provider.crypto();
-        let processed = match (body, receiver) {
-            (MlsMessageBodyIn::PublicMessage(message), _) => self
-                .group
-                .process_message(crypto, ProtocolMessage::from(message))
-                .map_err(|e| ObserverError::Process(e.into()))?,
-            // semiprivatemessage-08 §3.3; bead mimid-1wgh.4.79.13.
-            (MlsMessageBodyIn::SemiPrivateMessage(frame), Some(receiver)) => self
-                .group
-                .process_semiprivate_message(
-                    crypto,
-                    frame,
-                    receiver.reference,
-                    &openmls_traits::types::HpkePrivateKey::from(
-                        receiver.private_key.expose_private_key(),
-                    ),
-                )
-                .map_err(|e| ObserverError::Process(e.into()))?,
-            _ => return Err(ObserverError::UnexpectedMessage),
-        };
-        // mls-extensions-11 §4.9: the whole authenticated_data is SafeAAD,
-        // as in Member::process.
-        if processed.safe_aad().is_some() && !processed.tail_aad().is_empty() {
-            return Err(ObserverError::TrailingAad);
-        }
-        Ok(processed)
     }
 
     /// Describes the pending Commit: its committer, every proposal it
@@ -1088,21 +996,26 @@ impl Observer {
                 && identity != committer_identity,
             identity,
         });
-        let proposals = staged
-            .queued_proposals()
-            .map(|queued| self.proposal_detail(queued))
-            .collect::<Result<_, _>>()?;
-        let view =
-            crate::backend::openmls::staged_view(staged, &self.group, member_leaf(committer), None);
+        let proposals = self
+            .group
+            .staged_proposals(staged)?
+            .iter()
+            .map(|view| self.detail_of(view))
+            .collect();
+        let view = self.group.staged_view(staged, member_leaf(committer));
         let did_webvh_required_removes = match (self.did_webvh, committer) {
             (Some(code_points), Sender::Member(index)) => {
-                crate::didwebvh::required_removes(code_points, &view, &self.group, *index)
+                crate::didwebvh::required_removes(code_points, &view, self.group.group(), *index)
             }
             _ => Vec::new(),
         };
         let did_webvh_removes_without_app_data_update = match (self.did_webvh, committer) {
             (Some(code_points), Sender::Member(_)) => {
-                crate::didwebvh::removes_without_app_data_update(code_points, &view, &self.group)
+                crate::didwebvh::removes_without_app_data_update(
+                    code_points,
+                    &view,
+                    self.group.group(),
+                )
             }
             _ => Vec::new(),
         };
@@ -1122,32 +1035,35 @@ impl Observer {
     /// [`Observer::members`]), or `None` if the leaf is blank.
     fn leaf_identity(&self, index: LeafNodeIndex) -> Option<Vec<u8>> {
         self.group
-            .leaf(index)
+            .group()
+            .leaf(index.u32())
             .map(|leaf| member_identity(self.did_webvh, leaf))
     }
 
     /// Describes a proposal against the current epoch's leaves.
-    fn proposal_detail(&self, queued: &QueuedProposal) -> Result<ProposalDetail, ObserverError> {
-        let sender = convert_sender(queued.sender())?;
-        let reference = match queued.proposal_or_ref_type() {
-            ProposalOrRefType::Reference => Some(to_wire(queued.proposal_reference_ref())?),
-            // OpenMLS gives an inline proposal an internal hash, not an
-            // RFC 9420 §5.2 ProposalRef, so it is not reported.
-            ProposalOrRefType::Proposal => None,
+    fn proposal_detail(
+        &self,
+        processed: &<OpenMlsObserver as MlsObserver>::Processed,
+    ) -> Result<ProposalDetail, ObserverError> {
+        let Some(view) = self.group.proposal(processed)? else {
+            return Err(ObserverError::UnexpectedMessage);
         };
-        let proposal = match queued.proposal() {
-            OpenMlsProposal::Add(add) => {
-                let key_package = add.key_package();
-                let key_package_ref = key_package
-                    .hash_ref(&RustCrypto::default())
-                    .map_err(|e| ObserverError::Encode(e.into()))?;
-                ProposalKind::Add {
-                    identity: member_identity(self.did_webvh, key_package.leaf_node()),
-                    key_package_ref: to_wire(&key_package_ref)?,
-                }
-            }
-            OpenMlsProposal::Update(update) => {
-                let identity = member_identity(self.did_webvh, update.leaf_node());
+        Ok(self.detail_of(&view))
+    }
+
+    /// `view` as the hub reports it.
+    fn detail_of(&self, view: &crate::backend::CachedProposal<'_>) -> ProposalDetail {
+        let sender = view.sender;
+        // OpenMLS gives an inline proposal an internal hash, not an
+        // RFC 9420 §5.2 ProposalRef, so it is not reported.
+        let reference = (!view.inline).then(|| view.reference.clone());
+        let proposal = match &view.kind {
+            crate::backend::ProposalKind::Add(leaf, key_package_ref) => ProposalKind::Add {
+                identity: member_identity(self.did_webvh, *leaf),
+                key_package_ref: key_package_ref.clone(),
+            },
+            crate::backend::ProposalKind::Update(leaf) => {
+                let identity = member_identity(self.did_webvh, *leaf);
                 let current = match sender {
                     Sender::Member(index) => self.leaf_identity(LeafNodeIndex::new(index)),
                     _ => None,
@@ -1157,30 +1073,38 @@ impl Observer {
                     identity,
                 }
             }
-            OpenMlsProposal::Remove(remove) => ProposalKind::Remove {
-                removed: remove.removed().u32(),
-                identity: self.leaf_identity(remove.removed()).unwrap_or_default(),
+            crate::backend::ProposalKind::Remove(removed) => ProposalKind::Remove {
+                removed: *removed,
+                identity: self
+                    .leaf_identity(LeafNodeIndex::new(*removed))
+                    .unwrap_or_default(),
             },
-            OpenMlsProposal::PreSharedKey(_) => ProposalKind::PreSharedKey,
-            OpenMlsProposal::ReInit(_) => ProposalKind::ReInit,
-            OpenMlsProposal::ExternalInit(_) => ProposalKind::ExternalInit,
-            OpenMlsProposal::GroupContextExtensions(_) => ProposalKind::GroupContextExtensions,
-            OpenMlsProposal::AppDataUpdate(proposal) => ProposalKind::AppDataUpdate {
-                component_id: proposal.component_id(),
-                update: match proposal.operation() {
-                    AppDataUpdateOperation::Update(update) => Some(update.as_slice().to_vec()),
-                    AppDataUpdateOperation::Remove => None,
-                },
+            crate::backend::ProposalKind::SelfRemove => ProposalKind::SelfRemove,
+            crate::backend::ProposalKind::GroupContextExtensions(_) => {
+                ProposalKind::GroupContextExtensions
+            }
+            crate::backend::ProposalKind::AppDataUpdate(component_id, op) => {
+                ProposalKind::AppDataUpdate {
+                    component_id: *component_id,
+                    update: match op {
+                        AppDataOp::Update(updates) => updates.first().cloned(),
+                        AppDataOp::Remove | AppDataOp::Conflict => None,
+                    },
+                }
+            }
+            crate::backend::ProposalKind::Other(proposal_type) => match *proposal_type {
+                PSK_PROPOSAL => ProposalKind::PreSharedKey,
+                REINIT_PROPOSAL => ProposalKind::ReInit,
+                EXTERNAL_INIT_PROPOSAL => ProposalKind::ExternalInit,
+                APP_EPHEMERAL_PROPOSAL => ProposalKind::AppEphemeral,
+                other => ProposalKind::Custom(other),
             },
-            OpenMlsProposal::SelfRemove => ProposalKind::SelfRemove,
-            OpenMlsProposal::AppEphemeral(_) => ProposalKind::AppEphemeral,
-            OpenMlsProposal::Custom(custom) => ProposalKind::Custom(custom.proposal_type()),
         };
-        Ok(ProposalDetail {
+        ProposalDetail {
             sender,
             reference,
             proposal,
-        })
+        }
     }
 
     /// Merges the pending Commit, moving the group to the next epoch.
@@ -1194,9 +1118,7 @@ impl Observer {
             .pending_commit
             .take()
             .ok_or(ObserverError::NoPendingCommit)?;
-        self.group
-            .merge_commit(store.provider().storage(), staged)
-            .map_err(|e| ObserverError::Merge(e.into()))?;
+        self.group.merge_staged(store.watch(), staged)?;
         self.committer = Some(committer);
         self.hold_leaves();
         Ok(())
@@ -1209,7 +1131,7 @@ impl Observer {
 
     /// The group ID.
     pub fn group_id(&self) -> &[u8] {
-        self.group.group_id().as_slice()
+        self.group.group_id()
     }
 
     /// draft-atwood-mls-didwebvh-credential-01 §When the Rules Apply: a
@@ -1229,7 +1151,7 @@ impl Observer {
 
     /// The current epoch.
     pub fn epoch(&self) -> u64 {
-        self.group.group_context().epoch().as_u64()
+        self.group.epoch()
     }
 
     /// The current members as (leaf index, member identity): the
@@ -1238,13 +1160,10 @@ impl Observer {
     /// it names none; decision mimid-1wgh.4.81.21).
     pub fn members(&self) -> Vec<(u32, Vec<u8>)> {
         self.group
-            .members()
-            .map(|member| {
-                (
-                    member.index.u32(),
-                    member_identity(self.did_webvh, &member.credential),
-                )
-            })
+            .group()
+            .leaves()
+            .into_iter()
+            .map(|(index, leaf)| (index, member_identity(self.did_webvh, leaf)))
             .collect()
     }
 
@@ -1260,26 +1179,16 @@ impl Observer {
     /// Returns [`ObserverError::Merge`] if the pending proposals cannot be
     /// read from `store`.
     pub fn pending_removes_every_member(&self, store: &Store) -> Result<bool, ObserverError> {
-        let queued = self
-            .group
-            .queued_proposals(store.provider().storage())
-            .map_err(|e| ObserverError::Merge(e.into()))?;
-        let mut removed = std::collections::BTreeSet::new();
-        for (_, proposal) in &queued {
-            match proposal.proposal() {
-                OpenMlsProposal::Remove(remove) => {
-                    removed.insert(remove.removed().u32());
-                }
-                OpenMlsProposal::SelfRemove => {
-                    if let openmls::prelude::Sender::Member(leaf) = proposal.sender() {
-                        removed.insert(leaf.u32());
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut members = self.group.members().peekable();
-        Ok(members.peek().is_some() && members.all(|member| removed.contains(&member.index.u32())))
+        let removed: std::collections::BTreeSet<u32> =
+            self.group.cached_proposals(store.watch(), |proposals| {
+                Ok(proposals
+                    .iter()
+                    .filter_map(CachedProposal::removes)
+                    .collect())
+            })?;
+        let members = self.group.group().leaves();
+        let mut members = members.iter().peekable();
+        Ok(members.peek().is_some() && members.all(|(index, _)| removed.contains(index)))
     }
 
     /// Checks the proposals stored in this epoch as the validation of a
@@ -1316,6 +1225,7 @@ impl Observer {
     pub fn check_stored_proposals(&self, store: &Store) -> Result<(), ObserverError> {
         let queued = self
             .group
+            .public()
             .queued_proposals(store.provider().storage())
             .map_err(|e| ObserverError::Merge(e.into()))?;
         let invalid = |rule| Err(ObserverError::ProposalListInvalid(rule));
@@ -1344,15 +1254,18 @@ impl Observer {
                 return invalid("two Update or Remove proposals for one leaf");
             }
         }
-        let mut signature_keys = std::collections::HashSet::new();
-        let mut encryption_keys = std::collections::HashSet::new();
+        let mut signature_keys: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        let mut encryption_keys: std::collections::HashSet<openmls::treesync::EncryptionKey> =
+            std::collections::HashSet::new();
         let mut init_keys = std::collections::HashSet::new();
-        for member in self.group.members() {
-            if !removed.contains(&member.index) {
-                signature_keys.insert(member.signature_key);
-                encryption_keys.insert(openmls::treesync::EncryptionKey::from(
-                    member.encryption_key,
-                ));
+        let current_encryption = self.group.group().encryption_keys();
+        for (index, leaf) in self.group.group().leaves() {
+            if !removed.contains(&LeafNodeIndex::new(index)) {
+                signature_keys.insert(leaf.signature_key().to_vec());
+                if let Some((_, key)) = current_encryption.iter().find(|(at, _)| *at == index) {
+                    encryption_keys.insert(openmls::treesync::EncryptionKey::from(key.clone()));
+                }
             }
         }
         let adds = queued
@@ -1395,7 +1308,7 @@ impl Observer {
             for (_, queued) in &queued {
                 if let (OpenMlsProposal::Update(update), openmls::prelude::Sender::Member(index)) =
                     (queued.proposal(), queued.sender())
-                    && let Some(old) = self.group.leaf(*index)
+                    && let Some(old) = self.group.group().leaf(index.u32())
                 {
                     crate::didwebvh::check_update_successor(
                         code_points,
@@ -1418,10 +1331,11 @@ impl Observer {
             return Vec::new();
         };
         self.group
-            .members()
-            .filter_map(|member| {
-                crate::didwebvh::scid_of(code_points, &member.credential)
-                    .map(|scid| (member.index.u32(), scid))
+            .group()
+            .leaves()
+            .into_iter()
+            .filter_map(|(index, leaf)| {
+                crate::didwebvh::scid_of(code_points, leaf).map(|scid| (index, scid))
             })
             .collect()
     }
@@ -1431,8 +1345,10 @@ impl Observer {
     /// key (docs/design/binary-live-stream.md §8.4 condition 2).
     pub fn member_signature_keys(&self) -> Vec<(u32, Vec<u8>)> {
         self.group
-            .members()
-            .map(|member| (member.index.u32(), member.signature_key.clone()))
+            .group()
+            .leaves()
+            .into_iter()
+            .map(|(index, leaf)| (index, leaf.signature_key().to_vec()))
             .collect()
     }
 
@@ -1448,7 +1364,7 @@ impl Observer {
     /// GroupContext's `safe_aad` or `app_components` list is not a canonical
     /// ComponentsList.
     pub fn required_safe_aad(&self) -> Result<Vec<ComponentId>, ObserverError> {
-        Ok(required_lists(self.group.group_context().extensions())?.required_safe_aad())
+        Ok(required_lists(self.group.group())?.required_safe_aad())
     }
 
     /// The component ids the current GroupContext requires every member's
@@ -1462,7 +1378,7 @@ impl Observer {
     ///
     /// As [`Observer::required_safe_aad`].
     pub fn required_app_components(&self) -> Result<Vec<ComponentId>, ObserverError> {
-        Ok(required_lists(self.group.group_context().extensions())?.required_app_components())
+        Ok(required_lists(self.group.group())?.required_app_components())
     }
 
     /// As [`Observer::required_safe_aad`], for the GroupContext of the epoch
@@ -1517,11 +1433,7 @@ impl Observer {
     /// The data of a component in the GroupContext `app_data_dictionary`
     /// (mls-extensions-11 §4.6).
     pub fn component(&self, component_id: ComponentId) -> Option<&[u8]> {
-        self.group
-            .group_context()
-            .extensions()
-            .app_data_dictionary()
-            .and_then(|extension| extension.dictionary().get(&component_id))
+        crate::backend::AppData::app_data(self.group.group(), component_id)
     }
 
     /// The entries of the current GroupContext's `external_senders`
@@ -1534,13 +1446,14 @@ impl Observer {
     /// Returns [`ObserverError::Encode`] if an entry cannot be encoded.
     pub fn external_senders(&self) -> Result<Vec<ExternalSender>, ObserverError> {
         self.group
-            .group_context()
-            .extensions()
+            .group()
             .external_senders()
-            .map_or_else(
-                || Ok(Vec::new()),
-                |senders| senders.iter().map(to_wire).collect(),
-            )
+            .iter()
+            .map(|bytes| {
+                ExternalSender::tls_deserialize_exact(bytes)
+                    .map_err(|e| ObserverError::Decode(e.into()))
+            })
+            .collect()
     }
 
     /// The current GroupContext's `required_wire_formats`
@@ -1559,17 +1472,8 @@ impl Observer {
     pub fn required_wire_formats(&self) -> Result<Option<WireFormats>, ObserverError> {
         let Some(bytes) = self
             .group
-            .group_context()
-            .extensions()
-            .iter()
-            .find_map(|extension| match extension {
-                Extension::Unknown(id, data)
-                    if *id == crate::wire::REQUIRED_WIRE_FORMATS_EXTENSION =>
-                {
-                    Some(&data.0)
-                }
-                _ => None,
-            })
+            .group()
+            .group_extension(crate::wire::REQUIRED_WIRE_FORMATS_EXTENSION)
         else {
             return Ok(None);
         };
@@ -1584,10 +1488,7 @@ impl Observer {
     ///
     /// Returns [`ObserverError::Encode`] if it cannot be encoded.
     pub fn group_context(&self) -> Result<Vec<u8>, ObserverError> {
-        self.group
-            .group_context()
-            .tls_serialize_detached()
-            .map_err(|e| ObserverError::Encode(e.into()))
+        self.group.group_context()
     }
 
     /// The TLS-encoded ratchet tree (RFC 9420 §12.4.3.3) of the current
@@ -1597,10 +1498,7 @@ impl Observer {
     ///
     /// Returns [`ObserverError::Encode`] if it cannot be encoded.
     pub fn ratchet_tree(&self) -> Result<Vec<u8>, ObserverError> {
-        self.group
-            .export_ratchet_tree()
-            .tls_serialize_detached()
-            .map_err(|e| ObserverError::Encode(e.into()))
+        self.group.ratchet_tree()
     }
 
     /// Rebuilds the GroupInfo of the current epoch from a PartialGroupInfo
@@ -1649,18 +1547,18 @@ impl Observer {
             // The extension goes last. ratchet-tree-options-02 §4
             let mut list: Vec<Extension> = extensions.iter().cloned().collect();
             list.push(Extension::RatchetTree(RatchetTreeExtension::new(
-                self.group.export_ratchet_tree(),
+                self.group.public().export_ratchet_tree(),
             )));
             extensions = Extensions::from_vec(list)
                 .map_err(|e| ObserverError::InvalidPartialGroupInfo(e.into()))?;
         }
 
         let tbs = self.group_info_tbs(&extensions, committer)?;
-        let leaf = self.group.leaf(committer).ok_or_else(|| {
+        let leaf = self.group.group().leaf(committer.u32()).ok_or_else(|| {
             ObserverError::InvalidPartialGroupInfo("the committer's leaf is blank".into())
         })?;
         label::verify_with_label(
-            leaf.signature_key().as_slice(),
+            leaf.signature_key(),
             GROUP_INFO_LABEL,
             &tbs,
             partial.signature(),
@@ -1710,11 +1608,11 @@ impl Observer {
         })?;
         let signature = VLBytes::tls_deserialize_exact(signature)
             .map_err(|e| ObserverError::InvalidGroupInfo(e.into()))?;
-        let leaf = self.group.leaf(committer).ok_or_else(|| {
+        let leaf = self.group.group().leaf(committer.u32()).ok_or_else(|| {
             ObserverError::InvalidGroupInfo("the committer's leaf is blank".into())
         })?;
         label::verify_with_label(
-            leaf.signature_key().as_slice(),
+            leaf.signature_key(),
             GROUP_INFO_LABEL,
             &tbs,
             signature.as_slice(),
@@ -1729,18 +1627,12 @@ impl Observer {
         extensions: &Extensions<OpenMlsGroupInfo>,
         signer: LeafNodeIndex,
     ) -> Result<Vec<u8>, ObserverError> {
-        let mut tbs = encode(self.group.group_context())?;
+        let mut tbs = self.group.group_context()?;
         tbs.extend(encode(extensions)?);
-        tbs.extend(encode(self.group.confirmation_tag())?);
+        tbs.extend(self.group.confirmation_tag()?);
         tbs.extend(encode(&signer)?);
         Ok(tbs)
     }
-}
-
-/// Converts an OpenMLS value to the [`crate::wire`] type with the same TLS
-/// encoding.
-fn to_wire<T: Deserialize>(value: &impl Serialize) -> Result<T, ObserverError> {
-    T::tls_deserialize_exact(encode(value)?).map_err(|e| ObserverError::Encode(e.into()))
 }
 
 /// TLS-encodes `value`.

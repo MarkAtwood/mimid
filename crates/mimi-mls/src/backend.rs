@@ -20,6 +20,7 @@ pub mod openmls;
 use crate::{
     ComponentId, Connection, Error,
     member::{MemberError, Sender},
+    observer::ObserverError,
     store::StoredKeyPackage,
     wire::{KeyPackageRef, ProposalRef},
 };
@@ -442,6 +443,221 @@ pub struct Session<'a, S, K> {
     pub owner: &'a [u8],
     /// The key this member signs with.
     pub signer: &'a K,
+}
+
+/// What an observer works through: a [`Session`] with no signing key,
+/// because an observer holds none. It reads a group and validates what
+/// others send; it never signs (`observer.rs`).
+pub type Watch<'a, S> = Session<'a, S, ()>;
+
+/// A non-member's view of one MLS group, as the hub and followers keep
+/// it: the ratchet tree, the GroupContext and the cached proposals, and
+/// no secrets (RFC 9420 §12.4.3.2 calls this the public state).
+///
+/// Its errors are [`ObserverError`], as a member's are [`MemberError`]:
+/// the two roles refuse different things, and a shared vocabulary would
+/// have to carry a member's Commit and send failures into code that
+/// cannot reach them.
+///
+/// Read through [`GroupView`], as a member's group is: everything the
+/// rules ask of a tree and a context is the same question here, so
+/// there is no second set of readers. What this trait adds is what only
+/// a non-member does — build from a GroupInfo, and validate without
+/// being able to decrypt.
+pub trait MlsObserver: Sized {
+    /// The library's state ([`MlsState`]).
+    type State;
+    /// A message this observer has validated, not yet applied. Same
+    /// role as [`MlsMember::Processed`].
+    type Processed;
+    /// A Commit this observer has staged, not yet applied.
+    type Staged;
+
+    /// Builds the group `group_info` describes, from `ratchet_tree` or
+    /// the GroupInfo's own `ratchet_tree` extension, and stores it.
+    ///
+    /// `check` sees the group before it is kept, and a refusal leaves
+    /// nothing stored (decision mimid-krmn.10). A library that must
+    /// write before it can expose the tree is free to write and then
+    /// delete; what the caller is promised is the end state, not how it
+    /// is reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Decode`] if `group_info` or
+    /// `ratchet_tree` does not decode,
+    /// [`ObserverError::UnexpectedMessage`] if the message is not a
+    /// GroupInfo, [`ObserverError::MissingRatchetTree`] if neither
+    /// source has a tree, [`ObserverError::InvalidGroupInfo`] if the
+    /// GroupInfo does not verify against the tree, and whatever
+    /// `check` returns.
+    fn from_group_info<T>(
+        watch: Watch<'_, Self::State>,
+        group_info: &[u8],
+        ratchet_tree: Option<&[u8]>,
+        check: impl FnOnce(&dyn GroupView) -> Result<T, ObserverError>,
+    ) -> Result<(Self, T), ObserverError>;
+
+    /// The group as the rules read it.
+    fn group(&self) -> &dyn GroupView;
+
+    /// The current GroupContext's `group_id` (RFC 9420 §8.1).
+    fn group_id(&self) -> &[u8];
+
+    /// The current GroupContext's `epoch` (RFC 9420 §8.1).
+    fn epoch(&self) -> u64;
+
+    /// The TLS-encoded `confirmation_tag` of the current epoch (RFC
+    /// 9420 §8.1), as it appears in a GroupInfo's signed content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Encode`] if the tag does not encode.
+    fn confirmation_tag(&self) -> Result<Vec<u8>, ObserverError>;
+
+    /// The TLS-encoded GroupContext of the current epoch (RFC 9420
+    /// §8.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Encode`] if the context does not
+    /// encode.
+    fn group_context(&self) -> Result<Vec<u8>, ObserverError>;
+
+    /// The TLS-encoded ratchet tree of the current epoch (RFC 9420
+    /// §12.4.3.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Encode`] if the tree does not encode.
+    fn ratchet_tree(&self) -> Result<Vec<u8>, ObserverError>;
+
+    /// Validates `message`, a PublicMessage or, with `receiver`, a
+    /// SemiPrivateMessage (semiprivatemessage-08 §3.3), against the
+    /// current epoch. Nothing is applied.
+    ///
+    /// `resolve` settles a Commit's AppDataUpdates, as
+    /// [`MlsMember::process`]'s does; it is not called for a message
+    /// that carries none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Decode`] if `message` does not decode,
+    /// [`ObserverError::UnexpectedMessage`] for any other body or a
+    /// SemiPrivateMessage with no key, [`ObserverError::Process`] if
+    /// the library refuses it, and whatever `resolve` returns.
+    fn process(
+        &mut self,
+        watch: Watch<'_, Self::State>,
+        message: &[u8],
+        receiver: Option<ExternalReceiver<'_>>,
+        resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, ObserverError>,
+    ) -> Result<Self::Processed, ObserverError>;
+
+    /// Who sent `processed`, as the library authenticated it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::UnexpectedMessage`] if the sender is
+    /// one this group cannot have.
+    fn sender(&self, processed: &Self::Processed) -> Result<Sender, ObserverError>;
+
+    /// `processed`'s SafeAAD components (mls-extensions-11 §4.9), or
+    /// `None` if it carries none.
+    fn safe_aad(&self, processed: &Self::Processed) -> Option<Vec<(ComponentId, Vec<u8>)>>;
+
+    /// What `processed` turned out to be.
+    fn content(&self, processed: Self::Processed) -> ProcessedContent<Self::Staged>;
+
+    /// `staged` as the rules read it, against the current epoch.
+    fn staged_view<'a>(
+        &'a self,
+        staged: &'a Self::Staged,
+        committer: Option<u32>,
+    ) -> StagedView<'a>;
+
+    /// The leaf index an external Commit's sender joined at.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Process`] if `staged` is not an
+    /// external Commit.
+    fn external_commit_sender(&self, staged: &Self::Staged) -> Result<u32, ObserverError>;
+
+    /// `processed` as a proposal, or `None` if it is not one. Read
+    /// before anything is stored, as [`MlsMember::proposal`] is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Encode`] if its reference cannot be
+    /// computed.
+    fn proposal<'a>(
+        &self,
+        processed: &'a Self::Processed,
+    ) -> Result<Option<CachedProposal<'a>>, ObserverError>;
+
+    /// The proposals `staged` covers, inline and by reference, in the
+    /// Commit's own order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Encode`] if a reference cannot be
+    /// computed.
+    fn staged_proposals<'a>(
+        &self,
+        staged: &'a Self::Staged,
+    ) -> Result<Vec<CachedProposal<'a>>, ObserverError>;
+
+    /// Stores `proposal` for a later Commit to include by reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Merge`] if the store refuses it.
+    fn store_proposal(
+        &mut self,
+        watch: Watch<'_, Self::State>,
+        proposal: Self::Processed,
+    ) -> Result<(), ObserverError>;
+
+    /// Calls `read` with the proposals stored against the current
+    /// epoch, in the order they arrived (decision mimid-1wgh.4.65).
+    ///
+    /// A callback, not a returned list, because a library may hold
+    /// these in its store rather than in the group: it reads them into
+    /// memory for the call, and the views borrow from that.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Merge`] if the store cannot be read,
+    /// [`ObserverError::Encode`] if a proposal reference cannot be
+    /// computed, and whatever `read` returns.
+    fn cached_proposals<T>(
+        &self,
+        watch: Watch<'_, Self::State>,
+        read: impl FnOnce(&[CachedProposal<'_>]) -> Result<T, ObserverError>,
+    ) -> Result<T, ObserverError>;
+
+    /// Applies `staged`, moving the group to the next epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Merge`] if the library or the store
+    /// refuses it.
+    fn merge_staged(
+        &mut self,
+        watch: Watch<'_, Self::State>,
+        staged: Self::Staged,
+    ) -> Result<(), ObserverError>;
+}
+
+/// The key an external receiver reads a SemiPrivateMessage with
+/// (semiprivatemessage-08 §3.3).
+pub struct ExternalReceiver<'a> {
+    /// Which external receiver this is: the hash reference the group
+    /// lists it under.
+    pub reference: &'a [u8],
+    /// Its HPKE private key.
+    pub private_key: &'a [u8],
 }
 
 /// What mimid asks a library to put in a leaf (RFC 9420 §7.2).
@@ -1213,7 +1429,15 @@ pub struct ProposalSpec<'a> {
 pub struct CachedProposal<'a> {
     /// Its `ProposalRef` (RFC 9420 §5.2), which names it in
     /// [`MlsMember::commit`] and [`MlsMember::remove_proposal`].
+    ///
+    /// For a proposal a Commit carries inline this is the value the
+    /// library computes over it, which is not a ProposalRef anything
+    /// else will match: see `inline`.
     pub reference: ProposalRef,
+    /// Whether a Commit carried this proposal inline (RFC 9420 §12.4,
+    /// `ProposalOrRef`) rather than by reference. An inline proposal
+    /// was never stored, so no `reference` names it.
+    pub inline: bool,
     /// Who sent it, as the library authenticated it.
     pub sender: Sender,
     /// Which proposal it is, and what mimid reads from it.
@@ -1252,8 +1476,10 @@ impl CachedProposal<'_> {
 /// each other, because those could be set together and mean nothing: a
 /// proposal is one of these.
 pub enum ProposalKind<'a> {
-    /// RFC 9420 §12.1.1, with the KeyPackage's leaf.
-    Add(&'a dyn LeafView),
+    /// RFC 9420 §12.1.1, with the KeyPackage's leaf and its reference
+    /// (RFC 9420 §5.2), which a hub reports so a client can match the
+    /// Add to the KeyPackage it published.
+    Add(&'a dyn LeafView, KeyPackageRef),
     /// RFC 9420 §12.1.2, with the leaf that replaces the sender's.
     Update(&'a dyn LeafView),
     /// RFC 9420 §12.1.3, with the leaf index it removes.
@@ -1270,9 +1496,11 @@ pub enum ProposalKind<'a> {
     /// it proposes, each TLS-encoded as [`ContextView::external_senders`]
     /// gives them. Empty when it proposes none.
     GroupContextExtensions(Vec<Vec<u8>>),
-    /// A proposal mimid's rules do not read: PreSharedKey,
-    /// ReInit, ExternalInit, or one this backend does not know.
-    Other,
+    /// Any other proposal, by its `proposal_type` (RFC 9420 §17.4):
+    /// PreSharedKey, ReInit, ExternalInit, an mls-extensions type this
+    /// backend does not read, or one it does not know. mimid's rules
+    /// do not read these; a hub reports that one was there.
+    Other(u16),
 }
 
 #[cfg(test)]

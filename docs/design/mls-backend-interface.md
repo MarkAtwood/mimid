@@ -569,23 +569,84 @@ commit builder exposes nothing.
 `OpenMlsMember::from_mls_group` is deleted, and `member.rs` no longer
 names `MlsGroup` at all.
 
-### What is left
+## 6. Stage 3: `MlsObserver`
 
-`observer.rs` still resolves an incoming Commit's AppDataUpdates
-itself, through `app_data_ops_of` and `write_resolved`, and builds its
-staged view through a free function rather than the trait, because it
-holds a `PublicGroup` and not an `OpenMlsMember`. That is stage 3.
+An observer is a non-member's view of one group, which the hub and
+followers keep. Its errors are `ObserverError`, not `MemberError`: the
+two roles refuse different things, and one shared vocabulary would
+have to carry a member's Commit, send and out-of-sync failures into
+code that cannot reach them. A lossy `From` between the two was the
+alternative, and was rejected.
+
+Almost all of an observer's *reading* needed no new surface.
+`GroupView`, `ContextView` and `AppData` already answer every question
+its rules ask, and `PublicGroup` already implemented them for stage 2.
+So `MlsObserver` adds only what a non-member does differently: build
+from a GroupInfo, validate without being able to decrypt, and propose
+as an external sender.
+
+`Watch<'a, S>` is `Session<'a, S, ()>`: an observer holds no signing
+key, and a type alias says so without a second struct or a churn of
+field accesses.
+
+### `from_group_info`: refuse after the write, promise before it
+
+This is the mirror image of the Welcome and external-join paths.
+Those could check before the library stored anything; here
+`PublicGroup::from_external` stores as it builds, so the OpenMLS
+backend writes, runs the caller's `check`, and deletes again on a
+refusal. The trait promises the caller an end state — nothing stored
+if `check` refuses — and leaves the route to the backend. A library
+that can expose a tree before committing it simply checks first.
+
+### What the observer port found
+
+No defect of the kind stage 2 turned up, because the methods being
+ported all had live callers already: that is the whole argument for
+porting a body rather than writing to a signature. What it did turn
+up was missing *detail* in the seam, each caught by a test:
+
+- `CachedProposal` had no `inline` flag. A Commit carries a proposal
+  inline or by reference (RFC 9420 §12.4), and OpenMLS gives an inline
+  one an internal hash that is not a ProposalRef. The first port
+  reported every proposal as referenced, and
+  `two_record_changes_compose_in_one_commit` failed on exactly that.
+- `ProposalKind::Add` carried no KeyPackageRef, which a hub reports so
+  a client can match the Add to the KeyPackage it published.
+- `ProposalKind::Other` collapsed PreSharedKey, ReInit, ExternalInit,
+  `app_ephemeral` and unknown types into one case. mimid's *rules* do
+  not read them, but a hub's report names them, so `Other` now carries
+  the `proposal_type` and the report maps the number.
+
+Deleted as dead once the port landed: `Observer::validate`, the
+observer's `to_wire`, `member::convert_sender`, and
+`SharedError::Encode` and `SharedError::UnexpectedMessage`, whose only
+constructor was `convert_sender`.
+
+### What stage 3 did not finish
+
+Two functions in `observer.rs` still read OpenMLS's own data model
+through `OpenMlsObserver::public()`, and each needs new seam surface
+rather than a mechanical port (bead mimid-xhtb.8):
+
+- `check_stored_proposals`: the key-uniqueness walk of RFC 9420 §12.2
+  needs each Add's init key and each Add's and Update's encryption
+  key. `LeafView` carries neither, and an init key belongs to the
+  KeyPackage rather than to the leaf, so this wants a KeyPackage view.
+- `group_info`: rebuilding a GroupInfo's extension list
+  (ratchet-tree-options-02 §4) uses the library's
+  `Extensions<GroupInfo>` throughout, the ratchet-tree extension
+  included. Neutralizing it means a neutral extension list in `wire`,
+  a larger change than this stage.
 
 `member.rs` names `StagedWelcome`, `PublicGroup` and `RatchetTreeIn`
 in one place still: the two previews that read an *unverified*
 GroupInfo (`welcome_group`, `group_info_details`) rather than a staged
 Welcome, and so hold the library's own `GroupContext`. They store
 nothing and judge nothing; they exist to show a user what an invite
-claims to be. Moving them behind the interface is worth doing when
-stage 3 is done, not before, because what they should hand back is the
-same view question the observer will settle.
+claims to be.
 
-## 6. Limitations
+## 7. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with
   one implementation is a description of that implementation until

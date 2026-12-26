@@ -1,0 +1,3 @@
+{"id":"01a2b484-ac9d-774e-82df-f1085f7ecf9b","issue_id":"mimid-xhtb.8","event_type":"created","actor":"claude-code/6ef004e3","old_value":"","new_value":"","created_at":"2026-12-26T22:42:03.549479797Z"}
+{"id":"01a2b484-aca4-7724-a172-fe86b5f9a7a4","issue_id":"mimid-xhtb.8","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: architecture","created_at":"2026-12-26T22:42:03.55646908Z"}
+{"id":"01a2b484-acad-775b-85b7-221f24d3b67b","issue_id":"mimid-xhtb.8","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: mls","created_at":"2026-12-26T22:42:03.565482876Z"}

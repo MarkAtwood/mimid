@@ -165,6 +165,17 @@ impl StoreOf<crate::backend::openmls::OpenMlsState> {
 
     /// What a backend works through ([`crate::backend::Session`]): this
     /// store's state, connection and owner, with `signer` to sign with.
+    /// What an observer works through: this store, with no signing key
+    /// ([`crate::backend::Watch`]).
+    pub(crate) fn watch(&self) -> crate::backend::Watch<'_, crate::backend::openmls::OpenMlsState> {
+        crate::backend::Session {
+            state: &self.state,
+            connection: &self.connection,
+            owner: &self.owner,
+            signer: &(),
+        }
+    }
+
     pub(crate) fn session<'a>(
         &'a self,
         signer: &'a openmls_basic_credential::SignatureKeyPair,
