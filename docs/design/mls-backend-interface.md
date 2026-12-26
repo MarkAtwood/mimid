@@ -151,7 +151,147 @@ every stage. No emls implementation in this bead: if emls lacks
 something, the gap is filed in the emls repo rather than emulated here
 (bead mimid-xhtb.3 carries the backend itself).
 
-## 5. Limitations
+## 5. Stage 2: what `MlsMember` must expose
+
+Taken from the call sites rather than from the public API: `Member`'s 54
+public methods reach the library at 70 places, through 19 group
+operations and three constructors. Everything else in those 4,326 lines
+is mimid's own policy and stays.
+
+**Constructors.** Create a group, join one by Welcome, join one by
+external Commit, and load one that is already stored. External join
+carries by-value AppDataUpdate proposals (emls-pzqw.18, closed).
+
+**The group's current state**, all read-only: group id, epoch, own leaf
+index, own leaf, is-active, members, extensions, the epoch
+authenticator, the exported ratchet tree, the ciphersuite, the group's
+configuration, and the public group a non-member reconstruction needs.
+
+**Changing the group.** Commit, with by-value adds, removes and
+AppDataUpdates, with cached proposals included by reference in the
+caller's order and the whole Commit failing if one is invalid
+(emls-pzqw.19, closed; decision mimid-1wgh.4.65). Propose, and process
+an incoming message. Each takes the caller's component closure.
+
+**The pending Commit, as a persisted object**: whether one exists, the
+identities it adds, merge it, clear it, and merge a staged Commit that
+is not the pending one. OpenMLS's commit builder replaces a pending
+Commit without a word (bead mimid-hehk.90), so refusing that is mimid's
+check above the trait, not the library's.
+
+**The proposal store**: list the cached proposals, store one, remove one
+by reference.
+
+**SafeAAD**: set the items the next message carries, or clear them.
+
+### The library materializes its own leaves
+
+`identity.rs` builds OpenMLS's `Capabilities` and
+`Extensions<LeafNode>` directly, and `crate::wire` has no neutral
+equivalent, so mimid's policy code speaks the library's types at exactly
+the point a leaf is made. Two ways out, and the choice matters more than
+any signature below:
+
+- **The library materializes them** from what mimid asks for in MLS
+  terms: which credential types, which extension and component ids,
+  which wire formats, which `app_data_dictionary` entries. mimid keeps
+  deciding what goes in a leaf; the library decides how to hold it, and
+  mimid never names the result except as an opaque associated type
+  passed straight back. Chosen.
+- **mimid encodes them** and hands over bytes the library parses. True
+  to "sign the exact bytes as received", but it makes `check_leaf` parse
+  back what it just wrote, and every operation pays a round trip to move
+  structures that never leave the process.
+
+### mimid reads the library's leaves, and that is the real interface
+
+Counting the operations undercounts the work, because the group handle
+is the small part. Across `member.rs`, `didwebvh.rs`, `observer.rs` and
+`identity.rs` there are 13 references to `MlsGroup` and 105 to
+`LeafNode`, 99 to `Credential`, 19 to `PublicGroup` and 12 to
+`StagedCommit`: mimid's validation walks the library's tree itself.
+`check_staged_leaves`, `check_proposal_leaf`, `check_leaf`,
+`check_credential` and the whole `didwebvh.rs` bridge are mimid's policy
+written against OpenMLS's object model, and no list of group operations
+moves them.
+
+One function is the hinge. `didwebvh::resulting_leaves` takes a
+`StagedCommit` and a `PublicGroup` and returns the leaves of the epoch
+that Commit leads to, as `ResultingLeaf { leaf, index, replaces, changed }`;
+everything downstream consumes that and not the group. So **the backend
+computes the resulting leaves** and returns them as neutral views, and
+mimid's policy over leaves stops naming the library at all. The
+alternative, carrying `StagedCommit` and `PublicGroup` as opaque
+associated types, needs a dozen tree-walking methods and leaves every
+check written against trait generics for no gain.
+
+The view is small, and `crate::wire` already has most of it: a leaf is
+its signature key, its encryption key, its credential as
+[`wire::Credential`] (type plus content, which is all `check_credential`
+and the did:webvh rules read), its `app_data_dictionary` as
+[`wire::AppDataDictionary`], which already has the `get` and `entries`
+that `check_leaf` wants, and the capability lists. `mls_didwebvh::rules::Leaf`
+is already an abstract leaf, so the rules layer needs no change: only
+mimid's bridge to it does.
+
+Two consequences for the shape:
+
+- `Identity` becomes generic in the same change. It holds a
+  `StoreOf` and hands out a provider of its own, so `MemberOf<B>`
+  cannot take a `&Identity` that names one backend.
+- The switchover is not divisible into read-only and mutating halves.
+  Once `MemberOf<B>` holds `B::Group`, that handle is opaque, so every
+  one of the 70 touch points moves together.
+
+So stage 2 lands as two commits (Mark, 2026-12-25), split where the
+contract ends rather than inside the switchover:
+
+- **2a**, the contract: the neutral leaf views, `MlsMember`, the OpenMLS
+  implementation of both, and tests that drive it through real groups.
+  It lands code nothing calls yet, which is the price of reviewing the
+  contract on its own and of proving it is satisfiable before 3,000
+  lines move onto it.
+- **2b**, the switchover: `Member` becomes `MemberOf<B>`, `Identity`
+  becomes `IdentityOf<B>`, the aliases keep the 76 outside files
+  unchanged, and the policy code moves onto the views.
+
+### What writing the implementation changed
+
+Six things in the contract above were wrong until OpenMLS was made to
+satisfy it, which is the argument for landing 2a before 2b:
+
+- **A Commit covers the whole proposal store.** `commit` took a list of
+  `ProposalRef`s to cover, which neither side does: OpenMLS commits the
+  store, and mimid chooses by removing from the store first
+  (`discard_proposals_not_held`, `discard_own_proposals`). The argument
+  is gone and the curation is written into the contract.
+- **An external Commit takes no list of members to remove.** RFC 9420
+  §12.2 allows it one Remove, of an earlier leaf of the joiner, which
+  only the library can find because only it has the tree. `Member::join_external`
+  never took such a list either; the trait had invented one.
+- **`Mls` does not name a member type yet.** Adding
+  `type Member: MlsMember` made the storage-only backend in
+  `backend.rs`'s tests — the one that proves `MlsState` is a seam and
+  not OpenMLS under another name — have to stub all forty methods to
+  satisfy a bound nothing reads. It arrives in 2b with `MemberOf<B>`,
+  which is the code that needs it.
+- **`LeafView` is implemented on OpenMLS's `LeafNode` itself**, which
+  the orphan rule allows because the trait is this crate's. A newtype
+  would have to be stored somewhere to be borrowed as `&dyn LeafView`,
+  so walking a tree would cost a `Box` per leaf.
+- **`external_senders` reads as encoded bytes** and writes as parts.
+  OpenMLS keeps that type's accessors private, which is why
+  `didwebvh.rs` hand-parses a length prefix today; reading them back
+  through `wire::ExternalSender` ends that, and the asymmetry is
+  honest because building one and reading one are not the same problem.
+- **A leaf's `encryption_key` is not on the view.** No consumer needs
+  the octets: `Observer` compares keys for RFC 9420 §7.2's uniqueness
+  rule, `member_encryption_keys` takes them from the group's member
+  listing, and the one place that deletes a key pair is inside the
+  backend. OpenMLS keeps them private on a LeafNode, so putting them
+  here would mean re-encoding a key to read it back.
+
+## 6. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with
   one implementation is a description of that implementation until

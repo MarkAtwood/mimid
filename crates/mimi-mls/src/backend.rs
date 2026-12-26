@@ -17,7 +17,12 @@
 
 pub mod openmls;
 
-use crate::{Connection, Error, store::StoredKeyPackage, wire::KeyPackageRef};
+use crate::{
+    ComponentId, Connection, Error,
+    member::{MemberError, Sender},
+    store::StoredKeyPackage,
+    wire::{KeyPackageRef, ProposalRef},
+};
 
 pub use openmls::OpenMls;
 
@@ -29,6 +34,13 @@ pub use openmls::OpenMls;
 pub trait Mls {
     /// The library's own state in the caller's database.
     type State: MlsState;
+    // A `Member: MlsMember` belongs here, and arrives with the code that
+    // needs it: `MemberOf<B>` in stage 2b of bead mimid-xhtb.2. Adding it
+    // now would make every backend name a member type before anything
+    // reads it, which for the storage-only backend this crate tests with
+    // would mean stubbing all of `MlsMember` to satisfy a bound nothing
+    // uses. [`MlsMember`] carries its own `State` and `Signer` meanwhile,
+    // so the two traits already agree on what must line up.
 }
 
 /// An MLS library's state in the caller's SQLite database.
@@ -110,6 +122,761 @@ pub trait MlsState: Sized {
         owner: &[u8],
         reference: &KeyPackageRef,
     ) -> Result<(), Error>;
+}
+
+/// One leaf of a group's ratchet tree, as the backend presents it.
+///
+/// mimid's leaf policy — the credential checks, the
+/// `app_data_dictionary` checks of mls-extensions-11 §5, and the
+/// did:webvh group rules — reads leaves through this trait and never
+/// names the library's own LeafNode. That is the point of the trait: the
+/// four files that hold that policy make 105 references to OpenMLS's
+/// `LeafNode` and 99 to its `Credential` against 13 to `MlsGroup`, so
+/// the leaf is the interface and the group handle is the small part
+/// (`docs/design/mls-backend-interface.md` §5).
+///
+/// It is used behind `&dyn`, deliberately. A short-lived read-only
+/// window over a leaf the library already holds costs one indirect call
+/// per question, on a path that also parses X.509 and verifies did:webvh
+/// logs, and in exchange mimid's policy stays non-generic. The choice
+/// against `Box<dyn Mls>` for the engine itself (§2) was about keeping
+/// two engines distinguishable in one build, which this does not touch.
+///
+/// A leaf's `encryption_key` is deliberately absent. No consumer needs
+/// its octets: `Observer` compares keys for the uniqueness rule of
+/// RFC 9420 §7.2 rather than reading them, `Member::member_encryption_keys`
+/// takes them from the group's member listing, and the one place that
+/// deletes a key pair is inside the backend. OpenMLS keeps them private
+/// on a LeafNode, so adding them here would mean re-encoding a key to
+/// read it back, which is what this interface exists to avoid. A later
+/// stage that needs leaf keys compared adds a token for comparing them,
+/// not their bytes.
+///
+/// Every method answers from the leaf as received. An implementation
+/// neither validates nor normalizes: a malformed `app_data_dictionary`
+/// reads as having no entries, because mimid's rule for a leaf's
+/// untrusted list is that an absent or malformed one counts as empty
+/// (`member::first_unsupported`), and a backend that failed instead
+/// would turn one member's bad leaf into a refusal for the group.
+pub trait LeafView {
+    /// The leaf's `signature_key` octets (RFC 9420 §7.2).
+    fn signature_key(&self) -> &[u8];
+
+    /// The leaf credential's `credential_type` (RFC 9420 §5.3).
+    fn credential_type(&self) -> u16;
+
+    /// The leaf credential's content: the bytes after `credential_type`,
+    /// as received. For a `basic` credential this is the `identity<V>`
+    /// content, for `x509` the certificate chain, and for `did_webvh`
+    /// the encoded credential (draft-atwood-mls-didwebvh-credential-01).
+    ///
+    /// mimid signs and hashes what it was given, never a re-encoding
+    /// (AGENTS.md), so this returns the stored bytes and not a value the
+    /// backend rebuilt.
+    fn credential_content(&self) -> &[u8];
+
+    /// The value of the leaf's `app_data_dictionary` entry
+    /// `component_id` (mls-extensions-11 §5), or `None` when the leaf
+    /// has no such entry, no dictionary, or one that does not decode.
+    fn app_data(&self, component_id: ComponentId) -> Option<&[u8]>;
+
+    /// The `component_id`s of the leaf's `app_data_dictionary`, in
+    /// ascending order; empty for a leaf with no dictionary or one that
+    /// does not decode.
+    fn app_data_ids(&self) -> Vec<ComponentId>;
+
+    /// Whether the leaf's `capabilities` list `proposal_type`
+    /// (RFC 9420 §7.2). mimid asks this of `app_data_update` before a
+    /// Commit that changes a record the leaf would have to be able to
+    /// propose a change to (mls-extensions-11 §4.7; decision
+    /// mimid-1wgh.4.81.37).
+    fn supports_proposal_type(&self, proposal_type: u16) -> bool;
+}
+
+/// A leaf of the epoch a Commit leads to, with what it replaces.
+///
+/// This is what [`MlsMember::staged_leaves`] returns, and it is the
+/// hinge of the whole interface: one call gives mimid the whole tree a
+/// Commit would produce, so the backend is the only code that walks a
+/// StagedCommit and a PublicGroup, and `didwebvh.rs` and the leaf checks
+/// above it read nothing but [`LeafView`].
+pub struct ResultingLeaf<'a> {
+    /// The leaf.
+    pub leaf: &'a dyn LeafView,
+    /// Its index before the Commit, for a leaf that was already there,
+    /// unchanged or replaced; `None` for one the Commit adds.
+    pub index: Option<u32>,
+    /// The leaf it replaces, for an Update or UpdatePath leaf.
+    pub replaces: Option<&'a dyn LeafView>,
+    /// Whether the Commit changes this leaf — adds it, updates it, or
+    /// gives it as its UpdatePath leaf — rather than keeping it as it
+    /// was.
+    pub changed: bool,
+}
+
+/// What the caller holds open while a backend works.
+///
+/// Every operation that reads or writes the library's state takes one of
+/// these rather than four arguments, and it is the whole of what
+/// [`MlsState`] promises: the caller's connection, with whatever
+/// transaction the caller has open on it, the owner whose rows the call
+/// is scoped to, and the signing key for an operation that signs.
+///
+/// It is a borrowed bundle and never stored, so a backend cannot keep a
+/// connection past the call that was given one.
+pub struct Session<'a, S, K> {
+    /// The library's state, as [`MlsState::open`] returned it.
+    pub state: &'a S,
+    /// The caller's connection, inside the caller's transaction.
+    pub connection: &'a Connection,
+    /// Whose rows this call may touch.
+    pub owner: &'a [u8],
+    /// The key this member signs with.
+    pub signer: &'a K,
+}
+
+/// What mimid asks a library to put in a leaf (RFC 9420 §7.2).
+///
+/// The library materializes the leaf from this and mimid never names the
+/// result: the alternative, mimid encoding a leaf and the library parsing
+/// it back, would make every check re-read what mimid just wrote
+/// (`docs/design/mls-backend-interface.md` §5).
+///
+/// mimid checks this spec against the group's required lists before the
+/// call, rather than checking the leaf the library built from it. The
+/// spec is the dictionary mimid intends, so the two carry the same
+/// information, and checking the spec is what keeps the round trip out.
+pub struct LeafSpec<'a> {
+    /// The leaf credential's `credential_type` (RFC 9420 §5.3).
+    pub credential_type: u16,
+    /// The leaf credential's content, which mimid encoded: a `basic`
+    /// credential's `identity<V>` content, an `x509` chain, or a
+    /// `did_webvh` credential.
+    pub credential_content: &'a [u8],
+    /// `capabilities.ciphersuites` (RFC 9420 §7.2), as §17.1 code
+    /// points.
+    pub ciphersuites: &'a [u16],
+    /// `capabilities.credentials`, the credential types this leaf's
+    /// owner can validate, including its own.
+    pub credential_types: &'a [u16],
+    /// `capabilities.proposals`, the proposal types it understands.
+    pub proposal_types: &'a [u16],
+    /// `capabilities.extensions`, the extension types it understands.
+    pub extension_types: &'a [u16],
+    /// The leaf's `app_data_dictionary` entries (mls-extensions-11 §5),
+    /// in ascending `component_id` order and without duplicates. mimid
+    /// builds the `app_components` and `safe_aad` lists among them, so
+    /// the library adds nothing of its own here.
+    pub app_data: &'a [(ComponentId, Vec<u8>)],
+    /// Whether to scatter GREASE values through the capability lists
+    /// (RFC 9420 §13.2), so that peers who ignore unknown values are
+    /// distinguishable from peers who reject them.
+    ///
+    /// The lists above already hold whatever GREASE ids mimid chose
+    /// itself; this asks the library for its own, which is the one piece
+    /// of a leaf mimid does not want to be the only source of. A library
+    /// that has no GREASE of its own satisfies this by leaving the lists
+    /// as they are: the interface asks for GREASE, not for a particular
+    /// value.
+    pub grease: bool,
+}
+
+/// What mimid asks a library to put in a new group's GroupContext.
+pub struct GroupSpec<'a> {
+    /// The `group_id` (RFC 9420 §8.1).
+    pub group_id: &'a [u8],
+    /// The `external_senders` extension (RFC 9420 §12.1.8.1), each a
+    /// signature key with the credential that authorizes it, as
+    /// `(credential_type, credential_content, signature_key)`.
+    pub external_senders: &'a [(u16, Vec<u8>, Vec<u8>)],
+    /// The GroupContext's `app_data_dictionary` entries
+    /// (mls-extensions-11 §5), in ascending order and without
+    /// duplicates.
+    pub app_data: &'a [(ComponentId, Vec<u8>)],
+    /// GroupContext extensions mimid encodes itself, as
+    /// `(extension_type, body)`: today the `required_wire_formats`
+    /// extension (ratchet-tree-options-02). The library stores and
+    /// round-trips each one without reading it, which is what
+    /// AGENTS.md requires of an unknown GroupContext extension.
+    pub extensions: &'a [(u16, Vec<u8>)],
+    /// This member's own leaf.
+    pub leaf: LeafSpec<'a>,
+}
+
+/// The messages a Commit produced, each a TLS-encoded `MLSMessage`.
+///
+/// The Commit it describes is pending until
+/// [`MlsMember::merge_pending_commit`]: nothing here is applied to the
+/// group.
+pub struct Committed {
+    /// The Commit, as a PublicMessage.
+    pub commit: Vec<u8>,
+    /// The Welcome for the members the Commit adds, if it adds any.
+    pub welcome: Option<Vec<u8>>,
+    /// The signed GroupInfo for the epoch the Commit leads to
+    /// (RFC 9420 §12.4.3).
+    pub group_info: Vec<u8>,
+}
+
+/// One AppDataUpdate a Commit carries for a component
+/// (mls-extensions-11 §4.7), as the backend read it from the Commit's
+/// proposals.
+pub enum AppDataOp {
+    /// The `update` fields of the component's update proposals, in the
+    /// order the Commit holds them.
+    Update(Vec<Vec<u8>>),
+    /// The component's single remove proposal.
+    Remove,
+}
+
+/// What an incoming message turned out to be, once the library has
+/// decrypted and authenticated it but before anything is applied.
+pub enum ProcessedContent<S> {
+    /// Decrypted application data. Its SafeAAD is read separately
+    /// ([`MlsMember::safe_aad`]), because mimid checks that before it
+    /// looks at the content.
+    Application(Vec<u8>),
+    /// A proposal, which [`MlsMember::store_proposal`] keeps for a later
+    /// Commit if mimid accepts it.
+    Proposal,
+    /// A Commit, staged and not applied: mimid checks it through
+    /// [`MlsMember::staged_leaves`] and then merges it with
+    /// [`MlsMember::merge_staged`] or drops it.
+    Commit(S),
+    /// A PrivateMessage this member sent itself, which it cannot decrypt
+    /// and needs no action on.
+    OwnMessage,
+}
+
+/// What mimid makes of the AppDataUpdates a Commit carries: the new
+/// state of each component, `None` where the Commit removes it.
+///
+/// The library asks for this in the middle of building or applying a
+/// Commit, because the resulting dictionary is part of the Commit and
+/// mimid is the only side that can compute it: mls-extensions-11 §4.7's
+/// rules are mimid's (a component gets either one remove of data that
+/// exists or one or more updates), and the new value comes from the
+/// caller's own `apply` closure, which borrows the caller's state and
+/// cannot be a registry of `'static` handlers. So the library reports
+/// the proposals it is about to commit, mimid answers with the result,
+/// and the library stores that. Nothing of §4.7 is checked by the
+/// library.
+pub type Resolved = Vec<(ComponentId, Option<Vec<u8>>)>;
+
+/// A group as one member holds it: the library's side of
+/// [`crate::member::Member`].
+///
+/// mimid's own policy is not here and does not belong here. What a room
+/// requires, which credentials are acceptable, what a leaf must list, the
+/// did:webvh rules, the order cached proposals commit in: all of that
+/// stays in `member.rs`, and this trait is what that code calls to make
+/// the library act. The split was drawn from the call sites rather than
+/// from the public API, and it is written out in
+/// `docs/design/mls-backend-interface.md` §5.
+///
+/// Leaves cross as [`LeafView`], never as the library's own type, so
+/// mimid's leaf policy reads every engine's tree the same way.
+///
+/// # Limitations
+///
+/// Nothing here is proven until a second backend implements it: a
+/// contract with one implementation describes that implementation (bead
+/// mimid-xhtb.3). It says nothing about concurrency, because every call
+/// is made under the agent's write gate or the hub's per-room turn.
+pub trait MlsMember: Sized {
+    /// The library's state, as [`Mls::State`].
+    type State: MlsState;
+
+    /// The key an identity signs with, which the library makes and keeps
+    /// in [`Self::State`]. mimid names it only to pass it back, so a
+    /// library may hold a key pair, a handle to one, or a reference to a
+    /// key it never gives out.
+    type Signer;
+
+    /// A message the library has decrypted and authenticated, held until
+    /// mimid decides what to do with it. Opaque: mimid reads it only
+    /// through this trait.
+    type Processed;
+
+    /// A Commit the library has staged and not applied. Opaque, and
+    /// dropped without a trace if mimid refuses the Commit.
+    type Staged;
+
+    /// Creates the group `spec` describes, with this member its only
+    /// leaf, and stores it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::GroupAlreadyExists`] if the state already
+    /// holds a group with that id, and [`MemberError::Create`] if the
+    /// library refuses the spec or cannot build the group.
+    fn create(
+        session: Session<'_, Self::State, Self::Signer>,
+        spec: &GroupSpec<'_>,
+    ) -> Result<Self, MemberError>;
+
+    /// Joins the group a Welcome invites this member to, with
+    /// `ratchet_tree` the tree the Welcome does not carry (protocol-07
+    /// §5.3 sends it separately), and stores it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::MissingRatchetTree`] if the Welcome needs a
+    /// tree and none was given, [`MemberError::Decode`] if the Welcome
+    /// does not decode and [`MemberError::Join`] if the library refuses
+    /// it, which includes a Welcome this member holds no KeyPackage for.
+    fn join_welcome(
+        session: Session<'_, Self::State, Self::Signer>,
+        welcome: &[u8],
+        ratchet_tree: Option<&[u8]>,
+        leaf: &LeafSpec<'_>,
+    ) -> Result<Self, MemberError>;
+
+    /// Joins the group `group_info` describes by external Commit
+    /// (RFC 9420 §12.4.3.2), carrying `app_updates` by value, and stores
+    /// it.
+    ///
+    /// There is no list of members to remove. RFC 9420 §12.2 allows an
+    /// external Commit at most one Remove, of an earlier leaf of the
+    /// joiner itself, and finding that leaf is the library's own work
+    /// because only it has the tree the GroupInfo describes. A joiner
+    /// cannot remove anyone else.
+    ///
+    /// The Commit is pending on return, as after [`Self::commit`]: the
+    /// caller sends it and merges when the hub accepts it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::MissingRatchetTree`] or
+    /// [`MemberError::MissingExternalPub`] if the GroupInfo lacks what an
+    /// external Commit needs, [`MemberError::InvalidGroupInfo`] if it
+    /// does not decode or verify, and [`MemberError::Commit`] if the
+    /// library cannot build the Commit.
+    fn join_external(
+        session: Session<'_, Self::State, Self::Signer>,
+        group_info: &[u8],
+        ratchet_tree: Option<&[u8]>,
+        app_updates: &[(ComponentId, AppDataOp)],
+        leaf: &LeafSpec<'_>,
+        resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, MemberError>,
+    ) -> Result<(Self, Committed), MemberError>;
+
+    /// Loads the stored group `group_id`, or `None` if the state holds
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Load`] if the stored group cannot be read
+    /// or decoded.
+    fn load(
+        state: &Self::State,
+        connection: &Connection,
+        owner: &[u8],
+        group_id: &[u8],
+    ) -> Result<Option<Self>, MemberError>;
+
+    /// The group's `group_id` (RFC 9420 §8.1).
+    fn group_id(&self) -> &[u8];
+
+    /// The group's current epoch.
+    fn epoch(&self) -> u64;
+
+    /// This member's own leaf index.
+    fn own_leaf_index(&self) -> u32;
+
+    /// Whether this member is still in the group: false once a Commit
+    /// that removed it has been merged.
+    fn is_active(&self) -> bool;
+
+    /// The group's ciphersuite, as its RFC 9420 §17.1 code point.
+    fn ciphersuite(&self) -> u16;
+
+    /// The group's `epoch_authenticator` for the current epoch
+    /// (RFC 9420 §8.2).
+    fn epoch_authenticator(&self) -> &[u8];
+
+    /// This member's own leaf, or `None` once it has been removed.
+    fn own_leaf(&self) -> Option<&dyn LeafView>;
+
+    /// Every leaf in the tree with its index, in ascending index order.
+    ///
+    /// One method for what mimid presents half a dozen ways: the member
+    /// list, the signature keys, the did:webvh members and the X.509
+    /// members are all this, read differently, and reading them is
+    /// mimid's own code.
+    fn leaves(&self) -> Vec<(u32, &dyn LeafView)>;
+
+    /// The value of the GroupContext's `app_data_dictionary` entry
+    /// `component_id` (mls-extensions-11 §5), or `None` when the group
+    /// has no such entry, no dictionary, or one that does not decode.
+    fn group_app_data(&self, component_id: ComponentId) -> Option<&[u8]>;
+
+    /// The `component_id`s of the GroupContext's `app_data_dictionary`,
+    /// in ascending order; empty when the group has none.
+    fn group_app_data_ids(&self) -> Vec<ComponentId>;
+
+    /// The GroupContext's `external_senders` (RFC 9420 §12.1.8.1), in
+    /// order, each TLS-encoded as the spec writes it.
+    ///
+    /// Encoded, where [`GroupSpec::external_senders`] gives the parts,
+    /// because the two directions are not the same problem. mimid builds
+    /// a sender and the library materializes it, as it does a leaf; but
+    /// mimid reads one with its own [`crate::wire::ExternalSender`]
+    /// codec, so bytes here mean one spec-named decoder instead of an
+    /// accessor per field. OpenMLS keeps that type's accessors private,
+    /// which is why `didwebvh.rs` hand-parses a length prefix today
+    /// (`external_sender_credential_type`); reading them back through
+    /// `wire` ends that.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Encode`] if a sender cannot be encoded.
+    fn external_senders(&self) -> Result<Vec<Vec<u8>>, MemberError>;
+
+    /// The body of the GroupContext extension `extension_type`, as
+    /// received, for an extension mimid encodes itself
+    /// ([`GroupSpec::extensions`]); `None` when the group has none.
+    fn group_extension(&self, extension_type: u16) -> Option<&[u8]>;
+
+    /// The group's ratchet tree, TLS-encoded as the `ratchet_tree`
+    /// extension's content (RFC 9420 §12.4.3.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Storage`] if the tree cannot be encoded.
+    fn ratchet_tree(&self) -> Result<Vec<u8>, MemberError>;
+
+    /// The number of bytes each PrivateMessage is padded to a multiple of
+    /// (RFC 9420 §6.3.1); 0 for none.
+    fn padding(&self) -> usize;
+
+    /// Sets [`Self::padding`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Storage`] if the change cannot be stored.
+    fn set_padding(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        block: usize,
+    ) -> Result<(), MemberError>;
+
+    /// Commits `adds` (each a TLS-encoded KeyPackage), `removes` (leaf
+    /// indices) and `app_updates` by value, together with every cached
+    /// proposal, by reference and in the order the library holds them.
+    ///
+    /// A Commit covers the whole proposal store: which cached proposals
+    /// it covers is decided before the call, by leaving in the store
+    /// exactly those it should cover ([`Self::cached_proposals`],
+    /// [`Self::remove_proposal`]). mimid curates the store because it is
+    /// the side that knows which proposals it holds the sender for and
+    /// which it has judged; a "commit these references" argument would
+    /// read as though the library filtered, and neither side does.
+    ///
+    /// One proposal the library refuses fails the whole Commit rather
+    /// than being dropped from it, which RFC 9420 §12.4 permits a
+    /// committer to do instead; mimid does not, because a Commit that
+    /// quietly covers less than the caller believed is worse than one
+    /// that fails (decision mimid-1wgh.4.65).
+    ///
+    /// `resolve` is called once with every AppDataUpdate the Commit
+    /// covers, by value and cached together, in ascending component
+    /// order, and its answer becomes the Commit's dictionary
+    /// ([`Resolved`]). It is called before the Commit is signed, so a
+    /// refusal from it leaves the group as it was.
+    ///
+    /// The Commit is pending on return and changes nothing until
+    /// [`Self::merge_pending_commit`]. Whether a pending Commit may be
+    /// replaced is mimid's question, not the library's: mimid refuses
+    /// before calling (bead mimid-hehk.90).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::InvalidKeyPackage`] if a KeyPackage in
+    /// `adds` does not decode or validate, and [`MemberError::Commit`] if
+    /// the library refuses the Commit or cannot store it.
+    fn commit(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        adds: &[&[u8]],
+        removes: &[u32],
+        app_updates: &[(ComponentId, AppDataOp)],
+        resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, MemberError>,
+    ) -> Result<Committed, MemberError>;
+
+    /// Proposes `app_updates` and `removes` in a single Proposal message,
+    /// or this member's own credential in `leaf` as an Update, and
+    /// caches it as the group's own proposals are cached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Propose`] if the library refuses the
+    /// proposal or cannot store it.
+    fn propose(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        proposal: &ProposalSpec<'_>,
+    ) -> Result<Vec<u8>, MemberError>;
+
+    /// Whether a Commit of this member's own is pending.
+    fn has_pending_commit(&self) -> bool;
+
+    /// The leaves of the epoch this member's own pending Commit leads
+    /// to, as [`Self::staged_leaves`] gives them for an incoming one;
+    /// empty when none is pending.
+    fn pending_leaves(&self) -> Vec<ResultingLeaf<'_>>;
+
+    /// Applies this member's own pending Commit, moving the group to the
+    /// next epoch. Does nothing when none is pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Commit`] if the merge cannot be stored.
+    fn merge_pending_commit(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+    ) -> Result<(), MemberError>;
+
+    /// Discards this member's own pending Commit and the key material it
+    /// staged. Does nothing when none is pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Commit`] if the state cannot be written.
+    fn clear_pending_commit(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+    ) -> Result<(), MemberError>;
+
+    /// The proposals cached for the next Commit, in the order the
+    /// library holds them.
+    fn cached_proposals(&self) -> Vec<CachedProposal<'_>>;
+
+    /// Caches `processed`, a proposal mimid has accepted, for a later
+    /// Commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Storage`] if it cannot be stored, and
+    /// [`MemberError::UnexpectedMessage`] if `processed` is not a
+    /// proposal.
+    fn store_proposal(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        processed: Self::Processed,
+    ) -> Result<(), MemberError>;
+
+    /// Drops the cached proposal `reference`. Dropping one that is not
+    /// cached does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Storage`] if the state cannot be written.
+    fn remove_proposal(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        reference: &ProposalRef,
+    ) -> Result<(), MemberError>;
+
+    /// Decrypts and authenticates `message`, a TLS-encoded `MLSMessage`,
+    /// without applying it.
+    ///
+    /// # Errors
+    ///
+    /// A Commit carrying AppDataUpdates is resolved here, before it is
+    /// staged: `resolve` is called with them as [`Self::commit`] calls
+    /// it, and the dictionary it returns becomes the staged Commit's. A
+    /// Commit with none does not call it. Resolution happens on the way
+    /// in rather than at the merge because the resolved dictionary is
+    /// part of what mimid then checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Decode`] if the message does not decode,
+    /// [`MemberError::UnexpectedMessage`] if it is not one a member
+    /// processes, and [`MemberError::Process`] if the library refuses it,
+    /// which includes a message of an epoch this member cannot decrypt.
+    fn process(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        message: &[u8],
+        resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, MemberError>,
+    ) -> Result<Self::Processed, MemberError>;
+
+    /// Who sent `processed`, as the library authenticated it. The one
+    /// sender mimid trusts: the envelope's claim is checked against it
+    /// (AGENTS.md).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::UnexpectedMessage`] if the library cannot
+    /// say, which for a message it has already authenticated means its
+    /// own state is inconsistent.
+    fn sender(&self, processed: &Self::Processed) -> Result<Sender, MemberError>;
+
+    /// The credential of `processed`'s sender, as the library
+    /// authenticated it, as `(credential_type, content)`; `None` for a
+    /// sender that has no leaf.
+    fn sender_credential(&self, processed: &Self::Processed) -> Option<(u16, Vec<u8>)>;
+
+    /// The SafeAAD items `processed` carried (mls-extensions-11 §4.9),
+    /// in ascending component order, or `None` when the group does not
+    /// use Safe AAD, which is not the same as an empty list: a group
+    /// without it accepts `authenticated_data` and surfaces none
+    /// (decision mimid-1wgh.4.32).
+    fn safe_aad(&self, processed: &Self::Processed) -> Option<Vec<(ComponentId, Vec<u8>)>>;
+
+    /// The bytes of `processed`'s `authenticated_data` after its SafeAAD.
+    /// mimid refuses a message that has any where Safe AAD is in use;
+    /// the rule is mimid's, so the library reports the bytes and judges
+    /// nothing.
+    fn tail_aad<'a>(&self, processed: &'a Self::Processed) -> &'a [u8];
+
+    /// What `processed` turned out to be.
+    fn content(&self, processed: Self::Processed) -> ProcessedContent<Self::Staged>;
+
+    /// The leaves of the epoch `staged` leads to, with what each
+    /// replaces.
+    ///
+    /// `committer` is the committer's leaf index, and `None` for an
+    /// external Commit, whose one Remove takes out an old leaf of the
+    /// joiner that its UpdatePath leaf then replaces (RFC 9420 §12.2).
+    ///
+    /// This is the one call that needs the library's object model, and
+    /// having it here is why mimid's leaf policy needs none: the backend
+    /// walks the staged Commit and the current tree, and mimid reads
+    /// [`LeafView`]s.
+    fn staged_leaves<'a>(
+        &'a self,
+        staged: &'a Self::Staged,
+        committer: Option<u32>,
+    ) -> Vec<ResultingLeaf<'a>>;
+
+    /// The AppDataUpdates `staged` carries, by component, in ascending
+    /// component order (mls-extensions-11 §4.7). mimid applies them: the
+    /// library reports them and changes nothing.
+    fn staged_app_data(&self, staged: &Self::Staged) -> Vec<(ComponentId, AppDataOp)>;
+
+    /// The leaf indices `staged` removes, as they were before the
+    /// Commit.
+    fn staged_removes(&self, staged: &Self::Staged) -> Vec<u32>;
+
+    /// Applies `staged`, moving the group to the next epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Storage`] if the new epoch cannot be
+    /// stored.
+    fn merge_staged(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        staged: Self::Staged,
+    ) -> Result<(), MemberError>;
+
+    /// Encrypts `data` as a PrivateMessage carrying `safe_aad`
+    /// (mls-extensions-11 §4.9), ascending by component id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Storage`] if the message cannot be
+    /// encrypted or its key material stored, and
+    /// [`MemberError::SafeAadNotEnabled`] if `safe_aad` is not empty and
+    /// the group does not use Safe AAD.
+    fn send(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        data: &[u8],
+        safe_aad: &[(ComponentId, Vec<u8>)],
+    ) -> Result<Vec<u8>, MemberError>;
+
+    /// Exports a secret of `length` bytes for `label` and `context`
+    /// (RFC 9420 §8.5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Export`] if the secret cannot be derived.
+    fn export_secret(
+        &self,
+        session: Session<'_, Self::State, Self::Signer>,
+        label: &str,
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>, MemberError>;
+
+    /// `SafeExportSecret(component_id)` for the current epoch
+    /// (mls-extensions-11 §4.4), the forward-secure exporter.
+    ///
+    /// Takes `&mut self` and no length because §4.4's exporter is
+    /// consumed: the source key material goes with the secret, so a
+    /// second call for the same component and epoch has nothing to
+    /// return.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::SecretConsumed`] if this component's
+    /// secret for the epoch was already consumed, which is the one
+    /// failure a new epoch fixes, and [`MemberError::Export`] for any
+    /// other (bead mimid-1wgh.129).
+    fn safe_export_secret(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+        component_id: ComponentId,
+    ) -> Result<Vec<u8>, MemberError>;
+
+    /// Deletes this group's state, including the key material of every
+    /// epoch it holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Storage`] if the state cannot be deleted.
+    fn delete(self, session: Session<'_, Self::State, Self::Signer>) -> Result<(), MemberError>;
+
+    /// Deletes the state of every epoch after the current one, for a
+    /// member that has to go back to an epoch it already had: the key
+    /// material of the later epochs, and any pending Commit
+    /// (decision mimid-1wgh.4.61).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Storage`] if the state cannot be written.
+    fn forget_later_epochs(
+        &mut self,
+        session: Session<'_, Self::State, Self::Signer>,
+    ) -> Result<(), MemberError>;
+}
+
+/// What mimid asks a library to propose ([`MlsMember::propose`]).
+///
+/// One message carries whichever of these the caller set, because mimid
+/// sends a proposal list as one message rather than one message each.
+pub struct ProposalSpec<'a> {
+    /// Leaf indices to remove (RFC 9420 §12.1.3).
+    pub removes: &'a [u32],
+    /// AppDataUpdates, in ascending component order
+    /// (mls-extensions-11 §4.7).
+    pub app_updates: &'a [(ComponentId, AppDataOp)],
+    /// A SelfRemove for this member (mls-extensions-11 §6.3).
+    pub self_remove: bool,
+    /// An Update carrying this leaf, for a member whose credential has
+    /// changed.
+    pub update: Option<&'a LeafSpec<'a>>,
+}
+
+/// A proposal the library holds for the next Commit
+/// ([`MlsMember::cached_proposals`]).
+pub struct CachedProposal<'a> {
+    /// Its `ProposalRef` (RFC 9420 §5.2), which names it in
+    /// [`MlsMember::commit`] and [`MlsMember::remove_proposal`].
+    pub reference: ProposalRef,
+    /// Who sent it, as the library authenticated it.
+    pub sender: Sender,
+    /// The leaf it removes: a Remove's `removed` (RFC 9420 §12.1.3) or a
+    /// SelfRemove's sender; `None` for any other proposal.
+    pub removes: Option<u32>,
+    /// The leaf an Add or Update proposal carries, for the leaf checks
+    /// mimid runs before a Commit covers it; `None` for any other
+    /// proposal.
+    pub leaf: Option<&'a dyn LeafView>,
 }
 
 #[cfg(test)]
