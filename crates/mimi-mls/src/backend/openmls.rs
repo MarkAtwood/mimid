@@ -326,6 +326,14 @@ impl GroupView for ::openmls::prelude::PublicGroup {
             })
             .collect()
     }
+
+    fn encryption_keys(&self) -> Vec<(u32, Vec<u8>)> {
+        // From the member listing: the library keeps the octets private
+        // on a LeafNode and public here.
+        self.members()
+            .map(|member| (member.index.u32(), member.encryption_key))
+            .collect()
+    }
 }
 
 /// The library's own credential type, for the places mimid still reads
@@ -590,9 +598,14 @@ mod tests {
         let bob_key_package = bob.key_package(KeyPackageKind::OneTime).expect("bob kp");
 
         let committed = member
-            .commit(fixture.session(), &[&bob_key_package], &[], &[], |_| {
-                unreachable!("the Commit carries no AppDataUpdate")
-            })
+            .commit(
+                fixture.session(),
+                &[&bob_key_package],
+                &[],
+                &[],
+                None,
+                |_| unreachable!("the Commit carries no AppDataUpdate"),
+            )
             .expect("commit");
         assert!(!committed.commit.is_empty());
         assert!(
@@ -663,9 +676,14 @@ mod tests {
         let bob = Identity::generate(b"bob", Store::open_in_memory().expect("store")).expect("bob");
         let bob_key_package = bob.key_package(KeyPackageKind::OneTime).expect("bob kp");
         member
-            .commit(fixture.session(), &[&bob_key_package], &[], &[], |_| {
-                unreachable!("the Commit carries no AppDataUpdate")
-            })
+            .commit(
+                fixture.session(),
+                &[&bob_key_package],
+                &[],
+                &[],
+                None,
+                |_| unreachable!("the Commit carries no AppDataUpdate"),
+            )
             .expect("commit");
 
         member
@@ -725,6 +743,59 @@ mod tests {
 #[derive(Debug)]
 pub struct OpenMlsMember {
     group: ::openmls::group::MlsGroup,
+}
+
+impl OpenMlsMember {
+    /// Wraps `group`, which stops checking the `lifetime` of leaves it
+    /// receives in Proposals and Commits (RFC 9420 §7.3; decision
+    /// mimid-1wgh.4.56: mimid judges a leaf's lifetime itself, or not at
+    /// all, and never lets the library refuse one for it).
+    ///
+    /// OpenMLS does not store the policy, so every constructor and every
+    /// reload comes through here. It is the backend's to set and not a
+    /// field of a spec, because the contract above says no library
+    /// refuses a leaf for its lifetime: a backend with no such check has
+    /// nothing to do here.
+    fn from_group(mut group: ::openmls::group::MlsGroup) -> Self {
+        group.set_leaf_node_lifetime_policy(::openmls::group::LeafNodeLifetimePolicy::Skip);
+        Self { group }
+    }
+
+    /// [`Self::from_group`], for a group `member.rs` still builds itself.
+    ///
+    /// The two joining paths — a Welcome and an external Commit — are
+    /// the ones [`MlsMember`] cannot yet express, because mimid must
+    /// check the tree and GroupContext it is offered and refuse before
+    /// the library stores anything (decision mimid-krmn.10), and
+    /// [`MlsMember::join_welcome`] gives it nowhere to do that. Until
+    /// those two take a check the way [`MlsMember::commit`] takes a
+    /// resolver, `member.rs` stages the join itself and wraps the result
+    /// here, which at least keeps the leaf lifetime policy in one place
+    /// (bead mimid-xhtb.2, stage 2b).
+    pub(crate) fn from_mls_group(group: ::openmls::group::MlsGroup) -> Self {
+        Self::from_group(group)
+    }
+
+    /// The library's group, for the two things `member.rs` does that
+    /// [`MlsMember`] cannot yet express.
+    ///
+    /// Both are about an incoming proposal. mimid checks a proposal's
+    /// leaf and its did:webvh rules and drops a duplicate before storing
+    /// it, and [`MlsMember::store_proposal`] consumes the processed
+    /// message, so there is nowhere to look first: the interface needs a
+    /// read-only view of a proposal, the way [`CachedProposal`] is one of
+    /// a stored proposal, carrying enough for
+    /// `didwebvh::check_proposal` — a GroupContextExtensions proposal's
+    /// `external_senders` and an AppDataUpdate's operation, which
+    /// [`CachedProposal`] does not have. Designing that is the next step
+    /// of bead mimid-xhtb.2, and until then `member.rs` stages the
+    /// proposal itself.
+    ///
+    /// Nothing else may use this. Every other call `member.rs` makes is
+    /// a trait method.
+    pub(crate) fn proposals_only(&mut self) -> &mut ::openmls::group::MlsGroup {
+        &mut self.group
+    }
 }
 
 /// The provider a session's state, connection and owner make.
@@ -865,7 +936,7 @@ impl MlsMember for OpenMlsMember {
                 credential_with_key(&spec.leaf, session.signer),
             )
             .map_err(|e| MemberError::Create(e.into()))?;
-        Ok(Self { group })
+        Ok(Self::from_group(group))
     }
 
     fn load(
@@ -877,7 +948,7 @@ impl MlsMember for OpenMlsMember {
         let provider = state.provider(connection, owner);
         ::openmls::group::MlsGroup::load(provider.storage(), &GroupId::from_slice(group_id))
             .map_err(|e| MemberError::Load(e.into()))
-            .map(|group| group.map(|group| Self { group }))
+            .map(|group| group.map(Self::from_group))
     }
 
     fn group_id(&self) -> &[u8] {
@@ -1010,7 +1081,13 @@ impl MlsMember for OpenMlsMember {
         safe_aad: &[(ComponentId, Vec<u8>)],
     ) -> Result<Vec<u8>, MemberError> {
         let provider = provider(&session);
-        if !safe_aad.is_empty() {
+        // mls-extensions-11 §4.9: Safe AAD is on for a group exactly
+        // when its dictionary holds the `safe_aad` component. Items are
+        // staged whenever it is on, empty list included, so a previous
+        // message's items cannot carry over.
+        let required =
+            AppData::app_data(self.group.public_group(), crate::identity::SAFE_AAD).is_some();
+        if required {
             let items = safe_aad
                 .iter()
                 .map(|(component_id, item)| {
@@ -1020,12 +1097,24 @@ impl MlsMember for OpenMlsMember {
             self.group
                 .set_safe_aad(items)
                 .map_err(|e| MemberError::InvalidSafeAad(e.into()))?;
+        } else if !safe_aad.is_empty() {
+            return Err(MemberError::SafeAadNotEnabled);
         }
-        self.group
-            .create_message(&provider, session.signer, data)
-            .map_err(|e| MemberError::Storage(e.into()))?
-            .tls_serialize_detached()
-            .map_err(|e| MemberError::Encode(e.into()))
+        match self.group.create_message(&provider, session.signer, data) {
+            Ok(message) => message
+                .tls_serialize_detached()
+                .map_err(|e| MemberError::Encode(e.into())),
+            Err(e) => {
+                // The library keeps staged items after a failure. Clear
+                // them so they cannot leak into a later message.
+                if required {
+                    self.group
+                        .set_safe_aad(Vec::new())
+                        .map_err(|e| MemberError::InvalidSafeAad(e.into()))?;
+                }
+                Err(MemberError::Send(e.into()))
+            }
+        }
     }
 
     fn export_secret(
@@ -1097,7 +1186,7 @@ impl MlsMember for OpenMlsMember {
         // has it, and so that the trait reads the same at every
         // constructor.
         let _ = leaf;
-        Ok(Self { group })
+        Ok(Self::from_group(group))
     }
 
     fn join_external(
@@ -1150,7 +1239,7 @@ impl MlsMember for OpenMlsMember {
                 e => MemberError::Join(e.into()),
             })?;
         let mut builder = builder;
-        for proposal in app_data_update_proposals(app_updates) {
+        for proposal in app_data_update_proposals(app_updates)? {
             builder = builder.add_app_data_update_proposal(proposal);
         }
         let mut builder = builder
@@ -1163,7 +1252,7 @@ impl MlsMember for OpenMlsMember {
             .map_err(|e| MemberError::Commit(e.into()))?
             .finalize(&provider)
             .map_err(|e| MemberError::Commit(e.into()))?;
-        Ok((Self { group }, committed(bundle)?))
+        Ok((Self::from_group(group), committed(bundle)?))
     }
 
     fn commit(
@@ -1172,6 +1261,7 @@ impl MlsMember for OpenMlsMember {
         adds: &[&[u8]],
         removes: &[u32],
         app_updates: &[(ComponentId, AppDataOp)],
+        credential: Option<&dyn CredentialView>,
         resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, MemberError>,
     ) -> Result<Committed, MemberError> {
         let provider = provider(&session);
@@ -1187,18 +1277,30 @@ impl MlsMember for OpenMlsMember {
                     .map_err(|e| MemberError::InvalidKeyPackage(e.into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut builder = self
-            .group
-            .commit_builder()
-            .propose_adds(key_packages)
-            .propose_removals(removes.iter().copied().map(LeafNodeIndex::new))
-            .add_proposals(
-                app_data_update_proposals(app_updates)
-                    .into_iter()
-                    .map(|proposal| {
+        let mut builder =
+            self.group
+                .commit_builder()
+                .propose_adds(key_packages)
+                .propose_removals(removes.iter().copied().map(LeafNodeIndex::new))
+                .add_proposals(app_data_update_proposals(app_updates)?.into_iter().map(
+                    |proposal| {
                         ::openmls::messages::proposals::Proposal::AppDataUpdate(Box::new(proposal))
-                    }),
-            )
+                    },
+                ));
+        if let Some(credential) = credential {
+            builder = builder.leaf_node_parameters(
+                ::openmls::prelude::LeafNodeParameters::builder()
+                    .with_credential_with_key(::openmls::prelude::CredentialWithKey {
+                        credential: ::openmls::prelude::Credential::new(
+                            credential.credential_type().into(),
+                            credential.credential_content().to_vec(),
+                        ),
+                        signature_key: session.signer.public().into(),
+                    })
+                    .build(),
+            );
+        }
+        let mut builder = builder
             .load_psks(provider.storage())
             .map_err(|e| MemberError::Commit(e.into()))?
             // Without a ratchet_tree extension: the group's config leaves
@@ -1223,38 +1325,53 @@ impl MlsMember for OpenMlsMember {
             self.group
                 .leave_group_via_self_remove(&provider, session.signer)
                 .map_err(|e| MemberError::Propose(e.into()))?
-        } else if let Some(leaf) = proposal.update {
+        } else if let Some(credential) = proposal.credential {
             let parameters = ::openmls::prelude::LeafNodeParameters::builder()
-                .with_credential_with_key(credential_with_key(leaf, session.signer))
-                .with_capabilities(capabilities(leaf, provider.rand()))
-                .with_extensions(leaf_extensions(leaf.app_data)?)
+                .with_credential_with_key(::openmls::prelude::CredentialWithKey {
+                    credential: ::openmls::prelude::Credential::new(
+                        credential.credential_type().into(),
+                        credential.credential_content().to_vec(),
+                    ),
+                    signature_key: session.signer.public().into(),
+                })
                 .build();
             self.group
                 .propose_self_update(&provider, session.signer, parameters)
                 .map_err(|e| MemberError::Propose(e.into()))?
                 .0
-        } else if let Some((component_id, AppDataOp::Update(updates))) =
-            proposal.app_updates.first()
-        {
-            let update = updates
-                .first()
-                .ok_or(MemberError::InvalidAppDataUpdate(*component_id))?;
-            self.group
-                .propose_app_data_update(
-                    &provider,
-                    session.signer,
-                    *component_id,
+        } else if let Some((component_id, operation)) = proposal.app_updates.first() {
+            let operation = match operation {
+                AppDataOp::Update(updates) => {
+                    let update = updates
+                        .first()
+                        .ok_or(MemberError::InvalidAppDataUpdate(*component_id))?;
                     ::openmls::messages::proposals::AppDataUpdateOperation::Update(
                         update.clone().into(),
-                    ),
-                )
+                    )
+                }
+                AppDataOp::Remove => ::openmls::messages::proposals::AppDataUpdateOperation::Remove,
+                AppDataOp::Conflict => {
+                    return Err(MemberError::InvalidAppDataUpdate(*component_id));
+                }
+            };
+            self.group
+                .propose_app_data_update(&provider, session.signer, *component_id, operation)
                 .map_err(|e| MemberError::Propose(e.into()))?
                 .0
         } else if let Some(&index) = proposal.removes.first() {
-            self.group
-                .propose_remove_member(&provider, session.signer, LeafNodeIndex::new(index))
-                .map_err(|e| MemberError::Propose(e.into()))?
-                .0
+            // A member's Remove of its own leaf is the library's
+            // `leave_group`, which every MLS library spells separately
+            // from removing somebody else (protocol-07 §3.5 step 1).
+            if index == self.group.own_leaf_index().u32() {
+                self.group
+                    .leave_group(&provider, session.signer)
+                    .map_err(|e| MemberError::Propose(e.into()))?
+            } else {
+                self.group
+                    .propose_remove_member(&provider, session.signer, LeafNodeIndex::new(index))
+                    .map_err(|e| MemberError::Propose(e.into()))?
+                    .0
+            }
         } else {
             return Err(MemberError::UnexpectedMessage);
         };
@@ -1263,11 +1380,28 @@ impl MlsMember for OpenMlsMember {
             .map_err(|e| MemberError::Encode(e.into()))
     }
 
+    fn pending_ratchet_tree(
+        &self,
+        session: Session<'_, Self::State, Self::Signer>,
+    ) -> Result<Vec<u8>, MemberError> {
+        self.group
+            .pending_commit()
+            .ok_or_else(|| MemberError::Commit("no Commit is pending".into()))?
+            .export_ratchet_tree(
+                provider(&session).crypto(),
+                self.group.export_ratchet_tree(),
+            )
+            .map_err(|e| MemberError::Commit(e.into()))?
+            .ok_or_else(|| MemberError::Commit("the pending Commit has no tree".into()))?
+            .tls_serialize_detached()
+            .map_err(|e| MemberError::Encode(e.into()))
+    }
+
     fn pending_view(&self) -> Option<StagedView<'_>> {
         let own = self.group.own_leaf_index().u32();
         self.group
             .pending_commit()
-            .map(|staged| staged_view(staged, self.group.public_group(), Some(own)))
+            .map(|staged| staged_view(staged, self.group.public_group(), Some(own), Some(own)))
     }
 
     fn cached_proposals(&self) -> Vec<CachedProposal<'_>> {
@@ -1294,11 +1428,18 @@ impl MlsMember for OpenMlsMember {
                     }
                     _ => None,
                 };
+                let app_data = match queued.proposal() {
+                    ::openmls::messages::proposals::Proposal::AppDataUpdate(update) => {
+                        Some(update.component_id())
+                    }
+                    _ => None,
+                };
                 Some(CachedProposal {
-                    reference: wire_proposal_ref(queued, self.group.ciphersuite()).ok()?,
+                    reference: wire_proposal_ref(queued).ok()?,
                     sender,
                     removes,
                     leaf,
+                    app_data,
                 })
             })
             .collect()
@@ -1334,7 +1475,17 @@ impl MlsMember for OpenMlsMember {
         let processed = self
             .group
             .process_message(&provider, message)
-            .map_err(|e| MemberError::Process(e.into()))?;
+            .map_err(|e| {
+                // The library returns InvalidCommit only after verifying the
+                // signature; every earlier failure has another variant, and
+                // mimid marks a member out of sync only for the former
+                // (decision mimid-1wgh.4.60).
+                if matches!(e, ::openmls::prelude::ProcessMessageError::InvalidCommit(_)) {
+                    MemberError::InvalidCommit(e.into())
+                } else {
+                    MemberError::Process(e.into())
+                }
+            })?;
         let ::openmls::prelude::ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) =
             processed.content()
         else {
@@ -1392,7 +1543,12 @@ impl MlsMember for OpenMlsMember {
         staged: &'a Self::Staged,
         committer: Option<u32>,
     ) -> StagedView<'a> {
-        staged_view(staged, self.group.public_group(), committer)
+        staged_view(
+            staged,
+            self.group.public_group(),
+            committer,
+            Some(self.group.own_leaf_index().u32()),
+        )
     }
 
     fn merge_staged(
@@ -1409,17 +1565,55 @@ impl MlsMember for OpenMlsMember {
         &mut self,
         session: Session<'_, Self::State, Self::Signer>,
     ) -> Result<(), MemberError> {
+        use openmls_traits::storage::StorageProvider as _;
+
+        if self.group.pending_commit().is_some() {
+            return Err(MemberError::Merge(
+                "a Commit of this member is pending; it would reach the next epoch".into(),
+            ));
+        }
         let provider = provider(&session);
-        self.group
-            .clear_pending_commit(provider.storage())
-            .map_err(|e| MemberError::Commit(e.into()))?;
-        // Reload from storage: the library keeps nothing of a later epoch
-        // that the stored state does not have, so re-reading it is what
-        // forgetting them means here.
-        let group = ::openmls::group::MlsGroup::load(provider.storage(), self.group.group_id())
-            .map_err(|e| MemberError::Load(e.into()))?
-            .ok_or(MemberError::GroupNotFound)?;
-        self.group = group;
+        let storage = provider.storage();
+        let group_id = self.group.group_id().clone();
+        let load = |e: Box<dyn std::error::Error + Send + Sync>| MemberError::Load(e);
+        storage
+            .delete_encryption_epoch_key_pairs(
+                &group_id,
+                &self.group.epoch(),
+                self.group.own_leaf_index().u32(),
+            )
+            .map_err(|e| load(e.into()))?;
+        // The key pairs of this member's own Update proposals of the
+        // epoch, which a Commit applying one encrypts its path to.
+        let own_leaf_nodes: Vec<::openmls::prelude::LeafNode> = storage
+            .own_leaf_nodes(&group_id)
+            .map_err(|e| load(e.into()))?;
+        for leaf in own_leaf_nodes.iter().chain(self.group.own_leaf()) {
+            storage
+                .delete_encryption_key_pair(leaf.encryption_key())
+                .map_err(|e| load(e.into()))?;
+        }
+        storage
+            .delete_own_leaf_nodes(&group_id)
+            .map_err(|e| load(e.into()))?;
+        let mut secrets: forget::StoredEpochSecrets = storage
+            .group_epoch_secrets(&group_id)
+            .map_err(|e| load(e.into()))?
+            .ok_or_else(|| load("the group has no stored epoch secrets".into()))?;
+        forget::overwrite_init_secret(&mut secrets, |n| {
+            openmls_traits::random::OpenMlsRand::random_vec(provider.rand(), n)
+                .map_err(|e| format!("{e:?}"))
+        })
+        .map_err(|e| load(e.into()))?;
+        storage
+            .write_group_epoch_secrets(&group_id, &secrets)
+            .map_err(|e| load(e.into()))?;
+        // The group holds its epoch secrets in memory too.
+        *self = Self::from_group(
+            ::openmls::group::MlsGroup::load(storage, &group_id)
+                .map_err(|e| load(e.into()))?
+                .ok_or(MemberError::GroupNotFound)?,
+        );
         Ok(())
     }
 
@@ -1430,6 +1624,165 @@ impl MlsMember for OpenMlsMember {
         self.group
             .delete(provider(&session).storage())
             .map_err(|e| MemberError::Storage(e.into()))
+    }
+}
+
+/// The stored `GroupEpochSecrets` as data, for
+/// [`MlsMember::forget_later_epochs`]. OpenMLS's own type is private to
+/// it; the store keeps it as JSON ([`JsonCodec`]).
+mod forget {
+    use openmls_traits::storage::{CURRENT_VERSION, Entity, traits};
+
+    /// The fewest octets an `init_secret` has: `Nh` of the smallest hash
+    /// any ciphersuite uses (SHA-256, RFC 9420 §17.1). Fewer means the
+    /// stored shape is not the one this module knows, and nothing is
+    /// written.
+    const MIN_INIT_SECRET_LEN: usize = 32;
+
+    /// The stored `GroupEpochSecrets` as JSON data.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(transparent)]
+    pub(crate) struct StoredEpochSecrets(serde_json::Value);
+
+    impl Entity<CURRENT_VERSION> for StoredEpochSecrets {}
+    impl traits::GroupEpochSecrets<CURRENT_VERSION> for StoredEpochSecrets {}
+
+    /// Replaces the octets of `secrets`' `init_secret` with as many from
+    /// `random`, keeping the shape around them.
+    ///
+    /// # Errors
+    ///
+    /// The shape is not the one OpenMLS 0.9 stores (an object with an
+    /// `init_secret` holding one array of at least
+    /// [`MIN_INIT_SECRET_LEN`] octets), or `random` fails.
+    pub(super) fn overwrite_init_secret(
+        secrets: &mut StoredEpochSecrets,
+        random: impl FnOnce(usize) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let init = secrets
+            .0
+            .get_mut("init_secret")
+            .ok_or("the stored epoch secrets have no init_secret")?;
+        let octets = octet_array(init).ok_or("the stored init_secret is not one octet array")?;
+        if octets.len() < MIN_INIT_SECRET_LEN {
+            return Err("the stored init_secret is too short".to_owned());
+        }
+        let fresh = random(octets.len())?;
+        if fresh.len() != octets.len() {
+            return Err("too few random octets".to_owned());
+        }
+        for (slot, octet) in octets.iter_mut().zip(fresh) {
+            *slot = serde_json::Value::from(octet);
+        }
+        Ok(())
+    }
+
+    /// The one array of octets inside `value`, through any objects of one
+    /// field (`{"secret":{"value":{"vec":[...]}}}`); `None` for any other
+    /// shape.
+    fn octet_array(value: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
+        match value {
+            serde_json::Value::Array(items)
+                if items
+                    .iter()
+                    .all(|item| item.as_u64().is_some_and(|n| n <= 0xff)) =>
+            {
+                Some(items)
+            }
+            serde_json::Value::Object(fields) if fields.len() == 1 => {
+                fields.values_mut().next().and_then(octet_array)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `n` octets of `octet`, as JSON numbers.
+        fn octets(octet: u16, n: usize) -> serde_json::Value {
+            serde_json::Value::from(vec![octet; n])
+        }
+
+        fn secrets(init: serde_json::Value) -> StoredEpochSecrets {
+            StoredEpochSecrets(serde_json::json!({
+                "init_secret": init,
+                "exporter_secret": {"secret": {"value": {"vec": [1, 2, 3]}}},
+            }))
+        }
+
+        #[test]
+        fn the_init_secret_octets_are_replaced_and_nothing_else() {
+            let mut stored =
+                secrets(serde_json::json!({"secret": {"value": {"vec": octets(7, 32)}}}));
+            overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).unwrap();
+            assert_eq!(
+                stored.0,
+                serde_json::json!({
+                    "init_secret": {"secret": {"value": {"vec": octets(9, 32)}}},
+                    "exporter_secret": {"secret": {"value": {"vec": [1, 2, 3]}}},
+                })
+            );
+        }
+
+        /// The shape OpenMLS stores comes from OpenMLS itself, not a
+        /// hand-written copy: the exact shape is pinned, so any change to it
+        /// fails this test (bead mimid-1wgh.215).
+        #[test]
+        fn the_shape_openmls_stores_is_known() {
+            use openmls::prelude::OpenMlsProvider as _;
+            use openmls_traits::storage::StorageProvider as _;
+
+            use crate::member::Member;
+            use crate::{Identity, Store};
+
+            let identity = Identity::generate(b"shape", Store::open_in_memory().expect("store"))
+                .expect("identity");
+            let member = Member::create(&identity, b"room", &[], &[]).expect("group");
+            let group_id = openmls::prelude::GroupId::from_slice(member.group_id());
+            let provider = identity.provider();
+            let mut stored: StoredEpochSecrets = provider
+                .storage()
+                .group_epoch_secrets(&group_id)
+                .expect("read epoch secrets")
+                .expect("the new group has epoch secrets");
+            let init = stored
+                .0
+                .get("init_secret")
+                .expect("the stored epoch secrets have an init_secret");
+            let octets = init
+                .pointer("/secret/value/vec")
+                .and_then(serde_json::Value::as_array)
+                .expect("init_secret is {secret: {value: {vec: [...]}}}");
+            assert_eq!(
+                init,
+                &serde_json::json!({"secret": {"value": {"vec": octets}}}),
+                "OpenMLS's stored init_secret shape changed"
+            );
+            overwrite_init_secret(&mut stored, |n| Ok(vec![9; n]))
+                .expect("OpenMLS's stored init_secret shape is the one known here");
+        }
+
+        #[test]
+        fn an_unknown_shape_is_refused() {
+            for init in [
+                serde_json::json!({"secret": {"value": {"vec": octets(7, 31)}}}),
+                serde_json::json!({"a": octets(7, 32), "b": octets(7, 32)}),
+                serde_json::json!({"secret": {"value": {"vec": octets(7, 32), "extra": []}}}),
+                serde_json::json!({"secret": {"value": {"vec": octets(256, 32)}}}),
+                serde_json::json!("secret"),
+            ] {
+                let mut stored = secrets(init);
+                let before = stored.0.clone();
+                assert!(overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).is_err());
+                assert_eq!(stored.0, before);
+            }
+            let mut stored = StoredEpochSecrets(serde_json::json!({}));
+            let before = stored.0.clone();
+            assert!(overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).is_err());
+            assert_eq!(stored.0, before);
+        }
     }
 }
 
@@ -1471,6 +1824,7 @@ pub(crate) fn staged_view<'a>(
     staged: &'a ::openmls::group::StagedCommit,
     current: &'a ::openmls::group::PublicGroup,
     committer: Option<u32>,
+    own_leaf: Option<u32>,
 ) -> StagedView<'a> {
     // Collected first: the library yields each queued proposal by value
     // and the proposal borrows from it.
@@ -1478,14 +1832,34 @@ pub(crate) fn staged_view<'a>(
         .app_data_update_proposals()
         .map(|queued| queued.app_data_update_proposal().clone())
         .collect();
+    let removes: Vec<u32> = staged
+        .remove_proposals()
+        .map(|remove| remove.remove_proposal().removed().u32())
+        .collect();
     StagedView {
         leaves: resulting_leaves(staged, current, committer),
-        removes: staged
-            .remove_proposals()
-            .map(|remove| remove.remove_proposal().removed().u32())
-            .collect(),
         app_data: app_data_ops(app_data.iter()),
         context: staged.group_context().extensions(),
+        epoch: staged.group_context().epoch().as_u64(),
+        // From `removes` and the reader's own leaf, not the library's
+        // `self_removed()`, which answers for the group the staging
+        // ran against: an observer has no leaf of its own.
+        self_removed: own_leaf.is_some_and(|own| removes.contains(&own)),
+        removes,
+        // From the queued proposals, not `add_proposals()`: the
+        // library yields that one by value and the leaf borrows from it.
+        adds: staged
+            .queued_proposals()
+            .filter_map(|queued| match queued.proposal() {
+                ::openmls::messages::proposals::Proposal::Add(add) => {
+                    Some(add.key_package().leaf_node() as &dyn LeafView)
+                }
+                _ => None,
+            })
+            .collect(),
+        path_leaf: staged
+            .update_path_leaf_node()
+            .map(|leaf| leaf as &dyn LeafView),
     }
 }
 
@@ -1592,30 +1966,39 @@ fn app_data_ops<'a>(
 ) -> Vec<(ComponentId, AppDataOp)> {
     use ::openmls::messages::proposals::AppDataUpdateOperation;
 
-    let mut by_component: BTreeMap<ComponentId, AppDataOp> = BTreeMap::new();
-    for proposal in proposals {
-        let component_id = proposal.component_id();
-        match proposal.operation() {
-            AppDataUpdateOperation::Update(update) => match by_component.entry(component_id) {
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    if let AppDataOp::Update(updates) = entry.get_mut() {
-                        updates.push(update.as_slice().to_vec());
-                    }
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(AppDataOp::Update(vec![update.as_slice().to_vec()]));
-                }
-            },
-            AppDataUpdateOperation::Remove => {
-                by_component.insert(component_id, AppDataOp::Remove);
+    AppDataOp::merge(proposals.map(|proposal| {
+        let op = match proposal.operation() {
+            AppDataUpdateOperation::Update(update) => {
+                AppDataOp::Update(vec![update.as_slice().to_vec()])
             }
-        }
-    }
-    by_component.into_iter().collect()
+            AppDataUpdateOperation::Remove => AppDataOp::Remove,
+        };
+        (proposal.component_id(), op)
+    }))
+}
+
+/// `proposals` as mimid's [`AppDataOp`]s, for `observer.rs`, which still
+/// resolves an incoming Commit's AppDataUpdates itself (stage 3 of bead
+/// mimid-xhtb.2).
+pub(crate) fn app_data_ops_of<'a>(
+    proposals: impl Iterator<Item = &'a ::openmls::messages::proposals::AppDataUpdateProposal>,
+) -> Vec<(ComponentId, AppDataOp)> {
+    app_data_ops(proposals)
+}
+
+/// The AppDataUpdates a Commit under construction holds, by component
+/// (mls-extensions-11 §4.7).
+///
+/// `pub(crate)` for `member.rs`'s external join, the one Commit it still
+/// builds itself (bead mimid-xhtb.2, stage 2b).
+pub(crate) fn staged_app_data<G: BorrowMut<::openmls::group::MlsGroup>>(
+    builder: &::openmls::group::CommitBuilder<'_, ::openmls::group::LoadedPsks, G>,
+) -> Vec<(ComponentId, AppDataOp)> {
+    app_data_ops(builder.app_data_update_proposals())
 }
 
 /// mimid's [`Resolved`] written into `updater`.
-fn write_resolved(updater: &mut AppDataDictionaryUpdater<'_>, resolved: Resolved) {
+pub(crate) fn write_resolved(updater: &mut AppDataDictionaryUpdater<'_>, resolved: Resolved) {
     for (component_id, data) in resolved {
         match data {
             Some(data) => updater.set(ComponentData::from_parts(component_id, data.into())),
@@ -1628,7 +2011,7 @@ fn write_resolved(updater: &mut AppDataDictionaryUpdater<'_>, resolved: Resolved
 /// carries, in the order the caller gave them.
 fn app_data_update_proposals(
     app_updates: &[(ComponentId, AppDataOp)],
-) -> Vec<::openmls::messages::proposals::AppDataUpdateProposal> {
+) -> Result<Vec<::openmls::messages::proposals::AppDataUpdateProposal>, MemberError> {
     use ::openmls::messages::proposals::AppDataUpdateProposal;
 
     let mut proposals = Vec::new();
@@ -1640,9 +2023,15 @@ fn app_data_update_proposals(
                     .map(|update| AppDataUpdateProposal::update(*component_id, update.clone())),
             ),
             AppDataOp::Remove => proposals.push(AppDataUpdateProposal::remove(*component_id)),
+            // mls-extensions-11 §4.7: refused here, so a contradictory
+            // list never reaches the wire. The resolver refuses it too;
+            // whichever runs first, the Commit does not go out.
+            AppDataOp::Conflict => {
+                return Err(MemberError::InvalidAppDataUpdate(*component_id));
+            }
         }
     }
-    proposals
+    Ok(proposals)
 }
 
 /// Asks `resolve` what the Commit's dictionary becomes and gives the
@@ -1670,7 +2059,10 @@ fn apply_app_data<G: BorrowMut<::openmls::group::MlsGroup>>(
 
 /// A commit bundle's messages as [`Committed`].
 fn committed(bundle: ::openmls::group::CommitMessageBundle) -> Result<Committed, MemberError> {
-    let (commit, welcome, group_info) = bundle.into_contents();
+    // `into_messages`, not `into_contents`: [`Committed`] promises each
+    // is a whole `MLSMessage` (RFC 9420 §6), and `into_contents` hands
+    // back the bare Commit, Welcome and GroupInfo without the header.
+    let (commit, welcome, group_info) = bundle.into_messages();
     Ok(Committed {
         commit: commit
             .tls_serialize_detached()
@@ -1691,24 +2083,15 @@ fn committed(bundle: ::openmls::group::CommitMessageBundle) -> Result<Committed,
 
 /// The RFC 9420 §5.2 ProposalRef of `queued`, as mimid's own type.
 ///
-/// Computed rather than read: OpenMLS keeps a queued proposal's own
-/// reference private, so it is hashed again here from the proposal and
-/// the ciphersuite, which is what §5.2 defines it to be.
+/// Read from the queued proposal, never recomputed: §5.2 hashes the
+/// proposal's whole `AuthenticatedContent`, not the `Proposal` struct,
+/// so a reference hashed again from `queued.proposal()` would be a
+/// different value and would match nothing the hub holds.
 fn wire_proposal_ref(
     queued: &::openmls::group::QueuedProposal,
-    ciphersuite: Ciphersuite,
 ) -> Result<ProposalRef, MemberError> {
-    let encoded_proposal = queued
-        .proposal()
-        .tls_serialize_detached()
-        .map_err(|e| MemberError::Encode(e.into()))?;
-    let reference = ::openmls::ciphersuite::hash_ref::make_proposal_ref(
-        &encoded_proposal,
-        ciphersuite,
-        &RustCrypto::default(),
-    )
-    .map_err(|e| MemberError::Encode(e.into()))?;
-    let encoded = reference
+    let encoded = queued
+        .proposal_reference_ref()
         .tls_serialize_detached()
         .map_err(|e| MemberError::Encode(e.into()))?;
     ProposalRef::tls_deserialize_exact(&encoded).map_err(|e| MemberError::Decode(e.into()))

@@ -1123,7 +1123,7 @@ fn gce_from_mls_rs(
 
 fn assert_refused_by_dictionary_rule(result: Result<Incoming, MemberError>, case: &str) {
     assert!(
-        matches!(result, Err(MemberError::Process(_)))
+        matches!(result, Err(MemberError::InvalidCommit(_)))
             && format!("{result:?}").contains("CannotUpdateDictionaryDirectly"),
         "{case}: {result:?}"
     );

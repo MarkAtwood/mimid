@@ -187,8 +187,11 @@ fn after_forgetting_no_commit_that_keeps_the_leaver_can_be_followed() {
         let mut reloaded = Member::load(carol, carol_group.group_id()).expect("load");
         for member in [carol_group, &mut reloaded] {
             let result = member.process(carol, &commit, no_components);
+            // `InvalidCommit`: the signature verifies, and the Commit
+            // fails on its confirmation tag, which the forgotten
+            // secrets can no longer produce.
             assert!(
-                matches!(result, Err(MemberError::Process(_))),
+                matches!(result, Err(MemberError::InvalidCommit(_))),
                 "{kind:?}: {result:?}"
             );
             assert_eq!(member.epoch(), 1, "{kind:?}");

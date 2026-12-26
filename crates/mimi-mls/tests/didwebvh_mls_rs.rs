@@ -1240,9 +1240,12 @@ fn mimid_refuses_an_mls_rs_commit_that_needs_a_record_change() {
         &output.commit_message.to_bytes().expect("encode"),
         no_components,
     );
-    // mls-extensions-11 §4.7, as OpenMLS enforces it.
+    // mls-extensions-11 §4.7, as OpenMLS enforces it. `InvalidCommit`,
+    // not `Process`: the library checked the signature first, so the
+    // refusal also marks the member out of sync (decision
+    // mimid-1wgh.4.60).
     assert!(
-        matches!(result, Err(MemberError::Process(_)))
+        matches!(result, Err(MemberError::InvalidCommit(_)))
             && format!("{result:?}").contains("CannotUpdateDictionaryDirectly"),
         "{result:?}"
     );

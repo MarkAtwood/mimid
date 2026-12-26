@@ -563,6 +563,14 @@ impl Identity {
         self.store.provider()
     }
 
+    /// What a backend works through: this identity's store and its
+    /// signing key ([`crate::backend::Session`]).
+    pub(crate) fn session(
+        &self,
+    ) -> crate::backend::Session<'_, crate::backend::openmls::OpenMlsState, SignatureKeyPair> {
+        self.store.session(&self.signer)
+    }
+
     pub(crate) fn signer(&self) -> &SignatureKeyPair {
         &self.signer
     }
@@ -585,6 +593,64 @@ impl crate::label::LabelSigner for Identity {
 }
 
 impl Identity {
+    /// The lists and credential of a leaf for a group whose own leaf
+    /// components are `group_components`, with a fresh GREASE component
+    /// and a fresh GREASE extension type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `group_components` names a reserved or
+    /// GREASE id, or if the dictionary cannot be built.
+    pub(crate) fn leaf_lists(&self, group_components: &[ComponentId]) -> Result<LeafLists, Error> {
+        let rand = self.provider();
+        let rand = rand.rand();
+        let components = self.group_leaf_components(group_components)?;
+        let app_data = leaf_app_data(rand, &components)?;
+        let mut credential_types = vec![u16::from(CredentialType::Basic)];
+        if self.x509_trust().is_some() {
+            credential_types.push(u16::from(CredentialType::X509));
+        }
+        if let Some(code_points) = self.did_webvh_code_points() {
+            // The record is a component, listed in the leaf's
+            // app_components ([`Identity::leaf_components`]), not an
+            // extension type (decision mimid-1wgh.4.81.33).
+            credential_types.push(code_points.credential_type());
+        }
+        Ok(LeafLists {
+            credential: self.credential(),
+            ciphersuites: vec![u16::from(CIPHERSUITE)],
+            credential_types,
+            proposal_types: vec![u16::from(ProposalType::AppDataUpdate)],
+            extension_types: vec![
+                u16::from(ExtensionType::AppDataDictionary),
+                // mls-extensions-11 §7.1.3: a group may only require a
+                // wire format if every leaf supports this extension
+                // type, so a leaf that does not advertise it can never
+                // join such a room. mimid reads and enforces the
+                // extension, so saying so is truthful. It is not a claim
+                // about any particular format: that is
+                // supported_wire_formats, which mimid does not yet send
+                // because it cannot yet produce a SemiPrivateMessage
+                // (bead mimid-1wgh.4.79.3).
+                crate::wire::REQUIRED_WIRE_FORMATS_EXTENSION,
+                // RFC 9420 §13.5 and §10: a GREASE extension type, which
+                // the backend also greases the other three lists with.
+                random_grease_value(rand),
+            ],
+            app_data,
+        })
+    }
+
+    /// This identity's credential as the backend reads one
+    /// ([`crate::backend::CredentialView`]).
+    pub(crate) fn credential(&self) -> (u16, Vec<u8>) {
+        let credential = &self.credential_with_key.credential;
+        (
+            credential.credential_type().into(),
+            credential.serialized_content().to_vec(),
+        )
+    }
+
     pub(crate) fn credential_with_key(&self) -> &CredentialWithKey {
         &self.credential_with_key
     }
@@ -756,6 +822,44 @@ pub(crate) fn leaf_capabilities(
         .proposals(vec![ProposalType::AppDataUpdate])
         .build()
         .with_grease(rand)
+}
+
+/// The lists and the credential of a leaf mimid is about to ask a
+/// backend to build, owned so that a [`LeafSpec`] can borrow them.
+///
+/// [`leaf_capabilities`] in the shape the interface takes: the same four
+/// capability lists, as the spec's own code points rather than OpenMLS's
+/// enums.
+pub(crate) struct LeafLists {
+    credential: (u16, Vec<u8>),
+    ciphersuites: Vec<u16>,
+    credential_types: Vec<u16>,
+    proposal_types: Vec<u16>,
+    extension_types: Vec<u16>,
+    app_data: Vec<(ComponentId, Vec<u8>)>,
+}
+
+impl LeafLists {
+    /// What the backend builds the leaf from.
+    pub(crate) fn spec(&self) -> crate::backend::LeafSpec<'_> {
+        crate::backend::LeafSpec {
+            credential_type: self.credential.0,
+            credential_content: &self.credential.1,
+            ciphersuites: &self.ciphersuites,
+            credential_types: &self.credential_types,
+            proposal_types: &self.proposal_types,
+            extension_types: &self.extension_types,
+            app_data: &self.app_data,
+            grease: true,
+        }
+    }
+
+    /// The leaf's `app_data_dictionary` entries, for the checks mimid
+    /// runs against the group's required lists before the call
+    /// (decision mimid-1wgh.4.57).
+    pub(crate) fn app_data(&self) -> &[(ComponentId, Vec<u8>)] {
+        &self.app_data
+    }
 }
 
 /// A random GREASE component id from the mls-extensions-11 §7.5 set.

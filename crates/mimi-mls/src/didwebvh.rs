@@ -86,14 +86,14 @@ use mls_didwebvh::{
     CodePoints, DecodeError, DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog,
 };
 use openmls::component::ComponentsList;
-use openmls::group::QueuedProposal;
 use openmls::messages::proposals::{AppDataUpdateOperation, Proposal};
 use openmls::prelude::{Credential, CredentialType, Extensions, GroupContext, LeafNode};
 use tls_codec::{Deserialize, Serialize};
 
 use crate::ComponentId;
 use crate::backend::{
-    AppData, AppDataOp, ContextView, CredentialView, GroupView, LeafView, ResultingLeaf, StagedView,
+    AppData, AppDataOp, CachedProposal, ContextView, CredentialView, GroupView, LeafView,
+    ResultingLeaf, StagedView,
 };
 use crate::identity::APP_COMPONENTS;
 use crate::member::AppDataUpdate;
@@ -237,7 +237,7 @@ pub(crate) fn apply_heads_updates(
 /// draft gives `required_capabilities`.
 pub(crate) fn record_updates(
     code_points: CodePoints,
-    current: &Extensions<GroupContext>,
+    current: &dyn AppData,
     heads: &DidWebvhHeads,
 ) -> Result<Vec<AppDataUpdate>, DidWebvhError> {
     let component_id = code_points.heads_component();
@@ -496,18 +496,13 @@ fn changes_record(code_points: CodePoints, app_data: &[(ComponentId, AppDataOp)]
 
 /// Whether the stored proposals of a group, which a Commit built now
 /// covers, hold an AppDataUpdate of the record component.
-///
-/// Reads the library's own proposals: a stored proposal reaches mimid as
-/// a `CachedProposal`, which carries no AppDataUpdate, so this is one of
-/// the seams stage 2b of bead mimid-xhtb.2 leaves standing.
-pub(crate) fn stored_proposals_change_record<'a>(
+pub(crate) fn stored_proposals_change_record(
     code_points: CodePoints,
-    stored: impl Iterator<Item = &'a QueuedProposal>,
+    stored: &[CachedProposal<'_>],
 ) -> bool {
-    stored.map(QueuedProposal::proposal).any(|proposal| {
-        matches!(proposal, Proposal::AppDataUpdate(update)
-            if update.component_id() == code_points.heads_component())
-    })
+    stored
+        .iter()
+        .any(|cached| cached.app_data == Some(code_points.heads_component()))
 }
 
 /// The members of `current` whose leaves lack AppDataUpdate

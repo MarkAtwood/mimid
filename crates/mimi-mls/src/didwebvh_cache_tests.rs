@@ -456,7 +456,11 @@ fn the_cache_holds_what_fits_its_share_of_available_memory() {
     let burst = credentials("cache-octets-burst", 300);
     cache.set_memory(u64::MAX);
     let mut held = Holding::new(cache);
-    held.set(CP, room.iter());
+    held.set(
+        CP,
+        room.iter()
+            .map(|c| c as &dyn crate::backend::CredentialView),
+    );
     room.iter().for_each(verify);
     burst.iter().for_each(verify);
     room.iter().for_each(verify);

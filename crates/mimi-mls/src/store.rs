@@ -162,6 +162,24 @@ impl StoreOf<crate::backend::openmls::OpenMlsState> {
     pub(crate) fn provider(&self) -> crate::backend::openmls::Provider<'_> {
         self.state.provider(&self.connection, &self.owner)
     }
+
+    /// What a backend works through ([`crate::backend::Session`]): this
+    /// store's state, connection and owner, with `signer` to sign with.
+    pub(crate) fn session<'a>(
+        &'a self,
+        signer: &'a openmls_basic_credential::SignatureKeyPair,
+    ) -> crate::backend::Session<
+        'a,
+        crate::backend::openmls::OpenMlsState,
+        openmls_basic_credential::SignatureKeyPair,
+    > {
+        crate::backend::Session {
+            state: &self.state,
+            connection: &self.connection,
+            owner: &self.owner,
+            signer,
+        }
+    }
 }
 
 /// A KeyPackage whose private keys a [`StoreOf`] holds

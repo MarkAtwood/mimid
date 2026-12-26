@@ -90,7 +90,6 @@
 //! - Two credentials whose contents have the same SHA-256 would share an
 //!   entry; finding such a pair is a SHA-256 collision.
 
-use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -100,7 +99,6 @@ use mimid_telemetry::refusals::Refusal;
 use mls_didwebvh::{
     CodePoints, DidWebvhCredential, LogPrefix, Resumption, VerifiedLog, verify_credential_from,
 };
-use openmls::prelude::{Credential, CredentialType};
 use sha2::{Digest, Sha256};
 
 use super::DidWebvhError;
@@ -583,16 +581,16 @@ impl Holding {
     /// Holds the `did_webvh` credentials under `code_points` among
     /// `credentials`, and stops holding the ones held before that are not
     /// among them.
-    pub(crate) fn set<C: Borrow<Credential>>(
+    pub(crate) fn set<'a>(
         &mut self,
         code_points: CodePoints,
-        credentials: impl IntoIterator<Item = C>,
+        credentials: impl IntoIterator<Item = &'a dyn CredentialView>,
     ) {
-        let did = CredentialType::from(code_points.credential_type());
+        let did = code_points.credential_type();
         let keys: HashSet<Key> = credentials
             .into_iter()
-            .filter(|c| c.borrow().credential_type() == did)
-            .map(|c| Sha256::digest(c.borrow().serialized_content()).into())
+            .filter(|c| c.credential_type() == did)
+            .map(|c| Sha256::digest(c.credential_content()).into())
             .collect();
         self.cache.hold(
             keys.difference(&self.keys).copied(),

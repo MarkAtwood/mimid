@@ -402,6 +402,109 @@ credential type out of the encoding. The seam did not make that worse;
 it moved the serialization the parser was already doing behind the
 trait.
 
+### What the field flip found
+
+Stage 2b made `Member.group` an `OpenMlsMember` and moved its 72 call
+sites onto the trait. Four of them were wrong, and each was wrong in a
+way only this step could show: stage 2a wrote the implementation beside
+the code it would replace, so nothing exercised it.
+
+1. **`forget_later_epochs` was a stub.** It cleared the pending Commit
+   and reloaded the group. `Member::forget_later_epochs` also deletes
+   the epoch key pairs, deletes each own leaf node's key pair and
+   overwrites the `init_secret` with fresh randomness. Had the flip
+   landed as written, mimid would have gone on answering "forgotten"
+   while leaving the key material in the store. The real body, and the
+   `forget` module it needs, now live in the backend.
+2. **The leaf lifetime policy was never set.** `Member::from_group`
+   applied `LeafNodeLifetimePolicy::Skip` to every group it built or
+   loaded (decision mimid-1wgh.4.56), because OpenMLS does not store
+   the policy. None of the backend's four construction paths did. They
+   now all funnel through one `OpenMlsMember::from_group`, which is the
+   only place a group is wrapped.
+3. **`committed()` used `into_contents`, not `into_messages`.** Its
+   type says each field is a TLS-encoded `MLSMessage`; `into_contents`
+   hands back the bare Commit, Welcome and GroupInfo. Every Welcome the
+   backend produced was missing its four-byte header. Caught by a store
+   test that strips that header before parsing.
+4. **`wire_proposal_ref` hashed the wrong thing.** It recomputed the
+   reference from the serialized `Proposal`, with a comment claiming
+   that is what RFC 9420 §5.2 defines. §5.2 hashes the proposal's whole
+   `AuthenticatedContent`. The references mimid handed the hub would
+   have matched nothing. The queued proposal's own
+   `proposal_reference_ref()` is public after all, so it is now read,
+   not recomputed.
+
+Two of the four are the same mistake: a method written to the shape of
+the signature rather than to the behaviour of the code it replaces. The
+cheap guard, for stage 3 and for emls, is to port the body first and
+let the old call site be the test.
+
+The flip also needed five things the inventory had missed, each of
+which is in the trait now: `GroupView::encryption_keys` (the octets are
+private on a `LeafNode` and public in the member listing, and the one
+caller compares them across restarts, so a per-process token would say
+every leaf had changed), `CachedProposal::app_data`,
+`MlsMember::pending_ratchet_tree`, a `credential` argument on `commit`
+for the UpdatePath rotation of
+draft-atwood-mls-didwebvh-credential-01, and `ProposalSpec::credential`
+in place of a whole `LeafSpec`, which carries the credential alone so
+that a credential change does not also mint the leaf a fresh GREASE
+component.
+
+Two shapes changed under the same pressure. `AppDataOp` gained
+`Conflict`, because `Update` and `Remove` keyed by component id cannot
+say "this Commit holds both for one component", which
+mls-extensions-11 §4.7 forbids and mimid must refuse rather than
+silently reduce to the last proposal; the merge that builds these is
+now one function, `AppDataOp::merge`, shared by the incoming and
+outgoing directions. `StagedView` gained `epoch`, `adds`, `path_leaf`
+and `self_removed`, which `summarize` needed; `adds` is separate from
+the no-index entries of `leaves` because an external Commit's joiner
+has no Add proposal, and `self_removed` is computed from `removes` and
+the reader's own leaf rather than taken from the library, because an
+observer has no leaf of its own and the library's answer is about the
+group the staging ran against.
+
+`MemberError::InvalidCommit` is new, and it is the one place the
+interface had to grow a signal rather than a getter. The out-of-sync
+rule (decision mimid-1wgh.4.60) turns on whether a refusal happened
+after MLS authenticated the message, and mimid used to read that off
+OpenMLS's `ProcessMessageError::InvalidCommit`. The backend now makes
+that distinction itself, and `MemberError::after_authentication()`
+states the rule once: `Decode`, `UnexpectedMessage` and `Process` are
+the only refusals a message can reach before its signature is checked.
+
+### What stage 2b did not finish
+
+`member.rs` still reaches the library directly in two places, both
+through one named accessor, `OpenMlsMember::proposals_only`:
+
+- **An incoming proposal.** mimid checks the proposal's leaf and its
+  did:webvh rules and drops a duplicate before storing it, and
+  `MlsMember::store_proposal` consumes the processed message, so there
+  is nowhere to look first. The interface needs a read-only view of a
+  proposal, as `CachedProposal` is one of a stored proposal, but
+  carrying what `didwebvh::check_proposal` reads: a
+  GroupContextExtensions proposal's `external_senders` and an
+  AppDataUpdate's operation, neither of which `CachedProposal` has.
+- **`discard_proposals`**, which validates each held proposal by
+  processing it, for the reference alone.
+
+`observer.rs` still resolves an incoming Commit's AppDataUpdates
+itself, through `app_data_ops_of` and `write_resolved`; that is stage
+3's work.
+
+`join_welcome` is the interface's one wrong contract, and it is not
+merely unfinished. Its signature gives mimid no place to check the
+Welcome's tree and GroupContext before the library stores the group,
+and decision mimid-krmn.10 requires refusing before anything is
+stored. The fix is the closure idiom `commit` and `process` already
+use: a `check` callback taking the context and the verified tree's
+leaves. Until then `member.rs` stages both joining paths itself and
+wraps the result with `OpenMlsMember::from_mls_group`, which exists to
+be deleted.
+
 ## 6. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with

@@ -117,8 +117,10 @@ async fn once_the_hub_has_the_leave_the_leaver_cannot_follow_a_later_epoch() {
     assert_eq!(bob_group.members().len(), 2, "the Commit keeps alice");
 
     let result = alice_group.process(&alice_identity, &bundle.commit, no_components);
+    // `InvalidCommit`: alice forgot her secrets when she left, so the
+    // signature verifies and the UpdatePath does not.
     assert!(
-        matches!(result, Err(MemberError::Process(_))),
+        matches!(result, Err(MemberError::InvalidCommit(_))),
         "alice followed bob into epoch {}: {result:?}",
         alice_group.epoch()
     );

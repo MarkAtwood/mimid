@@ -210,15 +210,15 @@ impl CredentialView for (u16, Vec<u8>) {
 /// against `Box<dyn Mls>` for the engine itself (§2) was about keeping
 /// two engines distinguishable in one build, which this does not touch.
 ///
-/// A leaf's `encryption_key` is deliberately absent. No consumer needs
-/// its octets: `Observer` compares keys for the uniqueness rule of
-/// RFC 9420 §7.2 rather than reading them, `Member::member_encryption_keys`
-/// takes them from the group's member listing, and the one place that
-/// deletes a key pair is inside the backend. OpenMLS keeps them private
-/// on a LeafNode, so adding them here would mean re-encoding a key to
-/// read it back, which is what this interface exists to avoid. A later
-/// stage that needs leaf keys compared adds a token for comparing them,
-/// not their bytes.
+/// A leaf's `encryption_key` is deliberately absent, and lives on
+/// [`GroupView::encryption_keys`] instead. No caller wants one leaf's
+/// key: `Member::member_encryption_keys` reports the set of them and
+/// `Observer` compares the set for the uniqueness rule of RFC 9420
+/// §7.2, while the one place that deletes a key pair is inside the
+/// backend. OpenMLS keeps the octets private on a LeafNode and public
+/// in the group's member listing, so the tree is also the only place
+/// they can be read without re-encoding a key to read it back, which is
+/// what this interface exists to avoid.
 ///
 /// Every method answers from the leaf as received. An implementation
 /// neither validates nor normalizes: a malformed `app_data_dictionary`
@@ -284,6 +284,21 @@ pub struct StagedView<'a> {
     pub app_data: Vec<(ComponentId, AppDataOp)>,
     /// The GroupContext the Commit leads to.
     pub context: &'a dyn ContextView,
+    /// The epoch the Commit leads to (RFC 9420 §8.1).
+    pub epoch: u64,
+    /// Whether the Commit removes the reader's own leaf. Always false
+    /// for a reader that has none, such as an observer following a
+    /// group it is not in.
+    pub self_removed: bool,
+    /// The leaves of the Commit's Add proposals, in the order it holds
+    /// them (RFC 9420 §12.1.1).
+    ///
+    /// Not the same as the leaves of `leaves` that have no index: an
+    /// external Commit's joiner has no Add proposal, and its leaf
+    /// arrives as `path_leaf` (§12.4.3.2).
+    pub adds: Vec<&'a dyn LeafView>,
+    /// The Commit's UpdatePath leaf, when it carries a path (§12.4.2).
+    pub path_leaf: Option<&'a dyn LeafView>,
 }
 
 /// What the caller holds open while a backend works.
@@ -351,6 +366,23 @@ pub trait GroupView: ContextView {
     /// members are all this, read differently, and reading them is
     /// mimid's own code.
     fn leaves(&self) -> Vec<(u32, &dyn LeafView)>;
+
+    /// Each leaf's HPKE `encryption_key` octets with its index, in
+    /// ascending index order, blanks left out (RFC 9420 §7.2).
+    ///
+    /// Here and not on [`LeafView`] for two reasons. A library may hold
+    /// the key as an opaque handle on a leaf and the octets only in its
+    /// member listing, as OpenMLS does, so the tree is where they can be
+    /// read; and no caller wants one leaf's key, only the set of them.
+    ///
+    /// The octets, not a hash of them, because the one caller persists
+    /// what it reads and compares it after a restart: a leaf's
+    /// encryption key is new whenever its LeafNode is — a join, an
+    /// external rejoin (§12.4.3.2), or a Commit or Update carrying a
+    /// path for it (§7.5, §12.1.2) — so an unfamiliar key means that
+    /// leaf was replaced. A token minted per process would say every
+    /// leaf changed on every restart.
+    fn encryption_keys(&self) -> Vec<(u32, Vec<u8>)>;
 }
 
 pub struct Session<'a, S, K> {
@@ -494,6 +526,46 @@ pub enum AppDataOp {
     Update(Vec<Vec<u8>>),
     /// The component's single remove proposal.
     Remove,
+    /// A combination mls-extensions-11 §4.7 forbids: a remove together
+    /// with any other proposal for the same component, or more than one
+    /// remove. Carried as its own case rather than dropped, because the
+    /// Commit must be refused, not quietly reduced to its last proposal.
+    Conflict,
+}
+
+impl AppDataOp {
+    /// Gathers one proposal per item, in the Commit's order, into one
+    /// operation per component, keyed by component id.
+    ///
+    /// Each item is a component and the single proposal for it:
+    /// `Update` with exactly one update, or `Remove`. Several updates
+    /// for one component become one [`AppDataOp::Update`] in that
+    /// order (mls-extensions-11 §4.7); anything else that repeats a
+    /// component becomes [`AppDataOp::Conflict`].
+    pub fn merge(
+        proposals: impl IntoIterator<Item = (ComponentId, Self)>,
+    ) -> Vec<(ComponentId, Self)> {
+        use std::collections::btree_map::{BTreeMap, Entry};
+        let mut by_component: BTreeMap<ComponentId, Self> = BTreeMap::new();
+        for (component_id, op) in proposals {
+            match (by_component.entry(component_id), op) {
+                (Entry::Vacant(entry), op) => {
+                    entry.insert(op);
+                }
+                (Entry::Occupied(mut entry), Self::Update(mut more))
+                    if matches!(entry.get(), Self::Update(_)) =>
+                {
+                    if let Self::Update(updates) = entry.get_mut() {
+                        updates.append(&mut more);
+                    }
+                }
+                (Entry::Occupied(mut entry), _) => {
+                    entry.insert(Self::Conflict);
+                }
+            }
+        }
+        by_component.into_iter().collect()
+    }
 }
 
 /// What an incoming message turned out to be, once the library has
@@ -750,12 +822,18 @@ pub trait MlsMember: Sized {
     /// Returns [`MemberError::InvalidKeyPackage`] if a KeyPackage in
     /// `adds` does not decode or validate, and [`MemberError::Commit`] if
     /// the library refuses the Commit or cannot store it.
+    /// `credential` replaces the credential of the committer's own
+    /// UpdatePath leaf, for an identity whose credential is newer than
+    /// its leaf's (draft-atwood-mls-didwebvh-credential-01 §Revoking a
+    /// Device, step 2); `None` keeps the leaf's. The signature key is
+    /// not part of it: the leaf keeps signing with [`Session::signer`].
     fn commit(
         &mut self,
         session: Session<'_, Self::State, Self::Signer>,
         adds: &[&[u8]],
         removes: &[u32],
         app_updates: &[(ComponentId, AppDataOp)],
+        credential: Option<&dyn CredentialView>,
         resolve: impl FnOnce(&[(ComponentId, AppDataOp)]) -> Result<Resolved, MemberError>,
     ) -> Result<Committed, MemberError>;
 
@@ -775,6 +853,24 @@ pub trait MlsMember: Sized {
 
     /// Whether a Commit of this member's own is pending.
     fn has_pending_commit(&self) -> bool;
+
+    /// The TLS-encoded ratchet tree of the epoch this member's own
+    /// pending Commit leads to, which goes with that Commit's GroupInfo
+    /// (draft-ietf-mls-ratchet-tree-options-02 §3).
+    ///
+    /// Separate from [`Self::ratchet_tree`], which is the current
+    /// epoch's: a hub takes either, because it applies the Commit to its
+    /// own copy, and the mistake shows only when a joiner uses the tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Commit`] if no Commit is pending or the
+    /// library cannot build its tree, and [`MemberError::Encode`] if the
+    /// tree cannot be encoded.
+    fn pending_ratchet_tree(
+        &self,
+        session: Session<'_, Self::State, Self::Signer>,
+    ) -> Result<Vec<u8>, MemberError>;
 
     /// This member's own pending Commit, as [`Self::staged_view`]
     /// describes an incoming one; `None` when none is pending.
@@ -1000,10 +1096,17 @@ pub struct ProposalSpec<'a> {
     /// (mls-extensions-11 §4.7).
     pub app_updates: &'a [(ComponentId, AppDataOp)],
     /// A SelfRemove for this member (mls-extensions-11 §6.3).
+    ///
+    /// Not the same as naming this member's own leaf in `removes`, which
+    /// is an ordinary Remove of it (RFC 9420 §12.1.3).
     pub self_remove: bool,
-    /// An Update carrying this leaf, for a member whose credential has
-    /// changed.
-    pub update: Option<&'a LeafSpec<'a>>,
+    /// An Update (RFC 9420 §12.1.2) carrying this credential, for a
+    /// member whose credential has changed.
+    ///
+    /// The credential alone: the leaf keeps its capabilities and its
+    /// `app_data_dictionary`, because an Update that rebuilt them would
+    /// give the leaf a new GREASE component on every credential change.
+    pub credential: Option<&'a dyn CredentialView>,
 }
 
 /// A proposal the library holds for the next Commit
@@ -1021,6 +1124,14 @@ pub struct CachedProposal<'a> {
     /// mimid runs before a Commit covers it; `None` for any other
     /// proposal.
     pub leaf: Option<&'a dyn LeafView>,
+    /// The component an AppDataUpdate proposal names
+    /// (mls-extensions-11 §4.7); `None` for any other proposal.
+    ///
+    /// The component and not the operation, because the one caller asks
+    /// only whether a Commit built now would change a given component:
+    /// a stored proposal's own operation is applied when the Commit that
+    /// covers it is processed, not here.
+    pub app_data: Option<ComponentId>,
 }
 
 #[cfg(test)]

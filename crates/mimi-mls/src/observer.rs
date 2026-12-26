@@ -607,8 +607,12 @@ impl Observer {
     /// cache's capacity, when the rules are enforced.
     fn hold_leaves(&mut self) {
         if let Some(code_points) = self.did_webvh {
-            self.held
-                .set(code_points, self.group.members().map(|m| m.credential));
+            self.held.set(
+                code_points,
+                crate::backend::GroupView::leaves(&self.group)
+                    .into_iter()
+                    .map(|(_, leaf)| leaf as &dyn crate::backend::CredentialView),
+            );
         }
     }
 
@@ -691,9 +695,23 @@ impl Observer {
         let processed = if let ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) =
             processed.content()
         {
-            let proposals: Vec<_> = unresolved.app_data_update_proposals().cloned().collect();
+            // The dictionary the resolver reads, as in `Member::process`.
+            let current: Vec<(ComponentId, Vec<u8>)> =
+                crate::backend::AppData::app_data_ids(&self.group)
+                    .into_iter()
+                    .filter_map(|id| {
+                        Some((
+                            id,
+                            crate::backend::AppData::app_data(&self.group, id)?.to_vec(),
+                        ))
+                    })
+                    .collect();
+            let proposals =
+                crate::backend::openmls::app_data_ops_of(unresolved.app_data_update_proposals());
+            let resolved =
+                resolve_app_data_updates(&current, &proposals, self.did_webvh, &mut apply)?;
             let mut updater = self.group.app_data_dictionary_updater();
-            resolve_app_data_updates(&mut updater, &proposals, self.did_webvh, &mut apply)?;
+            crate::backend::openmls::write_resolved(&mut updater, resolved);
             let changes = updater.changes();
             self.group
                 .resolve_app_data_commit(provider.crypto(), processed, changes)
@@ -713,17 +731,20 @@ impl Observer {
                 Ok(Observed::Proposal { sender })
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                check_staged_leaves_with_code_points(
-                    &staged,
-                    &self.group,
-                    member_leaf(&sender),
-                    self.did_webvh,
-                )?;
+                // No own leaf: an observer is not a member of the
+                // group it follows, so no Commit removes it.
                 let view = crate::backend::openmls::staged_view(
                     &staged,
                     &self.group,
                     member_leaf(&sender),
+                    None,
                 );
+                check_staged_leaves_with_code_points(
+                    &view,
+                    &self.group,
+                    member_leaf(&sender),
+                    self.did_webvh,
+                )?;
                 if let Some(code_points) = self.did_webvh {
                     crate::didwebvh::check_staged(
                         code_points,
@@ -745,7 +766,7 @@ impl Observer {
                         return Err(ObserverError::UnexpectedMessage);
                     }
                 };
-                let summary = summarize(sender, &staged, &view, &self.group, false, self.did_webvh);
+                let summary = summarize(sender, &view, &self.group, self.did_webvh);
                 self.pending_commit = Some((*staged, sender, committer));
                 Ok(Observed::Commit(summary))
             }
@@ -1064,7 +1085,7 @@ impl Observer {
             .map(|queued| self.proposal_detail(queued))
             .collect::<Result<_, _>>()?;
         let view =
-            crate::backend::openmls::staged_view(staged, &self.group, member_leaf(committer));
+            crate::backend::openmls::staged_view(staged, &self.group, member_leaf(committer), None);
         let did_webvh_required_removes = match (self.did_webvh, committer) {
             (Some(code_points), Sender::Member(index)) => {
                 crate::didwebvh::required_removes(code_points, &view, &self.group, *index)
