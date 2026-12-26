@@ -88,12 +88,13 @@ use mls_didwebvh::{
 };
 use openmls::component::ComponentsList;
 use openmls::group::{QueuedProposal, StagedCommit};
-use openmls::messages::proposals::{AppDataUpdateOperation, Proposal, ProposalType};
+use openmls::messages::proposals::{AppDataUpdateOperation, Proposal};
 use openmls::prelude::{
     Credential, CredentialType, Extensions, GroupContext, LeafNode, LeafNodeIndex, PublicGroup,
 };
 use tls_codec::{Deserialize, Serialize};
 
+use crate::backend::{CredentialView, LeafView};
 use crate::identity::APP_COMPONENTS;
 use crate::member::AppDataUpdate;
 
@@ -542,12 +543,12 @@ pub(crate) fn required_removes(
 ) -> Vec<u32> {
     let mut vouching: Vec<String> = current
         .leaf(committer)
-        .and_then(|leaf| scid_of(code_points, leaf.credential()))
+        .and_then(|leaf| scid_of(code_points, leaf))
         .into_iter()
         .collect();
     for queued in staged.queued_proposals() {
         if let Proposal::Update(update) = queued.proposal()
-            && let Some(scid) = scid_of(code_points, update.leaf_node().credential())
+            && let Some(scid) = scid_of(code_points, update.leaf_node())
             && !vouching.contains(&scid)
         {
             vouching.push(scid);
@@ -573,7 +574,7 @@ pub(crate) fn required_removes(
         })
         .filter(|&removed| {
             current.leaf(removed).is_some_and(|leaf| {
-                scid_of(code_points, leaf.credential()).is_some_and(|scid| {
+                scid_of(code_points, leaf).is_some_and(|scid| {
                     vouching.contains(&scid)
                         && record
                             .get(&scid)
@@ -588,10 +589,9 @@ pub(crate) fn required_removes(
 /// Whether `leaf`'s `capabilities.proposals` lists the AppDataUpdate
 /// proposal type (mls-extensions-11 §7.2.1, 0x0008), the list RFC 9420
 /// §12.2 and OpenMLS check (decision mimid-1wgh.4.81.37).
-pub(crate) fn supports_app_data_update(leaf: &LeafNode) -> bool {
-    leaf.capabilities()
-        .proposals()
-        .contains(&ProposalType::AppDataUpdate)
+pub(crate) fn supports_app_data_update(leaf: &dyn LeafView) -> bool {
+    // mls-extensions-11 §7.2.1: AppDataUpdate is proposal type 0x0008.
+    leaf.supports_proposal_type(0x0008)
 }
 
 /// Whether `proposals` hold an AppDataUpdate of the record component.
@@ -926,11 +926,14 @@ fn only_mimi_uri<'a>(mut entries: impl Iterator<Item = &'a str>) -> Option<&'a s
 /// [`mimi_user_uri`] of a `did_webvh` credential already verified, read
 /// from the last entry's DID document without verifying again, or `None`
 /// for another credential type or when the log names no single user URI.
-pub(crate) fn user_uri_of(code_points: CodePoints, credential: &Credential) -> Option<String> {
-    if credential.credential_type() != CredentialType::from(code_points.credential_type()) {
+pub(crate) fn user_uri_of(
+    code_points: CodePoints,
+    credential: &dyn CredentialView,
+) -> Option<String> {
+    if credential.credential_type() != code_points.credential_type() {
         return None;
     }
-    let decoded = DidWebvhCredential::decode(credential.serialized_content()).ok()?;
+    let decoded = DidWebvhCredential::decode(credential.credential_content()).ok()?;
     // §did:webvh Profile: every line ends in LF, so the head is the last
     // non-empty piece.
     let head = decoded
@@ -946,11 +949,11 @@ pub(crate) fn user_uri_of(code_points: CodePoints, credential: &Credential) -> O
 /// last entry's DID document (§Reference Identifiers: applications SHOULD
 /// display the DID string), read without verifying again; `None` for
 /// another credential type.
-pub(crate) fn did_of(code_points: CodePoints, credential: &Credential) -> Option<String> {
-    if credential.credential_type() != CredentialType::from(code_points.credential_type()) {
+pub(crate) fn did_of(code_points: CodePoints, credential: &dyn CredentialView) -> Option<String> {
+    if credential.credential_type() != code_points.credential_type() {
         return None;
     }
-    let decoded = DidWebvhCredential::decode(credential.serialized_content()).ok()?;
+    let decoded = DidWebvhCredential::decode(credential.credential_content()).ok()?;
     let head = decoded
         .did_log()
         .split(|&b| b == b'\n')
@@ -981,12 +984,12 @@ pub(crate) struct Identifiers {
 /// mimid-7n7n.24).
 pub(crate) fn identifiers_of(
     code_points: CodePoints,
-    credential: &Credential,
+    credential: &dyn CredentialView,
 ) -> Option<Identifiers> {
-    if credential.credential_type() != CredentialType::from(code_points.credential_type()) {
+    if credential.credential_type() != code_points.credential_type() {
         return None;
     }
-    let decoded = DidWebvhCredential::decode(credential.serialized_content()).ok()?;
+    let decoded = DidWebvhCredential::decode(credential.credential_content()).ok()?;
     let log = decoded.did_log();
     let parse = |line: &[u8]| serde_json::from_slice::<serde_json::Value>(line).ok();
     let first_line = log.split(|&b| b == b'\n').next();
@@ -1030,11 +1033,11 @@ pub(crate) fn identifiers_of(
 
 /// The SCID of a `did_webvh` credential already verified, read from the
 /// first entry's `scid` parameter without verifying again.
-pub(crate) fn scid_of(code_points: CodePoints, credential: &Credential) -> Option<String> {
-    if credential.credential_type() != CredentialType::from(code_points.credential_type()) {
+pub(crate) fn scid_of(code_points: CodePoints, credential: &dyn CredentialView) -> Option<String> {
+    if credential.credential_type() != code_points.credential_type() {
         return None;
     }
-    let decoded = DidWebvhCredential::decode(credential.serialized_content()).ok()?;
+    let decoded = DidWebvhCredential::decode(credential.credential_content()).ok()?;
     let first = decoded.did_log().split(|&b| b == b'\n').next()?;
     let entry: serde_json::Value = serde_json::from_slice(first).ok()?;
     entry["parameters"]["scid"].as_str().map(str::to_owned)

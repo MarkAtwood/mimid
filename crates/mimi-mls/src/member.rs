@@ -184,21 +184,22 @@ use openmls::messages::group_info::VerifiableGroupInfo;
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal, Proposal};
 use openmls::prelude::{
     AppDataDictionary, AppDataDictionaryExtension, BasicCredential, ContentType,
-    CreationFromExternalError, Credential, Extension, Extensions, ExternalCommitBuilderError,
-    GroupContext, GroupId, KeyPackageIn, LeafNode, LeafNodeIndex, LeafNodeParameters,
-    MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider, ProcessMessageError, ProcessedMessage,
-    ProcessedMessageContent, ProposalStore, ProtocolMessage, ProtocolVersion, PublicGroup,
-    RatchetTreeIn, Sender as OpenMlsSender, WelcomeError, WireFormat,
+    CreationFromExternalError, Extension, Extensions, ExternalCommitBuilderError, GroupContext,
+    GroupId, KeyPackageIn, LeafNode, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn,
+    MlsMessageIn, OpenMlsProvider, ProcessMessageError, ProcessedMessage, ProcessedMessageContent,
+    ProposalStore, ProtocolMessage, ProtocolVersion, PublicGroup, RatchetTreeIn,
+    Sender as OpenMlsSender, WelcomeError, WireFormat,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::{crypto::OpenMlsCrypto, types::Ciphersuite};
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
 use crate::backend::openmls::Provider;
+use crate::backend::{AppData, CredentialView, LeafView};
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
     APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, LAST_RESORT_KEY_PACKAGE,
-    SAFE_AAD, leaf_capabilities, leaf_extensions,
+    SAFE_AAD, leaf_app_data, leaf_capabilities,
 };
 use crate::wire::check_safe_aad;
 use crate::x509::{ChainProblem, TrustStore, X509Credential, X509Error};
@@ -921,9 +922,9 @@ impl Member {
         let leaf_components = identity
             .group_leaf_components(leaf_components)
             .map_err(MemberError::Identity)?;
-        let leaf_extensions =
-            leaf_extensions(rand, &leaf_components).map_err(MemberError::Identity)?;
-        check_leaf(&leaf_extensions, &required_lists(&extensions)?)?;
+        let leaf_app_data = leaf_app_data(rand, &leaf_components).map_err(MemberError::Identity)?;
+        check_leaf(&leaf_app_data, &required_lists(&extensions)?)?;
+        let leaf_extensions = crate::backend::openmls::leaf_extensions(&leaf_app_data)?;
 
         let group = MlsGroup::builder()
             .with_group_id(GroupId::from_slice(group_id))
@@ -1052,7 +1053,7 @@ impl Member {
             .map_err(|e| MemberError::Join(e.into()))?;
         for leaf in tree.leaves() {
             check_credential(leaf)?;
-            check_leaf(leaf.extensions(), &required)?;
+            check_leaf(leaf, &required)?;
         }
         // draft-atwood-mls-didwebvh-credential-01 §Group Consistency Rules:
         // a joiner by Welcome checks the tree and GroupContext it receives.
@@ -1237,7 +1238,7 @@ fn welcome_signer(identity: &Identity, staged: &StagedWelcome) -> Result<Vec<u8>
             .map(|uri| uri.as_bytes().to_vec())
             .unwrap_or_default());
     }
-    Ok(presented_identity(leaf.credential()))
+    Ok(presented_identity(leaf))
 }
 
 /// The stored bundle of the KeyPackage a staged Welcome was built with,
@@ -1695,9 +1696,9 @@ impl Member {
         let leaf_components = identity
             .group_leaf_components(leaf_components)
             .map_err(MemberError::Identity)?;
-        let leaf_extensions =
-            leaf_extensions(rand, &leaf_components).map_err(MemberError::Identity)?;
-        check_leaf(&leaf_extensions, &required)?;
+        let leaf_app_data = leaf_app_data(rand, &leaf_components).map_err(MemberError::Identity)?;
+        check_leaf(&leaf_app_data, &required)?;
+        let leaf_extensions = crate::backend::openmls::leaf_extensions(&leaf_app_data)?;
         let leaf = LeafNodeParameters::builder()
             .with_capabilities(leaf_capabilities(
                 rand,
@@ -2346,7 +2347,7 @@ impl Member {
             .map(|add| {
                 member_identity(
                     self.code_points,
-                    add.add_proposal().key_package().leaf_node().credential(),
+                    add.add_proposal().key_package().leaf_node(),
                 )
             })
             .collect()
@@ -3410,8 +3411,7 @@ pub(crate) fn summarize(
         Sender::NewMemberCommit => staged.update_path_leaf_node(),
         Sender::External(_) | Sender::NewMemberProposal => None,
     };
-    let committer_identity =
-        committer_leaf.map(|leaf| member_identity(code_points, leaf.credential()));
+    let committer_identity = committer_leaf.map(|leaf| member_identity(code_points, leaf));
     let mut components: Vec<ComponentId> = staged
         .app_data_update_proposals()
         .map(|queued| queued.app_data_update_proposal().component_id())
@@ -3551,7 +3551,7 @@ pub(crate) fn check_staged_leaves_with_code_points(
     for add in staged.add_proposals() {
         let leaf = add.add_proposal().key_package().leaf_node();
         check_credential(leaf)?;
-        check_leaf(leaf.extensions(), &before)?;
+        check_leaf(leaf, &before)?;
     }
     for update in staged.update_proposals() {
         let leaf = update.update_proposal().leaf_node();
@@ -3561,30 +3561,27 @@ pub(crate) fn check_staged_leaves_with_code_points(
         {
             check_credential_successor(old, leaf)?;
         }
-        check_leaf(leaf.extensions(), &before)?;
+        check_leaf(leaf, &before)?;
     }
     if let Some(leaf) = staged.update_path_leaf_node() {
         check_credential(leaf)?;
         if let Some(old) = committer.and_then(|index| current.leaf(index)) {
             check_credential_successor(old, leaf)?;
         }
-        check_leaf(leaf.extensions(), &before)?;
+        check_leaf(leaf, &before)?;
     }
 
     // §5, after the Commit: every member of the resulting epoch against the GroupContext
     // after the Commit (decision mimid-1wgh.4.49).
     let required = required_lists(staged.group_context().extensions())?;
     for add in staged.add_proposals() {
-        check_leaf(
-            add.add_proposal().key_package().leaf_node().extensions(),
-            &required,
-        )?;
+        check_leaf(add.add_proposal().key_package().leaf_node(), &required)?;
     }
     for update in staged.update_proposals() {
-        check_leaf(update.update_proposal().leaf_node().extensions(), &required)?;
+        check_leaf(update.update_proposal().leaf_node(), &required)?;
     }
     if let Some(leaf) = staged.update_path_leaf_node() {
-        check_leaf(leaf.extensions(), &required)?;
+        check_leaf(leaf, &required)?;
     }
 
     // §5, after the Commit: the members the Commit neither removes nor gives a new leaf.
@@ -3610,7 +3607,7 @@ pub(crate) fn check_staged_leaves_with_code_points(
             continue;
         }
         if let Some(leaf) = current.leaf(member.index) {
-            check_leaf(leaf.extensions(), &required)?;
+            check_leaf(leaf, &required)?;
         }
     }
     Ok(())
@@ -3696,7 +3693,7 @@ pub(crate) fn check_tree(
         }
         if let Some(leaf) = group.leaf(member.index) {
             check_credential(leaf)?;
-            check_leaf(leaf.extensions(), required)?;
+            check_leaf(leaf, required)?;
         }
     }
     Ok(())
@@ -3723,24 +3720,21 @@ pub(crate) fn check_proposal_leaf(
         check_credential_successor(old, leaf)?;
     }
     let required = required_lists(current.group_context().extensions())?;
-    check_leaf(leaf.extensions(), &required)
+    check_leaf(leaf, &required)
 }
 
 /// Checks the extensions of one leaf: its own dictionary entries
 /// (mls-extensions-11 §5, [`first_unlisted_entry`]), then `required`.
 /// Every LeafNode a [`Member`] or [`Observer`](crate::observer::Observer)
 /// validates passes through here.
-fn check_leaf(
-    extensions: &Extensions<LeafNode>,
-    required: &RequiredLists,
-) -> Result<(), SharedError> {
-    if let Some(id) = first_unlisted_entry(extensions) {
+fn check_leaf(leaf: &dyn AppData, required: &RequiredLists) -> Result<(), SharedError> {
+    if let Some(id) = first_unlisted_entry(leaf) {
         return Err(SharedError::LeafComponentNotListed(id));
     }
-    if let Some(id) = first_unsupported(extensions, SAFE_AAD, &required.safe_aad) {
+    if let Some(id) = first_unsupported(leaf, SAFE_AAD, &required.safe_aad) {
         return Err(SharedError::MissingSafeAadComponent(id));
     }
-    if let Some(id) = first_unsupported(extensions, APP_COMPONENTS, &required.app_components) {
+    if let Some(id) = first_unsupported(leaf, APP_COMPONENTS, &required.app_components) {
         return Err(SharedError::MissingAppComponent(id));
     }
     Ok(())
@@ -3754,11 +3748,11 @@ fn check_leaf(
 /// in a list are ignored (mls-extensions-11 §5; decision
 /// mimid-krmn.6).
 fn first_unsupported(
-    extensions: &Extensions<LeafNode>,
+    leaf: &dyn AppData,
     component_id: ComponentId,
     required: &[ComponentId],
 ) -> Option<ComponentId> {
-    let supported = leaf_list(extensions, component_id);
+    let supported = leaf_list(leaf, component_id);
     required.iter().copied().find(|id| {
         !COMPONENT_GREASE.contains(id)
             && ![APP_COMPONENTS, SAFE_AAD].contains(id)
@@ -3766,16 +3760,11 @@ fn first_unsupported(
     })
 }
 
-/// The ids in the `component_id` list of a leaf's `app_data_dictionary` (in
-/// `extensions`). A leaf's list is untrusted input: an absent or malformed
-/// one counts as empty.
-pub(crate) fn leaf_list(
-    extensions: &Extensions<LeafNode>,
-    component_id: ComponentId,
-) -> BTreeSet<ComponentId> {
-    extensions
-        .app_data_dictionary()
-        .and_then(|extension| extension.dictionary().get(&component_id))
+/// The ids in the `component_id` list of a leaf's `app_data_dictionary`.
+/// A leaf's list is untrusted input: an absent or malformed one counts as
+/// empty.
+pub(crate) fn leaf_list(leaf: &dyn AppData, component_id: ComponentId) -> BTreeSet<ComponentId> {
+    leaf.app_data(component_id)
         .and_then(|data| ComponentsList::tls_deserialize_exact(data).ok())
         .map(|list| list.into_ids().into_iter().collect())
         .unwrap_or_default()
@@ -3788,12 +3777,10 @@ pub(crate) fn leaf_list(
 /// (mls-extensions-11 §5). An absent or malformed list counts as empty
 /// (§5: "absent ... is equivalent to one with an empty list"). GREASE
 /// entries are not exempt: §5.2 says a GREASE entry is listed too.
-pub(crate) fn first_unlisted_entry(extensions: &Extensions<LeafNode>) -> Option<ComponentId> {
-    let dictionary = extensions.app_data_dictionary()?.dictionary();
-    let listed = leaf_list(extensions, APP_COMPONENTS);
-    dictionary
-        .entries()
-        .map(ComponentData::id)
+pub(crate) fn first_unlisted_entry(leaf: &dyn AppData) -> Option<ComponentId> {
+    let listed = leaf_list(leaf, APP_COMPONENTS);
+    leaf.app_data_ids()
+        .into_iter()
         .find(|id| ![APP_COMPONENTS, SAFE_AAD].contains(id) && !listed.contains(id))
 }
 
@@ -3966,11 +3953,10 @@ pub(crate) fn convert_sender(sender: &openmls::prelude::Sender) -> Result<Sender
 /// `code_points` is `Some`.
 pub(crate) fn member_identity(
     code_points: Option<mls_didwebvh::CodePoints>,
-    credential: &Credential,
+    credential: &dyn CredentialView,
 ) -> Vec<u8> {
     if let Some(code_points) = code_points
-        && credential.credential_type()
-            == openmls::prelude::CredentialType::from(code_points.credential_type())
+        && credential.credential_type() == code_points.credential_type()
     {
         return didwebvh::user_uri_of(code_points, credential)
             .map(String::into_bytes)
@@ -3983,17 +3969,18 @@ pub(crate) fn member_identity(
 /// end entity presents ([`X509Credential::user_uri`]; decision
 /// mimid-1wgh.187), unverified; empty for any other credential type and
 /// for an `x509` credential that names no user.
-pub(crate) fn presented_identity(credential: &Credential) -> Vec<u8> {
-    if credential.credential_type() == openmls::prelude::CredentialType::X509 {
-        return X509Credential::from_content(credential.serialized_content())
+pub(crate) fn presented_identity(credential: &dyn CredentialView) -> Vec<u8> {
+    match credential.credential_type() {
+        // RFC 9420 §5.3: 2 is `x509`.
+        2 => X509Credential::from_content(credential.credential_content())
             .ok()
             .and_then(|x509| x509.user_uri())
             .map(String::into_bytes)
-            .unwrap_or_default();
+            .unwrap_or_default(),
+        // 1 is `basic`, whose content is the `identity<V>` content.
+        1 => credential.credential_content().to_vec(),
+        _ => Vec::new(),
     }
-    BasicCredential::try_from(credential.clone())
-        .map(|basic| basic.identity().to_vec())
-        .unwrap_or_default()
 }
 
 /// RFC 9420 §5.3: an `x509` credential in `leaf` decodes strictly and its
@@ -4001,13 +3988,13 @@ pub(crate) fn presented_identity(credential: &Credential) -> Vec<u8> {
 /// mimid-1wgh.190, mimid-1wgh.191). Every LeafNode that enters a group
 /// passes through here; one that fails is invalid. Its chain is not
 /// validated here: that is reported, not refused ([`Member::x509_members`]).
-pub(crate) fn check_credential(leaf: &LeafNode) -> Result<(), SharedError> {
-    let credential = leaf.credential();
-    if credential.credential_type() != openmls::prelude::CredentialType::X509 {
+pub(crate) fn check_credential(leaf: &dyn LeafView) -> Result<(), SharedError> {
+    // RFC 9420 §5.3: `x509` is credential type 2.
+    if leaf.credential_type() != 2 {
         return Ok(());
     }
-    X509Credential::from_content(credential.serialized_content())
-        .and_then(|x509| x509.check_binding(leaf.signature_key().as_slice()))
+    X509Credential::from_content(leaf.credential_content())
+        .and_then(|x509| x509.check_binding(leaf.signature_key()))
         .map_err(SharedError::X509)
 }
 
@@ -4064,15 +4051,15 @@ fn is_joiners_old_leaf(
     path: &LeafNode,
     removed: &LeafNode,
 ) -> bool {
-    let path_identity = member_identity(code_points, path.credential());
-    let removed_identity = member_identity(code_points, removed.credential());
+    let path_identity = member_identity(code_points, path);
+    let removed_identity = member_identity(code_points, removed);
     if !path_identity.is_empty() && path_identity == removed_identity {
         return true;
     }
     if let Some(code_points) = code_points
         && let (Some(path_scid), Some(removed_scid)) = (
-            didwebvh::scid_of(code_points, path.credential()),
-            didwebvh::scid_of(code_points, removed.credential()),
+            didwebvh::scid_of(code_points, path),
+            didwebvh::scid_of(code_points, removed),
         )
     {
         return path_scid == removed_scid;
@@ -4084,20 +4071,14 @@ fn is_joiners_old_leaf(
 /// successor of `old`, the leaf it replaces, where either is `x509`
 /// (decision mimid-1wgh.192).
 pub(crate) fn check_credential_successor(
-    old: &LeafNode,
-    new: &LeafNode,
+    old: &dyn LeafView,
+    new: &dyn LeafView,
 ) -> Result<(), SharedError> {
-    let parts = |leaf: &LeafNode| {
-        let credential = leaf.credential();
-        (
-            u16::from(credential.credential_type()),
-            credential.serialized_content().to_vec(),
-        )
-    };
-    let (old_type, old_content) = parts(old);
-    let (new_type, new_content) = parts(new);
-    crate::x509::check_successor((old_type, &old_content), (new_type, &new_content))
-        .map_err(SharedError::X509)
+    crate::x509::check_successor(
+        (old.credential_type(), old.credential_content()),
+        (new.credential_type(), new.credential_content()),
+    )
+    .map_err(SharedError::X509)
 }
 
 fn encode(message: &impl Serialize) -> Result<Vec<u8>, MemberError> {

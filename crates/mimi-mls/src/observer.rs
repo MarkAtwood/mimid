@@ -1041,7 +1041,7 @@ impl Observer {
             .ok_or(ObserverError::NoPendingCommit)?;
         let path_identity = staged
             .update_path_leaf_node()
-            .map(|leaf| member_identity(self.did_webvh, leaf.credential()));
+            .map(|leaf| member_identity(self.did_webvh, leaf));
         let committer_identity = match committer {
             Sender::Member(index) => self
                 .leaf_identity(LeafNodeIndex::new(*index))
@@ -1091,7 +1091,7 @@ impl Observer {
     fn leaf_identity(&self, index: LeafNodeIndex) -> Option<Vec<u8>> {
         self.group
             .leaf(index)
-            .map(|leaf| member_identity(self.did_webvh, leaf.credential()))
+            .map(|leaf| member_identity(self.did_webvh, leaf))
     }
 
     /// Describes a proposal against the current epoch's leaves.
@@ -1110,12 +1110,12 @@ impl Observer {
                     .hash_ref(&RustCrypto::default())
                     .map_err(|e| ObserverError::Encode(e.into()))?;
                 ProposalKind::Add {
-                    identity: member_identity(self.did_webvh, key_package.leaf_node().credential()),
+                    identity: member_identity(self.did_webvh, key_package.leaf_node()),
                     key_package_ref: to_wire(&key_package_ref)?,
                 }
             }
             OpenMlsProposal::Update(update) => {
-                let identity = member_identity(self.did_webvh, update.leaf_node().credential());
+                let identity = member_identity(self.did_webvh, update.leaf_node());
                 let current = match sender {
                     Sender::Member(index) => self.leaf_identity(LeafNodeIndex::new(index)),
                     _ => None,

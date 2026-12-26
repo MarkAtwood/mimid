@@ -124,6 +124,63 @@ pub trait MlsState: Sized {
     ) -> Result<(), Error>;
 }
 
+/// An `app_data_dictionary` (mls-extensions-11 §5), to be read without
+/// knowing whose it is.
+///
+/// mimid's leaf checks run over this rather than over a leaf, because
+/// they run twice over different things: on a leaf the library holds,
+/// when a Commit or a proposal arrives, and on the [`LeafSpec`] mimid is
+/// about to ask a library to build, before anything is stored. The
+/// second is why mimid checks the spec rather than the leaf made from it
+/// (docs/design/mls-backend-interface.md §5; bead mimid-xhtb.2): the two
+/// carry the same entries, and checking the spec is what keeps a leaf
+/// from being encoded and parsed back in order to be checked.
+///
+/// A malformed dictionary reads as having no entries. That is mimid's
+/// rule for a leaf's untrusted list, not a convenience: one member's bad
+/// leaf must not become a refusal for the group.
+pub trait AppData {
+    /// The value of the entry `component_id`, or `None` when there is no
+    /// such entry, no dictionary, or one that does not decode.
+    fn app_data(&self, component_id: ComponentId) -> Option<&[u8]>;
+
+    /// The `component_id`s of the dictionary, in ascending order; empty
+    /// where there is no dictionary or one that does not decode.
+    fn app_data_ids(&self) -> Vec<ComponentId>;
+}
+
+/// A credential, as its type and its content (RFC 9420 §5.3).
+///
+/// Separate from [`LeafView`] because mimid reads a credential from two
+/// places: a leaf, which is most of them, and the sender of a message it
+/// has processed ([`MlsMember::sender_credential`]), which has no leaf to
+/// offer. A leaf satisfies this trait, so the did:webvh and X.509 checks
+/// take a leaf unchanged.
+pub trait CredentialView {
+    /// The `credential_type`.
+    fn credential_type(&self) -> u16;
+
+    /// The content: the bytes after `credential_type`, as received. For
+    /// a `basic` credential this is the `identity<V>` content, for
+    /// `x509` the certificate chain, and for `did_webvh` the encoded
+    /// credential (draft-atwood-mls-didwebvh-credential-01).
+    ///
+    /// mimid signs and hashes what it was given, never a re-encoding
+    /// (AGENTS.md), so this returns the stored bytes and not a value the
+    /// backend rebuilt.
+    fn credential_content(&self) -> &[u8];
+}
+
+impl CredentialView for (u16, Vec<u8>) {
+    fn credential_type(&self) -> u16 {
+        self.0
+    }
+
+    fn credential_content(&self) -> &[u8] {
+        &self.1
+    }
+}
+
 /// One leaf of a group's ratchet tree, as the backend presents it.
 ///
 /// mimid's leaf policy — the credential checks, the
@@ -158,32 +215,9 @@ pub trait MlsState: Sized {
 /// untrusted list is that an absent or malformed one counts as empty
 /// (`member::first_unsupported`), and a backend that failed instead
 /// would turn one member's bad leaf into a refusal for the group.
-pub trait LeafView {
+pub trait LeafView: AppData + CredentialView {
     /// The leaf's `signature_key` octets (RFC 9420 §7.2).
     fn signature_key(&self) -> &[u8];
-
-    /// The leaf credential's `credential_type` (RFC 9420 §5.3).
-    fn credential_type(&self) -> u16;
-
-    /// The leaf credential's content: the bytes after `credential_type`,
-    /// as received. For a `basic` credential this is the `identity<V>`
-    /// content, for `x509` the certificate chain, and for `did_webvh`
-    /// the encoded credential (draft-atwood-mls-didwebvh-credential-01).
-    ///
-    /// mimid signs and hashes what it was given, never a re-encoding
-    /// (AGENTS.md), so this returns the stored bytes and not a value the
-    /// backend rebuilt.
-    fn credential_content(&self) -> &[u8];
-
-    /// The value of the leaf's `app_data_dictionary` entry
-    /// `component_id` (mls-extensions-11 §5), or `None` when the leaf
-    /// has no such entry, no dictionary, or one that does not decode.
-    fn app_data(&self, component_id: ComponentId) -> Option<&[u8]>;
-
-    /// The `component_id`s of the leaf's `app_data_dictionary`, in
-    /// ascending order; empty for a leaf with no dictionary or one that
-    /// does not decode.
-    fn app_data_ids(&self) -> Vec<ComponentId>;
 
     /// Whether the leaf's `capabilities` list `proposal_type`
     /// (RFC 9420 §7.2). mimid asks this of `app_data_update` before a
@@ -279,6 +313,44 @@ pub struct LeafSpec<'a> {
     /// as they are: the interface asks for GREASE, not for a particular
     /// value.
     pub grease: bool,
+}
+
+/// The value of `entries`' entry `component_id`.
+fn entry(entries: &[(ComponentId, Vec<u8>)], component_id: ComponentId) -> Option<&[u8]> {
+    entries
+        .iter()
+        .find(|(id, _)| *id == component_id)
+        .map(|(_, data)| data.as_slice())
+}
+
+/// `entries`' ids, ascending.
+fn entry_ids(entries: &[(ComponentId, Vec<u8>)]) -> Vec<ComponentId> {
+    let mut ids: Vec<ComponentId> = entries.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The entries themselves, so that mimid can check a dictionary it has
+/// built before handing it to a library. On `Vec` and not `[_]` because
+/// only a sized type coerces to `&dyn AppData`.
+impl AppData for Vec<(ComponentId, Vec<u8>)> {
+    fn app_data(&self, component_id: ComponentId) -> Option<&[u8]> {
+        entry(self, component_id)
+    }
+
+    fn app_data_ids(&self) -> Vec<ComponentId> {
+        entry_ids(self)
+    }
+}
+
+impl AppData for LeafSpec<'_> {
+    fn app_data(&self, component_id: ComponentId) -> Option<&[u8]> {
+        entry(self.app_data, component_id)
+    }
+
+    fn app_data_ids(&self) -> Vec<ComponentId> {
+        entry_ids(self.app_data)
+    }
 }
 
 /// What mimid asks a library to put in a new group's GroupContext.

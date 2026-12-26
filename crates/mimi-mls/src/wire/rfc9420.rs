@@ -321,7 +321,7 @@ impl KeyPackage {
         check_leaf_node_capabilities(leaf_node, capabilities)?;
         // mls-extensions-11 §5: part of LeafNode validation, so it applies
         // to the LeafNode in a KeyPackage.
-        if let Some(id) = crate::member::first_unlisted_entry(leaf_node.extensions()) {
+        if let Some(id) = crate::member::first_unlisted_entry(leaf_node) {
             return Err(KeyPackageError::LeafComponentNotListed(id));
         }
 
@@ -365,12 +365,9 @@ impl KeyPackage {
             not_before: lifetime.not_before(),
             not_after: lifetime.not_after(),
             capabilities: capabilities.clone(),
-            app_components: crate::member::leaf_list(
-                leaf_node.extensions(),
-                crate::identity::APP_COMPONENTS,
-            )
-            .into_iter()
-            .collect(),
+            app_components: crate::member::leaf_list(leaf_node, crate::identity::APP_COMPONENTS)
+                .into_iter()
+                .collect(),
         })
     }
 }

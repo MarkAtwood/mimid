@@ -24,8 +24,8 @@ use openmls_traits::types::Ciphersuite;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use super::{
-    AppDataOp, CachedProposal, Committed, GroupSpec, LeafSpec, LeafView, Mls, MlsMember, MlsState,
-    ProcessedContent, ProposalSpec, Resolved, ResultingLeaf, Session,
+    AppData, AppDataOp, CachedProposal, Committed, CredentialView, GroupSpec, LeafSpec, LeafView,
+    Mls, MlsMember, MlsState, ProcessedContent, ProposalSpec, Resolved, ResultingLeaf, Session,
 };
 use crate::{
     ComponentId, Connection, Error,
@@ -218,19 +218,7 @@ impl MlsState for OpenMlsState {
 /// `&dyn LeafView` borrowed straight from the group
 /// ([`MlsMember::leaves`]), so a newtype would mean a Box per leaf for
 /// nothing.
-impl LeafView for ::openmls::prelude::LeafNode {
-    fn signature_key(&self) -> &[u8] {
-        self.signature_key().as_slice()
-    }
-
-    fn credential_type(&self) -> u16 {
-        self.credential().credential_type().into()
-    }
-
-    fn credential_content(&self) -> &[u8] {
-        self.credential().serialized_content()
-    }
-
+impl AppData for ::openmls::prelude::LeafNode {
     fn app_data(&self, component_id: ComponentId) -> Option<&[u8]> {
         self.extensions()
             .app_data_dictionary()?
@@ -249,6 +237,36 @@ impl LeafView for ::openmls::prelude::LeafNode {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+/// The library's own credential type, for the places mimid still reads
+/// one that is not a leaf's: the member listing of a group
+/// (`MlsGroup::members`), which stage 2b of bead mimid-xhtb.2 replaces
+/// with [`MlsMember::leaves`].
+impl CredentialView for ::openmls::prelude::Credential {
+    fn credential_type(&self) -> u16 {
+        self.credential_type().into()
+    }
+
+    fn credential_content(&self) -> &[u8] {
+        self.serialized_content()
+    }
+}
+
+impl CredentialView for ::openmls::prelude::LeafNode {
+    fn credential_type(&self) -> u16 {
+        self.credential().credential_type().into()
+    }
+
+    fn credential_content(&self) -> &[u8] {
+        self.credential().serialized_content()
+    }
+}
+
+impl LeafView for ::openmls::prelude::LeafNode {
+    fn signature_key(&self) -> &[u8] {
+        self.signature_key().as_slice()
     }
 
     fn supports_proposal_type(&self, proposal_type: u16) -> bool {
@@ -658,7 +676,7 @@ fn capabilities(spec: &LeafSpec<'_>, rand: &impl OpenMlsRand) -> Capabilities {
 /// `spec` as the leaf's extensions: its `app_data_dictionary`
 /// (mls-extensions-11 §5) and nothing else, because that is all mimid
 /// puts in a leaf.
-fn leaf_extensions(
+pub(crate) fn leaf_extensions(
     entries: &[(ComponentId, Vec<u8>)],
 ) -> Result<Extensions<LeafNode>, MemberError> {
     let Some(extension) = dictionary(entries) else {

@@ -5,7 +5,7 @@ use openmls::grease::random_grease_value;
 use openmls::prelude::{
     AppDataDictionary, AppDataDictionaryExtension, BasicCredential, Capabilities, Ciphersuite,
     Credential, CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions,
-    KeyPackage, LeafNode, OpenMlsProvider, OpenMlsRand, ProposalType, UnknownExtension,
+    KeyPackage, OpenMlsProvider, OpenMlsRand, ProposalType, UnknownExtension,
 };
 use openmls::storage::StorageProvider;
 use openmls_basic_credential::{SignatureKeyPair, StorageId};
@@ -632,7 +632,9 @@ impl Identity {
             self.did_webvh_code_points(),
             self.x509_trust.is_some(),
         );
-        let leaf_extensions = leaf_extensions(rand, &self.leaf_components())?;
+        let leaf_app_data = leaf_app_data(rand, &self.leaf_components())?;
+        let leaf_extensions = crate::backend::openmls::leaf_extensions(&leaf_app_data)
+            .map_err(|e| Error::KeyPackage(e.into()))?;
 
         let mut key_package_extensions = Vec::with_capacity(2);
         if kind == KeyPackageKind::LastResort {
@@ -773,20 +775,26 @@ where
     Ok(COMPONENT_GREASE[usize::from(byte) % COMPONENT_GREASE.len()])
 }
 
-/// The LeafNode extensions every mimid client sends: an
-/// `app_data_dictionary` whose `app_components` entry lists the implemented
-/// components and whose `safe_aad` entry lists the implemented Safe AAD
-/// components, plus GREASE (mls-extensions-11 §4.6, §5, §5.2).
+/// The `app_data_dictionary` entries every mimid client puts in its leaf:
+/// an `app_components` entry listing the implemented components, a
+/// `safe_aad` entry listing the implemented Safe AAD components, and a
+/// GREASE entry (mls-extensions-11 §4.6, §5, §5.2), ascending by
+/// component id.
+///
+/// The entries, not a built extension: mimid decides what goes in the
+/// leaf and the library decides how to hold it, so these cross as
+/// [`crate::backend::LeafSpec::app_data`] and mimid checks them
+/// ([`crate::backend::AppData`]) before anything is stored (bead
+/// mimid-xhtb.2).
 ///
 /// # Errors
 ///
 /// Returns [`Error::Encode`] if a components list cannot be serialized,
-/// and [`Error::KeyPackage`] if the random source fails or the extension
-/// list is invalid.
-pub(crate) fn leaf_extensions<R>(
+/// and [`Error::KeyPackage`] if the random source fails.
+pub(crate) fn leaf_app_data<R>(
     rand: &R,
     extra_components: &[ComponentId],
-) -> Result<Extensions<LeafNode>, Error>
+) -> Result<Vec<(ComponentId, Vec<u8>)>, Error>
 where
     R: OpenMlsRand,
     R::Error: Send + Sync + 'static,
@@ -810,15 +818,16 @@ where
     let safe_aad = ComponentsList::new(vec![FRANK_AAD, grease])
         .tls_serialize_detached()
         .map_err(|e| Error::Encode(e.into()))?;
-    let mut leaf_dictionary = AppDataDictionary::new();
-    leaf_dictionary.insert(APP_COMPONENTS, app_components);
-    leaf_dictionary.insert(SAFE_AAD, safe_aad);
-    // mls-extensions-11 §5.2: the GREASE component in the dictionary.
-    leaf_dictionary.insert(grease, Vec::new());
-    Extensions::single(Extension::AppDataDictionary(
-        AppDataDictionaryExtension::new(leaf_dictionary),
-    ))
-    .map_err(|e| Error::KeyPackage(e.into()))
+    // Ascending by component id, as mls-extensions-11 §5 writes a
+    // dictionary and as `AppData` promises to report it. §5.2: the GREASE
+    // component is an entry of its own, with no data.
+    let mut entries = vec![
+        (APP_COMPONENTS, app_components),
+        (SAFE_AAD, safe_aad),
+        (grease, Vec::new()),
+    ];
+    entries.sort_by_key(|(id, _)| *id);
+    Ok(entries)
 }
 
 impl std::fmt::Debug for Identity {
