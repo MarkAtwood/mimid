@@ -25,13 +25,13 @@ axum.workspace = true
 # The live stream's WebSocket (docs/design/binary-live-stream.md), upgraded
 # by stream::upgrade so the hello has its own limit (bead mimid-hehk.300);
 # the version axum's ws feature brings, already in the lockfile.
-tokio-tungstenite = "=0.29.0"
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
 # Splits the live stream's WebSocket into reader and writer, and runs the
 # catch-up probe's per-hub sweeps together (`alloc`, for join_all; bead
 # mimid-hehk.50); already in the lockfile.
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "sink"] }
 # Unpadded base64url bearer tokens (mimid-1wgh.11.1); already in the lockfile.
-base64 = "=0.22.1"
+base64.workspace = true
 # RFC 9421 Ed25519 request signatures (bead mimid-75nk.2); already in
 # the lockfile through OpenMLS.
 ed25519-dalek = "=2.2.0"
@@ -42,17 +42,17 @@ hickory-resolver = { version = "=0.26.3", features = ["dnssec-aws-lc-rs"] }
 # mimid-75nk.4); all already in the lockfile through reqwest.
 hyper = { version = "=1.12.0", features = ["server", "http1", "http2"] }
 hyper-util = { version = "=0.1.21", features = ["server-auto", "tokio"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
 tower = { version = "=0.5.2", features = ["util"] }
 # PKIX client certificates (bead mimid-75nk.5): RFC 5280 path validation
 # and RFC 9525 DNS-ID matching from rustls-webpki with ring, and the
 # latest RustCrypto format crates. For now: a future switch back to
 # pkix-path and pkix-identity will use their crates.io releases, never a
 # local filesystem/path dependency on a PKIX checkout (Mark 2026-12-16).
-webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "ring"] }
-x509-cert = { version = "0.3", default-features = false, features = ["std"] }
-der = { version = "0.8", features = ["std"] }
+webpki = { workspace = true, features = ["std", "ring"] }
+x509-cert = { workspace = true, features = ["std"] }
+der.workspace = true
 # The metrics API for this binary's own instruments (src/metrics.rs);
 # the SDK and the exporters are mimid-telemetry's.
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["metrics"] }
@@ -71,7 +71,7 @@ mimi-protocol = { path = "../mimi-protocol" }
 mimid-live = { path = "../mimid-live" }
 mimi-room-policy = { path = "../mimi-room-policy" }
 # rustls with its default aws-lc-rs provider (decisions mimid-1wgh.26, .6.16).
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # RFC 9651 structured fields: Signature-Input, Signature and
@@ -100,7 +100,7 @@ tower-http = { version = "=0.6.11", features = ["trace"] }
 # in the lockfile.
 zeroize = "1.9.1"
 # ULID account, Chat and Message ids (decision mimid-1wgh.12.31).
-ulid = "=3.0.0"
+ulid.workspace = true
 
 [dev-dependencies]
 # This crate again, so that its integration tests reach
@@ -111,15 +111,15 @@ opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = 
 # `logging::testing`, the JSON capture the unit tests assert on.
 mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
 # Independent oracle, at the pin mimi-mls uses (decisions mimid-1wgh.4.13, .6.16).
-mls-rs = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
-mls-rs-crypto-rustcrypto = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
+mls-rs.workspace = true
+mls-rs-crypto-rustcrypto.workspace = true
 # A plain OpenMLS proposer for AppDataUpdate tests: mls-rs cannot send an
 # AppDataUpdate, and mimi-mls's Member refuses to build some invalid ones
 # (bead mimid-1wgh.6.73). Same versions as mimi-mls.
 openmls.workspace = true
 openmls_basic_credential = "=0.6.0"
 openmls_rust_crypto.workspace = true
-tempfile = "=3.23.0"
+tempfile.workspace = true
 # test-util: the paused clock of the connection deadline tests in
 # src/net.rs (bead mimid-hehk.31).
 tokio = { workspace = true, features = ["test-util"] }

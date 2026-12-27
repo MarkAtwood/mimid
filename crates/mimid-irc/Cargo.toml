@@ -27,8 +27,8 @@ mimid-frontend-client = { path = "../mimid-frontend-client" }
 # The log format both other binaries write (bead mimid-c90r).
 mimid-telemetry = { path = "../mimid-telemetry", features = ["export"] }
 # The TLS listener's certificate from its own files (decision
-# mimid-1wgh.270); the version and backend mimid-agent uses.
-rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# mimid-1wgh.270).
+rustls.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -37,7 +37,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-tempfile = "=3.23.0"
+tempfile.workspace = true
 # Certificate and key pairs for the TLS loader's tests (src/tls.rs); the
 # version and backend mimid-agent already links.
 rcgen = { version = "=0.14.5", default-features = false, features = ["aws_lc_rs", "pem"] }

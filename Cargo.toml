@@ -55,6 +55,63 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"] }
 toml = "1.1.8"
 
+# One revision per git dependency, here rather than per crate. Two
+# revisions of one git crate are different types to the compiler, so a
+# bump that misses a manifest is a type error where the crates meet, or
+# a silent second copy where they do not (bead mimid-hehk.42). Each
+# member adds its own features.
+
+# crate-jmap: the JMAP Chat types, server and client the agent is built
+# on, and jmap-did-types, which mls-didwebvh verifies did:webvh logs
+# over. Before any write to ~/PROJECT/crate-jmap, ask Mark.
+jmap-base-client = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-chat-client = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-chat-mimi-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-chat-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["memory"] }
+jmap-chat-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-did-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-vtc-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["memory"] }
+jmap-vtc-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-websocket = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["server"] }
+
+# mls-rs: dev-dependency only, the independent MLS oracle the
+# cross-implementation tests check mimid against.
+mls-rs = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
+mls-rs-core = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
+mls-rs-crypto-rustcrypto = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
+
+# Exact pins repeated in five or more crates before bead mimid-hehk.42.
+base64 = "=0.22.1"
+getrandom = "=0.3.4"
+tempfile = "=3.23.0"
+ulid = "=3.0.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
+# Features stay per crate: the agent's store wants `hooks`, the binaries
+# `bundled`, and mimi-mls neither.
+rusqlite = { version = "=0.37.0" }
+# Features stay per crate: a client needs `connect`, a server only
+# `handshake`. Defaults are off here, so each member lists what it uses
+# and none inherits a feature it does not; the three that relied on the
+# default `["connect", "handshake"]` now say so.
+tokio-tungstenite = { version = "=0.29.0", default-features = false }
+
+# RFC 5280 path validation and the RustCrypto format crates (beads
+# mimid-7yn7.4.1.2, mimid-75nk.5). For now: a future switch back to
+# pkix-path and pkix-identity will use their crates.io releases, never a
+# local filesystem/path dependency on a PKIX checkout (Mark 2026-12-16).
+#
+# webpki's crypto backend stays per crate, and the two differ on
+# purpose: mimid-server matches rustls on aws-lc-rs, mimi-mls uses ring
+# and pulls in no TLS stack. Only the version is shared, at the exact
+# pin mimid-server already required.
+webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false }
+x509-cert = { version = "0.3", default-features = false }
+der = { version = "0.8", features = ["std"] }
+
 # Our OpenMLS branch (mimid-semiprivate-receive, on mimid-0.9.2): v0.9.2 plus
 # PublicGroup::process_semiprivate_message, which reads a SemiPrivateMessage
 # handshake as its external receiver so the hub can stage one (bead

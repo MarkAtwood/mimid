@@ -10,34 +10,32 @@ description = "JMAP Chat over mimid-agent-core: a user's MIMI rooms as Chats and
 # mimid-1wgh.13.9; decision mimid-1wgh.39): the daemon (A3) or an app
 # serves the dispatcher and drives sync.
 [dependencies]
-# Subscription ids and verification codes (push.rs); the version mimid uses.
-getrandom = "=0.3.4"
-# POSTs to push services (push_deliver.rs); the version and features
-# mimid-agent-core and the IRC front end use.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+# Subscription ids and verification codes (push.rs).
+getrandom.workspace = true
+# POSTs to push services (push_deliver.rs).
+reqwest.workspace = true
 mimid-agent-core = { path = "../mimid-agent-core" }
 mimid-agent-store = { path = "../mimid-agent-store" }
 # Counts the refusals whose lines are rate limited, so a sender
 # cannot set the log's size (bead mimid-sami). No exporter: that is
 # the `export` feature, which only the binaries turn on.
 mimid-telemetry = { path = "../mimid-telemetry" }
-# The crate-jmap revision mimid-server uses.
-jmap-chat-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["memory"] }
-jmap-chat-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
-jmap-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
-jmap-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-chat-server.workspace = true
+jmap-chat-types.workspace = true
+jmap-server.workspace = true
+jmap-types.workspace = true
 # The MIMI binding of Message/reportAbuse: `reasonCode`, `hubStatus` and the
 # `refused:*` statuses (draft-atwood-jmap-chat-mimi-00 §Reporting Abuse).
-jmap-chat-mimi-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-chat-mimi-types.workspace = true
 # VtcIceServer, for the relays the agent advertises to its own client
 # (src/vtc.rs). The VTC surface itself is bead mimid-1wgh.114.2.
-jmap-vtc-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-vtc-types.workspace = true
 # The VTC method handlers; AgentChat implements their VtcBackend over the
 # store (bead mimid-1wgh.114.2).
-jmap-vtc-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["memory"] }
+jmap-vtc-server.workspace = true
 # RFC 8887: the extension-message seam a call signal reaches a client
 # through (src/vtc_stream.rs; bead mimid-1wgh.100).
-jmap-websocket = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["server"] }
+jmap-websocket.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -60,7 +58,7 @@ mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 # without an agent (tests/common/live.rs); the versions mimid-server's
 # tests use.
 mimid-live = { path = "../mimid-live" }
-tokio-tungstenite = "=0.29.0"
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 # A plain OpenMLS client whose leaf lacks AppDataUpdate, which no mimid
 # agent can add (tests/removal_notice.rs). Same versions as mimi-mls.
@@ -71,16 +69,14 @@ openmls_rust_crypto.workspace = true
 # independent oracle pinned per decision mimid-1wgh.4.13. Its
 # IdentityProvider needs MemberValidationContext, which mls-rs does not
 # re-export.
-mls-rs = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
-mls-rs-core = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
-mls-rs-crypto-rustcrypto = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
-# The version and features mimid-agent-core uses.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
-# Reading the store's tables in the agent's database (tests/chat_delete.rs);
-# the version mimid-agent-store uses.
-rusqlite = "=0.37.0"
+mls-rs.workspace = true
+mls-rs-core.workspace = true
+mls-rs-crypto-rustcrypto.workspace = true
+reqwest.workspace = true
+# Reading the store's tables in the agent's database (tests/chat_delete.rs).
+rusqlite.workspace = true
 # The digests of attachments in tests/two_accounts.rs.
 sha2.workspace = true
-tempfile = "=3.23.0"
+tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true

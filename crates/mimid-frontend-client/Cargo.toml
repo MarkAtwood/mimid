@@ -30,12 +30,11 @@ tokio = { version = "1.53.3", default-features = false, features = ["io-util", "
 # caller's ClientConfig; the WebSocket is spoken over a stream this crate
 # connects itself, so tokio-tungstenite needs only its handshake.
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
-tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }
+tokio-rustls.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 tracing.workspace = true
-# Store keys, made here as Store::new_key makes them; the version
-# mimid-agent-store uses.
-ulid = "=3.0.0"
+# Store keys, made here as Store::new_key makes them.
+ulid.workspace = true
 
 [dev-dependencies]
 # The JSON log capture of the login-check test (bead mimid-hehk.193).
