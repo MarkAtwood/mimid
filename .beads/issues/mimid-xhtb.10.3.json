@@ -1,0 +1,43 @@
+{
+  "id": "mimid-xhtb.10.3",
+  "title": "mimi-mls: state that a pending Commit holds only within one process run",
+  "description": "Decision mimid-1wgh.391 narrows what the seam promises about a pending Commit. MlsMember's has_pending_commit, pending_view, pending_ratchet_tree, merge_pending_commit and clear_pending_commit all stay, but a backend need only make them hold within one process run, between building a Commit and merging it, not across a reload. Nothing says so yet, so an emls backend author would read the current docs as requiring reload survival and build for it.\n\nWrite the contract where a backend author reads it: the MlsMember method docs in crates/mimi-mls/src/backend.rs, and the module docs of member.rs where the pending-Commit lifecycle is described (around member.rs 1605, which today tells a caller the Commit stays pending until the hub answers or merge_pending_commit is called).\n\nSay both halves: what a backend must provide (staging that holds within one run) and what it need not (a pending Commit that survives a reload). Point at the decision bead for why, and at the agent's echo-following path for what replaces it, so a reader who starts here is not left thinking mimid simply dropped the guarantee.\n\nLands after mimid-xhtb.10.1 and mimid-xhtb.10.2, so the documented contract is one the code already keeps.\n\nDocs-only, so no build gate beyond the touched crate's doc check: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features -p mimi-mls.",
+  "notes": "From decision mimid-1wgh.391. Read by mimid-xhtb.3: this is the contract the emls backend is written against.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T19:19:15.494185734Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-27T19:19:15.494185734Z",
+  "labels": [
+    "mls",
+    "architecture"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.10.3",
+      "depends_on_id": "mimid-xhtb.10",
+      "type": "parent-child",
+      "created_at": "2026-12-27T19:19:15.572487248Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-xhtb.10.3",
+      "depends_on_id": "mimid-xhtb.10.1",
+      "type": "blocks",
+      "created_at": "2026-12-27T19:19:15.809443252Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-xhtb.10.3",
+      "depends_on_id": "mimid-xhtb.10.2",
+      "type": "blocks",
+      "created_at": "2026-12-27T19:19:16.115481872Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

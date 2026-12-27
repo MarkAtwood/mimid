@@ -1,0 +1,27 @@
+{
+  "id": "mimid-xhtb.10.2",
+  "title": "mimid-agent-core: merge this device's Commit from the hub's echo",
+  "description": "The behaviour change of decision mimid-1wgh.391. These three move together: there is no intermediate state in which the agent is correct with only some of them, so they are one bead and one gate.\n\n1. Agent::receive_inner (agent.rs around 9556) runs finish_outbox before the fetch, on the stated invariant that a Commit of this device is merged before later Messages need its epoch. After a reload the merge can only happen when the echo arrives, which is in the fetch. Recording the hub's acceptance and merging the Commit become two phases of one receive_inner pass, with the invariant restated to match: later Messages of a room must still not be handled before that room's own Commit has merged.\n2. Agent::commit_accepted (agent.rs around 11605) calls merge_pending_commit. After a reload nothing is pending and the epoch has not moved, so merged_already is false and it errors. It must record the acceptance and leave the entry open until the echo lands.\n3. The own-message caches must stop suppressing the echo while a Commit's outbox entry is open. Both survive a restart: State::own_ids is serialized in the agent_state row, and State::sent is restored into the provider's Sent digest cache. build_commit writes the digests in the same transaction as the outbox entry (agent.rs around 10901), so suppression is durable exactly when the entry is; for a Commit that pairing must invert.\n\nWithin one process run nothing changes: a Commit built and merged without a restart takes the path it takes today.\n\nVerified groundwork, so the implementer need not re-establish it: Member::process accepts this device's own Commit both with one pending and with nothing pending, advances the epoch either way, and the resulting epoch authenticator agrees with a member who joined by the Welcome. Agent::merged_already and commit_accepted already treat 'the stored copy went through Member::process, which merged it' as a live outcome (bead mimid-hehk.90).\n\nStart with a regression test that fails first: restart the agent with a Commit the hub accepted still in the outbox, and show it reaches the new epoch from the echo, agreeing with the other member's epoch authenticator.\n\nHold bead mimid-hehk.90's guarantees throughout: one pending Commit at a time, no second Commit while an entry of that room waits, and no success recorded for a Commit that did not merge. A device that records a merge it did not make is forked from the room undetectably, which is what that bead was filed for.\n\nKeep the existing recovery paths working: an accepted Commit that cannot merge still holds back only its own room (bead mimid-hehk.130, decision mimid-1wgh.349), and a room marked out of sync is still marked and waited on rather than deleted.",
+  "notes": "From decision mimid-1wgh.391. The structural item is 1; it is why the decision was Mark's and not a backend-local workaround.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T19:19:03.044071509Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-27T19:19:03.044071509Z",
+  "labels": [
+    "architecture",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.10.2",
+      "depends_on_id": "mimid-xhtb.10",
+      "type": "parent-child",
+      "created_at": "2026-12-27T19:19:03.119384689Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
