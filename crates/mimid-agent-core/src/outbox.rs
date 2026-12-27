@@ -308,6 +308,18 @@ pub(crate) struct Pending {
     /// The users a Commit removes for lacking AppDataUpdate
     /// ([`crate::Event::RemovedWithoutAppDataUpdate`]).
     pub removed: Vec<String>,
+    /// The users a Commit adds, each once, as user URIs, read from the
+    /// Commit while it was pending in the group and written in the
+    /// transaction that staged it. Empty for every other kind.
+    ///
+    /// It is kept here rather than read back from the group because a
+    /// pending Commit need not survive a reload (decision
+    /// mimid-1wgh.391): after a restart the group may hold nothing
+    /// pending, the agent reaching the Commit's epoch from the hub's
+    /// echo instead. The entry does outlive the restart, so the users
+    /// its Commit adds are named from it
+    /// ([`crate::Agent::pending_commit_users`], bead mimid-hehk.257).
+    pub added: Vec<String>,
     /// What to record once proposals or an external Commit are accepted.
     pub finish: Option<Finish>,
     /// When it was queued, milliseconds since the Unix epoch on the
@@ -413,6 +425,7 @@ CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT,
                      wire BLOB NOT NULL,
                      content BLOB,
                      removed TEXT NOT NULL,
+                     added TEXT NOT NULL DEFAULT '[]',
                      finish TEXT,
                      silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)),
                      queued_at INTEGER NOT NULL DEFAULT 0,
@@ -451,6 +464,16 @@ pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
             "sent",
             "ALTER TABLE outbox ADD COLUMN sent INTEGER NOT NULL DEFAULT 0 \
              CHECK (sent IN (0, 1))",
+        ),
+        (
+            // An entry written before decision mimid-1wgh.391 records
+            // no added users: the agent read them from the group's
+            // pending Commit until now. The empty default is not
+            // backfilled, because a Commit that adds nobody records the
+            // same empty list and nothing tells the two apart; the cost
+            // is in the crate's `# Limitations`.
+            "added",
+            "ALTER TABLE outbox ADD COLUMN added TEXT NOT NULL DEFAULT '[]'",
         ),
     ] {
         let present: bool = connection.query_row(
@@ -539,6 +562,7 @@ fn rebuild(connection: &Connection) -> rusqlite::Result<()> {
              wire BLOB NOT NULL,
              content BLOB,
              removed TEXT NOT NULL,
+             added TEXT NOT NULL DEFAULT '[]',
              finish TEXT,
              silent INTEGER NOT NULL DEFAULT 0 CHECK (silent IN (0, 1)),
              queued_at INTEGER NOT NULL DEFAULT 0,
@@ -546,9 +570,9 @@ fn rebuild(connection: &Connection) -> rusqlite::Result<()> {
              failures INTEGER NOT NULL DEFAULT 0,
              sent INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)));
          INSERT INTO outbox_new
-             (id, user_id, room, kind, wire, content, removed, finish, silent,
+             (id, user_id, room, kind, wire, content, removed, added, finish, silent,
               queued_at, retry_at, failures, sent)
-         SELECT id, user_id, room, kind, wire, content, removed, finish, silent,
+         SELECT id, user_id, room, kind, wire, content, removed, added, finish, silent,
                 queued_at, retry_at, failures, sent
          FROM outbox;
          DROP TABLE outbox;
@@ -572,6 +596,12 @@ fn rebuild(connection: &Connection) -> rusqlite::Result<()> {
 
 /// Adds an entry of `db`'s user inside the caller's transaction; returns
 /// its number. One argument per column the entry has.
+///
+/// `removed` and `added` are both lists of users and are next to each
+/// other: `removed` first, as in [`Pending`]. Only a Commit has either,
+/// and `a_queued_commits_added_users_outlive_a_restart`
+/// (`mimid-agent-store`) is what notices them swapped, since it is the
+/// one case where both are non-empty.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert(
     db: Db<'_>,
@@ -580,15 +610,18 @@ pub(crate) fn insert(
     wire: &[u8],
     content: Option<&[u8]>,
     removed: &[String],
+    added: &[String],
     finish: Option<&Finish>,
     queued_at: u64,
 ) -> rusqlite::Result<i64> {
     let (connection, user) = (db.connection(), db.user());
     let removed = to_text(&removed)?;
+    let added = to_text(&added)?;
     let finish = finish.map(to_text).transpose()?;
     connection.execute(
-        "INSERT INTO outbox (user_id, room, kind, wire, content, removed, finish, queued_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO outbox (user_id, room, kind, wire, content, removed, added, finish,
+                             queued_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             user,
             room,
@@ -596,6 +629,7 @@ pub(crate) fn insert(
             wire,
             content,
             removed,
+            added,
             finish,
             to_sql_int(queued_at)
         ],
@@ -724,7 +758,7 @@ pub(crate) fn get(db: Db<'_>, id: i64) -> rusqlite::Result<Option<Pending>> {
     connection
         .query_row(
             "SELECT id, room, kind, wire, content, removed, finish,
-                    queued_at, retry_at, failures, sent FROM outbox
+                    queued_at, retry_at, failures, sent, added FROM outbox
              WHERE user_id = ?1 AND id = ?2",
             params![user, id],
             row,
@@ -738,7 +772,7 @@ pub(crate) fn all(db: Db<'_>) -> rusqlite::Result<Vec<Pending>> {
     let (connection, user) = (db.connection(), db.user());
     let mut select = connection.prepare(
         "SELECT id, room, kind, wire, content, removed, finish,
-                queued_at, retry_at, failures, sent FROM outbox
+                queued_at, retry_at, failures, sent, added FROM outbox
          WHERE user_id = ?1 ORDER BY id",
     )?;
     let rows = select.query_map([user], row)?;
@@ -771,6 +805,9 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     let kind: String = row.get(2)?;
     let removed: String = row.get(5)?;
     let finish: Option<String> = row.get(6)?;
+    // Last in the select: the column was added after the others, and
+    // keeping its index at the end leaves every earlier one alone.
+    let added: String = row.get(11)?;
     let bad = |what: &str| {
         rusqlite::Error::FromSqlConversionFailure(
             0,
@@ -790,6 +827,10 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         removed: match serde_json::from_str(&removed) {
             Ok(removed) => removed,
             Err(_) => return Ok(Err(bad("removed"))),
+        },
+        added: match serde_json::from_str(&added) {
+            Ok(added) => added,
+            Err(_) => return Ok(Err(bad("added"))),
         },
         finish: match finish.as_deref().map(serde_json::from_str).transpose() {
             Ok(finish) => finish,
@@ -894,6 +935,7 @@ mod tests {
             b"other",
             None,
             &[],
+            &[],
             None,
             0,
         )
@@ -904,6 +946,7 @@ mod tests {
             Kind::Message,
             b"wire-1",
             Some(b"content"),
+            &[],
             &[],
             None,
             0,
@@ -916,6 +959,7 @@ mod tests {
             b"wire-2",
             None,
             &["mimi://a.example/u/bob".to_owned()],
+            &["mimi://a.example/u/carol".to_owned()],
             None,
             0,
         )
@@ -927,6 +971,7 @@ mod tests {
             Kind::Proposals,
             b"wire-3",
             None,
+            &[],
             &[],
             Some(&leave),
             0,
@@ -943,6 +988,7 @@ mod tests {
             b"wire-4",
             None,
             &[],
+            &[],
             Some(&join),
             0,
         )
@@ -958,6 +1004,7 @@ mod tests {
                     wire: b"wire-1".to_vec(),
                     content: Some(b"content".to_vec()),
                     removed: Vec::new(),
+                    added: Vec::new(),
                     finish: None,
                     queued_at: 0,
                     retry_at: 0,
@@ -971,6 +1018,7 @@ mod tests {
                     wire: b"wire-2".to_vec(),
                     content: None,
                     removed: vec!["mimi://a.example/u/bob".to_owned()],
+                    added: vec!["mimi://a.example/u/carol".to_owned()],
                     finish: None,
                     queued_at: 0,
                     retry_at: 0,
@@ -984,6 +1032,7 @@ mod tests {
                     wire: b"wire-3".to_vec(),
                     content: None,
                     removed: Vec::new(),
+                    added: Vec::new(),
                     finish: Some(leave),
                     queued_at: 0,
                     retry_at: 0,
@@ -997,6 +1046,7 @@ mod tests {
                     wire: b"wire-4".to_vec(),
                     content: None,
                     removed: Vec::new(),
+                    added: Vec::new(),
                     finish: Some(join),
                     queued_at: 0,
                     retry_at: 0,
@@ -1017,7 +1067,9 @@ mod tests {
     /// An `outbox` table made before bead mimid-hehk.286 gains the retry
     /// columns when it is opened, and its existing entries get a whole
     /// retention from then, since when they were queued was not kept. A
-    /// later open leaves a row's own `queued_at` alone.
+    /// later open leaves a row's own `queued_at` alone. It gains the
+    /// `added` column of decision mimid-1wgh.391 the same way, and an
+    /// older row reads as adding nobody.
     #[test]
     fn an_old_outbox_gains_the_retry_columns_once() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
@@ -1055,6 +1107,11 @@ mod tests {
             .unwrap();
         assert!(queued_at > 0, "{queued_at}");
         assert_eq!((retry_at, failures), (0, 0));
+        // Decision mimid-1wgh.391's column: a row written before it
+        // parses, and names no added users, rather than failing.
+        let entries = all(user.on(&connection)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].added.is_empty(), "{:?}", entries[0].added);
         // A value written since is not taken for an old row's default.
         connection
             .execute("UPDATE outbox SET queued_at = 0", [])
@@ -1116,6 +1173,7 @@ mod tests {
                 wire: vec![0],
                 content: None,
                 removed: Vec::new(),
+                added: Vec::new(),
                 finish: None,
                 queued_at: 12,
                 retry_at: 0,
@@ -1133,6 +1191,7 @@ mod tests {
             Kind::CreateRoom,
             &wire,
             None,
+            &[],
             &[],
             Some(&finish),
             34,
@@ -1205,6 +1264,7 @@ mod tests {
             Kind::Message,
             b"next",
             None,
+            &[],
             &[],
             None,
             0,

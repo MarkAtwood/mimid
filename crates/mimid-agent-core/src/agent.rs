@@ -3294,21 +3294,39 @@ impl Agent {
         participants(self.member(room)?)
     }
 
-    /// The users a waiting Commit of `room` adds, each once, as user URIs:
-    /// the member identities of the pending Commit's Add proposals
-    /// (mimi-mls [`Member::pending_commit_added`]). Empty if no Commit is
-    /// pending. The pending Commit is in the group's store, so this names
-    /// them after a restart as well.
+    /// The users a waiting Commit of `room` adds, each once, as user
+    /// URIs: the member identities of its Add proposals, read from the
+    /// Commit when it was staged (`added_users`) and kept in its
+    /// outbox entry. Empty if no Commit of `room` is waiting.
+    ///
+    /// The entry is the source, not the group, because a pending Commit
+    /// need not survive a reload (decision mimid-1wgh.391): after a
+    /// restart the group may hold nothing pending, since the agent
+    /// reaches the Commit's epoch from the hub's echo instead. The
+    /// outbox does survive, and is written in the same transaction that
+    /// stages the Commit, so this still names them after a restart
+    /// (bead mimid-hehk.257).
     ///
     /// # Errors
     ///
-    /// [`AgentError::NoSuchRoom`] if the agent holds no group for `room`.
+    /// [`AgentError::NoSuchRoom`] if the agent holds no group for
+    /// `room`, and [`AgentError::Database`] if the outbox cannot be
+    /// read.
     pub fn pending_commit_users(&self, room: &str) -> Result<Vec<String>, AgentError> {
-        let mut users = Vec::new();
-        for identity in self.member(room)?.pending_commit_added() {
-            let user = String::from_utf8_lossy(&identity).into_owned();
-            if !users.contains(&user) {
-                users.push(user);
+        // Still a room this agent is in: the caller distinguishes "no
+        // such room" from "nothing waiting", as it did when the answer
+        // came from the group.
+        self.member(room)?;
+        let mut users: Vec<String> = Vec::new();
+        for entry in outbox::all(self.db())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .into_iter()
+            .filter(|entry| entry.room == room)
+        {
+            for user in entry.added {
+                if !users.contains(&user) {
+                    users.push(user);
+                }
             }
         }
         Ok(users)
@@ -4271,6 +4289,7 @@ impl Agent {
                     &wire,
                     None,
                     &[],
+                    &[],
                     Some(&finish),
                     queued_at,
                 )
@@ -4282,6 +4301,7 @@ impl Agent {
                     wire,
                     content: None,
                     removed: Vec::new(),
+                    added: Vec::new(),
                     finish: Some(finish),
                     queued_at,
                     retry_at: 0,
@@ -8135,6 +8155,7 @@ impl Agent {
                     &[],
                     Some(&bytes),
                     &[],
+                    &[],
                     None,
                     agent.wall_now_ms(),
                 )
@@ -10641,8 +10662,18 @@ impl Agent {
         self.remember_request(request);
         self.state.sent = self.provider.sent_digests();
         let queued_at = self.wall_now_ms();
-        let id = outbox::insert(self.db(), room, kind, &wire, None, &[], finish, queued_at)
-            .map_err(|e| self.dir.database_error("writing the outbox", e))?;
+        let id = outbox::insert(
+            self.db(),
+            room,
+            kind,
+            &wire,
+            None,
+            &[],
+            &[],
+            finish,
+            queued_at,
+        )
+        .map_err(|e| self.dir.database_error("writing the outbox", e))?;
         Ok(outbox::Pending {
             id,
             room: room.to_owned(),
@@ -10650,6 +10681,7 @@ impl Agent {
             wire,
             content: None,
             removed: Vec::new(),
+            added: Vec::new(),
             finish: finish.cloned(),
             queued_at,
             retry_at: 0,
@@ -10759,6 +10791,7 @@ impl Agent {
             outbox::Kind::Message,
             &ciphertext,
             Some(bytes),
+            &[],
             &[],
             None,
             self.wall_now_ms(),
@@ -10886,6 +10919,10 @@ impl Agent {
                 .commit(&agent.identity, adds, removes, updates, apply_commit_op)
                 .map_err(|e| AgentError::mls(format!("building the {what} Commit"), e))?;
             let removed = users_of(&before, &bundle.removed_without_app_data_update);
+            // Read here, while the Commit is pending in the group:
+            // after a reload it need not be, and the entry written
+            // below is what names them then (decision mimid-1wgh.391).
+            let added = added_users(member);
             let tree = if wants_full_tree(&agent.full_tree_hubs, room) {
                 Some(
                     member
@@ -10907,6 +10944,7 @@ impl Agent {
                 &wire,
                 None,
                 &removed,
+                &added,
                 finish.as_ref(),
                 queued_at,
             )
@@ -10933,6 +10971,7 @@ impl Agent {
                 wire,
                 content: None,
                 removed,
+                added,
                 finish: finish.clone(),
                 queued_at,
                 retry_at: 0,
@@ -13368,6 +13407,23 @@ fn commit_rank(member: &Member) -> Option<(usize, usize)> {
 
 /// The user of each leaf in `leaves`, from `clients` (the leaves before
 /// the Commit that removed them); empty for a leaf not among them.
+/// The users the Commit pending in `member` adds, each once, as user
+/// URIs. Empty if none is pending.
+///
+/// Read when the Commit is staged and kept in its outbox entry, since a
+/// backend need not keep a pending Commit across a reload (decision
+/// mimid-1wgh.391).
+fn added_users(member: &Member) -> Vec<String> {
+    let mut users: Vec<String> = Vec::new();
+    for identity in member.pending_commit_added() {
+        let user = String::from_utf8_lossy(&identity).into_owned();
+        if !users.contains(&user) {
+            users.push(user);
+        }
+    }
+    users
+}
+
 fn users_of(clients: &[LeafUser], leaves: &[u32]) -> Vec<String> {
     leaves
         .iter()

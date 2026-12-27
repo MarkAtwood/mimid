@@ -50,21 +50,28 @@ fn pending_ratchet_tree_is_the_tree_after_the_commit() {
     assert_eq!(group.ratchet_tree().expect("tree after"), pending);
 }
 
-/// The users a pending Commit adds are read from the group's store: after
-/// a reload, the member names them still (bead mimid-hehk.257).
+/// The users a pending Commit adds, while it is pending.
+///
+/// This asserts nothing about a reload. It used to: the agent read these
+/// users back from the group after a restart, so the test held a pending
+/// Commit across one. Decision mimid-1wgh.391 ended that requirement —
+/// the agent keeps them in the Commit's outbox entry and reaches the
+/// epoch from the hub's echo, so a backend need not carry a pending
+/// Commit over a reload at all. Asserting that OpenMLS happens to would
+/// freeze for one backend what the seam deliberately stopped asking of
+/// any (`crates/mimi-mls/src/backend.rs`). The guarantee that replaced
+/// it, that the users are still named after a restart, is
+/// `mimid-agent-store`'s
+/// `outbox_answers::a_queued_commits_added_users_outlive_a_restart`
+/// (bead mimid-hehk.257).
 #[test]
-fn pending_commit_added_survives_a_reload() {
-    let path =
-        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("member-pending-added.sqlite");
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!("cannot remove stale {}: {e}", path.display()),
-    }
-    let alice =
-        Identity::generate(b"alice", Store::open(&path).expect("open store")).expect("identity");
+fn pending_commit_added_names_the_users_it_adds() {
+    let alice = identity(b"alice");
     let mut group = Member::create(&alice, b"room-pending-added", &[], &[]).expect("create");
-    assert!(group.pending_commit_added().is_empty());
+    assert!(
+        group.pending_commit_added().is_empty(),
+        "no Commit is pending"
+    );
     let bob = identity(b"bob");
     let bob_key_package = bob
         .key_package(KeyPackageKind::OneTime)
@@ -73,16 +80,11 @@ fn pending_commit_added_survives_a_reload() {
         .commit(&alice, &[&bob_key_package], &[], &[], no_components)
         .expect("commit");
     assert_eq!(group.pending_commit_added(), vec![b"bob".to_vec()]);
-    let group_id = group.group_id().to_vec();
-    drop(group);
 
-    let group = Member::load(&alice, &group_id).expect("load member");
-    assert!(group.has_pending_commit());
-    assert_eq!(
-        group.pending_commit_added(),
-        vec![b"bob".to_vec()],
-        "the pending Commit is in the store"
-    );
+    // Merged, so nothing is pending: the users are the group's members
+    // now, not a waiting Commit's.
+    group.merge_pending_commit(&alice).expect("merge");
+    assert!(group.pending_commit_added().is_empty());
 }
 
 #[test]

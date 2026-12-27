@@ -2048,9 +2048,13 @@ impl Member {
     /// BasicCredential identity, a `did_webvh` leaf's user URI, or an
     /// `x509` leaf's URI SAN. Empty if no Commit is pending.
     ///
-    /// This reads the pending Commit OpenMLS keeps with the group, which
-    /// [`Member::load`] loads again, so it names the users a Commit that
-    /// is still waiting after a restart adds. It touches no storage.
+    /// This reads the Commit pending in the group, so it answers only
+    /// while one is, in the run that staged it: a backend need not carry
+    /// a pending Commit across a reload (decision mimid-1wgh.391). A
+    /// caller that needs the users after a restart records them when the
+    /// Commit is staged, as the agent does in its outbox
+    /// (`mimid_agent_core::Agent::pending_commit_users`). Touches no
+    /// storage.
     #[must_use]
     pub fn pending_commit_added(&self) -> Vec<Vec<u8>> {
         let Some(staged) = self.group.pending_view() else {

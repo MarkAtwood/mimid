@@ -897,10 +897,14 @@ async fn a_direct_room_whose_invite_is_queued_is_made_once() {
 
 /// Regression test for bead mimid-hehk.257: the answer to the Commit that
 /// invites alice into bob's new one-to-one room is lost, then bob's store
-/// and agent restart before the sync sends it again. The pending Commit is
-/// in the MLS group's store; `Store::open_direct` finds its room from the
-/// users that Commit adds, not from the in-memory list of the run that
-/// hosted it (bead mimid-hehk.65), so a second room is not hosted.
+/// and agent restart before the sync sends it again. `Store::open_direct`
+/// finds its room from the users that Commit adds, not from the
+/// in-memory list of the run that hosted it (bead mimid-hehk.65), so a
+/// second room is not hosted.
+///
+/// Those users come from the Commit's outbox entry, not from a pending
+/// Commit in the group's store: a backend need not keep one across a
+/// reload (decision mimid-1wgh.391).
 #[tokio::test]
 async fn a_queued_direct_room_is_found_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -945,6 +949,59 @@ async fn a_queued_direct_room_is_found_after_a_restart() {
     quiet_sync(&bob).await;
     assert_eq!(direct_rooms(&bob), std::slice::from_ref(&room.uri));
     assert_eq!(bob.direct_room(ALICE), Some(room.key));
+    same_epoch(&bob, &mut alice, &server, &room.uri).await;
+}
+
+/// Decision mimid-1wgh.391: the users a waiting Commit adds are named
+/// from its outbox entry, which outlives a restart, and not from a
+/// pending Commit in the group, which a backend need not keep across
+/// one. Bob's invite of alice is accepted by nobody yet; its users are
+/// named before and after a restart, and are gone once the Commit has
+/// merged and its entry is done.
+#[tokio::test]
+async fn a_queued_commits_added_users_outlive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    alice.publish_key_packages(2).await.unwrap();
+    let bob = open_bob(&server, dir.path()).await;
+
+    bob.provider().fail_next_request(OpKind::Update);
+    let (room, new) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
+    assert!(new);
+    let before = bob
+        .agent()
+        .lock()
+        .await
+        .pending_commit_users(&room.uri)
+        .unwrap();
+    assert_eq!(before, vec![ALICE.to_owned()], "the invite names alice");
+    bob.save().await.unwrap();
+
+    drop(bob);
+    let bob = open_bob(&server, dir.path()).await;
+    assert_eq!(
+        bob.agent()
+            .lock()
+            .await
+            .pending_commit_users(&room.uri)
+            .unwrap(),
+        before,
+        "named from the outbox entry, which the restart kept"
+    );
+
+    // Once the hub has the Commit and the entry is done, nobody waits.
+    quiet_sync(&bob).await;
+    assert_eq!(join_invite(&mut alice, &server).await, room.uri);
+    assert!(
+        bob.agent()
+            .lock()
+            .await
+            .pending_commit_users(&room.uri)
+            .unwrap()
+            .is_empty(),
+        "the entry is done, so no Commit of this device waits"
+    );
     same_epoch(&bob, &mut alice, &server, &room.uri).await;
 }
 

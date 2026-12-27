@@ -22,6 +22,7 @@ fn owe_invite(alice: &mut Agent, room: &str, sent: bool) -> i64 {
         b"an invite Commit",
         None,
         &[],
+        &[],
         Some(&finish),
         1,
     )
@@ -119,6 +120,7 @@ async fn an_accepted_invite_given_up_keeps_its_reciprocal_grant() {
         wire: Vec::new(),
         content: None,
         removed: Vec::new(),
+        added: Vec::new(),
         finish: Some(outbox::Finish::ReciprocalGrant {
             invitee: BOB.to_owned(),
         }),

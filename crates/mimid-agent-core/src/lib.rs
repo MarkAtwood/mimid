@@ -88,6 +88,15 @@
 //!   apply to a call signal's or session's own parts. A caller that sets
 //!   it is responsible for the media type it names and for escaping the
 //!   text as that type requires.
+//! - [`Agent::pending_commit_users`] names the users a waiting Commit
+//!   adds from its outbox entry, which records them when the Commit is
+//!   staged (decision mimid-1wgh.391). An entry written by a version
+//!   before that decision has no such record and names nobody, so for
+//!   the one sync that sends it, a direct room whose invite was queued
+//!   across the upgrade can be hosted a second time (the case bead
+//!   mimid-hehk.257 fixed). It is not backfilled at upgrade: a Commit
+//!   that adds nobody, which every rekey is, records the same empty
+//!   list, so nothing distinguishes the two to backfill from.
 //! - A provider's retry budget, circuit breaker and slow-start window
 //!   (module `recovery`; decision mimid-1wgh.6.98.1) are in memory, one
 //!   per agent: a restart starts closed at the full window with a fresh
