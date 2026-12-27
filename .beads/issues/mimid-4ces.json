@@ -1,0 +1,16 @@
+{
+  "id": "mimid-4ces",
+  "title": "mimi-mls: apply's contract does not say it must be deterministic",
+  "description": "Raised by the emls session reviewing mimid's backend seam, 2026-12-27.\n\nMember::commit, process, join_external and the Welcome paths all take\napply: impl FnMut(ComponentId, Option\u003c\u0026[u8]\u003e, ComponentOp) -\u003e\nResult\u003cOption\u003cVec\u003cu8\u003e\u003e, E\u003e. Every member of a group runs it\nindependently over the same Commit, so if two members answer\ndifferently they compute different next GroupContexts and the\nconfirmation tag mismatches: the group splits, and it does not present\nas a merge conflict.\n\nThe requirement is understood and written down, but in the wrong place\nfor the reader who needs it: mimi-protocol/src/components.rs line 12\nsays 'The hub and every member must compute the same next\nGroupContext, so mimid-server's hub and mimid-agent-core both use this\nmodule'. Nothing on mimi-mls's apply parameter says so, and mimi-mls\nis the crate whose public API accepts the closure.\n\nNot a live bug. Every production call site passes the free function\nmimi_protocol::components::apply_commit_op, which is a pure function of\n(component_id, current, op): mimid-server/src/hub/update.rs:933 and\nmimid-agent-core/src/agent.rs:7228, 4245, 10886, 12972, 14615. The\nFnMut bound permits a stateful closure that no mimid caller uses.\n\nDo: state the contract on apply in mimi-mls (a pure function of its\nthree arguments; reading anything that can differ between members\nsplits the group), on every public method that takes one. Consider\nwhether the bound should be Fn rather than FnMut, which would say it\nin the type, and whether that costs any caller anything.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T10:28:20.852310106Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-27T10:28:20.852310106Z",
+  "labels": [
+    "mls",
+    "docs"
+  ]
+}
