@@ -140,11 +140,18 @@ pub(super) async fn report_abuse(
             .map(|_| "room policy refuses the reporter (canReportAbuse, or banned)"),
     };
     if let Some(reason) = refusal {
-        if let Err(error) = &state {
+        // One line per window, as the refusal below is: the broken
+        // state is the room's, not this report's, so every report a
+        // reporter sends would otherwise write it again, and the
+        // reporter decides how many they send (bead mimid-hehk.355).
+        if let Err(error) = &state
+            && let Some(suppressed) = Refusal::AbuseReportPolicyUnusable.count()
+        {
             tracing::warn!(
                 name: "abuse_report_policy_unusable",
                 room_id,
                 error = error as &dyn std::error::Error,
+                suppressed,
                 "room policy state unusable; abuse report refused"
             );
         }

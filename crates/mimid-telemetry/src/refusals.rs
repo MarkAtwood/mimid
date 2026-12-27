@@ -182,6 +182,12 @@ pub enum Refusal {
     /// report (`hub::abuse`). The reporter decides how many (bead
     /// mimid-hehk.199).
     AbuseReportRefused,
+    /// mimid-server: an abuse report arrived for a room whose policy
+    /// state will not load, once per report (`hub::abuse`). The
+    /// condition is the room's, not the report's, so the same broken
+    /// state would otherwise be written again by every report a
+    /// reporter sends (bead mimid-hehk.355).
+    AbuseReportPolicyUnusable,
     /// mimid-server: an abuse report's unverified-messages component
     /// dropped as malformed, once per report (`hub::abuse`). The
     /// reporter decides how many (bead mimid-hehk.199).
@@ -245,7 +251,7 @@ pub enum Refusal {
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::AgentMessageDiscarded,
         Self::AgentSyncProblem,
         Self::AgentJmapPushTooLarge,
@@ -273,6 +279,7 @@ impl Refusal {
         Self::CatchUpFailed,
         Self::CatchUpOutOfWindow,
         Self::AbuseReportRefused,
+        Self::AbuseReportPolicyUnusable,
         Self::AbuseReportExtensionDropped,
         Self::AbuseReportAccepted,
         Self::IdentifierQueryNotFoundAs404,
@@ -321,6 +328,7 @@ impl Refusal {
             Self::CatchUpFailed => "catch_up_failed",
             Self::CatchUpOutOfWindow => "catch_up_out_of_window",
             Self::AbuseReportRefused => "abuse_report_refused",
+            Self::AbuseReportPolicyUnusable => "abuse_report_policy_unusable",
             Self::AbuseReportExtensionDropped => "abuse_report_extension_dropped",
             Self::AbuseReportAccepted => "abuse_report_accepted",
             Self::IdentifierQueryNotFoundAs404 => "identifier_query_not_found_as_404",
