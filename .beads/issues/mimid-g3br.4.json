@@ -1,0 +1,25 @@
+{
+  "id": "mimid-g3br.4",
+  "title": "Inter-provider payment over HTTP 402 for keyMaterial and submitMessage",
+  "description": "Idea, Mark 2026-12-27, out of the hosted-provider epic: a price is the\nnatural generalization of a rate limit, and MIMI already has the rate\nlimits. Nobody in the WG has proposed inter-provider payment.\n\n## Why it fits MIMI specifically\n\nprotocol-07 makes one provider do unpaid work on another's behalf.\n`keyMaterial` hands a peer our users' KeyPackages; `submitMessage` and\nthe fanout make us deliver a peer's traffic to our users. mimid already\nmeters exactly this and already refuses when it is too much:\n\n- `[key_material_rate]` burst/refill per account (`config.rs`\n  `KeyMaterialRate`).\n- `[inbound_key_material_rate]`, per `(From domain, targetUser)` and\n  per From domain alone, with the local domain explicitly not charged\n  (bead mimid-7yn7.10). The word \"charged\" is already in the code.\n- `admission`, `budget.rs`, `fanout_batch`, `fanout_outbox`.\n\nEvery one of those is a place where a provider today says \"no, too\nmuch\" and could instead say \"yes, for this price\". That is the whole\nproposal.\n\n## Why 402 and not an invoice\n\n`~/PROJECT/IETF/specs/draft-nottingham-httpbis-402-00.txt` (Nottingham,\nCloudflare, August 2026, expires 2027-03-03) defines 402 semantics and\nis deliberately payment-mechanism-agnostic: the resource requires\npayment, the server SHOULD indicate how payment can be made, in header\nfields or in the response content. It says nothing about rails. That is\nexactly the layer MIMI would need: MIMI says what a provider puts in\nthe 402 and what proof it accepts back; the rail stays out of scope.\n\nThis also lands on an extension point mimid is already working:\nstructured refusal reasons and retry hints (epic mimid-1wgh.55,\nmimi-protocol #190, `retry_hint.rs`). A 402 is a refusal with a\nmachine-readable reason and a hint for how to make the retry succeed.\nIf that work defines refusal reasons well, payment is one more reason\nand costs the wire format nothing.\n\n## What is not obvious and needs thought before any draft\n\n- **Settlement between providers is not settlement with users.** This\n  is interconnect, closer to telephony termination fees than to a\n  paywall, and it carries the same hazards: who bills whom for spam,\n  what stops a provider inflating traffic into a peer that pays per\n  message, and whether paying for `keyMaterial` creates a market in\n  discovering who exists on a domain.\n- **Payment makes a metadata leak profitable.** A provider that bills\n  per `keyMaterial` request has a commercial reason to log precisely\n  who asked after whom. Franking and the E2EE guarantees are untouched,\n  but the billing record is a social graph.\n- **Small providers.** Any price is a barrier to a one-person provider\n  federating with a large one, which cuts against the point of MIMI.\n  Free tiers and reciprocity (we do not charge peers who do not charge\n  us) need to be in the design, not bolted on.\n- **Does it belong in MIMI at all,** or is it an HTTP-layer concern\n  that providers settle bilaterally out of band? The honest case for\n  specifying it is that unspecified interconnect pricing is how you get\n  bilateral deals only large providers can negotiate.\n\n## Next step\n\nA spike, not a draft: write the 402 response a MIMI provider would\nsend for `keyMaterial` and for `submitMessage`, in terms of\nmimid-1wgh.55's refusal reasons, and see whether it says anything the\nretry-hint work does not already say. If it does not, this is a\nfeature of that work and not a document. If it does, it is a\ndraft-atwood-mimi-* and goes nowhere near the list until Mark says so\n(memory `dont-flood-upstream`).\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "spike",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T19:21:46.916886109Z",
+  "created_by": "claude-code/875361464791",
+  "updated_at": "2026-12-27T19:21:46.916886109Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-g3br.4",
+      "depends_on_id": "mimid-g3br",
+      "type": "parent-child",
+      "created_at": "2026-12-27T19:21:47.005044668Z",
+      "created_by": "claude-code/875361464791",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "mimid-g3br.2",
+  "title": "Hosted provider DNS: what a customer delegates for a hosted domain",
+  "description": "\"Create a DNS record that points at my MIMI service\" is the pitch, but\none record is not enough, and what we ask for decides how hard\nonboarding is and how much of the customer's zone we control.\n\nWhat a hosted provider for `example.com` actually needs in that zone:\n\n- Something answering `https://example.com/.well-known/mimi-protocol-directory`\n  (protocol-07 §5.1). The directory's endpoint URLs are absolute, so\n  once this is served it may point at our hosts for everything else.\n- A publicly trusted certificate for the name that serves it, so an\n  ACME challenge: `_acme-challenge.example.com` as a CNAME into a\n  challenge zone we control (the acme-dns pattern already implemented\n  in `mimid-agent/src/acme.rs`).\n- Provider authentication records (epic mimid-75nk):\n  `\u003cselector\u003e._mimi.example.com` signing keys, and\n  `_mimi._client.example.com` TLSA for DANE.\n\nShapes to choose between:\n\n**A. Full NS delegation** of a subdomain, e.g. `mimi.example.com`.\nEasiest for us to operate: every record above is ours to publish and\nrotate, key rollover needs nothing of the customer. Biggest ask, and\nthe MIMI identity becomes `mimi://mimi.example.com/alice`, not\n`mimi://example.com/alice`, which may be the wrong brand.\n\n**B. A fixed set of CNAMEs at the apex or a chosen host.** Keeps\n`mimi://example.com/alice`. Costs a documented record list, a\nverification step, and a rollover story for `_mimi` selectors that\ninvolves the customer every time.\n\n**C. Both**, with B as the premium path.\n\nOpen: does the identity domain have to be the apex for this to be\nworth buying? That is a product question, not a technical one.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T19:21:03.61053895Z",
+  "created_by": "claude-code/875361464791",
+  "updated_at": "2026-12-27T19:21:03.61053895Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-g3br.2",
+      "depends_on_id": "mimid-g3br",
+      "type": "parent-child",
+      "created_at": "2026-12-27T19:21:03.692059445Z",
+      "created_by": "claude-code/875361464791",
+      "metadata": "{}"
+    }
+  ]
+}

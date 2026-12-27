@@ -1,0 +1,25 @@
+{
+  "id": "mimid-g3br.1",
+  "title": "Hosted provider tenancy: one process per tenant, or multi-tenant in process?",
+  "description": "`Config.domain` is one `Domain` per process, with one SQLite database,\none peer map, one fanout outbox and one set of rate limiters. Hosting\nN customer domains needs one of two shapes, and the choice decides\nmost of the rest of the epic.\n\n**A. One process per tenant.** No code change to the server at all.\nIsolation is free: no cross-tenant SQL bug can exist, one tenant's\ndatabase corruption or restore touches nobody else, and per-tenant\nbackup and export are a file copy. The control plane is process\nsupervision plus the existing `/local/v1` API per instance. Ceiling:\nRAM and file descriptors per process, so perhaps a few hundred tenants\na host; and the loopback-only control listener means one control port\nper tenant to route.\n\n**B. Multi-tenancy inside one process.** A tenant identifier threaded\nthrough the store, the peer map, the fanout outbox, admission and\nevery rate limiter, plus a tenant check at every boundary. Large,\nbug-prone, and it puts a cross-tenant data leak one missing `WHERE`\nclause away in a codebase whose whole point is that it is a careful\nreference implementation.\n\nPonytail reading: A, until a process per tenant measurably hurts. The\nupgrade path from A to B exists; the path back from a cross-tenant\nleak does not.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T19:21:03.391889584Z",
+  "created_by": "claude-code/875361464791",
+  "updated_at": "2026-12-27T19:21:03.391889584Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-g3br.1",
+      "depends_on_id": "mimid-g3br",
+      "type": "parent-child",
+      "created_at": "2026-12-27T19:21:03.474839849Z",
+      "created_by": "claude-code/875361464791",
+      "metadata": "{}"
+    }
+  ]
+}
