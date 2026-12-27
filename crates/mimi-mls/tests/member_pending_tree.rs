@@ -11,6 +11,7 @@
 //! with nothing pending fails, so a caller never records a Commit it lost
 //! as merged.
 
+use mimi_mls::backend::PendingCommit;
 use mimi_mls::member::{ComponentOp, Member, MemberError};
 use mimi_mls::{ErrorSource, Identity, KeyPackageKind, Store};
 
@@ -64,6 +65,45 @@ fn pending_ratchet_tree_is_the_tree_after_the_commit() {
 /// `mimid-agent-store`'s
 /// `outbox_answers::a_queued_commits_added_users_outlive_a_restart`
 /// (bead mimid-hehk.257).
+/// The three states of [`PendingCommit`] (decision mimid-1wgh.391), and
+/// the OpenMLS backend's invariant: it stores the staged Commit itself,
+/// so it reports `Staged` or `None` and never `EchoOnly`.
+///
+/// `has_pending_commit` answers "may I build another Commit?", so it is
+/// true in either waiting state; merging asks the narrower question.
+/// Nothing here can produce `EchoOnly`, which is why its contract is
+/// checked on the type rather than through a group.
+#[test]
+fn pending_commit_names_which_state_the_group_is_in() {
+    assert!(!PendingCommit::None.is_waiting());
+    assert!(!PendingCommit::None.is_mergeable());
+    assert!(PendingCommit::Staged.is_waiting());
+    assert!(PendingCommit::Staged.is_mergeable());
+    // The state this exists for: outstanding, so a second Commit is
+    // refused, but not mergeable here.
+    assert!(PendingCommit::EchoOnly.is_waiting());
+    assert!(!PendingCommit::EchoOnly.is_mergeable());
+
+    let alice = identity(b"alice");
+    let mut group = Member::create(&alice, b"room-pending-state", &[], &[]).expect("create");
+    assert_eq!(group.pending_commit(), PendingCommit::None);
+    assert!(!group.has_pending_commit());
+
+    group
+        .commit(&alice, &[], &[], &[], no_components)
+        .expect("commit");
+    assert_eq!(
+        group.pending_commit(),
+        PendingCommit::Staged,
+        "OpenMLS stages the Commit whole, so it is mergeable here"
+    );
+    assert!(group.has_pending_commit());
+
+    group.merge_pending_commit(&alice).expect("merge");
+    assert_eq!(group.pending_commit(), PendingCommit::None);
+    assert!(!group.has_pending_commit());
+}
+
 #[test]
 fn pending_commit_added_names_the_users_it_adds() {
     let alice = identity(b"alice");

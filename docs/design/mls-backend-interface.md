@@ -730,6 +730,54 @@ Welcome, and so hold the library's own `GroupContext`. They store
 nothing and judge nothing; they exist to show a user what an invite
 claims to be.
 
+## 6a. A pending Commit is three states, not a boolean (bead mimid-xhtb.10.3)
+
+A Commit's UpdatePath is encrypted to the *other* members and never to
+the committer, so a member applies its own Commit only from secrets it
+kept when it built it. Measured on OpenMLS with two members: with the
+pending Commit kept the echo of one's own Commit is accepted and the
+epoch moves; with it cleared the echo is refused as invalid. Following
+one's own echo therefore needs retained secrets rather than replacing
+them (decision mimid-1wgh.391, `docs/design/emls-backend-coverage.md`
+§5b).
+
+Backends keep different things, and the difference is not "does a
+Commit wait" but "what can be done with the one that waits":
+
+| `PendingCommit` | Backend condition | `pending_view`, `pending_ratchet_tree` | `merge_pending_commit` |
+|---|---|---|---|
+| `None` | nothing waits | `None`, refuses | refuses |
+| `Staged` | the staged Commit with its next epoch | the next epoch | merges |
+| `EchoOnly` | the Commit's secrets, no staged epoch | `None`, refuses | **refuses** |
+
+`EchoOnly` is reached only by processing the delivery service's echo of
+the Commit through `MlsMember::process`. OpenMLS never reports it: it
+stores the staged Commit, so a reload finds it whole. emls reports it
+after a reload, because what it persists is `UnmergedCommit` — the
+confirmation tag, the seed and the echo key — while its `StagedCommit`
+has private fields, no public constructor and no codec, and so cannot
+be rebuilt. The backend's own store answers the question:
+`emls::state::PartKey::UnmergedCommit` is public, which is what emls's
+`restart.rs` asserts on from outside the crate.
+
+The reason this is a three-state enum and not a second boolean is that
+the two existing callers want different questions, and a boolean let
+them share an answer that is wrong for one of them:
+
+- `Member::commit` refuses while a Commit waits (bead mimid-hehk.90).
+  It wants `is_waiting`: a Commit reachable only by its echo is still
+  outstanding, and building over it would strand it.
+- `Member::merge_pending_commit` wants `is_mergeable`. In `EchoOnly` it
+  refuses rather than succeeding quietly, because succeeding would
+  record an epoch the group is not in — which is the failure bead
+  mimid-hehk.90 was filed for.
+
+`Member::has_pending_commit` keeps its name and means `is_waiting`, so
+the agent's existing accounting is unchanged and correct for either
+backend. Nothing in the workspace can produce `EchoOnly` until the emls
+backend lands, so its contract is tested on the type and its absence is
+tested on the group (`member_pending_tree`).
+
 ## 7. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with

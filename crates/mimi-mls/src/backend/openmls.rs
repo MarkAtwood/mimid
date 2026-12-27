@@ -26,8 +26,8 @@ use tls_codec::{Deserialize as _, Serialize as _};
 use super::{
     AppData, AppDataOp, CachedProposal, Committed, ContextView, CredentialView, ExternalJoinView,
     ExternalProposalKind, ExternalProposalSpec, GroupSpec, GroupView, LeafSpec, LeafView, Mls,
-    MlsMember, MlsObserver, MlsState, ProcessedContent, ProposalKind, ProposalSpec, Resolved,
-    ResultingLeaf, Session, StagedView, Watch, WelcomeView,
+    MlsMember, MlsObserver, MlsState, PendingCommit, ProcessedContent, ProposalKind, ProposalSpec,
+    Resolved, ResultingLeaf, Session, StagedView, Watch, WelcomeView,
 };
 use crate::backend::ExternalReceiver;
 use crate::observer::ObserverError;
@@ -582,7 +582,7 @@ mod tests {
             leaf.supports_proposal_type(0x0008),
             "the leaf lists what the spec listed"
         );
-        assert!(!member.has_pending_commit());
+        assert_eq!(member.pending_commit(), PendingCommit::None);
     }
 
     /// A group the trait made is a group the trait can load again: the
@@ -651,7 +651,7 @@ mod tests {
 
         // Pending: the group has not moved, and the leaves of the epoch
         // it would move to are already readable.
-        assert!(member.has_pending_commit());
+        assert_eq!(member.pending_commit(), PendingCommit::Staged);
         assert_eq!(member.epoch(), 0);
         let pending = member.pending_view().expect("a Commit is pending");
         assert_eq!(
@@ -682,7 +682,7 @@ mod tests {
             .merge_pending_commit(fixture.session())
             .expect("merge");
         assert_eq!(member.epoch(), 1);
-        assert!(!member.has_pending_commit());
+        assert_eq!(member.pending_commit(), PendingCommit::None);
         let mut identities: Vec<&[u8]> = member
             .group()
             .leaves()
@@ -967,7 +967,7 @@ mod tests {
         member
             .clear_pending_commit(fixture.session())
             .expect("clear");
-        assert!(!member.has_pending_commit());
+        assert_eq!(member.pending_commit(), PendingCommit::None);
         assert_eq!(member.epoch(), 0);
         assert_eq!(member.group().leaves().len(), 1, "bob was never added");
         assert!(member.pending_view().is_none());
@@ -1252,8 +1252,14 @@ impl MlsMember for OpenMlsMember {
         self.group.configuration().padding_size()
     }
 
-    fn has_pending_commit(&self) -> bool {
-        self.group.pending_commit().is_some()
+    fn pending_commit(&self) -> PendingCommit {
+        // OpenMLS keeps the staged Commit itself, in its storage, so a
+        // reload finds it whole: never PendingCommit::EchoOnly.
+        if self.group.pending_commit().is_some() {
+            PendingCommit::Staged
+        } else {
+            PendingCommit::None
+        }
     }
 
     fn set_padding(

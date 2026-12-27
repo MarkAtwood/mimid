@@ -684,6 +684,60 @@ pub struct ExternalReceiver<'a> {
     pub private_key: &'a [u8],
 }
 
+/// What a backend holds for a Commit of this member's own that was
+/// built and not merged.
+///
+/// A Commit's UpdatePath is encrypted to the *other* members and never
+/// to the committer, so a member applies its own Commit only from
+/// secrets it kept when it built it. A backend that keeps those
+/// secrets over a reload can reach the Commit's epoch; one that kept
+/// nothing cannot, by any route. That is why there are three states
+/// here and not two (decision mimid-1wgh.391).
+///
+/// OpenMLS only ever reports [`Self::None`] or [`Self::Staged`]: it
+/// keeps the staged Commit itself, in storage, so a reload finds it
+/// whole. [`Self::EchoOnly`] is for a backend that persists the
+/// Commit's secrets without the staged next epoch, which is what emls
+/// does: its `UnmergedCommit` holds the confirmation tag, the seed and
+/// the echo key, enough to follow the Commit back and no more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCommit {
+    /// No Commit of this member's own is waiting.
+    None,
+    /// A staged Commit with the next epoch it leads to: it can be read
+    /// ([`MlsMember::pending_view`]), its tree built
+    /// ([`MlsMember::pending_ratchet_tree`]) and it can be merged
+    /// ([`MlsMember::merge_pending_commit`]).
+    Staged,
+    /// The Commit's secrets without its staged next epoch: enough to
+    /// reach that epoch by processing the delivery service's echo of
+    /// the Commit through [`MlsMember::process`], and nothing else.
+    ///
+    /// [`MlsMember::pending_view`] is `None` here,
+    /// [`MlsMember::pending_ratchet_tree`] refuses and
+    /// [`MlsMember::merge_pending_commit`] refuses. A Commit in this
+    /// state is still unmerged, so a caller that refuses to build a
+    /// second Commit while one waits must refuse here too (bead
+    /// mimid-hehk.90).
+    EchoOnly,
+}
+
+impl PendingCommit {
+    /// Whether a Commit of this member's own is waiting, in either
+    /// state: what a caller asks before building another one.
+    #[must_use]
+    pub fn is_waiting(self) -> bool {
+        self != Self::None
+    }
+
+    /// Whether the waiting Commit can be merged here, rather than
+    /// reached by its echo: what a caller asks before merging.
+    #[must_use]
+    pub fn is_mergeable(self) -> bool {
+        self == Self::Staged
+    }
+}
+
 /// What mimid asks a library to send as an external sender
 /// ([`MlsObserver::external_proposal`]).
 ///
@@ -1230,8 +1284,16 @@ pub trait MlsMember: Sized {
         proposal: &ProposalSpec<'_>,
     ) -> Result<Vec<u8>, MemberError>;
 
-    /// Whether a Commit of this member's own is pending.
-    fn has_pending_commit(&self) -> bool;
+    /// What this member holds for a Commit of its own that it has
+    /// built and not merged.
+    ///
+    /// Replaces a boolean, because "unmerged" and "mergeable here" are
+    /// not the same question and a backend can be in a state that
+    /// answers them differently (decision mimid-1wgh.391). Asking
+    /// which one is meant is the point: `Member::commit` refuses while
+    /// any Commit is unmerged, and `Member::merge_pending_commit`
+    /// needs a mergeable one.
+    fn pending_commit(&self) -> PendingCommit;
 
     /// The TLS-encoded ratchet tree of the epoch this member's own
     /// pending Commit leads to, which goes with that Commit's GroupInfo
@@ -1245,7 +1307,9 @@ pub trait MlsMember: Sized {
     ///
     /// Returns [`MemberError::Commit`] if no Commit is pending or the
     /// library cannot build its tree, and [`MemberError::Encode`] if the
-    /// tree cannot be encoded.
+    /// tree cannot be encoded. The tree is part of the staged next
+    /// epoch, so [`PendingCommit::EchoOnly`] has none and this refuses
+    /// with [`MemberError::Commit`] there too.
     fn pending_ratchet_tree(
         &self,
         session: Session<'_, Self::State, Self::Signer>,
@@ -1253,14 +1317,25 @@ pub trait MlsMember: Sized {
 
     /// This member's own pending Commit, as [`Self::staged_view`]
     /// describes an incoming one; `None` when none is pending.
+    ///
+    /// Also `None` in [`PendingCommit::EchoOnly`]: the view describes
+    /// the next epoch, which that state does not hold.
     fn pending_view(&self) -> Option<StagedView<'_>>;
 
     /// Applies this member's own pending Commit, moving the group to the
     /// next epoch. Does nothing when none is pending.
     ///
+    /// Only [`PendingCommit::Staged`] can be merged. In
+    /// [`PendingCommit::EchoOnly`] the backend must refuse rather than
+    /// succeed quietly: the caller would record an epoch the group is
+    /// not in, which is what bead mimid-hehk.90 was filed for. That
+    /// Commit is reached by processing the delivery service's echo of
+    /// it instead.
+    ///
     /// # Errors
     ///
-    /// Returns [`MemberError::Commit`] if the merge cannot be stored.
+    /// Returns [`MemberError::Commit`] if the merge cannot be stored,
+    /// or if the state is [`PendingCommit::EchoOnly`].
     fn merge_pending_commit(
         &mut self,
         session: Session<'_, Self::State, Self::Signer>,

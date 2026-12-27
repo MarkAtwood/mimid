@@ -189,7 +189,7 @@ use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 use crate::backend::openmls::OpenMlsMember;
 use crate::backend::{
     AppData, AppDataOp, CachedProposal, CredentialView, GroupView, LeafView, MlsMember as _,
-    ProposalKind, ProposalSpec, Resolved, StagedView,
+    PendingCommit, ProposalKind, ProposalSpec, Resolved, StagedView,
 };
 use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
@@ -1683,8 +1683,11 @@ impl Member {
         self.check_identity(identity)?;
         self.check_in_sync()?;
         // OpenMLS's commit builder replaces a pending Commit without a word
-        // (bead mimid-hehk.90).
-        if self.group.has_pending_commit() {
+        // (bead mimid-hehk.90). Either waiting state blocks a second
+        // Commit: one reachable only by its echo is still outstanding,
+        // and building over it would strand it (decision
+        // mimid-1wgh.391).
+        if self.group.pending_commit().is_waiting() {
             return Err(MemberError::Commit(
                 "a Commit of this member is pending; it is merged or cleared first".into(),
             ));
@@ -2078,9 +2081,30 @@ impl Member {
 
     /// Whether a Commit of this member's is pending: built by
     /// [`Member::commit`] and not yet merged or cleared.
+    ///
+    /// True in either waiting state, so it answers "may I build another
+    /// Commit?" and not "may I merge this one?". For that, and for
+    /// whether the Commit must be reached by its echo, ask
+    /// [`Member::pending_commit`].
     #[must_use]
     pub fn has_pending_commit(&self) -> bool {
-        self.group.has_pending_commit()
+        self.group.pending_commit().is_waiting()
+    }
+
+    /// What this member holds for a Commit of its own that it built and
+    /// has not merged (decision mimid-1wgh.391).
+    ///
+    /// On the OpenMLS backend this is only
+    /// [`PendingCommit::None`] or [`PendingCommit::Staged`]: OpenMLS
+    /// stores the staged Commit, so a reload finds it whole. A backend
+    /// that keeps the Commit's secrets without its staged next epoch
+    /// reports [`PendingCommit::EchoOnly`], and that Commit's epoch is
+    /// reached by passing the delivery service's echo of it to
+    /// [`Member::process`], not by [`Member::merge_pending_commit`],
+    /// which refuses there.
+    #[must_use]
+    pub fn pending_commit(&self) -> PendingCommit {
+        self.group.pending_commit()
     }
 
     /// The member identities the pending Commit adds, in the order of its
@@ -2120,10 +2144,22 @@ impl Member {
     pub fn merge_pending_commit(&mut self, identity: &Identity) -> Result<(), MemberError> {
         self.check_identity(identity)?;
         self.check_in_sync()?;
-        if !self.group.has_pending_commit() {
-            return Err(MemberError::Merge(
-                "no Commit of this member is pending".into(),
-            ));
+        match self.group.pending_commit() {
+            PendingCommit::Staged => {}
+            PendingCommit::None => {
+                return Err(MemberError::Merge(
+                    "no Commit of this member is pending".into(),
+                ));
+            }
+            // Succeeding here would record an epoch the group is not
+            // in, which is bead mimid-hehk.90's failure exactly.
+            PendingCommit::EchoOnly => {
+                return Err(MemberError::Merge(
+                    "this member's pending Commit can only be reached by processing the \
+                     delivery service's echo of it, not merged here"
+                        .into(),
+                ));
+            }
         }
         self.group
             .merge_pending_commit(identity.session())
