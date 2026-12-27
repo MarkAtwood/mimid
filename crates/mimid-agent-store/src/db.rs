@@ -167,24 +167,15 @@ pub enum FileError {
     },
 }
 
-/// The schema this version reads and writes. Version 16 is the
-/// multi-user schema (bead mimid-vc8m.3): `user_id` first in every
-/// table's key, and the `blob_refs` table. It is a fresh schema: a
-/// database of an earlier version is refused ([`FileError::OldSchema`]),
-/// not converted (Mark, 2026-12-10). Of the single-user versions, 15 added
-/// the catalogue tables of [`crate::catalogue`] (bead mimid-7n7n.41.3), 14
-/// the `self_state` and `self_state_watermark` tables of
-/// [`crate::self_state::merge`] (bead mimid-7n7n.23.4), 13 the `clients`
-/// table of [`crate::record::Client`] records and the
-/// [`crate::record::NoticeKind::NewDevice`] notice (bead mimid-7n7n.10.5),
-/// 12 the `hiddenRoom` tombstone (bead mimid-2vcw), 11 each room's
-/// `direct` from its room-policy-04 §5 `fixed_membership` policy (bead
-/// mimid-qrbe), 10 each later version's whole MIMI message ID in a
-/// message's `aliases` (bead mimid-y5or), 9 to 6 each room's `direct` and
-/// each message's `extensions`, `reactions` and `inReplyToId` (epic
-/// mimid-qqtk), 5 expiry (§7.20 to §7.23), 4 `receivedAt` (§7.18), and 3
-/// (bead mimid-1vul.10) moved the tables into the agent's database; 2
-/// (bead mimid-1vul.11) and 1 were `chat.sqlite`.
+/// The schema this version reads and writes: 16, the multi-user schema
+/// (bead mimid-vc8m.3), with `user_id` first in every table's key and
+/// the `blob_refs` table.
+///
+/// Every earlier version is refused ([`FileError::OldSchema`]) and
+/// never converted, so none of them is a layout this code can read.
+/// What each added is in the git history and in the beads of epic
+/// mimid-qqtk; it is not a caller's concern, because a caller can only
+/// meet 16 or a refusal.
 pub const SCHEMA_VERSION: i64 = 16;
 
 /// The store's row in `schema_version`.

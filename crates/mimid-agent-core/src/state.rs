@@ -81,9 +81,9 @@ use crate::users::Tenant;
 use crate::users::tenant::Db;
 
 /// The database in the state directory.
-/// It was `agent.sqlite` until Mark's decision of 2026-11-21
-/// (docs/design/agent-frontends.md §7.17); a directory holding a file of
-/// that name is refused, not converted.
+///
+/// A state directory holding an `agent.sqlite` instead is refused, not
+/// converted (docs/design/agent-frontends.md §7.17).
 pub const DATABASE_FILE: &str = "mimid.sqlite";
 
 /// The schema of this crate's tables. Version 5 is the multi-user schema

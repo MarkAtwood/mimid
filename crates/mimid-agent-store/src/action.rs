@@ -1192,14 +1192,10 @@ impl Store {
 
     /// [`Store::start_call`] taking its options as a struct.
     ///
-    /// NOTHING IS ANNOUNCED. Starting a call used to post a message into
-    /// the parent chat, carrying the call room's URI, media kinds and
-    /// subject in a private-use mimi-content extension, so that a client
-    /// with no VTC surface learned a call had happened (bead
-    /// mimid-1wgh.114.1, decision mimid-1wgh.128). Mark removed it
-    /// 2026-11-25 as machinery out of proportion to its job. So the only
-    /// trace of a call outside its own room is the MLS invite into that
-    /// room, which a client that cannot hold a call cannot read as one.
+    /// NOTHING IS ANNOUNCED: no message is posted into the parent chat.
+    /// The only trace of a call outside its own room is the MLS invite
+    /// into that room, which a client with no VTC surface cannot read
+    /// as a call (bead mimid-1wgh.114.1, decision mimid-1wgh.128).
     ///
     /// # Errors
     ///
@@ -1544,8 +1540,10 @@ impl Store {
     /// make active again. So is one whose record does not have `user`,
     /// except when that record is active and a pending Commit adds
     /// `user`: the room hosted here whose invite is still queued (bead
-    /// mimid-hehk.65), found from the pending Commit the group's store
-    /// keeps, so also after a restart (bead mimid-hehk.257).
+    /// mimid-hehk.65). The users a waiting Commit adds are read from
+    /// its outbox entry, which is written before the Commit is sent, so
+    /// this holds after a restart (bead mimid-hehk.257) even though the
+    /// Commit itself need not survive one (decision mimid-1wgh.391).
     ///
     /// Takes the agent its caller holds, so that the look and the
     /// hosting that follows it are one critical section
@@ -1574,10 +1572,11 @@ impl Store {
                 if !agent.is_direct(uri).unwrap_or(false) {
                     return false;
                 }
-                // A user whose add is still in a pending Commit is not in
-                // the participant list yet: read them from the Commit the
-                // group's store keeps, so a restart does not lose the room
-                // (bead mimid-hehk.257).
+                // A user whose add is still in a pending Commit is not
+                // in the participant list yet: read them from the
+                // Commit's outbox entry, which outlives the Commit
+                // itself, so a restart does not lose the room (bead
+                // mimid-hehk.257; decision mimid-1wgh.391).
                 let added = agent.pending_commit_users(uri).is_ok_and(|users| {
                     users.iter().any(|u| {
                         mimid_agent_core::uri::normalized_uri(u).as_ref() == wanted.as_ref()

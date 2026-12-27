@@ -354,8 +354,8 @@ impl Render<'_> {
     ///   `VTCCall/set` answer to ending one carries the handler's
     ///   `endedAt` and `endReason`, but no later read does.
     /// - `mediaTypes` is empty and `subject` absent: the room carries
-    ///   neither, and the announcement that used to carry them is gone.
-    ///   The SDP is what says which media a call carries.
+    ///   neither, and nothing outside it does. The SDP is what says
+    ///   which media a call carries.
     /// - `initiatorId` is the call room's first admin, as
     ///   [`Self::members`] judges one (the creator's role holds the
     ///   moderation capabilities), not a recorded "who pressed call".
