@@ -483,14 +483,19 @@ emls's sources on `main`, not against the beads' own close notes:
 |---|---|---|
 | §4.1 external join by-value AppDataUpdate | `emls-pzqw.18` | Closed. `ExternalJoinParams::proposals` |
 | §4.2 cached proposals, order and all-or-fail | `emls-pzqw.19` | Closed. `GroupState::proposals_in_arrival_order`, `CommitOptions::cached_proposal_mode` with `AllOrError`, `Group::commit_all_cached` |
-| §4.3 pending Commit as a controllable object | `emls-pzqw.20` | **Open** (in progress, lease expired 2026-12-19) |
+| §4.3 pending Commit as a controllable object | `emls-pzqw.20` | **Not needed.** Closed by mimid's move to echo-following (§5b) |
 | §4.4 forward-secret erase | `emls-pzqw.21` | Closed. `Group::prepare_forget_later_epochs` |
 | §4.5 own-message outcome | `emls-pzqw.22` | Closed. `Received::OwnMessage` |
 | §4.6 configurable extension semantics | `emls-pzqw.23` | Closed |
 | §4.7 `Read`-based codec boundary | `emls-pzqw.25` | Closed. `emls-codec` `read::decode_from_read`, `tls_codec::TlsValue` |
-| §5 item 8, per-operation component apply | `emls-pzqw.24` | **Open** |
+| §5 item 8, per-operation component apply | `emls-pzqw.24` | Closed. `emls_extensions::ComponentRules` + `Registration::other`, `'static` and registered per group, not per call |
 
-So two of the seven blockers remain, both in emls.
+No blocker remains in emls. `emls-pzqw.24` closed on 2026-12-27
+(emls `8b594ce`), and `emls-pzqw.20` is answered by a decision on
+mimid's side rather than by emls (§5b). What is left is mimid's own:
+`mimid-xhtb.10`, the echo-following work §5b costs, and `mimid-4ces`,
+fixing the component logic at group construction, which is what a
+`'static` `ComponentRules` requires.
 
 ### What §4.3 still needs, precisely
 
@@ -518,6 +523,9 @@ blocker and become an interface question instead. That is a change to
 how mimid's member works, not a workaround inside a backend, so it is
 not one to make quietly.
 
+**Mark took that reading on 2026-12-27.** What it costs is §5b; what
+is left of §4.3 as a requirement on emls is nothing.
+
 ### Not a gap, but a constraint on which layer to build over
 
 `emls-driver` is async, and `mimi-mls` is synchronous and pure
@@ -528,10 +536,85 @@ on `Driver`. This is the layer §2 of this note already judged to fit
 mimid's shared transaction well; it is recorded here so the choice is
 not rediscovered.
 
+## 5b. Echo-following: the decision, and what it costs mimid
+
+Mark decided on 2026-12-27 that mimid follows the delivery service's
+echo of its own Commit rather than merging a pending Commit rebuilt
+from the store after a reload. `emls-pzqw.20` is therefore not a
+requirement on emls and §4.3 is closed.
+
+### What the decision does and does not change
+
+It does **not** remove the pending-Commit surface. `MlsMember`'s
+`has_pending_commit`, `pending_view`, `pending_ratchet_tree`,
+`merge_pending_commit` and `clear_pending_commit` all stay. What
+changes is how long they must hold: **within one process run only**,
+between building a Commit and merging it, rather than across a reload.
+emls's public `StagedCommit`, `Group::prepare_stage`, `Group::merge`
+and `Group::prepare_merge` already satisfy that, and what emls persists
+— the private `UnmergedCommit` of confirmation tag, seed and echo key —
+is exactly what following the echo needs.
+
+The hub needs nothing. `Observer`'s `pending_commit` is a plain
+in-memory field, its only constructor is `Observer::from_group_info`,
+and `Observer::clear_pending_commit` takes no `Store`: the hub never
+reloads a pending Commit, and never did. The whole cost is in
+`mimid-agent-core`.
+
+### That the echo path works at all
+
+Verified against OpenMLS rather than assumed, because an MLS library
+refusing a member's own Commit would have ended the idea. Alice adds
+bob, drops the staged Commit, and takes the same Commit back off the
+wire through `Member::process`: her epoch authenticator then agrees
+with the bob who joined by the Welcome. `Member::process` accepts a
+device's own Commit both with one still pending and with nothing
+pending, and advances the epoch either way.
+
+`Agent::merged_already` and the `commit_accepted` path already treat
+"its stored copy went through `Member::process`, which merged it" as a
+live outcome (bead mimid-hehk.90). Echo-following makes that the
+ordinary path after a reload instead of the rare one.
+
+### What mimid must change
+
+1. **The order inside `Agent::receive_inner`.** It runs `finish_outbox`
+   before the fetch, on the stated invariant that "a Commit of this
+   device is merged before later Messages need its epoch". Under
+   echo-following the merge cannot happen at `finish_outbox` time: the
+   echo arrives in the fetch, which is after. Recording the hub's
+   acceptance and merging the Commit become two phases of one
+   `receive_inner` pass. This is the structural change and the reason
+   the decision was Mark's.
+2. **`Agent::commit_accepted`.** It calls `merge_pending_commit` today.
+   After a reload there is nothing pending and the epoch has not moved,
+   so `merged_already` is false and it errors. It must leave the entry
+   open until the echo lands.
+3. **The two own-message caches must stop suppressing the echo while a
+   Commit's outbox entry is open.** Both survive a restart today:
+   `State::own_ids` is serialized in the `agent_state` row, and
+   `State::sent` is restored into the provider's `Sent` digest cache.
+   `build_commit` saves the digests in the same transaction as the
+   outbox entry, so the suppression is durable exactly when the entry
+   is. For a Commit that pairing has to invert.
+4. **`Agent::pending_commit_users`** (bead mimid-hehk.257) is
+   documented to name a pending Commit's added users after a restart,
+   and reads them from the group. It must read them from the outbox
+   entry instead.
+5. **`member_pending_tree::pending_commit_added_survives_a_reload`**
+   asserts the current behaviour and changes with it.
+
+Not affected: `Agent::build_commit`'s `pending_ratchet_tree` call,
+which is inside the same transaction that stages the Commit, and every
+`merge_pending_commit` in a test that stays within one run.
+
 ## 6. Recommendation
 
-**Superseded in part by §5a: five of the seven blockers below are
-closed.** The recommendation as written on 2026-12-17 was:
+**Superseded by §5a and §5b: every blocker below is gone — six
+closed in emls, and the persistable staged Commit answered by mimid's
+move to echo-following. What now gates the backend is mimid's own work
+(`mimid-xhtb.10`, `mimid-4ces`), not emls.** The recommendation as
+written on 2026-12-17 was:
 
 **Proceed with `mimid-xhtb.2`, the library-neutral interface and OpenMLS
 port, but do not start `mimid-xhtb.3` as a drop-in emls port yet.** emls
