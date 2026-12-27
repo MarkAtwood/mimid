@@ -14,8 +14,8 @@ use ::openmls::messages::proposals::ProposalType;
 use ::openmls::prelude::LeafNodeIndex;
 use ::openmls::prelude::{
     AppDataDictionary, AppDataDictionaryExtension, Capabilities, Credential, CredentialType,
-    CredentialWithKey, Extension, ExtensionType, Extensions, ExternalSender, GroupId, LeafNode,
-    OpenMlsProvider, OpenMlsRand,
+    CredentialWithKey, Extension, ExtensionType, Extensions, ExternalProposal, ExternalSender,
+    GroupId, LeafNode, OpenMlsProvider, OpenMlsRand, SenderExtensionIndex,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::RustCrypto;
@@ -25,9 +25,9 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 use super::{
     AppData, AppDataOp, CachedProposal, Committed, ContextView, CredentialView, ExternalJoinView,
-    GroupSpec, GroupView, LeafSpec, LeafView, Mls, MlsMember, MlsObserver, MlsState,
-    ProcessedContent, ProposalKind, ProposalSpec, Resolved, ResultingLeaf, Session, StagedView,
-    Watch, WelcomeView,
+    ExternalProposalKind, ExternalProposalSpec, GroupSpec, GroupView, LeafSpec, LeafView, Mls,
+    MlsMember, MlsObserver, MlsState, ProcessedContent, ProposalKind, ProposalSpec, Resolved,
+    ResultingLeaf, Session, StagedView, Watch, WelcomeView,
 };
 use crate::backend::ExternalReceiver;
 use crate::observer::ObserverError;
@@ -2839,6 +2839,66 @@ impl MlsObserver for OpenMlsObserver {
         self.group
             .merge_commit(provider.storage(), *staged)
             .map_err(|e| ObserverError::Merge(e.into()))
+    }
+
+    fn external_proposal(
+        &self,
+        proposal: &ExternalProposalSpec<'_>,
+    ) -> Result<Vec<u8>, ObserverError> {
+        use ::openmls::messages::proposals::AppDataUpdateOperation;
+
+        let signer = SignatureKeyPair::from_raw(
+            crate::identity::CIPHERSUITE.signature_algorithm(),
+            proposal.private_key.to_vec(),
+            proposal.public_key.to_vec(),
+        );
+        let context = self.group.group_context();
+        let (group_id, epoch) = (context.group_id().clone(), context.epoch());
+        let sender = SenderExtensionIndex::new(proposal.sender_index);
+        let authenticated_data = proposal.authenticated_data.to_vec();
+        // The two builders refuse in error types of their own, so each
+        // arm maps its own rather than the match mapping one.
+        let message = match &proposal.proposal {
+            ExternalProposalKind::Remove(removed) => {
+                ExternalProposal::new_remove_with_aad::<Provider>(
+                    LeafNodeIndex::new(*removed),
+                    group_id,
+                    epoch,
+                    &signer,
+                    sender,
+                    authenticated_data,
+                )
+                .map_err(|e| ObserverError::Propose(e.into()))?
+            }
+            ExternalProposalKind::AppDataUpdate(component_id, operation) => {
+                let operation = match operation {
+                    AppDataOp::Update(updates) => AppDataUpdateOperation::Update(
+                        updates
+                            .first()
+                            .ok_or(ObserverError::InvalidAppDataUpdate(*component_id))?
+                            .clone()
+                            .into(),
+                    ),
+                    AppDataOp::Remove => AppDataUpdateOperation::Remove,
+                    AppDataOp::Conflict => {
+                        return Err(ObserverError::InvalidAppDataUpdate(*component_id));
+                    }
+                };
+                ExternalProposal::new_app_data_update::<Provider>(
+                    *component_id,
+                    operation,
+                    group_id,
+                    epoch,
+                    &signer,
+                    sender,
+                    authenticated_data,
+                )
+                .map_err(|e| ObserverError::Propose(e.into()))?
+            }
+        };
+        message
+            .tls_serialize_detached()
+            .map_err(|e| ObserverError::Encode(e.into()))
     }
 }
 

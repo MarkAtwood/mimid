@@ -84,14 +84,14 @@
 //!   is `None` for any other type.
 
 use openmls::group::StagedCommit;
-use openmls::messages::proposals::AppDataUpdateOperation;
-use openmls::prelude::{ExternalProposal, LeafNodeIndex, SenderExtensionIndex};
-use openmls_basic_credential::SignatureKeyPair;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
-use crate::backend::openmls::{OpenMlsObserver, Provider};
-use crate::backend::{AppDataOp, CachedProposal, MlsObserver, ProcessedContent};
-use crate::identity::{CIPHERSUITE, SAFE_AAD};
+use crate::backend::openmls::OpenMlsObserver;
+use crate::backend::{
+    AppDataOp, CachedProposal, ExternalProposalKind, ExternalProposalSpec, MlsObserver,
+    ProcessedContent,
+};
+use crate::identity::SAFE_AAD;
 use crate::member::{
     AppDataUpdate, CommitSummary, ComponentOp, RequiredLists, Sender, SharedError,
     check_proposal_leaf, check_staged_leaves_with_code_points, check_tree, decode_components_list,
@@ -467,9 +467,9 @@ pub struct Observer {
     group: OpenMlsObserver,
     /// The Commit staged by [`Observer::process`], not yet merged, with its
     /// sender and its committer's leaf index in the new epoch.
-    pending_commit: Option<(Box<StagedCommit>, Sender, LeafNodeIndex)>,
+    pending_commit: Option<(Box<StagedCommit>, Sender, u32)>,
     /// The leaf index of the committer of the last merged Commit.
-    committer: Option<LeafNodeIndex>,
+    committer: Option<u32>,
     /// The code points under which the draft-atwood-mls-didwebvh-credential-01
     /// rules are enforced, once [`Observer::enforce_did_webvh`] is called.
     did_webvh: Option<mls_didwebvh::CodePoints>,
@@ -733,7 +733,7 @@ impl Observer {
                 }
                 let summary = summarize(sender, &view, self.group.group(), self.did_webvh);
                 drop(view);
-                self.pending_commit = Some((staged, sender, LeafNodeIndex::new(committer)));
+                self.pending_commit = Some((staged, sender, committer));
                 Ok(Observed::Commit(summary))
             }
             _ => Err(ObserverError::UnexpectedMessage),
@@ -848,45 +848,17 @@ impl Observer {
         sender_index: u32,
         update: &AppDataUpdate,
     ) -> Result<Vec<u8>, ObserverError> {
-        // mls-extensions-11 §4.9: with safe_aad present, the whole
-        // authenticated_data is a SafeAAD struct, here with no items.
-        let authenticated_data =
-            if crate::backend::AppData::app_data(self.group.group(), SAFE_AAD).is_some() {
-                EMPTY_SAFE_AAD.to_vec()
-            } else {
-                Vec::new()
-            };
-        let proposal = update.to_proposal();
-        let component_id = proposal.component_id();
+        let (component_id, operation) = update.to_op();
         // §4.7: "invalid if ... it specifies the removal of state for a
         // component_id that has no state present".
-        if matches!(proposal.operation(), AppDataUpdateOperation::Remove)
-            && self.component(component_id).is_none()
-        {
+        if matches!(operation, AppDataOp::Remove) && self.component(component_id).is_none() {
             return Err(ObserverError::InvalidAppDataUpdate(component_id));
         }
-        let senders = self.external_senders()?;
-        let sender = senders.get(sender_index as usize).ok_or_else(|| {
-            ObserverError::Propose(
-                format!("no external_senders entry at index {sender_index}").into(),
-            )
-        })?;
-        let signer = SignatureKeyPair::from_raw(
-            CIPHERSUITE.signature_algorithm(),
-            signer.expose_signature_key().to_vec(),
-            sender.signature_key().to_vec(),
-        );
-        let message = ExternalProposal::new_app_data_update::<Provider>(
-            component_id,
-            proposal.operation().clone(),
-            openmls::group::GroupId::from_slice(self.group.group_id()),
-            openmls::group::GroupEpoch::from(self.group.epoch()),
-            &signer,
-            SenderExtensionIndex::new(sender_index),
-            authenticated_data,
+        self.external_proposal(
+            signer,
+            sender_index,
+            ExternalProposalKind::AppDataUpdate(component_id, &operation),
         )
-        .map_err(|e| ObserverError::Propose(e.into()))?;
-        encode(&message)
     }
 
     /// Builds a Remove proposal (RFC 9420 §12.1.3) for the member at leaf
@@ -934,11 +906,38 @@ impl Observer {
         sender_index: u32,
         removed: u32,
     ) -> Result<Vec<u8>, ObserverError> {
+        self.external_proposal(signer, sender_index, ExternalProposalKind::Remove(removed))
+    }
+
+    /// The part [`Observer::external_app_data_update`] and
+    /// [`Observer::external_remove`] share: the SafeAAD this group
+    /// wants, the `external_senders` entry at `sender_index`, and the
+    /// backend building and signing the proposal from the two.
+    ///
+    /// # Errors
+    ///
+    /// [`ObserverError::Propose`] for a sender index with no
+    /// `external_senders` entry or a key that cannot sign, and
+    /// [`ObserverError::Encode`].
+    ///
+    /// The backend also answers [`ObserverError::InvalidAppDataUpdate`]
+    /// for an [`AppDataOp`] that is not one proposal's, which is the
+    /// seam's contract and not a case from here: every operation this
+    /// builds comes from `AppDataUpdate::to_op`, which gives exactly
+    /// one update or a remove.
+    fn external_proposal(
+        &self,
+        signer: &crate::label::SignatureKeyPair,
+        sender_index: u32,
+        proposal: ExternalProposalKind<'_>,
+    ) -> Result<Vec<u8>, ObserverError> {
+        // mls-extensions-11 §4.9: with safe_aad present, the whole
+        // authenticated_data is a SafeAAD struct, here with no items.
         let authenticated_data =
             if crate::backend::AppData::app_data(self.group.group(), SAFE_AAD).is_some() {
-                EMPTY_SAFE_AAD.to_vec()
+                &EMPTY_SAFE_AAD[..]
             } else {
-                Vec::new()
+                &[][..]
             };
         let senders = self.external_senders()?;
         let sender = senders.get(sender_index as usize).ok_or_else(|| {
@@ -946,21 +945,13 @@ impl Observer {
                 format!("no external_senders entry at index {sender_index}").into(),
             )
         })?;
-        let signer = SignatureKeyPair::from_raw(
-            CIPHERSUITE.signature_algorithm(),
-            signer.expose_signature_key().to_vec(),
-            sender.signature_key().to_vec(),
-        );
-        let message = ExternalProposal::new_remove_with_aad::<Provider>(
-            LeafNodeIndex::new(removed),
-            openmls::group::GroupId::from_slice(self.group.group_id()),
-            openmls::group::GroupEpoch::from(self.group.epoch()),
-            &signer,
-            SenderExtensionIndex::new(sender_index),
+        self.group.external_proposal(&ExternalProposalSpec {
+            sender_index,
+            private_key: signer.expose_signature_key(),
+            public_key: sender.signature_key(),
             authenticated_data,
-        )
-        .map_err(|e| ObserverError::Propose(e.into()))?;
-        encode(&message)
+            proposal,
+        })
     }
 
     /// Describes the pending Commit: its committer, every proposal it
@@ -980,9 +971,7 @@ impl Observer {
             .update_path_leaf_node()
             .map(|leaf| member_identity(self.did_webvh, leaf));
         let committer_identity = match committer {
-            Sender::Member(index) => self
-                .leaf_identity(LeafNodeIndex::new(*index))
-                .unwrap_or_default(),
+            Sender::Member(index) => self.leaf_identity(*index).unwrap_or_default(),
             // RFC 9420 §12.4.3.2: an external Commit is signed with the key
             // of the joiner's UpdatePath leaf, which it must carry.
             _ => path_identity.clone().unwrap_or_default(),
@@ -1019,7 +1008,7 @@ impl Observer {
             did_webvh_required_removes,
             did_webvh_removes_without_app_data_update,
             committer: *committer,
-            committer_leaf: committer_leaf.u32(),
+            committer_leaf: *committer_leaf,
             committer_identity,
             epoch: staged.epoch().as_u64(),
             proposals,
@@ -1029,10 +1018,10 @@ impl Observer {
 
     /// The member identity of a leaf in the current epoch (see
     /// [`Observer::members`]), or `None` if the leaf is blank.
-    fn leaf_identity(&self, index: LeafNodeIndex) -> Option<Vec<u8>> {
+    fn leaf_identity(&self, index: u32) -> Option<Vec<u8>> {
         self.group
             .group()
-            .leaf(index.u32())
+            .leaf(index)
             .map(|leaf| member_identity(self.did_webvh, leaf))
     }
 
@@ -1061,7 +1050,7 @@ impl Observer {
             crate::backend::ProposalKind::Update(leaf, _) => {
                 let identity = member_identity(self.did_webvh, *leaf);
                 let current = match sender {
-                    Sender::Member(index) => self.leaf_identity(LeafNodeIndex::new(index)),
+                    Sender::Member(index) => self.leaf_identity(index),
                     _ => None,
                 };
                 ProposalKind::Update {
@@ -1071,9 +1060,7 @@ impl Observer {
             }
             crate::backend::ProposalKind::Remove(removed) => ProposalKind::Remove {
                 removed: *removed,
-                identity: self
-                    .leaf_identity(LeafNodeIndex::new(*removed))
-                    .unwrap_or_default(),
+                identity: self.leaf_identity(*removed).unwrap_or_default(),
             },
             crate::backend::ProposalKind::SelfRemove => ProposalKind::SelfRemove,
             crate::backend::ProposalKind::GroupContextExtensions(_) => {
@@ -1546,7 +1533,7 @@ impl Observer {
         }
 
         let tbs = self.group_info_tbs(&extensions, committer)?;
-        let leaf = self.group.group().leaf(committer.u32()).ok_or_else(|| {
+        let leaf = self.group.group().leaf(committer).ok_or_else(|| {
             ObserverError::InvalidPartialGroupInfo("the committer's leaf is blank".into())
         })?;
         label::verify_with_label(
@@ -1598,7 +1585,7 @@ impl Observer {
         })?;
         let signature = VLBytes::tls_deserialize_exact(signature)
             .map_err(|e| ObserverError::InvalidGroupInfo(e.into()))?;
-        let leaf = self.group.group().leaf(committer.u32()).ok_or_else(|| {
+        let leaf = self.group.group().leaf(committer).ok_or_else(|| {
             ObserverError::InvalidGroupInfo("the committer's leaf is blank".into())
         })?;
         label::verify_with_label(
@@ -1615,12 +1602,14 @@ impl Observer {
     fn group_info_tbs(
         &self,
         extensions: &GroupInfoExtensions,
-        signer: LeafNodeIndex,
+        signer: u32,
     ) -> Result<Vec<u8>, ObserverError> {
         let mut tbs = self.group.group_context()?;
         tbs.extend_from_slice(extensions.as_bytes());
         tbs.extend(self.group.confirmation_tag()?);
-        tbs.extend(encode(&signer)?);
+        // RFC 9420 §12.4.3: `signer` is a bare `uint32`, which TLS
+        // encodes big-endian and unprefixed.
+        tbs.extend(signer.to_be_bytes());
         Ok(tbs)
     }
 }

@@ -291,7 +291,7 @@ impl AppDataUpdate {
     }
 
     /// This update as the backend takes it ([`crate::backend::AppDataOp`]).
-    fn to_op(&self) -> (ComponentId, AppDataOp) {
+    pub(crate) fn to_op(&self) -> (ComponentId, AppDataOp) {
         match self {
             Self::Update {
                 component_id,

@@ -673,19 +673,55 @@ own and holds only bytes, but its decoder still uses an OpenMLS type
 as the oracle that the encoding is canonical, exactly as
 `KeyPackageRef`, `ProposalRef` and `SignaturePublicKey` do.
 
+### Stage 3c: the external sender's proposals (bead mimid-xhtb.9)
+
+`propose_app_data_update` and `propose_remove` built an external
+sender's proposal with OpenMLS directly. They now go through
+`MlsObserver::external_proposal`, which takes an `ExternalProposalSpec`:
+the sender index, the key pair as octets, the `authenticated_data` and
+an `ExternalProposalKind`.
+
+A trait method rather than a view, because this is the library *doing*
+something and not mimid reading something. The signing key arrives in
+the spec rather than in a `Watch`, because `Watch` is a `Session` whose
+signer is `()`: the role holds no key, and an external sender's key is
+not the observer's but one mimid is acting with. It is octets rather
+than `MlsMember::Signer`, the associated type a member signs through,
+because that key reaches mimid from its own configuration and never
+passes through a library, so there is no library value to hand over.
+
+mimid keeps the two things it already knew how to do: resolving the
+`external_senders` entry, and building the empty SafeAAD
+(mls-extensions-11 §4.9). The public half of the key pair goes in the
+spec for that reason — mimid has already resolved the index, and a
+library that resolved it again could resolve it differently, which
+would sign under a sender mimid did not mean.
+
+The AppDataUpdate operation crosses as `(ComponentId, &AppDataOp)`, the
+same vocabulary `ProposalSpec::app_updates` already uses for a member's
+outgoing proposal, so the backend's mapping of `Update` to its single
+update and of `Conflict` to `InvalidAppDataUpdate` is the one that was
+already there.
+
+The same change dropped `LeafNodeIndex` from `observer.rs`, which was
+the last OpenMLS type there that the generics stage would *not* have
+parameterized: the seam spells a leaf index `u32` everywhere, so
+nothing else would have taken it. One of its uses was load-bearing —
+the GroupInfoTBS `signer` field (RFC 9420 §12.4.3) was TLS-encoded
+through the library's `Serialize` and is now written as
+`u32::to_be_bytes`. Four tests fail if that byte order is wrong, which
+was checked by making it wrong.
+
 ### What is left in `observer.rs`
 
-Two OpenMLS dependencies remain, neither of them a hole in the seam:
-
-- `propose_app_data_update` and `propose_remove` build an external
-  sender's proposal with OpenMLS's `ExternalProposal`, `GroupId`,
-  `GroupEpoch`, `SenderExtensionIndex` and `SignatureKeyPair`. An
-  observer that signs is the one thing `Watch` says it does not do, so
-  this wants a trait method of its own rather than a view (bead
-  mimid-xhtb.9).
-- The pending Commit is held as OpenMLS's `StagedCommit` rather than
-  as the trait's own `Staged` type, which is the generics
-  stage's work and not a seam gap.
+One OpenMLS dependency remains, and it is not a hole in the seam: the
+pending Commit is held as OpenMLS's `StagedCommit` rather than as the
+trait's own `Staged` type, and three calls read it directly
+(`update_path_leaf_node`, `epoch`, `group_context().extensions()`).
+`StagedView` already answers all three (`path_leaf`, `epoch`,
+`context`), so this is the generics stage's work: it is the type
+parameter that has not arrived yet, not a question the interface has
+failed to answer.
 
 `member.rs` names `StagedWelcome`, `PublicGroup` and `RatchetTreeIn`
 in one place still: the two previews that read an *unverified*

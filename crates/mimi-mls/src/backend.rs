@@ -648,6 +648,30 @@ pub trait MlsObserver: Sized {
         watch: Watch<'_, Self::State>,
         staged: Self::Staged,
     ) -> Result<(), ObserverError>;
+
+    /// Builds and signs `proposal` as a PublicMessage of the current
+    /// epoch, from the external sender it names (RFC 9420 §12.1.8.1),
+    /// and returns it TLS-encoded as an `MLSMessage`.
+    ///
+    /// The one thing an observer does that signs, which is why the key
+    /// arrives in the spec rather than in a [`Watch`]: [`Watch`] is a
+    /// [`Session`] whose signer is `()`, because the role holds no key
+    /// of its own. Nothing is stored either, so no state is touched at
+    /// all; a caller that wants the proposal cached feeds the message
+    /// back through [`Self::process`] and [`Self::store_proposal`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::InvalidAppDataUpdate`] if the operation
+    /// is not one proposal's
+    /// ([`ExternalProposalKind::AppDataUpdate`]),
+    /// [`ObserverError::Propose`] if the library refuses the proposal
+    /// or cannot sign it, and [`ObserverError::Encode`] if the message
+    /// cannot be encoded.
+    fn external_proposal(
+        &self,
+        proposal: &ExternalProposalSpec<'_>,
+    ) -> Result<Vec<u8>, ObserverError>;
 }
 
 /// The key an external receiver reads a SemiPrivateMessage with
@@ -658,6 +682,64 @@ pub struct ExternalReceiver<'a> {
     pub reference: &'a [u8],
     /// Its HPKE private key.
     pub private_key: &'a [u8],
+}
+
+/// What mimid asks a library to send as an external sender
+/// ([`MlsObserver::external_proposal`]).
+///
+/// mimid reads the `external_senders` entry out of the GroupContext and
+/// builds the `authenticated_data` itself, so what the library adds is
+/// the framing and the signature: a PublicMessage of the current epoch
+/// whose `sender` is `external(sender_index)` (RFC 9420 §6.1,
+/// §12.1.8.1).
+pub struct ExternalProposalSpec<'a> {
+    /// Which `external_senders` entry sends it: its index in the
+    /// GroupContext extension (RFC 9420 §12.1.8.1).
+    pub sender_index: u32,
+    /// That entry's private signature key, which mimid holds for the
+    /// sender it is acting as.
+    ///
+    /// Octets, and not the [`MlsMember::Signer`] a member signs
+    /// through: an external sender's key reaches mimid from its own
+    /// configuration and never passes through a library, so there is no
+    /// library value to hand over. The backend builds its own key type
+    /// from the pair.
+    pub private_key: &'a [u8],
+    /// That entry's `signature_key`, as the GroupContext lists it.
+    ///
+    /// mimid passes the public half rather than letting the library
+    /// read it back out of the group, because the library is given the
+    /// index and mimid is the side that has already resolved it: a
+    /// library that looked it up again could resolve it differently,
+    /// and the signature would then claim a sender mimid did not mean.
+    pub public_key: &'a [u8],
+    /// The proposal's `authenticated_data` (RFC 9420 §6.1): an empty
+    /// SafeAAD struct where the group carries the `safe_aad` component
+    /// and empty where it does not (mls-extensions-11 §4.9). mimid
+    /// builds every SafeAAD it sends.
+    pub authenticated_data: &'a [u8],
+    /// What it proposes.
+    pub proposal: ExternalProposalKind<'a>,
+}
+
+/// A proposal mimid sends as an external sender
+/// ([`ExternalProposalSpec`]).
+///
+/// RFC 9420 §12.1.8.1 lets an external sender send Add, Remove, PSK,
+/// ReInit and GroupContextExtensions, and mls-extensions-11 §4.7 adds
+/// AppDataUpdate. mimid sends the two below: a Remove, for a hub taking
+/// a user out for its operator (decision mimid-1wgh.6.46 as amended
+/// 2026-11-15), and an AppDataUpdate, for a hub changing a room
+/// component (decision mimid-1wgh.4.21).
+pub enum ExternalProposalKind<'a> {
+    /// RFC 9420 §12.1.3: remove the member at this leaf index.
+    Remove(u32),
+    /// mls-extensions-11 §4.7: change one component's data.
+    ///
+    /// One proposal's operation, as [`ProposalSpec::app_updates`] holds
+    /// one per component: an [`AppDataOp::Update`] carries exactly one
+    /// update, and an [`AppDataOp::Conflict`] is not something to send.
+    AppDataUpdate(ComponentId, &'a AppDataOp),
 }
 
 /// What mimid asks a library to put in a leaf (RFC 9420 §7.2).
