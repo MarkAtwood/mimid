@@ -1,0 +1,33 @@
+{
+  "id": "mimid-692n.3",
+  "title": "AWS Marketplace listing: free or paid, and when seller registration starts",
+  "description": "A W-9 and bank account registration are required for paid AMI listings\nonly, so the two paths differ in what the exercise actually teaches.\n\n**Free listing.** Fastest route to having published one. Skips tax and\nbanking, so it skips disbursement, metering and the parts of seller\nregistration that take weeks. Teaches the AMI build, the scanning\ntool, the listing content rules and the submission flow.\n\n**Paid listing** (hourly, hourly plus annual, or BYOL). Adds seller\nregistration with tax and banking from a company address, and the\nmoney path end to end. That registration is the slow, one-time,\nreusable part: a SaaS listing for the hosted provider of epic\nmimid-g3br needs exactly the same seller account. Doing the AMI as a\npaid listing buys that account against a product with no operational\ncommitment attached, which is the cheapest way to acquire it.\n\nIf the point is the exercise, paid is the exercise. If the point is to\nhave something in the catalogue this month, free is it.\n\nDepends on nothing technical; it does decide whether seller\nregistration starts now, since that is the long pole.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T19:49:10.226800848Z",
+  "created_by": "claude-code/875361464791",
+  "updated_at": "2026-12-27T19:49:10.226800848Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-692n.3",
+      "depends_on_id": "mimid-692n",
+      "type": "parent-child",
+      "created_at": "2026-12-27T19:49:10.578813411Z",
+      "created_by": "claude-code/875361464791",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-692n.3",
+      "depends_on_id": "mimid-g3br.3",
+      "type": "relates-to",
+      "created_at": "2026-12-27T19:49:24.457656576Z",
+      "created_by": "claude-code/875361464791",
+      "metadata": "{}"
+    }
+  ]
+}

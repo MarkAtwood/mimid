@@ -8,5 +8,15 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-27T19:20:32.489002318Z",
   "created_by": "claude-code/875361464791",
-  "updated_at": "2026-12-27T19:20:32.489002318Z"
+  "updated_at": "2026-12-27T19:20:32.489002318Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-g3br",
+      "depends_on_id": "mimid-692n",
+      "type": "relates-to",
+      "created_at": "2026-12-27T19:49:24.210930255Z",
+      "created_by": "claude-code/875361464791",
+      "metadata": "{}"
+    }
+  ]
 }

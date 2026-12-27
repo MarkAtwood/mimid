@@ -1,0 +1,22 @@
+{
+  "id": "mimid-692n",
+  "title": "mimid on AWS Marketplace: an AMI a customer runs themselves",
+  "description": "Mark's idea, 2026-12-27, alongside the hosted provider (epic\nmimid-g3br): list mimid on AWS Marketplace as something a customer\nruns themselves, explicitly also as an exercise in going through the\nMarketplace seller pipeline. Sibling to mimid-g3br, not a child: same\nbusiness idea, opposite delivery shape.\n\n## Why this is the cheaper half of mimid-g3br\n\nThe three decisions that block the hosted service are moot here,\nbecause the customer runs the provider:\n\n- mimid-g3br.1 (tenancy): one instance, one domain. `Config.domain` is\n  already exactly this. No code change.\n- mimid-g3br.2 (DNS): the customer's zone, the customer's\n  certificates, the customer's acme-dns. Nothing is delegated to us.\n- mimid-g3br.3 (operations business): we operate nothing. No data\n  custody, no uptime commitment, no subpoena surface. The market\n  question of that bead is still shared; the custody objection is not.\n\nWhat is left is packaging, which mimid wants anyway.\n\n## Requirements that land on mimid specifically\n\nFrom the AMI-based product requirements and the AMI product checklist\n(docs.aws.amazon.com/marketplace/latest/userguide/product-and-ami-policies.html,\naws-marketplace-listing-checklist.html; read 2026-12-27, neither page\ndated, verify before submitting):\n\n- **No hardcoded secrets**, naming default passwords for system users\n  and services, private keys and credentials. Two in mimid: the\n  optional `local_token`, which today is absent with a startup\n  warning, and the provider keypair behind\n  `/local/v1/provider-key/private`. Both must be generated at first\n  boot and never baked into an image.\n- **No remote superuser login, no password-based remote access.** The\n  base image's business, but it is on the checklist.\n- **CVE scanning is mandatory and continuous.** AWS rescans live\n  listings and contacts the seller or hides the product when one falls\n  out of compliance, so a listing nobody rebuilds rots. This is the\n  standing cost of the exercise.\n- **Repackaged or open-source products must name the seller first**,\n  as `[Seller Name] [name-given-to-ami]`. The listing cannot be called\n  \"mimid\".\n- Seller registration wants an AWS account ID, tax information and\n  banking information, best from a company address rather than a\n  personal one. A W-9 and bank registration are required for paid\n  listings only.\n\n## The buyer who is not wishful\n\nMarketplace purchases draw down committed AWS spend. An enterprise\nwith a DMA Article 7 interop obligation (epic mimid-7yn7) that must\nstand up a MIMI endpoint can buy one against budget it has already\ncommitted, through procurement it already has. A regulated enterprise\nis also likelier to run its own provider than to point its users'\nidentities at a third party, which is the argument for selling this\nbefore mimid-g3br rather than after.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "epic",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T19:48:32.868943423Z",
+  "created_by": "claude-code/875361464791",
+  "updated_at": "2026-12-27T19:48:32.868943423Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-692n",
+      "depends_on_id": "mimid-g3br",
+      "type": "relates-to",
+      "created_at": "2026-12-27T19:49:24.140210441Z",
+      "created_by": "claude-code/875361464791",
+      "metadata": "{}"
+    }
+  ]
+}

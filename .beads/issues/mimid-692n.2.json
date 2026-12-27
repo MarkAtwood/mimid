@@ -1,0 +1,22 @@
+{
+  "id": "mimid-692n.2",
+  "title": "Generate local_token and the provider key at first boot, never in an image",
+  "description": "An AWS Marketplace AMI may ship no hardcoded secret: the checklist\nnames default passwords for system users and services, private keys\nand credentials. mimid has two, and the fix is right for every\ndeployment, not only for an image.\n\n- **`local_token`.** Optional today; without it the local control\n  listener requires nothing beyond the loopback and Origin checks and\n  startup warns. An image must not ship a token and must not ship a\n  blank one, so first boot generates one and puts it where the admin\n  CLI reads it, 0600.\n- **The provider keypair**, read through\n  `/local/v1/provider-key/private`. Baking one into an image would give\n  every instance of the listing the same provider identity, which is\n  worse than a default password: it is a shared signing key across\n  unrelated providers. First boot generates it.\n\nRequired of the work: an image that has never been booted contains\nneither secret, two instances booted from the same image share\nneither, and a test proves it. The natural test is the existing\nno-secrets-in-logs canary pattern, pointed at the image's first-boot\noutput instead.\n\nOpen: whether first-boot generation belongs in mimid itself (a\n`mimid init` that is idempotent and refuses to overwrite) or in the\nimage's cloud-init. In mimid is better: it is testable in the\nworkspace, it helps every operator, and it keeps the image thin.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T19:49:09.074391792Z",
+  "created_by": "claude-code/875361464791",
+  "updated_at": "2026-12-27T19:49:09.074391792Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-692n.2",
+      "depends_on_id": "mimid-692n",
+      "type": "parent-child",
+      "created_at": "2026-12-27T19:49:09.741803996Z",
+      "created_by": "claude-code/875361464791",
+      "metadata": "{}"
+    }
+  ]
+}
