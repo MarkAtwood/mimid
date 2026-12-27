@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.355",
+  "title": "server: a reporter can drive unlimited WARN lines at a room whose policy state is broken",
+  "description": "Found while working mimid-hehk.215 on 2026-12-27.\n\ncrates/mimid-server/src/hub/abuse.rs: a refused abuse report writes abuse_report_refused at INFO under Refusal::AbuseReportRefused, rate limited precisely because a reporter can send any number of reports (bead mimid-hehk.199). In the same per-report path, when the room's policy state will not load, it first writes abuse_report_policy_unusable at WARN with the error chain, and that one is NOT rate limited.\n\nSo against a room whose policy state is broken, a reporter controls the rate of an unbounded WARN stream: one line per report, each carrying an error chain. The INFO beside it is held to one line per window. Logging skill: 'Before adding an event on a request, input item, retry, or other potentially unbounded path, evaluate how many events attacker-controlled or worst-case traffic can produce.'\n\nThe condition is also per-room rather than per-report: the same broken policy state is reported again by every report that arrives, which is why one line per window is the right shape for it too.\n\nFix: give it a Refusal variant of its own so it is rate limited and counted in mimid.refusals like its sibling, which means mimid-telemetry's Refusal enum (refusals.rs) and the list in docs/agent.md. Keep WARN: a policy state that will not load is an operator's problem, not a reporter's.\n\nNot folded into mimid-hehk.215 because that bead is about one condition logged twice and this is a volume bug that happens to live at the same two lines.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-27T22:12:22.258110041Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-27T22:12:22.258110041Z",
+  "labels": [
+    "review",
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.355",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2026-12-27T22:12:22.350549132Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

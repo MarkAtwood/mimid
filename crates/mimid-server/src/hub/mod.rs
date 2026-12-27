@@ -1066,9 +1066,14 @@ impl Hub {
             self.rooms.remove(room_id, &slot);
             return Err(error.into());
         }
+        // The one room_created: every path that makes a room reaches
+        // here, so a count by this name is the number of rooms made
+        // (bead mimid-hehk.215). `creator` is the caller the stream
+        // used to log its own, now duplicate, line.
         tracing::info!(
             name: "room_created",
             room_id,
+            user = %String::from_utf8_lossy(creator),
             epoch = snapshot.epoch,
             "room created"
         );

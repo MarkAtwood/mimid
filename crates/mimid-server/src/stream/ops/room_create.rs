@@ -455,12 +455,6 @@ pub(crate) async fn create_core(
 
     let chat_id =
         bind_chat_and_record(hub, store, bus, caller, &room_id, &request_hash, false).await?;
-    tracing::info!(
-        name: "room_created",
-        room_id,
-        user,
-        "room created"
-    );
     Ok(chat_id)
 }
 

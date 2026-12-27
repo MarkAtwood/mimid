@@ -120,12 +120,15 @@ async fn run(path: &std::path::Path) -> anyhow::Result<()> {
                 let Some(reload) = &reload else { continue };
                 let reloaded = reload.reload().await;
                 match &reloaded.failed {
-                    Some(why) => tracing::warn!(
-                        name: "irc_config_reload_refused",
-                        asked_by = "SIGHUP",
-                        reason = why.as_str(),
-                        "the configuration was not read again; the settings in use are unchanged"
-                    ),
+                    // No line here: Reloader::reload has already
+                    // written irc_config_reload_refused, with the same
+                    // reason and with `suppressed`, and writing it
+                    // again under the same name made a count by name
+                    // twice the truth (bead mimid-hehk.215). The cost
+                    // is that a refusal no longer says it was a SIGHUP
+                    // rather than a REHASH; the rate-limited line is
+                    // the one an operator is meant to find.
+                    Some(_) => {}
                     None => tracing::info!(
                         name: "irc_config_reloaded",
                         asked_by = "SIGHUP",
