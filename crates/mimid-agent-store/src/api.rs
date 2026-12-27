@@ -190,7 +190,10 @@ pub trait StoreApi: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`TooOld`].
+    /// [`TooOld`] if the log no longer keeps every change after `seq`
+    /// ([`crate::feed::MAX_LOGGED_CHANGES`]): the caller reloads what
+    /// it shows from the records, then goes on from
+    /// [`StoreApi::last_seq`].
     fn changes_since(&self, seq: u64) -> Result<Vec<(u64, Change)>, TooOld>;
     /// [`Store::direct_room`].
     fn direct_room(&self, user: &str) -> Option<Key>;

@@ -238,7 +238,13 @@ pub fn invariants(statement: &str) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// [`EditError`].
+/// Any [`EditError`]: this dispatches the whole `danger` command, so
+/// every variant is reachable. [`EditError::Usage`] if `args` is no
+/// `danger` command, [`EditError::NoDatabase`] if the state directory
+/// holds none, [`EditError::Lock`] if the lock cannot be taken or the
+/// directory does not meet `world_access`, and
+/// [`EditError::DaemonRunning`] if an agent holds the lock, since
+/// editing under a running agent is what the lock is for.
 pub fn edit(
     state_dir: &Path,
     blobs: &Path,

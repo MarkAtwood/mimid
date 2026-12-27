@@ -463,7 +463,16 @@ impl Tls {
     ///
     /// # Errors
     ///
-    /// [`TlsError`].
+    /// Which variants are reachable follows `setting.source`. For
+    /// `files`: [`TlsError::Pem`] if `[tls.files]` is missing or a file
+    /// holds no PEM item of its kind, [`TlsError::Read`] if a file
+    /// cannot be read, and [`TlsError::Key`] if the key cannot be used
+    /// with the chain. For `local-ca`: [`TlsError::LocalCa`], and
+    /// [`TlsError::Write`] when the CA or its certificate is being
+    /// made. For `acme`: [`TlsError::Acme`], but only when there is no
+    /// stored certificate left to fall back to, since a failed order
+    /// with an unexpired one stored is not an error here (bead
+    /// mimid-hehk.98).
     pub async fn start(setting: &TlsSetting, state_dir: &Path) -> Result<Self, TlsError> {
         let mut local_ca = None;
         let mut acme_retry_due = false;

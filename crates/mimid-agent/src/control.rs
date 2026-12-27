@@ -28,6 +28,28 @@
 //! whose store the command acts on, and is needed when several run. The
 //! user routes above stay for that user's own credential (bead
 //! mimid-hehk.192).
+//!
+//! # Errors of the request functions
+//!
+//! Every function here that asks the daemon reports the same
+//! [`ControlError`], because each is one request over the same path:
+//!
+//! - [`ControlError::NoAddress`] if no `--at` was given and the
+//!   configuration's `listen` is a wildcard or otherwise not an
+//!   address a client can reach;
+//! - [`ControlError::NotLoopback`] if `at` is not a loopback address,
+//!   refused before the token is read, so it is never sent off this
+//!   host;
+//! - [`ControlError::Token`] if the token file cannot be read;
+//! - [`ControlError::Unreachable`] if nothing answers at `at`, which is
+//!   what a stopped daemon looks like;
+//! - [`ControlError::Refused`] if the daemon answered with a status,
+//!   which is where an unknown user, a wrong token and a refused
+//!   command all arrive;
+//! - [`ControlError::Malformed`] if the answer is not the JSON that
+//!   path answers with.
+//!
+//! The functions below name only what they add to this.
 
 use std::sync::Arc;
 
@@ -324,7 +346,8 @@ fn reason(text: &str) -> Option<String> {
 ///
 /// # Errors
 ///
-/// [`ControlError`].
+/// Those shared by this module's requests (see the module's
+/// `# Errors of the request functions`).
 pub async fn sync(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
@@ -338,7 +361,10 @@ pub async fn sync(
 ///
 /// # Errors
 ///
-/// [`ControlError`].
+/// Those shared by this module's requests (see the module's
+/// `# Errors of the request functions`). `user` is the operator
+/// endpoint's query, so a name no running user has comes back as
+/// [`ControlError::Refused`], not as an error of its own.
 pub async fn sync_for(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
@@ -352,7 +378,8 @@ pub async fn sync_for(
 ///
 /// # Errors
 ///
-/// [`ControlError`].
+/// Those shared by this module's requests (see the module's
+/// `# Errors of the request functions`).
 pub(crate) async fn post_json(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
@@ -367,7 +394,8 @@ pub(crate) async fn post_json(
 ///
 /// # Errors
 ///
-/// [`ControlError`].
+/// Those shared by this module's requests (see the module's
+/// `# Errors of the request functions`).
 pub(crate) async fn get_json(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
@@ -391,7 +419,8 @@ async fn post(
 ///
 /// # Errors
 ///
-/// [`ControlError`].
+/// Those shared by this module's requests (see the module's
+/// `# Errors of the request functions`).
 pub async fn drive(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
@@ -406,7 +435,10 @@ pub async fn drive(
 ///
 /// # Errors
 ///
-/// [`ControlError`].
+/// Those shared by this module's requests (see the module's
+/// `# Errors of the request functions`). `user` is the operator
+/// endpoint's query, so a name no running user has comes back as
+/// [`ControlError::Refused`], not as an error of its own.
 pub async fn drive_for(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
@@ -421,7 +453,8 @@ pub async fn drive_for(
 ///
 /// # Errors
 ///
-/// [`ControlError`].
+/// Those shared by this module's requests (see the module's
+/// `# Errors of the request functions`).
 pub async fn fetch(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
@@ -435,7 +468,10 @@ pub async fn fetch(
 ///
 /// # Errors
 ///
-/// [`ControlError`].
+/// Those shared by this module's requests (see the module's
+/// `# Errors of the request functions`). `user` is the operator
+/// endpoint's query, so a name no running user has comes back as
+/// [`ControlError::Refused`], not as an error of its own.
 pub async fn fetch_for(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,

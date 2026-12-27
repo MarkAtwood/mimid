@@ -84,7 +84,12 @@ pub enum DumpError {
 ///
 /// # Errors
 ///
-/// [`DumpError`].
+/// [`DumpError::Usage`] if `words` is no `do` command,
+/// [`DumpError::File`] and [`DumpError::TooLarge`] for the file
+/// `do attach` reads, [`DumpError::NoContent`] if the command carries
+/// nothing to send, [`DumpError::Io`] for `out` and for the file
+/// `do fetch` writes, and [`DumpError::Live`] for the exchange with
+/// the daemon.
 pub async fn drive(config: &Config, args: &[String], out: &mut dyn Write) -> Result<(), DumpError> {
     // `--at <address>` and `--user <name>` may come last, as they do for
     // `dump live`.
@@ -163,7 +168,11 @@ fn read_attachment(path: &std::path::Path) -> Result<Vec<u8>, DumpError> {
 ///
 /// # Errors
 ///
-/// [`DumpError`].
+/// [`DumpError::Usage`] if `args` is no `dump` command,
+/// [`DumpError::Live`] for `dump sync` and `dump live`, which ask the
+/// running daemon, [`DumpError::Database`] for the subcommands that
+/// read the database directly, and [`DumpError::Io`] if `out` cannot
+/// be written.
 pub async fn dump(config: &Config, args: &[String], out: &mut dyn Write) -> Result<(), DumpError> {
     if args.first().map(String::as_str) == Some("sync") {
         let target = target(config, &args[1..])?;

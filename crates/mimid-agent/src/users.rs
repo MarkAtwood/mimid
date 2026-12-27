@@ -340,7 +340,15 @@ pub enum UsersError {
 ///
 /// # Errors
 ///
-/// [`UsersError`].
+/// [`UsersError::ConfiguredUser`] if the configuration names its own
+/// user, so there is no table of users to act on, and
+/// [`UsersError::Usage`] if `args` is no `users` command. Then, per
+/// command: [`UsersError::DaemonRunning`] for the ones that must have
+/// the state to themselves, [`UsersError::NoAdmin`] and
+/// [`UsersError::AdminNotLoopback`] for those that need the hub's
+/// admin endpoint, [`UsersError::Daemon`] for those asked of the
+/// running daemon, and [`UsersError::Output`] if `out` cannot be
+/// written.
 pub async fn users(
     config: &Config,
     args: &[String],

@@ -267,7 +267,11 @@ fn uint(v: u32) -> Vec<u8> {
 ///
 /// # Errors
 ///
-/// [`ExpiryError`].
+/// [`ExpiryError::InThePast`] if `sender_expires_at` is at or before
+/// `now`, [`ExpiryError::TooFarAhead`] if it is more than a year
+/// ahead, and [`ExpiryError::ReadTooLong`] if
+/// `expires_after_read_seconds` is more than a year. The variants for
+/// a message that arrived are not returned here.
 pub fn check_outgoing(expiry: &MessageExpiry, now: u64) -> Result<(), ExpiryError> {
     if let Some(at) = expiry.sender_expires_at {
         if at <= now {

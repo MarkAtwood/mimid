@@ -106,7 +106,10 @@ impl Certificate {
     ///
     /// # Errors
     ///
-    /// [`TlsError`].
+    /// [`TlsError::File`] if either file cannot be read or holds no PEM
+    /// item of its kind, and [`TlsError::Key`] if the key is one the
+    /// TLS library cannot sign with or is not the key of the chain's
+    /// leaf.
     pub fn load(files: &TlsTable) -> Result<Arc<Self>, TlsError> {
         Ok(Arc::new(Self {
             files: files.clone(),
@@ -119,7 +122,10 @@ impl Certificate {
     ///
     /// # Errors
     ///
-    /// [`TlsError`].
+    /// The same as [`Certificate::load`]: [`TlsError::File`] if either
+    /// file cannot be read or holds no PEM item of its kind, and
+    /// [`TlsError::Key`] if the key cannot be used with the chain's
+    /// leaf.
     pub fn reload(&self) -> Result<(), TlsError> {
         let key = load(&self.files)?;
         *self.key.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(key);

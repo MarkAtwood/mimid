@@ -286,7 +286,13 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`RemoteError`].
+    /// [`RemoteError::Refused`] carrying the agent's own refusal, which
+    /// is how an unknown command, an unauthorized one and a command
+    /// that failed all arrive; a command the agent ran and refused is
+    /// not an error here. Otherwise the transport's:
+    /// [`RemoteError::AgentDown`], [`RemoteError::Lost`] if the
+    /// connection went while the command was outstanding, so it may
+    /// have run, and [`RemoteError::BadAnswer`].
     pub async fn service(&self, text: &str) -> Result<Vec<String>, RemoteError> {
         let payload = self
             .request(Op::Service {
@@ -537,7 +543,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`RemoteError`].
+    /// Those of `Store::forget_catalogue_room`, and [`RemoteError`]
+    /// through [`ActionError::Remote`] for the transport.
     pub async fn forget_catalogue_room(&self, uri: &str) -> Result<bool, ActionError> {
         self.changed(Op::ForgetCatalogueRoom {
             uri: uri.to_owned(),

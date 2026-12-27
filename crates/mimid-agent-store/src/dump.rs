@@ -213,7 +213,13 @@ fn quoted_text(name: &str) -> String {
 ///
 /// # Errors
 ///
-/// [`DumpError`].
+/// Any [`DumpError`]: this dispatches the whole `dump` command, so
+/// every variant is reachable. [`DumpError::Usage`] if `args` is no
+/// `dump` command, [`DumpError::NoDatabase`] if `database` does not
+/// exist, which is checked rather than left to SQLite because opening
+/// a missing database would make an empty one and report it, and
+/// [`DumpError::ManyUsers`] or [`DumpError::NoUser`] if `args` does
+/// not pick one user of several.
 pub fn dump(
     database: &Path,
     blobs: &Path,

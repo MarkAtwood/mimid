@@ -14,7 +14,10 @@ use crate::config::Config;
 ///
 /// # Errors
 ///
-/// [`mimid_agent_store::edit::EditError`].
+/// Those of [`mimid_agent_store::edit::edit`], which this is the
+/// configuration's half of: it adds no failure of its own, and the
+/// state directory, blob directory and world-access rule it passes are
+/// the configuration's.
 pub fn danger(
     config: &Config,
     args: &[String],

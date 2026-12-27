@@ -129,7 +129,11 @@ pub fn open_credentials(config: &Config) -> Result<Credentials, CliError> {
 ///
 /// # Errors
 ///
-/// [`CliError`].
+/// [`CliError::Usage`] if `args` is no `app-password` command,
+/// [`CliError::NoConfiguredUser`] if the configuration names no user
+/// to hold the password, [`CliError::Credentials`] from the credential
+/// table and [`CliError::Agent`] from opening the agent's state, and
+/// [`CliError::Output`] if `out` cannot be written.
 pub fn app_password(config: &Config, args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
@@ -215,7 +219,14 @@ fn local_part(user_uri: &str) -> &str {
 ///
 /// # Errors
 ///
-/// [`CliError`].
+/// [`CliError::SetupUsage`] if `words` is no `setup` command, and
+/// [`CliError::Tls`] for `setup ca`, wrapping those of
+/// [`crate::local_ca::ensure`], which makes the CA and its leaf if
+/// they are not there yet. Otherwise an app password is made, so the
+/// errors of
+/// [`app_password`] follow: [`CliError::NoConfiguredUser`],
+/// [`CliError::Credentials`], [`CliError::Agent`] and
+/// [`CliError::Output`].
 pub fn setup(
     config: &Config,
     words: &[String],

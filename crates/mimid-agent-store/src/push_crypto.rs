@@ -152,7 +152,8 @@ pub fn random_secret() -> Result<SecretKey, CryptoError> {
 ///
 /// # Errors
 ///
-/// [`CryptoError`].
+/// [`CryptoError::Random`] if the system random source fails, and
+/// those of [`encrypt_with`].
 pub fn encrypt(plaintext: &[u8], to: &ClientKeys, pad_to: usize) -> Result<Vec<u8>, CryptoError> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|_| CryptoError::Random)?;
@@ -165,7 +166,10 @@ pub fn encrypt(plaintext: &[u8], to: &ClientKeys, pad_to: usize) -> Result<Vec<u
 ///
 /// # Errors
 ///
-/// [`CryptoError`].
+/// [`CryptoError::TooLong`] if `plaintext` is longer than
+/// [`MAX_PLAINTEXT`], and [`CryptoError::Encrypt`] if the AEAD refuses
+/// the record. Not [`CryptoError::Random`]: the key pair and salt are
+/// the caller's, so this draws no randomness.
 pub fn encrypt_with(
     plaintext: &[u8],
     to: &ClientKeys,

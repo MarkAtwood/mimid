@@ -186,7 +186,8 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// [`ConfigError`].
+    /// [`ConfigError::Read`] if the file cannot be read, and whatever
+    /// [`Config::parse`] returns for its content.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
@@ -201,7 +202,15 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// [`ConfigError`].
+    /// [`ConfigError::Parse`] if `text` is not the TOML this expects,
+    /// carrying the parser's message and not its error, because the
+    /// message is the one line a `REHASH` shows the user. Then, from
+    /// the checks: [`ConfigError::Instance`] if `instance` is empty,
+    /// longer than [`mimid_frontend::MAX_INSTANCE_LEN`] or holds a
+    /// control character, [`ConfigError::ServerName`] if
+    /// `[irc] server_name` is not a hostname this can serve under, and
+    /// [`ConfigError::NoTls`] if `[irc] listen_tls` is set without a
+    /// `[tls]` table to take the certificate from.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         // The parser's message and not its error: the file holds no
         // secret (the credential is in a file of its own), but the
