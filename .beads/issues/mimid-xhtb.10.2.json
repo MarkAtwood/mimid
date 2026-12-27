@@ -25,9 +25,9 @@
     },
     {
       "issue_id": "mimid-xhtb.10.2",
-      "depends_on_id": "mimid-xhtb.10.3",
+      "depends_on_id": "mimid-xhtb.3",
       "type": "blocks",
-      "created_at": "2026-12-27T20:25:07.409061291Z",
+      "created_at": "2026-12-27T21:08:42.619122052Z",
       "created_by": "claude-code/6ef004e3",
       "metadata": "{}"
     }

@@ -1664,3 +1664,120 @@ fn external_senders_are_the_entries_as_encoded() {
     let without = Member::create(&identity(b"bob"), b"room-none", &[], &[]).expect("create");
     assert!(without.external_senders().expect("senders").is_empty());
 }
+
+// ---- RFC 9420 §12.2: an Update and a Remove of one leaf (bead mimid-xhtb.6) ----
+
+/// A committer never puts an Update and a Remove of the same leaf into one
+/// Commit, so `check_staged_leaves` never walks that pair.
+///
+/// RFC 9420 §12.2 makes such a proposal list invalid. `check_staged_leaves`
+/// used to walk a Commit's Adds, its Updates and its UpdatePath leaf in
+/// three passes; over a `StagedView` it is one loop over the leaves marked
+/// changed, and this is the one Commit for which the two could differ. The
+/// code says the library prevents it. Nothing proved that, and the half
+/// proved here is the sending half: a committer that holds a live Update
+/// for a leaf it is also removing drops the Update rather than carrying
+/// both.
+///
+/// Oracle: an mls-rs member reads the Commit mimid's committer built.
+/// mls-rs refuses an Update and a Remove of one leaf on receipt — its own
+/// `receiving_update_and_remove_for_same_leaf_fails` — so its acceptance is
+/// what shows the Commit does not carry the pair. Asserting that from
+/// mimid's own side would only ask OpenMLS to agree with itself.
+///
+/// All three join in one Commit so that carol's Update is built at the
+/// epoch alice commits over; an Update from a stale epoch would be refused
+/// before it reached the cache, and the test would pass while proving
+/// nothing.
+///
+/// Not proved here: that a Commit carrying both, built by some other
+/// implementation, is refused before mimid's walk sees it. Neither OpenMLS
+/// nor mls-rs will build one, so there is no oracle for the receiving half
+/// short of forging a Commit.
+#[test]
+fn an_update_and_a_remove_of_one_leaf_never_reach_the_staged_commit() {
+    let alice = identity(b"alice");
+    let carol = identity(b"carol");
+    let dave_client = mls_rs_client(b"dave");
+    let mut leaf = ExtensionList::new();
+    leaf.set(Extension::new(
+        APP_DATA_DICTIONARY,
+        LEAF_TEST_COMPONENTS.to_vec(),
+    ));
+    let dave_key_package = dave_client
+        .generate_key_package_message(Default::default(), leaf, None)
+        .expect("KeyPackage")
+        .to_bytes()
+        .expect("encode");
+    let carol_key_package = carol
+        .key_package(KeyPackageKind::OneTime)
+        .expect("KeyPackage");
+
+    let mut alice_group =
+        Member::create(&alice, b"room-update-remove", &[], &listed(&[])).expect("create");
+    // RFC 9420 §6: skip the MLSMessage version and wire_format.
+    let bundle = alice_group
+        .commit(
+            &alice,
+            &[&carol_key_package, &dave_key_package[4..]],
+            &[],
+            &[],
+            concat,
+        )
+        .expect("add carol and dave");
+    alice_group.merge_pending_commit(&alice).expect("merge");
+    let welcome = bundle.welcome.expect("Welcome");
+    let tree = alice_group.ratchet_tree().expect("tree");
+    let WelcomeJoin {
+        member: mut carol_group,
+        ..
+    } = Member::join_welcome(&carol, &welcome, Some(&tree)).expect("carol joins");
+    let (mut dave, _) = dave_client
+        .join_group(
+            Some(ExportedTree::from_bytes(&tree).expect("tree")),
+            &MlsMessage::from_bytes(&welcome).expect("decode"),
+            None,
+        )
+        .expect("mls-rs joins");
+    assert_eq!(alice_group.epoch(), 1);
+    assert_eq!(
+        carol_group.epoch(),
+        1,
+        "carol must commit from alice's epoch"
+    );
+
+    let update = carol_group
+        .propose_credential_update(&carol)
+        .expect("carol proposes an Update of her own leaf");
+    alice_group
+        .process(&alice, &update, concat)
+        .expect("alice accepts the Update proposal");
+    assert_eq!(
+        alice_group.pending_proposals().expect("pending").len(),
+        1,
+        "the Update must be live in alice's cache, or the Commit below \
+         never had the chance to carry it"
+    );
+
+    // Leaf 1 is carol: the leaf her cached Update is for.
+    let bundle = alice_group
+        .commit(&alice, &[], &[1], &[], concat)
+        .expect("alice commits a Remove of carol");
+
+    let received = dave
+        .process_incoming_message(MlsMessage::from_bytes(&bundle.commit).expect("decode"))
+        .expect(
+            "mls-rs refuses an Update and a Remove of one leaf, so accepting \
+             the Commit is what shows the committer dropped the Update",
+        );
+    assert!(
+        matches!(received, mls_rs::group::ReceivedMessage::Commit(_)),
+        "expected a Commit, got {received:?}"
+    );
+    // The Remove is in it: carol is gone from the epoch mls-rs now holds.
+    assert_eq!(
+        dave.roster().members().len(),
+        2,
+        "alice and dave remain, carol does not"
+    );
+}
