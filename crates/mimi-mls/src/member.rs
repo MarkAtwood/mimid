@@ -3154,14 +3154,15 @@ pub(crate) fn check_proposal_leaf(
     proposal: &CachedProposal<'_>,
     current: &dyn GroupView,
 ) -> Result<(), SharedError> {
-    let leaf = match proposal.kind {
-        ProposalKind::Add(leaf, _) | ProposalKind::Update(leaf) => leaf,
+    let leaf = match &proposal.kind {
+        ProposalKind::Add(added) => added.leaf,
+        ProposalKind::Update(leaf, _) => *leaf,
         _ => return Ok(()),
     };
     check_credential(leaf)?;
     // Only an Update replaces a leaf, and the leaf it replaces is its
     // sender's (RFC 9420 §12.1.2). An Add's leaf succeeds nothing.
-    if let ProposalKind::Update(_) = proposal.kind
+    if let ProposalKind::Update(..) = proposal.kind
         && let Sender::Member(index) = proposal.sender
         && let Some(old) = current.leaf(index)
     {

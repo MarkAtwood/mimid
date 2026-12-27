@@ -623,21 +623,69 @@ observer's `to_wire`, `member::convert_sender`, and
 `SharedError::Encode` and `SharedError::UnexpectedMessage`, whose only
 constructor was `convert_sender`.
 
-### What stage 3 did not finish
+### Stage 3b: the two functions stage 3 left (bead mimid-xhtb.8)
 
-Two functions in `observer.rs` still read OpenMLS's own data model
-through `OpenMlsObserver::public()`, and each needs new seam surface
-rather than a mechanical port (bead mimid-xhtb.8):
+Stage 3 left `check_stored_proposals` and `group_info` reading
+OpenMLS's own data model through an `OpenMlsObserver::public()` hatch,
+because each needed new seam surface rather than a mechanical port.
+Both are done and the hatch is gone.
 
-- `check_stored_proposals`: the key-uniqueness walk of RFC 9420 §12.2
-  needs each Add's init key and each Add's and Update's encryption
-  key. `LeafView` carries neither, and an init key belongs to the
-  KeyPackage rather than to the leaf, so this wants a KeyPackage view.
-- `group_info`: rebuilding a GroupInfo's extension list
-  (ratchet-tree-options-02 §4) uses the library's
-  `Extensions<GroupInfo>` throughout, the ratchet-tree extension
-  included. Neutralizing it means a neutral extension list in `wire`,
-  a larger change than this stage.
+**Keys the uniqueness walk compares.** RFC 9420 §12.2 compares three
+sets against each other: signature keys, encryption keys and init
+keys. A leaf answers for the first; neither of the others could be
+asked of `LeafView`, and the reason is the one
+`GroupView::encryption_keys` already records — OpenMLS keeps an
+HPKE key behind a type whose accessors are `pub(crate)`, and gives up
+the octets only where it builds a value of its own. So the octets are
+*owned* by the proposal view rather than borrowed from a leaf:
+`ProposalKind::Add` now carries an `AddedKeyPackage` (leaf, reference,
+`init_key`, `encryption_key`) and `Update` carries its leaf's
+`encryption_key` beside the leaf. A KeyPackage *view* trait, which the
+bead proposed, would have bought nothing: two of its four answers have
+to be owned values anyway.
+
+The walk's three sets are now `HashSet<Vec<u8>>` over octets, which is
+what the rule means: an init key and an encryption key are both HPKE
+public keys, and §12.2 compares them with each other.
+
+The octets come out of OpenMLS through a TLS round trip, marked
+`ponytail:` with bead mimid-ksrh as its upgrade. That round trip is
+the one place this change could have failed silently: a length prefix
+left on would make every comparison miss and the rule pass whatever it
+was given, with no test failing. `a_leaf_encryption_key_is_bare_octets`
+guards it against the KeyPackage's `init_key`, which OpenMLS hands
+over through a public accessor, so the oracle does not share the path
+under test.
+
+**A GroupInfo's extension list.** `wire::GroupInfoExtensions` holds the
+encoded `Extension extensions<V>` of a GroupInfo and answers one
+question beyond its codec: `with_ratchet_tree`, which appends the
+extension last, where ratchet-tree-options-02 §4 puts it. It builds
+the new list by bytes — a `<V>` vector is framed exactly as
+`opaque<V>` is — and then decodes it again, so the existing strict
+decoder is what rejects a second `ratchet_tree` extension or tree
+bytes that are not a tree. `wire::GroupInfo` now also answers
+`extensions()`, which let `verify_group_info` drop a second decode of
+a GroupInfo that `wire::GroupInfo` had already decoded canonically.
+
+This is `wire` keeping its qualification from §3: the type is mimid's
+own and holds only bytes, but its decoder still uses an OpenMLS type
+as the oracle that the encoding is canonical, exactly as
+`KeyPackageRef`, `ProposalRef` and `SignaturePublicKey` do.
+
+### What is left in `observer.rs`
+
+Two OpenMLS dependencies remain, neither of them a hole in the seam:
+
+- `propose_app_data_update` and `propose_remove` build an external
+  sender's proposal with OpenMLS's `ExternalProposal`, `GroupId`,
+  `GroupEpoch`, `SenderExtensionIndex` and `SignatureKeyPair`. An
+  observer that signs is the one thing `Watch` says it does not do, so
+  this wants a trait method of its own rather than a view (bead
+  mimid-xhtb.9).
+- The pending Commit is held as OpenMLS's `StagedCommit` rather than
+  as the trait's own `Staged` type, which is the generics
+  stage's work and not a seam gap.
 
 `member.rs` names `StagedWelcome`, `PublicGroup` and `RatchetTreeIn`
 in one place still: the two previews that read an *unverified*

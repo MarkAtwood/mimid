@@ -1469,6 +1469,30 @@ impl CachedProposal<'_> {
     }
 }
 
+/// The KeyPackage an Add proposal carries (RFC 9420 §12.1.1), as
+/// mimid's rules read one.
+///
+/// The two keys are octets this struct owns rather than something
+/// [`LeafView`] answers, for the reason [`GroupView::encryption_keys`]
+/// gives: a library may keep an HPKE key behind a type of its own and
+/// give up the octets only where it builds a value, which is what a
+/// backend does here. The `init_key` is the KeyPackage's and not the
+/// leaf's at all.
+pub struct AddedKeyPackage<'a> {
+    /// The KeyPackage's `leaf_node`.
+    pub leaf: &'a dyn LeafView,
+    /// Its `KeyPackageRef` (RFC 9420 §5.2), which a hub reports so a
+    /// client can match the Add to the KeyPackage it published.
+    pub reference: KeyPackageRef,
+    /// Its `init_key` octets (RFC 9420 §10), which RFC 9420 §12.2
+    /// requires to differ from every other init key and from every
+    /// encryption key in the tree.
+    pub init_key: Vec<u8>,
+    /// Its leaf's `encryption_key` octets (RFC 9420 §7.2), under the
+    /// same uniqueness rule.
+    pub encryption_key: Vec<u8>,
+}
+
 /// Which proposal a [`CachedProposal`] is, carrying what mimid's rules
 /// read from it and nothing else.
 ///
@@ -1476,12 +1500,12 @@ impl CachedProposal<'_> {
 /// each other, because those could be set together and mean nothing: a
 /// proposal is one of these.
 pub enum ProposalKind<'a> {
-    /// RFC 9420 §12.1.1, with the KeyPackage's leaf and its reference
-    /// (RFC 9420 §5.2), which a hub reports so a client can match the
-    /// Add to the KeyPackage it published.
-    Add(&'a dyn LeafView, KeyPackageRef),
-    /// RFC 9420 §12.1.2, with the leaf that replaces the sender's.
-    Update(&'a dyn LeafView),
+    /// RFC 9420 §12.1.1, with the KeyPackage it adds.
+    Add(AddedKeyPackage<'a>),
+    /// RFC 9420 §12.1.2, with the leaf that replaces the sender's and
+    /// that leaf's `encryption_key` octets, which [`AddedKeyPackage`]
+    /// says why it carries rather than reads.
+    Update(&'a dyn LeafView, Vec<u8>),
     /// RFC 9420 §12.1.3, with the leaf index it removes.
     Remove(u32),
     /// The sender removes its own leaf (mls-extensions-11 §4.4).

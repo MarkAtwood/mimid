@@ -1,8 +1,8 @@
 //! A group's public state, as the hub and followers track it.
 //!
 //! An [`Observer`] is a non-member's view of one MLS group (RFC 9420). It
-//! wraps an OpenMLS `PublicGroup`: the ratchet tree, the GroupContext and the
-//! pending proposals, and no secrets. It validates PublicMessage proposals
+//! holds the group through [`crate::backend::MlsObserver`]: the ratchet
+//! tree, the GroupContext and the pending proposals, and no secrets. It validates PublicMessage proposals
 //! and Commits, and Commits sent as a SemiPrivateMessage to an external
 //! receiver whose key it is given ([`Observer::process_as`]), so that the
 //! hub can decide which Commit wins an epoch.
@@ -84,12 +84,8 @@
 //!   is `None` for any other type.
 
 use openmls::group::StagedCommit;
-use openmls::messages::group_info::{GroupInfo as OpenMlsGroupInfo, VerifiableGroupInfo};
-use openmls::messages::proposals::{AppDataUpdateOperation, Proposal as OpenMlsProposal};
-use openmls::prelude::{
-    Extension, Extensions, ExternalProposal, LeafNodeIndex, OpenMlsProvider, RatchetTreeExtension,
-    SenderExtensionIndex,
-};
+use openmls::messages::proposals::AppDataUpdateOperation;
+use openmls::prelude::{ExternalProposal, LeafNodeIndex, SenderExtensionIndex};
 use openmls_basic_credential::SignatureKeyPair;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
@@ -102,8 +98,8 @@ use crate::member::{
     member_identity, member_leaf, required_lists, resolve_app_data_updates, summarize,
 };
 use crate::wire::{
-    ExternalSender, GroupInfo, KeyPackageRef, PartialGroupInfo, ProposalRef, RatchetTreePresence,
-    WireFormats,
+    ExternalSender, GroupInfo, GroupInfoExtensions, KeyPackageRef, PartialGroupInfo, ProposalRef,
+    RatchetTreePresence, WireFormats,
 };
 use crate::{ComponentId, ErrorSource, Store, label};
 
@@ -1058,11 +1054,11 @@ impl Observer {
         // RFC 9420 §5.2 ProposalRef, so it is not reported.
         let reference = (!view.inline).then(|| view.reference.clone());
         let proposal = match &view.kind {
-            crate::backend::ProposalKind::Add(leaf, key_package_ref) => ProposalKind::Add {
-                identity: member_identity(self.did_webvh, *leaf),
-                key_package_ref: key_package_ref.clone(),
+            crate::backend::ProposalKind::Add(added) => ProposalKind::Add {
+                identity: member_identity(self.did_webvh, added.leaf),
+                key_package_ref: added.reference.clone(),
             },
-            crate::backend::ProposalKind::Update(leaf) => {
+            crate::backend::ProposalKind::Update(leaf, _) => {
                 let identity = member_identity(self.did_webvh, *leaf);
                 let current = match sender {
                     Sender::Member(index) => self.leaf_identity(LeafNodeIndex::new(index)),
@@ -1223,105 +1219,104 @@ impl Observer {
     /// and [`ObserverError::Merge`] if the proposals cannot be read from
     /// `store`.
     pub fn check_stored_proposals(&self, store: &Store) -> Result<(), ObserverError> {
-        let queued = self
-            .group
-            .public()
-            .queued_proposals(store.provider().storage())
-            .map_err(|e| ObserverError::Merge(e.into()))?;
+        use crate::backend::ProposalKind as Kind;
+
         let invalid = |rule| Err(ObserverError::ProposalListInvalid(rule));
-        if queued.len() > 1
-            && queued
-                .iter()
-                .any(|(_, queued)| matches!(queued.proposal(), OpenMlsProposal::ReInit(_)))
-        {
-            return invalid("a ReInit with another proposal");
-        }
-        let mut touched = std::collections::HashSet::new();
-        let mut removed = std::collections::HashSet::new();
-        for (_, queued) in &queued {
-            let leaf = match (queued.proposal(), queued.sender()) {
-                (OpenMlsProposal::Remove(remove), _) => {
-                    removed.insert(remove.removed());
-                    remove.removed()
-                }
-                (
-                    OpenMlsProposal::Update(_) | OpenMlsProposal::SelfRemove,
-                    openmls::prelude::Sender::Member(index),
-                ) => *index,
-                _ => continue,
-            };
-            if !touched.insert(leaf) {
-                return invalid("two Update or Remove proposals for one leaf");
-            }
-        }
-        let mut signature_keys: std::collections::HashSet<Vec<u8>> =
-            std::collections::HashSet::new();
-        let mut encryption_keys: std::collections::HashSet<openmls::treesync::EncryptionKey> =
-            std::collections::HashSet::new();
-        let mut init_keys = std::collections::HashSet::new();
-        let current_encryption = self.group.group().encryption_keys();
-        for (index, leaf) in self.group.group().leaves() {
-            if !removed.contains(&LeafNodeIndex::new(index)) {
-                signature_keys.insert(leaf.signature_key().to_vec());
-                if let Some((_, key)) = current_encryption.iter().find(|(at, _)| *at == index) {
-                    encryption_keys.insert(openmls::treesync::EncryptionKey::from(key.clone()));
-                }
-            }
-        }
-        let adds = queued
-            .iter()
-            .filter_map(|(_, queued)| match queued.proposal() {
-                OpenMlsProposal::Add(add) => Some(add.key_package()),
-                _ => None,
-            });
-        for key_package in adds.clone() {
-            if !signature_keys.insert(key_package.leaf_node().signature_key().as_slice().to_vec()) {
-                return invalid("a signature key is not unique");
-            }
-        }
-        let new_encryption_keys = adds
-            .clone()
-            .map(|key_package| key_package.leaf_node().encryption_key().clone())
-            .chain(
-                queued
+        self.group.cached_proposals(store.watch(), |proposals| {
+            if proposals.len() > 1
+                && proposals
                     .iter()
-                    .filter_map(|(_, queued)| match queued.proposal() {
-                        OpenMlsProposal::Update(update) => {
-                            Some(update.leaf_node().encryption_key().clone())
-                        }
-                        _ => None,
-                    }),
-            );
-        for key in new_encryption_keys {
-            if !encryption_keys.insert(key) {
-                return invalid("a encryption key is not unique");
+                    .any(|proposal| matches!(proposal.kind, Kind::Other(REINIT_PROPOSAL)))
+            {
+                return invalid("a ReInit with another proposal");
             }
-        }
-        for key_package in adds {
-            let key =
-                openmls::treesync::EncryptionKey::from(key_package.hpke_init_key().key().clone());
-            if encryption_keys.contains(&key) || !init_keys.insert(key) {
-                return invalid("a init key is not unique");
-            }
-        }
-        if let Some(code_points) = self.did_webvh {
-            for (_, queued) in &queued {
-                if let (OpenMlsProposal::Update(update), openmls::prelude::Sender::Member(index)) =
-                    (queued.proposal(), queued.sender())
-                    && let Some(old) = self.group.group().leaf(index.u32())
-                {
-                    crate::didwebvh::check_update_successor(
-                        code_points,
-                        crate::didwebvh::shared(),
-                        old,
-                        update.leaf_node(),
-                        index.u32(),
-                    )
-                    .map_err(ObserverError::DidWebvh)?;
+            let mut touched = std::collections::HashSet::new();
+            let mut removed = std::collections::HashSet::new();
+            for proposal in proposals {
+                let leaf = match (&proposal.kind, proposal.sender) {
+                    (Kind::Remove(index), _) => {
+                        removed.insert(*index);
+                        *index
+                    }
+                    (Kind::Update(..) | Kind::SelfRemove, Sender::Member(index)) => index,
+                    _ => continue,
+                };
+                if !touched.insert(leaf) {
+                    return invalid("two Update or Remove proposals for one leaf");
                 }
             }
-        }
-        Ok(())
+
+            // The three key sets of RFC 9420 §12.2, over octets: an init
+            // key and an encryption key are both an HPKE public key, and
+            // the rule compares them with each other.
+            let mut signature_keys: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
+            let mut encryption_keys: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
+            let mut init_keys = std::collections::HashSet::new();
+            let current_encryption = self.group.group().encryption_keys();
+            for (index, leaf) in self.group.group().leaves() {
+                if !removed.contains(&index) {
+                    signature_keys.insert(leaf.signature_key().to_vec());
+                    if let Some((_, key)) = current_encryption.iter().find(|(at, _)| *at == index) {
+                        encryption_keys.insert(key.clone());
+                    }
+                }
+            }
+            let adds = proposals
+                .iter()
+                .filter_map(|proposal| match &proposal.kind {
+                    Kind::Add(added) => Some(added),
+                    _ => None,
+                });
+            for added in adds.clone() {
+                if !signature_keys.insert(added.leaf.signature_key().to_vec()) {
+                    return invalid("a signature key is not unique");
+                }
+            }
+            let new_encryption_keys =
+                adds.clone()
+                    .map(|added| &added.encryption_key)
+                    .chain(
+                        proposals
+                            .iter()
+                            .filter_map(|proposal| match &proposal.kind {
+                                Kind::Update(_, encryption_key) => Some(encryption_key),
+                                _ => None,
+                            }),
+                    );
+            for key in new_encryption_keys {
+                if !encryption_keys.insert(key.clone()) {
+                    return invalid("a encryption key is not unique");
+                }
+            }
+            for added in adds {
+                if encryption_keys.contains(&added.init_key)
+                    || !init_keys.insert(added.init_key.clone())
+                {
+                    return invalid("a init key is not unique");
+                }
+            }
+
+            if let Some(code_points) = self.did_webvh {
+                for proposal in proposals {
+                    if let Kind::Update(leaf, _) = &proposal.kind
+                        && let Sender::Member(index) = proposal.sender
+                        && let Some(old) = self.group.group().leaf(index)
+                    {
+                        crate::didwebvh::check_update_successor(
+                            code_points,
+                            crate::didwebvh::shared(),
+                            old,
+                            *leaf,
+                            index,
+                        )
+                        .map_err(ObserverError::DidWebvh)?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// The current members whose credential is `did_webvh`, as (leaf index,
@@ -1535,7 +1530,7 @@ impl Observer {
         let committer = self.committer.ok_or(ObserverError::NoMergedCommit)?;
         // PartialGroupInfo decoding has already checked the list.
         let mut extensions =
-            Extensions::<OpenMlsGroupInfo>::tls_deserialize_exact(partial.group_info_extensions())
+            GroupInfoExtensions::tls_deserialize_exact(partial.group_info_extensions())
                 .map_err(|e| ObserverError::InvalidPartialGroupInfo(e.into()))?;
         // Only the current-epoch half of ratchet_tree_presence is used; the
         // previous-epoch half is not checked. ratchet-tree-options-02 §4;
@@ -1545,11 +1540,8 @@ impl Observer {
             RatchetTreePresence::Present | RatchetTreePresence::Added
         ) {
             // The extension goes last. ratchet-tree-options-02 §4
-            let mut list: Vec<Extension> = extensions.iter().cloned().collect();
-            list.push(Extension::RatchetTree(RatchetTreeExtension::new(
-                self.group.public().export_ratchet_tree(),
-            )));
-            extensions = Extensions::from_vec(list)
+            extensions = extensions
+                .with_ratchet_tree(&self.group.ratchet_tree()?)
                 .map_err(|e| ObserverError::InvalidPartialGroupInfo(e.into()))?;
         }
 
@@ -1597,9 +1589,7 @@ impl Observer {
         }
         let committer = self.committer.ok_or(ObserverError::NoMergedCommit)?;
         let received = group_info.as_bytes();
-        let decoded = VerifiableGroupInfo::tls_deserialize_exact(received)
-            .map_err(|e| ObserverError::Decode(e.into()))?;
-        let tbs = self.group_info_tbs(decoded.extensions(), committer)?;
+        let tbs = self.group_info_tbs(group_info.extensions(), committer)?;
         let signature = received.strip_prefix(tbs.as_slice()).ok_or_else(|| {
             ObserverError::InvalidGroupInfo(
                 "the GroupInfo's GroupContext, confirmation tag or signer is not the current epoch's"
@@ -1624,11 +1614,11 @@ impl Observer {
     /// `extensions`, signed by `signer`.
     fn group_info_tbs(
         &self,
-        extensions: &Extensions<OpenMlsGroupInfo>,
+        extensions: &GroupInfoExtensions,
         signer: LeafNodeIndex,
     ) -> Result<Vec<u8>, ObserverError> {
         let mut tbs = self.group.group_context()?;
-        tbs.extend(encode(extensions)?);
+        tbs.extend_from_slice(extensions.as_bytes());
         tbs.extend(self.group.confirmation_tag()?);
         tbs.extend(encode(&signer)?);
         Ok(tbs)

@@ -82,10 +82,10 @@ pub use ratchet_tree_options::{
     PartialGroupInfo, RatchetTreeOption, RatchetTreePresence, RatchetTreeRepresentation,
 };
 pub use rfc9420::{
-    Capabilities, CipherSuite, ContentType, Credential, ExternalSender, GroupInfo, HPKECiphertext,
-    HPKEPublicKey, KeyPackage, KeyPackageError, KeyPackageRef, MAX_KEY_PACKAGE_LIFETIME_SECONDS,
-    MLSMessage, ProposalRef, RequiredCapabilities, SignaturePublicKey, VerifiedKeyPackageInfo,
-    Welcome, WireFormat,
+    Capabilities, CipherSuite, ContentType, Credential, ExternalSender, GroupInfo,
+    GroupInfoExtensions, HPKECiphertext, HPKEPublicKey, KeyPackage, KeyPackageError, KeyPackageRef,
+    MAX_KEY_PACKAGE_LIFETIME_SECONDS, MLSMessage, ProposalRef, RequiredCapabilities,
+    SignaturePublicKey, VerifiedKeyPackageInfo, Welcome, WireFormat,
 };
 mod wire_formats;
 pub use wire_formats::{

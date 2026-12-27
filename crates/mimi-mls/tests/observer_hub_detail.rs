@@ -781,3 +781,65 @@ fn openmls_committer_keeps_one_proposal_per_leaf() {
         );
     }
 }
+
+/// RFC 9420 §12.2 requires an Add's signature key to differ from every
+/// other Add's and from every member the pending Removes leave in
+/// place. Neither rule is checked when a standalone proposal arrives,
+/// so [`Observer::check_stored_proposals`] is where a hub finds them
+/// (bead mimid-hehk.46).
+///
+/// Both cases are reachable: one device publishes several KeyPackages,
+/// so two Adds can name it, and a device already in the room can be
+/// proposed again by someone holding an older KeyPackage of it.
+#[test]
+fn an_add_whose_signature_key_is_not_new_is_refused() {
+    for case in ["against another Add", "against a member"] {
+        let (mut alice, mut bob, _carol, mut observer, store) = trio();
+        let dave = client(DAVE);
+        let dave_key_package = || {
+            dave.generate_key_package_message(Default::default(), Default::default(), None)
+                .expect("mls-rs KeyPackage")
+        };
+        let (first, second) = (dave_key_package(), dave_key_package());
+
+        if case == "against a member" {
+            // dave joins, so the Add below collides with his leaf
+            // rather than with another Add.
+            let output = alice
+                .commit_builder()
+                .add_member(first)
+                .expect("add dave")
+                .build()
+                .expect("commit");
+            alice.apply_pending_commit().expect("merge");
+            deliver(&mut bob, &output.commit_message);
+            stage(&mut observer, &store, &bytes(&output.commit_message));
+            observer.merge_pending_commit(&store).expect("merge");
+        } else {
+            let add = bob.propose_add(first, Vec::new()).expect("the first Add");
+            deliver(&mut alice, &add);
+            observer
+                .process_proposal(&store, &bytes(&add))
+                .expect("the first Add is stored");
+            assert!(
+                observer.check_stored_proposals(&store).is_ok(),
+                "{case}: one Add alone leaves the list valid"
+            );
+        }
+
+        let add = bob.propose_add(second, Vec::new()).expect("the second Add");
+        observer
+            .process_proposal(&store, &bytes(&add))
+            .expect("stored: the uniqueness rule is a Commit's, not a proposal's");
+        let refused = observer.check_stored_proposals(&store);
+        assert!(
+            matches!(
+                refused,
+                Err(ObserverError::ProposalListInvalid(
+                    "a signature key is not unique"
+                ))
+            ),
+            "{case}: {refused:?}"
+        );
+    }
+}

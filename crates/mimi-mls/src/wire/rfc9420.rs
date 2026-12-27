@@ -5,11 +5,12 @@ use std::time::SystemTime;
 
 use openmls::ciphersuite::hash_ref::make_key_package_ref;
 use openmls::credentials::CredentialType;
+use openmls::extensions::Extensions;
 use openmls::extensions::RequiredCapabilitiesExtension;
 use openmls::framing::{MlsMessageBodyIn, MlsMessageIn};
 use openmls::key_packages::KeyPackageIn;
 use openmls::key_packages::errors::KeyPackageVerifyError;
-use openmls::messages::group_info::VerifiableGroupInfo;
+use openmls::messages::group_info::{GroupInfo as OpenMlsGroupInfo, VerifiableGroupInfo};
 use openmls::versions::ProtocolVersion;
 use openmls_rust_crypto::RustCrypto;
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
@@ -616,12 +617,52 @@ impl Deserialize for Welcome {
     }
 }
 
+/// RFC 9420 §7.2: the `ratchet_tree` extension type.
+const RATCHET_TREE_EXTENSION: u16 = 0x0002;
+
+opaque_wire_type! {
+    /// RFC 9420 §12.4.3: a GroupInfo's `extensions` field, the
+    /// `Extension extensions<V>` vector of §7.2 with its length prefix
+    /// (a single `0x00` byte for an empty list).
+    ///
+    /// Decoding rejects a duplicate extension type and an extension
+    /// type RFC 9420 does not allow in a GroupInfo. A known extension
+    /// must be well formed; an unknown one is kept as received.
+    GroupInfoExtensions => Extensions<OpenMlsGroupInfo>
+}
+
+impl GroupInfoExtensions {
+    /// This list with a `ratchet_tree` extension (RFC 9420 §12.4.3.3)
+    /// carrying `ratchet_tree`, a TLS-encoded `RatchetTree`, appended
+    /// last, which is where ratchet-tree-options-02 §4 puts it when a
+    /// GroupInfo is rebuilt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a tls_codec error if this list already carries a
+    /// `ratchet_tree` extension, if `ratchet_tree` is not one, or if
+    /// the result is too long to encode.
+    pub fn with_ratchet_tree(&self, ratchet_tree: &[u8]) -> Result<Self, tls_codec::Error> {
+        // A `<V>` vector is framed exactly as `opaque<V>` is: one
+        // length prefix over its items run together. So the list's
+        // items are its encoding read as VLBytes, and re-framing the
+        // longer run gives the new list. Decoding it again is what
+        // checks it: a second ratchet_tree extension is a duplicate,
+        // and `ratchet_tree` must parse as a RatchetTree.
+        let mut items: Vec<u8> = VLBytes::tls_deserialize_exact(&self.bytes)?.into();
+        items.extend(RATCHET_TREE_EXTENSION.to_be_bytes());
+        items.extend(VLBytes::new(ratchet_tree.to_vec()).tls_serialize_detached()?);
+        Self::tls_deserialize_exact(VLBytes::new(items).tls_serialize_detached()?)
+    }
+}
+
 /// RFC 9420 §12.4.3: `GroupInfo`.
 ///
 /// Decoding checks structure only; the signature is not verified.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GroupInfo {
     bytes: Vec<u8>,
+    extensions: GroupInfoExtensions,
     has_ratchet_tree_extension: bool,
 }
 
@@ -636,6 +677,13 @@ impl GroupInfo {
     pub fn has_ratchet_tree_extension(&self) -> bool {
         self.has_ratchet_tree_extension
     }
+
+    /// Returns the GroupInfo's `extensions` field, as received: a caller
+    /// rebuilding the GroupInfoTBS it was signed over writes these bytes
+    /// back unchanged (RFC 9420 §12.4.3).
+    pub fn extensions(&self) -> &GroupInfoExtensions {
+        &self.extensions
+    }
 }
 
 impl Deserialize for GroupInfo {
@@ -643,6 +691,12 @@ impl Deserialize for GroupInfo {
         let (group_info, bytes) = decode_canonical::<VerifiableGroupInfo, R>(bytes)?;
         Ok(Self {
             bytes,
+            extensions: GroupInfoExtensions {
+                // The whole GroupInfo round-tripped above, so
+                // re-encoding the list reproduces the bytes it arrived
+                // in.
+                bytes: group_info.extensions().tls_serialize_detached()?,
+            },
             has_ratchet_tree_extension: group_info.extensions().ratchet_tree().is_some(),
         })
     }

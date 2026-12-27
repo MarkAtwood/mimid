@@ -671,7 +671,10 @@ pub(crate) fn check_proposal(
     proposal: &CachedProposal<'_>,
 ) -> Result<(), DidWebvhError> {
     match &proposal.kind {
-        ProposalKind::Add(leaf, _) | ProposalKind::Update(leaf) => {
+        ProposalKind::Add(added) => {
+            cache.verify_leaf(code_points, added.leaf)?;
+        }
+        ProposalKind::Update(leaf, _) => {
             cache.verify_leaf(code_points, *leaf)?;
         }
         ProposalKind::GroupContextExtensions(external_senders) => {

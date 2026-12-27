@@ -398,6 +398,38 @@ mod tests {
             .expect("the key package validates")
     }
 
+    /// The octets a proposal carries for a leaf's `encryption_key` are
+    /// the bare HPKE public key, in the same form as a group's member
+    /// listing gives ([`GroupView::encryption_keys`]) and as a
+    /// KeyPackage's `init_key`, because RFC 9420 §12.2 compares all
+    /// three against each other: a length prefix left on one of them
+    /// would make every comparison miss and the uniqueness rule pass
+    /// whatever it was given.
+    ///
+    /// The oracle is the KeyPackage's own `init_key`, which OpenMLS
+    /// hands over as octets through a public accessor rather than
+    /// through [`encryption_key_octets`]'s round trip. Both are HPKE
+    /// public keys of the same ciphersuite, so they are the same
+    /// length, and a prefix on either would show.
+    #[test]
+    fn a_leaf_encryption_key_is_bare_octets() {
+        let identity =
+            Identity::generate(b"alice", Store::open_in_memory().expect("store")).expect("alice");
+        let key_package = leaf_of(&identity);
+        let init_key = key_package.hpke_init_key().as_slice();
+        let encryption_key =
+            encryption_key_octets(key_package.leaf_node()).expect("the leaf's encryption key");
+
+        assert_eq!(
+            encryption_key.len(),
+            init_key.len(),
+            "the encryption key is not the bare octets the init key is"
+        );
+        // RFC 9420 §10: a KeyPackage's init_key and its leaf's
+        // encryption_key are two different keys.
+        assert_ne!(encryption_key.as_slice(), init_key);
+    }
+
     /// The view reports the leaf's own signature key and credential, and
     /// reports them as the leaf holds them rather than as a re-encoding:
     /// the credential content is what the identity put there.
@@ -2810,28 +2842,6 @@ impl MlsObserver for OpenMlsObserver {
     }
 }
 
-impl OpenMlsObserver {
-    /// The library's own group, for the two places in `observer.rs`
-    /// that still read OpenMLS's data model rather than a view of it:
-    ///
-    /// - `check_stored_proposals`, whose key-uniqueness walk (RFC 9420
-    ///   §12.2) needs each Add's init key and each Add's and Update's
-    ///   encryption key. [`LeafView`] carries neither, and the init key
-    ///   is the KeyPackage's rather than the leaf's.
-    /// - `group_info`, which rebuilds a GroupInfo's extension list
-    ///   (ratchet-tree-options-02 §4) in the library's
-    ///   `Extensions<GroupInfo>`, the ratchet-tree extension included.
-    ///
-    /// ponytail: a hole in the seam. Ceiling: these two functions are
-    /// OpenMLS-only and will not compile against a second backend.
-    /// Upgrade: a KeyPackage view carrying the init and encryption
-    /// keys, and a neutral extension list in `wire` for the GroupInfo
-    /// (bead mimid-xhtb.8).
-    pub(crate) fn public(&self) -> &::openmls::group::PublicGroup {
-        &self.group
-    }
-}
-
 /// `queued` as the neutral view mimid's rules read, for `observer.rs`,
 /// which holds a `PublicGroup` and not an [`OpenMlsMember`], so it
 /// cannot reach [`MlsMember::proposal`].
@@ -2871,9 +2881,17 @@ fn proposal_kind(
                 .map_err(|e| MemberError::Encode(e.into()))?;
             let reference = KeyPackageRef::tls_deserialize_exact(&reference)
                 .map_err(|e| MemberError::Decode(e.into()))?;
-            ProposalKind::Add(key_package.leaf_node(), reference)
+            ProposalKind::Add(crate::backend::AddedKeyPackage {
+                leaf: key_package.leaf_node(),
+                reference,
+                init_key: key_package.hpke_init_key().as_slice().to_vec(),
+                encryption_key: encryption_key_octets(key_package.leaf_node())?,
+            })
         }
-        Proposal::Update(update) => ProposalKind::Update(update.leaf_node()),
+        Proposal::Update(update) => ProposalKind::Update(
+            update.leaf_node(),
+            encryption_key_octets(update.leaf_node())?,
+        ),
         Proposal::Remove(remove) => ProposalKind::Remove(remove.removed().u32()),
         Proposal::SelfRemove => ProposalKind::SelfRemove,
         Proposal::AppDataUpdate(update) => ProposalKind::AppDataUpdate(
@@ -2890,6 +2908,23 @@ fn proposal_kind(
         }
         other => ProposalKind::Other(other.proposal_type().into()),
     })
+}
+
+/// A leaf's `encryption_key` octets (RFC 9420 §7.2).
+///
+/// ponytail: through a TLS round trip. `EncryptionKey::as_slice` and
+/// `::key` are `pub(crate)` in OpenMLS, and the octets are public only
+/// in a group's member listing, which a proposal's leaf is not in.
+/// Ceiling: two short allocations per proposal leaf, on the audit path
+/// alone. Upgrade: a public accessor on the fork (bead mimid-ksrh).
+fn encryption_key_octets(leaf: &::openmls::prelude::LeafNode) -> Result<Vec<u8>, MemberError> {
+    let encoded = leaf
+        .encryption_key()
+        .tls_serialize_detached()
+        .map_err(|e| MemberError::Encode(e.into()))?;
+    Ok(::tls_codec::VLBytes::tls_deserialize_exact(&encoded)
+        .map_err(|e| MemberError::Decode(e.into()))?
+        .into())
 }
 
 /// The RFC 9420 §5.2 ProposalRef of `queued`, as mimid's own type.

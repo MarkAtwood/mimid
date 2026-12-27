@@ -13,7 +13,7 @@ use mimi_mls::member::{
 };
 use mimi_mls::observer::{Observed, Observer, ObserverError, ObserverStart};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
-use mimi_mls::wire::{PartialGroupInfo, RatchetTreeOption, RatchetTreePresence};
+use mimi_mls::wire::{GroupInfo, PartialGroupInfo, RatchetTreeOption, RatchetTreePresence};
 use mimi_mls::{ErrorSource, Identity, KeyPackageKind, Store};
 use mls_rs::extension::ExtensionType;
 use mls_rs::group::{ExportedTree, ReceivedMessage};
@@ -937,6 +937,49 @@ fn group_info_rebuilt_from_partial_matches_mls_rs_committer() {
             );
         }
     }
+}
+
+/// RFC 9420 §7.2 allows one extension of a type, so a GroupInfo that
+/// already carries a `ratchet_tree` extension cannot take another, and
+/// the extension's data must be a RatchetTree.
+///
+/// A rebuild never meets the first case, because a PartialGroupInfo
+/// that carries a `ratchet_tree` extension is refused when it is
+/// decoded (decision mimid-1wgh.4.30). The refusal is the extension
+/// list's own, so it is tested here rather than through
+/// [`Observer::group_info`].
+#[test]
+fn an_extension_list_takes_one_ratchet_tree() {
+    let (_alice, _member, mut bob, store, mut observer) = setup();
+    bob_commits(&mut bob, &store, &mut observer);
+    let tree = observer.ratchet_tree().expect("the Observer's tree");
+    let extensions = |with_tree| {
+        let message = mls_rs_group_info(&bob, with_tree, false);
+        // RFC 9420 §6: the GroupInfo follows the four-byte MLSMessage
+        // header, `version` mls10 and `wire_format` mls_group_info.
+        GroupInfo::tls_deserialize_exact(&message[4..])
+            .expect("mls-rs GroupInfo")
+            .extensions()
+            .clone()
+    };
+
+    assert!(
+        extensions(true).with_ratchet_tree(&tree).is_err(),
+        "a list that already carries a ratchet_tree extension takes no second one"
+    );
+    let once = extensions(false)
+        .with_ratchet_tree(&tree)
+        .expect("a list without one takes it");
+    assert!(
+        once.with_ratchet_tree(&tree).is_err(),
+        "nor does the list this built"
+    );
+    assert!(
+        extensions(false)
+            .with_ratchet_tree(b"not a ratchet tree")
+            .is_err(),
+        "the extension data must be a RatchetTree"
+    );
 }
 
 #[test]
