@@ -119,7 +119,7 @@ type Call = (u16, Option<Vec<u8>>, Vec<Vec<u8>>);
 /// every update applied so far. Every call is recorded.
 fn log_component(
     calls: &RefCell<Vec<Call>>,
-) -> impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> ApplyResult + '_ {
+) -> impl Fn(u16, Option<&[u8]>, ComponentOp<'_>) -> ApplyResult + '_ {
     move |component_id, current, op| {
         let ComponentOp::Update(updates) = op else {
             return Err("remove not supported".into());

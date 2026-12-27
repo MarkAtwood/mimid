@@ -592,14 +592,43 @@ model a reloaded emls group on OpenMLS: `clear_pending_commit` drops
 the seed as well, and OpenMLS cannot hold a seed without the staged
 Commit.
 
-The practical consequence is for the seam, not for the decision. A
-reloaded emls group knows an unmerged Commit exists, so it would report
-`has_pending_commit()` as true while `merge_pending_commit()` cannot
-work and `pending_view()` and `pending_ratchet_tree()` are `None`. The
-seam has no way to say "unmerged, reach it by the echo" as distinct
-from "staged and mergeable", and until it has one the agent cannot tell
-the two apart. §5b's list below is therefore ordered wrongly: the seam
-contract comes first.
+That test carries the weight, so what it does matters. Confirmed with
+the emls session on 2026-12-27: it builds three members (alice, bob and
+carol), has bob commit and restart through `Group::from_parts` over the
+stored bytes alone, so no in-memory state and no `StagedCommit`
+survives, then feeds bob his own echo. It ends by asserting that all
+three agree on the epoch, on the `epoch_authenticator` and on a 32-byte
+export, for both wire formats. It is a populated group, which is the
+case that matters here.
+
+The practical consequence is for the seam, not for the decision, and
+the emls session has confirmed each part of it from the code:
+
+- A reloaded group does **not** look empty. It holds the
+  `UnmergedCommit` part until the echo arrives, and that part is the
+  signal. The predicate is available without any new emls API:
+  `emls::state::PartKey::UnmergedCommit` is public and the backend's
+  own store answers whether it holds that part, which is what emls's
+  own `restart.rs` asserts on from outside the crate. There is no
+  accessor on `Group`; `state.unmerged` is `pub(crate)`.
+- `Group::merge` and `prepare_merge` both take `StagedCommit` by value,
+  and `StagedCommit` has private fields, no public constructor and no
+  codec, so it cannot be persisted or rebuilt. After a reload there is
+  no merge.
+- Neither the next-epoch tree nor the added leaves can be had: they are
+  private fields of the `StagedCommit` that is gone. Following the echo
+  is the only route to that epoch.
+
+So the seam needs three states, not a boolean, and they map exactly:
+
+| Seam state | Backend condition |
+|---|---|
+| staged and mergeable | the in-memory `StagedCommit` is held |
+| unmerged, echo only | the store holds `PartKey::UnmergedCommit`, no `StagedCommit` |
+| nothing | neither |
+
+§5b's list below is therefore ordered wrongly: the seam contract comes
+first.
 
 `Agent::merged_already` and the `commit_accepted` path already treat
 "its stored copy went through `Member::process`, which merged it" as a

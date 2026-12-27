@@ -603,6 +603,11 @@ impl Observer {
     ///
     /// [`Member::process`]: crate::member::Member::process
     ///
+    /// `apply` must be a pure function of its three arguments: two
+    /// members that answer differently for one AppDataUpdate derive
+    /// different epoch secrets and the group splits, undetectably.
+    /// See [`ComponentOp`] (bead mimid-4ces).
+    ///
     /// # Errors
     ///
     /// Returns [`ObserverError::PendingCommit`] while a Commit is pending,
@@ -627,7 +632,7 @@ impl Observer {
         &mut self,
         store: &Store,
         message: &[u8],
-        apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+        apply: impl Fn(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<Observed, ObserverError>
     where
         E: Into<ErrorSource>,
@@ -647,6 +652,11 @@ impl Observer {
     /// sealed keys name, looked up in this Observer's own tree. With
     /// `receiver` `None` this is [`Observer::process`].
     ///
+    /// `apply` must be a pure function of its three arguments: two
+    /// members that answer differently for one AppDataUpdate derive
+    /// different epoch secrets and the group splits, undetectably.
+    /// See [`ComponentOp`] (bead mimid-4ces).
+    ///
     /// # Errors
     ///
     /// As [`Observer::process`]; a SemiPrivateMessage that is not
@@ -658,7 +668,7 @@ impl Observer {
         store: &Store,
         message: &[u8],
         receiver: Option<ExternalReceiverKey<'_>>,
-        mut apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+        apply: impl Fn(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<Observed, ObserverError>
     where
         E: Into<ErrorSource>,
@@ -688,7 +698,7 @@ impl Observer {
                 private_key: key.private_key.expose_private_key(),
             }),
             |proposals| {
-                resolve_app_data_updates(&current, proposals, did_webvh, &mut apply)
+                resolve_app_data_updates(&current, proposals, did_webvh, &apply)
                     .map_err(ObserverError::from)
             },
         )?;

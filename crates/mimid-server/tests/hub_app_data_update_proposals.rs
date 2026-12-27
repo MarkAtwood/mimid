@@ -581,9 +581,7 @@ type Applied = Result<Option<Vec<u8>>, ErrorSource>;
 /// An `apply` for alice's Commits that change only the participant list:
 /// the list after them is alice, dave and `added`, written out here, not
 /// computed by the code under test.
-fn list_apply(
-    added: &[&[u8]],
-) -> impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied + use<> {
+fn list_apply(added: &[&[u8]]) -> impl Fn(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied + use<> {
     let users: Vec<&[u8]> = [ALICE, DAVE]
         .into_iter()
         .chain(added.iter().copied())
@@ -602,17 +600,17 @@ async fn alice_commits<E: Into<ErrorSource>>(
     hub: &Hub,
     room: &mut Room,
     proposals: &[&[u8]],
-    mut apply: impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+    apply: impl Fn(u16, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     accepted_timestamp: u64,
 ) {
     for proposal in proposals {
         room.alice_group
-            .process(&room.alice, proposal, &mut apply)
+            .process(&room.alice, proposal, &apply)
             .unwrap();
     }
     let bundle = room
         .alice_group
-        .commit(&room.alice, &[], &[], &[], &mut apply)
+        .commit(&room.alice, &[], &[], &[], &apply)
         .unwrap();
     room.alice_group.merge_pending_commit(&room.alice).unwrap();
     let tree = room.alice_group.ratchet_tree().unwrap();

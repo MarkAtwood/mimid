@@ -97,7 +97,7 @@ enum Call {
 /// other component are rejected. Every call is recorded.
 fn handler(
     calls: &RefCell<Vec<Call>>,
-) -> impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> ApplyResult + '_ {
+) -> impl Fn(u16, Option<&[u8]>, ComponentOp<'_>) -> ApplyResult + '_ {
     move |component_id, current, op| {
         if component_id != LOG && component_id != META {
             return Err(format!("unknown component {component_id:#06x}").into());

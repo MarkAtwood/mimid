@@ -219,7 +219,7 @@ type Applied = Result<Option<Vec<u8>>, ErrorSource>;
 /// An `apply` function whose participant list update gives `users`.
 fn list_becomes(
     users: &'static [&'static [u8]],
-) -> impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied {
+) -> impl Fn(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied {
     move |component_id, _current, op| match (component_id, op) {
         (PARTICIPANT_LIST, ComponentOp::Update(_)) => Ok(Some(participants(users))),
         _ => Err("unexpected AppDataUpdate".into()),
@@ -432,7 +432,7 @@ fn commit(
     identity: &Identity,
     member: &mut Member,
     message: &FanoutMessage,
-    apply: impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied,
+    apply: impl Fn(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied,
 ) -> mimi_mls::member::CommitSummary {
     match member
         .process(identity, commit_bytes(message), apply)

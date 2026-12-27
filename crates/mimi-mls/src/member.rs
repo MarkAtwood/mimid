@@ -319,6 +319,31 @@ pub(crate) fn app_data_ops(updates: &[AppDataUpdate]) -> Vec<(ComponentId, AppDa
 ///
 /// Any other answer makes the proposal list invalid
 /// (mls-extensions-11 §4.7).
+///
+/// # `apply` must be a pure function of its three arguments
+///
+/// Every member of the group, and the hub, runs its own `apply` over
+/// the same Commit, and what it returns goes into the next
+/// GroupContext. The GroupContext feeds the key schedule, so two
+/// members that answer differently for one AppDataUpdate derive
+/// different epoch secrets. The group then splits: each side can read
+/// only itself, and nothing reports a conflict, because from the inside
+/// every member simply sees the others' messages fail to authenticate.
+///
+/// So `apply` must depend on nothing but `component_id`, the current
+/// data and the operation. In particular it must not read the wall
+/// clock, a random source, per-device configuration, the network, or
+/// state left by an earlier call. Counting calls or logging them is
+/// safe, since neither changes the answer; deciding by the count is not.
+///
+/// The bound is [`Fn`], not `FnMut`, so that the type says as much of
+/// this as a type can (bead mimid-4ces). It cannot say all of it: an
+/// [`Fn`] may still read a clock or a `RefCell`. The rule is the
+/// contract, and the bound is a reminder of it.
+///
+/// mimid's own callers pass
+/// `mimi_protocol::components::apply_commit_op`, one free function
+/// shared by the hub and the agent for exactly this reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentOp<'a> {
     /// The `update` fields of every update proposal for the component, in
@@ -1410,6 +1435,11 @@ impl Member {
     /// required-components check below assumes the Commit leaves them as
     /// the GroupInfo has them.
     ///
+    /// `apply` must be a pure function of its three arguments: two
+    /// members that answer differently for one AppDataUpdate derive
+    /// different epoch secrets and the group splits, undetectably.
+    /// See [`ComponentOp`] (bead mimid-4ces).
+    ///
     /// # Errors
     ///
     /// As [`Member::join_external`], and
@@ -1421,7 +1451,7 @@ impl Member {
         group_info: &[u8],
         ratchet_tree: Option<&[u8]>,
         app_updates: &[AppDataUpdate],
-        apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+        apply: impl Fn(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<ExternalJoin, MemberError>
     where
         E: Into<ErrorSource>,
@@ -1442,6 +1472,11 @@ impl Member {
     /// comes from no KeyPackage (RFC 9420 §12.4.3.2), so the identity's
     /// KeyPackages need not list them.
     ///
+    /// `apply` must be a pure function of its three arguments: two
+    /// members that answer differently for one AppDataUpdate derive
+    /// different epoch secrets and the group splits, undetectably.
+    /// See [`ComponentOp`] (bead mimid-4ces).
+    ///
     /// # Errors
     ///
     /// As [`Member::join_external_with`], and [`MemberError::Identity`] if
@@ -1453,7 +1488,7 @@ impl Member {
         ratchet_tree: Option<&[u8]>,
         app_updates: &[AppDataUpdate],
         leaf_components: &[ComponentId],
-        mut apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+        apply: impl Fn(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<ExternalJoin, MemberError>
     where
         E: Into<ErrorSource>,
@@ -1561,7 +1596,7 @@ impl Member {
                 Ok((app_data_ops(&extra), view.resync))
             },
             |updates| {
-                resolve_app_data_updates(&*current.borrow(), updates, code_points, &mut apply)
+                resolve_app_data_updates(&*current.borrow(), updates, code_points, &apply)
                     .map_err(MemberError::from)
             },
         )?;
@@ -1608,6 +1643,11 @@ impl Member {
     /// first, which the hub may have accepted already (bead
     /// mimid-hehk.90).
     ///
+    /// `apply` must be a pure function of its three arguments: two
+    /// members that answer differently for one AppDataUpdate derive
+    /// different epoch secrets and the group splits, undetectably.
+    /// See [`ComponentOp`] (bead mimid-4ces).
+    ///
     /// # Errors
     ///
     /// Returns [`MemberError::WrongIdentity`] if `identity` does not own this
@@ -1635,7 +1675,7 @@ impl Member {
         adds: &[&[u8]],
         removes: &[u32],
         app_updates: &[AppDataUpdate],
-        mut apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+        apply: impl Fn(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<CommitBundle, MemberError>
     where
         E: Into<ErrorSource>,
@@ -1716,7 +1756,7 @@ impl Member {
                 &ops,
                 rotate.then_some(&credential as &dyn CredentialView),
                 |updates| {
-                    resolve_app_data_updates(&current, updates, code_points_for_apply, &mut apply)
+                    resolve_app_data_updates(&current, updates, code_points_for_apply, &apply)
                         .map_err(MemberError::from)
                 },
             )?;
@@ -2273,6 +2313,11 @@ impl Member {
     /// Commit for the current epoch that MLS authenticated, the error also
     /// marks the member out of sync (see the module's `# Out of sync`).
     ///
+    /// `apply` must be a pure function of its three arguments: two
+    /// members that answer differently for one AppDataUpdate derive
+    /// different epoch secrets and the group splits, undetectably.
+    /// See [`ComponentOp`] (bead mimid-4ces).
+    ///
     /// # Errors
     ///
     /// Returns [`MemberError::WrongIdentity`] if `identity` does not own this
@@ -2299,7 +2344,7 @@ impl Member {
         &mut self,
         identity: &Identity,
         message: &[u8],
-        mut apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+        apply: impl Fn(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<Incoming, MemberError>
     where
         E: Into<ErrorSource>,
@@ -2336,7 +2381,7 @@ impl Member {
             .collect();
         let code_points = identity.did_webvh_code_points();
         let processed = match self.group.process(identity.session(), bytes, |updates| {
-            resolve_app_data_updates(&current, updates, code_points, &mut apply)
+            resolve_app_data_updates(&current, updates, code_points, &apply)
                 .map_err(MemberError::from)
         }) {
             Ok(processed) => processed,
@@ -3259,7 +3304,7 @@ pub(crate) fn resolve_app_data_updates<E: Into<ErrorSource>>(
     current_data: &dyn AppData,
     updates_by_component: &[(ComponentId, AppDataOp)],
     did_webvh: Option<mls_didwebvh::CodePoints>,
-    apply: &mut impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+    apply: &impl Fn(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
 ) -> Result<Resolved, SharedError> {
     let mut resolved: Resolved = Vec::with_capacity(updates_by_component.len());
     for (component_id, operation) in updates_by_component {

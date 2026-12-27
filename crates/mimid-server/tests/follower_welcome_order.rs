@@ -90,7 +90,7 @@ type Applied = Result<Option<Vec<u8>>, ErrorSource>;
 /// written out by hand: protocol-07 §7.5 appends added participants.
 fn list_becomes(
     users: &'static [&'static [u8]],
-) -> impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied {
+) -> impl Fn(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied {
     move |component_id, _current, op| match (component_id, op) {
         (PARTICIPANT_LIST, ComponentOp::Update(_)) => {
             Ok(Some(members_list(users).tls_serialize_detached().unwrap()))

@@ -214,7 +214,7 @@ type Applied = Result<Option<Vec<u8>>, std::io::Error>;
 
 /// The driver does not resolve ParticipantListUpdates itself: each Commit
 /// states the list it leads to.
-fn to(after: Vec<u8>) -> impl FnMut(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied {
+fn to(after: Vec<u8>) -> impl Fn(u16, Option<&[u8]>, ComponentOp<'_>) -> Applied {
     move |id, _current, op| {
         assert_eq!(id, PARTICIPANT_LIST);
         assert!(matches!(op, ComponentOp::Update(_)));
