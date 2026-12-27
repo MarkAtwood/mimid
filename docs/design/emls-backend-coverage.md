@@ -561,23 +561,60 @@ and `Observer::clear_pending_commit` takes no `Store`: the hub never
 reloads a pending Commit, and never did. The whole cost is in
 `mimid-agent-core`.
 
-### That the echo path works at all
+### That the echo path works at all, and what it costs
 
-Verified against OpenMLS rather than assumed, because an MLS library
-refusing a member's own Commit would have ended the idea. Alice adds
-bob, drops the staged Commit, and takes the same Commit back off the
-wire through `Member::process`: her epoch authenticator then agrees
-with the bob who joined by the Welcome. `Member::process` accepts a
-device's own Commit both with one still pending and with nothing
-pending, and advances the epoch either way.
+**Corrected 2026-12-27**, after a check with more than one member in
+the group. The first check recorded here used a single-member group:
+alice alone, adding bob, dropping the staged Commit, and taking the
+same Commit back off the wire. It passed, but it proved less than it
+looked. Alice was the only pre-existing member, so the Commit's
+UpdatePath had no recipients and nothing had to be decrypted.
+
+With a second member present the result reverses. Alice and bob in a
+group, alice rekeys, and alice takes her own Commit off the wire:
+
+| State of alice's group | `Member::process` of her own Commit |
+|---|---|
+| the pending Commit kept | accepted, epoch 1 → 2 |
+| the pending Commit cleared | refused, "the Commit is invalid" |
+
+OpenMLS's reason is exact: "created by this client but does not match
+the pending commit". A Commit's UpdatePath is encrypted to the *other*
+members, never to the committer, so a member can only apply its own
+Commit from secrets it kept. **Following one's own echo needs retained
+secrets; it is not a way of avoiding them.**
+
+That is what emls's `UnmergedCommit` seed is for, and why its
+`restart.rs::staged_commit_survives_restart` passes: emls keeps the
+seed and re-derives the path. So the decision stands — but it stands on
+that emls test, not on anything OpenMLS can show. There is no way to
+model a reloaded emls group on OpenMLS: `clear_pending_commit` drops
+the seed as well, and OpenMLS cannot hold a seed without the staged
+Commit.
+
+The practical consequence is for the seam, not for the decision. A
+reloaded emls group knows an unmerged Commit exists, so it would report
+`has_pending_commit()` as true while `merge_pending_commit()` cannot
+work and `pending_view()` and `pending_ratchet_tree()` are `None`. The
+seam has no way to say "unmerged, reach it by the echo" as distinct
+from "staged and mergeable", and until it has one the agent cannot tell
+the two apart. §5b's list below is therefore ordered wrongly: the seam
+contract comes first.
 
 `Agent::merged_already` and the `commit_accepted` path already treat
 "its stored copy went through `Member::process`, which merged it" as a
-live outcome (bead mimid-hehk.90). Echo-following makes that the
-ordinary path after a reload instead of the rare one.
+live outcome (bead mimid-hehk.90) — on OpenMLS that works because the
+pending Commit is still there to match. Echo-following makes it the
+ordinary path after a reload, for a backend that kept the seed.
 
 ### What mimid must change
 
+0. **The seam contract, first.** What a backend reports after a reload
+   when it holds an unmerged Commit it can only reach by the echo.
+   Until that exists the agent cannot distinguish it from a Commit it
+   can merge, and the rest of this list cannot be written. Bead
+   `mimid-xhtb.10.3`, which was filed as a follow-up and is in fact a
+   prerequisite.
 1. **The order inside `Agent::receive_inner`.** It runs `finish_outbox`
    before the fetch, on the stated invariant that "a Commit of this
    device is merged before later Messages need its epoch". Under
