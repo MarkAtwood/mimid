@@ -471,7 +471,67 @@ needs explicit operations/hooks for:
     reconstruction, and proposal-store audits over the backend's public
     state.
 
+## 5a. Status at 2026-12-27 (re-checked for `mimid-xhtb.3`)
+
+The inventory above was written against emls
+`8ae00833e4262b6532cf3912df12847a1d9847ce` (2026-12-14). emls is now at
+`e121e21` with 47 further commits, and the eight `mimid-compat` beads
+filed from this inventory have mostly been answered. Checked against
+emls's sources on `main`, not against the beads' own close notes:
+
+| Gap | emls bead | State |
+|---|---|---|
+| §4.1 external join by-value AppDataUpdate | `emls-pzqw.18` | Closed. `ExternalJoinParams::proposals` |
+| §4.2 cached proposals, order and all-or-fail | `emls-pzqw.19` | Closed. `GroupState::proposals_in_arrival_order`, `CommitOptions::cached_proposal_mode` with `AllOrError`, `Group::commit_all_cached` |
+| §4.3 pending Commit as a controllable object | `emls-pzqw.20` | **Open** (in progress, lease expired 2026-12-19) |
+| §4.4 forward-secret erase | `emls-pzqw.21` | Closed. `Group::prepare_forget_later_epochs` |
+| §4.5 own-message outcome | `emls-pzqw.22` | Closed. `Received::OwnMessage` |
+| §4.6 configurable extension semantics | `emls-pzqw.23` | Closed |
+| §4.7 `Read`-based codec boundary | `emls-pzqw.25` | Closed. `emls-codec` `read::decode_from_read`, `tls_codec::TlsValue` |
+| §5 item 8, per-operation component apply | `emls-pzqw.24` | **Open** |
+
+So two of the seven blockers remain, both in emls.
+
+### What §4.3 still needs, precisely
+
+`StagedCommit` *is* public now, with `Group::prepare_stage`,
+`Group::merge` and `Group::prepare_merge`. What `prepare_stage`
+persists is still only the private `UnmergedCommit` — confirmation tag,
+seed, echo key. That is enough to follow the Commit when the delivery
+service echoes it back, and no more: after a reload the group knows an
+unmerged Commit exists but cannot rebuild its tree, its added leaves,
+or merge it without the original in-memory `StagedCommit`.
+
+mimid's seam asks for exactly those: `MlsMember::pending_view`,
+`pending_ratchet_tree`, `has_pending_commit` and
+`merge_pending_commit`, and the test
+`member_pending_tree::pending_commit_added_survives_a_reload` holds
+them across a reload.
+
+There is a second reading worth putting to the working side of this.
+mimid's agent already keeps every outgoing Commit in its outbox and
+sends the same bytes again after a crash
+(`docs/design/agent-frontends.md` §3 step 10), which is the flow emls's
+echo-following model is built for. If mimid followed the echo rather
+than merging a reconstructed pending Commit, §4.3 would stop being a
+blocker and become an interface question instead. That is a change to
+how mimid's member works, not a workaround inside a backend, so it is
+not one to make quietly.
+
+### Not a gap, but a constraint on which layer to build over
+
+`emls-driver` is async, and `mimi-mls` is synchronous and pure
+(`AGENTS.md`, crate map). The backend therefore sits on the sans-IO
+`emls` core and its `prepare_*` → `Transaction`/`Changes` model,
+applying changes to the caller's SQLite transaction itself, rather than
+on `Driver`. This is the layer §2 of this note already judged to fit
+mimid's shared transaction well; it is recorded here so the choice is
+not rediscovered.
+
 ## 6. Recommendation
+
+**Superseded in part by §5a: five of the seven blockers below are
+closed.** The recommendation as written on 2026-12-17 was:
 
 **Proceed with `mimid-xhtb.2`, the library-neutral interface and OpenMLS
 port, but do not start `mimid-xhtb.3` as a drop-in emls port yet.** emls
