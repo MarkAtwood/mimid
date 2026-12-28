@@ -2,13 +2,15 @@
   "id": "mimid-4gx2",
   "title": "AGENTS.md: the fixture rule's step 2 needs an oracle outside the decoder",
   "description": "AGENTS.md's 'Wire formats and tests' fixes the fixture direction —\ndecode, compare to the expected value, re-encode, require\nbyte-identical output — and says an encode-then-decode test alone\nproves nothing. Found 2026-12-27 doing mimid-xhtb.11.1: following\nthat rule exactly can still miss a whole class of error, and the rule\ndoes not warn about it.\n\nA decode/re-encode/byte-compare test cannot see two ADJACENT FIELDS\nOF THE SAME TYPE swapped in a struct definition. Decoding reads them\nin the wrong order, re-encoding writes them back in the same wrong\norder, the bytes match, the test passes.\n\nMeasured, not argued. Swapping Capabilities' extensions and proposals\n(both Vec\u003cu16\u003e) survived nine new unit tests and all nine mlswg\nworking-group fixture tests. Swapping LeafNode's encryption_key and\nsignature_key (both opaque\u003cV\u003e) did the same. Both died only once the\ntest compared field by field against OpenMLS's accessors, with a\ndifferent value in each field.\n\nThe rule's step 2, 'compare the result to the expected value', is\nwhat catches it — but only when the expected value comes from outside\nthe code under test. A fixture decoded into mimid's own structures\nand compared with mimid's own structures is not step 2, and that is\neasy to write by accident.\n\nProposed, for Mark: add a sentence to the fixture rule saying the\nexpected value must come from outside the decoder — another\nimplementation or values written out by hand — and that a run of\nsame-typed adjacent fields is where a round trip is blind. mimi-mls\nhas two independent readers for this, OpenMLS and emls.\n\nNot edited in place because AGENTS.md is the standing instructions\nevery session loads and Mark weeded it on 2026-11-29; whether this is\na rule or a note in docs/ is his call.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-28T07:42:28.255010726Z",
   "created_by": "claude-code/6ef004e3",
-  "updated_at": "2026-12-28T07:42:28.255010726Z",
+  "updated_at": "2026-12-28T20:27:33.159787178Z",
+  "closed_at": "2026-12-28T20:27:33.159787178Z",
+  "close_reason": "Added to AGENTS.md's fixture rule with Mark, 2026-12-28, hand-written bytes named before an independent reader at his call: the ParentNode swap survived the differential against OpenMLS because its accessors are pub(crate), so no field-by-field comparison was possible and only the hand-written bytes caught it. Kept in AGENTS.md rather than docs/design because the rule is short without its evidence and applies to every wire-format task.",
   "labels": [
     "human",
     "process"

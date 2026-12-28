@@ -110,7 +110,16 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
   3. Re-encode it.
   4. Require byte-identical output.
 
-  An encode-then-decode test alone proves nothing.
+  An encode-then-decode test alone proves nothing, and neither does a
+  round trip whose step 2 compares mimid against mimid: a decode and
+  re-encode is blind to two adjacent fields of the same type swapped,
+  and to an integer width misread that preserves the byte stream. Step
+  2's expected value comes from outside the decoder — bytes written by
+  hand, or an independent reader, with a different value in each field
+  (2026-12-27, beads mimid-xhtb.11.1 and .11.3.2: two swapped pairs and
+  a `Vec<u16>` for a `uint32` all passed the WG fixtures; the swap
+  survived the differential against OpenMLS too, whose accessors are
+  `pub(crate)`, so only the hand-written bytes caught it).
 - **Fixtures come from outside the code under test:**
   - spec examples;
   - WG files;
