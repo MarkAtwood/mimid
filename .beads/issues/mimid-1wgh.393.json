@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.393",
+  "title": "Decision: mimi-mls holds an injectable clock for emls's Env.now, defaulting to the system clock",
+  "description": "mimid-xhtb.3.4.3 asked where emls's Env.now comes from. emls takes the\ntime explicitly: every HubGroup entry point gets an Env whose now is a\nUnix timestamp supplied by the caller. mimi-mls takes no clock for MLS\nvalidity anywhere else.\n\nThis is not only plumbing. OpenMLS validates a peer's leaf node\nlifetime against an ambient clock inside the library:\nkey_packages/lifetime.rs:88 is self.validate_with_time(SystemTime::now()),\nreached from public_group/validation.rs:853. So whatever mimid passes\nto emls decides whether the two backends accept the same KeyPackages\nat an expiry boundary.\n\nCompeting readings:\n\n(A) mimi-mls calls SystemTime::now() when it builds the Env. Matches\nOpenMLS exactly and costs nothing, but puts an ambient clock in a crate\ndocumented as pure and leaves the emls path's expiry behaviour\nuntestable, against AGENTS.md's rule that tests wait on events and not\non clocks.\n\n(B) The caller passes a timestamp into each entry point. Most explicit\nand maps one to one onto emls's Env, but buys nothing the OpenMLS\nbackend can use, since OpenMLS ignores it and calls SystemTime::now()\ninternally, so the two backends would diverge in what they check\nagainst.\n\n(C) An injectable clock held by mimi-mls, defaulting to the system\nclock, used to fill Env.now.\n\nChosen C (Mark, 2026-12-28). Both backends then check against\nwall-clock now, so there is no divergence; the emls path becomes\ndeterministic in tests by injecting a fixed clock; there is no per-call\nboilerplate; and it is the pattern mimi-mls already uses, in\ndidwebvh/cache.rs, whose Clock type is documented as \"Instant::now but\nin tests\".\n\nKnown asymmetry, recorded rather than fixed: the injected clock makes\nthe emls path testable at an expiry boundary and the OpenMLS path stays\nambient and untestable there, because the check is inside the library.\nOpenMLS does expose validate_with_time and a\nskip_validation::leaf_node_lifetime hatch, so it could be routed\nthrough mimid's clock, but that means disabling OpenMLS's own check and\nreimplementing it in mimi-mls. Not done now. Filed as its own bead\nunder mimid-xhtb.3.6.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-28T19:59:15.434793951Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-28T19:59:30.868292572Z",
+  "closed_at": "2026-12-28T19:59:30.868292572Z",
+  "close_reason": "Chose C with Mark, 2026-12-28: an injectable clock defaulting to the system clock keeps both backends checking against wall-clock now, makes the emls path deterministic in tests, and follows the Clock already in didwebvh/cache.rs.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.393",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-28T19:59:15.521632228Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

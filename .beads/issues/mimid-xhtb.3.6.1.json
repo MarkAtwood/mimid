@@ -1,0 +1,27 @@
+{
+  "id": "mimid-xhtb.3.6.1",
+  "title": "mimi-mls: OpenMLS checks leaf node lifetimes against an ambient clock, so the expiry boundary is testable only on the emls backend",
+  "description": "OpenMLS validates a peer's leaf node lifetime against an ambient clock\ninside the library: key_packages/lifetime.rs:88 is\nself.validate_with_time(SystemTime::now()), reached from\npublic_group/validation.rs:853. emls takes the time from the caller as\nEnv.now, which decision mimid-1wgh.393 fills from an injectable clock\ndefaulting to the system clock.\n\nBoth backends therefore check against wall-clock now and agree in\nproduction. The difference is in what can be tested: injecting a fixed\nclock makes the emls path's behaviour at an expiry boundary\nobservable, and the OpenMLS path's is not, because the check is buried\nin the library and reads the clock itself.\n\nSo a test that proves mimid handles an expired or not-yet-valid peer\nKeyPackage correctly can run on the emls backend and cannot run on the\nOpenMLS one. That is a gap in the evidence for the backend mimid ships\ntoday, not only an inconvenience.\n\nWhat could be done, and was deliberately not done on 2026-12-28:\nOpenMLS exposes Lifetime::validate_with_time, which takes the time,\nand skip_validation::leaf_node_lifetime, which turns its own check\noff. Routing OpenMLS through mimid's clock means disabling the\nlibrary's check and reimplementing it in mimi-mls against the same\nclock. That is a real change with a real risk -- reimplementing a\nvalidation the library already does is how a check goes missing -- and\nit was not worth doing before the emls backend exists.\n\nDecide when the emls backend runs: either accept the asymmetry and say\nso in mimi-mls's Limitations, or route both backends through the\ninjected clock and test the boundary on both.\n\nRecord under mimid-xhtb.3.6 whichever way it goes.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-28T19:59:30.994604216Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-28T19:59:30.994604216Z",
+  "labels": [
+    "architecture",
+    "human",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.3.6.1",
+      "depends_on_id": "mimid-xhtb.3.6",
+      "type": "parent-child",
+      "created_at": "2026-12-28T19:59:31.062861659Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
