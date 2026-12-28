@@ -319,8 +319,12 @@ async fn the_hub_refuses_a_member_that_does_not_check() {
     for (discoverable, open_join) in [(Some(true), None), (None, Some(true))] {
         bob.fail_next(FailPoint::RoleCheck);
         let refused = bob.set_room_access(&room, discoverable, open_join).await;
+        // The code is the protocol-07 §5.3 name on its own. The hub's
+        // errorDescription goes in `description`, so a caller may
+        // compare the code without parsing a sentence (bead
+        // mimid-hehk.187).
         assert!(
-            matches!(&refused, Err(AgentError::Refused { .. })),
+            matches!(&refused, Err(AgentError::Refused { code, .. }) if code == "notAllowed"),
             "{refused:?}"
         );
         assert_eq!(hub_state(&server, &room).await, (epoch, components.clone()));
@@ -373,7 +377,7 @@ async fn members_who_joined_while_open_stay_after_it_closes() {
 
     let refused = dave.join_open(&room).await;
     assert!(
-        matches!(&refused, Err(AgentError::Refused { reason, .. }) if reason == "NotAuthorized"),
+        matches!(&refused, Err(AgentError::Refused { code, .. }) if code == "notAuthorized"),
         "{refused:?}"
     );
     assert!(dave.epoch(&room).is_err());

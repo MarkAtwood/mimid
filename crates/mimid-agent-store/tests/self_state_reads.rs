@@ -334,8 +334,8 @@ async fn bob_burns(server: &Server, bob: &Store, a: &Store, b: &Store, talk: &st
             match bob.send_with(bob.new_key(), &room, text, &[], expiry).await {
                 Ok(_) => common::Outcome::Ready(()),
                 Err(mimid_agent_store::ActionError::Agent(
-                    mimid_agent_core::AgentError::Refused { reason, .. },
-                )) if reason == "epochTooOld" => common::Outcome::Waiting,
+                    mimid_agent_core::AgentError::Refused { code, .. },
+                )) if code == "epochTooOld" => common::Outcome::Waiting,
                 Err(error) => common::Outcome::Refuted(error.to_string()),
             }
         })
@@ -828,8 +828,8 @@ async fn a_plain_message_under_a_shared_read_mark_is_read() {
             {
                 Ok(_) => common::Outcome::Ready(()),
                 Err(mimid_agent_store::ActionError::Agent(
-                    mimid_agent_core::AgentError::Refused { reason, .. },
-                )) if reason == "epochTooOld" => common::Outcome::Waiting,
+                    mimid_agent_core::AgentError::Refused { code, .. },
+                )) if code == "epochTooOld" => common::Outcome::Waiting,
                 Err(error) => common::Outcome::Refuted(error.to_string()),
             }
         })

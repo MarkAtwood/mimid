@@ -558,7 +558,9 @@ impl Store {
             };
             match agent.send_content(room, &content).await {
                 Ok(_) | Err(AgentError::Queued { .. }) => {}
-                Err(AgentError::Refused { reason, .. }) if reason == "epochTooOld" => {
+                Err(AgentError::Refused { code, .. })
+                    if code == mimid_agent_core::code::EPOCH_TOO_OLD =>
+                {
                     self.want_sync();
                     return false;
                 }

@@ -346,7 +346,7 @@ async fn a_removed_or_banned_user_does_not_come_back_by_asking() {
     for agent in [&mut bob, &mut carol] {
         let refused = agent.join_open(&room).await;
         assert!(
-            matches!(&refused, Err(AgentError::Refused { reason, .. }) if reason == "NotAuthorized"),
+            matches!(&refused, Err(AgentError::Refused { code, .. }) if code == "notAuthorized"),
             "{refused:?}"
         );
     }

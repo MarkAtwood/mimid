@@ -130,7 +130,8 @@ pub(crate) fn open_response(
                 code,
                 AgentError::Refused {
                     what: format!("GroupInfo/fetch for {room}"),
-                    reason: format!("{code:?}"),
+                    code: code.name().to_owned(),
+                    description: None,
                 },
             ));
         }

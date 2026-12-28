@@ -51,7 +51,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimid_agent_core::backoff::Backoff;
-use mimid_agent_core::{AgentError, ExternalPart};
+use mimid_agent_core::{AgentError, ExternalPart, code};
 use serde::{Deserialize, Serialize};
 
 /// The most fetch attempts for one attachment, the first included.
@@ -110,7 +110,7 @@ pub fn may_pass(error: &AgentError) -> bool {
         // the token failed, which a new one mends (bead mimid-hehk.264).
         AgentError::Method { kind, .. } => matches!(
             kind.as_str(),
-            "serverFail" | "serverUnavailable" | "rateLimited" | "unauthorized"
+            code::SERVER_FAIL | code::SERVER_UNAVAILABLE | code::RATE_LIMITED | code::UNAUTHORIZED
         ),
         _ => false,
     }

@@ -11077,16 +11077,19 @@ impl Agent {
                 .transaction(|agent| agent.update_accepted(entry, &ids, again, accepted_at))
                 .await;
         }
-        let reason = format!(
-            "{:?} {}",
-            response.result,
-            response.error_description.as_str()
-        )
-        .trim()
-        .to_owned();
+        // protocol-07 §5.3: the response code names the refusal, and
+        // `errorDescription` is whatever the hub added. They are kept
+        // apart so a caller can compare the code (bead mimid-hehk.187).
+        let code = response.result.response_code().name().to_owned();
+        let description = Some(response.error_description.as_str())
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
         // protocol-07 §5.3: another Commit took the epoch first.
         let lost_race = matches!(response.result, UpdateResult::WrongEpoch { .. });
-        let why = format!("the hub refused it: {reason}");
+        let why = match &description {
+            Some(text) => format!("the hub refused it: {code}: {text}"),
+            None => format!("the hub refused it: {code}"),
+        };
         self.transaction(|agent| {
             let rejoin = agent.update_refused(entry, lost_race, &why)?;
             if again && !rejoin {
@@ -11104,7 +11107,8 @@ impl Agent {
         } else {
             Err(AgentError::Refused {
                 what: format!("{what} in {}", entry.room),
-                reason,
+                code,
+                description,
             })
         }
     }
@@ -11401,9 +11405,14 @@ impl Agent {
                         // applied, and final (decision mimid-1wgh.349).
                         Err(e) if e.request_outcome() == RequestOutcome::Refused => {
                             let why = match e {
-                                AgentError::Refused { reason, .. } => {
-                                    format!("the hub refused it: {reason}")
-                                }
+                                AgentError::Refused {
+                                    code, description, ..
+                                } => match description {
+                                    Some(text) => {
+                                        format!("the hub refused it: {code}: {text}")
+                                    }
+                                    None => format!("the hub refused it: {code}"),
+                                },
                                 e => format!("the provider refused it: {e}"),
                             };
                             let content = entry.content.clone().unwrap_or_default();

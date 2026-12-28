@@ -330,7 +330,9 @@ async fn the_hub_refuses_a_new_device_without_can_add_own_client() {
         panic!("{outcome:?}");
     };
     assert_eq!(refused, &room);
-    assert!(why.contains("NotAuthorized"), "{why}");
+    // The protocol-07 §5.6 name, not the Rust Debug casing the
+    // refusal used to carry (bead mimid-hehk.187).
+    assert!(why.contains("notAuthorized"), "{why}");
     assert!(a2.rooms().is_empty());
     // The room did not change.
     assert!(a1.poll().await.unwrap().is_empty());

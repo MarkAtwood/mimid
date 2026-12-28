@@ -489,7 +489,9 @@ impl Store {
                 // protocol-07 §5.4: the room moved on since this device
                 // last read it. Encrypted again at the next sync, after
                 // its delivery (mimid_live::code::EPOCH_TOO_OLD).
-                Err(AgentError::Refused { reason, .. }) if reason == "epochTooOld" => {
+                Err(AgentError::Refused { code, .. })
+                    if code == mimid_agent_core::code::EPOCH_TOO_OLD =>
+                {
                     self.want_sync();
                     return;
                 }

@@ -415,7 +415,7 @@ async fn a_did_webvh_user_with_two_devices_and_a_basic_user_share_a_room_and_rev
     // refuses it.
     let refused = a2.send_text(&room, "still here?").await;
     assert!(
-        matches!(&refused, Err(AgentError::Refused { reason, .. }) if reason == "epochTooOld"),
+        matches!(&refused, Err(AgentError::Refused { code, .. }) if code == "epochTooOld"),
         "{refused:?}"
     );
     // Once it reads the Commit, a2 knows it is out.

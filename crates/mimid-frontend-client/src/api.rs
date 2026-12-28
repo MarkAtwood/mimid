@@ -33,7 +33,7 @@ use mimid_frontend::result::{
     Credential, Link as WireLink, Outcome, ScramChallenge, ScramFinal, ServiceReply,
 };
 use mimid_frontend::{
-    BLOB_CHUNK_LEN, BodyType as WireBodyType, MessageExpiry, Op, OutgoingFile, Payload,
+    BLOB_CHUNK_LEN, BodyType as WireBodyType, ErrorCode, MessageExpiry, Op, OutgoingFile, Payload,
     RecordImage, RecordType, Role, RoleChange, Secret, Topic,
 };
 use serde::de::DeserializeOwned;
@@ -201,7 +201,11 @@ impl Client {
                     None
                 }
             },
-            Err(RemoteError::Refused { code, .. }) if code == "unauthorized" => None,
+            Err(RemoteError::Refused { code, .. })
+                if ErrorCode::of(&code) == Some(ErrorCode::Unauthorized) =>
+            {
+                None
+            }
             Err(error) => {
                 tracing::warn!(
                     name: "frontend_client_login_unchecked",
@@ -315,12 +319,18 @@ struct RemoteScram {
 /// [`ScramError::Unavailable`].
 fn scram_error(error: &RemoteError) -> ScramError {
     match error {
-        RemoteError::Refused { code, text, .. } => match (code.as_str(), text.as_str()) {
-            ("unauthorized", _) | (_, "invalid-proof") => ScramError::Proof,
+        // The code is read into its enum rather than compared as text:
+        // a name that is not one of the protocol's falls to the last
+        // arm instead of silently matching nothing (bead
+        // mimid-hehk.187). The texts are SCRAM's (RFC 5802 §5.1
+        // server-error-value), not this protocol's, so they stay
+        // literals.
+        RemoteError::Refused { code, text, .. } => match (ErrorCode::of(code), text.as_str()) {
+            (Some(ErrorCode::Unauthorized), _) | (_, "invalid-proof") => ScramError::Proof,
             (_, "channel-binding-not-supported") => ScramError::ChannelBinding,
             (_, "channel-bindings-dont-match") => ScramError::BindingMismatch,
             (_, "extensions-not-supported") => ScramError::Extension,
-            ("invalidArguments" | "notFound", _) => ScramError::Malformed,
+            (Some(ErrorCode::InvalidArguments | ErrorCode::NotFound), _) => ScramError::Malformed,
             _ => ScramError::Unavailable,
         },
         _ => ScramError::Unavailable,

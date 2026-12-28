@@ -285,8 +285,8 @@ async fn a_room_that_refuses_leaves_nothing_joined() {
         assert!(
             matches!(
                 &refused,
-                Err(ActionError::Agent(AgentError::Refused { reason, .. }))
-                    if reason == "NotAuthorized"
+                Err(ActionError::Agent(AgentError::Refused { code, .. }))
+                    if code == "notAuthorized"
             ),
             "{refused:?}"
         );
@@ -328,8 +328,8 @@ async fn a_room_that_refuses_leaves_nothing_joined() {
     assert!(
         matches!(
             &refused,
-            Err(ActionError::Agent(AgentError::Refused { reason, .. }))
-                if reason == "NotAuthorized"
+            Err(ActionError::Agent(AgentError::Refused { code, .. }))
+                if code == "notAuthorized"
         ),
         "{refused:?}"
     );

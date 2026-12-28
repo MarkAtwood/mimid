@@ -143,7 +143,7 @@ async fn drain(agent: &mut Agent, mut seen: impl FnMut(&mut Agent, Event)) {
 fn sent<T>(what: &str, outcome: Result<T, AgentError>) -> Outcome<()> {
     match outcome {
         Ok(_) => Outcome::Ready(()),
-        Err(AgentError::Refused { reason, .. }) if reason == "epochTooOld" => Outcome::Waiting,
+        Err(AgentError::Refused { code, .. }) if code == "epochTooOld" => Outcome::Waiting,
         Err(error) => Outcome::Refuted(format!("{what}: {error}")),
     }
 }
@@ -757,7 +757,7 @@ async fn a_send_refused_as_behind_goes_after_the_runner_reads_the_commit() {
             Some(mut first) => {
                 let refused = first.send_text(&self_room, AFTER).await;
                 assert!(
-                    matches!(&refused, Err(AgentError::Refused { reason, .. }) if reason == "epochTooOld"),
+                    matches!(&refused, Err(AgentError::Refused { code, .. }) if code == "epochTooOld"),
                     "{refused:?}"
                 );
                 Outcome::Waiting

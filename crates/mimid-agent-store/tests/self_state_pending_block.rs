@@ -266,8 +266,7 @@ async fn bob_sends(server: &Server, bob: &mut Agent, room: &str) {
         match bob.send_text(room, IN_THE_WINDOW).await {
             Ok(_) => break,
             // A Commit bob had not read yet: read it and send again.
-            Err(mimid_agent_core::AgentError::Refused { reason, .. })
-                if reason == "epochTooOld" => {}
+            Err(mimid_agent_core::AgentError::Refused { code, .. }) if code == "epochTooOld" => {}
             Err(error) => panic!("bob's message: {error}"),
         }
     }

@@ -440,6 +440,12 @@ pub use media::MediaSecret;
 pub use mimi_content::{ExternalPart, MessageId, MimiContent};
 pub use mimi_mls::mls_didwebvh;
 pub use mimi_protocol::{AbuseType, AbusiveMessage, UnverifiedAbusiveMessage};
+/// The live stream's response codes, as [`AgentError::Refused`]'s
+/// `code` carries them.
+///
+/// Re-exported so that a caller comparing a refusal has the names
+/// without depending on `mimid-live` for them (bead mimid-hehk.187).
+pub use mimid_live::code;
 pub use provider::{
     ACCEPTED_NAMESPACE, ChatList, ConsentMode, ConsentRecord, KeyPackageList, ProviderHandle,
     PublishedKeyPackage,

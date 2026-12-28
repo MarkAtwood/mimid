@@ -3623,7 +3623,10 @@ mod tests {
         let updated = text_log(|| {
             let cause = AgentError::Refused {
                 what: "the request".to_owned(),
-                reason: forged.to_owned(),
+                // The hostile text is the hub's description, not a
+                // code: a code is a protocol name (bead mimid-hehk.187).
+                code: mimid_agent_core::code::REFUSED.to_owned(),
+                description: Some(forged.to_owned()),
             };
             let outcome = update_outcome(Err(AgentError::UpdateQueued {
                 what: format!("adding {forged}"),

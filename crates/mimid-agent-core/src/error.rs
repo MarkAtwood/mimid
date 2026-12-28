@@ -159,12 +159,22 @@ pub enum AgentError {
         detail: String,
     },
     /// The room's hub refused an update or a message.
-    #[error("{what} was refused: {reason}")]
+    ///
+    /// `code` is the answer's response code and nothing else, so that
+    /// code it is can be compared without parsing a sentence; any text
+    /// the hub sent with it is `description` (bead mimid-hehk.187). The
+    /// two used to share one field, which meant a refusal carrying a
+    /// description never matched a comparison against a bare code.
+    #[error("{what} was refused: {code}{}", .description.as_deref().map(|d| format!(": {d}")).unwrap_or_default())]
     Refused {
         /// The operation.
         what: String,
-        /// The response code and description.
-        reason: String,
+        /// The response code by its protocol-07 name, as
+        /// [`mimi_protocol::SubmitResponseCode::name`] and its siblings
+        /// write it, or a live-stream code from [`mimid_live::code`].
+        code: String,
+        /// What the hub said beyond the code, if anything.
+        description: Option<String>,
     },
     /// A message was kept in the outbox, but the provider could not be
     /// asked to send it, its answer was lost, the provider asked for it
@@ -528,7 +538,8 @@ mod tests {
         }
         let refused = AgentError::Refused {
             what: "Room/send".to_owned(),
-            reason: code::EPOCH_TOO_OLD.to_owned(),
+            code: code::EPOCH_TOO_OLD.to_owned(),
+            description: None,
         };
         assert_eq!(refused.request_outcome(), RequestOutcome::Refused);
         let lost = AgentError::Stream {
@@ -551,5 +562,43 @@ mod tests {
             "the attachment: the content does not match its contentHash"
         );
         assert!(std::error::Error::source(&error).is_none(), "{error}");
+    }
+
+    /// A refusal's `code` is the code alone, whether or not the hub
+    /// sent a description, and the description still reaches the
+    /// message a person reads.
+    ///
+    /// The two used to share one field. A caller comparing it against a
+    /// bare code therefore matched only the refusals that carried no
+    /// text, and the update path always carried text, so its refusals
+    /// never matched (bead mimid-hehk.187).
+    #[test]
+    fn a_refusals_code_is_the_code_alone_and_its_description_is_shown() {
+        use mimid_live::code;
+
+        let bare = AgentError::Refused {
+            what: "Room/send".to_owned(),
+            code: code::EPOCH_TOO_OLD.to_owned(),
+            description: None,
+        };
+        let described = AgentError::Refused {
+            what: "Room/send".to_owned(),
+            code: code::EPOCH_TOO_OLD.to_owned(),
+            description: Some("the hub is at epoch 9".to_owned()),
+        };
+
+        for error in [&bare, &described] {
+            let AgentError::Refused { code, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(code, code::EPOCH_TOO_OLD, "the code carries no text");
+        }
+
+        assert_eq!(bare.to_string(), "Room/send was refused: epochTooOld");
+        assert_eq!(
+            described.to_string(),
+            "Room/send was refused: epochTooOld: the hub is at epoch 9",
+            "and a person still sees what the hub said"
+        );
     }
 }

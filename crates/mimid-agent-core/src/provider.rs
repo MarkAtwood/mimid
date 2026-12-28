@@ -1289,7 +1289,8 @@ impl Provider {
             Err(error) if error.code == code::NOT_ALLOWED || error.code == code::EPOCH_TOO_OLD => {
                 Err(AgentError::Refused {
                     what: WHAT.to_owned(),
-                    reason: error.code,
+                    code: error.code,
+                    description: error.detail,
                 })
             }
             Err(error) => Err(method_error(WHAT, &error)),
