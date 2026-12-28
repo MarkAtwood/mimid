@@ -70,7 +70,7 @@
 
 mod app_data;
 mod ratchet_tree_options;
-mod rfc9420;
+pub(crate) mod rfc9420;
 mod semiprivate;
 
 use std::io::{self, Read, Write};

@@ -85,7 +85,6 @@ use mls_didwebvh::rules::{self, Leaf, RuleError};
 use mls_didwebvh::{
     CodePoints, DecodeError, DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog,
 };
-use openmls::component::ComponentsList;
 use openmls::prelude::{Credential, CredentialType};
 use tls_codec::{Deserialize, Serialize};
 
@@ -96,6 +95,7 @@ use crate::backend::{
 };
 use crate::identity::APP_COMPONENTS;
 use crate::member::AppDataUpdate;
+use crate::wire::rfc9420::spec::ComponentsList;
 
 mod cache;
 
@@ -189,7 +189,7 @@ fn listed_components(group: &dyn AppData) -> Result<Vec<u16>, DidWebvhError> {
         .app_data(APP_COMPONENTS)
         .map(|data| {
             ComponentsList::tls_deserialize_exact(data)
-                .map(ComponentsList::into_ids)
+                .map(|list| list.component_ids)
                 .map_err(|_| DidWebvhError::HeadsNotListed)
         })
         .transpose()
@@ -248,7 +248,7 @@ pub(crate) fn record_updates(
         ids.push(component_id);
         updates.push(AppDataUpdate::Update {
             component_id: APP_COMPONENTS,
-            update: ComponentsList::new(ids)
+            update: ComponentsList { component_ids: ids }
                 .tls_serialize_detached()
                 .map_err(|_| invalid("app_components"))?,
         });
@@ -724,14 +724,12 @@ pub fn key_package_lists_record(
     required: &crate::wire::RequiredCapabilities,
     code_points: CodePoints,
 ) -> bool {
-    let Ok(required) =
-        openmls::prelude::RequiredCapabilitiesExtension::tls_deserialize_exact(required.as_bytes())
-    else {
+    let Some(required) = required.lists() else {
         return true;
     };
     !required
-        .credential_types()
-        .contains(&CredentialType::from(code_points.credential_type()))
+        .credential_types
+        .contains(&code_points.credential_type())
         || info
             .app_components()
             .contains(&code_points.heads_component())
@@ -980,6 +978,50 @@ mod tests {
     use super::*;
 
     const CP: CodePoints = CodePoints::DEFAULT;
+
+    /// An `app_components` entry that is not a `ComponentsList` is an
+    /// error, where an absent one is an empty list.
+    ///
+    /// The distinction is the point: `crate::backend::AppData` lets a
+    /// malformed *dictionary* in an untrusted leaf read as no entries,
+    /// so one member's bad leaf is not a refusal for the group. This is
+    /// the GroupContext's own `app_components`, which the group agreed
+    /// on, and a body that does not decode there is not the same as a
+    /// group that required nothing.
+    #[test]
+    fn a_malformed_app_components_list_is_an_error_not_an_empty_list() {
+        use crate::wire::rfc9420::spec::{AppDataDictionary, ComponentData, ComponentsList};
+
+        let of = |data: Vec<u8>| AppDataDictionary {
+            component_data: vec![ComponentData {
+                component_id: APP_COMPONENTS,
+                data: data.into(),
+            }],
+        };
+
+        assert!(
+            matches!(
+                listed_components(&of(vec![0xff])),
+                Err(DidWebvhError::HeadsNotListed)
+            ),
+            "a body that is not a ComponentsList is refused"
+        );
+
+        assert_eq!(
+            listed_components(&AppDataDictionary::default()).expect("no entry is no requirement"),
+            Vec::<u16>::new()
+        );
+
+        let listed = ComponentsList {
+            component_ids: vec![CP.heads_component()],
+        }
+        .tls_serialize_detached()
+        .expect("encode");
+        assert_eq!(
+            listed_components(&of(listed)).expect("a well-formed list reads"),
+            vec![CP.heads_component()]
+        );
+    }
 
     /// Decision mimid-1wgh.97: every `did:key` entry is read, in the
     /// order the document lists it, however many there are; entries of

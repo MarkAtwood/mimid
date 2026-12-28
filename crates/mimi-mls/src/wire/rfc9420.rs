@@ -416,6 +416,22 @@ fn check_leaf_node_capabilities(leaf_node: &spec::LeafNode) -> Result<(), KeyPac
     Ok(())
 }
 
+impl RequiredCapabilities {
+    /// The three lists this extension carries, or `None` when its bytes
+    /// are not exactly one whole `RequiredCapabilities`.
+    ///
+    /// The newtype already decoded through this type when it was built,
+    /// so `None` means that type changed under it; each caller says what
+    /// it does then, and they do not agree, which is why this reports
+    /// rather than decides. [`VerifiedKeyPackageInfo::satisfies`] refuses
+    /// the KeyPackage, while
+    /// [`crate::didwebvh::key_package_lists_record`] accepts it and
+    /// leaves the refusal to `satisfies`.
+    pub(crate) fn lists(&self) -> Option<spec::RequiredCapabilities> {
+        spec::RequiredCapabilities::tls_deserialize_exact(self.as_bytes()).ok()
+    }
+}
+
 /// What [`KeyPackage::verify`] learned from a KeyPackage that passed it.
 ///
 /// Only [`KeyPackage::verify`] builds this.
@@ -549,12 +565,9 @@ impl VerifiedKeyPackageInfo {
         required_capabilities: &RequiredCapabilities,
         acceptable_suites: &[CipherSuite],
     ) -> bool {
-        // `required_capabilities` already decoded through this same type
-        // when it was built, so decoding it again only fails if that
-        // type changes; refusing is the fail-closed answer then.
-        let Ok(required) =
-            spec::RequiredCapabilities::tls_deserialize_exact(required_capabilities.as_bytes())
-        else {
+        // Refusing is the fail-closed answer when the lists do not read
+        // ([`RequiredCapabilities::lists`]).
+        let Some(required) = required_capabilities.lists() else {
             return false;
         };
         let capabilities = &self.capabilities;
@@ -1049,6 +1062,30 @@ mod tests {
                 .collect(),
             signature: vec![3; 64].into(),
         }
+    }
+
+    /// The newtype hands back the three lists the extension carries,
+    /// each the one RFC 9420 §11.1 puts at that position.
+    ///
+    /// A different value in each, because all three are `uint16 v<V>`
+    /// and a swap would survive any round trip.
+    #[test]
+    fn required_capabilities_reports_its_three_lists() {
+        let encoded = spec::RequiredCapabilities {
+            extension_types: vec![0x0303],
+            proposal_types: vec![0x0404],
+            credential_types: vec![0x0505],
+        }
+        .tls_serialize_detached()
+        .expect("encode");
+
+        let required = RequiredCapabilities::tls_deserialize_exact(&encoded)
+            .expect("the newtype decodes what spec wrote");
+        let lists = required.lists().expect("and reads its lists back");
+
+        assert_eq!(lists.extension_types, vec![0x0303]);
+        assert_eq!(lists.proposal_types, vec![0x0404]);
+        assert_eq!(lists.credential_types, vec![0x0505]);
     }
 
     /// RFC 9420 §7.2: a non-default extension in a LeafNode's

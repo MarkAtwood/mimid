@@ -270,6 +270,23 @@ impl crate::backend::AppData for AppDataDictionary {
     }
 }
 
+/// mls-extensions-11 §5:
+///
+/// ```text
+/// struct {
+///     ComponentID component_ids<V>;
+/// } ComponentsList;
+/// ```
+///
+/// The body of both the `app_components` and the `safe_aad` entries of
+/// an [`AppDataDictionary`]; which one it is comes from the entry's
+/// `component_id`, not from the encoding, so one type serves both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct ComponentsList {
+    /// `ComponentID component_ids<V>`.
+    pub(crate) component_ids: Vec<u16>,
+}
+
 /// mls-extensions-11 §7.1.1: the `app_data_dictionary` extension type,
 /// 0x0006 (suggested), whose body is an [`AppDataDictionary`].
 pub(crate) const APP_DATA_DICTIONARY: u16 = 0x0006;
@@ -667,6 +684,57 @@ mod tests {
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(KeyPackage::tls_deserialize_exact(&trailing).is_err());
+    }
+
+    /// mimid's `ComponentsList` is the same bytes as OpenMLS's, which
+    /// this replaced.
+    ///
+    /// Worth a test of its own because nothing else would notice: the
+    /// list goes into `app_components` inside the group's own state, so
+    /// a difference here would be written into groups and read back by
+    /// the same wrong code, and would show only against another
+    /// implementation.
+    #[test]
+    fn a_components_list_is_the_same_bytes_as_openmls_writes() {
+        for ids in [vec![], vec![1u16], vec![1, 2, 0xf00d]] {
+            let mine = ComponentsList {
+                component_ids: ids.clone(),
+            }
+            .tls_serialize_detached()
+            .expect("encode");
+            let theirs = openmls::component::ComponentsList::new(ids.clone())
+                .tls_serialize_detached()
+                .expect("encode");
+
+            assert_eq!(mine, theirs, "for {ids:?}");
+            assert_eq!(
+                ComponentsList::tls_deserialize_exact(&theirs)
+                    .expect("mimid reads what OpenMLS wrote")
+                    .component_ids,
+                ids
+            );
+        }
+    }
+
+    /// A `ComponentsList` is refused unless it is exactly one whole
+    /// list.
+    #[test]
+    fn a_components_list_is_refused_unless_it_is_exactly_whole() {
+        let encoded = ComponentsList {
+            component_ids: vec![1, 2],
+        }
+        .tls_serialize_detached()
+        .expect("encode");
+
+        for at in 0..encoded.len() {
+            assert!(
+                ComponentsList::tls_deserialize_exact(&encoded[..at]).is_err(),
+                "a list truncated to {at} bytes must not read"
+            );
+        }
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(ComponentsList::tls_deserialize_exact(&trailing).is_err());
     }
 
     /// A dictionary's entries are readable by `component_id`, in the
