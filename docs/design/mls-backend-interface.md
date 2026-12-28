@@ -893,6 +893,92 @@ because the field extraction in job two has not moved. That is bead
 mimid-xhtb.11, and this section is why it is a smaller job than its
 file counts suggest.
 
+## 6e. The views over emls are a projection, because emls keeps no bytes (bead mimid-xhtb.3.4.1)
+
+The OpenMLS backend implements `LeafView`, `GroupView`, `ContextView`
+and `CredentialView` on OpenMLS's own types, borrowed out of the group.
+§5 argued for that: a wrapper would have to be stored somewhere to be
+borrowed, and the tree is walked as `&dyn LeafView`, so a newtype would
+mean a Box per leaf for nothing.
+
+That is not available over emls, and exactly one method is the reason.
+`CredentialView::credential_content` returns the credential's bytes *as
+received*, because mimid signs and hashes what it was given and never a
+re-encoding (AGENTS.md). OpenMLS has those bytes to hand back: its
+`Credential` is a type code and an opaque `serialized_content` it never
+looks inside, which is also why it needs every credential, known type
+or not, to be a type code followed by an `opaque<V>`. emls keeps the
+decoded value instead — a `Credential` enum of `Basic`, `X509` and
+`Other` — and neither its `LeafNode` nor its `PublicTree` retains the
+encoding any of them came from. There are no received bytes here to
+borrow, and a re-encoding cannot be returned as `&[u8]` from `&self`
+because it is a temporary. Something must own it.
+
+So `backend::emls::view` owns it: `Leaf`, `Context` and `Group`, built
+in one pass over the tree and the GroupContext extensions, each holding
+what the traits answer. The cost is a copy per view rather than a copy
+per call, on values that are built, read and dropped inside one check.
+
+### What the guarantee becomes
+
+It changes shape, and the change is the whole of what was decided here.
+On OpenMLS it is *we kept the bytes*. On emls it is *the decoder
+refuses anything else*. emls's `messages` module states its decoding is
+lossless — re-encoding any value it decoded yields exactly the input
+bytes — and names computing signatures and hashes over received
+structures by re-encoding as what that property is for. It is not only
+prose: every value read through `emls_codec`'s `read` is re-encoded
+during decoding and refused if the encoding does not reproduce the
+input, which §6d put to all 21 working-group vectors.
+
+Two consequences mimid depends on, both pinned by tests beside the
+code: a credential emls decoded re-encodes to the bytes it was decoded
+from, and a credential emls would read differently from OpenMLS is one
+it refuses rather than one it reports differently.
+
+Mark decided this on 2026-12-27, against two alternatives. Changing the
+trait to return `Vec<u8>` would put an allocation on every call of the
+OpenMLS path, which has none today, and would weaken a contract that is
+exact for the shipping backend in order to accommodate the other one.
+Asking emls to retain each credential's encoding would cost memory on
+every leaf of every group, in every program using the library, to serve
+one mimid method.
+
+### One path for all three variants
+
+`credential_parts` re-encodes the whole credential and reads it as
+OpenMLS models one: two bytes of type code, then an `opaque<V>` body.
+That is not a shortcut around emls's three variants — it is the only
+way the two backends can be held to the same answer, since OpenMLS has
+no other model of a credential and `credential_content`'s contract is
+written in its terms. For `basic` the body is `identity<V>`, so the
+content is the identity; for `x509` it is `Certificate chain<V>`, so
+the content is the chain without its own length, which is what
+`x509::X509Credential::from_content` parses. Two tests decode the bytes
+emls wrote with OpenMLS and require the same content back, so the
+claim is checked against OpenMLS rather than against this reasoning.
+
+An empty content is the fail-closed answer in two cases, both tested: a
+credential too large to re-encode, which one emls decoded cannot be,
+and a credential whose body is not an `opaque<V>`. The second is
+reachable only through an add-on credential type whose registered emls
+parser reads some other shape — and such a credential is one OpenMLS
+could not have read at all. mimid registers no such parser today, so
+emls refuses a `did_webvh` credential outright rather than reaching
+this branch; giving it one is part of bead mimid-xhtb.11, and that is
+where the two libraries' readings of an add-on credential's body have
+to be lined up.
+
+### Where the two still differ
+
+`ContextView::group_extension` is defined for the extensions mimid
+encodes itself, and OpenMLS can only answer for those: it hands back an
+`Extension::Unknown` body and has parsed everything else into a type of
+its own. emls keeps every extension's `extension_data` opaque, known
+types included, so it answers for more extension types than OpenMLS
+does. Inside the contract's stated scope the two agree, and mimid's one
+caller asks for `required_wire_formats`, which neither library knows.
+
 ## 7. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with

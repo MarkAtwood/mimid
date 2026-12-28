@@ -10,7 +10,7 @@ description = "MLS layer for the mimid MIMI reference implementation"
 # mimid-xhtb. Off by default, so a default build resolves no emls crate
 # at all. It does not change which backend a build runs on: see
 # `backend`'s module documentation for why it cannot yet.
-emls = ["dep:emls", "dep:emls-codec"]
+emls = ["dep:emls", "dep:emls-codec", "dep:emls-extensions"]
 
 [dependencies]
 openmls.workspace = true
@@ -25,6 +25,12 @@ emls = { version = "=0.3.0", optional = true }
 # itself. Same exact version as the one `emls` depends on, or the Decode
 # and Encode bounds would be a different crate's traits.
 emls-codec = { version = "=0.3.0", features = ["std"], optional = true }
+# emls's mls-extensions-11, for one type: `AppDataDictionary`, the §5
+# dictionary the leaf and GroupContext views read. Decoding it here
+# instead would make mimid its own oracle for the draft the differential
+# tests are meant to check it against. Same exact version again, and it
+# adds no crate to the build that `emls` did not already.
+emls-extensions = { version = "=0.3.0", optional = true }
 openmls_rust_crypto.workspace = true
 openmls_sqlite_storage.workspace = true
 openmls_traits.workspace = true

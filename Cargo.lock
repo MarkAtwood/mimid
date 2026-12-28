@@ -888,6 +888,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "emls-extensions"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71acd9e539f04e8d48557200bfad867e4b20e2856bc951026afda2afe4763e29"
+dependencies = [
+ "emls",
+ "emls-codec",
+ "emls-crypto",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2642,6 +2653,7 @@ dependencies = [
  "der 0.8.2",
  "emls",
  "emls-codec",
+ "emls-extensions",
  "mimid-telemetry",
  "mls-didwebvh",
  "mls-rs",
