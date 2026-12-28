@@ -778,6 +778,38 @@ backend. Nothing in the workspace can produce `EchoOnly` until the emls
 backend lands, so its contract is tested on the type and its absence is
 tested on the group (`member_pending_tree`).
 
+## 6b. The `emls` feature adds a backend, it does not pick one (bead mimid-xhtb.3.1)
+
+The `emls` feature on mimi-mls is additive, as every cargo feature must
+be: it compiles `backend::emls` beside `backend::openmls` and leaves
+`DefaultBackend` naming OpenMLS. Turning it on in a build that wanted
+OpenMLS must not take OpenMLS away, and with features that is not a
+choice the author gets to make. So `--features emls` builds both, and
+section 2's accepted consequence above — both dependency trees in one
+build, only the oracle tests enabling the second — is what that costs.
+
+What it cannot yet do is run mimid *on* emls, and the obstacle is not
+the seam. `wire`'s codecs, `label`, `identity` and `didwebvh` still
+name OpenMLS directly: about 70 uses across six files, none of them in
+test code. Those are the parts of mimi-mls that are the spec rather
+than the library, and section 3 says they should name no library at
+all. Until they are moved, choosing emls would choose a backend for the
+group while the codecs, the labelled crypto and the credential rules
+around it stayed on OpenMLS, which is not a second implementation of
+anything — it is one implementation wearing two names, and a
+differential test over it would prove nothing.
+
+That move is not in bead mimid-xhtb.3's plan and has no bead yet. It is
+work the epic needs before "chosen at build time" in its title is true,
+and it is larger than any one of mimid-xhtb.3's sub-issues.
+
+Meanwhile the feature is not empty. `backend::emls` carries the one
+agreement the two libraries must already keep — the code point of RFC
+9420 suite 1, which mimid fixes and which a KeyPackage written by one
+backend and read by the other must agree on — asserted on the code
+point rather than on the constant's name, which the two spell
+differently.
+
 ## 7. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with

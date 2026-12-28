@@ -5,8 +5,21 @@ edition.workspace = true
 license.workspace = true
 description = "MLS layer for the mimid MIMI reference implementation"
 
+[features]
+# A second MLS backend beside OpenMLS, for the differential testing epic
+# mimid-xhtb. Off by default, so a default build resolves no emls crate
+# at all. It does not change which backend a build runs on: see
+# `backend`'s module documentation for why it cannot yet.
+emls = ["dep:emls"]
+
 [dependencies]
 openmls.workspace = true
+# The second backend (feature `emls`, bead mimid-xhtb.3). From its
+# crates.io release, never a path dependency on the ../emls checkout, for
+# the reason the webpki comment below records for PKIX (Mark 2026-12-16):
+# the gate and CI must build what a user of this crate would get. One
+# consumer, so the pin lives here and not in [workspace.dependencies].
+emls = { version = "=0.3.0", optional = true }
 openmls_rust_crypto.workspace = true
 openmls_sqlite_storage.workspace = true
 openmls_traits.workspace = true

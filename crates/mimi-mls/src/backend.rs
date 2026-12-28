@@ -11,11 +11,34 @@
 //! knows about.
 //!
 //! The design, the shape's rationale and what each stage adds are in
-//! `docs/design/mls-backend-interface.md`. [`OpenMls`] is the only
-//! implementation today and the default; a second one is bead
-//! mimid-xhtb.3.
+//! `docs/design/mls-backend-interface.md`.
+//!
+//! # Which backend a build runs on
+//!
+//! OpenMLS, always. [`OpenMls`] is the only implementation of [`Mls`],
+//! and [`crate::DefaultBackend`] names it whatever the features say.
+//!
+//! The `emls` feature adds a second backend ([`emls`], bead
+//! mimid-xhtb.3) without taking the first away, because cargo features
+//! are additive: a crate that depends on mimi-mls for OpenMLS must not
+//! lose it when something else in the build asks for emls. So the two
+//! are not alternatives here, and `--features emls` builds both.
+//!
+//! A build cannot yet run *on* emls, whatever the features say, and the
+//! reason is not this module: OpenMLS is still named directly by
+//! [`crate::wire`]'s codecs, [`crate::label`], the identity module and
+//! [`crate::didwebvh`], which are the parts of this crate that are the
+//! spec rather than the library and should name no library at all.
+//! Until they are moved off it, selecting emls would select a backend
+//! for the group while the codecs and the credential rules around it
+//! stayed on OpenMLS. Epic mimid-xhtb owns that move; this module's job
+//! is to make the second backend exist and be comparable with the
+//! first, which is what the differential tests need.
 
 pub mod openmls;
+
+#[cfg(feature = "emls")]
+pub mod emls;
 
 use crate::{
     ComponentId, Connection, Error,
@@ -26,6 +49,9 @@ use crate::{
 };
 
 pub use openmls::OpenMls;
+
+#[cfg(feature = "emls")]
+pub use emls::Emls;
 
 /// An MLS library this crate can be built on.
 ///
