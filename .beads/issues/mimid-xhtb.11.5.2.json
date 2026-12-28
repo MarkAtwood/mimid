@@ -1,0 +1,35 @@
+{
+  "id": "mimid-xhtb.11.5.2",
+  "title": "mimi-mls: Commit and UpdatePath, deleting the hand-walkers",
+  "description": "Step 2 of mimid-xhtb.11.5's approved plan, and the piece that justifies\nthe bead.\n\nDeclare spec::Commit, spec::UpdatePath and spec::UpdatePathNode.\nspec::LeafNode and spec::Credential already exist, so these three are\nthe only new declarations.\n\nThen DELETE the hand-walkers in wire/rfc9420.rs:\n\n- commit_path_leaf, 25 lines of offset arithmetic that re-parse the\n  whole FramedContent prefix -- group_id, epoch, Sender,\n  authenticated_data, content_type, proposals, path presence,\n  encryption_key -- to reach the UpdatePath leaf's signature_key,\n  because OpenMLS does not expose that leaf;\n- external_commit_identity's manual credential_type and identity\u003cV\u003e\n  parse that follows it.\n\nBoth of MLSMessage's fields then come from the one typed decode the\nmessage already did, instead of a second positional walk over the same\nbytes. A regression test must show the typed path returning the same\nsignature_key and identity the walkers returned, on the existing\nfixtures, before they are removed.\n\nproposals\u003cV\u003e and UpdatePath.nodes stay opaque (decision mimid-1wgh.396).\n\nDepends on step 1. Edits the same two files; one subagent, sequential.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-28T20:23:17.638834177Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-28T20:23:17.638834177Z",
+  "labels": [
+    "architecture",
+    "human",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.11.5.2",
+      "depends_on_id": "mimid-xhtb.11.5",
+      "type": "parent-child",
+      "created_at": "2026-12-28T20:23:17.736207805Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-xhtb.11.5.2",
+      "depends_on_id": "mimid-xhtb.11.5.1",
+      "type": "blocks",
+      "created_at": "2026-12-28T20:23:27.674474837Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
