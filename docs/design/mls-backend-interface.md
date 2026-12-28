@@ -810,6 +810,46 @@ backend and read by the other must agree on — asserted on the code
 point rather than on the constant's name, which the two spell
 differently.
 
+## 6c. emls's state is a part table, and mimid keeps three of its rules (bead mimid-xhtb.3.2)
+
+OpenMLS brings its own SQLite storage, so section 4's `MlsState` for it
+is mostly a matter of handing `openmls_sqlite_storage` the caller's
+connection. emls brings none: it is sans-I/O, computes a new state and
+a `Changes` naming the parts that differ, and the caller writes them.
+So mimid writes the schema — two tables, `emls_group_parts` keyed
+`(owner, group_id, part)` and `emls_key_packages` keyed
+`(owner, reference)` — and `EmlsState::apply` is the whole storage
+layer. It runs each statement on the caller's connection and opens no
+transaction, as section 4 requires of both backends.
+
+That makes mimid responsible for three rules emls states but cannot
+enforce, because emls cannot see the store:
+
+1. **An erased part is deleted.** `Changes::erase` is forward secrecy,
+   not housekeeping.
+2. **A new group's ID must be free** (RFC 9420 §12.4.3.1): changes with
+   no `base_version` are a whole new group, and this owner must hold no
+   parts under that ID.
+3. **A write names the version it was prepared from.** Two operations
+   prepared from one state and both written would have the second undo
+   the first, and the group's next message would reuse a key and a
+   nonce. A mismatch is `VersionConflict`, reached as the source of
+   `Error::StoreWrite`.
+
+Rule 3 is only as atomic as the caller's transaction: the check and the
+writes are one unit when the caller has one open, which is why
+`StoreOf`'s callers do. On the OpenMLS side there is no counterpart,
+because OpenMLS's storage holds no version and offers no such check,
+which is itself a difference worth knowing before the differential
+tests run.
+
+The tests for this do not write out an expected table. They apply the
+same `Changes` to the SQL store and to a `BTreeMap` through emls's own
+`Changes::apply_to`, which is how emls documents a part store, and
+require the two to agree. A rule mimid gets wrong shows up as a
+difference from emls's own answer, and so does a rule emls changes
+under us.
+
 ## 7. Limitations
 
 - Nothing here is proven until a second backend exists: a contract with
