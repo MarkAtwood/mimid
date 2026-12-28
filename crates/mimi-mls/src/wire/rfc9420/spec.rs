@@ -270,6 +270,65 @@ impl crate::backend::AppData for AppDataDictionary {
     }
 }
 
+/// RFC 9420 §7.1:
+///
+/// ```text
+/// struct {
+///     HPKEPublicKey encryption_key;
+///     opaque parent_hash<V>;
+///     uint32 unmerged_leaves<V>;
+/// } ParentNode;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct ParentNode {
+    /// `HPKEPublicKey encryption_key`, itself `opaque<V>`.
+    pub(crate) encryption_key: VLBytes,
+    /// `opaque parent_hash<V>`.
+    pub(crate) parent_hash: VLBytes,
+    /// `uint32 unmerged_leaves<V>`, the leaf indices.
+    pub(crate) unmerged_leaves: Vec<u32>,
+}
+
+/// RFC 9420 §12.4.3.3:
+///
+/// ```text
+/// struct {
+///     NodeType node_type;
+///     select (Node.node_type) {
+///         case leaf:   LeafNode leaf_node;
+///         case parent: ParentNode parent_node;
+///     };
+/// } Node;
+/// ```
+///
+/// `NodeType` (§8.1) is `reserved(0)`, `leaf(1)`, `parent(2)`. Like
+/// [`LeafNodeSource`] this is a real enum rather than an integer,
+/// because it governs a `select`: a reader that does not know the value
+/// cannot find the end of the node, so `reserved(0)` and anything above
+/// `parent(2)` are refused.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub(crate) enum Node {
+    /// `case leaf: LeafNode leaf_node`.
+    ///
+    /// Boxed only because a LeafNode dwarfs a ParentNode and every
+    /// blank node would otherwise carry that size; `Box` is transparent
+    /// to the codec, and OpenMLS's `NodeIn` boxes the same variant.
+    #[tls_codec(discriminant = 1)]
+    Leaf(Box<LeafNode>),
+    /// `case parent: ParentNode parent_node`.
+    Parent(ParentNode),
+}
+
+/// RFC 9420 §12.4.3.3: `optional<Node> ratchet_tree<V>`, the body of a
+/// `ratchet_tree` extension.
+///
+/// A `None` entry is the null optional, which is a blank node. The
+/// vector is taken as it comes: RFC 9420 puts the tree's shape rules in
+/// §7.8 and the node checks in §12.4.3.3, which run against a group and
+/// a cipher suite, not against these bytes.
+pub(crate) type RatchetTree = Vec<Option<Node>>;
+
 /// mls-extensions-11 §5:
 ///
 /// ```text
@@ -707,6 +766,109 @@ mod tests {
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(KeyPackage::tls_deserialize_exact(&trailing).is_err());
+    }
+
+    /// A ratchet tree of a leaf, a blank and a parent is the same bytes
+    /// for mimid and for OpenMLS, in both directions.
+    ///
+    /// The blank is the point: a blank node is the null optional, one
+    /// zero byte, and getting its presence flag wrong would shift every
+    /// node after it while still decoding.
+    #[test]
+    fn a_ratchet_tree_is_the_same_bytes_as_openmls_reads() {
+        let tree: RatchetTree = vec![
+            Some(Node::Leaf(Box::new(leaf_node(LeafNodeSource::Update)))),
+            None,
+            Some(Node::Parent(ParentNode {
+                encryption_key: vec![9; 32].into(),
+                parent_hash: vec![8; 32].into(),
+                unmerged_leaves: vec![0, 2],
+            })),
+        ];
+        let mine = tree.tls_serialize_detached().expect("encode");
+
+        let theirs = openmls::treesync::RatchetTreeIn::tls_deserialize_exact(&mine)
+            .expect("OpenMLS reads the tree mimid wrote");
+        assert_eq!(
+            theirs.tls_serialize_detached().expect("re-encode"),
+            mine,
+            "and writes the same bytes back"
+        );
+        assert_eq!(
+            RatchetTree::tls_deserialize_exact(&mine).expect("and mimid reads its own"),
+            tree
+        );
+    }
+
+    /// A `ParentNode` is the three fields RFC 9420 §7.1 names, in that
+    /// order and at those widths, against bytes written out by hand.
+    ///
+    /// A re-encode cannot show this and neither can OpenMLS: its
+    /// `ParentNode` accessors are `pub(crate)`, so only the bytes are
+    /// comparable, and bytes agree with a wrong reading that is
+    /// self-consistent. `unmerged_leaves` as `uint16` instead of
+    /// `uint32` reads `[1, 2]` back as `[0x00010002]` and re-encodes
+    /// identically; swapping the two `opaque<V>` fields is invisible the
+    /// same way. Written out by hand, both show.
+    #[test]
+    fn a_parent_node_is_its_three_fields_at_their_widths() {
+        let parent = ParentNode {
+            encryption_key: vec![9; 4].into(),
+            parent_hash: vec![8; 2].into(),
+            unmerged_leaves: vec![1, 2],
+        };
+
+        #[rustfmt::skip]
+        let expected = [
+            // HPKEPublicKey encryption_key: opaque<V>, 4 bytes.
+            0x04, 0x09, 0x09, 0x09, 0x09,
+            // opaque parent_hash<V>, 2 bytes.
+            0x02, 0x08, 0x08,
+            // uint32 unmerged_leaves<V>: 8 bytes of content, two uint32.
+            0x08,
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x02,
+        ];
+
+        assert_eq!(
+            parent.tls_serialize_detached().expect("encode"),
+            expected,
+            "the encoding is the one §7.1 writes"
+        );
+        assert_eq!(
+            ParentNode::tls_deserialize_exact(expected).expect("decode"),
+            parent,
+            "and reading those bytes gives the fields back"
+        );
+    }
+
+    /// RFC 9420 §8.1: `NodeType` is `reserved(0)`, `leaf(1)`,
+    /// `parent(2)`. It governs a `select`, so anything else is refused
+    /// rather than skipped.
+    #[test]
+    fn a_node_type_outside_the_select_is_refused() {
+        let parent = ParentNode {
+            encryption_key: vec![9; 32].into(),
+            parent_hash: vec![8; 32].into(),
+            unmerged_leaves: Vec::new(),
+        };
+        let good = vec![Some(Node::Parent(parent.clone()))]
+            .tls_serialize_detached()
+            .expect("encode");
+
+        // The parent's body runs to the end, and `node_type` is the
+        // byte before it.
+        let type_at = good.len() - parent.tls_serialized_len() - 1;
+        assert_eq!(good[type_at], 2, "the parent node_type sits here");
+
+        for bad in [0u8, 3, 255] {
+            let mut encoded = good.clone();
+            encoded[type_at] = bad;
+            assert!(
+                RatchetTree::tls_deserialize_exact(&encoded).is_err(),
+                "node_type {bad} must be refused"
+            );
+        }
     }
 
     /// mimid's `ComponentsList` is the same bytes as OpenMLS's, which

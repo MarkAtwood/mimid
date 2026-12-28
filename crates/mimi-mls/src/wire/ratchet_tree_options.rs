@@ -4,9 +4,9 @@ use std::io::Read;
 
 use openmls::extensions::{ExtensionType, Extensions};
 use openmls::messages::group_info::GroupInfo as OpenMlsGroupInfo;
-use openmls::treesync::RatchetTreeIn;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
+use super::rfc9420::spec;
 use super::{Recorder, decode_canonical, impl_encoding_from_bytes};
 
 /// ratchet-tree-options-02 §3: `RatchetTreeRepresentation`.
@@ -140,7 +140,7 @@ impl Deserialize for RatchetTreeOption {
             // RFC 9420 §12.4.3.3 ratchet_tree type (-01 wrote `Node`;
             // decision mimid-1wgh.4.29).
             RatchetTreeRepresentation::Full => {
-                decode_canonical::<RatchetTreeIn, _>(&mut recorder)?.1
+                decode_canonical::<spec::RatchetTree, _>(&mut recorder)?.1
             }
             RatchetTreeRepresentation::HttpsUrl => {
                 VLBytes::tls_deserialize(&mut recorder)?.as_slice().to_vec()
