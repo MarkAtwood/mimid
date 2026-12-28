@@ -1,0 +1,697 @@
+//! RFC 9420's structures in the TLS presentation language, as mimid
+//! declares them (bead mimid-xhtb.11.1).
+//!
+//! These exist so that `crate::wire`'s newtypes can prove bytes
+//! canonical without naming an MLS library.
+//! `docs/design/mls-backend-interface.md` §3 asks that of the parts of
+//! this crate that are the spec rather than the library, and `wire` is
+//! the largest of them: it is in every build and cannot be feature
+//! gated, so decoding through a backend would make that backend
+//! mandatory and would make `wire`'s decoder one of the two
+//! implementations epic mimid-xhtb compares — one implementation
+//! wearing two names.
+//!
+//! # These are a decoder, not a model
+//!
+//! No value here is kept. `crate::wire`'s types hold the bytes they
+//! were decoded from, and these structures exist for the length of one
+//! `decode_canonical` call: decode, re-encode, require the same bytes
+//! back. Fields are read for that re-encoding and by the few callers
+//! that need a value out of the bytes; nothing else uses them, and
+//! nothing here validates. Whether a KeyPackage's signature verifies,
+//! whether a credential is one this group allows, whether a capability
+//! is supported — all of that is above this module.
+//!
+//! # Where the definitions come from
+//!
+//! Each is quoted above its type, from RFC 9420 or the draft that
+//! defines it, so a reader can line the fields up with the text. The
+//! `tls_codec` derives give the encoding; that crate is the TLS
+//! presentation language the drafts are written in and not an MLS
+//! implementation, which is why using it is not the thing this module
+//! exists to avoid.
+//!
+//! # Unknown code points are values, not errors
+//!
+//! Every enumerated field here is an integer: `ProtocolVersion`,
+//! `CipherSuite`, `ExtensionType`, `ProposalType` and `CredentialType`
+//! are `uint16` and are kept as `u16`. RFC 9420 §13.5 has clients send
+//! GREASE values in `capabilities` and requires others to tolerate
+//! them, and a `Capabilities` list is a claim about the sender rather
+//! than an instruction to the reader, so a code point this build does
+//! not know is not a reason to refuse the structure that carries it.
+//! Deciding what an unknown value means is the caller's job.
+
+use tls_codec::{TlsDeserialize, TlsSerialize, TlsSize, VLBytes};
+
+/// RFC 9420 §5.2: `opaque HashReference<V>`, which `KeyPackageRef` and
+/// `ProposalRef` both are.
+pub(crate) type HashReference = VLBytes;
+
+/// RFC 9420 §5.3: the `basic` credential type, whose body is the
+/// member's `identity<V>`. Its sibling `x509` is
+/// [`crate::x509::CREDENTIAL_TYPE_X509`].
+pub(crate) const CREDENTIAL_TYPE_BASIC: u16 = 0x0001;
+
+/// RFC 9420 §5.3:
+///
+/// ```text
+/// struct {
+///     CredentialType credential_type;
+///     select (Credential.credential_type) {
+///         case basic:
+///             opaque identity<V>;
+///
+///         case x509:
+///             Certificate certificates<V>;
+///     };
+/// } Credential;
+/// ```
+///
+/// Read here as a type code and one `opaque<V>`, which is what every
+/// credential type mimid handles is on the wire: `identity<V>` for
+/// `basic`, the `certificates<V>` vector for `x509`, and
+/// `opaque did_webvh<V>` for `did_webvh`
+/// (draft-atwood-mls-didwebvh-credential-01 §4), whose text says it is
+/// carried as one opaque vector precisely so that a reader that does
+/// not know the type can still get past it.
+///
+/// The RFC's `select` leaves an unknown credential type's body
+/// undefined, so no decoder can be general here. This one refuses a
+/// credential whose body is not a single `opaque<V>`, which is the
+/// same rule OpenMLS applies, so the two backends answer alike.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct Credential {
+    /// `uint16 CredentialType`.
+    pub(crate) credential_type: u16,
+    /// The `select`'s body: `identity<V>`, `certificates<V>` or the
+    /// credential of an add-on type.
+    pub(crate) content: VLBytes,
+}
+
+/// RFC 9420 §7.2:
+///
+/// ```text
+/// struct {
+///     ProtocolVersion versions<V>;
+///     CipherSuite cipher_suites<V>;
+///     ExtensionType extensions<V>;
+///     ProposalType proposals<V>;
+///     CredentialType credentials<V>;
+/// } Capabilities;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct Capabilities {
+    /// `ProtocolVersion versions<V>`.
+    pub(crate) versions: Vec<u16>,
+    /// `CipherSuite cipher_suites<V>`.
+    pub(crate) cipher_suites: Vec<u16>,
+    /// `ExtensionType extensions<V>`.
+    pub(crate) extensions: Vec<u16>,
+    /// `ProposalType proposals<V>`.
+    pub(crate) proposals: Vec<u16>,
+    /// `CredentialType credentials<V>`.
+    pub(crate) credentials: Vec<u16>,
+}
+
+/// RFC 9420 §7.2:
+///
+/// ```text
+/// struct {
+///     uint64 not_before;
+///     uint64 not_after;
+/// } Lifetime;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct Lifetime {
+    /// `uint64 not_before`.
+    pub(crate) not_before: u64,
+    /// `uint64 not_after`.
+    pub(crate) not_after: u64,
+}
+
+/// RFC 9420 §7.2:
+///
+/// ```text
+/// struct {
+///     ExtensionType extension_type;
+///     opaque extension_data<V>;
+/// } Extension;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct Extension {
+    /// `ExtensionType extension_type`.
+    pub(crate) extension_type: u16,
+    /// `opaque extension_data<V>`.
+    pub(crate) extension_data: VLBytes,
+}
+
+/// RFC 9420 §7.2: the `select` on `LeafNode.leaf_node_source`, with the
+/// `LeafNodeSource` enum that chooses it.
+///
+/// ```text
+/// enum {
+///     reserved(0),
+///     key_package(1),
+///     update(2),
+///     commit(3),
+///     (255)
+/// } LeafNodeSource;
+/// ```
+///
+/// Unlike the code points above this is a real enum, because the
+/// `select` means the bytes that follow depend on it: a reader that
+/// does not know the value cannot find the end of the structure.
+/// `reserved(0)` and anything above `commit(3)` are refused for that
+/// reason and not as a policy.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub(crate) enum LeafNodeSource {
+    /// `case key_package: Lifetime lifetime;`
+    #[tls_codec(discriminant = 1)]
+    KeyPackage(Lifetime),
+    /// `case update: struct{};`
+    Update,
+    /// `case commit: opaque parent_hash<V>;`
+    Commit(VLBytes),
+}
+
+/// RFC 9420 §7.2:
+///
+/// ```text
+/// struct {
+///     HPKEPublicKey encryption_key;
+///     SignaturePublicKey signature_key;
+///     Credential credential;
+///     Capabilities capabilities;
+///
+///     LeafNodeSource leaf_node_source;
+///     select (LeafNode.leaf_node_source) {
+///         case key_package:
+///             Lifetime lifetime;
+///
+///         case update:
+///             struct{};
+///
+///         case commit:
+///             opaque parent_hash<V>;
+///     };
+///
+///     Extension extensions<V>;
+///     /* SignWithLabel(., "LeafNodeTBS", LeafNodeTBS) */
+///     opaque signature<V>;
+/// } LeafNode;
+/// ```
+///
+/// `leaf_node_source` and the `select` it governs are one field here,
+/// [`LeafNodeSource`], which is how the presentation language's tagged
+/// union becomes a Rust enum.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct LeafNode {
+    /// `HPKEPublicKey encryption_key`, itself `opaque<V>`.
+    pub(crate) encryption_key: VLBytes,
+    /// `SignaturePublicKey signature_key`, itself `opaque<V>`.
+    pub(crate) signature_key: VLBytes,
+    /// `Credential credential`.
+    pub(crate) credential: Credential,
+    /// `Capabilities capabilities`.
+    pub(crate) capabilities: Capabilities,
+    /// `LeafNodeSource leaf_node_source` and its `select`.
+    pub(crate) leaf_node_source: LeafNodeSource,
+    /// `Extension extensions<V>`.
+    pub(crate) extensions: Vec<Extension>,
+    /// `opaque signature<V>`.
+    pub(crate) signature: VLBytes,
+}
+
+/// RFC 9420 §10:
+///
+/// ```text
+/// struct {
+///     ProtocolVersion version;
+///     CipherSuite cipher_suite;
+///     HPKEPublicKey init_key;
+///     LeafNode leaf_node;
+///     Extension extensions<V>;
+///     /* SignWithLabel(., "KeyPackageTBS", KeyPackageTBS) */
+///     opaque signature<V>;
+/// } KeyPackage;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct KeyPackage {
+    /// `ProtocolVersion version`.
+    pub(crate) version: u16,
+    /// `CipherSuite cipher_suite`.
+    pub(crate) cipher_suite: u16,
+    /// `HPKEPublicKey init_key`, itself `opaque<V>`.
+    pub(crate) init_key: VLBytes,
+    /// `LeafNode leaf_node`.
+    pub(crate) leaf_node: LeafNode,
+    /// `Extension extensions<V>`.
+    pub(crate) extensions: Vec<Extension>,
+    /// `opaque signature<V>`.
+    pub(crate) signature: VLBytes,
+}
+
+/// RFC 9420 §7.6:
+///
+/// ```text
+/// struct {
+///     opaque kem_output<V>;
+///     opaque ciphertext<V>;
+/// } HPKECiphertext;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct HpkeCiphertext {
+    /// `opaque kem_output<V>`.
+    pub(crate) kem_output: VLBytes,
+    /// `opaque ciphertext<V>`.
+    pub(crate) ciphertext: VLBytes,
+}
+
+/// RFC 9420 §11.1:
+///
+/// ```text
+/// struct {
+///     ExtensionType extension_types<V>;
+///     ProposalType proposal_types<V>;
+///     CredentialType credential_types<V>;
+/// } RequiredCapabilities;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct RequiredCapabilities {
+    /// `ExtensionType extension_types<V>`.
+    pub(crate) extension_types: Vec<u16>,
+    /// `ProposalType proposal_types<V>`.
+    pub(crate) proposal_types: Vec<u16>,
+    /// `CredentialType credential_types<V>`.
+    pub(crate) credential_types: Vec<u16>,
+}
+
+/// RFC 9420 §12.1.8.1:
+///
+/// ```text
+/// struct {
+///   SignaturePublicKey signature_key;
+///   Credential credential;
+/// } ExternalSender;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct ExternalSender {
+    /// `SignaturePublicKey signature_key`, itself `opaque<V>`.
+    pub(crate) signature_key: VLBytes,
+    /// `Credential credential`.
+    pub(crate) credential: Credential,
+}
+
+/// RFC 9420 §12.4.3.1:
+///
+/// ```text
+/// struct {
+///   KeyPackageRef new_member;
+///   HPKECiphertext encrypted_group_secrets;
+/// } EncryptedGroupSecrets;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct EncryptedGroupSecrets {
+    /// `KeyPackageRef new_member`.
+    pub(crate) new_member: HashReference,
+    /// `HPKECiphertext encrypted_group_secrets`.
+    pub(crate) encrypted_group_secrets: HpkeCiphertext,
+}
+
+/// RFC 9420 §12.4.3.1:
+///
+/// ```text
+/// struct {
+///   CipherSuite cipher_suite;
+///   EncryptedGroupSecrets secrets<V>;
+///   opaque encrypted_group_info<V>;
+/// } Welcome;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct Welcome {
+    /// `CipherSuite cipher_suite`.
+    pub(crate) cipher_suite: u16,
+    /// `EncryptedGroupSecrets secrets<V>`.
+    pub(crate) secrets: Vec<EncryptedGroupSecrets>,
+    /// `opaque encrypted_group_info<V>`.
+    pub(crate) encrypted_group_info: VLBytes,
+}
+
+#[cfg(test)]
+mod tests {
+    use tls_codec::{Deserialize as _, Serialize as _, Size as _};
+
+    use super::*;
+
+    /// A `Capabilities` listing only `code_point`, in every one of its
+    /// five lists, encoded.
+    fn capabilities_listing(code_point: u16) -> Vec<u8> {
+        Capabilities {
+            versions: vec![code_point],
+            cipher_suites: vec![code_point],
+            extensions: vec![code_point],
+            proposals: vec![code_point],
+            credentials: vec![code_point],
+        }
+        .tls_serialize_detached()
+        .expect("encode capabilities")
+    }
+
+    /// A minimal LeafNode whose source is `source`.
+    fn leaf_node(source: LeafNodeSource) -> LeafNode {
+        LeafNode {
+            encryption_key: vec![1; 32].into(),
+            signature_key: vec![2; 32].into(),
+            credential: Credential {
+                credential_type: CREDENTIAL_TYPE_BASIC,
+                content: b"mimi://a.example/u/alice".to_vec().into(),
+            },
+            capabilities: Capabilities {
+                // Distinct per list, so that a field swap shows:
+                // see `each_capabilities_list_is_the_one_the_rfc_puts_there`.
+                versions: vec![1],
+                cipher_suites: vec![2],
+                extensions: vec![0x0303],
+                proposals: vec![0x0404],
+                credentials: vec![CREDENTIAL_TYPE_BASIC],
+            },
+            leaf_node_source: source,
+            extensions: Vec::new(),
+            signature: vec![3; 64].into(),
+        }
+    }
+
+    /// A minimal KeyPackage, encoded.
+    fn key_package() -> Vec<u8> {
+        KeyPackage {
+            version: 1,
+            cipher_suite: 1,
+            init_key: vec![4; 32].into(),
+            leaf_node: leaf_node(LeafNodeSource::KeyPackage(Lifetime {
+                not_before: 0,
+                not_after: u64::MAX,
+            })),
+            extensions: Vec::new(),
+            signature: vec![5; 64].into(),
+        }
+        .tls_serialize_detached()
+        .expect("encode a KeyPackage")
+    }
+
+    /// A credential is a type code and one `opaque<V>`, for every
+    /// credential type mimid handles, and the body comes back whole.
+    #[test]
+    fn a_credential_is_a_type_code_and_one_opaque_body() {
+        for (credential_type, body) in [
+            (CREDENTIAL_TYPE_BASIC, &b"mimi://a.example/u/alice"[..]),
+            (crate::x509::CREDENTIAL_TYPE_X509, &b"\x08leaf der"[..]),
+            // did_webvh, whose draft carries the credential as one
+            // opaque vector for exactly this reason.
+            (0x0005, &b"a did:webvh log"[..]),
+            // An empty body is a credential too.
+            (CREDENTIAL_TYPE_BASIC, &b""[..]),
+        ] {
+            let encoded = Credential {
+                credential_type,
+                content: body.to_vec().into(),
+            }
+            .tls_serialize_detached()
+            .expect("encode");
+
+            let decoded = Credential::tls_deserialize_exact(&encoded).expect("decode");
+
+            assert_eq!(decoded.credential_type, credential_type);
+            assert_eq!(decoded.content.as_slice(), body);
+            assert_eq!(
+                decoded.tls_serialize_detached().expect("re-encode"),
+                encoded
+            );
+        }
+    }
+
+    /// A credential whose body is not a single `opaque<V>` is refused
+    /// rather than read as far as it goes.
+    #[test]
+    fn a_credential_whose_body_is_not_one_opaque_is_refused() {
+        // Type code, a one-byte body, then a byte too many.
+        let trailing = b"\x00\x01\x01A!";
+        assert!(Credential::tls_deserialize_exact(trailing).is_err());
+
+        // A length that claims more than the body holds.
+        let truncated = b"\x00\x01\x04ab";
+        assert!(Credential::tls_deserialize_exact(truncated).is_err());
+
+        // A type code and nothing else.
+        assert!(Credential::tls_deserialize_exact(b"\x00\x01").is_err());
+    }
+
+    /// Code points this build does not know are values, not errors:
+    /// RFC 9420 §13.5 has clients send GREASE values in `capabilities`
+    /// and requires others to tolerate them.
+    #[test]
+    fn capabilities_keep_code_points_this_build_does_not_know() {
+        // 0x0A0A is one of §13.5's GREASE values.
+        for code_point in [0x0A0A, 0xFFFF, 0x0000] {
+            let encoded = capabilities_listing(code_point);
+            let decoded = Capabilities::tls_deserialize_exact(&encoded).expect("decode");
+
+            assert_eq!(decoded.versions, vec![code_point]);
+            assert_eq!(decoded.credentials, vec![code_point]);
+            assert_eq!(
+                decoded.tls_serialize_detached().expect("re-encode"),
+                encoded
+            );
+        }
+    }
+
+    /// `leaf_node_source` governs a `select`, so a value outside it
+    /// leaves the rest of the LeafNode unparsable and is refused.
+    /// `reserved(0)` and anything above `commit(3)` are such values.
+    #[test]
+    fn a_leaf_node_source_outside_the_select_is_refused() {
+        let good = leaf_node(LeafNodeSource::Update)
+            .tls_serialize_detached()
+            .expect("encode");
+        LeafNode::tls_deserialize_exact(&good).expect("the Update source decodes");
+
+        // The discriminant sits after the four fields before it, not
+        // at the first byte that happens to equal 2.
+        let node = leaf_node(LeafNodeSource::Update);
+        let source_at = node.encryption_key.tls_serialized_len()
+            + node.signature_key.tls_serialized_len()
+            + node.credential.tls_serialized_len()
+            + node.capabilities.tls_serialized_len();
+        assert_eq!(good[source_at], 2, "the Update discriminant");
+
+        for bad in [0u8, 4, 255] {
+            let mut broken = good.clone();
+            broken[source_at] = bad;
+            assert!(
+                LeafNode::tls_deserialize_exact(&broken).is_err(),
+                "leaf_node_source {bad} is not one of the select's cases"
+            );
+        }
+    }
+
+    /// Each of the three sources round-trips, the two that carry a
+    /// field included.
+    #[test]
+    fn every_leaf_node_source_round_trips() {
+        for source in [
+            LeafNodeSource::KeyPackage(Lifetime {
+                not_before: 7,
+                not_after: 11,
+            }),
+            LeafNodeSource::Update,
+            LeafNodeSource::Commit(vec![9; 32].into()),
+        ] {
+            let node = leaf_node(source.clone());
+            let encoded = node.tls_serialize_detached().expect("encode");
+            let decoded = LeafNode::tls_deserialize_exact(&encoded).expect("decode");
+
+            assert_eq!(decoded.leaf_node_source, source);
+            assert_eq!(decoded, node);
+            assert_eq!(
+                decoded.tls_serialize_detached().expect("re-encode"),
+                encoded
+            );
+        }
+    }
+
+    /// Every prefix of a KeyPackage short of the whole is refused, and
+    /// so is every extra byte after it.
+    #[test]
+    fn a_key_package_is_refused_unless_it_is_exactly_whole() {
+        let encoded = key_package();
+        KeyPackage::tls_deserialize_exact(&encoded).expect("the whole decodes");
+
+        for cut in 0..encoded.len() {
+            assert!(
+                KeyPackage::tls_deserialize_exact(&encoded[..cut]).is_err(),
+                "a KeyPackage truncated to {cut} bytes must be refused"
+            );
+        }
+
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(KeyPackage::tls_deserialize_exact(&trailing).is_err());
+    }
+
+    /// Each list of a `Capabilities` is the one the RFC puts at that
+    /// position, checked against a second reader.
+    ///
+    /// A round trip cannot show this. The five lists are all
+    /// `uint16 v<V>`, so swapping two of them decodes and re-encodes
+    /// to byte-identical output and every fixture still passes; only
+    /// comparing field by field with a reader that was written
+    /// separately can tell. Each list here carries a different value
+    /// so that a swap moves one.
+    #[test]
+    fn each_capabilities_list_is_the_one_the_rfc_puts_there() {
+        let mine = Capabilities {
+            versions: vec![0x0101],
+            cipher_suites: vec![0x0202],
+            extensions: vec![0x0303],
+            proposals: vec![0x0404],
+            credentials: vec![0x0505],
+        };
+        let encoded = mine.tls_serialize_detached().expect("encode");
+
+        let theirs = openmls::prelude::Capabilities::tls_deserialize_exact(&encoded)
+            .expect("OpenMLS reads the capabilities mimid wrote");
+
+        // ProtocolVersion and VerifiableCiphersuite offer no u16
+        // conversion, so these two are compared as they encode.
+        assert_eq!(
+            theirs.versions().tls_serialize_detached().expect("encode"),
+            mine.versions.tls_serialize_detached().expect("encode")
+        );
+        assert_eq!(
+            theirs
+                .ciphersuites()
+                .tls_serialize_detached()
+                .expect("encode"),
+            mine.cipher_suites.tls_serialize_detached().expect("encode")
+        );
+        assert_eq!(
+            theirs
+                .extensions()
+                .iter()
+                .map(|v| u16::from(*v))
+                .collect::<Vec<_>>(),
+            mine.extensions
+        );
+        assert_eq!(
+            theirs
+                .proposals()
+                .iter()
+                .map(|v| u16::from(*v))
+                .collect::<Vec<_>>(),
+            mine.proposals
+        );
+        assert_eq!(
+            theirs
+                .credentials()
+                .iter()
+                .map(|v| u16::from(*v))
+                .collect::<Vec<_>>(),
+            mine.credentials
+        );
+    }
+
+    /// Each list of a `RequiredCapabilities` likewise, for the same
+    /// reason: three lists of the same type, distinguishable only
+    /// against a second reader.
+    #[test]
+    fn each_required_capabilities_list_is_the_one_the_rfc_puts_there() {
+        let mine = RequiredCapabilities {
+            extension_types: vec![0x0303],
+            proposal_types: vec![0x0404],
+            credential_types: vec![0x0505],
+        };
+        let encoded = mine.tls_serialize_detached().expect("encode");
+
+        let theirs =
+            openmls::extensions::RequiredCapabilitiesExtension::tls_deserialize_exact(&encoded)
+                .expect("OpenMLS reads the required capabilities mimid wrote");
+
+        assert_eq!(
+            theirs
+                .extension_types()
+                .iter()
+                .map(|v| u16::from(*v))
+                .collect::<Vec<_>>(),
+            mine.extension_types
+        );
+        assert_eq!(
+            theirs
+                .proposal_types()
+                .iter()
+                .map(|v| u16::from(*v))
+                .collect::<Vec<_>>(),
+            mine.proposal_types
+        );
+        assert_eq!(
+            theirs
+                .credential_types()
+                .iter()
+                .map(|v| u16::from(*v))
+                .collect::<Vec<_>>(),
+            mine.credential_types
+        );
+    }
+
+    /// mimid and OpenMLS read the same bytes as the same structures.
+    ///
+    /// The point of bead mimid-xhtb.11.1 is to stop decoding through
+    /// OpenMLS, not to start disagreeing with it. This pins the
+    /// structures mimid now declares against the library they
+    /// replaced, on the way past; `tests/wire_mlswg.rs` does the same
+    /// against the working group's own vectors, which is the check
+    /// that outlives OpenMLS being here at all.
+    #[test]
+    fn openmls_reads_these_structures_the_same_way() {
+        let encoded = key_package();
+        let theirs = openmls::key_packages::KeyPackageIn::tls_deserialize_exact(&encoded)
+            .expect("OpenMLS reads the KeyPackage mimid wrote");
+        assert_eq!(
+            theirs.tls_serialize_detached().expect("re-encode"),
+            encoded,
+            "and re-encodes it to the same bytes"
+        );
+
+        // Field by field, not only as a round trip: a LeafNode's
+        // `encryption_key` and `signature_key` are both `opaque<V>`,
+        // so swapping them round-trips to identical bytes and only a
+        // second reader can tell them apart.
+        let mine = KeyPackage::tls_deserialize_exact(&encoded).expect("decode");
+        let leaf = theirs.unverified_credential();
+        assert_eq!(
+            leaf.signature_key.as_slice(),
+            mine.leaf_node.signature_key.as_slice(),
+            "the signature key is the second field of a LeafNode, not the first"
+        );
+        assert_ne!(
+            leaf.signature_key.as_slice(),
+            mine.leaf_node.encryption_key.as_slice(),
+            "and the fixture's two keys differ, so that assertion can fail"
+        );
+        assert_eq!(
+            leaf.credential.serialized_content(),
+            mine.leaf_node.credential.content.as_slice(),
+            "and the credential follows them both"
+        );
+
+        let credential = Credential {
+            credential_type: CREDENTIAL_TYPE_BASIC,
+            content: b"mimi://a.example/u/alice".to_vec().into(),
+        }
+        .tls_serialize_detached()
+        .expect("encode");
+        let theirs = openmls::credentials::Credential::tls_deserialize_exact(&credential)
+            .expect("OpenMLS reads the credential");
+        assert_eq!(theirs.serialized_content(), b"mimi://a.example/u/alice");
+    }
+}

@@ -3,6 +3,8 @@
 use std::io::{Read, Write};
 use std::time::SystemTime;
 
+pub(crate) mod spec;
+
 use openmls::ciphersuite::hash_ref::make_key_package_ref;
 use openmls::credentials::CredentialType;
 use openmls::extensions::Extensions;
@@ -62,19 +64,19 @@ opaque_wire_type! {
 
 opaque_wire_type! {
     /// RFC 9420 §5.1.1: `opaque SignaturePublicKey<V>`.
-    SignaturePublicKey => openmls::prelude::SignaturePublicKey
+    SignaturePublicKey => tls_codec::VLBytes
 }
 
 opaque_wire_type! {
     /// RFC 9420 §5.2: `HashReference ProposalRef`, where
     /// `opaque HashReference<V>`.
-    ProposalRef => openmls::ciphersuite::hash_ref::ProposalRef
+    ProposalRef => spec::HashReference
 }
 
 opaque_wire_type! {
     /// RFC 9420 §5.2: `HashReference KeyPackageRef`, where
     /// `opaque HashReference<V>`.
-    KeyPackageRef => openmls::ciphersuite::hash_ref::KeyPackageRef
+    KeyPackageRef => spec::HashReference
 }
 
 /// RFC 9420 §5.3: `Credential`.
@@ -99,17 +101,17 @@ impl Credential {
 
 impl Deserialize for Credential {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (credential, bytes) = decode_canonical::<openmls::credentials::Credential, R>(bytes)?;
-        // OpenMLS holds a basic credential's `identity<V>` as its content.
-        let identity = (credential.credential_type() == CredentialType::Basic)
-            .then(|| credential.serialized_content().to_vec());
+        let (credential, bytes) = decode_canonical::<spec::Credential, R>(bytes)?;
+        // RFC 9420 §5.3: a basic credential's body is its `identity<V>`.
+        let identity = (credential.credential_type == spec::CREDENTIAL_TYPE_BASIC)
+            .then(|| credential.content.as_slice().to_vec());
         Ok(Self { bytes, identity })
     }
 }
 
 opaque_wire_type! {
     /// RFC 9420 §7.6: `HPKECiphertext`.
-    HPKECiphertext => openmls::prelude::HpkeCiphertext
+    HPKECiphertext => spec::HpkeCiphertext
 }
 
 impl HPKECiphertext {
@@ -148,12 +150,12 @@ impl HPKECiphertext {
 
 opaque_wire_type! {
     /// RFC 9420 §7.2: `Capabilities`.
-    Capabilities => openmls::prelude::Capabilities
+    Capabilities => spec::Capabilities
 }
 
 opaque_wire_type! {
     /// RFC 9420 §11.1: `RequiredCapabilities`.
-    RequiredCapabilities => openmls::extensions::RequiredCapabilitiesExtension
+    RequiredCapabilities => spec::RequiredCapabilities
 }
 
 /// RFC 9420 §12.1.8.1: `ExternalSender`, one entry of the
@@ -185,14 +187,17 @@ impl ExternalSender {
 
 impl Deserialize for ExternalSender {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (_, bytes) = decode_canonical::<openmls::extensions::ExternalSender, R>(bytes)?;
-        // OpenMLS keeps the fields private, so they are read again from the
-        // canonical bytes just checked.
-        let mut fields = bytes.as_slice();
-        let signature_key = VLBytes::tls_deserialize(&mut fields)?;
-        let credential = Credential::tls_deserialize_exact(fields)?;
+        let (sender, bytes) = decode_canonical::<spec::ExternalSender, R>(bytes)?;
+        // `Credential` is this crate's newtype, which keeps its own
+        // bytes, so it is read from the canonical bytes just checked
+        // rather than rebuilt from `sender.credential`.
+        let credential = Credential::tls_deserialize_exact(
+            bytes
+                .get(sender.signature_key.tls_serialized_len()..)
+                .ok_or(tls_codec::Error::EndOfStream)?,
+        )?;
         Ok(Self {
-            signature_key: signature_key.as_slice().to_vec(),
+            signature_key: sender.signature_key.as_slice().to_vec(),
             credential,
             bytes,
         })
@@ -204,7 +209,7 @@ opaque_wire_type! {
     ///
     /// Decoding checks structure only. [`KeyPackage::verify`] checks the
     /// signatures, ciphersuite and lifetime.
-    KeyPackage => openmls::key_packages::KeyPackageIn
+    KeyPackage => spec::KeyPackage
 }
 
 /// RFC 9420 suite 1, the only suite mimid supports (decision mimid-1wgh.23).
@@ -602,12 +607,12 @@ impl Welcome {
 
 impl Deserialize for Welcome {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (welcome, bytes) = decode_canonical::<openmls::messages::Welcome, R>(bytes)?;
+        let (welcome, bytes) = decode_canonical::<spec::Welcome, R>(bytes)?;
         let new_member_refs = welcome
-            .secrets()
+            .secrets
             .iter()
             .map(|secrets| {
-                KeyPackageRef::tls_deserialize_exact(secrets.new_member().tls_serialize_detached()?)
+                KeyPackageRef::tls_deserialize_exact(secrets.new_member.tls_serialize_detached()?)
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
