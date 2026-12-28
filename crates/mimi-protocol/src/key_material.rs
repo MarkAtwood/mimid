@@ -302,6 +302,28 @@ pub enum KeyMaterialUserCode {
     UserDeleted = 7,
 }
 
+impl KeyMaterialUserCode {
+    /// The code's protocol-07 §5.2 name, as it is written in the
+    /// draft and as a peer reports it.
+    ///
+    /// The names are the protocol's, so they live beside the codes
+    /// rather than at each place that has to say one (bead
+    /// mimid-hehk.187).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::PartialSuccess => "partialSuccess",
+            Self::IncompatibleProtocol => "incompatibleProtocol",
+            Self::NoCompatibleMaterial => "noCompatibleMaterial",
+            Self::UserUnknown => "userUnknown",
+            Self::NoConsent => "noConsent",
+            Self::NoConsentForThisRoom => "noConsentForThisRoom",
+            Self::UserDeleted => "userDeleted",
+        }
+    }
+}
+
 /// `KeyMaterialClientCode` (protocol-07 §5.2).
 ///
 /// Decoding rejects the undefined values 3 to 255 with

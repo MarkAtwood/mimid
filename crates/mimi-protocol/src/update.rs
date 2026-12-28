@@ -507,6 +507,24 @@ pub enum UpdateResponseCode {
     InvalidProposal = 3,
 }
 
+impl UpdateResponseCode {
+    /// The code's protocol-07 §5.3 name, as it is written in the
+    /// draft and as a peer reports it.
+    ///
+    /// The names are the protocol's, so they live beside the codes
+    /// rather than at each place that has to say one (bead
+    /// mimid-hehk.187).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::WrongEpoch => "wrongEpoch",
+            Self::NotAllowed => "notAllowed",
+            Self::InvalidProposal => "invalidProposal",
+        }
+    }
+}
+
 /// The `select (responseCode)` arms of an [`UpdateRoomResponse`]
 /// (protocol-07 §5.3), one per [`UpdateResponseCode`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

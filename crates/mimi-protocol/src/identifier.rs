@@ -198,6 +198,25 @@ pub enum IdentifierQueryCode {
     UnsupportedField = 4,
 }
 
+impl IdentifierQueryCode {
+    /// The code's protocol-07 §5.8 name, as it is written in the
+    /// draft and as a peer reports it.
+    ///
+    /// The names are the protocol's, so they live beside the codes
+    /// rather than at each place that has to say one (bead
+    /// mimid-hehk.187).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::NotFound => "notFound",
+            Self::Ambiguous => "ambiguous",
+            Self::Forbidden => "forbidden",
+            Self::UnsupportedField => "unsupportedField",
+        }
+    }
+}
+
 /// `FieldSource` (protocol-07 §5.8): the namespace of a
 /// [`ProfileField::field_name`].
 ///

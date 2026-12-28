@@ -51,9 +51,8 @@ use std::time::{Duration, Instant, SystemTime};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::AppDataDictionary;
 use mimi_protocol::{
-    Directory, GroupInfoCode, GroupInfoResponse, IdentifierQueryCode, IdentifierResponse,
-    KeyMaterialRequest, KeyMaterialResponse, KeyMaterialUserCode, SubmitMessageResponse,
-    SubmitResponseCode, UpdateRequest, UpdateResponseCode, UpdateRoomResponse, UriTemplate,
+    Directory, GroupInfoResponse, IdentifierQueryCode, IdentifierResponse, KeyMaterialRequest,
+    KeyMaterialResponse, SubmitMessageResponse, UpdateRequest, UpdateRoomResponse, UriTemplate,
     WireProfile,
 };
 use reqwest::header::{
@@ -1729,39 +1728,11 @@ impl ErrorResponse {
     /// `status` for groupInfo.
     pub fn response_code(&self) -> &'static str {
         match self {
-            Self::Update(response) => match response.result.response_code() {
-                UpdateResponseCode::Success => "success",
-                UpdateResponseCode::WrongEpoch => "wrongEpoch",
-                UpdateResponseCode::NotAllowed => "notAllowed",
-                UpdateResponseCode::InvalidProposal => "invalidProposal",
-            },
-            Self::SubmitMessage(response) => match response.result.status_code() {
-                SubmitResponseCode::Accepted => "accepted",
-                SubmitResponseCode::NotAllowed => "notAllowed",
-                SubmitResponseCode::EpochTooOld => "epochTooOld",
-            },
-            Self::KeyMaterial(response) => match response.user_status {
-                KeyMaterialUserCode::Success => "success",
-                KeyMaterialUserCode::PartialSuccess => "partialSuccess",
-                KeyMaterialUserCode::IncompatibleProtocol => "incompatibleProtocol",
-                KeyMaterialUserCode::NoCompatibleMaterial => "noCompatibleMaterial",
-                KeyMaterialUserCode::UserUnknown => "userUnknown",
-                KeyMaterialUserCode::NoConsent => "noConsent",
-                KeyMaterialUserCode::NoConsentForThisRoom => "noConsentForThisRoom",
-                KeyMaterialUserCode::UserDeleted => "userDeleted",
-            },
-            Self::GroupInfo(response) => match response.status() {
-                GroupInfoCode::Success => "success",
-                GroupInfoCode::NotAuthorized => "notAuthorized",
-                GroupInfoCode::NoSuchRoom => "noSuchRoom",
-            },
-            Self::IdentifierQuery(response) => match response.response_code {
-                IdentifierQueryCode::Success => "success",
-                IdentifierQueryCode::NotFound => "notFound",
-                IdentifierQueryCode::Ambiguous => "ambiguous",
-                IdentifierQueryCode::Forbidden => "forbidden",
-                IdentifierQueryCode::UnsupportedField => "unsupportedField",
-            },
+            Self::Update(response) => response.result.response_code().name(),
+            Self::SubmitMessage(response) => response.result.status_code().name(),
+            Self::KeyMaterial(response) => response.user_status.name(),
+            Self::GroupInfo(response) => response.status().name(),
+            Self::IdentifierQuery(response) => response.response_code.name(),
         }
     }
 

@@ -101,6 +101,23 @@ pub enum SubmitResponseCode {
     EpochTooOld = 2,
 }
 
+impl SubmitResponseCode {
+    /// The code's protocol-07 §5.4 name, as it is written in the
+    /// draft and as a peer reports it.
+    ///
+    /// The names are the protocol's, so they live beside the codes
+    /// rather than at each place that has to say one (bead
+    /// mimid-hehk.187).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::NotAllowed => "notAllowed",
+            Self::EpochTooOld => "epochTooOld",
+        }
+    }
+}
+
 /// The `select (statusCode)` arms of a [`SubmitMessageResponse`]
 /// (protocol-07 §5.4), one per [`SubmitResponseCode`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
